@@ -7,6 +7,7 @@ import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
+import { readHarnessPolicy } from "../harness-policy.js"
 import { signInNotice } from "./sign-in-notice.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
 
@@ -953,7 +954,8 @@ export class WorkspaceMessages {
       let configure = existing && binding?.openingMessageId !== message.id ? route.configure : undefined
       if (!session) {
         context.progress?.("starting")
-        const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
+        const { disabled } = await readHarnessPolicy(this.store, { userId, teamId })
+        const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled)
         // The model this person last picked on the web or in Slack, while their gateway still offers it.
         const person = owner.account.directoryId ?? userId
         const picked = await preferredModel(this.store, person)

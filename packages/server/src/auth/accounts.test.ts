@@ -334,6 +334,57 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("GET", "/api/harnesses", member)).json().harnesses.length, 5)
   })
 
+  it("applies harness restrictions only to the selected team's role and keeps global restrictions inherited", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, {
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    }), "__Host-moyai_account")
+    async function addUser(name: string, teamId: string, role: "member" | "admin" = "member") {
+      const email = `${name}@example.test`
+      const added = await call("POST", "/api/admin/users", admin, { name, email, teamId, role, password: memberPassword })
+      assert.equal(added.statusCode, 201)
+      const signedIn = await call("POST", "/api/auth/password", {}, { email, password: memberPassword })
+      return { id: added.json().user.id, cookies: cookieFrom(signedIn, "__Host-moyai_account") }
+    }
+    const member = await addUser("grace", "team-alpha")
+    const { cookies: teamAdmin } = await addUser("alan", "team-alpha", "admin")
+    const { cookies: otherTeam } = await addUser("linus", "team-beta")
+    const existing = await call("POST", "/api/sessions", member.cookies, { harnessId: "claude-code" })
+    assert.equal(existing.statusCode, 201)
+    const sessionId = existing.json().session.id
+    const path = "/api/admin/settings/harnesses"
+    const scope = `${path}?teamId=team-alpha&role=member`
+    assert.equal((await call("PUT", scope, member.cookies, { disabledHarnessIds: ["claude-code"] })).statusCode, 403)
+    assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["codex"] })).statusCode, 200)
+    const saved = await call("PUT", scope, admin, { disabledHarnessIds: ["claude-code"] })
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json().disabledHarnessIds, ["claude-code"])
+    assert.equal(saved.json().harnesses.find((harness: { id: string }) => harness.id === "codex").inherited, true)
+    assert.deepEqual((await call("GET", scope, admin)).json(), saved.json())
+    assert.equal((await call("PUT", scope, admin, { disabledHarnessIds: ["claude-code", "hermes", "antigravity", "custom"] })).statusCode, 400)
+    assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["codex", "hermes", "antigravity", "custom"] })).statusCode, 400)
+    assert.deepEqual((await call("GET", scope, admin)).json(), saved.json())
+
+    const catalog = await call("GET", "/api/harnesses", member.cookies)
+    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["hermes", "antigravity", "custom"])
+    assert.equal(catalog.json().defaults.harnessId, "hermes")
+    const defaults = await call("POST", "/api/sessions", member.cookies, {})
+    assert.equal(defaults.statusCode, 201)
+    assert.equal(defaults.json().session.harnessId, "hermes")
+    const blocked = await call("POST", "/api/sessions", member.cookies, { harnessId: "claude-code" })
+    assert.equal(blocked.statusCode, 400)
+    assert.match(blocked.json().error, /disabled for your role on this team/)
+    assert.equal((await call("POST", `/api/sessions/${defaults.json().session.id}/switch-harness`, member.cookies, { harnessId: "claude-code" })).statusCode, 400)
+    assert.equal((await call("POST", `/api/sessions/${sessionId}/messages`, member.cookies, { content: "continue" })).statusCode, 400)
+    assert.deepEqual(await store.listRuns(sessionId), [])
+    for (const cookies of [teamAdmin, otherTeam]) {
+      assert.equal((await call("POST", "/api/sessions", cookies, { harnessId: "claude-code" })).statusCode, 201)
+      assert.equal((await call("POST", "/api/sessions", cookies, { harnessId: "codex" })).statusCode, 400)
+    }
+    assert.equal((await call("PATCH", `/api/admin/users/${member.id}`, admin, { role: "admin" })).statusCode, 200)
+    assert.equal((await call("POST", "/api/sessions", member.cookies, { harnessId: "claude-code" })).statusCode, 201)
+  })
+
   it("infers the harness from the deployment or saved model unless an admin sets a harness", async t => {
     for (const [defaultModel, harnessId] of [
       ["openai/gpt-5.4", "codex"],

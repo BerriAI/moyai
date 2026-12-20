@@ -70,7 +70,7 @@ import { canUseBot } from "./bot-access.js"
 import { acpPeerToken, internalMcpAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
-import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
+import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession {
@@ -819,11 +819,11 @@ export class SessionOrchestrator {
   async createSession(params: NewSession): Promise<Session> {
     const { conversation } = params
     await this.sandboxRegistry.refreshIfStale()
-    const resolved = await this.resolveNewSession(params)
-    const harness = this.getHarness(resolved.harnessId)
     const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
     const effectiveTeamId = account ? account.user.teamId : params.teamId
     const effectiveIsAdmin = params.isAdmin ?? (account?.user.role === "admin")
+    const resolved = await this.resolveNewSession({ ...params, teamId: effectiveTeamId })
+    const harness = this.getHarness(resolved.harnessId)
     const blueprint = this.getBlueprint(params.blueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
     return withSpan(
       "moyai.session.create",
@@ -877,11 +877,20 @@ export class SessionOrchestrator {
     }
   }
 
+  private harnessSubject(subject: HarnessSubject): HarnessSubject {
+    if (subject.isAdmin === undefined && this.config.authMode === "dev" && subject.userId === "user-dev") {
+      return { ...subject, isAdmin: true }
+    }
+    return subject
+  }
+
   private async resolveNewSession(params: NewSession, store = this.store) {
     const { harnessId, modelId } = params
-    if (harnessId !== undefined) await assertHarnessEnabled(store, harnessId)
+    const policy = await readHarnessPolicy(store, this.harnessSubject(params))
+    if (harnessId !== undefined) assertHarnessAllowed(policy, harnessId)
     if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId }
-    const defaults = await resolveSessionDefaults(store, this.config)
+    const defaults = await resolveSessionDefaults(store, this.config, policy.disabled)
+    if (harnessId === undefined) assertHarnessAllowed(policy, defaults.harnessId)
     return { ...params, harnessId: harnessId ?? defaults.harnessId, modelId: modelId ?? defaults.modelId }
   }
 
@@ -1001,7 +1010,7 @@ export class SessionOrchestrator {
       }
       let parentSessionId = input.parentSessionId
       if (!parentSessionId && bot) {
-        const chat = await store.createSession(this.newSession({ ...chatSettings(bot), userId, teamId }))
+        const chat = await store.createSession(this.newSession(await this.resolveNewSession({ ...chatSettings(bot), userId, teamId }, store)))
         parentSessionId = chat.id
       }
       const promptTitle = input.prompt.trim().replace(/\s+/g, " ")
@@ -1105,7 +1114,7 @@ export class SessionOrchestrator {
     if (session.botId && params.mentions?.length && !connectorTask && !(await botContext(store, session))?.personal) {
       throw taskError(400, "Personal tools require your own private chat.")
     }
-    await assertHarnessEnabled(store, session.harnessId)
+    await assertHarnessEnabled(store, session.harnessId, this.harnessSubject(session))
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
       const bot = await store.getBot(session.botId)
@@ -2185,9 +2194,9 @@ export class SessionOrchestrator {
       }
 
       try {
-        if (!submitted) await assertHarnessEnabled(this.store, run.harnessId)
         let current = await this.store.getSession(sessionId)
         if (!current) return
+        if (!submitted) await assertHarnessEnabled(this.store, run.harnessId, this.harnessSubject(current))
         await this.sandboxRegistry.refreshIfStale()
         const blueprint = this.getBlueprint(current.blueprintId, { includeDisabled: false })
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
@@ -2325,12 +2334,12 @@ export class SessionOrchestrator {
                 stopped = true
                 return true
               }
-              await assertHarnessEnabled(store, current.harnessId)
+              await assertHarnessEnabled(store, current.harnessId, this.harnessSubject(session))
               await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
             }))
             if (finished) reapAfterTurn = followup?.run.sessionId !== sessionId
             if (stopped) return
-          } else await assertHarnessEnabled(this.store, run.harnessId)
+          } else await assertHarnessEnabled(this.store, run.harnessId, this.harnessSubject(session))
           submitted = true
         }
         await withSpan(
@@ -2376,7 +2385,7 @@ export class SessionOrchestrator {
                     scope: admissionScope, activity, probe: async () => ({ activity: await probeAdmission(), restoreUrl: download }),
                   }, recovery))
                 try {
-                  await this.writeRun(run, recovery, store => assertHarnessEnabled(store, run.harnessId))
+                  await this.writeRun(run, recovery, store => assertHarnessEnabled(store, run.harnessId, this.harnessSubject(session)))
                 } catch (error) {
                   if (!(error instanceof HarnessDisabledError)) throw error
                   const reclaimed = await this.fenceRunner(session, run.id)
@@ -3161,8 +3170,6 @@ export class SessionOrchestrator {
     await this.sandboxRegistry.refreshIfStale()
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
-    await assertHarnessEnabled(this.store, params.harnessId)
-
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()
     }
@@ -3170,15 +3177,15 @@ export class SessionOrchestrator {
     const effectiveTeamId = account ? account.user.teamId : source.teamId
     const effectiveIsAdmin = params.isAdmin ?? (account?.user.role === "admin")
     const targetBlueprintId = params.blueprintId ?? source.blueprintId
+    const resolved = await this.resolveNewSession({
+      userId: params.userId, teamId: effectiveTeamId, isAdmin: params.isAdmin,
+      harnessId: params.harnessId, modelId: params.modelId ?? source.modelId, blueprintId: targetBlueprintId,
+    })
     const blueprint = this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
     if (params.preserveBotChat && source.isBotChat && source.botId) return this.switchBotChat(source, params, blueprint)
     const linked = this.newSession({
-      userId: params.userId,
-      teamId: effectiveTeamId,
+      ...resolved,
       title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
-      harnessId: params.harnessId,
-      blueprintId: targetBlueprintId,
-      modelId: params.modelId ?? source.modelId,
       folderId: source.folderId,
       linkedFromSessionId: source.id,
     })
@@ -3254,7 +3261,7 @@ export class SessionOrchestrator {
         throw taskError(404, "Bot not found")
       }
       if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
-      await assertHarnessEnabled(store, harness.id)
+      await assertHarnessEnabled(store, harness.id, this.harnessSubject(current))
       return bot
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {

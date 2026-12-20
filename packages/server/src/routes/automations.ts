@@ -10,6 +10,8 @@ import { getRequestUser } from "../auth/auth.js"
 import { withSpan } from "../telemetry.js"
 import { taskError, type TaskRequest } from "../runtime/tasks.js"
 import { AutomationService } from "../runtime/automation-service.js"
+import { readHarnessPolicy } from "../harness-policy.js"
+import { resolveSessionDefaults } from "../session-defaults.js"
 
 export class AutomationScheduler {
   private jobs = new Map<string, Cron>()
@@ -178,7 +180,9 @@ export function registerAutomationRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     return handleService(reply, async () => {
-      const automation = await service.create(user.id, (request.body ?? {}) as Record<string, unknown>)
+      const { disabled } = await readHarnessPolicy(store, { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" })
+      const defaults = await resolveSessionDefaults(store, config, disabled)
+      const automation = await service.create(user.id, (request.body ?? {}) as Record<string, unknown>, defaults)
       return reply.status(201).send({ automation, webhookUrl: service.webhookUrl(automation) })
     })
   })
