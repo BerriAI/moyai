@@ -520,6 +520,10 @@ it("proxies workspace browsing and changed files to the runner for the session o
       }
       return void res.end(JSON.stringify({ content: Buffer.from("hello\n").toString("base64"), size: 6, truncated: false, binary: false }))
     }
+    if (url.pathname === "/workspace/media") {
+      res.setHeader("content-type", "application/octet-stream")
+      return void res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    }
     res.end(JSON.stringify({ repositories: [], truncated: false }))
   })
   await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
@@ -557,12 +561,21 @@ it("proxies workspace browsing and changed files to the runner for the session o
   const missing = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/file?file=missing.txt` })
   assert.equal(missing.statusCode, 404, missing.body)
 
+  const media = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/media?file=out/logo.png` })
+  assert.equal(media.statusCode, 200, media.body)
+  assert.equal(media.headers["content-type"], "image/png")
+  assert.equal(media.headers["x-content-type-options"], "nosniff")
+  assert.deepEqual(media.rawPayload, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+  const script = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/media?file=page.svg` })
+  assert.equal(script.statusCode, 415, script.body)
+
   const binding = new URLSearchParams({ sessionId: session.id, writerEpoch: "3" })
   assert.deepEqual(requests, [
     `/git/changes?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", path: "." })}`,
     `/workspace/list?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", dir: "repositories" })}`,
     `/workspace/file?${binding}&file=README.md`,
     `/workspace/file?${binding}&file=missing.txt`,
+    `/workspace/media?${binding}&file=out%2Flogo.png`,
   ])
 
   await server.store.updateSession(session.id, { status: "checkpointing" })

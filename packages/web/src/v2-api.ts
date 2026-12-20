@@ -276,6 +276,14 @@ export const api = {
     req<SessionWorkspaceListing>(`/api/sessions/${id}/workspace/files?${new URLSearchParams({ dir })}`, { signal }),
   workspaceFile: (id: string, file: string, signal?: AbortSignal) =>
     req<SessionWorkspaceFile>(`/api/sessions/${id}/workspace/file?${new URLSearchParams({ file })}`, { signal }),
+  workspaceMedia: async (id: string, file: string, signal?: AbortSignal) => {
+    const res = await fetch(`/api/sessions/${id}/workspace/media?${new URLSearchParams({ file })}`, { signal })
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}))
+      throw new ApiError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
+    }
+    return res.blob()
+  },
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),

@@ -1,7 +1,7 @@
 import { constants } from "node:fs"
 import { lstat, open, opendir } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
-import { SESSION_WORKSPACE_LIMITS, type SessionWorkspaceEntry, type SessionWorkspaceFile, type SessionWorkspaceListing } from "@moyai/shared"
+import { SESSION_WORKSPACE_LIMITS, workspaceMediaType, type SessionWorkspaceEntry, type SessionWorkspaceFile, type SessionWorkspaceListing } from "@moyai/shared"
 import { invalidRelativePath, withCheckout } from "./session-git.js"
 
 export class WorkspaceReadError extends Error {
@@ -89,4 +89,33 @@ export async function readWorkspaceFile(root: string, file: string): Promise<Ses
   })
   if (!content) throw new WorkspaceReadError("This file does not exist in the workspace.", 404)
   return content
+}
+
+/**
+ * Reads a whole image, video or audio file so the Files panel can play it. Uses the same
+ * containment as readWorkspaceFile and refuses other types and files over the media limit.
+ */
+export async function readWorkspaceMedia(root: string, file: string): Promise<Buffer> {
+  if (file.length > 1024 || invalidRelativePath(file)) throw new WorkspaceReadError("Invalid file path.", 400)
+  if (!workspaceMediaType(file)) throw new WorkspaceReadError("Only image, video and audio files can be previewed.", 415)
+  const parent = dirname(file)
+  const name = basename(file)
+  const bytes = await withCheckout(root, parent === "." ? "." : parent, async cwd => {
+    const handle = await open(join(cwd, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null)
+    if (!handle) return null
+    try {
+      const stats = await handle.stat()
+      if (!stats.isFile()) return null
+      if (stats.size > SESSION_WORKSPACE_LIMITS.mediaBytes) {
+        throw new WorkspaceReadError(`Files over ${SESSION_WORKSPACE_LIMITS.mediaBytes / 1024 / 1024} MB cannot be previewed.`, 413)
+      }
+      const buffer = Buffer.alloc(stats.size)
+      const { bytesRead } = await handle.read(buffer, 0, stats.size, 0)
+      return buffer.subarray(0, bytesRead)
+    } finally {
+      await handle.close()
+    }
+  })
+  if (!bytes) throw new WorkspaceReadError("This file does not exist in the workspace.", 404)
+  return bytes
 }

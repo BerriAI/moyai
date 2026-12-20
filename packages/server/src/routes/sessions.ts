@@ -11,6 +11,7 @@ import {
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
   summarizeFeedback,
+  workspaceMediaType,
   type Run,
   type Session,
   type SessionEvent,
@@ -409,6 +410,25 @@ export function registerSessionRoutes(
     const query = WorkspaceFileQuery.parse(request.query)
     reply.header("cache-control", "private, no-store")
     return orchestrator.workspaceFile(session, query.file)
+  })
+
+  app.get("/api/sessions/:id/workspace/media", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    reply.header("cache-control", "private, no-store")
+    if (request.headers["sec-fetch-site"] === "cross-site") return reply.code(404).send()
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const query = WorkspaceFileQuery.parse(request.query)
+    const type = workspaceMediaType(query.file)
+    if (!type) return reply.status(415).send({ error: "Only image, video and audio files can be previewed." })
+    const bytes = await orchestrator.workspaceMedia(session, query.file)
+    const name = query.file.split("/").at(-1)!.replace(/[^\w.-]/g, "_").slice(0, 64) || "file"
+    return reply.type(type)
+      .header("x-content-type-options", "nosniff")
+      .header("cross-origin-resource-policy", "same-origin")
+      .header("content-security-policy", "default-src 'none'; sandbox")
+      .header("content-disposition", `inline; filename="${name}"`)
+      .send(bytes)
   })
 
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {
