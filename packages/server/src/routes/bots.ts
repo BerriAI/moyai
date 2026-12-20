@@ -11,6 +11,7 @@ import { canUseBot } from "../runtime/bot-access.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { readHarnessPolicy } from "../harness-policy.js"
 
 const BotUpdateSchema = BotSchema.pick({
   name: true,
@@ -127,7 +128,11 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const now = new Date().toISOString()
     const body = (request.body ?? {}) as Record<string, unknown>
-    const defaults = body.harnessId == null || body.modelId == null ? await resolveSessionDefaults(store, config) : undefined
+    const defaults = body.harnessId == null || body.modelId == null
+      ? await resolveSessionDefaults(store, config, (await readHarnessPolicy(store, {
+          userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
+        }, config)).disabled)
+      : undefined
     const parsed = BotSchema.safeParse({
       id: `bot-${randomUUID()}`,
       name: body.name,

@@ -140,7 +140,7 @@ export function validateDeploymentAuth(config: AppConfig): void {
   if (config.authMode === "proxy") applicationOrigin(config)
 }
 
-export function proxyTeamId(config: AppConfig): string {
+export function proxyTeamId(config: Pick<AppConfig, "githubOrganization">): string {
   return config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default"
 }
 
