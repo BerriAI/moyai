@@ -90,7 +90,7 @@ export function startMemoryMonitor({ logger, intervalMs = 5_000, cooldownMs = 60
     for (const state of states) {
       if (state.threshold > crossed || state.crossed) continue
       state.crossed = true
-      state.lastWarning = now
+      if (now - state.lastWarning >= cooldownMs) state.lastWarning = now
     }
     logger.warn({
       currentMiB: current / MiB, limitMiB: max / MiB, pct: ratio * 100, thresholdPct: crossed * 100,

@@ -162,3 +162,27 @@ test("startMemoryMonitor does not emit a deferred lower warning after a higher w
   t.mock.timers.tick(500)
   assert.deepEqual(warnings, [75, 85])
 })
+
+test("startMemoryMonitor coalesces without extending an active lower cooldown", t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+  const dir = fixture(t)
+  const warnings: unknown[] = []
+  writeCgroup(dir, 75)
+  const monitor = startMemoryMonitor({
+    cgroupDir: dir, procDir: dir, intervalMs: 100, cooldownMs: 500,
+    logger: { warn: fields => warnings.push(fields.thresholdPct) },
+  })
+  t.after(monitor.stop)
+  t.mock.timers.tick(100)
+  writeCgroup(dir, 69)
+  t.mock.timers.tick(100)
+  writeCgroup(dir, 85)
+  t.mock.timers.tick(100)
+  writeCgroup(dir, 69)
+  t.mock.timers.tick(100)
+  writeCgroup(dir, 75)
+  t.mock.timers.tick(100)
+  assert.deepEqual(warnings, [75, 85])
+  t.mock.timers.tick(100)
+  assert.deepEqual(warnings, [75, 85, 75])
+})
