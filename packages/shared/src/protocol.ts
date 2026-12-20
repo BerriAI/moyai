@@ -270,7 +270,15 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("approval_expired"), approvalId: z.string() }),
   z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
-  z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
+  z.object({
+    type: z.literal("complete"),
+    text: z.string(),
+    segments: z.array(z.string()).optional(),
+    usage: z.record(z.number()).optional(),
+    // The turn ended on a dropped invisible-only segment: an intentionally
+    // blank reply. Without it the previous visible segment looks final.
+    blankFinal: z.boolean().optional(),
+  }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
 export type RunnerStreamEvent = z.infer<typeof RunnerStreamEventSchema>
@@ -296,6 +304,16 @@ export function redactRunnerEvent(event: RunnerStreamEvent, secrets: readonly st
     key, runnerEventControlFields.has(key) || (event.type === "generated_image" && key === "name")
       ? value : walk(value, key === "input"),
   ])) as RunnerStreamEvent
+}
+
+// Zero-width and other Unicode format characters (U+200B…U+200F, U+2060,
+// U+FEFF, U+00AD, …) survive String.prototype.trim() but render as nothing,
+// and Slack strips them on chat.postMessage. A reply made only of them must
+// count as blank, or it gets delivered as an empty-looking message.
+const invisibleCharacters = /\p{Cf}/gu
+
+export function hasVisibleText(text: string): boolean {
+  return Boolean(text.replace(invisibleCharacters, "").trim())
 }
 
 export function joinTextSegments(segments: readonly string[]): string {

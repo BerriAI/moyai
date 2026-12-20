@@ -290,6 +290,7 @@ export function registerSessionRoutes(
       conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
       userId: user.id,
       teamId: user.teamId,
+      isAdmin: user.role === "admin",
       title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
@@ -527,6 +528,7 @@ export function registerSessionRoutes(
       fallbackModelId: input.fallbackModelId,
       blueprintId: input.blueprintId,
       userId: user.id,
+      isAdmin: user.role === "admin",
       preserveBotChat: true,
     })
     return reply.status(session.id === id ? 200 : 201).send({ session })
