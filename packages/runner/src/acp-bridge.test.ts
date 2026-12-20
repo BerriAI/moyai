@@ -319,10 +319,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
       }
     }
     if (text === "tool-span-outcomes") {
-      for (const [i, { name, progress, terminal }] of JSON.parse(process.env.ACP_TEST_TOOL_OUTCOMES).entries()) {
+      for (const [i, { name, start, progress, terminal }] of JSON.parse(process.env.ACP_TEST_TOOL_OUTCOMES).entries()) {
         const toolCallId = "outcome-" + i
         const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: { toolCallId, ...value } } })
-        update({ sessionUpdate: "tool_call", name, title: name, kind: progress ? "execute" : "other", status: "pending" })
+        update({ sessionUpdate: "tool_call", name: start ? undefined : name, title: name, kind: progress ? "execute" : "other", status: "pending", ...start })
         for (const rawOutput of (Array.isArray(progress) ? progress : progress ? [progress] : [])) {
           update({ sessionUpdate: "tool_call_update", status: "in_progress", rawOutput })
         }
@@ -2613,6 +2613,14 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
       { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured",
         terminal: { content: content("HTTP 503: Security scanning is not configured") } },
+      { name: "Manage Skills", start: {}, reason: "HTTP 503: Security scanning is not configured",
+        terminal: { _meta: { claudeCode: { toolName: "mcp__skills__manage_skills" } },
+          content: content("HTTP 503: Security scanning is not configured") } },
+      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured",
+        start: { _meta: { is_mcp_tool_call: true }, rawInput: { server: "skills", tool: "manage_skills", arguments: {} } },
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "HTTP 503: Security scanning is not configured" },
+        ] }, error: null } } },
       { name: "timeout", reason: "request timed out", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },

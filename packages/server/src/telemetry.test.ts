@@ -512,18 +512,23 @@ describe("@moyai/server end-to-end OTel traces", () => {
     t.after(() => app.close())
     registerHttpTelemetry(app)
     const url = "/api/internal/gateway/v1/management"
+    let status = 503
     app.post(url, (request, reply) => manageGateway(request.body, async path =>
       path === "/user/info?admin_mcp=true"
         ? Response.json({ user_info: { user_role: "internal_user", user_id: "alice" } })
-        : Response.json({ detail: "Security scanning is not configured" }, { status: 503 }),
+        : Response.json({ detail: status === 503 ? "Security scanning is not configured" : "Reload the latest revision" }, { status }),
     reply, async () => true, { enabled: true, team: false, personalKey: false, tools: async () => [] }))
-    const response = await app.inject({
+    const scan = () => app.inject({
       method: "POST", url,
       payload: { group: "skills", operation: { action: "scan_archive", archive: { markdown: "# Sample" } } },
     })
-    assert.equal(response.statusCode, 503)
-    const span = exporter.getFinishedSpans().find(s => s.name === "POST " + url)
+    assert.equal((await scan()).statusCode, 503)
+    status = 409
+    assert.equal((await scan()).statusCode, 409)
+    const [span, clientSpan] = exporter.getFinishedSpans().filter(s => s.name === "POST " + url)
     assert.deepEqual(span?.status, { code: SpanStatusCode.ERROR, message: "HTTP 503: Security scanning is not configured" })
+    assert.deepEqual(clientSpan?.status, { code: SpanStatusCode.OK })
+    assert.equal(clientSpan?.attributes["moyai.gateway.error_detail"], "Reload the latest revision")
   })
 
   it("preserves explicit ERROR status set inside withSpan on normal return", async () => {

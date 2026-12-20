@@ -308,8 +308,18 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string) {
   }
 }
 
+function isSkillsManagementCall(update: ToolCall | ToolCallUpdate) {
+  const isCanonicalName = (name: unknown) => name === "mcp__skills__manage_skills" || name === "mcp__skills__manage_mcp"
+  if (isCanonicalName(update.name) || isCanonicalName(update.title) ||
+      isCanonicalName(textField(update._meta?.claudeCode, "toolName"))) return true
+  const input = update.rawInput
+  const tool = textField(input, "tool")
+  return update._meta?.is_mcp_tool_call === true && textField(input, "server") === "skills" &&
+    (tool === "manage_skills" || tool === "manage_mcp")
+}
+
 function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
-  name: string; details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
+  skillsManagement: boolean; details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
 }, permissionDenial?: string) {
   if (permissionDenial) return "permission denied"
   const raw = update.rawOutput
@@ -330,7 +340,13 @@ function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
       if (field(block, "type") === "text") signals.push(textField(block, "text"))
     }
   }
-  if (tool.name === "mcp__skills__manage_skills" || tool.name === "mcp__skills__manage_mcp") {
+  if (tool.skillsManagement) {
+    const resultContent = field(field(raw, "result"), "content")
+    if (Array.isArray(resultContent)) {
+      for (const block of resultContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+        if (field(block, "type") === "text") signals.push(textField(block, "text"))
+      }
+    }
     for (const signal of signals) {
       const match = /^(?:Error: )?HTTP ([45]\d{2}): ([^\r\n]+)$/m.exec(signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? "")
       const detail = safeManagementErrorDetail(match?.[2])
@@ -1651,6 +1667,7 @@ export class AcpBridge {
           const activeTools = new Map<string, {
             span: Span
             name: string
+            skillsManagement: boolean
             details?: ToolActivityDetails
             terminal?: ToolActivityOutput
             stderrBuffer?: ToolActivityOutput
@@ -1842,6 +1859,7 @@ export class AcpBridge {
                 tool = {
                   span: toolSpan,
                   name,
+                  skillsManagement: isSkillsManagementCall(update),
                   details,
                   terminal,
                   stderrBuffer,
@@ -1854,6 +1872,7 @@ export class AcpBridge {
                 emit({ type: "tool_call", callId, name, input: {}, details })
               } else if (tool && update.sessionUpdate === "tool_call_update") {
                 tool.computer ||= !!computerName
+                tool.skillsManagement ||= isSkillsManagementCall(update)
                 if (tool.computer) {
                   tool.terminal = undefined
                   tool.stderrBuffer = undefined
@@ -1890,7 +1909,8 @@ export class AcpBridge {
                 }
                 return
               }
-              const isError = update.status === "failed"
+              const isError = update.status === "failed" || (tool?.skillsManagement === true &&
+                update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
               if (tool) {
