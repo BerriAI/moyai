@@ -34,7 +34,10 @@ function failedChecks(errorClass: GitHubChecksErrorClass, message: string) {
   return { isError: true, content: [toolErrorContent(errorClass, message)] }
 }
 
+class GitHubApiRateLimitError extends GitHubAccessError {}
+
 function prChecksError(error: unknown): GitHubChecksErrorClass {
+  if (error instanceof GitHubApiRateLimitError) return "github.checks_rate_limited"
   const status = error instanceof GitHubAccessError ? error.statusCode : undefined
   switch (status) {
     case 401:
@@ -58,7 +61,13 @@ async function readApiJson<T = unknown>(response: Response): Promise<T> {
     const detail = parsed && typeof parsed === "object" && "message" in parsed && typeof (parsed as { message?: unknown }).message === "string"
       ? (parsed as { message: string }).message
       : text.slice(0, 300) || `HTTP ${response.status}`
-    throw new GitHubAccessError(`GitHub API error (${response.status}): ${detail}`, response.status >= 400 && response.status < 500 ? response.status : 502)
+    const { status, headers } = response
+    const message = `GitHub API error (${status}): ${detail}`
+    if (status === 403 && (headers.get("x-ratelimit-remaining") === "0" || headers.has("retry-after") ||
+      /rate limit|abuse detection/i.test(detail))) {
+      throw new GitHubApiRateLimitError(message, status)
+    }
+    throw new GitHubAccessError(message, status >= 400 && status < 500 ? status : 502)
   }
   return parsed as T
 }

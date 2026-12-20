@@ -383,6 +383,29 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       /^Moyai tool error: github.checks_not_found\n.*404.*Not Found/)
   })
 
+  it("distinguishes GitHub primary and secondary rate limits from denied access", async t => {
+    const responses = [
+      { message: "Forbidden", headers: { "x-ratelimit-remaining": "0" } },
+      { message: "Forbidden", headers: { "retry-after": "30" } },
+      { message: "You have exceeded a secondary rate limit.", headers: {} },
+    ]
+    let failure = responses[0]!
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (!path.includes("/check-runs")) return
+      const response = json({ message: failure.message }, 403)
+      for (const [name, value] of Object.entries(failure.headers)) {
+        if (value !== undefined) response.headers.set(name, value)
+      }
+      return response
+    })
+    t.after(() => app.close())
+    for (const response of responses) {
+      failure = response
+      await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository: "Example/repo-1", prNumber: 10 },
+        /^Moyai tool error: github.checks_rate_limited\nGitHub API error \(403\)/)
+    }
+  })
+
   it("keeps PR details and CI results when GitHub cannot return review threads", async t => {
     const { app, run, mcpToken } = await createLiveFixture(path => {
       if (path === "/graphql") return json({ data: { repository: null }, errors: [{ message: "Threads unavailable" }] })
