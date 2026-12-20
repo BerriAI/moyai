@@ -12,6 +12,7 @@ import { createServer } from "../index.js"
 import { PostgresStore } from "../db/store.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { uploadToken } from "../runtime/delegation-access.js"
+import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 
 const env = { MOYAI_AUTH_MODE: "local", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" }
 const config = loadConfig(env)
@@ -20,6 +21,33 @@ function auth(id: string) {
   const token = signSessionToken({ id, name: id, email: `${id}@example.test`, role: "member", teamId: null }, config.sessionSecret)
   return { authorization: `Bearer ${token}` }
 }
+
+test("an upload retry returns its existing session and run after its harness is disabled", async t => {
+  const { app, store, close } = await createServer({ config, sandboxes: new WarmEndpointPoolProvider([]) })
+  t.after(close)
+  const headers = auth(randomUUID())
+  const uploaded = await app.inject({
+    method: "POST", url: "/api/uploads?name=notes.md", payload: Buffer.from("notes"),
+    headers: { ...headers, "content-type": UPLOAD_CONTENT_TYPE },
+  })
+  assert.equal(uploaded.statusCode, 201, uploaded.body)
+  const payload = { operationKey: randomUUID(), harnessId: "codex", prompt: "Read the notes", uploadIds: [uploaded.json().id] }
+  const send = (change: Partial<typeof payload> = {}) => app.inject({
+    method: "POST", url: "/api/sessions", payload: { ...payload, ...change }, headers,
+  })
+  const first = await send()
+  assert.equal(first.statusCode, 201, first.body)
+  const { session, run } = first.json()
+  await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: ["codex"] })
+  const retry = await send()
+  assert.equal(retry.statusCode, 201, retry.body)
+  assert.deepEqual([retry.json().session.id, retry.json().run.id], [session.id, run.id])
+  assert.equal((await send({ prompt: "A different prompt" })).statusCode, 409)
+  const fresh = await send({ operationKey: randomUUID() })
+  assert.equal(fresh.statusCode, 400, fresh.body)
+  assert.match(fresh.json().error, /disabled by an administrator/)
+  assert.equal((await store.listSessions()).length, 1)
+})
 
 for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads drafts, then binds them to the sent turn and its transcript`, async t => {
   const database = process.env.MOYAI_TEST_DATABASE_URL

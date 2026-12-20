@@ -7,6 +7,7 @@ import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
 import { registerAuthRoutes } from "../routes/auth.js"
 import { MemoryStore } from "../db/store.js"
+import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 import { Accounts } from "./accounts.js"
 import { applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, signSessionToken, validateDeploymentAuth } from "./auth.js"
 
@@ -22,6 +23,48 @@ async function proxyApp(config = proxyConfig()) {
 }
 
 describe("verified proxy authentication", () => {
+  it("uses the configured proxy team and the directory role for harness restrictions", async t => {
+    const store = new MemoryStore()
+    const previousConfig = { ...proxyConfig(), checkpointStorage: "local" as const, temporalEnabled: false }
+    const headers = { "x-moyai-auth-secret": proxySecret, "x-moyai-user-email": "reviewer@example.com" }
+    const previous = await createServer({ config: previousConfig, store })
+    let sessionId: string
+    let userId: string
+    try {
+      const created = await previous.app.inject({
+        method: "POST", url: "/api/sessions", headers, payload: { harnessId: "codex" },
+      })
+      assert.equal(created.statusCode, 201, created.body)
+      const session = await store.getSession(created.json().session.id)
+      assert.ok(session)
+      assert.equal(session.teamId, "github-org:example-org")
+      sessionId = session.id
+      userId = session.userId
+      assert.ok(await store.updateUser(userId, { role: "admin" }))
+    } finally {
+      await previous.close()
+    }
+
+    const updated = await createServer({ config: { ...previousConfig, githubOrganization: "new-org" }, store })
+    t.after(() => updated.close())
+    await store.putSetting(DISABLED_HARNESSES_KEY, {
+      roleRules: [{ teamId: "github-org:new-org", role: "admin", disabledHarnessIds: ["codex"] }],
+    })
+    const catalog = await updated.app.inject({ url: "/api/harnesses", headers })
+    assert.equal(catalog.statusCode, 200, catalog.body)
+    assert.ok(!catalog.json().harnesses.some((harness: { id: string }) => harness.id === "codex"))
+    for (const [url, payload] of [
+      ["/api/sessions", { harnessId: "codex" }],
+      [`/api/sessions/${sessionId}/messages`, { content: "continue" }],
+    ] as const) {
+      const rejected = await updated.app.inject({ method: "POST", url, headers, payload })
+      assert.equal(rejected.statusCode, 400, rejected.body)
+      assert.match(rejected.json().error, /disabled for your role on this team/)
+    }
+    assert.equal((await store.getUser(userId))?.teamId, "github-org:example-org")
+    assert.deepEqual(await store.listRuns(sessionId), [])
+  })
+
   it("protects API routes globally while leaving health and auth discovery public", async () => {
     const app = await proxyApp()
     app.route({ method: ["GET", "POST"], url: "/api/catalog-without-local-guard", handler: async () => ({ data: "private" }) })
