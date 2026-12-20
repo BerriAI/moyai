@@ -858,10 +858,11 @@ describe("session scheduling tools", () => {
       event, prompt: "Report the latest result", repository, prNumber, ...extra,
     })
     let allowed = false
+    let state: "open" | "closed" = "open"
     t.mock.method(GitHubAccess.prototype, "isRegisteredGitHubLogin", async (login: string) => login === "alice")
     t.mock.method(GitHubAccess.prototype, "sessionPullRequestDetails", async () => {
       if (!allowed) throw new Error("Forbidden")
-      return { state: "open", headSha, mergeable: true, mergeableState: "clean" }
+      return { state, headSha, mergeable: true, mergeableState: "clean" }
     })
     assert.equal((await watch("pr_comment")).result?.isError, true)
     allowed = true
@@ -897,9 +898,12 @@ describe("session scheduling tools", () => {
     assert.equal((await rows()).filter(r => r.dueAt).length, 3)
     await call("watching", undefined, "cancel_scheduled_task", { id: comments.id })
     await store.updateRun("watching", { status: "completed", finishedAt: new Date().toISOString() })
+    const tickWhenIdle = async () => {
+      for (let i = 0; i < 100 && await store.hasUnfinishedRun(session.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
+      await orchestrator.wakes.tick()
+    }
     await orchestrator.wakes.tick()
-    for (let i = 0; i < 100 && await store.hasUnfinishedRun(session.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
-    await orchestrator.wakes.tick()
+    await tickWhenIdle()
     assert.equal((await store.listRuns(session.id)).filter(r => r.prompt.includes("concluded success")).length, 1)
     assert.deepEqual((await rows()).map(r => [r.id, r.dueAt]), [[check.id, null]])
     const fork = { action: "completed", check_run: { ...completed, name: "lint", pull_requests: [] } }
@@ -912,7 +916,17 @@ describe("session scheduling tools", () => {
     await store.deleteWebhookDelivery("github:fork-check")
     assert.equal((await send("check_run", fork, "fork-check")).json().deduplicated, false)
     assert.equal((await rows())[0].dueAt, null)
-    await send("pull_request", { action: "closed", pull_request: { number: prNumber, head: { sha: headSha } } })
+    // This PR was opened outside Moyai. Its watch owner verifies the close,
+    // so a stale delivery after reopening cannot cancel the watch.
+    const closed = { action: "closed", pull_request: { number: prNumber, head: { sha: headSha } } }
+    const turns = (await store.listRuns(session.id)).length
+    await send("pull_request", closed)
+    await tickWhenIdle()
+    assert.deepEqual((await rows()).map(r => [r.id, r.dueAt]), [[check.id, null]])
+    assert.equal((await store.listRuns(session.id)).length, turns)
+    state = "closed"
+    await send("pull_request", closed)
+    await orchestrator.wakes.tick()
     assert.deepEqual(await rows(), [])
   })
 })
