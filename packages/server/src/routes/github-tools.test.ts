@@ -61,6 +61,8 @@ async function createLiveFixture(
       }])
     }
     if (url.pathname.toLowerCase() === "/repos/example/repo-1/installation" || url.pathname === "/orgs/Example/installation") {
+      const override = respond?.(url.pathname, {}, init)
+      if (override) return override
       return json({
         id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
         permissions: {
@@ -421,6 +423,48 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(result.timedOut, true)
     assert.equal(result.checkRuns[0].id, 901)
     assert.equal(polls, 2)
+  })
+
+  it("reports a request timeout before the PR polling deadline as an error", async t => {
+    let polls = 0
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (!path.endsWith("/check-runs")) return
+      if (++polls === 1) return json({ check_runs: [{ status: "in_progress" }] })
+      throw new DOMException("GitHub request timed out", "TimeoutError")
+    })
+    t.after(() => app.close())
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", {
+      repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds: 60, pollIntervalSeconds: 2,
+    }, /^GitHub request timed out$/)
+    assert.equal(polls, 2)
+  })
+
+  it("returns the pending snapshot when credential lookup stalls during a later poll", async t => {
+    let polls = 0
+    let stalledLookups = 0
+    let lookupFinished = false
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/check-runs") && ++polls === 1) {
+        return json({ check_runs: [{ id: 901, status: "in_progress" }] })
+      }
+      if (path.endsWith("/installation") && polls === 1) {
+        stalledLookups++
+        return sleep(1_500).then(() => {
+          lookupFinished = true
+          throw new Error("GitHub installation lookup stalled")
+        })
+      }
+    })
+    t.after(() => app.close())
+    const result = await callMcpTool(app, run.id, mcpToken, "github_pr_checks", {
+      repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds: 3, pollIntervalSeconds: 2,
+    })
+    assert.equal(result.pending, true)
+    assert.equal(result.timedOut, true)
+    assert.equal(result.checkRuns[0].id, 901)
+    assert.equal(polls, 1)
+    assert.equal(stalledLookups, 2)
+    assert.equal(lookupFinished, false)
   })
 
   describe("GitHub Actions job log downloads", () => {

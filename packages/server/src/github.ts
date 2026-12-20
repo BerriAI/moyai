@@ -411,6 +411,7 @@ export class GitHubAccess {
     const resource = pathname.slice(prefix.length + 1)
     const access = graphql ? options.graphqlMutation ?? "api-read" : apiOperation(method, resource)
     const { token } = await this.repositoryCredential(userId, repository, access)
+    options.signal?.throwIfAborted()
     const headers: Record<string, string> = {
       accept: "application/vnd.github+json",
       "user-agent": "moyai",

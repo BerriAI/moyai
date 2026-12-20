@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises"
+import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { GitHubRepoName } from "@moyai/shared"
 import { z } from "zod"
@@ -104,9 +105,13 @@ async function pollChecks(
   for (;;) {
     const signal = lastSnap ? AbortSignal.timeout(Math.min(30_000, Math.max(1, deadline - Date.now()))) : undefined
     try {
-      lastSnap = await fetchChecksSnapshot(github, userId, repository, ref, signal)
+      const snapshot = fetchChecksSnapshot(github, userId, repository, ref, signal)
+      lastSnap = await (signal ? Promise.race([
+        snapshot,
+        aborted(signal, snapshot).then(() => { throw signal.reason }),
+      ]) : snapshot)
     } catch (error) {
-      if (lastSnap && ((signal?.aborted && Date.now() >= deadline) ||
+      if (lastSnap && Date.now() >= deadline && (signal?.aborted ||
         (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")))) {
         return { ...lastSnap, timedOut: true }
       }
