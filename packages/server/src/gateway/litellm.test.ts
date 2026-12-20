@@ -19,6 +19,26 @@ const catalogAccount = (id: string, revision = "current", teamId = "team") => ({
   revision, user: { id, teamId, name: "User", email: "user@example.test", role: "member" as const },
 })
 
+it("singleflights in-flight policy metadata for different models at the same scope", { timeout: 5000 }, async t => {
+  const gateway = new LiteLLMGateway(config)
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(done => { resolve = done })
+  let begin!: () => void
+  const started = new Promise<void>(done => { begin = done })
+  const fetch = t.mock.method(globalThis, "fetch", () => {
+    begin()
+    return pending
+  })
+  const first = gateway.modelPolicy("first", null)
+  const second = gateway.modelPolicy("second", null)
+  await started
+  resolve(Response.json({ data: [{ model_name: "first", model_info: { max_output_tokens: 1024 } }] }))
+  assert.equal((await first)?.maxOutputTokens, 1024)
+  assert.equal(await second, undefined)
+  assert.equal((await gateway.modelPolicy("first", null))?.maxOutputTokens, 1024)
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
 describe("gateway request identity", () => {
   it("adds deployment tags to the model catalog request without a harness tag", async t => {
     const tags: (string | null)[] = []
