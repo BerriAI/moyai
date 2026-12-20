@@ -2506,7 +2506,10 @@ describe("ACP process reuse", () => {
 
   it("streams a bounded, redacted Claude Code MCP denial as a failed tool result, not an approval", async t => {
     const bridge = new AcpBridge()
-    t.after(() => bridge.close())
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
     const secret = randomUUID()
     const req = request()
     const events: RunnerStreamEvent[] = []
@@ -2524,6 +2527,11 @@ describe("ACP process reuse", () => {
     assert.ok(Buffer.byteLength(output) <= TOOL_ACTIVITY_LIMITS.output)
     assert.ok(!JSON.stringify(events).includes(secret))
     assert.deepEqual(events.flatMap(e => e.type === "tool_result" && e.callId === "denied-pr" && e.details?.output ? [e.details.output] : []), [output])
+    const spans = exporter.getFinishedSpans().filter(span =>
+      span.name === "moyai.runner.tool_call" && span.attributes["moyai.tool.call_id"] === "denied-pr")
+    assert.equal(spans.length, 1)
+    assert.equal(spans[0]?.attributes["moyai.tool.permission.decision_reason_type"], "classifier")
+    assert.equal(spans[0]?.attributes["moyai.tool.permission.non_execution_kind"], "automode-blocked")
   })
 
   it("surfaces a Claude Code non-execution refusal without replacing ordinary command output", async t => {
@@ -2591,6 +2599,10 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output("Permission denied.")),
           _meta: { claudeCode: { nonExecutionKind: "permission-rule",
             toolResponse: { decisionReasonType: secrets[0], decisionReason: output("The rule explanation.") } } } } },
+      ...["automode-unavailable", "automode-parsing-error"].map(nonExecutionKind => ({
+        name: nonExecutionKind, reason: "permission denied", nonExecutionKind, decisionReasonType: undefined,
+        terminal: { content: content(output("Permission denied.")), _meta: { claudeCode: { nonExecutionKind } } },
+      })),
       { name: "unstructured-denial", reason: "permission denied",
         terminal: { content: content(output("Permission denied.")) } },
       { name: "mcp__slack__read_thread", reason: "HTTP 429",
