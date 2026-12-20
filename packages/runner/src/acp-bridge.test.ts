@@ -2582,8 +2582,17 @@ describe("ACP process reuse", () => {
       { name: "mcp__orchestration__create_session", reason: "invalid arguments",
         terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",
+        nonExecutionKind: "automode-blocked", decisionReasonType: "classifier",
         terminal: { content: content(output("The classifier blocked this request.")),
-          _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
+          _meta: { claudeCode: { nonExecutionKind: "automode-blocked",
+            toolResponse: { decisionReasonType: "classifier", decisionReason: output("The classifier explanation.") } } } } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "permission denied",
+        nonExecutionKind: "permission-rule",
+        terminal: { content: content(output("Permission denied.")),
+          _meta: { claudeCode: { nonExecutionKind: "permission-rule",
+            toolResponse: { decisionReasonType: secrets[0], decisionReason: output("The rule explanation.") } } } } },
+      { name: "unstructured-denial", reason: "permission denied",
+        terminal: { content: content(output("Permission denied.")) } },
       { name: "mcp__slack__read_thread", reason: "HTTP 429",
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
       { name: "timeout", reason: "request timed out", progress: output("Deadline exceeded") },
@@ -2608,13 +2617,15 @@ describe("ACP process reuse", () => {
     ]
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, ...outcome }) => outcome)) } })
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, nonExecutionKind, decisionReasonType, ...outcome }) => outcome)) } })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
-    for (const { name, reason } of cases) {
+    for (const { name, reason, nonExecutionKind, decisionReasonType } of cases) {
       const span = spans.find(item => item.attributes["moyai.tool.name"] === name)
       assert.ok(span, name)
+      assert.equal(span.attributes["moyai.tool.permission.non_execution_kind"], nonExecutionKind, name)
+      assert.equal(span.attributes["moyai.tool.permission.decision_reason_type"], decisionReasonType, name)
       if (reason) {
         assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: reason }, name)
         assert.deepEqual(span.events.map(event => [event.name, event.attributes?.["exception.message"]]),

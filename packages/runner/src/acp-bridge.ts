@@ -241,6 +241,22 @@ function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" 
   if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
 }
 
+const CLAUDE_NON_EXECUTION_KINDS = new Set(["automode-blocked", "permission-rule", "user-rejected"])
+const CLAUDE_PERMISSION_REASON_TYPES = new Set([
+  "rule", "mode", "subcommandResults", "permissionPromptTool", "hook", "asyncAgent", "sandboxOverride",
+  "workingDir", "safetyCheck", "classifier", "other",
+])
+
+function claudePermissionSpanAttributes(update: ToolCall | ToolCallUpdate) {
+  const meta = update._meta?.claudeCode
+  const kind = textField(meta, "nonExecutionKind")
+  const reasonType = textField(field(meta, "toolResponse"), "decisionReasonType")
+  return {
+    ...(kind && CLAUDE_NON_EXECUTION_KINDS.has(kind) ? { "moyai.tool.permission.non_execution_kind": kind } : {}),
+    ...(reasonType && CLAUDE_PERMISSION_REASON_TYPES.has(reasonType) ? { "moyai.tool.permission.decision_reason_type": reasonType } : {}),
+  }
+}
+
 function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
   if (update.status !== "failed") return
   const meta = update._meta?.claudeCode
@@ -1810,6 +1826,9 @@ export class AcpBridge {
                 activeTools.delete(callId)
                 if (isError) {
                   const reason = toolCallFailureReason(update, tool, denial)
+                  if (reason === "permission denied" && req.harness.id === "claude-code" && !tool.computer) {
+                    tool.span.setAttributes(claudePermissionSpanAttributes(update))
+                  }
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
                 } else {
