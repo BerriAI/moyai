@@ -1,5 +1,5 @@
 import type { IncomingHttpHeaders } from "node:http"
-import type { FastifyInstance, FastifyRequest } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import {
   context,
   defaultTextMapGetter,
@@ -204,6 +204,12 @@ export interface HttpTelemetryOptions {
   resolveFallbackTraceparent?: (request: FastifyRequest) => string | undefined
 }
 
+const httpErrorDetails = new WeakMap<FastifyReply, string>()
+
+export function setHttpErrorDetail(reply: FastifyReply, detail: string): void {
+  httpErrorDetails.set(reply, detail)
+}
+
 export function registerHttpTelemetry(
   app: FastifyInstance,
   options: HttpTelemetryOptions = {},
@@ -260,8 +266,9 @@ export function registerHttpTelemetry(
     if (span) {
       spans.delete(request)
       span.setAttribute("http.response.status_code", reply.statusCode)
-      if (reply.statusCode >= 500) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${reply.statusCode}` })
+      const detail = httpErrorDetails.get(reply)
+      if (reply.statusCode >= 500 || detail) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: detail ? `HTTP ${reply.statusCode}: ${detail}` : `HTTP ${reply.statusCode}` })
       } else {
         span.setStatus({ code: SpanStatusCode.OK })
       }
