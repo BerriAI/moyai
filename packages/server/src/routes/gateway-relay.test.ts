@@ -1047,6 +1047,13 @@ describe("gateway MCP artifact publish visibility fallback", () => {
   })
 
   it("keeps the original MCP refusal when the private retry fails at HTTP level", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+    })
     const refusal = "Team sharing needs an artifact published with a key that belongs to a team"
     const original = { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: refusal }], isError: true } }
     const calls: unknown[] = []
@@ -1068,6 +1075,11 @@ describe("gateway MCP artifact publish visibility fallback", () => {
     assert.deepEqual(calls, ["team", "private"])
     assert.equal(response.statusCode, 200, response.body)
     assert.deepEqual(response.json(), original)
+    const span = exporter.getFinishedSpans().find(span => span.name === "moyai.gateway.mcp_request")
+    assert.ok(span)
+    assert.equal(span.status.code, SpanStatusCode.ERROR)
+    assert.equal(span.attributes["http.response.status_code"], 200)
+    assert.equal(span.attributes["moyai.gateway.mcp_retry.http_status_code"], 503)
   })
 
   it("forwards the private retry reply when it returns an MCP error or exceeds the inspection buffer", async (t) => {
