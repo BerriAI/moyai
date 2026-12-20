@@ -172,13 +172,8 @@ export const sessionPullRequestsTable = pgTable(
     sessionId: text("session_id").notNull(),
     branch: text("branch").notNull(),
     headSha: text("head_sha").notNull(),
-    greptileCleanSha: text("greptile_clean_sha"),
-    bugbotCleanSha: text("bugbot_clean_sha"),
-    greptileTriggeredSha: text("greptile_triggered_sha"),
-    bugbotTriggeredSha: text("bugbot_triggered_sha"),
-    pendingPrompt: text("pending_prompt"),
-    pendingOperationKey: text("pending_operation_key"),
     status: text("status").notNull().default("open"),
+    closeCheckAt: timestamp("close_check_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.repository, t.prNumber] })],
@@ -208,6 +203,13 @@ export const usersTable = pgTable("users", {
 export const appSettingsTable = pgTable("app_settings", {
   key: text("key").primaryKey(),
   value: jsonb("value").notNull().$type<Record<string, unknown>>(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
+export const sandboxPluginsTable = pgTable("sandbox_plugins", {
+  id: text("id").primaryKey(),
+  plugin: jsonb("plugin").notNull().$type<Record<string, unknown>>(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
@@ -606,6 +608,12 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   value JSONB NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`CREATE TABLE IF NOT EXISTS sandbox_plugins (
+  id TEXT PRIMARY KEY,
+  plugin JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
 `CREATE TABLE IF NOT EXISTS webhook_deliveries (
   delivery_id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
@@ -617,15 +625,12 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   session_id TEXT NOT NULL,
   branch TEXT NOT NULL,
   head_sha TEXT NOT NULL,
-  greptile_clean_sha TEXT,
-  bugbot_clean_sha TEXT,
-  greptile_triggered_sha TEXT,
-  bugbot_triggered_sha TEXT,
-  pending_prompt TEXT,
-  pending_operation_key TEXT,
   status TEXT NOT NULL DEFAULT 'open',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (repository, pr_number)
 )`,
 `CREATE INDEX IF NOT EXISTS session_pull_requests_session ON session_pull_requests (session_id)`,
+`ALTER TABLE session_pull_requests ADD COLUMN IF NOT EXISTS close_check_at TIMESTAMPTZ`,
+`CREATE INDEX IF NOT EXISTS session_pull_requests_close_check ON session_pull_requests (close_check_at, repository, pr_number)
+  WHERE close_check_at IS NOT NULL`,
 ]
