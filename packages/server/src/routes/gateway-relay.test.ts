@@ -815,12 +815,15 @@ describe("gateway-relay SSE stream timing", () => {
 })
 
 describe("gateway MCP artifact publish visibility fallback", () => {
-  async function setupMcpRun(t: TestContext, handler: (body: Record<string, unknown>, headers: Headers) => Response | Promise<Response>) {
+  async function setupMcpRun(t: TestContext, handler: (body: Record<string, unknown>, headers: Headers) => Response | Promise<Response>,
+    perUser = false,
+  ) {
     const server = await createServer({ config })
     t.after(() => server.close())
     const { app, store } = server
     const login = new GatewayLogin(config, store)
-    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    const accountLogin = delegated(login, store)
+    const gateway = new LiteLLMGateway(config, accountLogin)
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/mcp`) {
@@ -833,14 +836,54 @@ describe("gateway MCP artifact publish visibility fallback", () => {
     const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+    const sandboxId = "mcp-artifact-sandbox"
+    await store.updateSession(session.id, { sandboxId })
     const run = await store.createRun({
       id: "mcp-artifact-run", sessionId: session.id, operationKey: "mcp-artifact", status: "running", prompt: "publish",
-      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
-    return { app, mcpToken: access.gatewayMcpToken! }
+    const directToken = access.gatewayMcpToken!
+    const mcpToken = perUser
+      ? accountLogin.seal("run-mcp", { ...accountLogin.open<object>("run-mcp", directToken), perUser }) : directToken
+    return { app, mcpToken, store, session }
   }
+
+  it("uses the same personal gateway grant on fallback and records the published artifact", async t => {
+    const artifactId = "5ba5ab14-0c69-4fb2-83eb-d41ae0eb17a1"
+    const calls: string[] = []
+    t.mock.method(AccountLogin.prototype, "connectorRequest", async (_userId: string, path: string, init: RequestInit) => {
+      assert.equal(path, "/mcp")
+      const { id, params } = JSON.parse(String(init.body))
+      calls.push(params.arguments.visibility)
+      const isError = params.arguments.visibility !== "private"
+      const text = isError
+        ? "Team sharing needs an artifact published with a key that belongs to a team"
+        : JSON.stringify({ artifact_id: artifactId, url: `${issuer}/ui/artifact?id=${artifactId}`, visibility: "private" })
+      return Response.json({ jsonrpc: "2.0", id, result: { isError, content: [{ type: "text", text }] } })
+    })
+    const { app, mcpToken, store, session } = await setupMcpRun(t, () => {
+      throw new Error("Publish should use the personal gateway grant")
+    }, true)
+    const response = await app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${mcpToken}` },
+      payload: {
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "litellm_publish_artifact",
+          arguments: { format: "markdown", title: "Report", content: "# Report", visibility: "team" } },
+      },
+    })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.deepEqual(calls, ["team", "private"])
+    const { result } = response.json()
+    assert.equal(result.isError, false)
+    assert.equal(JSON.parse(result.content[0].text).url, `${publicUrl}/artifacts/${artifactId}`)
+    assert.match(result.content[1].text, /visibility "private"/)
+    assert.equal((await store.listEvents(session.id)).filter(event => event.kind === "gateway_artifact").length, 1)
+  })
 
   it("falls back to private visibility when litellm_publish_artifact refuses org or team sharing", async (t) => {
     const calls: Array<{ body: Record<string, unknown>; sessionId: string | null }> = []
