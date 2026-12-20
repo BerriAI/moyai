@@ -84,11 +84,12 @@ with tempfile.TemporaryDirectory(dir="/workspace") as workspace, tempfile.Tempor
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { access, writeFile } from "node:fs/promises"
+import { access, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { pathToFileURL } from "node:url"
 import { resetAgent } from "/app/packages/runner/dist/agent-isolation.js"
-import { createWorkspaceBundle, extractWorkspaceBundle, restoreNativeState } from "/app/packages/runner/dist/workspace.js"
+import { createWorkspaceBundle, extractWorkspaceBundle, extractWorkspaceStream, restoreNativeState, streamBundle } from "/app/packages/runner/dist/workspace.js"
 const workspace = process.argv[1]
 const exec = promisify(execFile)
 const agent = (command, ...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", command, ...args])
@@ -103,6 +104,7 @@ await agent("/usr/bin/test", "-f", sessionFile)
 await createWorkspaceBundle(workspace, [".codex"], async bundle => {
   const { stdout } = await exec("tar", ["-tzf", bundle.path])
   assert.doesNotMatch(stdout, /conversation.jsonl|auth.json/)
+  assert.equal(stdout.split("\\n")[0], ".moyai-private-native-state-v1")
   await resetAgent()
   assert.equal(await restoreNativeState(bundle, bob), false)
   await assert.rejects(agent("/usr/bin/test", "-e", sessionFile))
@@ -112,6 +114,15 @@ await createWorkspaceBundle(workspace, [".codex"], async bundle => {
   const restored = process.argv[2]
   await extractWorkspaceBundle(restored, bundle, true)
   await access(join(restored, "shared.txt"))
+  await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
+  await rm(join(restored, "shared.txt"))
+  await resetAgent()
+  const result = await streamBundle(pathToFileURL(bundle.path).href, new Set(), body => extractWorkspaceStream(restored, body, alice))
+  assert.equal(result.nativeRestored, true)
+  assert.equal(result.bytes, bundle.bytes)
+  await access(join(restored, "shared.txt"))
+  await agent("/usr/bin/test", "-f", sessionFile)
+  await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
   await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
 }, undefined, alice)
 await resetAgent()
