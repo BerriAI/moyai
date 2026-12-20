@@ -16,7 +16,9 @@ import type { SlackThreadEvents } from "./thread.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
   & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses">>
-export type SlackModelCatalog = LiteLLMGateway["listModels"]
+export type SlackModelCatalog = (
+  userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean },
+) => ReturnType<LiteLLMGateway["listModels"]>
 
 export const slackCommandHelp = [
   "Commands for this thread (send them bare, like `!model`, or tagged, like `@Moyai !model`):",

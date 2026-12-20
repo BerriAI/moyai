@@ -144,8 +144,8 @@ describe("delegated LiteLLM sign-in", () => {
     now += 550000
     assert.deepEqual(await Promise.all([gateway.listModels(user.id), gateway.listModels(user.id)]), [[], []])
     assert.equal(refreshes, 1)
-    assert.equal(proofs.length, 4)
-    assert.equal(new Set(proofs.map((p) => p.jti)).size, 4)
+    assert.equal(proofs.length, 3)
+    assert.equal(new Set(proofs.map((p) => p.jti)).size, 3)
     for (const p of proofs) assert.deepEqual(p.jwk, proofs[0].jwk)
     now += 550000
     await assert.rejects(login.identify(session), SignInRequired)

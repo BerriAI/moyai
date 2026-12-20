@@ -247,7 +247,7 @@ export class WorkspaceMessages {
     private readonly sessions: WorkspaceSessions,
     private readonly login?: SenderLogin,
     private readonly isActive?: (directoryId: string) => Promise<boolean>,
-    private readonly listModels?: (userId: string, revision?: string) => Promise<readonly { id: string }[]>,
+    private readonly listModels?: (userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean }) => Promise<readonly { id: string }[]>,
   ) {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
@@ -957,7 +957,7 @@ export class WorkspaceMessages {
         // The model this person last picked on the web or in Slack, while their gateway still offers it.
         const person = owner.account.directoryId ?? userId
         const picked = await preferredModel(this.store, person)
-        const offered = picked && await this.listModels?.(userId, revision).catch(() => [])
+        const offered = picked && await this.listModels?.(userId, revision, { includeAutoRouterLabels: false }).catch(() => [])
         if (picked && (!offered || offered.some(model => model.id === picked))) defaults.modelId = picked
         const selection = await route.openingSettings?.(defaults.modelId)
         if (route.openingSettings) {
