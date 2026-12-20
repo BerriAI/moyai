@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { GitHubRepoName } from "@moyai/shared"
+import { classifiedMcpFailure, GitHubRepoName, type McpToolErrorClass } from "@moyai/shared"
 import { z } from "zod"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
 
@@ -26,11 +26,21 @@ function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }] }
 }
 
-function fail(error: unknown) {
-  const message = error instanceof GitHubAccessError
-    ? error.message
-    : error instanceof Error ? error.message : "GitHub request failed."
-  return { isError: true, content: [{ type: "text" as const, text: message }] }
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : "GitHub request failed."
+}
+
+const prChecksTool = "moyai: github_pr_checks"
+function prChecksError(error: unknown): McpToolErrorClass<typeof prChecksTool> {
+  const status = error instanceof GitHubAccessError ? error.statusCode : undefined
+  switch (status) {
+    case 401:
+    case 403: return "github.checks_access_denied"
+    case 404: return "github.checks_not_found"
+    case 429: return "github.checks_rate_limited"
+    default: return status !== undefined && status >= 400 && status < 500
+      ? "github.checks_request_rejected" : "github.checks_unavailable"
+  }
 }
 
 async function readApiJson<T = unknown>(response: Response): Promise<T> {
@@ -158,15 +168,19 @@ async function requireReviewThread(
 
 export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
-  const wrap = <T>(fn: (input: T) => Promise<unknown>) => async (input: T) => {
+  const wrap = <T>(fn: (input: T) => Promise<unknown>, tool?: typeof prChecksTool) => async (input: T) => {
     try {
       if (input && typeof input === "object" && "repository" in input &&
           (typeof input.repository !== "string" || !allowed.has(input.repository.toLowerCase()))) {
-        throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403)
+        const message = "This repository is outside the run's GitHub grant."
+        if (tool) return classifiedMcpFailure(tool, "github.checks_repo_outside_grant", message)
+        throw new GitHubAccessError(message, 403)
       }
       return ok(await fn(input))
     } catch (error) {
-      return fail(error)
+      const message = errorMessage(error)
+      return tool ? classifiedMcpFailure(tool, prChecksError(error), message)
+        : { isError: true, content: [{ type: "text" as const, text: message }] }
     }
   }
 
@@ -752,7 +766,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<{ head: { sha: string } }>(prRes)
     return pollChecks(github, userId, repository, pr.head.sha, wait, timeoutSeconds, pollIntervalSeconds)
-  }))
+  }, prChecksTool))
 
   server.registerTool("github_commit_checks", {
     description: "Get CI check runs and commit statuses for a commit SHA or branch ref, with optional server-side polling.",

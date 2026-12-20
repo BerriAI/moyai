@@ -15,7 +15,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, readMcpToolErrorClass, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -333,6 +333,21 @@ function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
     if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return "network error"
   }
   return "tool call failed"
+}
+
+function classifiedMcpError(update: ToolCall | ToolCallUpdate, name: string) {
+  const raw = update.rawOutput
+  const direct = readMcpToolErrorClass(name, raw)
+  if (direct) return direct
+  for (const blocks of [update.content, raw, field(raw, "content"), field(field(raw, "result"), "content")]) {
+    if (!Array.isArray(blocks)) continue
+    for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+      const value = field(block, "type") === "content" ? field(block, "content") : block
+      if (field(value, "type") !== "text") continue
+      const errorClass = readMcpToolErrorClass(name, field(value, "text"))
+      if (errorClass) return errorClass
+    }
+  }
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -1880,7 +1895,9 @@ export class AcpBridge {
                 activeTools.delete(callId)
                 let deferSpanEnd = false
                 if (isError) {
-                  const reason = toolCallFailureReason(update, tool, denial)
+                  const errorClass = !denial ? classifiedMcpError(update, tool.name) : undefined
+                  if (errorClass) tool.span.setAttribute("moyai.tool.error.type", errorClass)
+                  const reason = errorClass ?? toolCallFailureReason(update, tool, denial)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
                   if (reason === "permission denied" && req.harness.id === "claude-code" && !tool.computer) {

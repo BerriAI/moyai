@@ -133,10 +133,15 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
     requestId: (calls.at(-1) as { requestId: number }).requestId })
   assert.ok(JSON.stringify([result, download]).length < 1024)
   assert.doesNotMatch(JSON.stringify([result, download]), /example-turn|https?:/)
+  const missingUpload = await call("send_file", { path: "missing-report.png" })
+  assert.equal(missingUpload.isError, true)
+  assert.match((missingUpload.content as { text: string }[])[0].text,
+    /^Moyai tool error: slack.file_unreadable\nChoose a regular, non-secret workspace file/)
   status = 424
   const denied = await send()
   assert.equal(denied.isError, true)
   assert.match(JSON.stringify(denied), /files:write/)
+  assert.match((denied.content as { text: string }[])[0].text, /^Moyai tool error: slack.file_missing_scope\n/)
   assert.doesNotMatch(JSON.stringify(denied), /private details/)
   status = 504
   uploadError = "transfer_timeout"
