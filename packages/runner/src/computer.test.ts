@@ -31,6 +31,23 @@ const req = RunnerTurnRequestSchema.parse({
   attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "session", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
 })
 
+it("fails immediately with a safe error if Xvfb exits before readiness", { timeout: 3000 }, async t => {
+  const bin = await mkdtemp(join(tmpdir(), "xvfb-exit-"))
+  const savedPath = process.env.PATH
+  t.after(async () => {
+    process.env.PATH = savedPath
+    await rm(bin, { recursive: true, force: true })
+  })
+  await Promise.all(Object.entries({
+    xauth: "read -r line",
+    Xvfb: "echo private-process-output >&2; exit 42",
+    xdpyinfo: "exec /bin/sleep 10",
+    "dbus-daemon": "exit 0",
+  }).map(([name, body]) => writeFile(join(bin, name), "#!/bin/sh\n" + body + "\n", { mode: 0o700 })))
+  process.env.PATH = bin
+  await assert.rejects(Display.start(), { message: "Xvfb exited before the display was ready (exit code 42)." })
+})
+
 it("allows MCP discovery only inside the current turn and never starts a desktop for discovery", async t => {
   const app = Fastify()
   const computer = registerComputer(app)
@@ -160,6 +177,94 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   assert.deepEqual(retried.result, snapshot.result)
   assert.equal(snapshots, 3)
   assert.deepEqual(retried.browser.status, { code: SpanStatusCode.OK })
+
+  t.mock.method(Capture.prototype, "screenshot", async () => { throw new Error(value) })
+  exporter.reset()
+  assert.equal((await client.callTool({ name: "capture", arguments: { action: "inspect" } })).isError, true)
+  const capture = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.computer.capture")
+  assert.ok(capture)
+  assert.deepEqual(capture.attributes, {
+    "moyai.tool.name": "capture", "moyai.tool.action": "inspect", "moyai.tool.outcome": "failed",
+    "moyai.tool.error.type": "Error",
+  })
+  assert.deepEqual(capture.status, { code: SpanStatusCode.ERROR })
+  assert.deepEqual(capture.events, [])
+})
+
+it("clears an expired or MCP-cancelled handoff and allows a browser snapshot", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  const computer = new Computer()
+  const turn = new AbortController()
+  const server = computerMcp(computer, turn.signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => {
+    await client.close()
+    await server.close()
+    await computer.close()
+    await provider.shutdown()
+    trace.disable()
+    context.disable()
+  })
+  const page = {
+    context: () => ({ pages: () => [page] }),
+    frames: () => [],
+    title: async () => "Demo",
+    ariaSnapshot: async () => "- heading Demo",
+  }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+  const reason = randomUUID()
+  const handoff = (signal?: AbortSignal) => client.callTool({
+    name: "request_handoff", arguments: { reason, signIn: true },
+  }, undefined, { signal, timeout: 300_000 })
+  const snapshot = async () => {
+    const result = await client.callTool({ name: "browser", arguments: { action: "snapshot" } })
+    assert.deepEqual(result, { content: [{ type: "text", text: "Tabs: 1* Demo\n- heading Demo" }] })
+  }
+
+  const previous = process.env.MOYAI_HANDOFF_TIMEOUT_MS
+  delete process.env.MOYAI_HANDOFF_TIMEOUT_MS
+  t.after(() => {
+    if (previous === undefined) delete process.env.MOYAI_HANDOFF_TIMEOUT_MS
+    else process.env.MOYAI_HANDOFF_TIMEOUT_MS = previous
+  })
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const endPause = t.mock.method(Capture.prototype, "endPause", async () => { throw new Error(reason) })
+  const expired = handoff()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const request = (await computer.state()).request
+  assert.ok(request)
+  t.mock.timers.tick(239_999)
+  assert.deepEqual((await computer.state()).request, request)
+  t.mock.timers.tick(1)
+  assert.deepEqual(await expired, {
+    content: [{ type: "text", text: "The handoff timed out. Desktop control returned. Inspect the screen before acting." }],
+  })
+  assert.equal((await computer.state()).request, null)
+  assert.deepEqual(endPause.mock.calls.map(call => call.arguments), [["stop"]])
+  assert.equal((await client.callTool({ name: "browser", arguments: { action: "press" } })).isError, true)
+  await snapshot()
+
+  const controller = new AbortController()
+  const interrupted = handoff(controller.signal)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.ok((await computer.state()).request)
+  controller.abort(new Error("Test MCP cancellation"))
+  await assert.rejects(interrupted, /Test MCP cancellation/)
+  assert.equal(turn.signal.aborted, false)
+  await snapshot()
+  assert.equal((await computer.state()).request, null)
+  assert.deepEqual(endPause.mock.calls.map(call => call.arguments), [["stop"], ["stop"]])
+
+  const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.computer.handoff")
+  assert.deepEqual(spans.map(span => span.attributes), ["timed_out", "cancelled"].map(outcome => ({
+    "moyai.tool.name": "request_handoff", "moyai.tool.action": "request_handoff", "moyai.tool.outcome": outcome,
+  })))
+  assert.ok(spans.every(span => span.status.code === SpanStatusCode.OK && !span.events.length))
 })
 
 it("bounds a stalled browser call without running a late fill or releasing desktop control early", async t => {
