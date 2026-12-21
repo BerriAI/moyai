@@ -122,7 +122,12 @@ function App({ account, onAccountChange }: {
     : undefined
   const pendingSkillRef = React.useRef(pendingSkill)
   pendingSkillRef.current = pendingSkill
+  // Counts navigation intents the moment they're requested — the rendered
+  // route in routeRef lags until React commits. Replace navigations are
+  // transient updates (search edits, canonical fixes), not the person moving.
+  const navigationEpoch = React.useRef(0)
   const navigate = React.useCallback((next: AppRoute, options?: { replace?: boolean; pendingSkill?: SkillRef; approvalId?: string }) => {
+    if (!options?.replace) navigationEpoch.current++
     setApprovalTarget(next.tab === "sessions" && options?.approvalId
       ? { sessionId: next.sessionId, id: options.approvalId } : undefined)
     if (next.tab === "sessions") {
@@ -297,6 +302,63 @@ function App({ account, onAccountChange }: {
 
   const selectSession = (id: string | null) => {
     navigateSession(id)
+  }
+
+  // The bots rail icon lands in a bot chat; its sidebar covers navigation, and
+  // the catalog stays behind the explicit "All Bots" links for management.
+  const openingBots = React.useRef(false)
+  const [botsOpenError, setBotsOpenError] = React.useState("")
+  // The notice explains the landing that just happened; leaving the catalog
+  // retires it so history or a direct URL doesn't resurface it.
+  React.useEffect(() => {
+    if (activeTab !== "bots") setBotsOpenError("")
+  }, [activeTab])
+  const openBots = async () => {
+    setMobileOpen(false)
+    const selected = sessions.find(s => s.id === activeSessionIdRef.current)
+    if (routeRef.current.tab === "sessions" && selected?.botId && selected.isBotChat) {
+      setSessionsCollapsed(false)
+      return
+    }
+    const recent = sessions
+      .filter(s => s.isBotChat && s.botId && s.status !== "archived")
+      .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))[0]
+    if (recent) {
+      setSessionsCollapsed(false)
+      navigateSession(recent.id)
+      return
+    }
+    if (openingBots.current) return
+    setBotsOpenError("")
+    // Until the session list has loaded, an existing chat may just not be
+    // visible yet; the catalog avoids starting a chat nobody asked for.
+    if (!foldersLoaded) return navigate(defaultRoute("bots"))
+    openingBots.current = true
+    // The person moved on while a request was pending when any navigation was
+    // requested since the click (the epoch counts them synchronously), or the
+    // rendered page changed another way, such as browser history.
+    const routeKey = (r: AppRoute) => r.tab === "sessions" ? `sessions:${r.sessionId ?? ""}` : r.tab
+    const origin = routeKey(routeRef.current)
+    const epoch = navigationEpoch.current
+    const moved = () => navigationEpoch.current !== epoch || routeKey(routeRef.current) !== origin
+    try {
+      const { bots } = await api.listBots()
+      if (moved()) return
+      const bot = bots.find(b => b.enabled)
+      if (bot) {
+        const { session } = await api.openBotChat(bot.id)
+        if (moved()) return
+        setSessionsCollapsed(false)
+        navigateSession(session.id)
+        void refreshSessions().catch(() => {})
+        return
+      }
+    } catch (error) {
+      if (moved()) return
+      setBotsOpenError(errorMessage(error))
+    }
+    finally { openingBots.current = false }
+    navigate(defaultRoute("bots"))
   }
 
   function openSettings(section: SettingsSection) {
@@ -776,6 +838,7 @@ function App({ account, onAccountChange }: {
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
+        onOpenBots={() => void openBots()}
         folders={folders}
         onOrganized={() => refreshSessions().catch(() => {})}
         sessions={sessions}
@@ -992,6 +1055,7 @@ function App({ account, onAccountChange }: {
           <BotsPanel
             accountId={accountId}
             toolsEnabled={account?.skillsEnabled}
+            openError={botsOpenError}
             search={route.q}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onOpenSession={(id) => {

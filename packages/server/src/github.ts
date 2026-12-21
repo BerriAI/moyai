@@ -27,6 +27,16 @@ class GitHubPageHttpError extends GitHubAccessError {
   constructor(message: string, readonly httpStatus: number) { super(message) }
 }
 
+function jobLogErrorDetail(error: unknown, downloadUrl?: URL): string {
+  if (!(error instanceof Error)) return "Unknown error"
+  const detail = `${error.name}: ${error.message}`.replace(/https?:\/\/[^\s"'<>]+/gi, "[redacted URL]")
+  if (downloadUrl) {
+    const sensitive = [downloadUrl.pathname.slice(1), downloadUrl.search.slice(1), downloadUrl.hash.slice(1), ...downloadUrl.searchParams.values()]
+    if (sensitive.some(part => part && detail.includes(part))) return "Error details contained a download URL"
+  }
+  return detail
+}
+
 const UserRepoSchema = z.object({
   id: z.number().int().positive(),
   name: z.string().regex(/^[a-zA-Z0-9_.-]+$/),
@@ -392,7 +402,7 @@ export class GitHubAccess {
   async apiRequest(
     userId: string | undefined,
     path: string,
-    options: { repository: string; method?: string; graphqlMutation?: GraphqlWrite; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal },
+    options: { repository: string; method?: string; graphqlMutation?: GraphqlWrite; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal; redirect?: RequestInit["redirect"] },
   ): Promise<Response> {
     const { repository, method = "GET" } = options
     const pathname = path.split("?")[0]!
@@ -412,6 +422,7 @@ export class GitHubAccess {
     const resource = pathname.slice(prefix.length + 1)
     const access = graphql ? options.graphqlMutation ?? "api-read" : apiOperation(method, resource)
     const { token } = await this.repositoryCredential(userId, repository, access)
+    options.signal?.throwIfAborted()
     const headers: Record<string, string> = {
       accept: "application/vnd.github+json",
       "user-agent": "moyai",
@@ -425,11 +436,39 @@ export class GitHubAccess {
     return this.fetcher(`https://api.github.com${path}`, {
       method,
       // Only the GitHub job log download uses a redirect. Never follow repository moves.
-      redirect: method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(resource) ? "follow" : "error",
+      redirect: options.redirect ?? (method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(resource) ? "follow" : "error"),
       headers,
       body: options.body ?? undefined,
       signal: options.signal ?? AbortSignal.timeout(30_000),
     })
+  }
+
+  async fetchJobLogs(userId: string | undefined, repository: string, jobId: number): Promise<string | Response> {
+    let response: Response
+    try {
+      response = await this.apiRequest(userId, `/repos/${repository}/actions/jobs/${jobId}/logs`, { repository, redirect: "manual" })
+      if (response.ok) return await response.text()
+    } catch (error) {
+      if (error instanceof GitHubAccessError) throw error
+      throw new GitHubAccessError(`GitHub API request failed: ${jobLogErrorDetail(error)}`, 502)
+    }
+    if (response.status < 300 || response.status >= 400) return response
+
+    const location = response.headers.get("location")
+    const url = location ? URL.parse(location) : null
+    if (!url || url.protocol !== "https:" || url.username || url.password) {
+      throw new GitHubAccessError("GitHub API returned an invalid job log download URL.", 502)
+    }
+
+    const failure = `GitHub job log download failed on ${url.host}`
+    let download: Response
+    try {
+      download = await this.fetcher(url.toString(), { method: "GET", redirect: "error", signal: AbortSignal.timeout(30_000) })
+      if (download.ok) return await download.text()
+    } catch (error) {
+      throw new GitHubAccessError(`${failure}: ${jobLogErrorDetail(error, url)}`, 502)
+    }
+    throw new GitHubAccessError(`${failure}: HTTP ${download.status}`, 502)
   }
 
   async graphql<T = unknown>(
