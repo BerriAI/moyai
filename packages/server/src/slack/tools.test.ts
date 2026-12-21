@@ -23,7 +23,7 @@ import { SecretBox, WorkspaceError, type SenderLogin } from "../workspace/messag
 import { SlackTools } from "./access.js"
 import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
-import { threadMessage } from "./thread.js"
+import { slackThreadContext, threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
 import { deliverSlackReply, SlackWorkspace } from "./workspace.js"
 
@@ -434,6 +434,26 @@ test("a shared message keeps its permalink and quoted text as a share ref", () =
   const bare = threadMessage({ ts: "1.3", attachments: [attachments[0]] }, "U1")
   assert.equal(bare?.text, "")
   assert.equal(bare?.shares?.length, 1)
+})
+
+test("Slack history trims large forwards per message and keeps the surrounding conversation", async () => {
+  const attachments = Array.from({ length: 5 }, (_, n) => ({
+    from_url: `https://example.com/${n}/${"x".repeat(365)}`, text: "q".repeat(500),
+  }))
+  const forwards = ["11", "12", "13"].map(ts => ({ ts, user: "U1", text: "forward", attachments }))
+  const messages = [{ ts: "10", user: "U1", text: "before" }, ...forwards, { ts: "14", user: "U1", text: "after" }]
+  const client = new WebClient(undefined, { fetch: async () => Response.json({ ok: true, messages }) })
+  const history = await slackThreadContext(client, "C1", "10", "15", "U1")
+  assert.ok(history)
+  assert.match(history, /Partial history · earliest visible timestamp 10/)
+  assert.ok(history.includes('"before"') && history.includes('"after"'))
+  for (const forward of forwards) {
+    const line = history.split("\n").find(line => line.startsWith(`> [${forward.ts}]`))
+    assert.ok(line)
+    assert.ok(line.length <= 2_000)
+    assert.ok(line.includes(attachments[0].from_url) && line.includes(attachments[1].from_url))
+    assert.ok(!line.includes(attachments[2].from_url))
+  }
 })
 
 test("older runners replay only the opening and result after a worker restart", async t => {

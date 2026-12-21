@@ -242,6 +242,10 @@ export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | 
   }
 }
 
+export function stripBotMention(text: string, botUserId: string): string {
+  return text.replace(/<@([A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id) => id === botUserId ? "" : tag).trim()
+}
+
 export function slackVisibleText(text: string, botUserId?: string, users?: Record<string, string>) {
   return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Moyai") : text)
     .replace(/<https?:\/\/[^<>|]+\|([^<>]+)>/g, "$1")

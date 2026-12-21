@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
+import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { slackClient } from "./client.js"
 import { definitelyRejected, digestOf, type Receipt } from "./delivery.js"
@@ -267,10 +267,6 @@ export async function respondToInteraction(responseUrl: string, text: string, re
     signal: AbortSignal.timeout(10_000),
   })
   if (!response.ok) throw new Error(`Slack interaction response failed (${response.status})`)
-}
-
-function stripBotMention(text: string, botUserId: string): string {
-  return text.replace(/<@([A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id) => id === botUserId ? "" : tag).trim()
 }
 
 async function setSlackThreadStatus(botToken: string, channel: string, threadTs: string, status: string) {
