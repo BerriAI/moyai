@@ -10,6 +10,8 @@ import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 const link = z.object({
   code: z.string().trim().max(256).regex(/^[^\s.]+\.[0-9a-f]{32}$/i),
   allowTools: z.boolean(),
+  /** Channel and group requests. Defaults to `allowTools`, matching Slack's single checkbox. */
+  allowChannelTools: z.boolean().optional(),
 }).strict()
 const isJsonObject = (body: string) => {
   try {
@@ -64,7 +66,8 @@ export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig,
         const parsed = link.safeParse(request.body)
         if (!parsed.success) throw new WorkspaceError(`Paste the private code from your ${displayName} chat with Moyai.`)
         const { allowOrganization } = await surface.messages.link(
-          installation, parsed.data.code, getRequestUser(request, config)!, parsed.data.allowTools)
+          installation, parsed.data.code, getRequestUser(request, config)!, parsed.data.allowTools,
+          parsed.data.allowChannelTools ?? parsed.data.allowTools)
         return { ok: true, allowOrganization }
       })
       routes.post(`/api/integrations/${id}/sign-in`, { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {

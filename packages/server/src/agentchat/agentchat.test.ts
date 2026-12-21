@@ -179,7 +179,12 @@ test("a surface that fills in the hooks gets the shared webhook, linking and rep
   const code = /`([^`]+)`/.exec(echo.sent[0].reply.text)![1]
   assert.deepEqual((await app.inject({ method: "GET", url: "/api/integrations/echo" })).json(), { available: true, linked: false })
   assert.equal((await app.inject({ method: "POST", url: "/api/integrations/echo/link", payload: { code: "bad", allowTools: false } })).statusCode, 400)
+  // One tools choice covers DMs and channels unless the client sends both, as Slack's web link does.
+  const link = echo.messages.link.bind(echo.messages)
+  const choices: unknown[][] = []
+  echo.messages.link = (async (...args: Parameters<typeof link>) => { choices.push(args.slice(3)); return link(...args) }) as typeof link
   const linked = await app.inject({ method: "POST", url: "/api/integrations/echo/link", payload: { code, allowTools: false } })
+  assert.deepEqual(choices, [[false, false]])
   assert.equal(linked.statusCode, 200, linked.body)
   assert.deepEqual((await app.inject({ method: "GET", url: "/api/integrations/echo" })).json(), { available: true, linked: true })
 
@@ -297,11 +302,20 @@ test("the shared loop retries a rejected final answer within its claim", async (
   echo.reject = 2
   await notify("failed")
   assert.equal(echo.sent.length, 1)
+  // A transient failure checking the owner's link is retried, not treated as an unlink.
+  let checks = 0
+  echo.messages.linkedSender = async () => {
+    if (checks++ === 0) throw new Error("gateway renewal failed")
+    return { linkId: "link-1" } as never
+  }
+  await notify("timeout")
+  assert.equal(echo.sent.length, 2)
+  echo.linkedOwner()
   // It gives up after the configured retries, and leaves the claim released rather than unconfirmed.
   echo.reject = 3
   await assert.rejects(notify("interrupted"), /rejected/)
   await notify("interrupted")
-  assert.equal(echo.sent.length, 2)
+  assert.equal(echo.sent.length, 3)
   await echo.close()
 })
 
