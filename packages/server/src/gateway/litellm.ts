@@ -4,8 +4,8 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel } from "@moyai/shared"
-import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
+import { isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
+import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
@@ -15,6 +15,7 @@ import type { AppConfig } from "../config.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
 import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
+import type { GatewayAppOptions } from "./app-options.js"
 
 export interface ModelEntry {
   id: string
@@ -26,6 +27,8 @@ export interface ModelEntry {
 
 interface ModelCapabilities extends ModelPolicy {
   chat: boolean | undefined
+  /** Effort levels the model accepts, in ascending order. Absent when unknown or unsupported. */
+  supportedEfforts?: ReasoningEffort[]
 }
 
 export const McpAuthStatusSchema = z.object({
@@ -57,6 +60,34 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
+/**
+ * Effort levels a deployment accepts, from LiteLLM's declared
+ * `reasoning_effort_levels` when present, else from its capability flags.
+ * Adaptive-thinking models take effort through output_config.
+ */
+function deploymentEfforts(info: Record<string, unknown>, reasoning: unknown, adaptive: unknown): ReasoningEffort[] | undefined {
+  const declared = info.reasoning_effort_levels
+  if (Array.isArray(declared)) {
+    const levels = REASONING_EFFORTS.filter(effort => declared.includes(effort))
+    return levels.length ? levels : undefined
+  }
+  if (reasoning !== true && adaptive !== true) return undefined
+  const levels = new Set<ReasoningEffort>(["low", "medium", "high"])
+  if (info.supports_minimal_reasoning_effort === true) levels.add("minimal")
+  if (info.supports_xhigh_reasoning_effort === true) levels.add("xhigh")
+  if (info.supports_max_reasoning_effort === true || adaptive === true) levels.add("max")
+  return REASONING_EFFORTS.filter(effort => levels.has(effort))
+}
+
+/** Levels every deployment of a model group accepts, so a pick cannot fail on one of them. */
+function sharedEfforts(entries: ModelCapabilities[]): ReasoningEffort[] | undefined {
+  if (!entries.length || !entries.every(entry => entry.supportedEfforts?.length)) return undefined
+  const shared = entries.map(entry => new Set(entry.supportedEfforts))
+    .reduce((left, right) => new Set([...left].filter(effort => right.has(effort))))
+  const levels = REASONING_EFFORTS.filter(effort => shared.has(effort))
+  return levels.length ? levels : undefined
+}
+
 function modelCapabilities(body: unknown) {
   const rows = record(body).data
   const deployments = new Map<string, ModelCapabilities[]>()
@@ -76,6 +107,7 @@ function modelCapabilities(body: unknown) {
       reasoningEffort: reasoning === true ? "medium" : undefined,
       ...(adaptive === true && { adaptiveThinking: true }),
       maxOutputTokens: typeof max === "number" && Number.isSafeInteger(max) && max > 0 ? max : undefined,
+      supportedEfforts: deploymentEfforts(record(model_info), reasoning, adaptive),
     }
     const existing = deployments.get(id)
     if (existing) existing.push(entry)
@@ -87,9 +119,11 @@ function modelCapabilities(body: unknown) {
     const limits = eligible.flatMap(entry => entry.maxOutputTokens ?? [])
     models.set(id, {
       chat: eligible.some(entry => entry.chat) ? true : eligible.length ? undefined : false,
-      reasoningEffort: eligible.length && eligible.every(entry => entry.reasoningEffort) ? "medium" : undefined,
+      reasoningEffort: eligible.length && eligible.every(entry => entry.reasoningEffort && entry.supportedEfforts?.includes("medium"))
+        ? "medium" : undefined,
       ...(eligible.length > 0 && eligible.every(entry => entry.adaptiveThinking) && { adaptiveThinking: true }),
       maxOutputTokens: limits.length ? Math.min(...limits) : undefined,
+      supportedEfforts: sharedEfforts(eligible),
     })
   }
   return models
@@ -136,10 +170,13 @@ function userConnectionState(rec: Record<string, unknown>, id: string, connected
 // display names, these selectors do not match ordinary aliases such as "Lens".
 const nativeServerIds = ["a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c", "5ff0a778-1048-57e6-94bc-2ae2e0f2979d"]
 
-function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
-  if (!model || model.chat === false || (!model.maxOutputTokens && !model.reasoningEffort)) return
-  const { chat: _, ...policy } = model
-  return policy
+function policyFor(model?: ModelCapabilities, effort?: ReasoningEffort | null): ModelPolicy | undefined {
+  if (!model || model.chat === false) return
+  const { chat: _, supportedEfforts, ...policy } = model
+  if (effort && supportedEfforts?.includes(effort)) {
+    return { ...policy, reasoningEffort: effort, reasoningEffortPinned: true }
+  }
+  if (policy.maxOutputTokens || policy.reasoningEffort || policy.adaptiveThinking) return policy
 }
 
 export class LiteLLMGateway {
@@ -149,7 +186,12 @@ export class LiteLLMGateway {
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
 
-  constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin, private readonly settings?: GatewaySettings) {
+  constructor(
+    private readonly config: AppConfig,
+    readonly login?: DelegatedGatewayLogin,
+    private readonly settings?: GatewaySettings,
+    private readonly options?: GatewayAppOptions,
+  ) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
     this.skills = new SkillsHub(login)
   }
@@ -159,7 +201,7 @@ export class LiteLLMGateway {
   }
 
   private identityHeaders(harnessId?: string): Record<string, string> {
-    return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.config, harnessId)
+    return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config, harnessId)
   }
 
   async endpoints() {
@@ -301,16 +343,24 @@ export class LiteLLMGateway {
     return result
   }
 
-  async modelPolicy(modelId: string, userId?: string | null, revision?: string): Promise<ModelPolicy | undefined> {
-    return policyFor((await this.modelMetadata(userId, revision))?.get(modelId))
+  async modelPolicy(modelId: string, userId?: string | null, revision?: string, effort?: ReasoningEffort | null): Promise<ModelPolicy | undefined> {
+    return policyFor((await this.modelMetadata(userId, revision))?.get(modelId), effort)
   }
 
-  async directModelMetadata(modelId: string) {
+  /** An empty list means a known model has no levels. Undefined means no metadata. */
+  async supportedEfforts(modelId: string, userId?: string | null, revision?: string): Promise<ReasoningEffort[] | undefined> {
+    const account = this.login && userId ? await this.login.account(userId, revision) : undefined
+    const model = (await this.modelMetadata(userId, account?.revision ?? revision))?.get(modelId)
+    if (!model) return undefined
+    return model.chat === false ? [] : model.supportedEfforts ?? []
+  }
+
+  async directModelMetadata(modelId: string, effort?: ReasoningEffort | null) {
     if (this.login) return
     const models = await this.modelMetadata()
     if (!models) return
     const nonChat = [...models].filter(([, model]) => model.chat === false).map(([id]) => id)
-    const policy = policyFor(models.get(modelId))
+    const policy = policyFor(models.get(modelId), effort)
     if (nonChat.length || policy) return { nonChat, policy }
   }
 
@@ -357,7 +407,12 @@ export class LiteLLMGateway {
     }
   }
 
-  async listModels(userId?: string, revision?: string, scope?: "sender", { includeAutoRouterLabels = true } = {}): Promise<ModelEntry[]> {
+  async listModels(
+    userId?: string,
+    revision?: string,
+    scope?: "sender",
+    { includeAutoRouterLabels = true, fallbackDefaultModel }: { includeAutoRouterLabels?: boolean; fallbackDefaultModel?: string } = {},
+  ): Promise<ModelEntry[]> {
     const connection = await this.settings?.current()
     if (this.settings && !connection) return []
     return withSpan(
@@ -377,7 +432,7 @@ export class LiteLLMGateway {
             if (!requestRevision.endsWith(":" + personal.revision)) throw new SignInRequired()
           }
           const key = JSON.stringify([account?.user.id ?? userId, account?.user.teamId, requestRevision,
-            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels])
+            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels, fallbackDefaultModel])
           const models = await this.cachedModelCatalog(key, async preventCaching => {
             const res = await this.catalog(userId, "/v1/models", requestRevision, () => { upstream = true })
             upstream = true
@@ -415,7 +470,7 @@ export class LiteLLMGateway {
                 if (!models.some((m) => m.id === extra.id)) models.unshift(extra)
               }
             }
-            if (!models.length) return this.fallbackModels()
+            if (!models.length) return this.fallbackModels(fallbackDefaultModel)
             const metadata = await this.modelMetadata()
             if (!metadata) preventCaching()
             return models.filter(({ id }) => metadata?.get(id)?.chat !== false)
@@ -440,7 +495,7 @@ export class LiteLLMGateway {
             console.warn("LiteLLM model discovery failed", { source, type, status })
             throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
           }
-          return this.fallbackModels()
+          return this.fallbackModels(fallbackDefaultModel)
         }
       },
       { kind: SpanKind.CLIENT },
@@ -739,15 +794,16 @@ export class LiteLLMGateway {
     return null
   }
 
-  private fallbackModels(): ModelEntry[] {
+  private fallbackModels(fallbackDefaultModel?: string): ModelEntry[] {
     const defaults: ModelEntry[] = [
       { id: "anthropic/claude-fable-5", provider: "anthropic" },
       { id: "claude-opus-4-6", provider: "anthropic" },
       { id: "gpt-6.2-sol", provider: "openai" },
       { id: "gpt-6.3-astra", provider: "openai" },
     ]
-    if (!defaults.some((m) => m.id === this.config.defaultModel)) {
-      defaults.splice(1, 0, { id: this.config.defaultModel, provider: "litellm" })
+    const defaultModel = fallbackDefaultModel || this.config.defaultModel
+    if (!defaults.some((m) => m.id === defaultModel)) {
+      defaults.splice(1, 0, { id: defaultModel, provider: "litellm" })
     }
     return defaults
   }

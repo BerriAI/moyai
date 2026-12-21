@@ -3,7 +3,7 @@ import { after, before, describe, it } from "node:test"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
-import { loadConfig } from "../config.js"
+import { loadConfig, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { registerIntegrationRoutes } from "../routes/integrations.js"
@@ -29,17 +29,18 @@ describe("gateway request identity", () => {
       agents.push(headers.get("user-agent"))
       return Response.json({ data: [] })
     })
-    const build = (env: NodeJS.ProcessEnv) => new LiteLLMGateway(loadConfig({ MOYAI_AUTH_MODE: "dev", ...env }))
-    const extra = { MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: " env:qa, , moyai, env:qa, project:tools " }
+    const build = (overrides: Partial<AppConfig> = {}) => new LiteLLMGateway({ ...loadConfig({ MOYAI_AUTH_MODE: "dev" }), ...overrides })
+    const extra = { gatewayExtraRequestTags: ["env:qa", "moyai", "env:qa", "project:tools"] }
     await build(extra).listModels()
-    await build({ ...extra, MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false" }).listModels()
-    await build({ ...extra, LITELLM_API_BASE: "https://api.openai.com/v1" }).listModels()
+    await build({ ...extra, gatewayRequestTagsEnabled: false }).listModels()
+    await build({ ...extra, litellmApiBase: "https://api.openai.com/v1" }).listModels()
     assert.deepEqual(tags, ["moyai,env:qa,project:tools", null, null])
     assert.deepEqual(agents, ["Moyai", null, null])
   })
 
-  it("rejects tags that cannot be sent in an HTTP header", () => {
-    assert.throws(() => loadConfig({ MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: "env:qa\r\nother: header" }), /printable ASCII/)
+  it("ignores removed gateway request tag env vars in loadConfig", () => {
+    const parsed = loadConfig({ MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: "env:qa\r\nother: header" })
+    assert.deepEqual(parsed.gatewayExtraRequestTags, [])
   })
 })
 
@@ -134,6 +135,40 @@ describe("gateway model metadata", () => {
     assert.equal(await gateway.modelPolicy("mixed"), undefined)
     assert.deepEqual(await gateway.directModelMetadata("chat"), { nonChat: ["search"], policy })
     assert.equal(count.mock.calls.filter(call => new URL(String(call.arguments[0])).pathname === "/model/info").length, 1)
+  })
+
+  it("derives per-model effort levels from declared lists and capability flags", async t => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const path = new URL(String(input)).pathname
+      if (path === "/v1/models") return Response.json({ data: [{ id: "declared" }] })
+      if (path === "/v1/model/info") return Response.json({ data: [] })
+      assert.equal(path, "/model/info")
+      return Response.json({ data: [
+        { model_name: "declared", model_info: { mode: "chat", supports_reasoning: true, reasoning_effort_levels: ["high", "low", "none", "xhigh"] } },
+        { model_name: "flagged", model_info: { mode: "chat", supports_reasoning: true, supports_minimal_reasoning_effort: true, supports_xhigh_reasoning_effort: true } },
+        { model_name: "adaptive", model_info: { mode: "chat", supports_adaptive_thinking: true } },
+        { model_name: "plain", model_info: { mode: "chat" } },
+        { model_name: "split", model_info: { mode: "chat", supports_reasoning: true, reasoning_effort_levels: ["low", "medium"] } },
+        { model_name: "split", model_info: { mode: "chat", supports_reasoning: true, reasoning_effort_levels: ["medium", "high"] } },
+      ] })
+    })
+    const gateway = new LiteLLMGateway(config)
+    assert.deepEqual(await gateway.supportedEfforts("declared"), ["low", "high", "xhigh"])
+    assert.deepEqual(await gateway.supportedEfforts("flagged"), ["minimal", "low", "medium", "high", "xhigh"])
+    assert.deepEqual(await gateway.supportedEfforts("adaptive"), ["low", "medium", "high", "max"])
+    // Adaptive-only models keep a policy so a pinned session effort has a vehicle.
+    assert.deepEqual(await gateway.modelPolicy("adaptive"),
+      { reasoningEffort: undefined, adaptiveThinking: true, maxOutputTokens: undefined })
+    const adaptive = { maxOutputTokens: undefined, adaptiveThinking: true, reasoningEffort: "max", reasoningEffortPinned: true }
+    assert.deepEqual(await gateway.modelPolicy("adaptive", undefined, undefined, "max"), adaptive)
+    assert.deepEqual((await gateway.directModelMetadata("adaptive", "max"))?.policy, adaptive)
+    assert.equal((await gateway.directModelMetadata("declared", "max"))?.policy?.reasoningEffortPinned, undefined)
+    assert.equal((await gateway.modelPolicy("split", undefined, undefined, "low"))?.reasoningEffortPinned, undefined)
+    assert.equal((await gateway.modelPolicy("declared"))?.reasoningEffort, undefined)
+    assert.deepEqual(await gateway.supportedEfforts("plain"), [])
+    assert.equal(await gateway.supportedEfforts("unknown"), undefined)
+    // Only levels every deployment of a group accepts can be offered.
+    assert.deepEqual(await gateway.supportedEfforts("split"), ["medium"])
   })
 
   it("scopes metadata by caller and sign-in revision and preserves the list if metadata is unavailable", async () => {

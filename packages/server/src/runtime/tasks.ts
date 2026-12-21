@@ -20,6 +20,7 @@ export interface TaskRequest {
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
   prepared?: Session
+  reasoningEffort?: Session["reasoningEffort"]
   modelId?: string
   background?: boolean
   /** The owner delegated from a private web session. */
