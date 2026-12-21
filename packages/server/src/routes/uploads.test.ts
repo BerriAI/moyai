@@ -95,7 +95,6 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   const allocating = new EventEmitter()
   let releaseAllocation!: () => void
   const allocationGate = new Promise<void>(resolve => { releaseAllocation = resolve })
-  t.after(releaseAllocation)
   const allocate = sandboxes.allocate.bind(sandboxes)
   if (store instanceof PostgresStore) t.mock.method(sandboxes, "allocate", async (...args: Parameters<typeof allocate>) => {
     if (args[0] !== session.id) {
@@ -105,23 +104,27 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
     return allocate(...args)
   })
   const allocationStarted = store instanceof PostgresStore ? once(allocating, "started", { signal: AbortSignal.timeout(5000) }) : undefined
-  const shown = (await send([left[1], left[24]], "read", crowd)).json()
-  const show = (id: string) => app.inject({ url: `/api/sessions/${shown.session?.id}/uploads/${id}?seq=${shown.event?.seq}`, headers: crowd })
-  // A picture is recognised by its first bytes. One whose bytes left the bucket fails, and is not served empty.
-  assert.equal((await show(left[24])).headers["content-type"], "image/png")
-  if (objects.delete(`/files/uploads/${left[1]}`)) assert.deepEqual(await show(left[1]).then(gone => [gone.statusCode, gone.json().error]), [500, "Attachment storage failed (404)."])
-  if (store instanceof PostgresStore) {
-    assert.deepEqual(await allocationStarted, [shown.session.id])
-    // A chat deleted while a Send is attaching one more file takes that file's bytes with it.
-    const sending = await store.withSession(shown.session.id, async (tx, chat) => {
-      await tx.attachments.claim(chat, [left[3]])
-      const deleted = store.deleteSession(chat.id)
-      await delay(200)
-      return { deleted }
-    })
-    await sending.deleted
+  try {
+    const shown = (await send([left[1], left[24]], "read", crowd)).json()
+    const show = (id: string) => app.inject({ url: `/api/sessions/${shown.session?.id}/uploads/${id}?seq=${shown.event?.seq}`, headers: crowd })
+    // A picture is recognised by its first bytes. One whose bytes left the bucket fails, and is not served empty.
+    assert.equal((await show(left[24])).headers["content-type"], "image/png")
+    if (objects.delete(`/files/uploads/${left[1]}`)) assert.deepEqual(await show(left[1]).then(gone => [gone.statusCode, gone.json().error]), [500, "Attachment storage failed (404)."])
+    if (store instanceof PostgresStore) {
+      assert.deepEqual(await allocationStarted, [shown.session.id])
+      // A chat deleted while a Send is attaching one more file takes that file's bytes with it.
+      const sending = await store.withSession(shown.session.id, async (tx, chat) => {
+        await tx.attachments.claim(chat, [left[3]])
+        const deleted = store.deleteSession(chat.id)
+        await delay(200)
+        return { deleted }
+      })
+      await sending.deleted
+      releaseAllocation()
+      assert.equal(stored(left[3]), false)
+    }
+  } finally {
     releaseAllocation()
-    assert.equal(stored(left[3]), false)
   }
   // A bot task refused for one of its files, or whose write failed, can be sent again under the same key.
   const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reader" }, headers: crowd })).json().bot
