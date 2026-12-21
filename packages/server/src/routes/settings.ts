@@ -12,6 +12,7 @@ import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, S
 import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HarnessRoleScope, readHarnessSettings, sameHarnessRole } from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
+import { readTelemetryEnabled, writeTelemetryEnabled } from "../usage-heartbeat.js"
 
 const Role = z.enum(["admin", "member"])
 const TeamId = z.string().trim().max(255).transform(value => value || null).nullable()
@@ -25,6 +26,7 @@ const UserChange = z.object({
 }).strict()
 const Profile = z.object({ name: DisplayName })
 const PasswordChange = z.object({ currentPassword: z.string().max(256), password: Password })
+const TelemetryInput = z.object({ enabled: z.boolean() }).strict()
 const HarnessScopeQuery = z.object({}).strict().transform(() => null).or(HarnessRoleScope)
 
 export function registerSettingsRoutes(
@@ -52,6 +54,14 @@ export function registerSettingsRoutes(
         await tx.putSetting(SESSION_DEFAULTS_KEY, harnessId || modelId ? { harnessId, modelId } : null)
         return { harnessId, modelId, fallback: deploymentSessionDefaults(config) }
       })
+    })
+
+    const telemetryPath = "/api/admin/settings/telemetry"
+    routes.get(telemetryPath, async () => ({ enabled: await readTelemetryEnabled(store) }))
+    routes.put(telemetryPath, async request => {
+      const { enabled } = TelemetryInput.parse(request.body)
+      await writeTelemetryEnabled(store, enabled)
+      return { enabled }
     })
 
     const harnessesPath = "/api/admin/settings/harnesses"

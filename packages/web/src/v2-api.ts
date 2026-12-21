@@ -211,6 +211,9 @@ export const api = {
   harnessSettings: (scope?: HarnessRoleScope) => req<HarnessSettingsView>(harnessSettingsPath(scope)),
   saveHarnessSettings: (disabledHarnessIds: string[], scope?: HarnessRoleScope) =>
     req<HarnessSettingsView>(harnessSettingsPath(scope), { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
+  telemetrySettings: () => req<{ enabled: boolean }>("/api/admin/settings/telemetry"),
+  saveTelemetrySettings: (enabled: boolean) =>
+    req<{ enabled: boolean }>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),

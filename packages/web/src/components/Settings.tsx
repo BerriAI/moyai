@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, BookOpenText, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Activity, BarChart3, Blocks, BookOpenText, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -62,6 +62,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
+    ...(directory ? [["telemetry", "Telemetry", Activity] as [SettingsSection, string, LucideIcon]] : []),
     ["sandboxes", "Sandboxes", Box],
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
@@ -119,6 +120,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "harnesses" && admin && <HarnessSettings onChanged={onCatalogChange} />}
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
           modelsError={modelsError} onSave={onCatalogChange} />}
+        {active === "telemetry" && admin && <TelemetrySettings />}
         {active === "sandboxes" && admin && <SandboxesSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
         {active === "slack" && (admin
@@ -643,6 +645,31 @@ function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: P
     <td className="settings-mono-cell">{team.id}</td>
     <td className="settings-muted-cell">{team.memberCount}</td>
   </tr>
+}
+
+function TelemetrySettings() {
+  const { data, setData, error } = useLoad(api.telemetrySettings)
+  const [busy, setBusy] = React.useState(false)
+  const [saveError, setSaveError] = React.useState("")
+
+  async function toggle(enabled: boolean) {
+    setBusy(true); setSaveError("")
+    try { setData(await api.saveTelemetrySettings(enabled)) } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  return <section className="settings-section">
+    <PanelHeader title="Telemetry"
+      description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
+    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
+    {!data && !error && <p role="status">Loading telemetry settings…</p>}
+    {data && <div className="settings-card">
+      <label className="management-check">
+        <input type="checkbox" checked={data.enabled} disabled={busy} aria-label="Send anonymous usage telemetry"
+          onChange={event => void toggle(event.target.checked)} />
+        {data.enabled ? "Sending anonymous usage telemetry" : "Telemetry is off"}
+      </label>
+    </div>}
+  </section>
 }
 
 function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {

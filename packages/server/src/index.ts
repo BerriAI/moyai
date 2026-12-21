@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { resolve, dirname, sep } from "node:path"
 import type { IncomingMessage } from "node:http"
@@ -13,6 +13,7 @@ import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
+import { POSTHOG_PROJECT_KEY, readTelemetryEnabled, startHeartbeat } from "./usage-heartbeat.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
@@ -127,6 +128,17 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
   await gatewaySettings?.seed()
+  let stopHeartbeat: (() => void) | undefined
+  if (mainPool && !deps.store && POSTHOG_PROJECT_KEY) {
+    let version = "unknown"
+    try {
+      version = String(JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version)
+    } catch { /* telemetry must never block startup */ }
+    if (await readTelemetryEnabled(store)) {
+      console.log("Anonymous usage telemetry is on: Moyai sends one daily count of gateway, MCP and skill usage to LiteLLM. Turn it off in Settings > Telemetry.")
+    }
+    stopHeartbeat = startHeartbeat(mainPool, { version, log: (message, error) => console.warn(message, error) })
+  }
   const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
   if (seeded === "unreachable") {
     console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: the issuer's OpenID Connect discovery could not be read.")
@@ -394,6 +406,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     drainingHttp = true
     workerStartup.abort()
     clearInterval(abandonedTimer)
+    stopHeartbeat?.()
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
     await orchestrator.wakes.stop()
