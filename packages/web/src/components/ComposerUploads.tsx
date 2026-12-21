@@ -1,14 +1,46 @@
 import React from "react"
+import Uppy, { type Meta, type UppyFile } from "@uppy/core"
+import XHRUpload from "@uppy/xhr-upload"
 import { fromEvent } from "file-selector"
 import { useDropzone } from "react-dropzone"
 import { FileText, Plus, X } from "lucide-react"
 import { IMAGE_EXTENSIONS, MAX_UPLOADS, UPLOAD_CONTENT_TYPE, Upload, uploadError } from "@moyai/shared"
 import { api } from "../v2-api"
+import { UploadPreviews, usePreviewUrl } from "./Attachment"
 import { ManagementDialog } from "./ManagementUI"
 import "./attachment.css"
 
-type Draft = { key: string; file: File; loaded?: number; uploadId?: string; error?: string }
-const emptyDraft = { drafts: [] as Draft[], error: "", operationKey: "" }
+type Draft = UppyFile<Meta, Upload>
+
+function createUploader() {
+  return new Uppy<Meta, Upload>({
+    autoProceed: true,
+    // Distinct clipboard images can share a name, size and timestamp.
+    onBeforeFileAdded: file => ({ ...file, id: crypto.randomUUID() }),
+  }).use(XHRUpload, {
+    endpoint(file) {
+      const { name } = Array.isArray(file) ? file[0] : file
+      return `/api/uploads?name=${encodeURIComponent(name)}`
+    },
+    formData: false,
+    headers: { "Content-Type": UPLOAD_CONTENT_TYPE },
+    responseType: "json",
+    // POST creates a fresh draft. Avoid automatically replaying the request on connection errors.
+    shouldRetry: () => false,
+    onAfterResponse(xhr) {
+      if (xhr.status >= 400) throw new Error(xhr.response?.error || `Upload failed (${xhr.status}).`)
+    },
+    getResponseData(xhr) {
+      const result = Upload.safeParse(xhr.response)
+      if (!result.success) throw new Error("Invalid upload response.")
+      return result.data
+    },
+  })
+}
+
+function imageFile(draft: Draft) {
+  if (!draft.isRemote && IMAGE_EXTENSIONS.test(draft.name)) return draft.data
+}
 
 function formatSize(size: number) {
   if (size < 1024) return `${size} B`
@@ -19,82 +51,84 @@ function formatSize(size: number) {
 function DraftFile({ draft, remove, submitting }: {
   draft: Draft; remove: () => void; submitting: boolean
 }) {
-  const { file, loaded, error } = draft
-  const [src, setSrc] = React.useState<string>()
+  const { name, size, progress, error } = draft
+  const uploading = !error && !progress.uploadComplete
+  const src = usePreviewUrl(imageFile(draft))
+  const meter = uploading && <progress aria-label={`Uploading ${name}`} max={size ?? 1} value={progress.bytesUploaded || 0} />
   const [open, setOpen] = React.useState(false)
-  React.useEffect(() => {
-    if (!IMAGE_EXTENSIONS.test(file.name)) return
-    const url = URL.createObjectURL(file)
-    setSrc(url)
-    return () => URL.revokeObjectURL(url)
-  }, [file])
 
   return <div className="draft-file" data-failed={!!error}>
     {src ? <>
-      <button type="button" className="draft-thumbnail" aria-label={`Preview ${file.name}`} onClick={() => setOpen(true)}>
-        <img src={src} alt="" />
-      </button>
-      <ManagementDialog title={file.name} open={open} onOpenChange={setOpen} wide>
-        <img className="draft-enlarged" src={src} alt={file.name} />
+      <div className="draft-thumbnail">
+        <button type="button" aria-label={`Preview ${name}`} onClick={() => setOpen(true)}>
+          <img src={src} alt="" />
+        </button>
+        {meter}
+      </div>
+      <ManagementDialog title={name} open={open} onOpenChange={setOpen} wide>
+        <img className="draft-enlarged" src={src} alt={name} />
       </ManagementDialog>
     </> : <FileText aria-hidden size={19} />}
     <div className="draft-info">
-      <strong title={file.name}>{file.name}</strong>
-      {error ? <span role="alert">{error}</span>
-        : loaded === undefined ? <span>{submitting ? "Sending…" : formatSize(file.size)}</span>
-        : <progress aria-label={`Uploading ${file.name}`} max={file.size} value={loaded} />}
+      <strong title={name}>{name}</strong>
+      {error ? <span role="alert">{error} Press Send to retry.</span>
+        : uploading && !src ? meter
+        : <span>{submitting && !uploading ? "Sending…" : formatSize(size ?? 0)}</span>}
     </div>
-    <button type="button" disabled={submitting && loaded === undefined}
-      aria-label={`${loaded === undefined ? "Remove" : "Stop uploading"} ${file.name}`} onClick={remove}><X size={16} /></button>
+    <button type="button" disabled={submitting && !uploading}
+      aria-label={`${uploading ? "Stop uploading" : "Remove"} ${name}`} onClick={remove}><X size={16} /></button>
   </div>
 }
 
-export function useComposerUploads(submitting: boolean) {
-  const [{ drafts, error, operationKey }, draw] = React.useState(emptyDraft)
-  // What the composer holds right now. A click can arrive before a finished upload is drawn.
-  const live = React.useRef(emptyDraft)
-  const set = (change: (held: typeof emptyDraft) => typeof emptyDraft) => draw(live.current = change(live.current))
-  const setError = (error: string) => set(held => ({ ...held, error }))
-  const requests = React.useRef(new Map<string, XMLHttpRequest>())
-  React.useEffect(() => {
-    const active = requests.current
-    return () => { for (const request of active.values()) request.abort() }
-  }, [])
+export function useComposerUploads() {
+  const [submitting, setSubmitting] = React.useState(false)
+  const [drafts, setDrafts] = React.useState<Draft[]>([])
+  const [error, setError] = React.useState("")
+  const uploader = React.useRef<ReturnType<typeof createUploader> | null>(null)
+  const operation = React.useRef("")
+  const previews = React.useContext(UploadPreviews)
 
-  async function upload({ key, file, uploadId }: Draft) {
-    if (uploadId) return uploadId
-    const update = (patch: Partial<Draft>) => set(held => ({
-      ...held, drafts: held.drafts.map(item => item.key === key ? { ...item, ...patch } : item),
-    }))
-    const request = new XMLHttpRequest()
-    requests.current.set(key, request)
-    update({ loaded: 0, error: undefined })
-    try {
-      request.open("POST", `/api/uploads?name=${encodeURIComponent(file.name)}`)
-      request.setRequestHeader("Content-Type", UPLOAD_CONTENT_TYPE)
-      request.responseType = "json"
-      request.upload.onprogress = event => update({ loaded: event.loaded })
-      await new Promise<void>(resolve => {
-        request.onloadend = () => resolve()
-        request.send(file)
-      })
-      if (!request.status) throw new Error("Upload failed. Check your connection and press Send to retry.")
-      const result = Upload.safeParse(request.response)
-      if (request.status >= 400 || !result.success) throw new Error(request.response?.error || `Upload failed (${request.status}).`)
-      update({ uploadId: result.data.id, loaded: undefined })
-      return result.data.id
-    } catch (error) {
-      update({ loaded: undefined, error: error instanceof Error ? error.message : "Upload failed." })
-    } finally {
-      requests.current.delete(key)
-    }
+  function discard(draft: Draft) {
+    const id = draft.response?.body?.id
+    if (!id) return
+    previews.delete(id)
+    void api.discardUpload(id).catch(() => {}) // Unclaimed drafts also expire on the server.
   }
 
-  // Wait for every file, even on failure. A retry reuses completed uploads and the same message key.
+  const dispose = React.useEffectEvent(() => {
+    const uppy = uploader.current
+    if (!uppy) return
+    const files = uppy.getFiles()
+    // A message in flight may still claim the drafts after navigation.
+    if (!submitting || files.some(file => !file.progress.uploadComplete)) files.forEach(discard)
+    uppy.destroy()
+    uploader.current = null
+  })
+  React.useEffect(() => () => dispose(), [])
+
   async function prepare() {
-    const uploadIds = await Promise.all(drafts.map(upload))
-    // Removing a file changes the message key, which cancels the send it was part of.
-    if (uploadIds.every(id => id !== undefined) && live.current.operationKey === operationKey) return { uploadIds, operationKey }
+    const uppy = uploader.current!
+    const operationKey = operation.current
+    if (uppy.getFiles().some(file => file.error)) await uppy.retryAll()
+    // Files can belong to several overlapping batches. Wait for the whole selection.
+    const pending = () => uppy.getFiles().some(file => !file.error && !file.progress.uploadComplete)
+    if (pending()) await new Promise<void>(resolve => {
+      const unsubscribe = uppy.store.subscribe(() => {
+        if (operation.current === operationKey && pending()) return
+        unsubscribe()
+        resolve()
+      })
+    })
+    const files = uppy.getFiles()
+    if (!files.length || operation.current !== operationKey || files.some(file => file.error)) return
+    const uploadIds = files.map(file => file.response?.body?.id)
+    if (!uploadIds.every(id => id !== undefined)) return
+    previews.clear()
+    files.forEach((file, index) => {
+      const image = imageFile(file)
+      if (image) previews.set(uploadIds[index], image)
+    })
+    return { uploadIds, operationKey }
   }
 
   function add(files: File[]) {
@@ -104,19 +138,25 @@ export function useComposerUploads(submitting: boolean) {
       const issue = uploadError(file)
       if (issue) return setError(`${file.name} — ${issue}`)
     }
-    const added = files.map(file => ({ key: crypto.randomUUID(), file }))
-    const operationKey = `op-${crypto.randomUUID()}`
-    set(held => held.drafts.length + added.length > MAX_UPLOADS
-      ? { ...held, error: `Attach up to ${MAX_UPLOADS} files per message.` }
-      : { drafts: [...held.drafts, ...added], error: "", operationKey })
+    if (!uploader.current) {
+      uploader.current = createUploader().on("state-update", (prev, next) => {
+        if (prev.files !== next.files) setDrafts(Object.values(next.files))
+      })
+    }
+    const uppy = uploader.current
+    if (uppy.getFiles().length + files.length > MAX_UPLOADS) return setError(`Attach up to ${MAX_UPLOADS} files per message.`)
+    setError("")
+    operation.current = `op-${crypto.randomUUID()}`
+    uppy.addFiles(files.map(data => ({ data, name: data.name, type: data.type })))
   }
 
   function remove(draft: Draft) {
-    requests.current.get(draft.key)?.abort()
-    const { uploadId } = live.current.drafts.find(item => item.key === draft.key) ?? draft
-    if (uploadId) void api.discardUpload(uploadId).catch(() => {}) // An unsent file also expires on the server.
-    const operationKey = `op-${crypto.randomUUID()}`
-    set(held => ({ drafts: held.drafts.filter(item => item.key !== draft.key), error: "", operationKey }))
+    const uppy = uploader.current!
+    // A click can arrive before a finished upload is drawn.
+    discard(uppy.getFile(draft.id))
+    operation.current = `op-${crypto.randomUUID()}`
+    uppy.removeFile(draft.id)
+    setError("")
   }
 
   const zone = useDropzone({
@@ -143,8 +183,11 @@ export function useComposerUploads(submitting: boolean) {
   }
 
   return {
-    paste: onPaste, dropZone, error, pending: zone.isProcessing, hasFiles: drafts.length > 0, prepare,
-    clear() { set(() => emptyDraft) },
+    submitting, setSubmitting, paste: onPaste, dropZone, error, pending: zone.isProcessing, hasFiles: drafts.length > 0, prepare,
+    clear() {
+      uploader.current?.clear()
+      setError("")
+    },
     button: <>
       <button type="button" aria-label="Attach files" title="Attach files" disabled={submitting} onClick={zone.open}>
         <Plus size={19} />
@@ -152,7 +195,7 @@ export function useComposerUploads(submitting: boolean) {
       <input {...zone.getInputProps()} aria-label="Choose files" />
     </>,
     previews: drafts.length > 0 && <div className="draft-files">
-      {drafts.map(draft => <DraftFile key={draft.key} draft={draft} submitting={submitting} remove={() => remove(draft)} />)}
+      {drafts.map(draft => <DraftFile key={draft.id} draft={draft} submitting={submitting} remove={() => remove(draft)} />)}
     </div>,
   }
 }

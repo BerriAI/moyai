@@ -17,6 +17,7 @@ import { MoyaiBrand, SidebarToggle } from "./brand"
 import { ArtifactLibrary } from "./components/Artifacts"
 import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
+import { UploadPreviews } from "./components/Attachment"
 import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
@@ -150,6 +151,7 @@ function App({ account, onAccountChange }: {
     }
     navigate({ tab: "sessions", sessionId: id }, options)
   }, [navigate])
+  const [uploadPreviews] = React.useState(() => new Map<string, Blob>())
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
@@ -912,8 +914,9 @@ function App({ account, onAccountChange }: {
           <SessionOpening />
         )}
         {(activeSession?.id ?? null) === activeSessionId &&
-        <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
+        <UploadPreviews.Provider value={uploadPreviews}>
           <SessionView
+            visible={activeTab === "sessions"}
             key={activeSessionId}
             slackDestination={slackDestination}
             session={activeSession && listed ? {
@@ -1003,7 +1006,7 @@ function App({ account, onAccountChange }: {
               }
             } : undefined}
           />
-        </React.Activity>}
+        </UploadPreviews.Provider>}
         {route.tab === "board" && (
           <KanbanBoard
             sessions={sessions}

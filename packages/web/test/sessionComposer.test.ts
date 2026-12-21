@@ -135,7 +135,7 @@ test("generates and rotates a webhook secret without displaying it after dismiss
   assert.equal(secret(), null)
 })
 
-test("files stay local until Send and a retry uploads only the failed file", async t => {
+test("files upload on attachment, Send waits for the batch and retries only failed files", async t => {
   const fetched = t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { window, form, render, submit } = await sessionView(t)
   const requests: XMLHttpRequest[] = []
@@ -146,7 +146,7 @@ test("files stay local until Send and a retry uploads only the failed file", asy
       status: { value: name ? 201 : 500 },
       response: { value: name ? { id: name, name, size: 1 } : { error: "Upload failed" } },
     })
-    request.dispatchEvent(new window.Event("loadend"))
+    request.dispatchEvent(new window.Event("load"))
   })
   await render(false)
   const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
@@ -155,7 +155,11 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   Object.defineProperty(picker, "files", { value: files })
   await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
   assert.equal(form().querySelectorAll(".draft-file").length, 2)
-  assert.equal(requests.length, 0)
+  const waitForUploads = (count: number) => act(async () => {
+    await t.waitFor(() => assert.equal(requests.length, count))
+  })
+  await waitForUploads(2)
+  assert.equal(form().querySelectorAll("progress").length, 2)
   const input = form().querySelector("textarea")!
   const type = (text: string) => act(() => {
     Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, text)
@@ -163,7 +167,7 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   })
   await type("!help")
   await act(async () => send.click())
-  assert.equal(requests.length, 0)
+  assert.equal(requests.length, 2)
   assert.equal(submit.mock.callCount(), 0)
   assert.equal(form().querySelectorAll(".draft-file").length, 2)
   assert.equal(input.value, "!help")
@@ -177,7 +181,7 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   assert.equal(submit.mock.callCount(), 0)
   assert.equal(send.disabled, false)
   await act(async () => send.click())
-  assert.equal(requests.length, 3)
+  await waitForUploads(3)
   await finish(2, "a.txt")
   assert.equal(submit.mock.callCount(), 1)
   const [text, , batch] = submit.mock.calls[0].arguments
@@ -187,10 +191,56 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   // A file removed before its finished upload is drawn is not sent, and its copy on the server is discarded.
   await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
   await act(async () => send.click())
+  await waitForUploads(5)
   await act(async () => { await finish(3, "a.txt"); form().querySelector<HTMLButtonElement>('[aria-label="Stop uploading a.txt"]')!.click() })
   await finish(4, "b.txt")
   assert.equal(submit.mock.callCount(), 1)
   assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
+})
+
+test("an image finishes while the composer is hidden and carries over to the new session", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
+  const { window, container, form, render, submit, createSessionTimeline } = await sessionView(t)
+  const requests: XMLHttpRequest[] = []
+  t.mock.method(window.XMLHttpRequest.prototype, "send", function (this: XMLHttpRequest) { requests.push(this) })
+  const create = t.mock.method(URL, "createObjectURL", () => `blob:${crypto.randomUUID()}`)
+  const revoke = t.mock.method(URL, "revokeObjectURL", () => {})
+  const image = new window.File(["image"], "lake.png", { type: "image/png" })
+  const upload = { id: crypto.randomUUID(), name: image.name, size: image.size }
+  await render(false)
+  const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
+  Object.defineProperty(picker, "files", { value: [image] })
+  await act(async () => {
+    picker.dispatchEvent(new window.Event("change", { bubbles: true }))
+    await t.waitFor(() => assert.equal(requests.length, 1))
+  })
+  assert.ok(form().querySelector(".draft-thumbnail progress"))
+  await render(false, null, [], undefined, [], { visible: false })
+  await act(async () => {
+    Object.defineProperties(requests[0], { status: { value: 201 }, response: { value: upload } })
+    requests[0].dispatchEvent(new window.Event("load"))
+  })
+  await render(false)
+  assert.equal(form().querySelector("progress"), null)
+  await act(async () => form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click())
+  assert.equal(requests.length, 1)
+  assert.deepEqual(submit.mock.calls[0].arguments[2]?.uploadIds, [upload.id])
+
+  const session = { ...botChat().chat("alex"), isBotChat: false, botId: null }
+  const timeline = createSessionTimeline([{
+    sessionId: session.id, runId: "run", createdAt: session.createdAt, id: "1", seq: 1, kind: "user_message",
+    payload: { text: ATTACHMENT_PROMPT, uploads: [upload] },
+  }]).snapshot()
+  await render(false, session, [], undefined, [], { timeline })
+  const preview = container.querySelector<HTMLImageElement>(".attachment-preview")!
+  assert.match(preview.src, /^blob:/)
+  assert.equal(create.mock.calls.at(-1)?.arguments[0], image)
+  const saved = `/api/sessions/${session.id}/uploads/${upload.id}?seq=1`
+  assert.equal(preview.closest("a")?.getAttribute("href"), saved)
+  const local = preview.src
+  await act(async () => { preview.dispatchEvent(new window.Event("error")) })
+  assert.equal(preview.getAttribute("src"), saved)
+  assert.ok(revoke.mock.calls.some(call => call.arguments[0] === local))
 })
 
 test("the composer distinguishes auto routers in model options and the selected value", async t => {
