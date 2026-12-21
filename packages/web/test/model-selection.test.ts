@@ -3,12 +3,13 @@ import test from "node:test"
 import { beginProfileApply, draftAwaitingModels, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
 
 test("only the newest profile application stays current across async harness switches", async () => {
-  const requests = { current: 0 }
+  const requests = new Map<string, symbol>()
   const changes: string[] = []
   const apply = async (switchHarness: Promise<string>) => {
-    const isCurrent = beginProfileApply(requests)
+    const { isCurrent, finish } = beginProfileApply(requests, "alex", "session-a")
     const profile = await switchHarness
     if (isCurrent()) changes.push(profile)
+    finish()
   }
   let finishOlder!: (profile: string) => void
   const older = apply(new Promise(resolve => { finishOlder = resolve }))
@@ -17,6 +18,18 @@ test("only the newest profile application stays current across async harness swi
   finishOlder("older")
   await older
   assert.deepEqual(changes, ["newer"])
+})
+
+test("other sessions and accounts do not supersede a pending profile application", () => {
+  const requests = new Map<string, symbol>()
+  const original = beginProfileApply(requests, "alex", "session-a")
+  beginProfileApply(requests, "alex", "session-b").finish()
+  beginProfileApply(requests, "alex", null).finish()
+  beginProfileApply(requests, "other", "session-a").finish()
+  assert.equal(original.isCurrent(), true)
+  original.finish()
+  assert.equal(original.isCurrent(), false)
+  assert.equal(requests.size, 0)
 })
 
 test("a draft uses its pick, then its chosen agent's model, then the person's last pick, each only while the gateway offers it", () => {

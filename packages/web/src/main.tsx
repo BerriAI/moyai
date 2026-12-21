@@ -204,7 +204,7 @@ function App({ account, onAccountChange }: {
   const accountId = account?.id
   const [profileState, setProfileState] = React.useState<{ owner?: string; profiles: SessionProfiles }>()
   const [appliedProfile, setAppliedProfile] = React.useState<AppliedProfile>()
-  const profileApplyRequest = React.useRef(0)
+  const profileApplyRequests = React.useRef(new Map<string, symbol>())
   const [profileError, setProfileError] = React.useState("")
   const profileRequest = React.useRef(0)
   const profiles = profileState?.owner === accountId ? profileState?.profiles : undefined
@@ -686,15 +686,19 @@ function App({ account, onAccountChange }: {
   const applyProfile = async (name: string, profile: SessionProfile) => {
     if (!harnesses.some(harness => harness.id === profile.harnessId)) throw new Error("This profile’s harness is unavailable.")
     if (!models.some(model => model.id === profile.modelId)) throw new Error("This profile’s model is unavailable.")
-    const isCurrent = beginProfileApply(profileApplyRequest)
-    let sessionId = activeSessionId
-    if (!activeSessionId) setDraftChoice(profile)
-    else if (activeSession?.isBotChat || profile.harnessId !== selectedHarness) {
-      const session = await switchSessionHarness(profile.harnessId, profile.modelId, isCurrent)
-      if (session) sessionId = session.id
-    } else setSessionChoice(profile)
-    if (isCurrent() && (activeSessionIdRef.current === activeSessionId || activeSessionIdRef.current === sessionId)) {
-      setAppliedProfile({ accountId, sessionId, name })
+    const { isCurrent, finish } = beginProfileApply(profileApplyRequests.current, accountId, activeSessionId)
+    try {
+      let sessionId = activeSessionId
+      if (!activeSessionId) setDraftChoice(profile)
+      else if (activeSession?.isBotChat || profile.harnessId !== selectedHarness) {
+        const session = await switchSessionHarness(profile.harnessId, profile.modelId, isCurrent)
+        if (session) sessionId = session.id
+      } else setSessionChoice(profile)
+      if (isCurrent() && (activeSessionIdRef.current === activeSessionId || activeSessionIdRef.current === sessionId)) {
+        setAppliedProfile({ accountId, sessionId, name })
+      }
+    } finally {
+      finish()
     }
   }
 

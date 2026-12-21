@@ -98,9 +98,15 @@ export function draftAwaitingModels(hasSession: boolean, modelsLoading: boolean)
 
 export type AppliedProfile = { accountId?: string; sessionId: string | null; name: string }
 
-export function beginProfileApply(request: { current: number }): () => boolean {
-  const revision = ++request.current
-  return () => revision === request.current
+export function beginProfileApply(requests: Map<string, symbol>, accountId: string | undefined, sessionId: string | null) {
+  const key = JSON.stringify([accountId, sessionId])
+  const request = Symbol()
+  requests.set(key, request)
+  const isCurrent = () => requests.get(key) === request
+  return {
+    isCurrent,
+    finish() { if (isCurrent()) requests.delete(key) },
+  }
 }
 
 export function profileAfterDraftCreation(
