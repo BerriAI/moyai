@@ -112,6 +112,7 @@ test("the model picker groups the catalog by provider within Slack's option limi
   const [select, save] = models.elements
   assert.equal(select.action_id, "pick_model")
   assert.equal(select.type, "static_select")
+  assert.equal(select.show_search_input, true)
   assert.deepEqual((select.option_groups as NonNullable<ReturnType<typeof modelOptions>["option_groups"]>).map(group =>
     [group.label.text, ...group.options.map((option: any) => [option.value, option.text.text])]), [
     ["anthropic", ["anthropic/claude-fable-5", "claude-fable-5"], ["anthropic/claude-opus-5-5", "claude-opus-5-5"]],
@@ -136,8 +137,22 @@ test("large menus browse across providers and search before applying Slack's res
     return (reply.blocks as Array<Record<string, any>>).find(block => block.type === "actions")!.elements[0]
   }
   assert.equal(picker([...ids.slice(0, 100), "x".repeat(151)]).type, "static_select")
-  assert.equal(picker(ids.slice(0, 101)).type, "external_select")
-  assert.equal(picker(ids).min_query_length, 0)
+  const browse = picker(ids)
+  assert.equal(browse.type, "static_select")
+  assert.deepEqual(browse.option_groups.map((group: { options: unknown[] }) => group.options.length), [100, 50, 2])
+  assert.deepEqual(browse.option_groups.flatMap((group: { options: Array<{ value: string }> }) =>
+    group.options.map(option => option.value)), ids)
+  const manyProviders = Array.from({ length: 101 }, (_, i) => `provider-${i}/model`)
+  const packed = picker(manyProviders)
+  assert.equal(packed.type, "static_select")
+  assert.deepEqual(packed.option_groups.map((group: { options: unknown[] }) => group.options.length), [100, 1])
+  assert.deepEqual(packed.option_groups.flatMap((group: { options: Array<{ value: string }> }) =>
+    group.options.map(option => option.value)), manyProviders)
+  assert.deepEqual(packed.initial_option, packed.option_groups[0].options[0])
+  assert.equal(packed.option_groups[0].options[0].text.text, manyProviders[0])
+  const overflow = picker(Array.from({ length: 3000 }, (_, i) => `provider/${"界".repeat(130)}-${i}`))
+  assert.equal(overflow.type, "external_select")
+  assert.equal(overflow.min_query_length, 0)
   const results = (query: string) => modelOptions(catalog(ids), query).option_groups!.flatMap(group => group.options.map(item => item.value))
   assert.equal(results("").length, 100)
   assert.ok(results("").includes("openai/gpt-5"))

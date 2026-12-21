@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { registerKnowledge } from "./knowledge.js"
 import { registerArtifacts } from "./artifacts.js"
 import { gatewayPermissions, manageGateway } from "../gateway/management.js"
 import { GATEWAY_REQUEST_BYTES, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
@@ -10,7 +11,7 @@ import type { SandboxProvider } from "../runtime/opensandbox.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { Store } from "../db/store.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
-import { readDisabledHarnesses } from "../harness-policy.js"
+import { readHarnessPolicy } from "../harness-policy.js"
 
 export function registerCatalogRoutes(
   app: FastifyInstance,
@@ -21,8 +22,11 @@ export function registerCatalogRoutes(
   store: Store,
 ): void {
   registerArtifacts(app, config, gateway)
-  app.get("/api/harnesses", async () => {
-    const disabled = await readDisabledHarnesses(store)
+  registerKnowledge(app, config, gateway, store)
+  app.get("/api/harnesses", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    const { disabled } = await readHarnessPolicy(store, user ? { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" } : undefined, config)
+    reply.header("cache-control", "private, no-store")
     return {
       harnesses: await orchestrator.listEnabledHarnesses(disabled),
       defaults: await resolveSessionDefaults(store, config, disabled),

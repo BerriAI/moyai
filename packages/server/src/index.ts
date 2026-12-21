@@ -27,6 +27,7 @@ import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
 import { ConnectorOAuth } from "./gateway/connector-oauth.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
+import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
 import { stripTrailingSlashes } from "./gateway/url.js"
 import { GatewaySpendClient } from "./gateway/spend.js"
@@ -155,7 +156,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       store, config, orchestrator, slackLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
-      (userId, revision) => gateway.listModels(userId, revision, "sender"),
+      (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
     )
     : undefined
   if (slack) {
@@ -289,7 +290,21 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes)
   registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
-  registerBotRoutes(app, config, store, orchestrator, gateway.skills)
+  if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
+    gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)
+  }
+  const syncBots = () => {
+    void gateway.botKnowledge?.sync().catch(() => app.log.warn("Bot knowledge registration failed. Will retry."))
+  }
+  if (gateway.botKnowledge) {
+    let timer: NodeJS.Timeout
+    app.addHook("onReady", async () => {
+      syncBots()
+      timer = setInterval(syncBots, 5 * 60_000).unref()
+    })
+    app.addHook("onClose", async () => clearInterval(timer))
+  }
+  registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)
   registerOrchestration(app, config, store, orchestrator, github.connections, automationService)
@@ -308,12 +323,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
-  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews, github.connections)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections)
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
-  // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()
-    void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
+    orchestrator.goals.start()
   })
 
   // Internal checkpoint blob relay for remote sandbox Pods. Direct S3 needs no relay.
@@ -377,6 +391,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
     await orchestrator.wakes.stop()
+    await orchestrator.goals.stop()
     const timeout = setTimeout(() => {
       app.server.closeAllConnections()
       for (const socket of upgradeSockets) socket.destroy()
