@@ -346,6 +346,24 @@ export class SlackSteering {
     return true
   }
 
+  async anonymousAuthorized(
+    installation: string, workspaceId: string, session: Pick<Session, "userId" | "teamId">, source: Record<string, string>,
+    phase: "admission" | "delivery",
+  ) {
+    const { channel, threadTs, ownerId, senderId, ts, linkId, ownerPolicyId } = source
+    if (source.anonymousRoute !== "true" || !ownerId || !senderId || ownerId === senderId ||
+      !channel || !threadTs || !ts || ts === threadTs || !linkId || !ownerPolicyId) return false
+    if (!await this.members(installation, workspaceId, channel, ownerId, senderId)) return false
+    const [thread, owner] = await Promise.all([
+      this.read(key(installation, channel, threadTs)),
+      this.otherProfile(installation, ownerId),
+    ])
+    return !!thread && !!owner && isOwner(thread.owner, owner) &&
+      session.userId === owner.account.userId && session.teamId === owner.account.teamId &&
+      owner.linkId === linkId && owner.policyId === ownerPolicyId && owner.allowOrganization &&
+      !thread.access[senderId] && (phase === "delivery" || !ignoresReply(thread, ts))
+  }
+
   async anonymousRoute(request: SlackRequest, workspaceId: string): Promise<ConversationRoute | undefined> {
     const { installation, channel, threadTs, ts, userId } = request
     if (!threadTs || threadTs === ts || request.command || this.sessionCommands.isChatCommand(request.message.text)) return
@@ -354,13 +372,11 @@ export class SlackSteering {
     if (!thread || ignoresReply(thread, ts) || thread.owner.senderId === userId || thread.access[userId]) return
     const owner = await this.otherProfile(installation, thread.owner.senderId)
     if (!owner || !isOwner(thread.owner, owner) || !owner.allowOrganization) return
-    const allowed = async () => {
-      if (!await this.members(installation, workspaceId, channel, owner.senderId, userId)) return false
-      const [latest, profile] = await Promise.all([this.read(id), this.otherProfile(installation, owner.senderId)])
-      return !!latest && !!profile && isOwner(latest.owner, profile) && profile.linkId === owner.linkId
-        && profile.policyId === owner.policyId && profile.allowOrganization && !latest.access[userId] && !ignoresReply(latest, ts)
-    }
+    const source = { ownerId: owner.senderId, anonymousRoute: "true", ownerPolicyId: owner.policyId }
+    const allowed = () => this.anonymousAuthorized(installation, workspaceId, owner.account, {
+      ...source, channel, threadTs, ts, senderId: userId, linkId: owner.linkId,
+    }, "admission")
     if (!await allowed()) return
-    return { owner, source: { ownerId: owner.senderId }, allowed }
+    return { owner, source, allowed }
   }
 }
