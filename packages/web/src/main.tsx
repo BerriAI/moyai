@@ -1133,7 +1133,7 @@ function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackRetur
   React.useLayoutEffect(initializeAppearance, [])
   const [slack, setSlack] = React.useState(initialSlack)
   return <GatewaySignIn>{(account, update) => {
-    if (!slack) return <AccountQueries accountId={account?.id}><App account={account} onAccountChange={update} /></AccountQueries>
+    if (!slack) return <AccountQueries><App account={account} onAccountChange={update} /></AccountQueries>
     const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
     return slack.signIn ? <SlackSignIn {...props} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
   }}</GatewaySignIn>

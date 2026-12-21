@@ -37,10 +37,14 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
   const [error, setError] = React.useState(() => new URLSearchParams(location.search).get("bot_slack_error") || "")
   const [picker, setPicker] = React.useState<Picker>()
   const queryKey = ["bot-slack", bot.id]
+  const opened = React.useRef(Date.now())
   const query = useQuery({
     queryKey,
-    // A fetch lets the server start a due app update, except while one is running: then it only checks on it.
-    queryFn: () => api.botSlack(bot.id, !!queryClient.getQueryData<BotSlackStatus>(queryKey)?.migrating),
+    // Opening the tab lets the server start a due app update. Once this visit has seen one running, fetches only check on it.
+    queryFn: () => {
+      const seen = queryClient.getQueryState<BotSlackStatus>(queryKey)
+      return api.botSlack(bot.id, !!seen?.data?.migrating && seen.dataUpdatedAt >= opened.current)
+    },
     refetchInterval: ({ state }) => state.data?.migrating && !busy && !picker ? 1000 : false,
   })
   const status = query.data
@@ -73,8 +77,9 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
     await refresh()
   }
   async function save(next: BotSlackAccess) {
-    await api.saveBotSlackAccess(bot.id, next)
-    await refresh()
+    const access = await api.saveBotSlackAccess(bot.id, next)
+    queryClient.setQueryData<BotSlackStatus>(queryKey, current => current && { ...current, access })
+    void refresh()
   }
   // While an app update runs, the check repeats every second, so one failed check is not worth showing.
   const failure = error || (query.error && !status?.migrating ? errorMessage(query.error) : "")

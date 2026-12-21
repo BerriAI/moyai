@@ -9,6 +9,7 @@ import { SearchSelect } from "./SearchSelect"
 import type { AutomationFilter } from "../appRoute"
 import "./automations.css"
 
+type AutomationList = Awaited<ReturnType<typeof api.listAutomations>>
 const automationsKey = ["automations"]
 
 type Trigger = "schedule" | "slack" | "webhook"
@@ -101,11 +102,14 @@ export function BotSchedules({
     return () => clearTimeout(timer)
   }, [notice])
 
-  // Every write ends here, so a list response that started before the write never lands after it.
-  const refresh = React.useCallback(async () => {
+  // Every write ends here: it shows its own response at once, then refetches the list in the background.
+  // Cancelling first keeps a list response that started before the write from landing after it.
+  async function applyWrite(change: (list: Automation[]) => Automation[]) {
     await queryClient.cancelQueries({ queryKey: automationsKey })
-    await queryClient.invalidateQueries({ queryKey: automationsKey })
-  }, [queryClient])
+    queryClient.setQueryData<AutomationList>(automationsKey, list => list && { ...list, automations: change(list.automations) })
+    void queryClient.invalidateQueries({ queryKey: automationsKey })
+    if (rowAction.isError) rowAction.reset()
+  }
   const loading = automations.isPending
   const items = React.useMemo(
     () => (automations.data?.automations ?? []).filter(item => !scopedBot || item.botId === scopedBot.id && item.triggerType === "cron"),
@@ -122,7 +126,7 @@ export function BotSchedules({
         return onOpenSession(sessionId)
       }
       const { automation } = await api.updateAutomation(item.id, { enabled: !item.enabled })
-      await refresh()
+      await applyWrite(list => list.map(value => value.id === item.id ? automation : value))
       setNotice(`${item.name} ${automation.enabled ? "resumed" : "paused"}.`)
     },
     onMutate: () => setNotice(""),
@@ -134,7 +138,7 @@ export function BotSchedules({
     mutationFn: (body: Partial<Automation>) =>
       editing ? api.updateAutomation(editing.id, body) : api.createAutomation(body),
     onSuccess: async ({ automation }) => {
-      await refresh()
+      await applyWrite(list => editing ? list.map(item => item.id === automation.id ? automation : item) : [automation, ...list])
       setOpen(false)
       setNotice(`${automation.name} ${editing ? "updated" : "created"}.`)
       clearFilters()
@@ -145,8 +149,8 @@ export function BotSchedules({
   const formIssue = formError || (saveMutation.error ? errorMessage(saveMutation.error) : "")
   const removeMutation = useMutation({
     mutationFn: (item: Automation) => api.deleteAutomation(item.id),
-    onSuccess: async () => {
-      await refresh()
+    onSuccess: async (_removed, item) => {
+      await applyWrite(list => list.filter(value => value.id !== item.id))
       setRemoving(undefined)
     },
   })
@@ -218,7 +222,7 @@ export function BotSchedules({
     <div className="panel-content">
       {scopedBot ? <div className="bot-work-heading"><h2>Schedules</h2><Button size="sm" disabled={!scopedBot.enabled} onClick={() => openEditor()}><Plus />New schedule</Button></div>
         : <PanelHeader title="Automations"><Button onClick={() => openEditor()}><Plus />New automation</Button></PanelHeader>}
-      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => { rowAction.reset(); void refresh() }}>Refresh</Button></ErrorNotice>}
+      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => { rowAction.reset(); void automations.refetch() }}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
       {items.length > 0 && <div className="management-toolbar">
         <SearchField value={search} onChange={setSearch} placeholder="Search automations" />

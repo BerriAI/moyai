@@ -8,12 +8,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
  * offline instead of waiting for the connection: views show errors inline with their own retry button.
  * A view that needs polling asks for it on its query.
  */
-export function AccountQueries({ accountId, children }: { accountId?: string; children: React.ReactNode }) {
-  const client = React.useMemo(() => new QueryClient({
+export function AccountQueries({ children }: { children: React.ReactNode }) {
+  const [client] = React.useState(() => new QueryClient({
     defaultOptions: {
       queries: { retry: false, refetchOnWindowFocus: false, networkMode: "always" },
       mutations: { networkMode: "always" },
     },
-  }), [accountId])
+  }))
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>
 }

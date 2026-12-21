@@ -606,11 +606,12 @@ test("the visible Weekly account brief starter fills a new bot schedule", async 
   assert.match(modal.querySelector("textarea")?.value ?? "", /upcoming customer conversations/)
 })
 
-test("bot schedules stay in step with each write, show only the latest failure and start empty for the next sign-in", async t => {
+test("bot schedules show each write at once, keep an older list response out, show only the latest failure and start empty for the next sign-in", async t => {
   const { bot, chat } = botChat()
-  const schedule = AutomationSchema.parse({ id: "digest", name: "Daily digest", ownerId: bot.ownerId, botId: bot.id,
-    triggerType: "cron", cronExpression: "0 9 * * *", prompt: "Summarize", createdAt: bot.createdAt, updatedAt: bot.updatedAt })
-  let saved: typeof schedule[] = []
+  type Stored = ReturnType<typeof AutomationSchema.parse>
+  const created = { id: "brief", ownerId: bot.ownerId, createdAt: bot.createdAt, updatedAt: bot.updatedAt }
+  let saved: Stored[] = []
+  let failing = false
   let deliverOld!: (response: Response) => void
   const hold = () => new Promise<Response>(resolve => { deliverOld = resolve })
   const current = async () => Response.json({ automations: saved })
@@ -618,25 +619,25 @@ test("bot schedules stay in step with each write, show only the latest failure a
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (path === "/api/automations" && !init?.method) return list()
-    if (path === "/api/automations") return Response.json({ automation: (saved = [schedule])[0] })
-    if (init?.method === "DELETE") saved = []
-    if (init?.method === "PATCH" || init?.method === "POST") {
-      return Response.json({ error: init.method === "PATCH" ? "Pause failed" : "Run failed" }, { status: 500 })
-    }
-    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+    if (!path.startsWith("/api/automations")) return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+    if (failing) return Response.json({ error: `${init!.method} failed` }, { status: 500 })
+    saved = init!.method === "DELETE" ? [] : [AutomationSchema.parse({ ...created, ...saved[0], ...JSON.parse(String(init!.body)) })]
+    return Response.json({ automation: saved[0] })
   })
   const { container, render, renderProfiles } = await sessionView(t)
   const { onlineManager } = await import("@tanstack/react-query")
   onlineManager.setOnline(false)
   t.after(() => onlineManager.setOnline(true))
   const page = () => document.body.textContent!
+  const row = () => document.querySelector(".automation-row")?.textContent ?? ""
   const click = (name: string) => clickButton(document.body, name)
+  const press = (label: string) => act(async () => document.querySelector<HTMLButtonElement>(`[aria-label="${label} Weekly account brief"]:enabled`)!.click())
   const openSchedules = async () => {
     await render(false, chat(bot.ownerId))
     await clickButton(container, "Settings")
     await click("Automations")
   }
-  const deliverOldList = (automations: typeof saved) => act(async () => deliverOld(Response.json({ automations })))
+  const deliverOldList = (automations: Stored[]) => act(async () => deliverOld(Response.json({ automations })))
 
   await openSchedules()
   await click("New schedule")
@@ -644,19 +645,27 @@ test("bot schedules stay in step with each write, show only the latest failure a
   list = current
   await click("Create schedule")
   await deliverOldList([])
-  assert.match(page(), /Daily digest/)
+  assert.match(row(), /Weekly account brief/)
 
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Pause Daily digest"]')!.click())
-  assert.match(page(), /Pause failed/)
+  list = hold
+  await press("Pause")
+  assert.match(row(), /Paused/)
+  failing = true
+  await press("Resume")
+  assert.match(page(), /PATCH failed/)
   await click("Run now")
-  assert.match(page(), /Run failed/)
-  assert.doesNotMatch(page(), /Pause failed/)
+  assert.match(page(), /POST failed/)
+  assert.doesNotMatch(page(), /PATCH failed/)
+  failing = false; list = current
+  await press("Edit")
+  await click("Save changes")
+  assert.doesNotMatch(page(), /POST failed/)
 
   await renderProfiles()
   list = async () => Response.json({ error: "List unavailable" }, { status: 500 })
   await openSchedules()
   assert.match(page(), /List unavailable/)
-  assert.doesNotMatch(page(), /Loading schedules|Daily digest/)
+  assert.doesNotMatch(page(), /Loading schedules|Weekly account brief/)
   list = current
   await click("Refresh")
 
@@ -664,31 +673,34 @@ test("bot schedules stay in step with each write, show only the latest failure a
   await click("General")
   await click("Automations")
   list = current
+  const removed = saved
   await click("Remove")
   await click("Remove schedule")
   assert.match(page(), /No schedules yet/)
-  await deliverOldList([schedule])
-  assert.doesNotMatch(page(), /Daily digest/)
+  await deliverOldList(removed)
+  assert.equal(row(), "")
 })
 
-test("the bot Slack tab keeps checking a running app update until it finishes", async t => {
+test("the bot Slack tab asks for the full status on each visit and only checks on a running app update until it finishes", async t => {
   const { bot, chat } = botChat()
   const fetches: string[] = []
   t.mock.timers.enable({ apis: ["setInterval"] })
   t.mock.method(globalThis, "fetch", async (path: string) => {
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (!path.includes("/slack")) return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
-    if (fetches.push(path) === 3) return Response.json({ error: "Check failed" }, { status: 500 })
-    return Response.json({ available: true, linked: true, authorized: true, name: "Scout", migrating: fetches.length < 4 })
+    if (fetches.push(path) === 4) return Response.json({ error: "Check failed" }, { status: 500 })
+    return Response.json({ available: true, linked: true, authorized: true, name: "Scout", migrating: fetches.length < 5 })
   })
   const { render } = await sessionView(t, "/sessions/alex?bot_slack=connected")
   await render(false, chat(bot.ownerId))
-  for (const _check of [2, 3]) await act(async () => t.mock.timers.tick(1000))
+  await clickButton(document.body, "General")
+  await clickButton(document.body, "Slack")
+  for (const _check of [3, 4]) await act(async () => t.mock.timers.tick(1000))
   assert.match(document.body.textContent!, /Updating…/)
   assert.doesNotMatch(document.body.textContent!, /Check failed/)
   await act(async () => t.mock.timers.tick(1000))
   assert.doesNotMatch(document.body.textContent!, /Updating…/)
-  assert.deepEqual(fetches.map(path => path.endsWith("?checkOnly=true")), [false, true, true, true])
+  assert.deepEqual(fetches.map(path => path.endsWith("?checkOnly=true")), [false, false, true, true, true])
 })
 
 test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {
