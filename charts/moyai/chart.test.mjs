@@ -167,6 +167,11 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.match(rendered, /^  updateStrategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxSurge: 0\n      maxUnavailable: ("?)25%\1$/m)
   })
 
+  it("keeps the parallel rollout default when upgrading with old values", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.updateStrategy=null"], ["--is-upgrade"])
+    assert.match(rendered, /^  updateStrategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxSurge: 0\n      maxUnavailable: ("?)25%\1$/m)
+  })
+
   it("renders custom integer and percentage rollout limits", () => {
     const integer = renderTemplate("sandbox-image-prepull", [enabled, "sandboxImagePrepull.updateStrategy.rollingUpdate.maxUnavailable=3"])
     assert.match(integer, /^      maxUnavailable: 3$/m)
