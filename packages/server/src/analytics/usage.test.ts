@@ -378,6 +378,9 @@ describe("GatewaySpendClient", () => {
               "moyai-session:sess-a": { metrics: { spend: 4, prompt_tokens: 300, completion_tokens: 100 } },
               "moyai-session:sess-b": { metrics: { spend: 2, prompt_tokens: 100, completion_tokens: 50 } },
             },
+            model_groups: {
+              "anthropic/claude-opus-5-5": { metrics: { spend: 6, prompt_tokens: 400, completion_tokens: 150 } },
+            },
           },
         }],
       }))
@@ -401,6 +404,12 @@ describe("GatewaySpendClient", () => {
       // Tokens reconcile with the `moyai` tag independently of spend (sessions use more tokens per dollar here).
       assert.equal(result.entries.reduce((sum, entry) => sum + entry.totalTokens, 0), 1200)
       assert.equal(result.entries.reduce((sum, entry) => sum + entry.promptTokens, 0), 950)
+      // Remaining spend per model is the gateway's model total minus session spend on that model.
+      const residualByModel = new Map(unattributed.map(entry => [entry.model, entry]))
+      assert.equal(residualByModel.get("anthropic/claude-opus-5-5")?.spendUsd, 2)
+      assert.equal(residualByModel.get("anthropic/claude-opus-5-5")?.totalTokens, 450)
+      assert.equal(residualByModel.get("openai/gpt-5.4")?.spendUsd, 2)
+      assert.deepEqual(result.sessionModels?.map(row => [row.model, row.spendUsd]), [["anthropic/claude-opus-5-5", 6]])
     } finally {
       server.closeAllConnections()
       server.close()
@@ -481,6 +490,39 @@ describe("GatewaySpendClient", () => {
       assert.equal(result.source, "unavailable")
       assert.match(result.message ?? "", /request tags/)
       assert.equal(calls, 0)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it("stops serving cached spend once request tags are turned off", async () => {
+    let calls = 0
+    const server = createHttpServer((_req, res) => {
+      calls++
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ results: [] }))
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const config = loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` })
+      let tagsEnabled = true
+      const options = {
+        current: async () => ({ ...config, gatewayRequestTagsEnabled: tagsEnabled }),
+        snapshot: () => ({ ...config, gatewayRequestTagsEnabled: tagsEnabled }),
+      } as unknown as ConstructorParameters<typeof GatewaySpendClient>[3]
+      const client = new GatewaySpendClient(config, undefined, undefined, options)
+      const params = { startDate: "2026-04-09", endDate: "2026-04-15" }
+
+      assert.equal((await client.fetchSpend(params)).source, "litellm")
+      tagsEnabled = false
+      const afterDisable = await client.fetchSpend(params)
+      assert.equal(afterDisable.source, "unavailable")
+      assert.match(afterDisable.message ?? "", /request tags/)
+      const callsWhileDisabled = calls
+      tagsEnabled = true
+      assert.equal((await client.fetchSpend(params)).source, "litellm")
+      assert.ok(calls > callsWhileDisabled, "re-enabling tags reloads instead of reusing the stale cache entry")
     } finally {
       server.closeAllConnections()
       server.close()

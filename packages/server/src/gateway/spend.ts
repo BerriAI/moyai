@@ -60,6 +60,16 @@ export interface GatewaySpendResult {
   source: "litellm" | "unavailable"
   message?: string
   entries: GatewaySpendEntry[]
+  /** Daily spend by model across the requested session tags, for the model breakdown of session-attributed spend. */
+  sessionModels?: GatewayModelSpend[]
+}
+
+export interface GatewayModelSpend {
+  date: string
+  model: string
+  provider: string
+  spendUsd: number
+  totalTokens: number
 }
 
 export interface GatewaySpendParams {
@@ -149,8 +159,12 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
 
   async fetchSpend(params: GatewaySpendParams & { refresh?: boolean }): Promise<GatewaySpendResult> {
     const gateway = await this.gatewayIdentity()
-    // Without a known gateway there is nothing safe to cache against; read through.
+    // Without a known gateway, or with request tags turned off, there is nothing safe to cache; read through.
     if (gateway === null) return this.loadSpend(params)
+    if (!(await this.effectiveOptions()).gatewayRequestTagsEnabled) {
+      this.cache.clear()
+      return this.loadSpend(params)
+    }
     const sessionIds = [...new Set(params.sessionIds ?? [])].sort()
     const cacheKey = JSON.stringify([
       gateway,
@@ -173,8 +187,8 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     const pending = this.inflight.get(cacheKey)
     if (pending) return pending
     const promise = this.loadSpend(params).then(result => {
+      this.cache.delete(cacheKey)
       if (result.source === "litellm") {
-        this.cache.delete(cacheKey)
         if (this.cache.size >= 64) {
           const oldest = this.cache.keys().next().value
           if (oldest) this.cache.delete(oldest)
@@ -249,52 +263,59 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     }
 
     const entries: GatewaySpendEntry[] = []
-    const attributedByDate = new Map<string, { spend: number; prompt: number; completion: number; total: number }>()
+    // Session tags are disjoint (a request carries one session tag), so summing their model breakdowns
+    // gives session-attributed usage per day and model without double counting.
+    const sessionByDateModel = new Map<string, Map<string, ReturnType<typeof tokenMetrics>>>()
     for (const response of parsed.slice(1)) {
       for (const day of response.results) {
         const date = parseDateKey(day.date)
         for (const [tag, bucket] of Object.entries(day.breakdown?.entities ?? {})) {
           if (!tag.startsWith("moyai-session:")) continue
           const entry = sessionEntry(bucket.metrics, date, tag.slice("moyai-session:".length), tag)
-          if (entry.spendUsd <= 0 && entry.totalTokens <= 0) continue
-          entries.push(entry)
-          const attributed = attributedByDate.get(date) ?? { spend: 0, prompt: 0, completion: 0, total: 0 }
-          attributed.spend += entry.spendUsd
-          attributed.prompt += entry.promptTokens
-          attributed.completion += entry.completionTokens
-          attributed.total += entry.totalTokens
-          attributedByDate.set(date, attributed)
+          if (entry.spendUsd > 0 || entry.totalTokens > 0) entries.push(entry)
+        }
+        const byModel = sessionByDateModel.get(date) ?? new Map<string, ReturnType<typeof tokenMetrics>>()
+        for (const [model, bucket] of Object.entries(day.breakdown?.model_groups ?? day.breakdown?.models ?? {})) {
+          const usage = tokenMetrics(bucket.metrics)
+          const sum = byModel.get(model) ?? { spend: 0, prompt: 0, completion: 0, total: 0 }
+          sum.spend += usage.spend
+          sum.prompt += usage.prompt
+          sum.completion += usage.completion
+          sum.total += usage.total
+          byModel.set(model, sum)
+        }
+        sessionByDateModel.set(date, byModel)
+      }
+    }
+
+    const sessionModels: GatewayModelSpend[] = []
+    for (const [date, byModel] of sessionByDateModel) {
+      for (const [model, usage] of byModel) {
+        if (usage.spend > 0 || usage.total > 0) {
+          sessionModels.push({ date, model, provider: inferProvider(model), spendUsd: usage.spend, totalTokens: usage.total })
         }
       }
     }
 
-    // Remaining `moyai` usage (untagged sessions, older traffic, or sessions outside the list), split by model.
-    // Spend and each token count are apportioned independently so totals reconcile with the `moyai` tag.
+    // Remaining `moyai` usage (untagged sessions, older traffic, or sessions outside the list): the gateway's
+    // per-model totals minus session-attributed usage for that model, so model and overall totals match LiteLLM.
     for (const day of parsed[0].results) {
       const date = parseDateKey(day.date)
-      const models = Object.entries(day.breakdown?.model_groups ?? day.breakdown?.models ?? {})
-        .map(([model, bucket]) => ({ model, ...tokenMetrics(bucket.metrics) }))
-      const attributed = attributedByDate.get(date) ?? { spend: 0, prompt: 0, completion: 0, total: 0 }
-      const residual = (key: "spend" | "prompt" | "completion" | "total") => {
-        const total = models.reduce((sum, row) => sum + row[key], 0)
-        const left = total - attributed[key]
-        return (row: (typeof models)[number]) => (total > 0 && left > 1e-9 ? row[key] * (left / total) : 0)
-      }
-      const spendOf = residual("spend")
-      const promptOf = residual("prompt")
-      const completionOf = residual("completion")
-      const totalOf = residual("total")
-      for (const row of models) {
+      const sessionUsage = sessionByDateModel.get(date)
+      for (const [model, bucket] of Object.entries(day.breakdown?.model_groups ?? day.breakdown?.models ?? {})) {
+        const usage = tokenMetrics(bucket.metrics)
+        const attributed = sessionUsage?.get(model) ?? { spend: 0, prompt: 0, completion: 0, total: 0 }
+        const spendUsd = usage.spend - attributed.spend
         const entry: GatewaySpendEntry = {
           sessionId: null,
           userId: null,
           teamId: null,
-          model: row.model,
-          provider: inferProvider(row.model),
-          spendUsd: spendOf(row),
-          promptTokens: Math.round(promptOf(row)),
-          completionTokens: Math.round(completionOf(row)),
-          totalTokens: Math.round(totalOf(row)),
+          model,
+          provider: inferProvider(model),
+          spendUsd: spendUsd > 1e-9 ? spendUsd : 0,
+          promptTokens: Math.max(0, usage.prompt - attributed.prompt),
+          completionTokens: Math.max(0, usage.completion - attributed.completion),
+          totalTokens: Math.max(0, usage.total - attributed.total),
           date,
           tags: [MOYAI_TAG],
         }
@@ -302,7 +323,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
       }
     }
 
-    return { source: "litellm", entries }
+    return { source: "litellm", entries, sessionModels }
   }
 
   private async fetchTagRollupChunk(params: GatewaySpendParams, tags: string[]): Promise<RollupChunk> {

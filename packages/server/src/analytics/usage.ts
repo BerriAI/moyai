@@ -205,6 +205,18 @@ export class UsageAnalyticsService {
     const sessionSpend = new Map<string, SessionSpendAccumulator>()
     const dailySpend = new Map<string, { spendUsd: number; totalTokens: number; spendByFeature: Record<UsageAnalyticsFeature, number> }>()
     const modelSpend = new Map<string, { provider: string; spendUsd: number; totalTokens: number; sessions: Set<string>; runs: number }>()
+    const addModelSpend = (model: string, provider: string, spendUsd: number, tokens: number) => {
+      const bucket = modelSpend.get(model) ?? {
+        provider: provider || inferProviderFromModel(model),
+        spendUsd: 0,
+        totalTokens: 0,
+        sessions: new Set<string>(),
+        runs: 0,
+      }
+      bucket.spendUsd += spendUsd
+      bucket.totalTokens += tokens
+      modelSpend.set(model, bucket)
+    }
 
     let totalSpendUsd = 0
     let previousSpendUsd = 0
@@ -259,18 +271,14 @@ export class UsageAnalyticsService {
         sessionSpend.set(matchedSession.id, acc)
       }
 
-      const modelKey = entry.model || matchedSession?.modelId || "unknown"
-      const modelBucket = modelSpend.get(modelKey) ?? {
-        provider: entry.provider || inferProviderFromModel(modelKey),
-        spendUsd: 0,
-        totalTokens: 0,
-        sessions: new Set<string>(),
-        runs: 0,
-      }
-      modelBucket.spendUsd += entry.spendUsd
-      modelBucket.totalTokens += entry.totalTokens
-      if (matchedSession) modelBucket.sessions.add(matchedSession.id)
-      modelSpend.set(modelKey, modelBucket)
+      // Session-attributed spend gets its model split from spendResult.sessionModels below.
+      if (!entry.model) continue
+      addModelSpend(entry.model, entry.provider, entry.spendUsd, entry.totalTokens)
+    }
+
+    for (const row of spendResult.sessionModels ?? []) {
+      if (row.date < window.startDate || row.date > window.endDate) continue
+      addModelSpend(row.model, row.provider, row.spendUsd, row.totalTokens)
     }
 
     const sessionRows: UsageAnalyticsSessionRow[] = currentSessions
