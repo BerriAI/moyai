@@ -3107,6 +3107,7 @@ export class SessionOrchestrator {
         ? "Resume this session for the saved task. This scheduled wake keeps the access of the conversation that scheduled it."
         : "Resume this session for the saved task. This is an automatic wake, not new authorization.",
       wake.cron ? "The schedule already repeats. Do not create another copy." : "",
+      "If this wake finds nothing new to report, say nothing: produce no visible text this turn, not even a status line or a 'no update' note, so nothing is delivered.",
       wake.prompt,
     ].filter(Boolean).join("\n\n")
     if (continuation) continuation.message.text = interactive ? continuation.ownerText : prompt
