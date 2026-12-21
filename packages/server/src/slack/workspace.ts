@@ -385,7 +385,7 @@ export class SlackWorkspace {
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
     this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, listModels)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
-    this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this))
+    this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this), sessions)
     this.profiles = new ProfileStore(store, this.box)
     const commands = new SlackSessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
@@ -1023,8 +1023,8 @@ export class SlackWorkspace {
   }
 
   /**
-   * Applies a signed Save tap or legacy click on the profile, agent or model
-   * picker. The clicker must be a linked sender whose own conversation
+   * Applies signed approvals and picker clicks. Approvals bind to the original
+   * turn; picker clicks require a linked sender whose own conversation
    * binding covers this thread, so a teammate's tap can never change
    * someone else's session.
    */
@@ -1081,6 +1081,10 @@ export class SlackWorkspace {
     const settings = await this.current()
     if (!settings?.botToken || settings.installation !== installation || settings.workspaceId !== click.teamId) return
     const responseUrl = click.responseUrl
+    if (click.kind === "approval") {
+      const result = await this.notices.decide(installation, click)
+      return responseUrl ? () => this.respondInteraction(responseUrl, result, true) : undefined
+    }
     const respond = (text: string) => responseUrl ? () => this.respondInteraction(responseUrl, text) : undefined
     const owner = await this.pickerOwner(installation, click)
     if (typeof owner === "string") return respond(owner)
