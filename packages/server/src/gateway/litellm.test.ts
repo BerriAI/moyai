@@ -336,7 +336,7 @@ describe("gateway model catalog cache", () => {
     const first = membership()
     await started
     const second = membership()
-    await new Promise<void>(resolve => setImmediate(resolve))
+    await setImmediate()
     release()
     const [models, shared] = await Promise.all([first, second])
     assert.deepEqual(models.map(model => model.id), ["chat"])
