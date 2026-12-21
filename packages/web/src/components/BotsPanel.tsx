@@ -256,9 +256,10 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
   </section>
 }
 
-export function BotSidebar({ current, sessions, onOpenSession, onManage, collapse, toolsEnabled }: {
+export function BotSidebar({ current, sessions, accountId, onOpenSession, onManage, collapse, toolsEnabled }: {
   collapse?: React.ReactNode
   toolsEnabled?: boolean
+  accountId?: string
   current: Session; sessions: Session[]; onOpenSession: (id: string) => void; onManage: () => void
 }) {
   const [bots, setBots] = React.useState<Bot[]>([])
@@ -267,12 +268,19 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
   const chat = useBotChat(onOpenSession)
   React.useEffect(() => {
     let active = true
-    void api.listBots("mine").then(({ bots }) => {
+    void api.listBots().then(({ bots }) => {
       if (active) setBots(bots.filter(bot => bot.enabled))
     }).catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
   }, [current.botId])
   const tasks = sessions.filter(s => s.taskKey && (s.botId === current.botId || s.parentSessionId === current.id))
+  const mine = bots.filter(bot => !accountId || bot.ownerId === accountId)
+  const shared = bots.filter(bot => accountId && bot.ownerId !== accountId)
+  const row = (bot: Bot) => <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}
+    aria-current={current.isBotChat && current.botId === bot.id ? "page" : undefined}
+    onClick={() => void chat.open(bot)}>
+    <BotAvatar bot={bot} /><span className="session-title">{bot.name}</span>
+  </button>
   return <>
     <header>
       <h2>All Bots</h2>
@@ -281,11 +289,11 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
     </header>
     {(error || chat.error) && <ErrorNotice>{error || chat.error}</ErrorNotice>}
     <div className="bot-sidebar-list">
-      {bots.map(bot => <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}
-        aria-current={current.isBotChat && current.botId === bot.id ? "page" : undefined}
-        onClick={() => void chat.open(bot)}>
-        <BotAvatar bot={bot} /><span className="session-title">{bot.name}</span>
-      </button>)}
+      {mine.map(row)}
+      {shared.length > 0 && <>
+        <h3>Shared with me</h3>
+        {shared.map(row)}
+      </>}
       {tasks.length > 0 && <>
         <h3>Sessions</h3>
         {tasks.map(task => <button key={task.id} className="sidebar-link" onClick={() => onOpenSession(task.id)}

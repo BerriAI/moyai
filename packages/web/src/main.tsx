@@ -299,6 +299,38 @@ function App({ account, onAccountChange }: {
     navigateSession(id)
   }
 
+  // The bots rail icon lands in a bot chat; its sidebar covers navigation, and
+  // the catalog stays behind the explicit "All Bots" links for management.
+  const openingBots = React.useRef(false)
+  const openBots = async () => {
+    setMobileOpen(false)
+    const selected = sessions.find(s => s.id === activeSessionIdRef.current)
+    if (routeRef.current.tab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey)) return
+    const recent = sessions
+      .filter(s => s.isBotChat && s.botId && s.status !== "archived")
+      .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))[0]
+    if (recent) {
+      setSessionsCollapsed(false)
+      navigateSession(recent.id)
+      return
+    }
+    if (openingBots.current) return
+    openingBots.current = true
+    try {
+      const { bots } = await api.listBots()
+      const bot = bots.find(b => b.enabled)
+      if (bot) {
+        const { session } = await api.openBotChat(bot.id)
+        setSessionsCollapsed(false)
+        navigateSession(session.id)
+        void refreshSessions().catch(() => {})
+        return
+      }
+    } catch { /* The catalog can report the failure and offers a retry. */ }
+    finally { openingBots.current = false }
+    navigate(defaultRoute("bots"))
+  }
+
   function openSettings(section: SettingsSection) {
     navigate({ tab: "settings", section })
   }
@@ -776,6 +808,7 @@ function App({ account, onAccountChange }: {
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
+        onOpenBots={() => void openBots()}
         folders={folders}
         onOrganized={() => refreshSessions().catch(() => {})}
         sessions={sessions}
