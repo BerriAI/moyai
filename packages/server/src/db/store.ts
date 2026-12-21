@@ -331,6 +331,7 @@ export interface Store {
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
   /** Inserts only when the key is absent and returns the stored winner, so concurrent replicas converge on one value. */
   initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting>
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T>
   /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
   withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
 
@@ -2158,6 +2159,13 @@ export class PostgresStore implements Store {
     return stored
   }
 
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T> {
+    return this.db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`moyai-setting:${key}`}, 0))`)
+      return fn(new PostgresStore(this.pool, tx))
+    })
+  }
+
   async listSandboxPlugins(): Promise<SandboxPlugin[]> {
     const rows = await this.db.select().from(sandboxPluginsTable).orderBy(asc(sandboxPluginsTable.id))
     const plugins: SandboxPlugin[] = []
@@ -3071,6 +3079,18 @@ export class MemoryStore implements Store {
       this.settings.set(key, { value: structuredClone(value), updatedAt: new Date().toISOString() })
     }
     return (await this.getSetting(key))!
+  }
+
+  private settingUpdates = new Map<string, Promise<void>>()
+
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T> {
+    const result = (this.settingUpdates.get(key) ?? Promise.resolve()).then(() => fn(this))
+    const tail = result.then(() => {}, () => {})
+    this.settingUpdates.set(key, tail)
+    void tail.then(() => {
+      if (this.settingUpdates.get(key) === tail) this.settingUpdates.delete(key)
+    })
+    return result
   }
 
   async listSandboxPlugins(): Promise<SandboxPlugin[]> {

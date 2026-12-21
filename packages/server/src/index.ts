@@ -18,6 +18,7 @@ import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, t
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
+import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
@@ -151,7 +152,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const warmSlots = config.openSandboxDomain && store instanceof PostgresStore
     ? store.warmSlots(config.internalUrl)
     : undefined
-  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings)
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings, () => readSandboxPoolsConfig(store))
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)
@@ -305,7 +306,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
-  registerSandboxRoutes(app, config, sandboxRegistry, sandboxes)
+  registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
   registerBotRoutes(app, config, store, orchestrator, gateway.skills)
   const automationService = new AutomationService(config, store, scheduler)

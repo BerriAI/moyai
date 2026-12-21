@@ -23,6 +23,8 @@ import type {
   RuntimeSettingsInput,
   RuntimeSettingsView,
   SandboxPlugin,
+  SandboxPoolsUpdate,
+  SandboxPoolsView,
   CreateSandboxPluginInput,
   InstallGitSandboxPluginInput,
   UpdateSandboxPluginInput,
@@ -348,6 +350,9 @@ export const api = {
     }),
 
   listSandboxes: () => req<{ sandboxes: SandboxPlugin[] }>("/api/sandboxes"),
+  getSandboxPools: () => req<SandboxPoolsView>("/api/admin/sandboxes/pools"),
+  updateSandboxPools: (body: SandboxPoolsUpdate) =>
+    req<SandboxPoolsView>("/api/admin/sandboxes/pools", { method: "PUT", body: JSON.stringify(body) }),
   getSandbox: (id: string) => req<{ sandbox: SandboxPlugin }>(`/api/sandboxes/${encodeURIComponent(id)}`),
   createSandbox: (body: CreateSandboxPluginInput) =>
     req<{ sandbox: SandboxPlugin }>("/api/admin/sandboxes", { method: "POST", body: JSON.stringify(body) }),

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER, type SandboxPoolsConfig } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
 import pg from "pg"
 import { loadConfig, type AppConfig } from "../config.js"
@@ -116,6 +116,75 @@ describe("OpenSandbox ready timeout configuration", () => {
       assert.equal(runner.headers?.[RUNNER_SANDBOX_ID_HEADER], "cold-sandbox")
       assert.equal(create.mock.calls.at(-1)?.arguments[0].env?.MOYAI_RUNNER_REQUIRE_SANDBOX_ID, setting ?? "false")
     }
+  })
+
+  it("applies live blueprint images and placement without claiming a warm runner from the previous configuration", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+    let settings: SandboxPoolsConfig = { pools: [], blueprintOverrides: {} }
+    const provider = new OpenSandboxProvider(testConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:default",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
+    }), undefined, undefined, undefined, async () => settings)
+    t.after(() => provider.close())
+    const create = t.mock.method(Sandbox, "create", async (_options: Parameters<typeof Sandbox.create>[0]) => ({
+      id: `runner-${create.mock.callCount() + 1}`,
+      close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox)
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async (_sandboxId: string) => {})
+    const connect = t.mock.method(provider, "connect", async () => ({ endpoint: "http://runner.test" }))
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+    const blueprint = {
+      ...DEFAULT_BLUEPRINTS[0],
+      placement: { nodeSelector: { retained: "yes", replaced: "old" }, tolerations: [] },
+    }
+    provider.warmup(blueprint)
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 1)
+    assert.equal(create.mock.calls[0].arguments[0].image, "registry.example.test/runner:default")
+
+    settings = {
+      pools: [{
+        id: "fast", name: "Fast", nodePool: "fast-workers", runtimeClassName: "gvisor",
+        nodeSelector: { replaced: "new" }, tolerations: [{ key: "fast", operator: "Exists" }],
+      }],
+      blueprintOverrides: { [blueprint.id]: { poolId: "fast", imageRef: "registry.example.test/runner:fast" } },
+    }
+    await assert.rejects(
+      provider.allocate("durable-session", blueprint, undefined, { queueOnOverflow: true }),
+      (error: unknown) => error instanceof WarmPoolExhausted && error.reason === "configuration_changed",
+    )
+    assert.ok(create.mock.calls.every(({ arguments: [options] }) => options.timeoutSeconds === blueprint.idleTimeoutSeconds))
+    const fresh = await provider.allocate("session", blueprint)
+    assert.equal(fresh.fromWarmPool, false)
+    assert.equal(connect.mock.callCount(), 0)
+    const current = create.mock.calls.at(-1)!.arguments[0]
+    assert.equal(current.image, "registry.example.test/runner:fast")
+    assert.equal(current.extensions?.["moyai.nodePool"], "fast-workers")
+    assert.equal(current.extensions?.["moyai.runtimeClassName"], "gvisor")
+    assert.deepEqual(JSON.parse(current.extensions!["moyai.nodeSelector"]), { retained: "yes", replaced: "new" })
+    assert.deepEqual(JSON.parse(current.extensions!["moyai.tolerations"]), [{ key: "fast", operator: "Exists" }])
+
+    t.mock.timers.tick(1_000)
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 1)
+    assert.equal(kill.mock.calls[0]?.arguments[0], "runner-1")
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:fast")
+
+    settings.pools[0] = { ...settings.pools[0], nodePool: "new-workers" }
+    assert.equal((await provider.allocate("placement-only-change", blueprint)).fromWarmPool, false)
+    assert.equal(connect.mock.callCount(), 0)
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].extensions?.["moyai.nodePool"], "new-workers")
+
+    const plugin = { ...DEFAULT_BLUEPRINTS[1], pluginSource: "custom" as const, imageRef: "registry.example.test/runner:plugin" }
+    await provider.allocate("plugin-default", plugin)
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, plugin.imageRef)
+    settings.blueprintOverrides[plugin.id] = { imageRef: "registry.example.test/runner:plugin-override" }
+    await provider.allocate("plugin-override", plugin)
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:plugin-override")
   })
 
   it("covers cold readiness with the initial lease before applying a zero idle timeout", async t => {
@@ -452,6 +521,65 @@ describe("OpenSandbox warm capacity", () => {
     provider.warmup(DEFAULT_BLUEPRINTS[0])
     await delay(0)
     await assert.rejects(provider.ready(), { code: "ERR_INVALID_URL" })
+  })
+
+  it("waits for the current reserve generation after a failed first refill and after a settings change", async t => {
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    let imageRef = "registry.example.test/runner:first"
+    let reads = 0
+    const provider = new OpenSandboxProvider(testConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "5",
+    }), undefined, undefined, undefined, async () => {
+      if (++reads === 1) throw new Error("settings unavailable")
+      return { pools: [], blueprintOverrides: { [blueprint.id]: { imageRef } } }
+    })
+    t.after(() => provider.close())
+    const sandbox = (id: string) => ({
+      id, close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox
+    const create = t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) =>
+      sandbox(`${options.image}-${create.mock.callCount()}`))
+    t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
+      ? Response.json({ canStartTurn: true })
+      : new Response(null, { status: 200 }))
+    provider.warmup(blueprint)
+    await assert.rejects(
+      provider.allocate("queued", blueprint, undefined, { queueOnOverflow: true }),
+      (error: unknown) => error instanceof WarmPoolExhausted && error.reason === "configuration_changed",
+    )
+    assert.equal(create.mock.callCount(), 0)
+    const recovered = await provider.allocate("recovered", blueprint)
+    assert.equal(recovered.fromWarmPool, true)
+    assert.ok(recovered.sandboxId.startsWith(imageRef))
+
+    imageRef = "registry.example.test/runner:second"
+    const changed = await provider.allocate("changed", blueprint)
+    assert.equal(changed.fromWarmPool, true)
+    assert.ok(changed.sandboxId.startsWith(imageRef))
+    assert.ok(create.mock.calls.every(({ arguments: [options] }) => options.timeoutSeconds === blueprint.idleTimeoutSeconds))
+  })
+
+  it("bounds a reserve allocation when a compatible generation cannot be refilled", async t => {
+    const provider = new OpenSandboxProvider(testConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
+    }))
+    t.after(() => provider.close())
+    const create = t.mock.method(Sandbox, "create", async (_options: Parameters<typeof Sandbox.create>[0]) => {
+      throw new SandboxApiException({ statusCode: 403, message: "exceeded quota" })
+    })
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    await assert.rejects(provider.allocate("reserve-timeout", DEFAULT_BLUEPRINTS[0]), { name: "AbortError" })
+    assert.ok(create.mock.callCount() > 0)
+    assert.ok(create.mock.calls.every(({ arguments: [options] }) => options.timeoutSeconds === DEFAULT_BLUEPRINTS[0].idleTimeoutSeconds))
   })
 
   it("reports quota rejection while keeping the new generation unready", async t => {
