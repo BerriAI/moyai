@@ -145,25 +145,9 @@ describe("Moyai Helm chart image wiring", () => {
     assert.match(numericTag, /name: MOYAI_SANDBOX_IMAGE\n\s+value: "ghcr\.io\/berriai\/moyai:42"/)
   })
 
-  it("renders per-blueprint sandbox image overrides only when configured", () => {
-    assert.doesNotMatch(renderDeployment([]), /MOYAI_BLUEPRINT_IMAGES/)
-    assert.match(
-      renderDeployment(["opensandbox.blueprintImages.portable-default=registry.example.test/runner:amd64"]),
-      /name: MOYAI_BLUEPRINT_IMAGES\n\s+value: "\{\\"portable-default\\":\\"registry\.example\.test\/runner:amd64\\"\}"/,
-    )
-  })
-
-  it("mirrors unqualified blueprint images without changing qualified overrides", () => {
-    const deployment = renderDeployment([
-      "global.imageRegistry=mirror.example.test/cache",
-      "opensandbox.blueprintImages.fast-sandbox-kvm=team/runner:kvm",
-      "opensandbox.blueprintImages.portable-default=registry.example.test/runner:amd64",
-    ])
-    const value = deployment.match(/name: MOYAI_BLUEPRINT_IMAGES\n\s+value: ("[^\n]+")/)?.[1]
-    assert.deepEqual(JSON.parse(JSON.parse(value)), {
-      "fast-sandbox-kvm": "mirror.example.test/cache/team/runner:kvm",
-      "portable-default": "registry.example.test/runner:amd64",
-    })
+  it("keeps blueprint image overrides out of the server environment", () => {
+    const deployment = renderDeployment(["opensandbox.blueprintImages.portable-default=registry.example.test/runner:amd64"])
+    assert.doesNotMatch(deployment, /MOYAI_BLUEPRINT_IMAGES|registry\.example\.test\/runner:amd64/)
   })
 })
 

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER, type SandboxPoolsConfig } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
 import pg from "pg"
 import { loadConfig } from "../config.js"
@@ -79,44 +79,6 @@ describe("OpenSandbox ready timeout configuration", () => {
 
   })
 
-  it("prefers a per-blueprint image override over the shared sandbox image", async t => {
-    const create = t.mock.method(Sandbox, "create", async (_opts: Parameters<typeof Sandbox.create>[0]) => ({
-      id: "image-sandbox",
-      close: async () => {},
-      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
-    }) as unknown as Sandbox)
-    t.mock.method(globalThis, "fetch", async () => new Response("ok"))
-
-    const environment = {
-      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:shared",
-      MOYAI_BLUEPRINT_IMAGES: JSON.stringify({ "fast-sandbox-kvm": "registry.example.test/runner:kvm" }),
-    }
-    const provider = new OpenSandboxProvider(loadConfig(environment))
-    t.after(() => provider.close())
-    await provider.allocate("session-portable", DEFAULT_BLUEPRINTS[0])
-    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:shared")
-    await provider.allocate("session-kvm", DEFAULT_BLUEPRINTS[1])
-    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:kvm")
-
-    await provider.allocate("session-plugin", {
-      ...DEFAULT_BLUEPRINTS[1],
-      pluginSource: "custom",
-      imageRef: "registry.example.test/runner:plugin",
-      entrypoint: ["/plugin/start"],
-    })
-    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:plugin")
-    assert.deepEqual(create.mock.calls.at(-1)?.arguments[0].entrypoint, ["/plugin/start"])
-
-    const fallback = new OpenSandboxProvider(loadConfig({
-      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      MOYAI_BLUEPRINT_IMAGES: JSON.stringify({ "fast-sandbox-kvm": "registry.example.test/runner:kvm" }),
-    }))
-    t.after(() => fallback.close())
-    await fallback.allocate("session-fallback", DEFAULT_BLUEPRINTS[0])
-    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, DEFAULT_BLUEPRINTS[0].imageRef)
-  })
-
   it("always addresses requests by sandbox ID but stages strict runner enforcement", async t => {
     const create = t.mock.method(Sandbox, "create", async (_opts: Parameters<typeof Sandbox.create>[0]) => ({
       id: "cold-sandbox",
@@ -135,6 +97,70 @@ describe("OpenSandbox ready timeout configuration", () => {
       assert.equal(runner.headers?.[RUNNER_SANDBOX_ID_HEADER], "cold-sandbox")
       assert.equal(create.mock.calls.at(-1)?.arguments[0].env?.MOYAI_RUNNER_REQUIRE_SANDBOX_ID, setting ?? "false")
     }
+  })
+
+  it("applies live blueprint images and placement without claiming a warm runner from the previous configuration", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+    let settings: SandboxPoolsConfig = { pools: [], blueprintOverrides: {} }
+    const provider = new OpenSandboxProvider(loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:default",
+      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
+    }), undefined, undefined, async () => settings)
+    t.after(() => provider.close())
+    const create = t.mock.method(Sandbox, "create", async (_options: Parameters<typeof Sandbox.create>[0]) => ({
+      id: `runner-${create.mock.callCount() + 1}`,
+      close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox)
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async (_sandboxId: string) => {})
+    const connect = t.mock.method(provider, "connect", async () => ({ endpoint: "http://runner.test" }))
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+    const blueprint = {
+      ...DEFAULT_BLUEPRINTS[0],
+      placement: { nodeSelector: { retained: "yes", replaced: "old" }, tolerations: [] },
+    }
+    provider.warmup(blueprint)
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 1)
+    assert.equal(create.mock.calls[0].arguments[0].image, "registry.example.test/runner:default")
+
+    settings = {
+      pools: [{
+        id: "fast", name: "Fast", nodePool: "fast-workers", runtimeClassName: "gvisor",
+        nodeSelector: { replaced: "new" }, tolerations: [{ key: "fast", operator: "Exists" }],
+      }],
+      blueprintOverrides: { [blueprint.id]: { poolId: "fast", imageRef: "registry.example.test/runner:fast" } },
+    }
+    const fresh = await provider.allocate("session", blueprint)
+    assert.equal(fresh.fromWarmPool, false)
+    assert.equal(connect.mock.callCount(), 0)
+    const current = create.mock.calls.at(-1)!.arguments[0]
+    assert.equal(current.image, "registry.example.test/runner:fast")
+    assert.equal(current.extensions?.["moyai.nodePool"], "fast-workers")
+    assert.equal(current.extensions?.["moyai.runtimeClassName"], "gvisor")
+    assert.deepEqual(JSON.parse(current.extensions!["moyai.nodeSelector"]), { retained: "yes", replaced: "new" })
+    assert.deepEqual(JSON.parse(current.extensions!["moyai.tolerations"]), [{ key: "fast", operator: "Exists" }])
+
+    t.mock.timers.tick(1_000)
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 1)
+    assert.equal(kill.mock.calls[0]?.arguments[0], "runner-1")
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:fast")
+
+    settings.pools[0] = { ...settings.pools[0], nodePool: "new-workers" }
+    assert.equal((await provider.allocate("placement-only-change", blueprint)).fromWarmPool, false)
+    assert.equal(connect.mock.callCount(), 0)
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].extensions?.["moyai.nodePool"], "new-workers")
+
+    const plugin = { ...DEFAULT_BLUEPRINTS[1], pluginSource: "custom" as const, imageRef: "registry.example.test/runner:plugin" }
+    await provider.allocate("plugin-default", plugin)
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, plugin.imageRef)
+    settings.blueprintOverrides[plugin.id] = { imageRef: "registry.example.test/runner:plugin-override" }
+    await provider.allocate("plugin-override", plugin)
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:plugin-override")
   })
 
   it("covers cold readiness with the initial lease before applying a zero idle timeout", async t => {

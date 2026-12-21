@@ -210,14 +210,6 @@ spec:
             {{- end }}
             - name: MOYAI_SANDBOX_IMAGE
               value: {{ include "moyai.sandboxImage" . | quote }}
-            {{- with .Values.opensandbox.blueprintImages }}
-            {{- $blueprintImages := dict }}
-            {{- range $blueprint, $reference := . }}
-            {{- $_ := set $blueprintImages $blueprint (include "moyai.imageReference" (dict "root" $ "reference" $reference)) }}
-            {{- end }}
-            - name: MOYAI_BLUEPRINT_IMAGES
-              value: {{ $blueprintImages | mustToJson | quote }}
-            {{- end }}
             {{- if .Values.opensandbox.readyTimeoutSeconds }}
             - name: MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS
               value: {{ .Values.opensandbox.readyTimeoutSeconds | quote }}

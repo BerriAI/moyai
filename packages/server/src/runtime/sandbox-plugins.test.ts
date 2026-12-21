@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
 import type { Blueprint, RunnerActivity } from "@moyai/shared"
+import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { createServer } from "../index.js"
@@ -80,6 +81,54 @@ afterEach(() => {
 })
 
 describe("GitPluginLoader & SandboxRegistry", () => {
+  it("persists validated pool assignments and returns effective blueprint images only to admins", async t => {
+    const store = new MemoryStore()
+    const config = loadConfig({
+      MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:default",
+    })
+    const server = await createServer({ config, store, sandboxes: makeFakeSandboxes().provider, storage: noopStorage })
+    t.after(() => server.close())
+    const url = "/api/admin/sandboxes/pools"
+    const empty = await server.app.inject({ url })
+    assert.equal(empty.statusCode, 200)
+    assert.deepEqual(empty.json().pools, [])
+    assert.deepEqual(empty.json().blueprintOverrides, {})
+    assert.equal(empty.json().blueprints.find(({ id }: { id: string }) => id === "portable-default").imageRef, config.sandboxImage)
+
+    const pools = [{ id: "gpu", name: "GPU nodes", nodePool: "gpu-workers", runtimeClassName: "gvisor" }]
+    const blueprintOverrides = {
+      "fast-sandbox-kvm": { poolId: "gpu", imageRef: "registry.example.test/runner:kvm" },
+      "ubuntu-dev": { poolId: "gpu" },
+    }
+    const payload = { pools, blueprintOverrides }
+    const token = signSessionToken({
+      id: "member", email: "member@example.test", name: "Member", role: "member", teamId: null,
+    }, config.sessionSecret)
+    const headers = { authorization: `Bearer ${token}` }
+    assert.equal((await server.app.inject({ url, headers })).statusCode, 403)
+    assert.equal((await server.app.inject({ method: "PUT", url, headers, payload })).statusCode, 403)
+
+    const saved = await server.app.inject({ method: "PUT", url, payload })
+    assert.equal(saved.statusCode, 200, saved.body)
+    assert.deepEqual((await store.getSetting("sandbox_pools_config"))?.value, payload)
+    assert.deepEqual((await server.app.inject({ url })).json(), saved.json())
+    const find = (id: string) => saved.json().blueprints.find((blueprint: { id: string }) => blueprint.id === id)
+    assert.equal(find("fast-sandbox-kvm").imageRef, blueprintOverrides["fast-sandbox-kvm"].imageRef)
+    assert.equal(find("fast-sandbox-kvm").nodePool, "gpu-workers")
+    assert.equal(find("ubuntu-dev").imageRef, find("ubuntu-dev").defaultImageRef)
+    assert.equal(find("ubuntu-dev").nodePool, "gpu-workers")
+
+    for (const invalid of [
+      { ...payload, pools: [] },
+      { ...payload, pools: [...pools, ...pools] },
+      ...[{ id: "Bad-" }, { name: " " }, { nodePool: " " }].map(fields => ({ pools: [{ ...pools[0], ...fields }], blueprintOverrides: {} })),
+      { ...payload, blueprintOverrides: { "portable-default": { imageRef: " " } } },
+    ]) {
+      assert.equal((await server.app.inject({ method: "PUT", url, payload: invalid })).statusCode, 400)
+    }
+    assert.deepEqual((await store.getSetting("sandbox_pools_config"))?.value, payload)
+  })
+
   it("loads a sandbox.yaml from a Git repo (including subpath) and syncs new commits", async () => {
     const { dir, sha } = makeTempGitPluginRepo(
       `

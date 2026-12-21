@@ -42,10 +42,6 @@ const BlueprintPrepareCommandsSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
   PrepareCommands,
 )
-const BlueprintImagesSchema = z.record(
-  z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
-  z.string().trim().min(1, "Image reference must not be empty"),
-)
 const BlueprintIdleTimeoutsSchema = z.record(
   z.string().refine(id => DEFAULT_BLUEPRINTS.some(b => b.id === id), "Unknown blueprint ID"),
   z.number().int().nonnegative(),
@@ -144,7 +140,6 @@ const ConfigSchema = z.object({
   // compatible ready warm sandbox appears; create falls back to one per turn.
   openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
   sandboxImage: z.string().optional(),
-  blueprintImages: BlueprintImagesSchema.optional(),
   blueprintResources: BlueprintResourcesSchema.optional(),
   blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   releaseTaskSandboxesAfterTurn: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
@@ -306,7 +301,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
     openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
-    blueprintImages: parseJsonSetting(env.MOYAI_BLUEPRINT_IMAGES, "MOYAI_BLUEPRINT_IMAGES"),
     blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
     blueprintIdleTimeouts: parseJsonSetting(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS, "MOYAI_BLUEPRINT_IDLE_TIMEOUTS"),
     releaseTaskSandboxesAfterTurn: env.MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN,

@@ -74,11 +74,6 @@ opensandbox:
   apiKeyExistingSecret: ""
   # Optional sandbox image ref override; empty uses the resolved server image.
   sandboxImage: ""
-  # Per-blueprint sandbox image overrides by blueprint ID. An entry wins over
-  # sandboxImage for its blueprint; other blueprints keep the shared image.
-  blueprintImages: {}
-  #   portable-default: ghcr.io/berriai/moyai:2.0.0
-  #   fast-sandbox-kvm: registry.example.com/moyai-kvm:2.0.0
   # Seconds to wait for a new OpenSandbox workspace to become ready.
   readyTimeoutSeconds: 180
   # Enable only after all server replicas and the rollback target send sandbox IDs.
