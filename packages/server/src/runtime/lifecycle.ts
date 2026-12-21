@@ -3720,9 +3720,38 @@ export class SessionOrchestrator {
     const now = Date.now()
     let released = 0
     for (const s of sessions) {
-      if (await this.reapIdleSession(s, now)) released += 1
+      if (s.status === "checkpointing") await this.recoverAbandonedCheckpoint(s, now)
+      else if (await this.reapIdleSession(s, now)) released += 1
     }
     return released
+  }
+
+  /**
+   * A server that dies mid-checkpoint leaves the session "checkpointing" with no request behind it, which
+   * blocks every new turn. Once the runner deadline has passed, hand the session back as idle: the checkpoint
+   * never published, so the sandbox binding is unchanged and the next reaper pass retries or forgets it.
+   */
+  private async recoverAbandonedCheckpoint(s: Session, now: number): Promise<void> {
+    const abandonedAfterMs = checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)
+    const abandoned = (current: Session) => current.status === "checkpointing" &&
+      current.writerEpoch === s.writerEpoch && current.sandboxId === s.sandboxId &&
+      now - Date.parse(current.updatedAt) >= abandonedAfterMs
+    if (!abandoned(s)) return
+    try {
+      const followup = await this.store.withSession(s.id, async (tx, current) => {
+        if (!abandoned(current)) return null
+        const updated = await tx.updateSession(s.id, { status: "idle" })
+        return updated ? (await this.enqueueTaskFollowup(tx, updated)) ?? undefined : null
+      })
+      if (followup === null) return
+      console.warn(`Recovered abandoned checkpoint: sessionId=${s.id} sandboxId=${s.sandboxId}`)
+      await this.emitEvent(s.id, null, "status", {
+        code: "checkpoint_abandoned", message: "A workspace checkpoint was interrupted. The session is ready again.",
+      })
+      this.dispatchTaskFollowup(followup)
+    } catch {
+      console.warn(`Could not recover abandoned checkpoint for session ${s.id}.`)
+    }
   }
 }
 

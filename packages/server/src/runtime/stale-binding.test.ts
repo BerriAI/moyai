@@ -872,3 +872,29 @@ for (const needsRestore of [true, false]) test(
     assert.equal(f.kill.mock.calls.some(call => call.arguments[0] === "sandbox-1"), needsRestore)
   },
 )
+
+test("the idle reaper releases a checkpoint abandoned by a dead server so the session can take turns", async t => {
+  const f = await incidentFixture(t)
+  f.pods.set("http://pod-1.test", f.healthy("sandbox-1"))
+  const first = await f.turn("Before the crash")
+  assert.equal(first.status, "completed", first.error ?? undefined)
+  // The server flipped the session to "checkpointing" and then died before the runner answered.
+  await f.store.updateSession(f.session.id, { status: "checkpointing" })
+
+  // A checkpoint still inside its runner deadline belongs to a live request and is left alone.
+  await f.sessions.reapIdleSessions()
+  assert.equal((await f.store.getSession(f.session.id))?.status, "checkpointing")
+
+  const later = Date.now() + 24 * 60 * 60 * 1000
+  const clock = t.mock.method(Date, "now", () => later)
+  await f.sessions.reapIdleSessions()
+  clock.mock.restore()
+
+  const session = await f.store.getSession(f.session.id)
+  assert.equal(session?.status, "idle")
+  assert.equal(session?.sandboxId, "sandbox-1", "an unpublished checkpoint keeps the sandbox binding")
+  const events = await f.store.listEvents(f.session.id, 0)
+  assert.ok(events.some(evt => evt.kind === "status" && evt.payload.code === "checkpoint_abandoned"))
+  const resumed = await f.turn("After the crash")
+  assert.equal(resumed.status, "completed", resumed.error ?? undefined)
+})
