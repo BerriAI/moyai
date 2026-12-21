@@ -2755,6 +2755,8 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { result: { content: [{ type: "text", text: "Artifact not found" }] } } } },
       { name: "mcp__orchestration__create_session", reason: "invalid arguments",
         terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
+      { name: "orchestration: get_session", reason: "orchestration.not_found_or_inaccessible", errorClass: "orchestration.not_found_or_inaccessible",
+        terminal: { content: [...content(output('{"error":"Session not found."}')), ...content("Moyai tool error: orchestration.not_found_or_inaccessible\n")] } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",
         terminal: { content: content(output("The classifier blocked this request.")),
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },

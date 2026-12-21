@@ -146,7 +146,10 @@ it("rejects scheduling after a participant steers an owner-started Slack turn", 
   await store.updateGatewayGrant(`slack:turn:${ownerRun.id}:participant:1.2`, async () => "test-marker")
   await assert.rejects(
     sessions.wakes.schedule(session, ownerRun, "Check review-bot results.", { delaySeconds: 60 }),
-    { message: "Only the originating account can manage scheduled tasks." },
+    {
+      message: "Only the originating account can manage scheduled tasks.",
+      errorClass: "orchestration.scope_denied",
+    },
   )
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
 })
