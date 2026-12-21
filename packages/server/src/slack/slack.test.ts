@@ -3354,7 +3354,7 @@ test("Slack follow-ups share one waiting notice per pending approval", async t =
 })
 
 test("Slack approval follow-up notices use the web watch and honor Slack retry delays", async t => {
-  const { workspace, store, turns, starts, send, link, signIn } = await setup()
+  const { workspace, store, turns, sessions, starts, send, link, signIn } = await setup()
   t.after(() => workspace.close())
   await signIn("first")
   await link((await send(slackEvent("link")))!.split("`")[1], false)
@@ -3369,10 +3369,12 @@ test("Slack approval follow-up notices use the web watch and honor Slack retry d
     input: {}, summary: "execute", status: "pending",
     createdAt: new Date().toISOString(), decidedAt: null, decidedBy: null,
   })
-  const sends: { sender: string; text: string }[] = []
+  turns.decideApproval = sessions.decideApproval.bind(sessions)
+  const sends: { sender: string; text: string; blocks?: unknown[] }[] = []
   let limited = true
   const notices = new SlackNotices(store, new SecretBox(config.sessionSecret), workspace, async (_, target, text) => {
-    sends.push({ sender: target.senderId, text: typeof text === "string" ? text : text.text })
+    sends.push({ sender: target.senderId, text: typeof text === "string" ? text : text.text,
+      blocks: typeof text === "string" ? undefined : text.blocks })
     if (limited) throw new WebAPIRateLimitedError(5)
   }, turns)
   const now = Date.now()
@@ -3403,6 +3405,9 @@ test("Slack approval follow-up notices use the web watch and honor Slack retry d
       await notices.notify(run.id, ownerNotice)
       await notices.notify(run.id, ownerNotice)
       assert.deepEqual(sends.map(({ sender }) => sender), ["U3", "U3", "U2"])
+      assert.equal(sends[1].blocks, undefined)
+      assert.match(JSON.stringify(sends[2].blocks), /approve_once/)
+      assert.match(JSON.stringify(sends[2].blocks), new RegExp(approval.id))
     }
   }
 })
