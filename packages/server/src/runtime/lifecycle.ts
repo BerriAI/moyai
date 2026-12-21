@@ -16,6 +16,7 @@ import {
   redactRunnerEvent,
   RunnerStreamEventSchema,
   RunnerGitPushConflictReason,
+  RunnerGitRebaseResult,
   type Blueprint,
   type Bot,
   type HarnessEntry,
@@ -1539,7 +1540,10 @@ export class SessionOrchestrator {
         ...init,
         headers: injectTraceHeaders({ ...headers, ...(init?.body ? { "content-type": "application/json" } : {}) }),
         redirect: "error",
-        signal: AbortSignal.timeout(init?.body ? SESSION_GIT_TIMEOUTS.pushRequestMs : SESSION_GIT_TIMEOUTS.statusRequestMs),
+        signal: AbortSignal.timeout(
+          path === "/git/rebase" ? SESSION_GIT_TIMEOUTS.rebaseRequestMs
+            : init?.body ? SESSION_GIT_TIMEOUTS.pushRequestMs : SESSION_GIT_TIMEOUTS.statusRequestMs,
+        ),
       })
     } catch {
       throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
@@ -1547,7 +1551,7 @@ export class SessionOrchestrator {
     const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown } | null
     if (response.ok) return body
     const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
-    if (onPushConflict && path === "/git/push" && response.status === 409) {
+    if (onPushConflict && (path === "/git/push" || path === "/git/rebase") && response.status === 409) {
       const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
       if (reason.success) {
         onPushConflict(reason.data)
@@ -1555,6 +1559,77 @@ export class SessionOrchestrator {
       }
     }
     throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
+  }
+
+  private async pushSessionBranch(
+    session: Session,
+    input: OpenSessionPullRequest,
+    options: { run?: Run; mode?: "linked-user" | "user-or-app"; allowRebase?: boolean; assertActive?: () => Promise<void>; span?: ReturnType<typeof trace.getActiveSpan> } = {},
+  ): Promise<string> {
+    const maxRebaseRetries = options.allowRebase === false ? 0 : 2
+    let commit = input.commit
+    for (let attempt = 0; attempt <= maxRebaseRetries; attempt++) {
+      await options.assertActive?.()
+      const current = await this.store.getSession(session.id)
+      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
+        if (!options.run) throw new SessionBusy()
+        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409, "workspace_changed_before_push")
+      }
+      if (!options.run && !canUseSessionGit(current.status)) throw new SessionBusy()
+      let conflictReason: RunnerGitPushConflictReason | undefined
+      let pushError: unknown
+      try {
+        await this.gitRequest(session, "/git/push", {
+          method: "POST",
+          body: JSON.stringify({
+            sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
+            repository: input.repository, branch: input.branch, commit,
+            relay: this.credentials.github.gitPushRelay(session, { ...input, commit }, options.run, options.mode),
+            ...(options.run ? { runId: options.run.id } : {}),
+          }),
+        }, reason => { conflictReason = reason })
+        return commit
+      } catch (error) {
+        if (conflictReason !== "non_fast_forward" || attempt >= maxRebaseRetries) {
+          if (conflictReason) options.span?.setAttribute("moyai.pull_request.push_reason", conflictReason)
+          throw error
+        }
+        pushError = error
+      }
+      await options.assertActive?.()
+      const beforeRebase = await this.store.getSession(session.id)
+      if (!beforeRebase || beforeRebase.sandboxId !== session.sandboxId || beforeRebase.writerEpoch !== session.writerEpoch) {
+        if (!options.run) throw new SessionBusy()
+        throw new GitHubAccessError("Session workspace changed before rebase. Try again.", 409, "workspace_changed_before_push")
+      }
+      if (!options.run && !canUseSessionGit(beforeRebase.status)) throw new SessionBusy()
+      let rebased: unknown
+      try {
+        rebased = await this.gitRequest(session, "/git/rebase", {
+          method: "POST",
+          body: JSON.stringify({
+            sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
+            repository: input.repository, branch: input.branch, commit,
+            relay: this.credentials.github.gitReadRelay(session, input.repository, options.run),
+            ...(options.run ? { runId: options.run.id } : {}),
+          }),
+        }, reason => { options.span?.setAttribute("moyai.pull_request.push_reason", reason) })
+      } catch (rebaseError) {
+        // Older runners without /git/rebase return 404 with no repository error; preserve the original non-fast-forward conflict.
+        if (rebaseError instanceof GitHubAccessError && rebaseError.statusCode === 404 && !rebaseError.message.includes("repository")) {
+          options.span?.setAttribute("moyai.pull_request.push_reason", "non_fast_forward")
+          throw pushError
+        }
+        throw rebaseError
+      }
+      const parsed = RunnerGitRebaseResult.safeParse(rebased)
+      if (!parsed.success) {
+        throw new GitHubAccessError("The session workspace returned an invalid rebase response.")
+      }
+      commit = parsed.data.commit
+      options.span?.setAttribute("moyai.pull_request.rebased", true)
+    }
+    return commit
   }
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
@@ -1624,21 +1699,11 @@ export class SessionOrchestrator {
     if (!repo || repo.repository !== input.repository || repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
       throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)
     }
+    let pushedCommit = input.commit
     const opened = await this.github.openSessionPullRequest(session.userId, input, async () => {
-      const current = await this.store.getSession(session.id)
-      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch ||
-          !canUseSessionGit(current.status)) {
-        throw new SessionBusy()
-      }
-      await this.gitRequest(session, "/git/push", {
-        method: "POST",
-        body: JSON.stringify({
-          sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input),
-        }),
-      })
+      pushedCommit = await this.pushSessionBranch(session, input)
     })
-    await this.pullRequestEvents.trackPullRequest(session, input, opened.url).catch(() => {})
+    await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
     return opened
   }
 
@@ -1687,30 +1752,21 @@ export class SessionOrchestrator {
       }
     }
     if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403, "handoff_only_turn")
+    const approvedHandoff = Boolean(input.handoffId)
     if (input.handoffId) {
       const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
       if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403, "handoff_invalid")
       input = consumed
     }
     const mode = scope === "legacy" ? "linked-user" : "user-or-app"
+    let pushedCommit = input.commit
     const opened = await this.credentials.github.openPullRequest(run, { ...input, updateExisting: true }, async () => {
       await assertActive()
       span?.setAttribute("moyai.pull_request.stage", "push")
-      const current = await this.store.getSession(session.id)
-      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
-        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409, "workspace_changed_before_push")
-      }
-      await this.gitRequest(session, "/git/push", {
-        method: "POST",
-        body: JSON.stringify({
-          sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input, run, mode),
-          runId: run.id,
-        }),
-      }, reason => { span?.setAttribute("moyai.pull_request.push_reason", reason) })
+      pushedCommit = await this.pushSessionBranch(session, input, { run, mode, allowRebase: !approvedHandoff, assertActive, span })
       span?.setAttribute("moyai.pull_request.stage", "publish")
     }, assertActive, mode)
-    if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, input, opened.url).catch(() => {})
+    if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
     return opened
   }
 
