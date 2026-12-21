@@ -771,6 +771,20 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
+  // Disabling a harness below drops it from the catalog; don't let a pending pick for it be saved.
+  const pendingHarness = draft.harnessId
+  React.useEffect(() => {
+    if (pendingHarness && !harnesses.some(harness => harness.id === pendingHarness)) {
+      setDraft(({ harnessId: _dropped, ...rest }) => rest)
+    }
+  }, [harnesses, pendingHarness])
+
+  const harnessOptions = [{ value: "", label: "Automatic (based on model)" },
+    ...harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]
+  if (data?.harnessId && !harnesses.some(harness => harness.id === data.harnessId)) {
+    harnessOptions.push({ value: data.harnessId, label: data.harnessId + " (disabled)", icon: <HarnessLogo harnessId={data.harnessId} size={15} /> })
+  }
+
   const modelOptions = models.map(({ id, isAutoRouter }) => ({ value: id, label: isAutoRouter ? `${id} (auto router)` : id }))
   if (data?.modelId && !models.some(model => model.id === data.modelId)) {
     modelOptions.push({ value: data.modelId, label: data.modelId + " (unavailable)" })
@@ -786,9 +800,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
         <div className="settings-form-grid">
           <Field label="Default harness">
             <SearchSelect label="Default harness" value={(draft.harnessId === undefined ? data.harnessId : draft.harnessId) ?? ""}
-              disabled={busy} onChange={harnessId => edit({ harnessId })}
-              options={[{ value: "", label: "Automatic (based on model)" },
-                ...harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]} />
+              disabled={busy} onChange={harnessId => edit({ harnessId })} options={harnessOptions} />
           </Field>
           <Field label="Default model">
             <SearchSelect label="Default model" value={(draft.modelId === undefined ? data.modelId : draft.modelId) ?? ""}
