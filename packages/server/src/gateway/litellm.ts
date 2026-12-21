@@ -170,6 +170,25 @@ function userConnectionState(rec: Record<string, unknown>, id: string, connected
 // display names, these selectors do not match ordinary aliases such as "Lens".
 const nativeServerIds = ["a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c", "5ff0a778-1048-57e6-94bc-2ae2e0f2979d"]
 
+// Connector visibility and tool catalogs change rarely compared to how often
+// handshakes re-discover them. A short freshness window skips the repeated
+// gateway round-trips; the revision in every key preserves invalidation when
+// credentials rotate. Only successful lookups are stored.
+const MCP_METADATA_FRESH_MS = 30_000
+const MCP_METADATA_CACHE_LIMIT = 256
+
+function readFreshMcpMetadata<T extends { until: number }>(cache: Map<string, T>, key: string): T | undefined {
+  const entry = cache.get(key)
+  if (entry && entry.until > Date.now()) return entry
+  if (entry) cache.delete(key)
+  return undefined
+}
+
+function storeFreshMcpMetadata<T extends object>(cache: Map<string, T & { until: number }>, key: string, value: T) {
+  if (cache.size >= MCP_METADATA_CACHE_LIMIT && !cache.has(key)) cache.delete(cache.keys().next().value!)
+  cache.set(key, { ...value, until: Date.now() + MCP_METADATA_FRESH_MS })
+}
+
 function policyFor(model?: ModelCapabilities, effort?: ReasoningEffort | null): ModelPolicy | undefined {
   if (!model || model.chat === false) return
   const { chat: _, supportedEfforts, ...policy } = model
@@ -185,6 +204,8 @@ export class LiteLLMGateway {
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
+  private readonly mcpScopes = new Map<string, { until: number; scope: string | undefined }>()
+  private readonly mcpToolLists = new Map<string, { until: number; tools: { name: string; description: string | undefined }[] }>()
 
   constructor(
     private readonly config: AppConfig,
@@ -561,6 +582,18 @@ export class LiteLLMGateway {
 
   /** Keep credential setup discoverable, but omit disconnected servers from executable tools. */
   async connectedMcpScope(userId: string, revision: string, requested?: string) {
+    // The caller authorizes the request first; the revision in the key drops
+    // entries from a credential that has since been replaced. Failures,
+    // including auth failures, are never cached.
+    const key = JSON.stringify([userId, revision, requested ?? null])
+    const cached = readFreshMcpMetadata(this.mcpScopes, key)
+    if (cached) return cached.scope
+    const scope = await this.loadConnectedMcpScope(userId, revision, requested)
+    storeFreshMcpMetadata(this.mcpScopes, key, { scope })
+    return scope
+  }
+
+  private async loadConnectedMcpScope(userId: string, revision: string, requested?: string) {
     const [servers, missing] = await Promise.all([
       this.listMcpServers(userId, revision),
       this.missingUserFields(userId, revision),
@@ -668,6 +701,12 @@ export class LiteLLMGateway {
     const { revision } = await login.account(userId, boundRevision)
     const send = boundRevision ? login.connectorRequest?.bind(login) : login.request.bind(login)
     if (!send) throw new SignInRequired()
+    // Key on the effective credential revision and the credential path. Only
+    // the tool names and descriptions are stored, never the MCP session that
+    // produced them; each miss opens and terminates its own session.
+    const key = JSON.stringify([userId, revision, serverId, Boolean(boundRevision)])
+    const cached = readFreshMcpMetadata(this.mcpToolLists, key)
+    if (cached) return cached.tools.map(tool => ({ ...tool }))
     const client = new Client({ name: "moyai-tool-picker", version: "1" })
     const timeout = AbortSignal.timeout(15000)
     const transport = new StreamableHTTPClientTransport(new URL("/mcp", login.publicUrl), {
@@ -692,7 +731,8 @@ export class LiteLLMGateway {
         cursor = page.nextCursor
         if (cursor) seen.add(cursor)
       } while (cursor)
-      return tools
+      storeFreshMcpMetadata(this.mcpToolLists, key, { tools })
+      return tools.map(tool => ({ ...tool }))
     } catch (error) {
       if (error instanceof StreamableHTTPError && error.code === 401) throw new SignInRequired()
       throw error

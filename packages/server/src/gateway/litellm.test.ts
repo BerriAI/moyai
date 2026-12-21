@@ -744,3 +744,99 @@ describe("gateway MCP connector OAuth endpoints", () => {
     })
   })
 })
+
+describe("gateway MCP metadata cache", () => {
+  it("reuses connector visibility per user, revision and selection, and never caches failures", async t => {
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+    let fail = false
+    const requests: string[] = []
+    const login = {
+      connectorRequest: async (_userId: string, path: string) => {
+        requests.push(path)
+        if (fail) return new Response("gateway down", { status: 503 })
+        if (path === "/v1/mcp/server") return Response.json([
+          { server_id: "docs", alias: "docs" },
+          { server_id: "linear", alias: "linear", auth_type: "oauth2", oauth2_flow: "authorization_code" },
+        ])
+        if (path === "/v1/mcp/user-credentials") return Response.json([])
+        if (path === "/v1/mcp/user-env-vars/status") return Response.json([])
+        return new Response("not found", { status: 404 })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const discoveries = () => requests.filter(path => path === "/v1/mcp/server").length
+
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs,linear"), "docs")
+    assert.equal(discoveries(), 1)
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs,linear"), "docs")
+    assert.equal(discoveries(), 1, "a fresh scope must be served without re-discovery")
+
+    assert.equal(await gateway.connectedMcpScope("user-2", "rev-1", "docs,linear"), "docs")
+    assert.equal(discoveries(), 2, "another user must never share a cached scope")
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-2", "docs,linear"), "docs")
+    assert.equal(discoveries(), 3, "a credential rotation must invalidate the cached scope")
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs"), "docs")
+    assert.equal(discoveries(), 4, "a different requested selection must resolve its own scope")
+
+    now += 30_001
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs,linear"), "docs")
+    assert.equal(discoveries(), 5, "an expired scope must be re-discovered")
+
+    fail = true
+    await assert.rejects(gateway.connectedMcpScope("user-3", "rev-1", "docs"), /MCP registry unavailable/)
+    fail = false
+    assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
+    assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
+  })
+
+  it("reuses listed MCP tools for 30 seconds without replaying the discovery session", async t => {
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+    let revision = "rev-1"
+    const discovered: string[] = []
+    const mcpServer = async (_userId: string, path: string, init: RequestInit) => {
+      assert.equal(path, "/mcp")
+      if (init.method === "DELETE") return new Response(null, { status: 200 })
+      const body = JSON.parse(String(init.body)) as { id?: number; method: string }
+      if (body.method === "initialize") {
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {
+          protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "gateway", version: "1" },
+        } }, { headers: { "mcp-session-id": `discovery-${discovered.length}` } })
+      }
+      if (body.id === undefined) return new Response(null, { status: 202 })
+      assert.equal(body.method, "tools/list")
+      const server = new Headers(init.headers).get("x-mcp-servers")!
+      discovered.push(server)
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: {
+        tools: [{ name: `${server}_search`, description: "Search", inputSchema: { type: "object" } }],
+      } })
+    }
+    const login = {
+      publicUrl: "https://moyai.example.test",
+      account: async (userId: string) => catalogAccount(userId, revision),
+      request: mcpServer,
+      connectorRequest: mcpServer,
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+
+    const first = await gateway.listMcpTools("user-1", "docs")
+    assert.deepEqual(first, [{ name: "docs_search", description: "Search" }])
+    assert.deepEqual(await gateway.listMcpTools("user-1", "docs"), first)
+    assert.equal(discovered.length, 1, "a fresh tool list must be served without a new MCP session")
+
+    assert.deepEqual(await gateway.listMcpTools("user-1", "linear"), [{ name: "linear_search", description: "Search" }])
+    assert.equal(discovered.length, 2, "each server keeps its own tool list")
+    await gateway.listMcpTools("user-1", "docs", "bound-rev")
+    assert.equal(discovered.length, 3, "a connector-bound lookup must not reuse the login-scoped entry")
+
+    revision = "rev-2"
+    await gateway.listMcpTools("user-1", "docs")
+    assert.equal(discovered.length, 4, "a rotated credential revision must re-discover")
+
+    revision = "rev-1"
+    now += 30_001
+    await gateway.listMcpTools("user-1", "docs")
+    assert.equal(discovered.length, 5, "an expired tool list must be re-discovered")
+  })
+})
