@@ -53,18 +53,22 @@ function ArtifactCover({ item, cache }: CoverProps) {
   </div>
 }
 
-// Unmount offscreen previews so their DOM and page state don't outlive cache eviction.
+// Visible cards own their pages. Only offscreen pages count toward the cache limit.
 function VisiblePreview({ item, cache, width }: CoverProps & { width: number }) {
   const key = item.artifact_id + "@" + item.updated_at
   const [page, setPage] = React.useState<Page | null | undefined>(() => cache.get(key))
   React.useEffect(() => {
-    if (page !== undefined) return
+    if (page === null) return
+    if (page) {
+      cache.delete(key)
+      return () => {
+        cache.set(key, page)
+        if (cache.size > 24) cache.delete(cache.keys().next().value!)
+      }
+    }
     const ctl = new AbortController()
     api.artifact<Page>("/" + encodeURIComponent(item.artifact_id), { signal: ctl.signal }).then(result => {
-      if (ctl.signal.aborted) return
-      cache.set(key, result)
-      if (cache.size > 24) cache.delete(cache.keys().next().value!)
-      setPage(result)
+      if (!ctl.signal.aborted) setPage(result)
     }, () => { if (!ctl.signal.aborted) setPage(null) })
     return () => ctl.abort()
   }, [cache, key, item.artifact_id, page])
