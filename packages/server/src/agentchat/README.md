@@ -101,6 +101,9 @@ sequenceDiagram
 ```
 
 The base class does every step except the ones it calls on the subclass.
+Before each turn reply, including retries, it checks that the turn's owner is
+still linked with the same account link, so `unlink` stops a running turn's
+output.
 
 ## How inheritance works
 
