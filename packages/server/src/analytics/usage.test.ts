@@ -529,6 +529,53 @@ describe("GatewaySpendClient", () => {
     }
   })
 
+  it("keeps token totals exact when sessions use part of a model's usage", async () => {
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      const tags = (url.searchParams.get("tags") ?? "").split(",")
+      res.writeHead(200, { "content-type": "application/json" })
+      if (tags.includes("moyai")) {
+        res.end(JSON.stringify({
+          results: [{
+            date: "2026-04-14",
+            breakdown: {
+              model_groups: {
+                "model-a": { metrics: { spend: 1, prompt_tokens: 1, completion_tokens: 0, total_tokens: 1 } },
+                "model-b": { metrics: { spend: 1, prompt_tokens: 1, completion_tokens: 0, total_tokens: 1 } },
+              },
+            },
+          }],
+        }))
+        return
+      }
+      res.end(JSON.stringify({
+        results: [{
+          date: "2026-04-14",
+          breakdown: {
+            entities: { "moyai-session:sess-a": { metrics: { spend: 1, prompt_tokens: 1, completion_tokens: 0, total_tokens: 1 } } },
+            model_groups: { "model-a": { metrics: { spend: 1, prompt_tokens: 1, completion_tokens: 0, total_tokens: 1 } } },
+          },
+        }],
+      }))
+    })
+
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const client = new GatewaySpendClient(loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` }))
+      const result = await client.fetchSpend({ startDate: "2026-04-09", endDate: "2026-04-15", sessionIds: ["sess-a"] })
+
+      assert.equal(result.source, "litellm")
+      // One of the two tokens is attributed to the session; the remainder must not create a third.
+      assert.equal(result.entries.reduce((sum, entry) => sum + entry.totalTokens, 0), 2)
+      assert.equal(result.entries.reduce((sum, entry) => sum + entry.promptTokens, 0), 2)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+
   it("reports unavailable cleanly for direct provider endpoints", async () => {
     const config = loadConfig({ LITELLM_API_BASE: "https://api.openai.com/v1" })
     const client = new GatewaySpendClient(config)
