@@ -1059,6 +1059,8 @@ export class AcpBridge {
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
+          // Keep CLI notices out of assistant chunks; standalone notices are not replies.
+          session: { notices: {} },
           _meta: { terminal_output: true, terminal_output_delta: true },
         },
         clientInfo: { name: "moyai-runner", version: "2.0.0" },

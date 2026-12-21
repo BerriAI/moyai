@@ -31,6 +31,7 @@ const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...v
 let slackFiles
 let delegation
 let wait
+let clientCapabilities
 if (fs.existsSync(join(process.cwd(), "slow-exit"))) {
   const hold = setInterval(() => {}, 1000)
   process.on("SIGTERM", () => setTimeout(() => { clearInterval(hold); process.exit() }, 200))
@@ -61,6 +62,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
+    clientCapabilities = params.clientCapabilities
     if (basename(process.argv[1]) === process.env.ACP_TEST_BLOCK_INITIALIZE) {
       const gate = join(process.cwd(), "initialize-ready")
       while (!fs.existsSync(gate)) await new Promise(resolve => setTimeout(resolve, 10))
@@ -432,6 +434,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
     const update = update => send({ method: "session/update", params: { sessionId: params.sessionId, update } })
     const chunk = (text, messageId) => update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } })
     const thought = text => update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } })
+    if (text === "notice then answer" || text === "notice only") {
+      const { clientSupportsNotices, informationalNotice, noticeOrTranscriptUpdate } =
+        await import(${JSON.stringify(new URL("./session-notices.js", import.meta.resolve("@agentclientprotocol/claude-agent-acp")).href)})
+      const message = { level: "warning", content: "The configured gateway does not support classifier billing." }
+      update(noticeOrTranscriptUpdate(informationalNotice(message), clientSupportsNotices(clientCapabilities),
+        "**Warning:** " + message.content, { claudeCode: { kind: "informational", level: message.level } }))
+      if (text === "notice then answer") chunk("The check passed.", "answer")
+      reply({ stopReason: "end_turn" })
+      return
+    }
     if (text.startsWith("thought-timer:")) {
       const secret = text.slice("thought-timer:".length)
       const split = Math.floor(secret.length / 2)
@@ -1703,6 +1715,21 @@ describe("ACP process reuse", () => {
     const req = { ...request(), prompt: "tool only", env: { ACP_TEST_LOG: join(root, "phases.log") } }
     await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
     assert.deepEqual(events.at(-1), { type: "complete", text: "", blankFinal: false, usage: undefined })
+  })
+
+  it("keeps Claude Code notices out of the streamed answer", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    for (const [prompt, answer] of [["notice then answer", "The check passed."], ["notice only", ""]]) {
+      const events: RunnerStreamEvent[] = []
+      const req = { ...request(), prompt, streamMessages: true }
+      await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+      const textEvents = events.filter(e => e.type === "delta" || e.type === "message" || e.type === "complete")
+      assert.deepEqual(textEvents, [
+        ...(answer ? [{ type: "delta", text: answer }, { type: "message", text: answer }] : []),
+        { type: "complete", text: answer, blankFinal: false, usage: undefined },
+      ])
+    }
   })
 
   it("marks a dropped invisible reply after a progress message as blank", async t => {
