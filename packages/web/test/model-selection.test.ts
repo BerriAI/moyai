@@ -1,6 +1,23 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { draftAwaitingModels, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { beginProfileApply, draftAwaitingModels, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+
+test("only the newest profile application stays current across async harness switches", async () => {
+  const requests = { current: 0 }
+  const changes: string[] = []
+  const apply = async (switchHarness: Promise<string>) => {
+    const isCurrent = beginProfileApply(requests)
+    const profile = await switchHarness
+    if (isCurrent()) changes.push(profile)
+  }
+  let finishOlder!: (profile: string) => void
+  const older = apply(new Promise(resolve => { finishOlder = resolve }))
+  assert.deepEqual(changes, [])
+  await apply(Promise.resolve("newer"))
+  finishOlder("older")
+  await older
+  assert.deepEqual(changes, ["newer"])
+})
 
 test("a draft uses its pick, then its chosen agent's model, then the person's last pick, each only while the gateway offers it", () => {
   const models = [{ id: "anthropic/claude-haiku-5-5" }, { id: "openai/gpt-5.4" }]

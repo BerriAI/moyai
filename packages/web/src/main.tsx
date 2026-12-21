@@ -36,7 +36,7 @@ import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSec
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
-import { draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
+import { beginProfileApply, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -204,6 +204,7 @@ function App({ account, onAccountChange }: {
   const accountId = account?.id
   const [profileState, setProfileState] = React.useState<{ owner?: string; profiles: SessionProfiles }>()
   const [appliedProfile, setAppliedProfile] = React.useState<AppliedProfile>()
+  const profileApplyRequest = React.useRef(0)
   const [profileError, setProfileError] = React.useState("")
   const profileRequest = React.useRef(0)
   const profiles = profileState?.owner === accountId ? profileState?.profiles : undefined
@@ -659,19 +660,19 @@ function App({ account, onAccountChange }: {
     if (activeSessionIdRef.current === sessionId) setSessionError("Couldn’t refresh this session.")
   })
 
-  async function switchSessionHarness(harnessId: string, modelId?: string) {
+  async function switchSessionHarness(harnessId: string, modelId?: string, isCurrent = () => true) {
     if (!activeSessionId) return
     const fallbackModelId = modelId === undefined ? modelFor(harnessId) : undefined
     const { session } = activeSession?.isBotChat
       ? await api.switchHarness(activeSessionId, harnessId, modelId, fallbackModelId)
       : await api.switchHarness(activeSessionId, harnessId, modelId ?? fallbackModelId)
-    if (activeSessionIdRef.current === activeSessionId) {
+    if (isCurrent() && activeSessionIdRef.current === activeSessionId) {
       if (session.id === activeSessionId) {
         await refreshSessionSnapshot(
           () => api.getSession(session.id, true),
           sessionRefreshRef,
           appliedSessionRevision,
-          () => activeSessionIdRef.current === session.id,
+          () => isCurrent() && activeSessionIdRef.current === session.id,
           applySessionState,
         )
       } else {
@@ -685,13 +686,14 @@ function App({ account, onAccountChange }: {
   const applyProfile = async (name: string, profile: SessionProfile) => {
     if (!harnesses.some(harness => harness.id === profile.harnessId)) throw new Error("This profile’s harness is unavailable.")
     if (!models.some(model => model.id === profile.modelId)) throw new Error("This profile’s model is unavailable.")
+    const isCurrent = beginProfileApply(profileApplyRequest)
     let sessionId = activeSessionId
     if (!activeSessionId) setDraftChoice(profile)
     else if (activeSession?.isBotChat || profile.harnessId !== selectedHarness) {
-      const session = await switchSessionHarness(profile.harnessId, profile.modelId)
+      const session = await switchSessionHarness(profile.harnessId, profile.modelId, isCurrent)
       if (session) sessionId = session.id
     } else setSessionChoice(profile)
-    if (activeSessionIdRef.current === activeSessionId || activeSessionIdRef.current === sessionId) {
+    if (isCurrent() && (activeSessionIdRef.current === activeSessionId || activeSessionIdRef.current === sessionId)) {
       setAppliedProfile({ accountId, sessionId, name })
     }
   }

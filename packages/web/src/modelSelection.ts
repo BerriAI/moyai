@@ -98,6 +98,11 @@ export function draftAwaitingModels(hasSession: boolean, modelsLoading: boolean)
 
 export type AppliedProfile = { accountId?: string; sessionId: string | null; name: string }
 
+export function beginProfileApply(request: { current: number }): () => boolean {
+  const revision = ++request.current
+  return () => revision === request.current
+}
+
 export function profileAfterDraftCreation(
   applied: AppliedProfile | undefined, accountId: string | undefined, profiles: SessionProfiles | undefined,
   session: SessionDefaults & { id: string },
