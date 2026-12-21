@@ -14,8 +14,11 @@ import {
   type Run,
   type Session,
   type SessionEvent,
+  type SessionGoal,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
+import { imageType } from "../image-type.js"
+import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
@@ -33,6 +36,14 @@ function visibleRuns(runs: Run[], events: SessionEvent[]) {
   const authored = new Map(events.filter(e => e.kind === "user_message" && e.payload.source && !e.payload.steered)
     .map(e => [e.runId, String(e.payload.text)]))
   return runs.map(run => ({ ...run, prompt: authored.get(run.id) ?? run.prompt }))
+}
+
+function goalSummary(goal: Goal | null): SessionGoal | null {
+  if (!goal || goal.state === "cancelled") return null
+  return {
+    objective: goal.objective, criteria: goal.criteria, state: goal.state, note: goal.note,
+    ticks: goal.ticks, maxTicks: goal.maxTicks, expiresAt: goal.expiresAt, updatedAt: goal.updatedAt,
+  }
 }
 
 const AUTO_TITLE_MAX_UNITS = 64
@@ -66,6 +77,18 @@ export function registerSessionRoutes(
   slack?: SlackWorkspace,
 ): void {
   const eventStreams = new Set<ServerResponse>()
+
+  // Goals still in flight ride the session list and its live stream so the
+  // sidebar can show them; finished goals stay on the session page only.
+  async function attachGoals(sessions: Session[]): Promise<Session[]> {
+    const goals = await store.listGoals(LIVE_GOAL_STATES)
+    if (!goals.length) return sessions
+    const bySession = new Map(goals.map(goal => [goal.sessionId, goal]))
+    return sessions.map(session => {
+      const goal = bySession.get(session.id)
+      return goal ? { ...session, goal: goalSummary(goal) } : session
+    })
+  }
   let draining = false
   app.addHook("preClose", async () => {
     draining = true
@@ -157,7 +180,9 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const [sessions, folders] = await Promise.all([store.listSessions(user.id, { sidebar: true }), store.listFolders(user.id)])
+    const [sessions, folders] = await Promise.all([
+      store.listSessions(user.id, { sidebar: true }).then(attachGoals), store.listFolders(user.id),
+    ])
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
   })
 
@@ -223,7 +248,8 @@ export function registerSessionRoutes(
             return
           }
           if (closed || reply.raw.writableEnded) return
-          sendSse({ sessions: next })
+          // A snapshot without goals is still worth sending.
+          sendSse({ sessions: await attachGoals(next).catch(() => next) })
         }
       } finally {
         flushing = false
@@ -329,14 +355,18 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
-    const [events, runs, approvals, policy] = await Promise.all([
+    const [events, runs, approvals, policy, goal] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, 0),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
       BotPolicy.load(store, session),
+      store.sessionGoal(id),
     ])
-    return { session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat }, events, approvals, runs }
+    return {
+      session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal) },
+      events, approvals, runs,
+    }
   })
 
   app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {
@@ -358,8 +388,31 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
+    // A live goal is a standing commitment; deleting the session ends it silently.
+    const { force } = request.query as { force?: string }
+    if (force !== "true") {
+      const goal = await store.sessionGoal(id)
+      if (goal && LIVE_GOAL_STATES.includes(goal.state)) {
+        return reply.status(409).send({ error: `This session has a ${goal.state} goal. Cancel it first, or delete with ?force=true.` })
+      }
+    }
     const deleted = await orchestrator.deleteSession(id)
     return reply.status(deleted ? 200 : 404).send({ ok: deleted })
+  })
+
+  // Owner controls for this session's persistent goal; ownership is enforced
+  // by the /api/sessions/:id preHandler, mirroring the Slack !goal commands.
+  app.patch("/api/sessions/:id/goal", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.status(404).send({ error: "Session not found" })
+    const { op } = z.object({ op: z.enum(["pause", "resume", "cancel"]) }).strict().parse(request.body)
+    const goals = orchestrator.goals
+    const result = op === "pause" ? await goals.pause(session)
+      : op === "resume" ? await goals.resume(session) : await goals.cancel(session)
+    if (result === null) return reply.status(404).send({ error: "This session has no goal." })
+    if (typeof result === "string") return reply.status(409).send({ error: result })
+    return { ok: true, goal: goalSummary(result) }
   })
 
   app.get("/api/sessions/:id/git", async (request, reply) => {
@@ -409,6 +462,20 @@ export function registerSessionRoutes(
     const query = WorkspaceFileQuery.parse(request.query)
     reply.header("cache-control", "private, no-store")
     return orchestrator.workspaceFile(session, query.file)
+  })
+
+  app.get("/api/sessions/:id/workspace/image", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.code(404).send()
+    const query = WorkspaceFileQuery.parse(request.query)
+    const file = await orchestrator.workspaceFile(session, query.file)
+    if (file.truncated) return reply.code(404).send()
+    const bytes = Buffer.from(file.content, "base64")
+    const mediaType = imageType(bytes)
+    if (!mediaType) return reply.code(404).send()
+    return reply.type(mediaType).header("cache-control", "private, no-store")
+      .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
   })
 
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {

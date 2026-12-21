@@ -12,8 +12,29 @@ import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
+export class GitHubApiError extends GitHubAccessError {
+  constructor(message: string, statusCode: number, readonly failureStatus = statusCode) {
+    super(message, statusCode)
+  }
+}
+
+export function githubHttpFailureStatus(response: Response, detail: string) {
+  return response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" ||
+    response.headers.has("retry-after") || /\brate limit\b/i.test(detail)) ? 429 : response.status
+}
+
 class GitHubPageHttpError extends GitHubAccessError {
   constructor(message: string, readonly httpStatus: number) { super(message) }
+}
+
+function jobLogErrorDetail(error: unknown, downloadUrl?: URL): string {
+  if (!(error instanceof Error)) return "Unknown error"
+  const detail = `${error.name}: ${error.message}`.replace(/https?:\/\/[^\s"'<>]+/gi, "[redacted URL]")
+  if (downloadUrl) {
+    const sensitive = [downloadUrl.pathname.slice(1), downloadUrl.search.slice(1), downloadUrl.hash.slice(1), ...downloadUrl.searchParams.values()]
+    if (sensitive.some(part => part && detail.includes(part))) return "Error details contained a download URL"
+  }
+  return detail
 }
 
 const UserRepoSchema = z.object({
@@ -190,7 +211,7 @@ export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Commit](https://github
  * lines, so prose mentioning a harness is left alone.
  */
 export function withMoyaiPrAttribution(body: string): string {
-  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes)[.!]?\s*$/i
+  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes|opencode)[.!]?\s*$/i
   const commitFooter = /^\s*(?:🤖\s*)?generated with (?:\[commit\]\(https:\/\/github\.com\/BerriAI\/commit\)|commit)[.!]?\s*$/i
   const kept = body.split("\n").filter(line => !harnessFooter.test(line) || commitFooter.test(line)).join("\n").trimEnd()
   if (kept.split("\n").some(line => commitFooter.test(line))) return kept
@@ -381,7 +402,7 @@ export class GitHubAccess {
   async apiRequest(
     userId: string | undefined,
     path: string,
-    options: { repository: string; method?: string; graphqlMutation?: GraphqlWrite; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal },
+    options: { repository: string; method?: string; graphqlMutation?: GraphqlWrite; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal; redirect?: RequestInit["redirect"] },
   ): Promise<Response> {
     const { repository, method = "GET" } = options
     const pathname = path.split("?")[0]!
@@ -401,6 +422,7 @@ export class GitHubAccess {
     const resource = pathname.slice(prefix.length + 1)
     const access = graphql ? options.graphqlMutation ?? "api-read" : apiOperation(method, resource)
     const { token } = await this.repositoryCredential(userId, repository, access)
+    options.signal?.throwIfAborted()
     const headers: Record<string, string> = {
       accept: "application/vnd.github+json",
       "user-agent": "moyai",
@@ -414,11 +436,39 @@ export class GitHubAccess {
     return this.fetcher(`https://api.github.com${path}`, {
       method,
       // Only the GitHub job log download uses a redirect. Never follow repository moves.
-      redirect: method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(resource) ? "follow" : "error",
+      redirect: options.redirect ?? (method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(resource) ? "follow" : "error"),
       headers,
       body: options.body ?? undefined,
       signal: options.signal ?? AbortSignal.timeout(30_000),
     })
+  }
+
+  async fetchJobLogs(userId: string | undefined, repository: string, jobId: number): Promise<string | Response> {
+    let response: Response
+    try {
+      response = await this.apiRequest(userId, `/repos/${repository}/actions/jobs/${jobId}/logs`, { repository, redirect: "manual" })
+      if (response.ok) return await response.text()
+    } catch (error) {
+      if (error instanceof GitHubAccessError) throw error
+      throw new GitHubAccessError(`GitHub API request failed: ${jobLogErrorDetail(error)}`, 502)
+    }
+    if (response.status < 300 || response.status >= 400) return response
+
+    const location = response.headers.get("location")
+    const url = location ? URL.parse(location) : null
+    if (!url || url.protocol !== "https:" || url.username || url.password) {
+      throw new GitHubAccessError("GitHub API returned an invalid job log download URL.", 502)
+    }
+
+    const failure = `GitHub job log download failed on ${url.host}`
+    let download: Response
+    try {
+      download = await this.fetcher(url.toString(), { method: "GET", redirect: "error", signal: AbortSignal.timeout(30_000) })
+      if (download.ok) return await download.text()
+    } catch (error) {
+      throw new GitHubAccessError(`${failure}: ${jobLogErrorDetail(error, url)}`, 502)
+    }
+    throw new GitHubAccessError(`${failure}: HTTP ${download.status}`, 502)
   }
 
   async graphql<T = unknown>(
@@ -433,13 +483,18 @@ export class GitHubAccess {
       method: "POST",
       body: JSON.stringify({ query, variables }),
     })
-    const payload = await this.readJson(response) as { data?: T; errors?: Array<{ message?: string }> }
+    const payload = await this.readJson(response) as { data?: T; message?: string; errors?: Array<{ message?: string; type?: string }> }
     if (!response.ok) {
       const msg = payload?.errors?.map(e => e.message).filter(Boolean).join("; ") || `GitHub GraphQL error (${response.status})`
-      throw new GitHubAccessError(msg, response.status >= 400 && response.status < 500 ? response.status : 502)
+      throw new GitHubApiError(msg, response.status >= 400 && response.status < 500 ? response.status : 502,
+        githubHttpFailureStatus(response, typeof payload?.message === "string" ? payload.message : msg))
     }
     if (payload?.errors?.length) {
-      throw new GitHubAccessError(payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error", 422)
+      const message = payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error"
+      const type = payload.errors[0]?.type
+      const failureStatus = type === "RATE_LIMITED" || /\brate limit\b/i.test(message) ? 429 : type === "FORBIDDEN" ? 403
+        : type === "NOT_FOUND" ? 404 : type === "INTERNAL" ? 502 : 422
+      throw new GitHubApiError(message, 422, failureStatus)
     }
     if (payload?.data == null) throw new GitHubAccessError("GitHub returned no GraphQL data.")
     return payload.data

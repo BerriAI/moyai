@@ -52,6 +52,11 @@ export class GatewaySettings {
     return result
   }
 
+  // Native LiteLLM login uses deployment configuration, not the accounts settings row.
+  async botConnection() {
+    return this.config.authMode === "litellm" ? this.seedInput() : this.current()
+  }
+
   async seed(): Promise<void> {
     const seed = this.seedInput()
     if (!seed) return

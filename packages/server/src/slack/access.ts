@@ -1,4 +1,4 @@
-import { deliverOnce, digestOf, type Receipt } from "./delivery.js"
+import { definitelyRejected, deliverOnce, digestOf, type Receipt } from "./delivery.js"
 import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import { z } from "zod"
@@ -216,6 +216,7 @@ export class SlackToolAccess {
   get fromSlack() { return this.grant.fromSlack }
   get nativeReply() { return this.grant.nativeReply === true }
   get wake() { return this.grant.wake === true }
+  get steered() { return this.grant.participant !== undefined }
   get requesterIds(): [string, ...string[]] { return [this.binding.senderId, ...this.participants] }
 
   async validate({ refreshAudience = false } = {}) {
@@ -353,6 +354,11 @@ export class SlackToolAccess {
     const author = sourceSchema.safeParse(latest?.source)
     if (!latest?.text || !author.success || author.data.linkId !== (this.grant.conversationLinkId ?? this.binding.linkId)
       || author.data.channel !== this.origin?.channel || !this.requesterIds.includes(author.data.senderId)) throw denied()
+    // An agent-authored opening message (start_thread) is not a person's
+    // request, so it selects no destination and cannot chain new threads.
+    if (author.data.agentAuthored) {
+      throw new WorkspaceError("The latest request was agent-authored. Wait for a person's message in this thread before posting.", 403)
+    }
     if (requestTs && requestTs !== author.data.ts) throw new WorkspaceError("A newer Slack request superseded this post.", 403)
     const mentions = [...latest.text.matchAll(/<#([CG][A-Z0-9]+)(?:\|[^<>|]*)?>/g)]
     const tagged = mentions.some(match => match[1] === channel)
@@ -424,12 +430,53 @@ export class SlackToolAccess {
     }
   }
 
+  // Post a top-level message and start a Moyai session in its thread, owned by
+  // the requester. The bot's own post never dispatches a Slack event (the
+  // bot_author guard), so the session is started directly; the dispatch
+  // deduplicates on the posted message, so a replay cannot start a second one.
+  async startThread(requestId: string | number, channel: string, text: string, requestTs?: string) {
+    if (this.wake) throw originOnly()
+    if (!this.fromSlack || !this.nativeReply || this.steered) throw denied()
+    const { bot } = await this.clients()
+    // The intent outlives a crash between the Slack post and the inbox ticket:
+    // recovery settles a confirmed receipt of this exact payload into a session.
+    // The kind keeps the digest distinct from send_message's, so only a
+    // start_thread delivery can ever settle into a session.
+    const payload = { kind: "start_thread", channel, text }
+    const digest = digestOf(payload)
+    const intent = await this.workspace.saveAgentThreadIntent(this.binding, this.deliveryKey(requestId), payload)
+    let receipt: Receipt
+    try {
+      receipt = await this.once(requestId, payload, async () => {
+        const sent = await bot.chat.postMessage({ channel, text, unfurl_links: false, unfurl_media: false })
+        if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+        return { channel, ts: sent.ts }
+      }, () => this.checkPost(bot, channel, requestTs))
+    } catch (error) {
+      // A definitively rejected post leaves nothing to recover: no receipt for
+      // this payload committed. An ambiguous failure keeps the intent so
+      // recovery can settle a receipt that did commit.
+      if (definitelyRejected(error)) await this.workspace.clearAgentThreadIntent(intent, digest)
+      throw error
+    }
+    // A committed post keeps its intent through any later failure: recovery
+    // finishes the session start instead of stranding the posted thread.
+    if (!receipt.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+    await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text)
+    await this.workspace.clearAgentThreadIntent(intent, digest)
+    return { channel: receipt.channel, ts: receipt.ts }
+  }
+
+  private deliveryKey(requestId: string | number) {
+    return `slack:turn:${this.runId}:delivery:${digestOf(requestId)}`
+  }
+
   // Commit the attempt before crossing the network. If Slack accepts a post
   // but the worker loses the response, a replay must not post a second copy.
   async once<T extends Target>(
     requestId: string | number, payload: T, send: () => Promise<Receipt>, checkTarget?: () => Promise<void>,
   ): Promise<Receipt> {
-    const key = `slack:turn:${this.runId}:delivery:${digestOf(requestId)}`
+    const key = this.deliveryKey(requestId)
     return deliverOnce(this.store, this.box, key, payload, send, async () => {
       await this.validate()
       await checkTarget?.()

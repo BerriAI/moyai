@@ -333,6 +333,12 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `CREATE INDEX IF NOT EXISTS session_wakeups_session ON session_wakeups(session_id)`,
 `CREATE INDEX IF NOT EXISTS session_wakeups_pr ON session_wakeups(pull_request) WHERE pull_request IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS session_wakeups_ci ON session_wakeups(split_part(pull_request, '#', 1)) WHERE payload->'watch'->>'event' = 'ci_completed'`,
+`CREATE TABLE IF NOT EXISTS session_goals (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  state TEXT NOT NULL,
+  payload JSONB NOT NULL
+)`,
+`CREATE INDEX IF NOT EXISTS session_goals_state ON session_goals(state)`,
 `CREATE TABLE IF NOT EXISTS session_attachments (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   reference TEXT NOT NULL,
@@ -471,6 +477,13 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
   PRIMARY KEY (subject, bucket)
 )`,
 `CREATE INDEX IF NOT EXISTS request_budgets_window ON request_budgets (window_start)`,
+`CREATE TABLE IF NOT EXISTS consumed_preview_tickets (
+  nonce TEXT PRIMARY KEY,
+  expires_at TIMESTAMPTZ NOT NULL
+)`,
+`CREATE INDEX IF NOT EXISTS consumed_preview_tickets_expiry ON consumed_preview_tickets (expires_at)`,
+`CREATE INDEX IF NOT EXISTS session_events_preview_id ON session_events ((payload->>'id'))
+WHERE kind = 'preview_published'`,
 `CREATE TABLE IF NOT EXISTS session_feedback (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,

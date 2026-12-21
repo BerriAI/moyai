@@ -4,6 +4,11 @@ import type {
   Blueprint,
   Bot,
   BotActivity,
+  BotSlackAccess,
+  BotSlackDirectory,
+  BotSlackOption,
+  BotSlackSetup,
+  BotSlackStatus,
   Connection,
   ComputerAction,
   ComputerState,
@@ -13,6 +18,7 @@ import type {
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  KnowledgeResult,
   LiveSessionWake,
   ManualBoardStage,
   Run,
@@ -21,6 +27,7 @@ import type {
   InstallGitSandboxPluginInput,
   UpdateSandboxPluginInput,
   Session,
+  SessionGoal,
   SessionProfile,
   SessionProfiles,
   SessionFolder,
@@ -147,6 +154,10 @@ export function startBacklogTask(sessionId: string, draft: NonNullable<Session["
 }
 
 export const api = {
+  knowledge: (params: URLSearchParams, signal: AbortSignal) =>
+    req<KnowledgeResult>("/api/knowledge?" + params, { signal }),
+  saveKnowledge: (method: "POST" | "PUT" | "DELETE", id?: string, input?: object, botId?: string) =>
+    req<{ ok: true }>("/api/knowledge" + (id ? "/" + encodeURIComponent(id) : "") + (botId ? "?botId=" + encodeURIComponent(botId) : ""), { method, body: JSON.stringify(input) }),
   artifact: <T>(path: string, init?: RequestInit) => req<T>("/api/artifacts" + path, { ...init, cache: "no-store" }),
   secretNames: () => req<{ names: string[] }>("/api/settings/secrets"),
   onePassword: () => req<{ vaults: string[] }>("/api/admin/onepassword"),
@@ -248,6 +259,8 @@ export const api = {
     `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
   editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+  controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
+    req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
   listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
@@ -279,6 +292,9 @@ export const api = {
     req<SessionWorkspaceListing>(`/api/sessions/${id}/workspace/files?${new URLSearchParams({ dir })}`, { signal }),
   workspaceFile: (id: string, file: string, signal?: AbortSignal) =>
     req<SessionWorkspaceFile>(`/api/sessions/${id}/workspace/file?${new URLSearchParams({ file })}`, { signal }),
+  previewAccess: (id: string, previewId: string, query: URLSearchParams, signal?: AbortSignal) =>
+    req<{ stopped: true } | { stopped: false; origin: string; url: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/previews/${encodeURIComponent(previewId)}/access?${query}`, { method: "POST", signal }),
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -356,11 +372,15 @@ export const api = {
       { method: "POST" },
     ),
 
-  botSlack: (id: string, checkOnly = false) => req<{
-    available: boolean; owner?: boolean; name?: string | null; appId?: string | null; reauthorize?: boolean; migrating?: boolean
-  }>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`),
-  addBotToSlack: (id: string, sessionId: string) => req<{ url: string } | { name: string; appId: string }>(
-    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId }) }),
+  botSlack: (id: string, checkOnly = false) => req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`),
+  addBotToSlack: (id: string, setup: BotSlackSetup) => req<{ url: string } | { name: string; appId: string }>(
+    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify(setup) }),
+  botSlackChoices: (id: string, kind: BotSlackDirectory) =>
+    req<BotSlackOption[]>(`/api/bots/${encodeURIComponent(id)}/slack/choices?kind=${kind}`),
+  saveBotSlackAccess: (id: string, access: BotSlackAccess) => req<BotSlackAccess>(
+    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "PATCH", body: JSON.stringify(access) }),
+  joinBotSlackChannel: (id: string, channel: string) => req<{ ok: boolean }>(
+    `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
   listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
   botActivity: (id: string, offset: number, limit: number) =>
     req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),

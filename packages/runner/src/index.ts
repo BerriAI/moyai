@@ -7,6 +7,7 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
+import websocket from "@fastify/websocket"
 import { trace } from "@opentelemetry/api"
 import {
   RunnerApprovalDecisionSchema,
@@ -37,6 +38,8 @@ import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
+import { publicationsPath, registerPublications } from "./publications.js"
+import { registerRunnerPreview } from "./preview.js"
 import { registerOnePassword } from "./onepassword.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
@@ -116,6 +119,8 @@ function collectTurnSecrets(req: {
   slackToken?: string
   delegation?: { token?: string }
   uploadToken?: string
+  publication?: { token: string; previewKey?: string }
+  knowledge?: { token?: string }
   sessionLookup?: { token?: string }
   onePasswordGrant?: string
   orchestration?: { token?: string }
@@ -146,6 +151,11 @@ function collectTurnSecrets(req: {
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.uploadToken) secrets.push(req.uploadToken)
+  if (req.publication) {
+    secrets.push(req.publication.token)
+    if (req.publication.previewKey) secrets.push(req.publication.previewKey)
+  }
+  if (req.knowledge?.token) secrets.push(req.knowledge.token)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
@@ -165,7 +175,7 @@ function collectTurnSecrets(req: {
   return secrets
 }
 
-const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/onepassword/mcp", "/skills/mcp", "/slack-files/mcp"])
+const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/onepassword/mcp", "/skills/mcp", "/slack-files/mcp", publicationsPath])
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
@@ -188,6 +198,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     },
   })
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
+  void app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   const activity = new ActivityTracker()
   const bootId = randomUUID()
   const sandboxId = process.env.OPENSANDBOX_ID
@@ -217,6 +228,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
+  const publications = registerPublications(app, workspaceDir)
   const onePassword = registerOnePassword(app)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
@@ -424,6 +436,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const state = activity.getActivity()
     return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
   }
+  const preview = registerRunnerPreview(app, ownsGitWorkspace)
 
   app.get("/git", async (request, reply) => {
     const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }
@@ -837,9 +850,21 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const missingUploadServer = parsed.uploadToken && !readInput
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
+    let hasReply = false
+    let reportedLongWait = false
+    const reportLongWait = (message: string) => {
+      if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
+      reportedLongWait = true
+      stream.emit({ type: "status", code: "long_wait", message }, secrets)
+    }
     const emit = (event: RunnerStreamEvent) => {
+      if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
+      if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
+      if (event.type === "tool_call" && event.name === "Compact conversation") {
+        reportLongWait("I’m compacting the conversation so I can continue.")
+      }
       if (event.type === "complete" || event.type === "error") terminal = event
-      else if (!hasPersonalSecrets || (event.type !== "delta" && event.type !== "thought_delta")) stream.emit(event, secrets)
+      else stream.emit(event, secrets)
     }
 
     await withRedactedSecrets(secrets, () =>
@@ -1000,7 +1025,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
-          const waitServer = waits.begin(controller.signal)
+          const publicationServer = publications.begin(parsed, controller.signal)
+          if (publicationServer) additionalServers.publications = publicationServer
+          preview.bind(parsed.sessionId, parsed.writerEpoch, parsed.publication?.previewKey)
+          delete parsed.publication
+          const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
@@ -1025,6 +1054,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         }
       })
       .finally(() => images.end())
+      .finally(() => publications.end())
       .finally(() => onePassword.end())
       .finally(() => workloadIdentity.end())
       .finally(() => waits.end())

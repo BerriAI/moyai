@@ -25,11 +25,12 @@ export async function slackContinuation(store: Store, box: SecretBox, parent: Se
   const origin = (await store.turnStart(parent.id, parentRunId))?.source as Record<string, string> | undefined
   if (origin?.kind !== "slack" || !origin.linkId || !origin.channel || !origin.senderId || origin.ownerId) return
   if (origin.delivery !== "thread" || !origin.threadTs) {
-    if (managedBotId || origin.delivery !== "dm" || !origin.channel.startsWith("D")) return
+    if (origin.delivery !== "dm" || !origin.channel.startsWith("D")) return
   }
   // Never replay a file grant or a participant's message as an automatic request.
-  const { kind, channel, senderId, linkId, threadTs, delivery, botUserId, ts } = origin
-  const source = { kind, channel, senderId, linkId, delivery, botUserId, ts, ...(threadTs ? { threadTs } : {}) }
+  const { kind, channel, senderId, linkId, threadTs, delivery, botUserId, ts, agentAuthored } = origin
+  const source: Record<string, string> = { kind, channel, senderId, linkId, delivery, botUserId, ts,
+    ...(threadTs ? { threadTs } : {}), ...(agentAuthored ? { agentAuthored } : {}) }
   const key = "slack:workspace"
   const settings = box.open<SlackSettings>(key, await store.getGatewayGrant(key))
   if (!settings?.botToken) return
@@ -53,7 +54,13 @@ export async function slackContinuation(store: Store, box: SecretBox, parent: Se
   const sameOwner = author?.kind === "slack" && !author.ownerId && author.senderId === senderId
     && author.linkId === linkId && author.channel === channel && author.threadTs === threadTs
   const ownerText = sameOwner && request?.text ? request.text : "Scheduled Slack task."
-  if (sameOwner && author.ts) source.ts = author.ts
+  if (sameOwner && author.ts) {
+    source.ts = author.ts
+    // The agent-authored marker travels with whichever message now speaks for
+    // the owner, so agent-written text never gains destination authority.
+    if (author.agentAuthored) source.agentAuthored = author.agentAuthored
+    else delete source.agentAuthored
+  }
   return {
     ownerTools, ownerText,
     message: { text: scheduled ?? "Continue after the delegated task result.", source },

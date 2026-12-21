@@ -56,6 +56,28 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .sidebar-search input { width: 100%; min-width: 0; height: 34px; padding: 0; background: none; outline: 0; }
 .sidebar-search input::placeholder { color: inherit; }
 .sidebar-search:focus-within { background: var(--ui-canvas); color: var(--ui-foreground); outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+/* Sessions still working toward a goal, listed like tasks above the history. */
+.sidebar-goals { display: grid; gap: 2px; margin-top: 10px; flex-shrink: 0; }
+.sidebar-goals h3 { padding: 0 10px 4px; color: var(--ui-muted); font-size: 12px; font-weight: 520; }
+.sidebar-goal {
+  display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 10px;
+  border-radius: var(--ui-radius); text-align: left; font-size: 13px; color: var(--ui-muted);
+}
+.sidebar-goal:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+.sidebar-goal[aria-current] { background: var(--ui-selection); color: var(--ui-foreground); }
+.sidebar-goal svg { flex: none; }
+.sidebar-goal-objective {
+  flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  color: var(--ui-foreground); font-weight: 500; letter-spacing: -.012em;
+}
+.sidebar-goal-meta {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  font-size: 11px; font-variant-numeric: tabular-nums;
+}
+.sidebar-goal-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ui-muted); }
+.sidebar-goal[data-state=active] .sidebar-goal-dot { background: var(--ui-success); }
+.sidebar-goal[data-state=blocked] .sidebar-goal-dot { background: var(--ui-danger); }
+
 /* Keep absolutely positioned status labels inside the list's scroll area. */
 .session-list { position: relative; min-height: 0; overflow-y: auto; scrollbar-width: thin; margin-top: 10px; }
 .session-list p { padding: 8px 10px; color: var(--ui-muted); font-size: 13px; }
