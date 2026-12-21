@@ -124,12 +124,42 @@ export function registerOrchestration(
     // root session into exercising the owner's account permissions.
     const delegated = Boolean(caller.parentSessionId || turn?.taskOrigin || shared)
     const restricted = background || !!caller.botId || delegated
+    // A child session works with the same permissions as the turn that spawned
+    // it. A calling turn that holds the owner's gateway MCP grant — the
+    // owner's live turn anywhere in the tree, an owner-authorized interactive
+    // wake, the admitted automation or delegated task turn, or a child turn
+    // that inherited the grant — passes it to the turns it starts in its
+    // children. Shared or participant-steered turns and turns that never held
+    // the grant delegate nothing, and bot turns delegate only for the bot's
+    // owner.
+    const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean } | undefined
+    const inheritMcp = !shared
+      && (!background
+        || turn?.interactive === true
+        || (run.initiatorSource === "automation" && caller.taskKey === run.operationKey)
+        || callerOrigin?.delegateMcp === true)
+      && (!caller.botId || (await BotPolicy.load(store, caller))?.isOwnedBy(principal) === true)
+    // A caller whose turn holds the full interactive grant (a live turn or an
+    // owner-authorized wake) passes that same level down; an automation task
+    // turn or an already task-scoped child passes down the task-scoped grant.
+    const inheritInteractive = inheritMcp && (!background || turn?.interactive === true)
+    const childGrant = (targetIsBot: boolean) => inheritMcp && !targetIsBot
+      ? {
+          taskOrigin: { parentRunId: run.id, delegateMcp: true },
+          initiator: { source: "web" as const, userId: principal },
+          ...(inheritInteractive ? { interactive: true, background: false } : {}),
+        }
+      : {}
     // A bot owner's own live turn may hand its principal to the tasks it starts
     // (see BotPolicy.canDelegateOwnerAccess). Background, participant-steered
     // and task turns never pass it on.
+    // An owner-authorized timer wake is background but still acts for the
+    // owner (BotPolicy.keepsOwnerAccessOnScheduledWake), so its workers may
+    // inherit that access too.
+    const ownerWake = background && turn?.interactive === true
     const ownerTask = async () => {
       const source = run.initiatorSource
-      if (background || shared || turn?.taskOrigin || !caller.botId || (source !== "web" && source !== "slack")) return {}
+      if ((background && !ownerWake) || shared || turn?.taskOrigin || !caller.botId || (source !== "web" && source !== "slack")) return {}
       if (!(await BotPolicy.load(store, caller))?.canDelegateOwnerAccess(principal)) return {}
       return { delegateMcp: true, initiator: { source, userId: principal } }
     }
@@ -392,6 +422,7 @@ export function registerOrchestration(
             userId: caller.userId,
             teamId: caller.teamId,
             interactive: !restricted, background,
+            ...childGrant(!!child.botId),
           })
           if (started) {
             if (operationKey && started.deduplicated && started.run.prompt !== prompt) {
@@ -527,6 +558,8 @@ export function registerOrchestration(
           userId: caller.userId,
           teamId: caller.teamId,
           interactive, background,
+          // Only sessions in the caller's own subtree inherit its grant.
+          ...(collectDescendantIds(caller.id, owned).has(target.id) ? childGrant(!!target.botId) : {}),
           // A worker the owner's thread prepared starts with the same grant as one started immediately.
           ...(target.parentSessionId === caller.id && !!target.taskKey && { ownerDelegation: await ownerTask() }),
         })

@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { registerKnowledge } from "./knowledge.js"
 import { registerArtifacts } from "./artifacts.js"
 import { gatewayPermissions, manageGateway } from "../gateway/management.js"
 import { GATEWAY_REQUEST_BYTES, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
@@ -21,6 +22,7 @@ export function registerCatalogRoutes(
   store: Store,
 ): void {
   registerArtifacts(app, config, gateway)
+  registerKnowledge(app, config, gateway, store)
   app.get("/api/harnesses", async (request, reply) => {
     const user = getRequestUser(request, config)
     const { disabled } = await readHarnessPolicy(store, user ? { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" } : undefined, config)

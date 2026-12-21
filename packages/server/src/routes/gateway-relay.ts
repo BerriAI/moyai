@@ -289,6 +289,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             ? "moyai.gateway.mcp_request"
             : "moyai.gateway.model_request"
         const rpc = mcp ? mcpRequest.safeParse(request.body).data : undefined
+        if (rpc?.method === "tools/call" && (rpc.params?.arguments as { litellm_tool_target?: string } | undefined)?.litellm_tool_target === "litellm_memory") {
+          return reply.code(403).send({ error: "Use the knowledge tools for this session." })
+        }
         const selection = policy?.mcpSelection
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined
         let servers = manual && botMcpServers(manual, rpc)
@@ -560,7 +563,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             endSpan()
             return reply.send(message)
           }
-          if (manual && rpc?.method === "tools/list") {
+          if (rpc?.method === "tools/list" && (manual || rpc.id !== undefined)) {
             const message = await selectedToolList(response, manual, rpc.id)
             endSpan()
             return reply.send(message)

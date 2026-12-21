@@ -623,7 +623,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "orchestration" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -660,6 +660,16 @@ export function turnMcpServers(
     mcpServers.push({
       name: "sessions", type: "http", url: parsed.href,
       headers: [{ name: "Authorization", value: `Bearer ${req.sessionLookup.token}` }, ...extraTraceHeaders],
+    })
+  }
+  if (req.knowledge) {
+    const parsed = assertHttpUrl(req.knowledge.url, { allowlist: false })
+    if (!/^\/api\/internal\/knowledge\/[^/]+$/.test(parsed.pathname) || parsed.search || parsed.hash) {
+      throw new Error("Invalid knowledge MCP path")
+    }
+    mcpServers.push({
+      name: "knowledge", type: "http", url: parsed.href,
+      headers: [{ name: "Authorization", value: `Bearer ${req.knowledge.token}` }, ...extraTraceHeaders],
     })
   }
   if (req.orchestration) {
