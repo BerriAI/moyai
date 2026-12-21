@@ -283,7 +283,7 @@ function harness() {
   const signIn = () => store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
     user, revision: "first", expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
   }))
-  return { app, teams, bf, post, prompts, store, signIn }
+  return { app, teams, bf, post, prompts, store, signIn, login }
 }
 
 test("Teams end to end: link from a DM, start a session, reply in the same chat", async () => {
@@ -316,6 +316,46 @@ test("Teams end to end: link from a DM, start a session, reply in the same chat"
     assert.equal((await post(foreign)).statusCode, 200)
     await new Promise(resolve => setTimeout(resolve, 50))
     assert.equal(bf.sent.length, before)
+  } finally {
+    await teams.close()
+    await app.close()
+  }
+})
+
+test("Teams end to end: a signed-out user gets a sign-in card that the web page confirms", async () => {
+  const { app, teams, bf, post, prompts, store, signIn, login } = harness()
+  try {
+    await signIn()
+    await post(activity("link"))
+    await until(() => bf.sent.length === 1, "link code")
+    const code = /`([^`]+)`/.exec(String(bf.sent[0].body.text))![1]
+    const auth = `Bearer ${signSessionToken({ ...user, name: "Member", email: "member@example.test", role: "member" }, config.sessionSecret)}`
+    const linked = await app.inject({ method: "POST", url: "/api/integrations/teams/link", headers: { authorization: auth }, payload: { code, allowTools: false } })
+    assert.equal(linked.statusCode, 200, linked.body)
+
+    // The gateway sign-in lapses: the next DM gets an Adaptive Card button back to Moyai.
+    await store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
+      user, revision: "first", expires: 0, awaitingSignIn: true,
+    }))
+    await post(activity("deploy it"))
+    await until(() => bf.sent.length === 2, "sign-in card")
+    const card = (bf.sent[1].body.attachments as { content: { actions: { type: string; url: string }[] } }[])[0].content
+    const action = card.actions.find(item => item.type === "Action.OpenUrl")!
+    const url = new URL(action.url)
+    assert.equal(url.origin, config.publicUrl)
+    const token = new URLSearchParams(url.hash.slice(1)).get("teams_sign_in")
+    assert.ok(token, "the button opens the web sign-in page for Teams")
+    assert.equal(prompts.length, 0)
+
+    const confirm = (value: string) =>
+      app.inject({ method: "POST", url: "/api/integrations/teams/sign-in", headers: { authorization: auth }, payload: { token: value } })
+    const invalid = await confirm("invalid")
+    assert.equal(invalid.statusCode, 400)
+    assert.match(invalid.json().error, /This Microsoft Teams link is invalid or expired/)
+    await signIn()
+    assert.equal((await confirm(token)).statusCode, 200)
+    await post(activity("deploy it again"))
+    await until(() => prompts.length === 1, "turn after signing back in")
   } finally {
     await teams.close()
     await app.close()

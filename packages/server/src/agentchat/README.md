@@ -226,7 +226,10 @@ with the surface ID:
    The shared routes then serve `POST /hooks/echo/messages`,
    `GET /api/integrations/echo`, `POST /api/integrations/echo/link` and
    `POST /api/integrations/echo/sign-in`.
-6. **Test it.** `teams/` is the reference webhook surface. `EchoSurface` in `agentchat.test.ts` is a complete surface in
+6. **Add it to the web app.** Add a `<ChatSurfaceAccess surface="echo" name="Echo" />` row in
+   `IntegrationsPanel.tsx` for linking, and add `"echo"` to `CHAT_SIGN_IN_SURFACES` in
+   `sessionRoute.ts` so its `#echo_sign_in=` button opens the sign-in page.
+7. **Test it.** `teams/` is the reference webhook surface. `EchoSurface` in `agentchat.test.ts` is a complete surface in
    about 30 lines and runs through the real routes. Copy its pattern, and add
    end-to-end tests with a fake platform endpoint.
 

@@ -1152,6 +1152,15 @@ describe("platform tools catalog and conversational automations", () => {
       assert.ok(!result.result || result.result.isError)
       assert.ok(await store.getAutomation(created.automation.id))
     }
+    // A Microsoft Teams turn from the owner's linked account is the owner's turn,
+    // like Slack; a teammate's turn there stays shared.
+    const teams = { kind: "teams", senderId: "aad-2", linkId: "link-2" }
+    for (const [id, source, owner] of [["teams-owner", teams, true], ["teams-participant", { ...teams, ownerId: "aad-1" }, false]] as const) {
+      await activeRun(store, aliceSession.id, id)
+      await store.appendEvent(aliceSession.id, id, "user_message", { text: "list", source })
+      const listed = parseJson((await call(id, undefined, "list_automations")).result)
+      assert.equal(listed.automations[0].prompt === undefined, !owner, id)
+    }
     const child = await orchestrator.createSession({ userId: "alice", parentSessionId: aliceSession.id })
     await activeRun(store, child.id, "run-child")
     await store.appendEvent(child.id, "run-child", "user_message", { text: "delete" })

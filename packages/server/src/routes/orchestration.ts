@@ -16,6 +16,7 @@ import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
 import { OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS } from "@moyai/shared"
 import type { OutcomeService } from "../runtime/outcomes.js"
+import { isChatSurfaceId } from "../agentchat/types.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -124,7 +125,7 @@ export function registerOrchestration(
     // A live Slack steer leaves the opening event unchanged. Recheck the
     // participant grants on each MCP request, including calls after tools/list.
     const source = turn?.source as Record<string, string> | undefined
-    const shared = Boolean(source && (source.kind !== "slack" || !source.senderId || !source.linkId || source.ownerId))
+    const shared = Boolean(source && (!isChatSurfaceId(source.kind) || !source.senderId || !source.linkId || source.ownerId))
       || (await store.listGatewayGrants(`slack:turn:${run.id}:participant:`)).length > 0
     // Keep delegated turns inside their own subtree so they cannot steer a
     // root session into exercising the owner's account permissions.

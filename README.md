@@ -325,7 +325,7 @@ For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and
 
 Moyai can also run as a Microsoft Teams bot. Register an Azure Bot, set its messaging endpoint to `https://<moyai>/hooks/teams/messages`, and set `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD` on the server. For a single-tenant bot, also set `TEAMS_TENANT_ID`. Only that tenant is accepted unless `TEAMS_ALLOWED_TENANTS` lists others. Teams needs PostgreSQL and `MOYAI_SESSION_SECRET` too.
 
-In Teams, mention Moyai in a channel or chat, or DM it. Moyai replies in the same chat or reply chain. Send `link` to the bot in a DM to get a private code, then confirm it with `POST /api/integrations/teams/link`. Approval requests link back to Moyai.
+In Teams, mention Moyai in a channel or chat, or DM it. Moyai replies in the same chat or reply chain. Send `link` to the bot in a DM to get a private code, then open **Integrations → Link Microsoft Teams** in Moyai and paste it. Send `unlink` to remove it. If your Moyai sign-in lapses, the bot sends a button that signs you back in. Approval requests link back to Moyai.
 
 ## Accounts, roles, and single sign-on
 

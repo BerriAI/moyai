@@ -10,6 +10,7 @@ import { ConnectorIcon } from "./Mention"
 import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import "./integrations.css"
 import { SlackAccess } from "./SlackAccount"
+import { ChatSurfaceAccess } from "./ChatSurfaceAccount"
 
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
 const SLACK_DOCS = "https://docs.slack.dev/apis/events-api/using-http-request-urls/"
@@ -156,6 +157,7 @@ export function IntegrationsPanel({
           <ChevronRight size={16} />
         </button>
         <SlackAccess allowToolChoice={gatewaySignIn} onSetup={onOpenSlackSettings} />
+        <ChatSurfaceAccess surface="teams" name="Microsoft Teams" allowToolChoice={gatewaySignIn} />
       </div>
       <div className="management-filters" role="group" aria-label="Integration type">
         <button aria-pressed={connectors} onClick={() => onCategoryChange("connectors")}>Connectors</button>
