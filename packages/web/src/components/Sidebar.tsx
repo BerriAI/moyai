@@ -1,8 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, BookOpen, Clock3, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
-  Target,
+  PanelsTopLeft, Bot, BookOpen, Clock3, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun, Target, TrendingUp,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -11,7 +10,7 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { filterHistoryRows, goalSessions, goalStateLabel, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
 import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
@@ -24,7 +23,7 @@ const destinations = [
   ["sessions", "Home", House],
   ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
-  ["outcomes", "Outcomes", Target],
+  ["outcomes", "Outcomes", TrendingUp],
   ["automations", "Automations", Clock3],
   ["skills", "Skills", BookOpen],
   ["artifacts", "Artifacts", PanelsTopLeft],
@@ -39,6 +38,7 @@ interface SidebarProps {
   onCloseMobile: () => void
   activeTab: NavTab
   onSelectTab: (tab: NavTab) => void
+  onOpenBots: () => void
   folders: SessionFolder[]
   onOrganized(): Promise<void>
   sessions: Session[]
@@ -185,7 +185,7 @@ export function SidebarPane({ title, className, style, onCollapse, header, child
 }
 
 export function Sidebar({
-  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
+  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenBots,
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
   boardScope, onSelectBoardScope, onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
@@ -208,6 +208,7 @@ export function Sidebar({
     [sessions, folders, slack],
   )
   const resolvedBoardScope = React.useMemo(() => resolveBoardScope(boardScope, folders), [boardScope, folders])
+  const goals = React.useMemo(() => goalSessions(sessions), [sessions])
 
   function open(id: string | null) {
     setSearch("")
@@ -247,6 +248,7 @@ export function Sidebar({
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
                 if (id === "sessions") return open(null)
+                if (id === "bots") { setSearch(""); return onOpenBots() }
                 onSelectTab(id)
               }}>
               <Icon size={18} />
@@ -274,7 +276,7 @@ export function Sidebar({
       />
     </SidebarPane>}
     {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
-      <BotSidebar current={botChat} sessions={sessions} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")}
+      <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")}
         collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
     </SidebarPane>}
     {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle} onCollapse={mobileOpen ? undefined : onToggle}
@@ -294,6 +296,24 @@ export function Sidebar({
             if (event.key === "Enter" && results.length) open(results[0].session.id)
           }} />
       </label>
+      {!term && goals.length > 0 && <div className="sidebar-goals" role="group" aria-label="Active goals">
+        <h3>Goals</h3>
+        {goals.map(session => {
+          const state = session.goal.state as keyof typeof goalStateLabel
+          return <button key={session.id} className="sidebar-goal" data-state={state}
+            onClick={() => open(session.id)}
+            aria-current={activeTab === "sessions" && activeSessionId === session.id ? "page" : undefined}
+            title={`${session.goal.objective} · ${goalStateLabel[state]} · ${session.goal.maxTicks === null ? session.goal.ticks : `${session.goal.ticks}/${session.goal.maxTicks}`} turns`}>
+            <Target size={13} aria-hidden />
+            <span className="sidebar-goal-objective">{session.goal.objective}</span>
+            <span className="sidebar-goal-meta">
+              <span className="sidebar-goal-dot" aria-hidden />
+              {state !== "active" ? goalStateLabel[state]
+                : session.goal.maxTicks === null ? `${session.goal.ticks}` : `${session.goal.ticks}/${session.goal.maxTicks}`}
+            </span>
+          </button>
+        })}
+      </div>}
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
         <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}

@@ -168,7 +168,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
   app.post("/api/auth/logout", async (request, reply) => {
     if (accounts) reply.clearCookie(accounts.cookie, { path: "/", secure: accounts.cookieOptions.secure })
     if (login) await endSsoSession(request, reply)
-    else if (!accounts) clearSessionCookie(reply)
+    else if (!accounts) clearSessionCookie(reply, config)
     return { ok: true }
   })
 }

@@ -248,7 +248,7 @@ export class WorkspaceMessages {
     private readonly sessions: WorkspaceSessions,
     private readonly login?: SenderLogin,
     private readonly isActive?: (directoryId: string) => Promise<boolean>,
-    private readonly listModels?: (userId: string, revision?: string) => Promise<readonly { id: string }[]>,
+    private readonly listModels?: (userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean }) => Promise<readonly { id: string }[]>,
   ) {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
@@ -386,7 +386,7 @@ export class WorkspaceMessages {
     return { text: notice(), blocks: signInBlocks(nonce, link, notice(true), "Sign in to Moyai") }
   }
 
-  async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
+  async storedLinkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
     const prefix = `${this.channel.id}:sender:${installation}:`
     const rows = senderId
       ? [{ key: prefix + senderId, encrypted: await this.store.getGatewayGrant(prefix + senderId) }]
@@ -404,6 +404,11 @@ export class WorkspaceMessages {
         allowOrganization: link.allowOrganization !== false,
       }
     }
+    return match
+  }
+
+  async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
+    const match = await this.storedLinkedSender(installation, owner, senderId)
     let linkedRevision: string | undefined
     if (match && this.login) {
       const { user, revision, senderRevision } = await this.login.account(owner.userId, match.loginRevision, "sender")
@@ -959,7 +964,7 @@ export class WorkspaceMessages {
         // The model this person last picked on the web or in Slack, while their gateway still offers it.
         const person = owner.account.directoryId ?? userId
         const picked = await preferredModel(this.store, person)
-        const offered = picked && await this.listModels?.(userId, revision).catch(() => [])
+        const offered = picked && await this.listModels?.(userId, revision, { includeAutoRouterLabels: false }).catch(() => [])
         if (picked && (!offered || offered.some(model => model.id === picked))) defaults.modelId = picked
         const selection = await route.openingSettings?.(defaults.modelId)
         if (route.openingSettings) {
@@ -1150,7 +1155,7 @@ export class WorkspaceMessages {
       if (event.kind === "tool_call") context.progress?.("tool", toolProgress(event.payload))
       if (event.kind === "sandbox_allocated" || event.kind === "sandbox_resumed") context.progress?.("running", "Workspace ready…")
       if (event.kind === "assistant_delta") context.progress?.("running", "Writing response…")
-      if (event.kind === "assistant_segment") notify("message")
+      if (event.kind === "assistant_segment" || (event.kind === "status" && event.payload.code === "long_wait")) notify("message")
       if (event.kind === "status") {
         if (event.payload.code === "reply_unavailable") replyUnavailable = true
         const detail = statusProgress(event.payload)

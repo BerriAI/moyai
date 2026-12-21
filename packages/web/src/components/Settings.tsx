@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Blocks, BookOpenText, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -9,6 +9,7 @@ import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeade
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
+import { KnowledgeSettings } from "./KnowledgeSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
@@ -70,6 +71,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: [
       ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
+      ["knowledge", "Knowledge", BookOpenText],
       ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github]] as Array<[SettingsSection, string, LucideIcon]> : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
@@ -93,7 +95,11 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && account?.personalGateway && <PersonalGateway accountId={account.id} />}
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
-        {active === "secrets" && <PersonalSecrets />}
+        {active === "knowledge" && <KnowledgeSettings key={account?.id} />}
+        {active === "secrets" && <>
+          <PersonalSecrets />
+          {admin && (passwordAccounts || account?.mode === "proxy") && <OnePasswordSettings />}
+        </>}
         {active === "profiles" && <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
           onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />}
         {active === "usage" && (
@@ -131,6 +137,71 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       </div>
     </div>
   </div>
+}
+
+function OnePasswordSettings() {
+  const { data, setData, error, refresh } = useLoad(api.onePassword)
+  const [dialog, setDialog] = React.useState<"token" | "disconnect" | null>(null)
+  const [failure, setFailure] = React.useState("")
+  const [busy, setBusy] = React.useState(false)
+  const connected = Boolean(data?.vaults.length)
+  const disconnecting = dialog === "disconnect"
+  const action = connected ? "Replace token" : "Connect 1Password"
+  const submitLabel = disconnecting ? "Disconnect" : connected ? "Replace token" : "Connect"
+  const pendingLabel = disconnecting ? "Disconnecting…" : "Verifying…"
+
+  function close() {
+    setFailure("")
+    setDialog(null)
+  }
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const token = disconnecting ? null : String(new FormData(event.currentTarget).get("token")).trim()
+    setBusy(true)
+    setFailure("")
+    try {
+      setData(await api.changeOnePassword(token))
+      close()
+    } catch (err) {
+      setFailure(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <section className="settings-section">
+    <PanelHeader title="1Password" description="Everyone in your organization can use all items in the connected vaults in chat.">
+      {connected && <Button variant="outline" onClick={() => setDialog("disconnect")}>Disconnect</Button>}
+      {data && <Button onClick={() => setDialog("token")}>{action}</Button>}
+    </PanelHeader>
+    {error && <ErrorNotice>{error} <Button variant="outline" onClick={refresh}>Retry</Button></ErrorNotice>}
+    {connected && <div role="status">
+      <strong>Connected vaults</strong>
+      <p>{data?.vaults.join(", ")}</p>
+    </div>}
+    {dialog && <ManagementDialog open onOpenChange={open => { if (!open && !busy) close() }}
+      title={disconnecting ? "Disconnect 1Password?" : action}
+      description={disconnecting
+        ? "This stops new requests to 1Password for everyone in your organization."
+        : "Give a 1Password service account read-only access to the vaults you want to share. Everyone in your organization can use all items in those vaults."}
+      footer={<>
+        <Button variant="outline" disabled={busy} onClick={close}>Cancel</Button>
+        <Button type="submit" form="onepassword-connection" disabled={busy}>{busy ? pendingLabel : submitLabel}</Button>
+      </>}>
+      <form id="onepassword-connection" className="management-form" onSubmit={submit}>
+        {!disconnecting && <>
+          <Field label="Service account token" hint="The server verifies and encrypts the token before saving it.">
+            <input name="token" type="password" required maxLength={12000} autoComplete="new-password" autoFocus disabled={busy} />
+          </Field>
+          <a className="underline" href="https://developer.1password.com/docs/service-accounts/get-started/" target="_blank" rel="noreferrer">
+            How to create a 1Password service account
+          </a>
+        </>}
+        {failure && <ErrorNotice>{failure}</ErrorNotice>}
+      </form>
+    </ManagementDialog>}
+  </section>
 }
 
 function PersonalSecrets() {

@@ -83,6 +83,7 @@ export function registerBotRoutes(
     sandboxRegistry?: Pick<SessionOrchestrator["sandboxRegistry"], "refreshIfStale">
   },
   skills: SkillsHub,
+  syncBots?: () => void,
 ): void {
   const visibleBot = (bot: Bot, userId: string) =>
     bot.ownerId === userId ? bot : { ...bot, systemPrompt: "", mcpAccess: undefined }
@@ -160,6 +161,7 @@ export function registerBotRoutes(
       return reply.status(400).send({ error: `Unknown sandbox '${bot.blueprintId}'.` })
     }
     await store.upsertBot(bot)
+    syncBots?.()
     return reply.status(201).send({ bot })
   })
 
@@ -191,6 +193,7 @@ export function registerBotRoutes(
       return tx.upsertBot(BotSchema.parse({ ...existing, ...patch, updatedAt }))
     })
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
+    syncBots?.()
     return { bot }
   })
 
@@ -239,6 +242,7 @@ export function registerBotRoutes(
     if (result === "in-use") {
       return reply.status(409).send({ error: "This bot is still used by a chat, task, or automation. Remove those links before deleting it." })
     }
+    syncBots?.()
     return { ok: true }
   })
 }

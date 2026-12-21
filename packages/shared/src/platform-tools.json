@@ -59,6 +59,21 @@
           "name": "cancel_scheduled_task",
           "access": "write",
           "description": "Cancel a pending timer, recurring task, or watch in this session."
+        },
+        {
+          "name": "goal_create",
+          "access": "write",
+          "description": "Create this session's persistent goal: an objective plus externally checkable acceptance criteria it works until met, with optional turn or time budgets."
+        },
+        {
+          "name": "goal_update",
+          "access": "write",
+          "description": "Report goal progress (continue, blocked, or done) at the end of a working turn; the server schedules the next check."
+        },
+        {
+          "name": "goal_status",
+          "access": "read",
+          "description": "Read this session's persistent goal, if any."
         }
       ]
     },

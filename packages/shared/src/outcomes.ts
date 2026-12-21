@@ -137,7 +137,7 @@ export function outcomeWakePrompt(outcome: Pick<Outcome, "id" | "statement">): s
     "This is a scheduled check-in. You don't remember earlier check-ins, so start by calling outcome_state and read_feed, and search your knowledge if you have it.",
     "Decide how to measure the outcome and keep it measured: define_metric once, then record_metric each check-in. Mark exactly one metric as primary.",
     "Keep one to three simple dashboards current with upsert_dashboard so a person can see how it's going at a glance.",
-    "Then work toward the outcome. Start sessions for real work, use /goal for a concrete task that has to finish, and message people when you're blocked. Don't spam anyone.",
+    "Then work toward the outcome. Start sessions for real work. For a concrete task that has to finish (like getting a PR merged and deployed), start a session and give it a goal with goal_create. Message people when you're blocked. Don't spam anyone.",
     "Post to your feed with post_feed when there's something worth saying: what you did, what you're seeing, what's blocking you, or what you learned. Keep posts short and specific.",
   ].join("\n")
 }
