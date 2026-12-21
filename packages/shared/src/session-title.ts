@@ -37,7 +37,11 @@ export function readableTitle(text: string, max = SESSION_TITLE_MAX_CHARS): stri
     .replace(/<([^<>|\s]+)\|([^<>]+)>/g, (_, target: string, label: string) => target.startsWith("@") ? "" : target.startsWith("#") ? `#${label}` : label)
     .replace(/<[@!][^<>]*>/g, "")
     // Older titles were cut mid-link, so the closing bracket may be missing.
-    .replace(/<?(https?:\/\/[^\s<>|]+)>?/g, (_, url: string) => shortLink(url))
+    .replace(/<?(https?:\/\/[^\s<>|]+)>?/g, (_, url: string) => {
+      // Punctuation after a link, such as the ")" closing a Markdown link, is not part of it.
+      const [, link, tail] = /^(.*?)([).,;:!?'"\]]*)$/.exec(url)!
+      return shortLink(link) + tail
+    })
     .replace(/(^|\s):[a-z0-9][a-z0-9_+-]*:(?=\s|$)/gi, "$1")
     .replace(/[*`]/g, "")
     .replace(/\s+/g, " ")

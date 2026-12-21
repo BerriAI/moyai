@@ -11,8 +11,9 @@ function displayTitle(title: string, slack: boolean, preview: string) {
   const stripped = slack ? title.replace(/^Slack · /, "").replace(/^\*[^*]+\*\s*\[\d{1,2}:\d{2}\s*[AP]M\]\s*/i, "") : title
   // Older automatic titles still hold raw Slack markup and URLs.
   const clean = readableTitle(stripped, 200)
-  if (preview && /^(hi|hey|hello|can (we|you) fix this|why did that fail)[?!. ]*$/i.test(clean)) return preview
-  return clean.trim() || preview || title
+  const message = preview && readableTitle(preview)
+  if (message && /^(hi|hey|hello|can (we|you) fix this|why did that fail)[?!. ]*$/i.test(clean)) return message
+  return clean || message || title
 }
 
 export const goalStateLabel = { active: "Working", verifying: "Verifying", paused: "Paused", blocked: "Needs attention" } as const

@@ -20,6 +20,8 @@ describe("readableTitle", () => {
     assert.equal(readableTitle("<https://moyai.internal.litellm.ai/sessions/sess"), "moyai.internal.litellm.ai")
     assert.equal(readableTitle("&lt;https://github.com/BerriAI/moyai/issues/3&gt; *please* fix `this`"), "BerriAI/moyai#3 please fix this")
     assert.equal(readableTitle("meet at 10:30 tomorrow"), "meet at 10:30 tomorrow")
+    assert.equal(readableTitle("see [PR](https://github.com/BerriAI/moyai/pull/12). Also https://github.com/BerriAI/moyai/issues/3, ok"),
+      "see [PR](BerriAI/moyai#12). Also BerriAI/moyai#3, ok")
   })
 
   it("cuts long text at a word boundary", () => {
