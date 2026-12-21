@@ -2695,7 +2695,7 @@ describe("ACP process reuse", () => {
     assert.ok(!JSON.stringify(events).includes(secret))
   })
 
-  it("exports only fixed reasons for failed tool calls and leaves successful spans unchanged", async t => {
+  it("exports safe failure reasons for tool calls and leaves successful spans unchanged", async t => {
     const bridge = new AcpBridge()
     const exporter = new InMemorySpanExporter()
     const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
@@ -2721,6 +2721,16 @@ describe("ACP process reuse", () => {
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack__read_thread", reason: "HTTP 429",
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
+      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured",
+        terminal: { content: content("HTTP 503: Security scanning is not configured") } },
+      { name: "Manage Skills", reason: "HTTP 503: Security scanning is not configured",
+        terminal: { _meta: { claudeCode: { toolName: "mcp__skills__manage_skills" } },
+          content: content("HTTP 503: Security scanning is not configured") } },
+      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured",
+        start: { _meta: { is_mcp_tool_call: true }, rawInput: { server: "skills", tool: "manage_skills", arguments: {} } },
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "HTTP 503: Security scanning is not configured" },
+        ] }, error: null } } },
       { name: "timeout", reason: "request timed out", errorClass: "TimeoutError", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },
@@ -2754,6 +2764,14 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output("Moyai tool error: " + secrets[0] + "\nHTTP 400")) } },
       { name: "another tool", reason: "HTTP 400",
         terminal: { content: content(output("Moyai tool error: image.denied\nHTTP 400")) } },
+      { name: "mcp-invalid-params", reason: "invalid arguments",
+        terminal: { content: content(output("MCP error -32602: schema mismatch")) } },
+      { name: "mcp-method-not-found", reason: "not found",
+        terminal: { content: content(output("MCP error -32601: unknown method")) } },
+      { name: "mcp-timeout", reason: "request timed out",
+        terminal: { content: content(output("MCP error -32001: upstream failure")) } },
+      { name: "mcp-handoff-required", reason: "credential handoff required",
+        terminal: { content: content(output("The original requester must start a fresh turn before this operation can continue.")) } },
       { name: "unknown", reason: "tool call failed", terminal: { rawOutput: output("Unexpected response") } },
       { name: "empty", reason: "tool call failed" },
       { name: "success", terminal: { status: "completed", rawOutput: output("HTTP 500") } },

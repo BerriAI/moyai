@@ -15,7 +15,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -302,7 +302,17 @@ function shellToolFailure(update: ToolCall | ToolCallUpdate, exitCode: number | 
   }
 }
 
-function toolFailureSignals(update: ToolCall | ToolCallUpdate, tool: ToolFailureState) {
+function isSkillsManagementCall(update: ToolCall | ToolCallUpdate) {
+  const isCanonicalName = (name: unknown) => name === "mcp__skills__manage_skills" || name === "mcp__skills__manage_mcp"
+  if (isCanonicalName(update.name) || isCanonicalName(update.title) ||
+      isCanonicalName(textField(update._meta?.claudeCode, "toolName"))) return true
+  const input = update.rawInput
+  const tool = textField(input, "tool")
+  return update._meta?.is_mcp_tool_call === true && textField(input, "server") === "skills" &&
+    (tool === "manage_skills" || tool === "manage_mcp")
+}
+
+function toolFailureSignals(update: ToolCall | ToolCallUpdate) {
   const raw = update.rawOutput
   const error = field(raw, "error")
   const signals = [
@@ -321,10 +331,7 @@ function toolFailureSignals(update: ToolCall | ToolCallUpdate, tool: ToolFailure
       if (field(block, "type") === "text") signals.push(textField(block, "text"))
     }
   }
-  signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
-  return signals.filter((signal): signal is string => !!signal).map(signal =>
-    signal.length > FAILURE_SIGNAL_WINDOW * 2
-      ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
+  return signals
 }
 
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
@@ -348,10 +355,28 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, sig
 }
 
 function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
-  name: string; shell: boolean
+  name: string; shell: boolean; skillsManagement: boolean
 }, permissionDenial?: string): { reason: string; type?: string } {
   if (permissionDenial) return { reason: "permission denied" }
-  const boundedSignals = toolFailureSignals(update, tool)
+  const signals = toolFailureSignals(update)
+  const raw = update.rawOutput
+  if (tool.skillsManagement) {
+    const resultContent = field(field(raw, "result"), "content")
+    if (Array.isArray(resultContent)) {
+      for (const block of resultContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+        if (field(block, "type") === "text") signals.push(textField(block, "text"))
+      }
+    }
+    for (const signal of signals) {
+      const match = /^(?:Error: )?HTTP ([45]\d{2}): ([^\r\n]+)$/m.exec(signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? "")
+      const detail = safeManagementErrorDetail(match?.[2])
+      if (match && detail) return { reason: `HTTP ${match[1]}: ${redactRunnerText(detail)}` }
+    }
+  }
+  signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
+  const boundedSignals = signals.filter((signal): signal is string => !!signal).map(signal =>
+    signal.length > FAILURE_SIGNAL_WINDOW * 2
+      ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
   const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
   if (errorClass) return { reason: errorClass, type: errorClass }
   if (tool.shell) {
@@ -362,10 +387,11 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
     if (httpStatus) return { reason: `HTTP ${httpStatus}` }
     if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return { reason: "permission denied" }
-    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return { reason: "request timed out", ...(tool.shell && { type: "TimeoutError" }) }
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) return { reason: "request timed out", ...(tool.shell && { type: "TimeoutError" }) }
     if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return { reason: "request cancelled" }
-    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i.test(text)) return { reason: "invalid arguments" }
-    if (/\b(?:not found|missing upload|upload (?:is )?missing)\b/i.test(text)) return { reason: "not found" }
+    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|MCP error -32602)\b/i.test(text)) return { reason: "invalid arguments" }
+    if (/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(text)) return { reason: "credential handoff required" }
+    if (/\b(?:not found|missing upload|upload (?:is )?missing|no such tool|MCP error -32601)\b/i.test(text)) return { reason: "not found" }
     if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return { reason: "rate or quota limit exceeded" }
     if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return { reason: "network error" }
   }
@@ -1712,6 +1738,7 @@ export class AcpBridge {
             name: string
             kind: ToolCall["kind"]
             shell: boolean
+            skillsManagement: boolean
             details?: ToolActivityDetails
             terminal?: ToolActivityOutput
             stderrBuffer?: ToolActivityOutput
@@ -1887,6 +1914,7 @@ export class AcpBridge {
                   name,
                   kind: update.kind,
                   shell,
+                  skillsManagement: isSkillsManagementCall(update),
                   details,
                   terminal,
                   stderrBuffer,
@@ -1899,6 +1927,7 @@ export class AcpBridge {
                 emit({ type: "tool_call", callId, name, input: {}, details })
               } else if (tool && update.sessionUpdate === "tool_call_update") {
                 tool.computer ||= !!computerName
+                tool.skillsManagement ||= isSkillsManagementCall(update)
                 if (tool.computer) {
                   tool.terminal = undefined
                   tool.stderrBuffer = undefined
@@ -1939,7 +1968,8 @@ export class AcpBridge {
                 }
                 return
               }
-              const isError = update.status === "failed"
+              const isError = update.status === "failed" || (tool?.skillsManagement === true &&
+                update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
               if (tool) {
