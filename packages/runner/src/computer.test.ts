@@ -93,6 +93,8 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   let snapshotTimeouts = 0
   const page = {
     context: () => ({ pages: () => [page] }),
+    bringToFront: async () => {},
+    goto: async () => { if (failure) throw failure },
     frames: () => [],
     title: async () => "Demo",
     ariaSnapshot: async () => {
@@ -219,6 +221,27 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   assert.deepEqual(retried.result, snapshot.result)
   assert.equal(snapshots, 3)
   assert.deepEqual(retried.browser.status, { code: SpanStatusCode.OK })
+
+  const url = "https://example.test/private/" + value
+  const navigation = await call("navigate", { url })
+  assert.deepEqual(navigation.result, snapshot.result)
+  assert.deepEqual(navigation.browser.status, { code: SpanStatusCode.OK })
+  for (const [error, suffix, message] of [
+    [new errors.TimeoutError("page.goto: " + url), "timeout", "Browser operation timed out."],
+    [new Error("page.goto: net::ERR_NAME_NOT_RESOLVED at " + url), "network_error", "Browser operation failed."],
+    [new Error("page.goto: Unexpected response at " + url), "failed", "Browser operation failed."],
+  ] as const) {
+    failure = error
+    const { result, browser } = await call("navigate", { url })
+    const errorClass = "computer.browser_navigation_" + suffix
+    assert.deepEqual(result, {
+      isError: true, content: [{ type: "text", text: "Moyai tool error: " + errorClass + "\n" + message }],
+    })
+    assert.equal(browser.attributes["moyai.tool.error.type"], errorClass)
+    assert.equal(browser.attributes["moyai.tool.error.operation"], "page.goto")
+    assert.deepEqual(browser.status, { code: SpanStatusCode.ERROR, message })
+    assert.ok(!JSON.stringify([browser.attributes, browser.events, browser.status]).includes(url))
+  }
 })
 
 it("bounds a stalled browser call without running a late fill or releasing desktop control early", async t => {

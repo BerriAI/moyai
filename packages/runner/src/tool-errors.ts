@@ -1,4 +1,4 @@
-import { githubChecksErrorClasses, imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
@@ -18,6 +18,20 @@ const imageClasses = new Set<string>([
 const slackFileClasses = new Set<string>(slackFileErrorClasses)
 const githubChecksClasses = new Set<string>(githubChecksErrorClasses)
 
+const slackAvatarErrorClasses = [
+  "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
+  "slack.avatar_missing_scope", "slack.avatar_rate_limited", "slack.avatar_transfer_failed",
+  "slack.avatar_interrupted",
+] as const
+const browserNavigationErrorClasses = [
+  "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
+  "computer.browser_navigation_failed",
+] as const
+type ToolErrorClass = ImageErrorClass | SlackFileErrorClass |
+  typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
+
+const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
+const browserNavigationClasses = new Set<string>(browserNavigationErrorClasses)
 const toolClasses = new Map([
   ["mcp__images__generate_image", imageClasses],
   ["images: generate_image", imageClasses],
@@ -25,11 +39,20 @@ const toolClasses = new Map([
   ["slack_files: send_file", slackFileClasses],
   ["mcp__moyai__github_pr_checks", githubChecksClasses],
   ["moyai: github_pr_checks", githubChecksClasses],
+  ["mcp__slack_files__download_profile_picture", slackAvatarClasses],
+  ["slack_files: download_profile_picture", slackAvatarClasses],
+  ["mcp__computer__browser", browserNavigationClasses],
+  ["Computer · browser", browserNavigationClasses],
 ])
+for (const [action, reasons] of Object.entries(githubActionFailures)) {
+  const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
+  toolClasses.set("mcp__moyai__github_" + action, classes)
+  toolClasses.set("moyai: github_" + action, classes)
+}
 
 const maxClassLength = Math.max(...[...toolClasses.values()].flatMap(classes => [...classes].map(value => value.length)))
 
-export function failedTool(errorClass: ImageErrorClass | SlackFileErrorClass, message: string) {
+export function failedTool(errorClass: ToolErrorClass, message: string) {
   return { isError: true, content: [toolErrorContent(errorClass, message)] }
 }
 
@@ -43,4 +66,19 @@ export function readToolErrorClass(name: string, text: string | undefined) {
   const classStart = start + prefix.length
   const errorClass = text.slice(classStart, classStart + maxClassLength + 1).split("\n", 1)[0]
   if (classes.has(errorClass) && text[classStart + errorClass.length] === "\n") return errorClass
+}
+
+export function readBuiltinToolErrorClass(name: "Read" | "WebSearch", text: string) {
+  if (name === "Read") {
+    if (/\b(?:ENOENT|no such file or directory|file (?:does not exist|not found))\b/i.test(text)) return "read.not_found"
+    if (/\b(?:EISDIR|is a directory)\b/i.test(text)) return "read.is_directory"
+    if (/\b(?:EACCES|EPERM|permission denied|access denied)\b/i.test(text)) return "read.permission_denied"
+    if (/\b(?:file too large|file (?:is )?too (?:large|big)|exceeds (?:the )?maximum allowed (?:size|tokens?))\b/i.test(text)) return "read.too_large"
+    if (/\b(?:EINVAL|invalid (?:arguments?|parameters?|input|offset|limit)|validation (?:error|failed))\b/i.test(text)) return "read.invalid_arguments"
+  } else {
+    if (/\b(?:HTTP(?:\/\d(?:\.\d)?)? (?:status )?429|rate[ -]limit(?:ed|ing)?|too many requests|quota exceeded)\b/i.test(text)) return "web_search.rate_limited"
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return "web_search.timeout"
+    if (/\b(?:network error|fetch failed|failed to (?:fetch|connect)|connection (?:refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return "web_search.network_error"
+    if (/\b(?:invalid (?:arguments?|parameters?|input|query)|validation (?:error|failed)|query (?:is )?required)\b/i.test(text)) return "web_search.invalid_arguments"
+  }
 }

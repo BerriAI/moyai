@@ -49,6 +49,15 @@ export function validUploadAccess(config: AppConfig, runId: string, authorizatio
   return validToken(uploadToken(config, runId), authorization)
 }
 
+export function publicationToken(config: AppConfig, runId: string, writerEpoch: number) {
+  const secret = checkpointSecret(config) ?? (config.sessionSecret.length >= 32 ? config.sessionSecret : localSecret)
+  return createHmac("sha256", secret).update(JSON.stringify(["moyai-publication-v1", runId, writerEpoch])).digest("base64url")
+}
+
+export function validPublicationAccess(config: AppConfig, runId: string, writerEpoch: number, authorization?: string) {
+  return validToken(publicationToken(config, runId, writerEpoch), authorization)
+}
+
 /** Peer bearer token for direct sandbox-to-sandbox ACP calls, fenced by session and writerEpoch. */
 export function acpPeerToken(config: AppConfig, sessionId: string, writerEpoch: number, runId: string, principal: string): string {
   const secret = checkpointSecret(config) ?? (config.sessionSecret.length >= 32 ? config.sessionSecret : localSecret)
