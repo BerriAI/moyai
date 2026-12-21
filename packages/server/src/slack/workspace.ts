@@ -1177,12 +1177,15 @@ export class SlackWorkspace {
   /**
    * A crash between the Slack post and the inbox ticket must not strand the
    * posted thread. The intent persists alongside the delivery receipt until
-   * recovery settles it or, with no confirmed post, it expires.
+   * recovery settles it or, with no confirmed post of this exact payload, it
+   * expires. The payload digest matches deliverOnce's, so a reused request ID
+   * can never pair this intent with another action's receipt.
    */
-  async saveAgentThreadIntent(binding: { installation: string; senderId: string }, deliveryKey: string, text: string) {
+  async saveAgentThreadIntent(binding: { installation: string; senderId: string }, deliveryKey: string, payload: { channel: string; text: string }) {
     const key = `slack:agent-thread:${binding.installation}:${digestOf(deliveryKey)}`
-    await this.store.updateGatewayGrant(key, async () =>
-      this.box.seal(key, { binding, deliveryKey, text, until: Date.now() + agentThreadIntentMs }))
+    await this.store.updateGatewayGrant(key, async () => this.box.seal(key, {
+      binding, deliveryKey, digest: digestOf(payload), text: payload.text, until: Date.now() + agentThreadIntentMs,
+    }))
     return key
   }
 
@@ -1191,18 +1194,31 @@ export class SlackWorkspace {
   }
 
   private async settleAgentThreads() {
+    const settings = await this.current()
     for (const { key, encrypted } of await this.store.listGatewayGrants("slack:agent-thread:")) {
       if (this.abort.signal.aborted) return
       const intent = this.box.open<{
-        binding: { installation: string; senderId: string }; deliveryKey: string; text: string; until: number
+        binding: { installation: string; senderId: string }; deliveryKey: string; digest: string; text: string; until: number
       }>(key, encrypted)
       if (!intent) continue
-      const receipt = this.box.open<{ receipt?: Receipt }>(
-        intent.deliveryKey, await this.store.getGatewayGrant(intent.deliveryKey))?.receipt
-      // The inbox deduplicates on the posted message, so settling twice is safe.
-      if (receipt?.ts) await this.startAgentThread(intent.binding, receipt.channel, receipt.ts, intent.text)
-      else if (intent.until > Date.now()) continue
-      await this.clearAgentThreadIntent(key)
+      try {
+        // A retired installation can never settle; drop its intent now.
+        if (settings?.installation === intent.binding.installation) {
+          const delivery = this.box.open<{ digest: string; receipt?: Receipt }>(
+            intent.deliveryKey, await this.store.getGatewayGrant(intent.deliveryKey))
+          // Only this action's own confirmed receipt settles. The inbox
+          // deduplicates on the posted message, so settling twice is safe.
+          if (delivery?.digest === intent.digest && delivery.receipt?.ts) {
+            await this.startAgentThread(intent.binding, delivery.receipt.channel, delivery.receipt.ts, intent.text)
+          } else if (intent.until > Date.now()) continue
+        }
+        await this.clearAgentThreadIntent(key)
+      } catch (error) {
+        // One failing intent must not block the rest of recovery. Repeated
+        // failures end with the intent's own expiry.
+        slackDecision({ installation: intent.binding.installation }, "failed", "dispatch_error", { error })
+        if (intent.until <= Date.now()) await this.clearAgentThreadIntent(key).catch(() => {})
+      }
     }
   }
 

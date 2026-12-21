@@ -1990,6 +1990,13 @@ test("recovery settles a posted thread whose session start was interrupted", asy
   await workspace.recover()
   await delay(20)
   assert.equal(turns.length, 2)
+  // A reused request ID never pairs an intent with another action's receipt.
+  assert.equal((await call(3, "send_message", { channel: "C1", text: "Note" })).isError, undefined)
+  assert.ok((await call(3, "start_thread", { channel: "C5", text: "Mismatched" })).isError)
+  await workspace.recover()
+  await delay(20)
+  assert.equal(turns.length, 2)
+  assert.deepEqual(sends.map(s => s.channel), ["C5", "C1"])
 })
 
 test("a teammate who already joined does not block an owner-tagged cross-post", async t => {

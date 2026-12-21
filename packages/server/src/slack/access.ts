@@ -439,24 +439,29 @@ export class SlackToolAccess {
     if (!this.fromSlack || !this.nativeReply || this.steered) throw denied()
     const { bot } = await this.clients()
     // The intent outlives a crash between the Slack post and the inbox ticket:
-    // recovery settles any confirmed receipt into a session.
-    const intent = await this.workspace.saveAgentThreadIntent(this.binding, this.deliveryKey(requestId), text)
+    // recovery settles a confirmed receipt of this exact payload into a session.
+    const payload = { channel, text }
+    const intent = await this.workspace.saveAgentThreadIntent(this.binding, this.deliveryKey(requestId), payload)
+    let receipt: Receipt
     try {
-      const receipt = await this.once(requestId, { channel, text }, async () => {
+      receipt = await this.once(requestId, payload, async () => {
         const sent = await bot.chat.postMessage({ channel, text, unfurl_links: false, unfurl_media: false })
         if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
         return { channel, ts: sent.ts }
       }, () => this.checkPost(bot, channel, requestTs))
-      if (!receipt.ts) throw new WorkspaceError("Slack did not confirm delivery.")
-      await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text)
-      await this.workspace.clearAgentThreadIntent(intent)
-      return { channel: receipt.channel, ts: receipt.ts }
     } catch (error) {
-      // A rejected post leaves nothing to recover. An ambiguous failure keeps
-      // the intent so recovery can settle a receipt that did commit.
+      // A definitively rejected post leaves nothing to recover: no receipt for
+      // this payload committed. An ambiguous failure keeps the intent so
+      // recovery can settle a receipt that did commit.
       if (definitelyRejected(error)) await this.workspace.clearAgentThreadIntent(intent)
       throw error
     }
+    // A committed post keeps its intent through any later failure: recovery
+    // finishes the session start instead of stranding the posted thread.
+    if (!receipt.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+    await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text)
+    await this.workspace.clearAgentThreadIntent(intent)
+    return { channel: receipt.channel, ts: receipt.ts }
   }
 
   private deliveryKey(requestId: string | number) {
