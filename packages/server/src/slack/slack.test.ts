@@ -316,7 +316,7 @@ async function webChat(t: import("node:test").TestContext) {
   }
   // What the thread shows of each web message after the root post, and what the web chat says about the rest.
   const shared = () => posts.slice(1).map(post => (post.blocks as { text?: { text: string } }[]).slice(1).map(block => block.text!.text).join(""))
-  const kept = async () => (await store.listEvents(session.id)).filter(e => e.payload.code === "web_message_kept").map(e => String(e.payload.message))
+  const kept = async (id = session.id) => (await store.listEvents(id)).filter(e => e.payload.code === "web_message_kept").map(e => String(e.payload.message))
   return {
     ...ctx, installation: (await workspace.current())!.installation, replica, session, preview, sync, submit, queue, posts, shared, kept, controls,
   }
@@ -532,26 +532,63 @@ for (const dm of [false, true]) {
   })
 }
 
-test("a session started in a room the owner cannot share to keeps web messages in Moyai, and a Slack failure never blocks one", async t => {
-  const { workspace, store, send, starts, submit, posts, controls } = await webChat(t)
+test("a web send to a Slack-started thread completes while Slack's room check is pending", async t => {
+  const { workspace, store, send, starts, submit, posts } = await webChat(t)
+  await send(slackEvent("started in Slack", "channel", "U2", { ts: "1700.6" }))
+  const id = starts.at(-1)!.sessionId
+  for (const run of await store.listRuns(id)) await store.updateRun(run.id, { finishedAt: new Date().toISOString() })
+  const before = posts.length
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const client = workspace.botClient.bind(workspace)
+  const blocked = t.mock.method(workspace, "botClient", async (installation: string) => {
+    await gate
+    return client(installation)
+  })
+  const sender = t.mock.method(workspace.messages, "linkedSender")
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const response = await Promise.race([
+      submit("Slack is slow", id),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Web send waited for Slack")), 2_000)
+      }),
+    ])
+    assert.equal(response.statusCode, 202, response.body)
+    assert.equal(sender.mock.callCount(), 0)
+    assert.ok((await store.listEvents(id)).some(e => e.kind === "user_message" && e.payload.text === "Slack is slow"))
+    await new Promise(done => setImmediate(done))
+    assert.equal(blocked.mock.callCount(), 1)
+    assert.equal(posts.length, before)
+  } finally {
+    clearTimeout(timer)
+    release()
+  }
+  await new Promise(done => setImmediate(done))
+  assert.equal(posts.length, before + 1)
+})
+
+test("a web message to a Slack-started thread stays in Moyai and tells the owner when delivery refuses the room", async t => {
+  const { workspace, store, send, starts, submit, posts, controls, kept } = await webChat(t)
+  await send(slackEvent("started in Slack", "channel", "U2", { ts: "1700.6" }))
+  const id = starts.at(-1)!.sessionId
+  for (const run of await store.listRuns(id)) await store.updateRun(run.id, { finishedAt: new Date().toISOString() })
+  const before = posts.length
+  controls.member = false
+  const res = await submit("Keep this in Moyai", id)
+  assert.equal(res.statusCode, 202, res.body)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(posts.length, before)
+  assert.deepEqual(await kept(id), ["Your web message stayed in Moyai. You and Moyai no longer share this session’s Slack thread."])
+})
+
+test("without a readable Slack binding, web messages still send and stay in Moyai", async t => {
+  const { workspace, store, send, starts, submit, posts } = await webChat(t)
   await send(slackEvent("started in Slack", "channel", "U2", { ts: "1700.6" }))
   const id = starts.at(-1)!.sessionId
   for (const run of await store.listRuns(id)) await store.updateRun(run.id, { finishedAt: new Date().toISOString() })
   const started = { id, userId: user.id, teamId: user.teamId }
   assert.ok(await workspace.webMessage(started))
-  // The share step would refuse every message, so the composer makes no promise and nothing is queued.
-  controls.member = false
-  assert.equal(await workspace.webMessage(started), undefined)
-  // A Slack error while checking is not a refusal: delivery retries and tells the owner if it fails.
-  controls.member = true
-  controls.gone = true
-  assert.ok(await workspace.webMessage(started))
-  controls.gone = false
-  // Nor is a failure to get the bot's client.
-  const client = t.mock.method(workspace, "botClient", async () => { throw new Error("token refresh failed") })
-  assert.ok(await workspace.webMessage(started))
-  client.mock.restore()
-  // Without a readable Slack binding, web messages still send, and stay in Moyai.
   t.mock.method(workspace.messages, "conversations", async () => { throw new Error("cannot decrypt") })
   assert.equal(await workspace.webMessage(started), undefined)
   const before = posts.length
@@ -3341,7 +3378,7 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.equal(calls.mock.callCount(), 9)
   shared = true
   assert.equal((await workspace.sessionThread(user, id)).webMessages, undefined)
-  assert.equal(await workspace.webMessage((await store.getSession(id))!), undefined)
+  assert.ok(await workspace.webMessage((await store.getSession(id))!))
   shared = false
   assert.ok(await workspace.isActiveThread(installation, "C1", root))
   const next = await workspace.sessionThread(user, id, first.nextCursor)
