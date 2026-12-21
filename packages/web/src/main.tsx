@@ -24,7 +24,7 @@ import {
   AutomationsPanel,
   BotsPanel,
   IntegrationsPanel,
-  OutcomesPanel,
+  OutcomeDetailPanel,
 } from "./components/Panels"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
@@ -1098,25 +1098,26 @@ function App({ account, onAccountChange }: {
             <EmptyState title="Skills unavailable" description="Skills aren’t enabled for this account." />
           </div></div>
         )}
-        {route.tab === "bots" && (
+        {route.tab === "bots" && route.outcomeId && (
+          <OutcomeDetailPanel
+            id={route.outcomeId}
+            onBack={() => navigate({ ...route, outcomeId: null })}
+            onOpenSession={(id) => {
+              navigateSession(id)
+              void refreshSessions().catch(() => {})
+            }}
+          />
+        )}
+        {route.tab === "bots" && !route.outcomeId && (
           <BotsPanel
             accountId={accountId}
             toolsEnabled={account?.skillsEnabled}
             openError={botsOpenError}
             search={route.q}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
+            onSelectOutcome={outcomeId => navigate({ ...route, outcomeId })}
             onOpenSession={(id) => {
               setSessionsCollapsed(false)
-              navigateSession(id)
-              void refreshSessions().catch(() => {})
-            }}
-          />
-        )}
-        {route.tab === "outcomes" && (
-          <OutcomesPanel
-            outcomeId={route.outcomeId}
-            onSelect={outcomeId => navigate({ tab: "outcomes", outcomeId })}
-            onOpenSession={(id) => {
               navigateSession(id)
               void refreshSessions().catch(() => {})
             }}

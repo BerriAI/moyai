@@ -4,6 +4,9 @@
 html[data-theme="light"] .outcomes-panel {
   --outcome-s1: #257de0; --outcome-s2: #f47230; --outcome-s3: #00b894; --outcome-s4: #f2a600;
 }
+.outcome-section-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 8px; }
+.outcome-section-head h2 { margin: 0; }
+.outcome-section-head p { margin: 2px 0 0; font-size: 13px; }
 .outcome-list { display: flex; flex-direction: column; border-top: 1px solid var(--ui-border); }
 .outcome-row {
   display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) 140px 110px; gap: 18px; align-items: center;

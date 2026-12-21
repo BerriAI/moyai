@@ -12,8 +12,7 @@ export type IntegrationCategory = "connectors" | "triggers"
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
   | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; agent: string | null }
-  | { tab: "bots"; q: string }
-  | { tab: "outcomes"; outcomeId: string | null }
+  | { tab: "bots"; q: string; outcomeId: string | null }
   | { tab: "automations"; filter: AutomationFilter; q: string }
   | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
@@ -26,8 +25,7 @@ export function defaultRoute(tab: NavTab): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
     case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", agent: null }
-    case "bots": return { tab, q: "" }
-    case "outcomes": return { tab, outcomeId: null }
+    case "bots": return { tab, q: "", outcomeId: null }
     case "automations": return { tab, filter: "all", q: "" }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "skills": return { tab, skillName: null, q: "" }
@@ -62,7 +60,8 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       return { tab: page, section }
     }
     case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
-    case "outcomes": return { tab: page, outcomeId: decodeSegment(segment) }
+    // Outcomes used to have their own page; old links open them on the bots page.
+    case "outcomes": return { tab: "bots", q: "", outcomeId: decodeSegment(segment) }
     case "skills": {
       const skillName = decodeSegment(segment)
       return { tab: page, skillName, q: skillName ? "" : q }
@@ -77,7 +76,7 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
         : { kind: "all" }
       return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, agent: params.get("agent") || null }
     }
-    case "bots": return { tab: page, q }
+    case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null }
     case "automations": {
       const filter = params.get("filter")
       return { tab: page, q, filter: filter === "active" || filter === "paused" ? filter : "all" }
@@ -101,7 +100,7 @@ export function appRouteUrl(
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
     case "settings": if (route.section !== "profile") path += "/" + route.section; break
     case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
-    case "outcomes": if (route.outcomeId) path += "/" + encodeURIComponent(route.outcomeId); break
+    case "bots": if (route.outcomeId) params.set("outcome", route.outcomeId); break
     case "skills": if (route.skillName) path += "/" + encodeURIComponent(route.skillName); break
     case "board":
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)

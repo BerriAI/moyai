@@ -7,6 +7,7 @@ import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
+import { BotOutcomes } from "./OutcomesPanel"
 import "./bots.css"
 
 const templates = [
@@ -134,8 +135,9 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening, retry }
 }
 
-export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, toolsEnabled, openError }: {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, onSelectOutcome, toolsEnabled, openError }: {
   accountId: string | undefined
+  onSelectOutcome: (id: string) => void
   toolsEnabled?: boolean
   // Why the bots rail icon landed here instead of in a bot chat.
   openError?: string
@@ -211,6 +213,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
             <Button onClick={() => setCreating(true)}>New bot</Button>
           </EmptyState>}</section>
         {!archived && shared.length > 0 && <section className="bot-catalog-section" aria-label="Shared with me"><h2>Shared with me</h2>{rows(shared)}</section>}
+        {!archived && !search.trim() && <BotOutcomes accountId={accountId} onSelect={onSelectOutcome} />}
       </>}
     {creating && <BotEditor open toolsEnabled={toolsEnabled} onClose={() => setCreating(false)}
       onSaved={saved => {
