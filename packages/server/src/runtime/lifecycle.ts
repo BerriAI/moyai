@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
-import { SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
+import { context, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { CredentialBroker } from "../credentials/broker.js"
@@ -2162,6 +2162,7 @@ export class SessionOrchestrator {
       "moyai.session_id": sessionId, "moyai.run_id": run.id,
       "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
       "moyai.user_id": actor.userId,
+      "moyai.run.stream_mode": "fresh",
       ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
     }, async (span, traceparent) => {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
@@ -2243,7 +2244,8 @@ export class SessionOrchestrator {
         return finish("failed", notice, undefined, session, false, Boolean(this.config.openSandboxDomain), notice)
       }
 
-      try {
+      const runContext = context.active()
+      const admitRunner = async (admissionSpan: Span) => {
         let current = await this.store.getSession(sessionId)
         if (!current) return
         if (!submitted) await assertHarnessEnabled(this.store, run.harnessId, this.harnessSubject(current), this.config)
@@ -2267,6 +2269,11 @@ export class SessionOrchestrator {
             boundSession = workspace.session
             boundFreshly = workspace.freshlyBound
             const { session, target, restore, freshlyBound } = workspace
+            admissionSpan.setAttributes({
+              "moyai.admission.freshly_bound": freshlyBound,
+              "moyai.admission.restore": restore,
+              "moyai.sandbox.id": session.sandboxId!,
+            })
             restoreUrl = restore && session.latestCheckpointKey
               ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
               : null
@@ -2327,7 +2334,7 @@ export class SessionOrchestrator {
           if (!leaseRenewed) await withPreSubmitSpan("lease_renew.initial", renew)
             .catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           renewal = setInterval(() => {
-            void renew().catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
+            void context.with(runContext, renew).catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
           }, 60_000)
           renewal.unref()
         }
@@ -2343,6 +2350,7 @@ export class SessionOrchestrator {
               : restoreUrl
           if (activity) admissionScope = activity.turnAdmissionScope
           const effectiveRestoreUrl = await restoreForActivity(activity)
+          admissionSpan.setAttribute("moyai.admission.restore", Boolean(effectiveRestoreUrl))
           const request = await withPreSubmitSpan("build_request",
             () => this.runnerRequest(session, run, blueprint, actor, traceparent, effectiveRestoreUrl, secrets, githubContext!, {
               scope: admissionScope, activity, probe: async () => {
@@ -2392,6 +2400,16 @@ export class SessionOrchestrator {
           } else await assertHarnessEnabled(this.store, run.harnessId, this.harnessSubject(session), this.config)
           submitted = true
         }
+        return { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody }
+      }
+      try {
+        const admission = await withSpan("moyai.session.admission", {
+          "moyai.session_id": sessionId, "moyai.run_id": run.id,
+          "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
+          "moyai.admission.mode": recovery?.submitted ? "resumed" : "fresh",
+        }, admitRunner)
+        if (!admission) return
+        const { session, sandboxId, endpoint, headers, signal, blueprint, activity, probeAdmission, admissionScope, turnBody } = admission
         await withSpan(
           "moyai.sandbox.turn",
           {
@@ -2401,6 +2419,7 @@ export class SessionOrchestrator {
             "http.request.method": recovery?.submitted ? "GET" : "POST",
           },
           async (turnSpan) => {
+            let resumedStream = false
             const postTurn = (body: string | undefined) => fetch(`${endpoint}/turns`, {
               method: "POST",
               headers: injectTraceHeaders({
@@ -2444,11 +2463,15 @@ export class SessionOrchestrator {
                 }
                 hasPersonalSecrets = request.hasPersonalSecrets
                 response = await postTurn(request.body)
+              } else if (response.ok) {
+                resumedStream = true
               }
             } else {
               signal?.throwIfAborted()
               response = await postTurn(turnBody)
             }
+            const streamMode = resumedStream ? "resumed" : "fresh"
+            span.setAttribute("moyai.run.stream_mode", streamMode)
             turnSpan.setAttribute("http.response.status_code", response.status)
             if (cancelPreparedMcp) signal?.throwIfAborted()
             if (response.status === 409 && response.headers.get(RUNNER_TURN_INTERRUPTED_HEADER) === "true") {
@@ -2548,8 +2571,9 @@ export class SessionOrchestrator {
                   firstTokenRecorded = true
                   span.addEvent("first_token")
                   turnSpan.addEvent("first_token")
-                  moyaiMetrics.timeToFirstOutputMs.record(Date.now() - startedAt, {
-                    harness: run.harnessId, profile: session.runtimeProfile,
+                  const ttfr = resumedStream ? moyaiMetrics.resumedTimeToFirstOutputMs : moyaiMetrics.timeToFirstOutputMs
+                  ttfr.record(Date.now() - startedAt, {
+                    harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
                   })
                 }
               }

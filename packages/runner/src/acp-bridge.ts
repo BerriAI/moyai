@@ -7,7 +7,7 @@ import { delimiter, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util"
-import { context, SpanKind, SpanStatusCode, type Context, type Span } from "@opentelemetry/api"
+import { context, SpanKind, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api"
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION,
   type AgentCapabilities, type ClientConnection, type McpServer, type SessionConfigOption,
@@ -1383,20 +1383,44 @@ export class AcpBridge {
     emit: (event: RunnerStreamEvent) => void,
     addSecret?: (secret: string) => void,
   ): Promise<void> {
-    if (this.closed) throw new Error("ACP bridge is closed")
-    signal.throwIfAborted()
-    const workspaceRoot = resolve(workspaceDir)
+    const setup = this.startSetup(req)
     const prepared = this.prepared.get(req.harness.id)
-    if (prepared && !prepared.restore && !prepared.claim && !prepared.entry.disposal && prepared.entry.busy
-      && prepared.workspaceRoot === workspaceRoot && !req.nativeSessionId && canUsePrewarm(req)
-      && JSON.stringify(prepared.harness) === JSON.stringify(req.harness)
-      && (req.attribution["x-litellm-tags"] || req.gatewayModelMetadata || stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1"))) {
-      prepared.claim = req
-    }
     try {
-      await this.dispatchTurn(req, workspaceRoot, signal, emit, addSecret)
+      if (this.closed) throw new Error("ACP bridge is closed")
+      signal.throwIfAborted()
+      const workspaceRoot = resolve(workspaceDir)
+      if (prepared && !prepared.restore && !prepared.claim && !prepared.entry.disposal && prepared.entry.busy
+        && prepared.workspaceRoot === workspaceRoot && !req.nativeSessionId && canUsePrewarm(req)
+        && JSON.stringify(prepared.harness) === JSON.stringify(req.harness)
+        && (req.attribution["x-litellm-tags"] || req.gatewayModelMetadata || stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1"))) {
+        prepared.claim = req
+      }
+      await this.dispatchTurn(req, workspaceRoot, signal, emit, setup, addSecret)
     } finally {
+      setup.end()
       if (prepared?.claim === req && this.prepared.get(req.harness.id) === prepared) await this.dispose(prepared.entry)
+    }
+  }
+
+  private startSetup(req: AcpTurn, parent = context.active()) {
+    const span = getRunnerTracer().startSpan("moyai.runner.acp.setup", {
+      attributes: {
+        "moyai.session_id": req.sessionId,
+        "moyai.run_id": req.runId,
+        "moyai.harness_id": req.harness.id,
+        "gen_ai.request.model": req.modelId,
+        "moyai.acp.resumed_session": false,
+      },
+    }, parent)
+    let ended = false
+    return {
+      parent, span, context: trace.setSpan(parent, span),
+      end(ready = false) {
+        if (ended) return
+        ended = true
+        span.setStatus({ code: ready ? SpanStatusCode.OK : SpanStatusCode.ERROR })
+        span.end()
+      },
     }
   }
 
@@ -1405,6 +1429,7 @@ export class AcpBridge {
     workspaceRoot: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
+    setup: ReturnType<AcpBridge["startSetup"]>,
     addSecret?: (secret: string) => void,
   ): Promise<void> {
     await Promise.all([...this.processes.values()]
@@ -1417,9 +1442,9 @@ export class AcpBridge {
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
       const cwd = await repositoryCwd(workspaceRoot)
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY) {
-        await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
+        await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret)
       } else {
-        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files), workspaceRoot)
+        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret, files), workspaceRoot)
       }
       return
     }
@@ -1431,6 +1456,7 @@ export class AcpBridge {
       message: `Adapter '${req.harness.command}' not installed in sandbox; routing via LiteLLM gateway`,
     })
     const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
+    setup.end(true)
     await withRunnerSpan(
       "moyai.runner.gateway_direct",
       {
@@ -1454,6 +1480,7 @@ export class AcpBridge {
     key: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
+    initialSetup: ReturnType<AcpBridge["startSetup"]>,
     addSecret?: (secret: string) => void,
     githubFiles?: GitHubTurnFiles,
   ): Promise<void> {
@@ -1497,7 +1524,7 @@ export class AcpBridge {
         const acpTraceHeaders = traceHeaders()
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
-        const relayBase = useGatewayRelay || (!turnScoped && upstreamMcp.length) ? await this.relay.listen() : undefined
+        const needsRelay = useGatewayRelay || (!turnScoped && upstreamMcp.length)
         const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY)) && hasGitCredentials
 
         let isOpenAiDirect = false
@@ -1546,10 +1573,13 @@ export class AcpBridge {
           span.setAttribute("moyai.acp.prewarm.rejection", reason)
         }
         let retryWithoutPrewarm = false
-        for (let attempt = 0; ; attempt++) {
-          const entry = await this.acquire(key, fingerprint, directGatewayKey, req, nativeSessionId, cwd, workspaceRoot,
-            environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible && !retryWithoutPrewarm,
-            relayBase, leaseGit)
+        const attemptTurn = async (attempt: number, setupTiming: ReturnType<AcpBridge["startSetup"]>) => {
+          const entry = await context.with(setupTiming.context, async () => {
+            const relayBase = needsRelay ? await this.relay.listen() : undefined
+            return this.acquire(key, fingerprint, directGatewayKey, req, nativeSessionId, cwd, workspaceRoot,
+              environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible && !retryWithoutPrewarm,
+              relayBase, leaseGit)
+          })
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           const relaySecrets = [relaySecret, entry.relay?.scriptKey]
@@ -1901,7 +1931,8 @@ export class AcpBridge {
           }
           signal.addEventListener("abort", onAbort, { once: true })
           const finished = await withRedactedSecrets(relaySecrets, async () => {
-            try {
+            let recoveringNativeSession = false
+            const setup = async () => {
               signal.throwIfAborted()
               if (entry.earlyAttach) await entry.relay?.end()
               signal.throwIfAborted()
@@ -1949,7 +1980,7 @@ export class AcpBridge {
                   requestTimer = timeout("setup", this.setupTimeoutMs)
                 }
               }
-              let recoveringNativeSession = false
+              let continuedSession = Boolean(sessionId)
               // A handoff prompt already embeds the prior conversation. It needs no history prefix, and
               // every retry carries it again, so a new native session can be published before the prompt.
               const promptHasContext = req.priorContext === "handoff"
@@ -1991,6 +2022,7 @@ export class AcpBridge {
                   sessionId = created.sessionId
                   options = created.configOptions
                   resumedSession = false
+                  continuedSession = false
                 }
                 const preparedSession = !sessionId && !req.history.length ? entry.preparedSession : undefined
                 const canRestore = caps.sessionCapabilities?.resume || caps.loadSession
@@ -2120,6 +2152,17 @@ export class AcpBridge {
                 nativeSessionId = sessionId
                 emit({ type: "native_session", nativeSessionId: sessionId })
               }
+              setupTiming.span.setAttribute("moyai.acp.resumed_session", continuedSession)
+              return true
+            }
+            try {
+              let ready = false
+              try {
+                ready = await context.with(setupTiming.context, setup)
+              } finally {
+                setupTiming.end(ready)
+              }
+              if (!ready) return false
               const result = await withRunnerSpan(
                 "moyai.runner.acp.prompt",
                 {
@@ -2278,7 +2321,15 @@ export class AcpBridge {
               }
             }
           })
-          if (finished) return
+          return finished
+        }
+        for (let attempt = 0; ; attempt++) {
+          const setup = attempt === 0 ? initialSetup : this.startSetup(req, initialSetup.parent)
+          try {
+            if (await attemptTurn(attempt, setup)) return
+          } finally {
+            setup.end()
+          }
         }
       },
     )

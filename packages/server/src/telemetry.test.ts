@@ -192,6 +192,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
       const spans = await waitForSpans([
         "POST /api/sessions/:id/messages",
         "moyai.session.run",
+        "moyai.session.admission",
         "moyai.sandbox.allocate",
         "moyai.sandbox.turn",
         "POST /turns",
@@ -202,6 +203,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
 
       const httpServerSpan = byName("POST /api/sessions/:id/messages")
       const runSpan = byName("moyai.session.run")
+      const admissionSpan = byName("moyai.session.admission")
       const allocSpan = byName("moyai.sandbox.allocate")
       const sandboxTurnSpan = byName("moyai.sandbox.turn")
       const runnerHttpSpan = byName("POST /turns")
@@ -210,6 +212,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
 
       assert.ok(httpServerSpan, "missing POST /api/sessions/:id/messages span")
       assert.ok(runSpan, "missing moyai.session.run span")
+      assert.ok(admissionSpan, "missing moyai.session.admission span")
       assert.ok(allocSpan, "missing moyai.sandbox.allocate span")
       assert.ok(sandboxTurnSpan, "missing moyai.sandbox.turn span")
       assert.ok(runnerHttpSpan, "missing runner POST /turns span")
@@ -220,6 +223,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
       for (const s of [
         httpServerSpan,
         runSpan,
+        admissionSpan,
         allocSpan,
         sandboxTurnSpan,
         runnerHttpSpan,
@@ -232,8 +236,15 @@ describe("@moyai/server end-to-end OTel traces", () => {
       // Verify parent-child hierarchy across the network hop
       assert.equal(httpServerSpan.parentSpanId, turnParentId)
       assert.equal(runSpan.parentSpanId, httpServerSpan.spanContext().spanId)
-      assert.equal(allocSpan.parentSpanId, runSpan.spanContext().spanId)
+      assert.equal(admissionSpan.parentSpanId, runSpan.spanContext().spanId)
+      assert.equal(allocSpan.parentSpanId, admissionSpan.spanContext().spanId)
       assert.equal(sandboxTurnSpan.parentSpanId, runSpan.spanContext().spanId)
+      assert.ok(spans.indexOf(admissionSpan) < spans.indexOf(sandboxTurnSpan))
+      assert.equal(admissionSpan.attributes["moyai.admission.mode"], "fresh")
+      assert.equal(admissionSpan.attributes["moyai.admission.freshly_bound"], true)
+      assert.equal(admissionSpan.attributes["moyai.admission.restore"], false)
+      assert.equal(admissionSpan.attributes["moyai.sandbox.id"], runSpan.attributes["moyai.sandbox.id"])
+      assert.equal(runSpan.attributes["moyai.run.stream_mode"], "fresh")
       assert.equal(runnerHttpSpan.parentSpanId, sandboxTurnSpan.spanContext().spanId)
       assert.equal(runnerTurnSpan.parentSpanId, runnerHttpSpan.spanContext().spanId)
       assert.equal(runnerGatewaySpan.parentSpanId, runnerTurnSpan.spanContext().spanId)
