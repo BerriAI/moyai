@@ -1,6 +1,7 @@
 import type {
   Approval,
   Automation,
+  AutomationRunProgress,
   Outcome,
   OutcomeDetail,
   OutcomeSummary,
@@ -462,6 +463,7 @@ export const api = {
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
+    runProgress?: Record<string, AutomationRunProgress>
   }>("/api/automations"),
   createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),

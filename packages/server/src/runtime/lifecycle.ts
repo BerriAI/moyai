@@ -2119,10 +2119,22 @@ export class SessionOrchestrator {
     // (verified at admission) and the grant check matches run.initiatorUserId.
     const orchestrationUserId = userId
       ?? (automation && session.automationId && session.taskKey === run.operationKey ? run.initiatorUserId : null)
+    // Later turns in an automation session (goal ticks, verification, child
+    // results) have no principal, so they get no orchestration grant. They may
+    // still report on that session's own goal, which is how a stepped
+    // automation shows progress. The route exposes nothing else to them.
+    const goalReport = session.sandboxId && !orchestrationUserId && !automation && !run.initiatorUserId
+      && session.automationId && (!session.botId || policy?.isOwnedBy(session.userId) === true)
+      && await this.store.sessionGoal(sessionId)
     const orchestration = session.sandboxId && orchestrationUserId && orchestrationUserId === session.userId
       ? internalMcpAccess(this.config, "orchestration", {
         sessionId, runId: run.id, userId: orchestrationUserId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
-      }) : undefined
+      })
+      : goalReport && session.sandboxId
+        ? internalMcpAccess(this.config, "orchestration", {
+          sessionId, runId: run.id, userId: session.userId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, goalsOnly: true,
+        })
+        : undefined
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)

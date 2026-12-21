@@ -13,7 +13,7 @@ import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import type { AutomationService } from "../runtime/automation-service.js"
+import { automationStepsInput as automationSteps, type AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
 import type { OutcomeService } from "../runtime/outcomes.js"
 import { SessionWakeError } from "../runtime/session-wakes.js"
@@ -102,6 +102,57 @@ function messageText(event: SessionEvent): string {
   return text.length > MAX_MESSAGE_CHARS ? `${text.slice(0, MAX_MESSAGE_CHARS)}... [truncated]` : text
 }
 
+type Scheduled = (action: () => Promise<unknown>) => Promise<ReturnType<typeof textResult>>
+
+// goal_status and goal_update are also served on their own to the
+// principal-less later turns of an automation session (see goalsOnly).
+function registerGoalTools(
+  registerTool: McpServer["registerTool"],
+  goals: SessionOrchestrator["goals"],
+  caller: Session,
+  run: Parameters<SessionOrchestrator["goals"]["update"]>[1],
+  scheduled: Scheduled,
+  reportOnly = false,
+) {
+  if (!reportOnly) registerTool("goal_create", {
+    description: "Create this session's persistent goal: the user's objective plus acceptance criteria you can verify against external evidence (tests, PR state, files). The goal runs until it is met unless the user asked for a budget. Keep working it this turn, and end this and every later working turn with goal_update. One goal per session.",
+    inputSchema: {
+      objective: z.string().trim().min(1).max(2000).describe("The outcome the user asked for, in one or two sentences."),
+      criteria: z.array(z.string().trim().min(1).max(500)).min(1).max(10)
+        .describe("Externally checkable completion conditions. The goal is done only when every one verifiably passes."),
+      intervalSeconds: z.number().int().positive().optional()
+        .describe("Default seconds between checks (60..86400). Default 900."),
+      maxTicks: z.number().int().positive().optional()
+        .describe("Optional budget: maximum working turns. Only set it when the user asked for a cap; otherwise the goal runs until met."),
+      maxHours: z.number().positive().optional()
+        .describe("Optional budget: hours before the goal expires. Set it when the user asked to work for a stated amount of time (\"work on this for 3 hours\"); otherwise the goal runs until met."),
+    },
+  }, async (params) => scheduled(() => goals.create(caller, run, params)))
+
+  registerTool("goal_update", {
+    description: "Report this session's goal state and let the server schedule the next check. Call it before ending every turn that worked the goal: status \"continue\" with a progress note, \"blocked\" with exactly what you need from the owner, or \"done\" once every criterion is passed with evidence. A done claim from a working turn schedules a separate verification turn that re-checks every criterion from scratch; the goal closes only when that turn also reports done. Finish your turn after calling it.",
+    inputSchema: {
+      status: z.enum(["continue", "blocked", "done"]),
+      note: z.string().trim().min(1).max(4000)
+        .describe("Progress made, the blocker, or the evidence each acceptance criterion passes."),
+      nextCheckSeconds: z.number().int().positive().optional()
+        .describe("Seconds until the next check when continuing (60..86400). Pick what the work actually needs."),
+      criteria: z.array(z.object({
+        index: z.number().int().min(1).describe("1-based criterion number from goal_status or the tick prompt."),
+        status: z.enum(["pending", "passed", "failed"]),
+        evidence: z.string().trim().min(1).max(1000).optional()
+          .describe("The external check that proves the status (test run, PR state, file). Required to mark a criterion passed."),
+      })).max(30).optional()
+        .describe("Verification results for individual criteria. The server accepts status \"done\" only once every criterion is passed with evidence."),
+    },
+  }, async (params) => scheduled(() => goals.update(caller, run, params)))
+
+  registerTool("goal_status", {
+    description: "Read this session's persistent goal, if any.",
+    inputSchema: {},
+  }, async () => scheduled(async () => await goals.status(caller.id) ?? { goal: null }))
+}
+
 export function registerOrchestration(
   app: FastifyInstance,
   config: AppConfig,
@@ -115,6 +166,24 @@ export function registerOrchestration(
     const { runId } = request.params
     const grant = internalMcpGrant(config, "orchestration", runId, request.headers.authorization)
     if (!grant) return reply.code(401).send()
+    if (grant.goalsOnly) {
+      // A principal-less later turn of an automation session may only read
+      // and report on that session's own goal.
+      const live = await activeCredentialGrant(store, { ...grant, userId: null })
+      if (!live || live.run.initiatorSource === "automation" || !live.session.automationId
+        || live.session.userId !== grant.userId) return reply.code(403).send()
+      // A bot-backed automation reports only when the bot belongs to the owner.
+      if (live.session.botId && (await BotPolicy.load(store, live.session))?.isOwnedBy(grant.userId) !== true) return reply.code(403).send()
+      const server = new McpServer({ name: "orchestration", version: "1.0.0" }, {
+        instructions: "Report this automation run's progress with goal_status and goal_update. No other platform tools are available on this turn.",
+      })
+      const scheduled: Scheduled = async action => {
+        try { return textResult(await action()) }
+        catch (error) { return textResult({ error: error instanceof Error ? error.message : "Goal update failed." }, true) }
+      }
+      registerGoalTools(server.registerTool.bind(server) as McpServer["registerTool"], orchestrator.goals, live.session, live.run, scheduled, true)
+      return serveMcp(server, request, reply, () => {})
+    }
     const live = await activeCredentialGrant(store, grant)
     if (!live) return reply.code(403).send()
     const { run, session: caller } = live
@@ -224,6 +293,7 @@ export function registerOrchestration(
         inputSchema: {
           name: z.string().trim().min(1).max(160).describe("Short descriptive name for the automation."),
           prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger."),
+          steps: automationSteps.optional(),
           triggerType: z.enum(["cron", "webhook"]).optional().describe("Trigger type: 'cron' (default) or 'webhook'."),
           cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
           timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron, e.g. 'America/Los_Angeles' or 'UTC' (default 'UTC')."),
@@ -251,11 +321,12 @@ export function registerOrchestration(
 
       registerTool("update_automation", {
         title: "Update automation",
-        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, or pause/resume it.",
+        description: "Update a standalone automation's name, instructions, workflow steps, schedule, timezone, bot, or pause/resume it.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID from list_automations or create_automation."),
           name: z.string().trim().min(1).max(160).optional(),
           prompt: z.string().trim().min(1).optional(),
+          steps: automationSteps.optional(),
           triggerType: z.enum(["cron", "webhook"]).optional(),
           cronExpression: z.string().trim().min(1).nullable().optional(),
           timezone: z.string().trim().min(1).optional(),
@@ -329,44 +400,7 @@ export function registerOrchestration(
       inputSchema: { id: z.string().uuid() },
     }, async ({ id }) => scheduled(() => wakes.cancel(caller, run, id)))
 
-    const goals = orchestrator.goals
-    registerTool("goal_create", {
-      description: "Create this session's persistent goal: the user's objective plus acceptance criteria you can verify against external evidence (tests, PR state, files). The goal runs until it is met unless the user asked for a budget. Keep working it this turn, and end this and every later working turn with goal_update. One goal per session.",
-      inputSchema: {
-        objective: z.string().trim().min(1).max(2000).describe("The outcome the user asked for, in one or two sentences."),
-        criteria: z.array(z.string().trim().min(1).max(500)).min(1).max(10)
-          .describe("Externally checkable completion conditions. The goal is done only when every one verifiably passes."),
-        intervalSeconds: z.number().int().positive().optional()
-          .describe("Default seconds between checks (60..86400). Default 900."),
-        maxTicks: z.number().int().positive().optional()
-          .describe("Optional budget: maximum working turns. Only set it when the user asked for a cap; otherwise the goal runs until met."),
-        maxHours: z.number().positive().optional()
-          .describe("Optional budget: hours before the goal expires. Set it when the user asked to work for a stated amount of time (\"work on this for 3 hours\"); otherwise the goal runs until met."),
-      },
-    }, async (params) => scheduled(() => goals.create(caller, run, params)))
-
-    registerTool("goal_update", {
-      description: "Report this session's goal state and let the server schedule the next check. Call it before ending every turn that worked the goal: status \"continue\" with a progress note, \"blocked\" with exactly what you need from the owner, or \"done\" once every criterion is passed with evidence. A done claim from a working turn schedules a separate verification turn that re-checks every criterion from scratch; the goal closes only when that turn also reports done. Finish your turn after calling it.",
-      inputSchema: {
-        status: z.enum(["continue", "blocked", "done"]),
-        note: z.string().trim().min(1).max(4000)
-          .describe("Progress made, the blocker, or the evidence each acceptance criterion passes."),
-        nextCheckSeconds: z.number().int().positive().optional()
-          .describe("Seconds until the next check when continuing (60..86400). Pick what the work actually needs."),
-        criteria: z.array(z.object({
-          index: z.number().int().min(1).describe("1-based criterion number from goal_status or the tick prompt."),
-          status: z.enum(["pending", "passed", "failed"]),
-          evidence: z.string().trim().min(1).max(1000).optional()
-            .describe("The external check that proves the status (test run, PR state, file). Required to mark a criterion passed."),
-        })).max(30).optional()
-          .describe("Verification results for individual criteria. The server accepts status \"done\" only once every criterion is passed with evidence."),
-      },
-    }, async (params) => scheduled(() => goals.update(caller, run, params)))
-
-    registerTool("goal_status", {
-      description: "Read this session's persistent goal, if any.",
-      inputSchema: {},
-    }, async () => scheduled(async () => await goals.status(caller.id) ?? { goal: null }))
+    registerGoalTools(registerTool, orchestrator.goals, caller, run, scheduled)
 
     registerTool("create_session", {
       title: "Create child session",

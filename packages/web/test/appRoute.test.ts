@@ -19,9 +19,11 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/settings/knowledge", { tab: "settings", section: "knowledge" }],
     ["/bots", { tab: "bots", q: "" }],
     ["/bots?q=review", { tab: "bots", q: "review" }],
-    ["/automations", { tab: "automations", filter: "all", q: "" }],
-    ["/automations?filter=active", { tab: "automations", filter: "active", q: "" }],
-    ["/automations?filter=paused&q=CI", { tab: "automations", filter: "paused", q: "CI" }],
+    ["/automations", { tab: "automations", filter: "all", q: "", automationId: null }],
+    ["/automations?filter=active", { tab: "automations", filter: "active", q: "", automationId: null }],
+    ["/automations?filter=paused&q=CI", { tab: "automations", filter: "paused", q: "CI", automationId: null }],
+    ["/automations/auto-1", { tab: "automations", filter: "all", q: "", automationId: "auto-1" }],
+    ["/automations/auto-1?filter=paused&q=CI", { tab: "automations", filter: "paused", q: "CI", automationId: "auto-1" }],
     ["/skills", { tab: "skills", skillName: null, q: "" }],
     ["/skills?q=helper", { tab: "skills", skillName: null, q: "helper" }],
     ["/skills/v1.0-helper%2F%E2%9C%A8", { tab: "skills", skillName: "v1.0-helper/✨", q: "" }],
@@ -115,7 +117,7 @@ test("known settings sections fall back to profile when hidden for this account"
 test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
-    "/board?layout=list&q=triage&agent=codex", "/bots?q=triage", "/automations?filter=paused",
+    "/board?layout=list&q=triage&agent=codex", "/bots?q=triage", "/automations?filter=paused", "/automations/auto-1", "/automations/auto-1?filter=paused&q=CI",
     "/settings/harnesses", "/sessions/sess-123", "/skills/helper", "/integrations?tab=triggers",
   ]) {
     savePendingRoute(path, storage)

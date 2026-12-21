@@ -14,7 +14,7 @@ export type AppRoute =
   | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; agent: string | null }
   | { tab: "bots"; q: string }
   | { tab: "outcomes"; outcomeId: string | null }
-  | { tab: "automations"; filter: AutomationFilter; q: string }
+  | { tab: "automations"; filter: AutomationFilter; q: string; automationId: string | null }
   | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
   | { tab: "integrations"; category: IntegrationCategory; q: string }
@@ -28,7 +28,7 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", agent: null }
     case "bots": return { tab, q: "" }
     case "outcomes": return { tab, outcomeId: null }
-    case "automations": return { tab, filter: "all", q: "" }
+    case "automations": return { tab, filter: "all", q: "", automationId: null }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "skills": return { tab, skillName: null, q: "" }
     case "integrations": return { tab, category: "connectors", q: "" }
@@ -63,6 +63,13 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     }
     case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
     case "outcomes": return { tab: page, outcomeId: decodeSegment(segment) }
+    case "automations": {
+      // The detail URL keeps the list's filter and search for the way back.
+      const automationId = decodeSegment(segment)
+      const filter = params.get("filter")
+      if (automationId) return { tab: page, q, filter: filter === "active" || filter === "paused" ? filter : "all", automationId }
+      break
+    }
     case "skills": {
       const skillName = decodeSegment(segment)
       return { tab: page, skillName, q: skillName ? "" : q }
@@ -80,7 +87,7 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     case "bots": return { tab: page, q }
     case "automations": {
       const filter = params.get("filter")
-      return { tab: page, q, filter: filter === "active" || filter === "paused" ? filter : "all" }
+      return { tab: page, q, filter: filter === "active" || filter === "paused" ? filter : "all", automationId: null }
     }
     case "integrations": return { tab: page, q, category: params.get("tab") === "triggers" ? "triggers" : "connectors" }
   }
@@ -108,7 +115,10 @@ export function appRouteUrl(
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
       if (route.layout === "list") params.set("layout", "list")
       break
-    case "automations": if (route.filter !== "all") params.set("filter", route.filter); break
+    case "automations":
+      if (route.automationId) path += "/" + encodeURIComponent(route.automationId)
+      if (route.filter !== "all") params.set("filter", route.filter)
+      break
     case "integrations": if (route.category !== "connectors") params.set("tab", route.category); break
   }
   if ("q" in route && route.q && !(route.tab === "skills" && route.skillName)) params.set("q", route.q)

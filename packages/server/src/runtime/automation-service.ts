@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import { AutomationSchema, type Automation, type LiveSessionWake } from "@moyai/shared"
+import { z } from "zod"
+import { AUTOMATION_MAX_STEPS, AutomationSchema, type Automation, type AutomationRunProgress, type AutomationStep, type LiveSessionWake } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
@@ -15,6 +16,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
   webhookProvider: true,
   triggerFilter: true,
   prompt: true,
+  steps: true,
   harnessId: true,
   blueprintId: true,
   maxConcurrency: true,
@@ -24,6 +26,7 @@ const EditableAutomationSchema = AutomationSchema.pick({
 export type CreateAutomationInput = {
   name: string
   prompt: string
+  steps?: AutomationStep[]
   botId?: string | null
   triggerType?: "cron" | "webhook"
   cronExpression?: string | null
@@ -39,6 +42,29 @@ export type UpdateAutomationInput = Partial<CreateAutomationInput>
 
 function serviceError(statusCode: number, message: string): Error & { statusCode: number } {
   return Object.assign(new Error(message), { statusCode })
+}
+
+// The steps argument of create_automation and update_automation.
+export const automationStepsInput = z.array(z.object({
+  title: z.string().trim().min(1).max(120).describe("Short step name, e.g. 'Implement fix' or 'Owner approves'."),
+  kind: z.enum(["agent", "review", "approval", "action"])
+    .describe("agent: the run's agent does the work. review: a separate child session tests or reviews it. approval: wait for the owner. action: an outward step such as opening a PR or posting to Slack."),
+  detail: z.string().trim().min(1).max(500).optional(),
+})).max(AUTOMATION_MAX_STEPS).describe(
+  "Ordered workflow steps derived from what the user asked for. Pass them whenever the request has more than one stage or a human gate, for example implement, test in a separate agent, owner approval, open the PR. Pass an empty list to remove them. Users see them as a workflow graph with each run's progress, and each run tracks them with goal_create.")
+
+// Runs report progress through their session goal so the Automations view can
+// draw where each run is. One criterion per step keeps the mapping positional.
+export function workflowPrompt(auto: Pick<Automation, "prompt" | "steps">): string {
+  if (!auto.steps.length) return auto.prompt
+  const steps = auto.steps.map((step, index) =>
+    `${index + 1}. [${step.kind}] ${step.title}${step.detail ? ` - ${step.detail}` : ""}`).join("\n")
+  return `${auto.prompt}
+
+This automation is a multi-step workflow:
+${steps}
+
+Before starting, call goal_create with exactly these step titles, in this order, as the criteria. Mark each criterion passed with evidence as you finish its step. Work through the steps in this turn until an approval step or the end: run each review step in a separate child session and wait for its result here with get_session and read_session instead of ending the turn. Automatic follow-up turns can only report progress. In one, leave the goal unchanged if it only delivers a review result you already used. If it finds the run at an approval step, call goal_update with status "blocked" again saying what the owner needs to approve; only the owner's reply passes a gate. If a review is still to start, or started but its result never came back, call goal_update with status "blocked" asking the owner to reply "continue". At an approval step, call goal_update with status "blocked" saying what the owner needs to approve, and do not continue past it until they reply. If they request changes, return to the step before the gate, rework it, and ask again.`
 }
 
 export function isValidTimezone(timezone: string): boolean {
@@ -107,6 +133,7 @@ export class AutomationService {
     schedulerTimezone: string
     nextRuns: Record<string, string | null>
     sessionWakes: LiveSessionWake[]
+    runProgress: Record<string, AutomationRunProgress>
   }> {
     const [all, wakes, sessions] = await Promise.all([
       this.store.listAutomations(),
@@ -130,8 +157,25 @@ export class AutomationService {
         watch: w.watch,
         destination: w.slack ? "slack" : "session",
       }))
+    const statuses = new Map(sessions.map((s) => [s.id, s.status]))
+    const tracked = automations.filter((auto) => auto.steps.length && auto.lastRunSessionId && statuses.has(auto.lastRunSessionId))
+    const goals = await Promise.all(tracked.map((auto) => this.store.sessionGoal(auto.lastRunSessionId!)))
+    const runProgress: Record<string, AutomationRunProgress> = {}
+    tracked.forEach((auto, index) => {
+      const goal = goals[index]
+      const criteria = goal && goal.state !== "cancelled" ? goal.criteria : []
+      runProgress[auto.id] = {
+        sessionId: auto.lastRunSessionId!,
+        sessionStatus: statuses.get(auto.lastRunSessionId!) ?? "idle",
+        goalState: goal && goal.state !== "cancelled" ? goal.state : null,
+        steps: criteria.map((criterion) => criterion.status),
+        titles: criteria.map((criterion) => criterion.text),
+        note: goal?.note ?? "",
+      }
+    })
     return {
       automations,
+      runProgress,
       schedulerTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       nextRuns: Object.fromEntries(automations.map((auto) => [auto.id, this.scheduler.nextRun(auto.id, auto)])),
       sessionWakes,
@@ -159,6 +203,7 @@ export class AutomationService {
       triggerFilter: body.triggerFilter ?? null,
       webhookToken: triggerType === "webhook" && webhookProvider === "webhook" ? randomBytes(24).toString("hex") : null,
       prompt: body.prompt,
+      steps: body.steps ?? [],
       harnessId: body.harnessId ?? fallbackHarness,
       blueprintId: body.blueprintId ?? defaults?.blueprintId ?? "portable-default",
       maxConcurrency: body.maxConcurrency ?? 1,
@@ -168,7 +213,7 @@ export class AutomationService {
       updatedAt: now,
     })
     if (!parsed.success) {
-      throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
+      throw serviceError(400, "Check the automation name, instructions, steps, and trigger settings.")
     }
     const auto = parsed.data
     const error = validateAutomationSchedule(auto)
@@ -183,7 +228,7 @@ export class AutomationService {
     if (!current || current.ownerId !== ownerId) throw serviceError(404, "Automation not found")
     const parsed = EditableAutomationSchema.safeParse(body)
     if (!parsed.success) {
-      throw serviceError(400, "Check the automation name, instructions, and trigger settings.")
+      throw serviceError(400, "Check the automation name, instructions, steps, and trigger settings.")
     }
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
     const pauseOnly = parsed.data.enabled === false && Object.keys(parsed.data).length === 1

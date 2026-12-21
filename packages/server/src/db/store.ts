@@ -3383,6 +3383,7 @@ function mapAutomation({ lastAttempt: _, ...r }: typeof automationsTable.$inferS
     triggerType: r.triggerType as Automation["triggerType"],
     webhookProvider: r.webhookProvider as Automation["webhookProvider"],
     triggerFilter: (r.triggerFilter as Automation["triggerFilter"]) ?? null,
+    steps: (r.steps as Automation["steps"] | null) ?? [],
     webhookToken: r.webhookToken ?? null,
     lastRunAt: r.lastRunAt ? toIso(r.lastRunAt) : null,
     lastRunSessionId: r.lastRunSessionId ?? null,
