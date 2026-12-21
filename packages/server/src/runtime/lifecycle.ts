@@ -1317,16 +1317,25 @@ export class SessionOrchestrator {
     return this.emitEvent(sessionId, runId, kind, payload)
   }
 
+  private checkpointInProgress(session: Session, now = Date.now()): boolean {
+    return !!session.checkpointStartedAt && now - Date.parse(session.checkpointStartedAt) <
+      checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)
+  }
+
+  private async observeCheckpoint(tx: Store, session: Session): Promise<boolean> {
+    if (session.status !== "checkpointing") return false
+    if (session.checkpointStartedAt) return this.checkpointInProgress(session)
+    await tx.updateSession(session.id, { checkpointStartedAt: new Date().toISOString() })
+    return true
+  }
+
   async recoverTurn(command: SessionCommand, signal: AbortSignal) {
     if (!await this.durable?.hasCommand(command)) return
     const workerId = randomUUID()
     const claim = await this.withRunFinalization(command.sessionId, async (tx, session, finish) => {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
-      // The abandonment clock covers both lease renewal and the storage-derived runner deadline.
-      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)) {
-        throw new Error("Checkpoint in progress")
-      }
+      if (await this.observeCheckpoint(tx, session)) return "checkpointing" as const
       const state = await tx.claimTurn(run.id, workerId, this.gateway.login ? Date.now() + RUN_CREDENTIAL_TTL_MS : undefined)
       if (!state) return
       if (!state.submitted) {
@@ -1336,11 +1345,15 @@ export class SessionOrchestrator {
           return
         }
         await tx.updateRun(run.id, { status: "running" })
-        await tx.updateSession(session.id, { status: session.sandboxId ? "running" : "allocating" })
+        await tx.updateSession(session.id, {
+          status: session.sandboxId ? "running" : "allocating",
+          ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
+        })
         if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })
       }
       return { run, ...state }
     })
+    if (claim === "checkpointing") throw new Error("Checkpoint in progress")
     if (claim) await this.executeRun(claim.run, claim, { ...claim, workerId, signal })
   }
 
@@ -3170,9 +3183,7 @@ export class SessionOrchestrator {
       const harness = this.getHarness(session.harnessId)
       const checkpointKey = `checkpoints/${session.id}/epoch-${session.writerEpoch}-${Date.now()}.tar.gz`
       const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
-      const started = Date.now()
-
-      const previousStatus = await this.store.withSession(sessionId, async (tx, current) => {
+      const { previousStatus, checkpointStartedAt } = await this.store.withSession(sessionId, async (tx, current) => {
         if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
             current.sandboxId !== session.sandboxId || current.sandboxEndpoint !== session.sandboxEndpoint ||
             await hasBlockingEventsSince(tx, sessionId, session.latestEventSeq, current.latestEventSeq)) {
@@ -3185,8 +3196,9 @@ export class SessionOrchestrator {
         if ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId)) {
           throw new SessionHasUnfinishedRun()
         }
-        await tx.updateSession(sessionId, { status: "checkpointing" })
-        return current.status
+        const checkpointStartedAt = new Date().toISOString()
+        await tx.updateSession(sessionId, { status: "checkpointing", checkpointStartedAt })
+        return { previousStatus: current.status, checkpointStartedAt }
       })
       let followup: QueuedFollowup | undefined
       try {
@@ -3235,12 +3247,12 @@ export class SessionOrchestrator {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
           throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
         }
-        moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
+        moyaiMetrics.checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
           harness: harness.id,
           profile: session.runtimeProfile,
         })
 
-        followup = await this.finishCheckpoint(session, {
+        followup = await this.finishCheckpoint(session, checkpointStartedAt, {
           latestCheckpointKey: checkpointKey,
           sandboxId: null,
           sandboxEndpoint: null,
@@ -3255,7 +3267,7 @@ export class SessionOrchestrator {
         }))
       } catch (err) {
         if (!(err instanceof LostOwnership)) {
-          this.dispatchTaskFollowup(await this.finishCheckpoint(session, { status: previousStatus }))
+          this.dispatchTaskFollowup(await this.finishCheckpoint(session, checkpointStartedAt, { status: previousStatus }))
         }
         throw err
       }
@@ -3351,16 +3363,20 @@ export class SessionOrchestrator {
   }
 
   private async finishCheckpoint(
-    session: Session, patch: Partial<Session>, publish?: (store: Store, session: Session) => Promise<void>,
+    session: Session, checkpointStartedAt: string, patch: Partial<Session>,
+    publish?: (store: Store, session: Session) => Promise<void>,
   ) {
     const finish = async (store: Store, current: Session) => {
       if (current.status !== "checkpointing" || current.writerEpoch !== session.writerEpoch ||
-          current.sandboxId !== session.sandboxId) throw new LostOwnership()
+          current.sandboxId !== session.sandboxId || current.checkpointStartedAt !== checkpointStartedAt) {
+        throw new LostOwnership()
+      }
       if (publish) await publish(store, current)
       // The archive holds this harness's native state as of now; record which session that is
       // in the same write that publishes the key.
       const updated = await store.updateSession(session.id, {
         ...patch,
+        checkpointStartedAt: null,
         ...(patch.latestCheckpointKey && patch.checkpointNativeSessionId === undefined ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
       }, this.storage.requiresArchive)
       if (updated) return this.enqueueTaskFollowup(store, updated)
@@ -3711,6 +3727,26 @@ export class SessionOrchestrator {
   }
 
   private async reapIdleSession(s: Session, now = Date.now()): Promise<boolean> {
+    if (s.status === "checkpointing") {
+      if (!this.checkpointInProgress(s, now)) {
+        try {
+          const recovery = await this.store.withSession(s.id, async (tx, current) => {
+            if (current.status !== "checkpointing" || await this.observeCheckpoint(tx, current)) return
+            const updated = await tx.updateSession(s.id, { status: "idle", checkpointStartedAt: null })
+            if (!updated) return
+            const event = await tx.appendEvent(s.id, null, "status", { status: "idle", code: "checkpoint_abandoned" })
+            return { event, followup: await this.enqueueTaskFollowup(tx, updated) }
+          })
+          if (recovery) {
+            this.bus.emit(`session:${s.id}`, recovery.event)
+            this.dispatchTaskFollowup(recovery.followup)
+          }
+        } catch (error) {
+          if (!(error instanceof SessionNotFound)) console.warn(`Could not recover abandoned checkpoint for session ${s.id}.`)
+        }
+      }
+      return false
+    }
     if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) return false
     const runtime = this.runtime()
     const blueprint = this.findBlueprint(s.blueprintId)

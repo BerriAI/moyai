@@ -2785,7 +2785,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal((await store.getSession(sourceId))?.status, "idle")
 
     // Recovery: a checkpoint whose renewal used the whole window and whose POST is still in flight.
-    const session = { id: sourceId, status: "checkpointing", sandboxId: "sb", updatedAt: new Date(startedAt).toISOString() }
+    const session = { id: sourceId, status: "checkpointing", sandboxId: "sb", checkpointStartedAt: new Date(startedAt).toISOString() }
     const run = { id: "run-1", sessionId: sourceId, finishedAt: null }
     let claims = 0
     const recovery = orchestrator as unknown as { durable: unknown }
@@ -2810,7 +2810,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(checkpointAbandonedAfterMs(storage), budget + CHECKPOINT_RECOVERY_MARGIN_MS)
     assert.equal(checkpointAbandonedAfterMs(storage, true), budget + CHECKPOINT_RECOVERY_MARGIN_MS + CHECKPOINT_LEASE_RENEWAL_WINDOW_MS)
     delete sandboxes.renew
-    session.updatedAt = new Date(Date.now() - budget - CHECKPOINT_RECOVERY_MARGIN_MS).toISOString()
+    session.checkpointStartedAt = new Date(Date.now() - budget - CHECKPOINT_RECOVERY_MARGIN_MS).toISOString()
     await orchestrator.recoverTurn(command, signal)
     assert.equal(claims, 2)
   })
