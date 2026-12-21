@@ -1,3 +1,12 @@
+/** Built-in slash commands, completed as plain text the user keeps typing after. */
+export const slashCommands = [
+  { name: "goal", insert: "/goal ", description: "Set a goal this session works toward until it’s done" },
+] as const
+
+export function matchSlashCommands(query: string) {
+  return slashCommands.filter(command => command.name.startsWith(query.toLowerCase()))
+}
+
 /** Inputs the composer needs to decide whether to accept a submission and which controls to show. */
 export interface ComposerFlags {
   /** A turn is active for this session, or a run is queued behind one. */

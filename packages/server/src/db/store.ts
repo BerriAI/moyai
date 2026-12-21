@@ -6,6 +6,7 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
+import type { Goal, GoalState } from "../runtime/goals.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import {
   SandboxPluginSchema,
@@ -186,6 +187,12 @@ export interface Store {
   sessionWakes(query: WakeQuery): Promise<SessionWake[]>
   saveWake(wake: SessionWake): Promise<void>
   removeWake(sessionId: string, id: string): Promise<void>
+
+  // Persistent goals, one per session, serialized with the owning session.
+  sessionGoal(sessionId: string): Promise<Goal | null>
+  saveGoal(goal: Goal): Promise<void>
+  removeGoal(sessionId: string): Promise<void>
+  listGoals(states: GoalState[]): Promise<Goal[]>
 
   // Sessions
   createSession(session: Session): Promise<Session>
@@ -1079,6 +1086,29 @@ export class PostgresStore implements Store {
 
   async removeWake(sessionId: string, id: string) {
     await this.db.execute(sql`DELETE FROM session_wakeups WHERE id = ${id} AND session_id = ${sessionId}`)
+  }
+
+  async sessionGoal(sessionId: string) {
+    const { rows } = await this.db.execute<{ payload: Goal }>(
+      sql`SELECT payload FROM session_goals WHERE session_id = ${sessionId}`)
+    return rows[0]?.payload ?? null
+  }
+
+  async saveGoal(goal: Goal) {
+    await this.db.execute(sql`INSERT INTO session_goals(session_id, state, payload)
+      VALUES (${goal.sessionId}, ${goal.state}, ${JSON.stringify(goal)}::jsonb)
+      ON CONFLICT (session_id) DO UPDATE SET state = excluded.state, payload = excluded.payload`)
+  }
+
+  async removeGoal(sessionId: string) {
+    await this.db.execute(sql`DELETE FROM session_goals WHERE session_id = ${sessionId}`)
+  }
+
+  async listGoals(states: GoalState[]) {
+    if (!states.length) return []
+    const { rows } = await this.db.execute<{ payload: Goal }>(
+      sql`SELECT payload FROM session_goals WHERE state IN (${sql.join(states.map(state => sql`${state}`), sql`, `)}) ORDER BY session_id`)
+    return rows.map(row => row.payload)
   }
 
   async createSession(s: Session): Promise<Session> {
@@ -2397,6 +2427,21 @@ export class MemoryStore implements Store {
     if (this.wakes.get(id)?.sessionId === sessionId) this.wakes.delete(id)
   }
 
+  private goals = new Map<string, Goal>()
+
+  async sessionGoal(sessionId: string) {
+    const goal = this.goals.get(sessionId)
+    return goal ? structuredClone(goal) : null
+  }
+
+  async saveGoal(goal: Goal) { this.goals.set(goal.sessionId, structuredClone(goal)) }
+
+  async removeGoal(sessionId: string) { this.goals.delete(sessionId) }
+
+  async listGoals(states: GoalState[]) {
+    return [...this.goals.values()].filter(goal => states.includes(goal.state)).map(goal => structuredClone(goal))
+  }
+
   async createSession(s: Session): Promise<Session> {
     if (s.folderId && this.folders.get(s.folderId)?.userId !== s.userId) s = { ...s, folderId: null }
     if (s.isBotChat) {
@@ -2475,6 +2520,7 @@ export class MemoryStore implements Store {
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
+    this.goals.delete(id)
     this.sidebarMessages.delete(id)
     this.events.delete(id)
     this.images.delete(id)

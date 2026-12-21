@@ -1920,6 +1920,92 @@ test("a named channel still requires app and requester membership", async t => {
   assert.deepEqual(sends, [])
 })
 
+test("start_thread posts a root message and starts a session the requester owns", async t => {
+  const { start, call, rpc, controls, sends, turns, workspace, store } = await fixture(t)
+  controls.question = "Start a thread in <#C5> about the rollout"
+  await start()
+  // Only a channel tagged or named in the request qualifies.
+  assert.ok((await call(1, "start_thread", { channel: "C6", text: "Rollout kickoff" })).isError)
+  const result = await call(2, "start_thread", { channel: "C5", text: "Rollout kickoff" })
+  assert.equal(result.isError, undefined)
+  const receipt = JSON.parse(result.content[0].text) as { channel: string; ts: string }
+  assert.equal(receipt.channel, "C5")
+  assert.deepEqual(sends.map(s => [s.channel, s.thread_ts]), [["C5", undefined]])
+  for (let i = 0; i < 500 && turns.length < 2; i++) await delay(10)
+  assert.equal(turns.length, 2)
+  assert.match(turns[1].prompt, /Rollout kickoff/)
+  const { installation } = (await workspace.current())!
+  const session = await workspace.messages.conversationSession(installation, "U2", actor.userId, `C5:${receipt.ts}`)
+  assert.ok(session)
+  assert.equal(session.userId, actor.userId)
+  assert.notEqual(session.id, turns[0].sessionId)
+  // A replay returns the same receipt without a second post or session.
+  const replay = await call(2, "start_thread", { channel: "C5", text: "Rollout kickoff" })
+  assert.equal(replay.isError, undefined)
+  assert.equal((JSON.parse(replay.content[0].text) as { ts: string }).ts, receipt.ts)
+  assert.equal(sends.length, 1)
+  assert.equal(turns.length, 2)
+  // The agent-authored opening grants the new session no destination authority.
+  const blocked = (await rpc(1, "send_message", { channel: "C5", text: "Update" }, turns[1].slackToken)).json().result as { isError?: boolean; content: { text: string }[] }
+  assert.ok(blocked.isError)
+  assert.match(blocked.content[0].text, /agent-authored/)
+  assert.ok((await rpc(2, "start_thread", { channel: "C5", text: "Chain" }, turns[1].slackToken)).json().result.isError)
+  assert.equal(sends.length, 1)
+  // A person's reply in the new thread restores destination authority.
+  const { sessionId, runId } = turns[1]
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  assert.equal(source.agentAuthored, "true")
+  const { agentAuthored: _, ...human } = source
+  await store.appendEvent(sessionId, runId, "user_message", {
+    source: { ...human, ts: "1800.9" }, text: "Post an update in <#C1> too",
+  })
+  assert.equal((await rpc(3, "send_message", { channel: "C1", text: "Update" }, turns[1].slackToken)).json().result.isError, undefined)
+  assert.deepEqual(sends.map(s => s.channel), ["C5", "C1"])
+})
+
+test("an agent-authored opener is a prompt, never a settings command", async t => {
+  const { start, call, controls, turns } = await fixture(t)
+  controls.question = "Start a thread in <#C5> and switch there"
+  await start()
+  assert.equal((await call(1, "start_thread", { channel: "C5", text: "use sonnet" })).isError, undefined)
+  for (let i = 0; i < 500 && turns.length < 2; i++) await delay(10)
+  assert.equal(turns.length, 2)
+  assert.match(turns[1].prompt, /use sonnet/)
+})
+
+test("recovery settles a posted thread whose session start was interrupted", async t => {
+  const { start, call, controls, sends, turns, workspace } = await fixture(t)
+  controls.question = "Start a thread in <#C5>"
+  await start()
+  const failing = t.mock.method(workspace, "startAgentThread", async () => { throw new Error("replica stopped") })
+  assert.ok((await call(1, "start_thread", { channel: "C5", text: "Rollout kickoff" })).isError)
+  assert.equal(sends.length, 1)
+  assert.equal(turns.length, 1)
+  // Reusing the interrupted request ID with another payload posts nothing and
+  // leaves the pending intent intact.
+  assert.ok((await call(1, "start_thread", { channel: "C5", text: "Different" })).isError)
+  assert.equal(sends.length, 1)
+  failing.mock.restore()
+  await workspace.recover()
+  for (let i = 0; i < 500 && turns.length < 2; i++) await delay(10)
+  assert.equal(turns.length, 2)
+  assert.match(turns[1].prompt, /Rollout kickoff/)
+  // The settled intent is gone; another recovery pass starts nothing new.
+  await workspace.recover()
+  await delay(20)
+  assert.equal(turns.length, 2)
+  // A reused request ID never pairs an intent with another action's receipt,
+  // even when the other action posted the identical channel and text.
+  assert.equal((await call(3, "send_message", { channel: "C1", text: "Note" })).isError, undefined)
+  assert.ok((await call(3, "start_thread", { channel: "C5", text: "Mismatched" })).isError)
+  assert.equal((await call(4, "send_message", { channel: "C5", text: "Twin" })).isError, undefined)
+  assert.ok((await call(4, "start_thread", { channel: "C5", text: "Twin" })).isError)
+  await workspace.recover()
+  await delay(20)
+  assert.equal(turns.length, 2)
+  assert.deepEqual(sends.map(s => s.channel), ["C5", "C1", "C5"])
+})
+
 test("a teammate who already joined does not block an owner-tagged cross-post", async t => {
   const { start, call, join, controls, sends } = await fixture(t)
   controls.question = "Post in <#C5>."
