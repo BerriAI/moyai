@@ -210,10 +210,8 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
               <BotDetails settings={theirs} showInstructions />
             </details>
             <div className="management-actions">
-              <Button disabled={busy} onClick={() => void update(theirs)}>Use the workspace version</Button>
-              <Button variant="outline" disabled={busy} onClick={() => void update({ name: bot.name, description: bot.description, systemPrompt: bot.systemPrompt })}>
-                Keep my version for everyone
-              </Button>
+              <Button disabled={busy} onClick={() => { const { updatedAt: _, ...settings } = theirs; void update(settings) }}>Use the workspace version</Button>
+              <Button variant="outline" disabled={busy} onClick={() => void update({ workspaceEdit: null })}>Keep my version for everyone</Button>
             </div>
           </>}
           {owner ? <BotSharing bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update} />

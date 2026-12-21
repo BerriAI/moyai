@@ -181,14 +181,15 @@ describe("bot customization and delegation", () => {
     const { session: mine } = (await call(owner, "POST", path + "/chat")).json()
     const { bot: published } = (await call(owner, "PATCH", path, { visibility: "public" })).json()
     assert.equal((await call(editor, "GET", path)).json().bot.systemPrompt, "Original")
-    const edits = { name: "Reviewer", description: "Shared", systemPrompt: "Review" }
-    const saved = (await call(editor, "PATCH", path, { ...edits, avatarIcon: "owl", expectedUpdatedAt: published.updatedAt })).json().bot
+    const edits = { name: "Reviewer", description: "Shared", avatarIcon: "owl", avatarColor: "original", systemPrompt: "Review" }
+    const saved = (await call(editor, "PATCH", path, { ...edits, expectedUpdatedAt: published.updatedAt })).json().bot
     assert.deepEqual([saved.name, saved.systemPrompt, saved.mcpAccess, saved.workspaceEdit, saved.chatGuests],
       [edits.name, edits.systemPrompt, undefined, undefined, undefined])
     assert.equal((await call(editor, "GET", "/api/bots")).json().bots[0].name, edits.name)
     assert.equal((await call(editor, "PATCH", path, { expectedUpdatedAt: published.updatedAt, name: "Stale" })).statusCode, 409)
+    assert.equal((await call(editor, "PATCH", path, {})).json().bot.updatedAt, saved.updatedAt)
     for (const denied of [{ visibility: "private" }, { enabled: false }, { mcpAccess: [] }, { modelId: "other" }, { harnessId: "other" },
-      { blueprintId: "portable-default" }, { maxChildSessions: 50 }, { chatAccess: { addEmail: editor.email } }]) {
+      { blueprintId: "portable-default" }, { maxChildSessions: 50 }, { workspaceEdit: null }, { chatAccess: { addEmail: editor.email } }]) {
       assert.equal((await call(editor, "PATCH", path, { ...denied, name: "Forbidden" })).statusCode, 403)
     }
     assert.equal((await call(editor, "DELETE", path)).statusCode, 404)
@@ -196,12 +197,17 @@ describe("bot customization and delegation", () => {
     const { session: theirs } = (await call(editor, "POST", path + "/chat")).json()
     assert.equal(theirs.title, edits.name)
     assert.equal((await BotPolicy.load(store, theirs))?.bot.systemPrompt, edits.systemPrompt)
-    const kept = (await call(owner, "PATCH", path, { mcpAccess: [] })).json().bot
-    assert.deepEqual([kept.name, kept.systemPrompt, kept.avatarIcon, kept.workspaceEdit], ["Scout", "Original", "owl", edits])
+    // No member save makes the owner's view stale or changes what the owner's runs read.
+    const kept = (await call(owner, "PATCH", path, { mcpAccess: [], expectedUpdatedAt: published.updatedAt })).json().bot
+    assert.deepEqual([kept.name, kept.systemPrompt, kept.avatarIcon, kept.workspaceEdit],
+      ["Scout", "Original", "moyai", { ...edits, updatedAt: saved.updatedAt }])
     assert.equal((await BotPolicy.load(store, mine))?.bot.systemPrompt, "Original")
     const adopted = (await call(owner, "PATCH", path, edits)).json().bot
-    assert.deepEqual([adopted.systemPrompt, adopted.workspaceEdit], [edits.systemPrompt, null])
-    assert.equal((await call(editor, "PATCH", path, { systemPrompt: "Ignore the owner" })).statusCode, 200)
+    assert.deepEqual([adopted.systemPrompt, adopted.avatarIcon, adopted.workspaceEdit], [edits.systemPrompt, "owl", null])
+    await call(editor, "PATCH", path, { systemPrompt: "Ignore the owner" })
+    const discarded = (await call(owner, "PATCH", path, { workspaceEdit: null })).json().bot
+    assert.deepEqual([discarded.systemPrompt, discarded.workspaceEdit], [edits.systemPrompt, null])
+    await call(editor, "PATCH", path, { systemPrompt: "Ignore the owner" })
     const closed = (await call(owner, "PATCH", path, { visibility: "organization" })).json().bot
     assert.deepEqual([closed.systemPrompt, closed.workspaceEdit], [edits.systemPrompt, null])
     assert.equal((await BotPolicy.load(store, theirs))?.bot.systemPrompt, edits.systemPrompt)

@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search } from "lucide-react"
-import { sharedBot, type Bot, type SandboxPlugin, type Session } from "@moyai/shared"
+import type { Bot, SandboxPlugin, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
@@ -17,9 +17,10 @@ const templates = [
 ] as const
 
 export function BotDetails({ settings, showInstructions }: {
-  settings: NonNullable<Bot["workspaceEdit"]>; showInstructions: boolean
+  settings: Pick<Bot, "name" | "description" | "avatarIcon" | "avatarColor" | "systemPrompt">; showInstructions: boolean
 }) {
   return <dl className="bot-details">
+    <dt>Avatar</dt><dd><BotAvatar bot={settings} /></dd>
     <dt>Name</dt><dd>{settings.name}</dd>
     <dt>Description</dt><dd>{settings.description || "No description"}</dd>
     {showInstructions && <><dt>Instructions</dt><dd className="bot-instructions-preview">{settings.systemPrompt || "No instructions"}</dd></>}
@@ -76,7 +77,7 @@ export function BotEditor({ open, onClose, bot, owner = true, onSaved, toolsEnab
       {error && <ErrorNotice>{error}</ErrorNotice>}
       {latest && <details className="management-details" open>
         <summary>Latest saved version</summary>
-        <BotDetails settings={sharedBot(latest)} showInstructions />
+        <BotDetails settings={latest} showInstructions />
       </details>}
       <div className="bot-identity">
         <BotAvatar bot={draft} />

@@ -2,17 +2,22 @@ import { sharedBot, type Bot, type BotChatAccessChange } from "@moyai/shared"
 import { findDirectoryUser } from "../auth/accounts.js"
 import type { DirectoryUser, Store } from "../db/store.js"
 
-const text = ({ name, description, systemPrompt }: Bot) => ({ name, description, systemPrompt })
+const general = ({ name, description, avatarIcon, avatarColor, systemPrompt }: Bot) => ({ name, description, avatarIcon, avatarColor, systemPrompt })
+const same = (a: Bot, b: Bot) => JSON.stringify(general(a)) === JSON.stringify(general(b))
 
-// A member's save changes only what shared chats read. The bot's own text is
-// what the owner's chats, tasks, Slack replies and automations run, so only an
-// owner save writes it. A bot that is not public has the owner's text alone.
-export function applyEdit(bot: Bot, patch: Partial<Bot>, owner: boolean): Bot {
-  const { avatarIcon = bot.avatarIcon, avatarColor = bot.avatarColor } = patch
-  const next = owner ? { ...bot, ...patch } : { ...bot, avatarIcon, avatarColor }
-  const shared = text({ ...sharedBot(bot), ...patch })
-  const same = JSON.stringify(shared) === JSON.stringify(text(next))
-  return { ...next, workspaceEdit: next.visibility !== "public" || same ? null : shared }
+// An owner's save writes the bot. A member's save writes only the workspace
+// version that other members' chats read and leaves the bot and its version
+// alone, so it can neither reach a run that holds the owner's credentials nor
+// make the owner's next save or task start fail as stale. The workspace version
+// lasts until the owner takes it, discards it or leaves Public.
+export function applyEdit(bot: Bot, patch: Partial<Bot>, owner: boolean, updatedAt: string): Bot {
+  let next = { ...bot, ...patch, updatedAt }
+  if (!owner) {
+    const shared = { ...sharedBot(bot), ...patch }
+    next = same(shared, sharedBot(bot)) ? bot : { ...bot, workspaceEdit: { ...general(shared), updatedAt } }
+  }
+  const edit = next.visibility === "public" && next.workspaceEdit
+  return edit && !same({ ...next, ...edit }, next) ? next : { ...next, workspaceEdit: null }
 }
 
 function verifiedEmail(account: DirectoryUser) {

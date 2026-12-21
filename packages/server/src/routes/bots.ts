@@ -32,6 +32,7 @@ const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   mcpAccess: true,
 }).partial()).extend({
   expectedUpdatedAt: z.string().optional(),
+  workspaceEdit: z.null().optional(),
   chatAccess: z.union([
     z.object({ addEmail: Email }).strict(),
     z.object({ removeUserId: z.string().min(1) }).strict(),
@@ -205,7 +206,9 @@ export function registerBotRoutes(
       if (!owner && (chatAccess || !GeneralSettings.safeParse(patch).success)) {
         throw taskError(403, "Only the bot owner can change these settings.")
       }
-      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updatedAt) {
+      // The version of what this person was shown, and of what their save replaces.
+      const seen = (owner ? existing : sharedBot(existing)).updatedAt
+      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== seen) {
         throw taskError(409, "This bot changed while you were editing. Review the latest version, then save again.")
       }
       if (patch.visibility === "team" && !await canShareWithTeam(user, tx)) {
@@ -219,8 +222,8 @@ export function registerBotRoutes(
         if (!guests) throw taskError(400, "Enter the verified email of another active workspace member.")
         chatGuests = guests
       }
-      const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-      return tx.upsertBot(BotSchema.parse({ ...applyEdit(existing, patch, owner), chatGuests, updatedAt }))
+      const updatedAt = new Date(Math.max(Date.now(), Date.parse(seen) + 1)).toISOString()
+      return tx.upsertBot(BotSchema.parse({ ...applyEdit(existing, patch, owner, updatedAt), chatGuests }))
     })
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
     syncBots?.()

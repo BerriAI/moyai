@@ -110,24 +110,29 @@ export const BotMcpAccessSchema = z.union([
 ])
 export type BotMcpAccess = z.infer<typeof BotMcpAccessSchema>
 
-export const BotSchema = z.object({
-  id: z.string(),
+// What members of a public bot may edit.
+const generalSettings = {
   name: z.string().trim().min(1, "Enter a bot name."),
   description: z.string().default(""),
   avatarIcon: z.enum([...botAvatarPresets, "code", "terminal", "shield", "sparkles", "workflow"]).default("moyai"),
   avatarColor: z.enum(botAvatarColors).default("original"),
+  systemPrompt: z.string().default(""),
+}
+
+export const BotSchema = z.object({
+  id: z.string(),
+  ...generalSettings,
   ownerId: z.string(),
   visibility: BotVisibility.optional(),
   chatGuests: z.array(z.object({ userId: z.string(), email: z.string() })).optional(),
-  // What members of a public bot saved. The bot's own name, description and
-  // instructions change only when its owner saves, so a run that holds the
-  // owner's credentials never reads another member's text.
-  workspaceEdit: z.object({ name: z.string(), description: z.string(), systemPrompt: z.string() }).nullish(),
+  // The general settings as members of a public bot last saved them, with their
+  // own version. A member's save never changes the bot's own fields, so nothing
+  // that runs as the owner reads a member's text or loses to a member's save.
+  workspaceEdit: z.object({ ...generalSettings, updatedAt: z.string() }).nullish(),
   mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),
-  systemPrompt: z.string().default(""),
   maxChildSessions: z.number().int().min(0).default(5),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
@@ -141,7 +146,7 @@ export function canEditBot(bot: Bot, userId: string) {
 
 /** The bot as everyone except its owner sees and runs it. */
 export function sharedBot(bot: Bot): Bot {
-  return bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
+  return bot.visibility === "public" && bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
 }
 
 export function botAvatarPreset(icon: Bot["avatarIcon"]): BotAvatarPreset {
