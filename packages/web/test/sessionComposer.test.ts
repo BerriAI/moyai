@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
@@ -73,6 +73,65 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
   return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, submit, startBacklog, createSessionTimeline }
 }
+
+test("an attachment chip opens rendered Markdown and switches to the source", async t => {
+  const largeId = crypto.randomUUID()
+  const source = "# Release notes\n\n- Includes `previews`\n\n[Visit details](#details)\n\n## Details\n\n<details><summary>Expand</summary>More text</details>\n\n<script>bad()</script>"
+  t.mock.method(globalThis, "fetch", async (input: string) =>
+    input.endsWith(largeId) ? new Response("# Large file\n\n" + "long line\n".repeat(70_000) + "End marker")
+      : input.includes("/artifacts/") ? new Response(source) : Response.json({ bots: [] }))
+  const { window, container, render, createSessionTimeline } = await sessionView(t)
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "artifact-session", userId: "alex", title: "Release notes", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "portable-default", status: "paused", createdAt: now, updatedAt: now, lastActiveAt: now,
+    pullRequests: [{ repository: "example/repo", prNumber: 1, branch: "feature/notes", status: "open" }],
+  })
+  const event: SessionEvent = {
+    id: crypto.randomUUID(), sessionId: session.id, runId: null, seq: 1, createdAt: now, kind: "artifact_published",
+    payload: { id: crypto.randomUUID(), name: "notes.md", path: "docs/notes.md", size: 36 },
+  }
+  const large: SessionEvent = { ...event, seq: 2, id: crypto.randomUUID(), payload: { id: largeId, name: "large.md", path: "docs/large.md", size: 700_000 } }
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline([event, large]).snapshot() })
+  const mediaToggle = container.querySelector<HTMLButtonElement>('[title="View this session’s pull requests"]')!
+  await act(async () => mediaToggle.click())
+  assert.ok(container.querySelector(".session-media-panel"))
+  await act(async () => container.querySelector<HTMLButtonElement>(".publication-chip")!.click())
+  assert.equal(mediaToggle.getAttribute("aria-expanded"), "false")
+  const panel = container.querySelector(".artifact-panel")!
+  assert.equal(panel.querySelector("h1")?.textContent, "Release notes")
+  assert.equal(panel.querySelector("li code")?.textContent, "previews")
+  assert.equal(panel.querySelector("details summary")?.textContent, "Expand")
+  assert.equal(panel.querySelector("script"), null)
+  const heading = panel.querySelector<HTMLElement>("#document-heading-details")!
+  const scroll = t.mock.method(heading, "scrollIntoView", () => {})
+  await act(async () => panel.querySelector<HTMLAnchorElement>('[href="#details"]')!.click())
+  assert.equal(scroll.mock.callCount(), 1)
+  const scrollContainer = panel.querySelector<HTMLElement>(".artifact-content")!
+  scrollContainer.scrollTop = 300
+  const chips = container.querySelectorAll<HTMLButtonElement>(".publication-chip")
+  await act(async () => chips[1].click())
+  assert.match(panel.querySelector('[role="tabpanel"]:not([hidden])')?.textContent ?? "", /Showing the first part/)
+  assert.doesNotMatch(panel.querySelector('[role="tabpanel"]:not([hidden])')?.textContent ?? "", /End marker/)
+  const selected = panel.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')!
+  assert.equal(selected.textContent, "large.md")
+  await act(() => selected.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true })))
+  assert.equal(window.document.activeElement?.textContent, "notes.md")
+  assert.equal(scrollContainer.scrollTop, 300)
+  await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="Show raw Markdown"]')!.click())
+  assert.match(panel.querySelector("pre")?.textContent ?? "", /^# Release notes/)
+  await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="Collapse panel"]')!.click())
+  assert.equal(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"), null)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.equal(window.document.activeElement, chips[1])
+  await act(async () => chips[0].click())
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Open a file"]')!.click())
+  const picker = container.querySelector('aside[aria-label="Workspace"]')!
+  assert.match(picker.textContent ?? "", /Latest edits by file/)
+  const existing = Array.from(picker.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(tab => tab.textContent === "notes.md")!
+  await act(async () => existing.click())
+  assert.ok(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"))
+})
 
 test("Profiles settings show empty, limit, and deletion feedback", async t => {
   const fetchProfile = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Profile not found." }, { status: 404 }))
@@ -510,7 +569,12 @@ test("Needs you opens from Workspace and routes an approval only for the review 
   Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { value: () => {} })
   const open = t.mock.fn()
   await render(false, session, [], undefined, [], { onSelectSession: open })
-  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Files and diff"]')!.click())
+  const workspace = container.querySelector<HTMLButtonElement>('button[aria-label="Files and diff"]')!
+  await act(async () => workspace.click())
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Close workspace"]')!.click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  assert.equal(window.document.activeElement, workspace)
+  await act(async () => workspace.click())
   assert.ok(container.querySelector('aside[aria-label="Workspace"]'))
   await clickButton(container, "Needs you1")
   assert.equal(container.querySelector('aside[aria-label="Workspace"]'), null)
@@ -541,6 +605,26 @@ test("Slack return opens Settings without focusing the bot composer", async t =>
   assert.ok(dialog)
   assert.match(dialog.textContent, /Scout/)
   assert.notEqual(document.activeElement, container.querySelector("textarea"))
+})
+
+test("a late bot session opens its Slack return ahead of Work and permits revocation during an update", async t => {
+  const { bot, chat } = botChat()
+  const session = chat(bot.ownerId)
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.endsWith("/slack")) return Response.json({
+      available: true, linked: true, authorized: true, name: "Scout", needsUpdate: true,
+      access: { revision: null, audience: "shared", members: ["U3"], allowedChannels: [] },
+    })
+    return Response.json({ work: [], workCount: 1, pendingApprovals: [] })
+  })
+  const { render } = await sessionView(t, "/sessions/alex?bot_slack_error=Approval+pending")
+  await render(false, { ...session, botId: null, isBotChat: false })
+  await render(false, session)
+  const dialog = document.querySelector('[role="dialog"]')
+  assert.match(dialog?.textContent ?? "", /Approval pending/)
+  assert.ok(dialog?.querySelector('button[aria-label="Who can message, People with access"]:enabled'))
+  assert.ok([...dialog!.querySelectorAll("button:enabled")].some(button => button.textContent === "Review access"))
 })
 
 test("a regular parent session still opens its child from the header", async t => {

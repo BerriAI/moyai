@@ -4,7 +4,7 @@ import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { ATTACHMENT_PROMPT, BotSchema, RunSchema } from "@moyai/shared"
-import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient } from "@slack/web-api"
+import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient, type KnownBlock } from "@slack/web-api"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -695,7 +695,10 @@ test("new Slack threads infer the harness from the effective model unless an adm
 test("a new Slack session starts on the model its owner last picked while the gateway still offers it", async () => {
   let offered = ["openai/gpt-5.4"]
   const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, config,
-    async () => offered.map(id => ({ id, provider: "litellm" })))
+    async (_id, _revision, options) => {
+      assert.deepEqual(options, { includeAutoRouterLabels: false })
+      return offered.map(id => ({ id, provider: "litellm" }))
+    })
   await signIn("first")
   await link((await send(slackEvent("link")))!.split("`")[1], false)
   await rememberModel(store, user.subject, "openai/gpt-5.4")
@@ -4059,18 +4062,18 @@ test("Slack pickers and switches skip harnesses an admin disabled", async t => {
   turns.switchHarness = async () => assert.fail("a disabled harness must not switch")
   await store.putSetting("disabled_harnesses", { disabledHarnessIds: ["codex"] })
   assert.match((await send(reply("1700.101", "!agent codex", "U2")))!,
-    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `custom`\./)
+    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `custom`\./)
   assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex harness is disabled by an administrator/)
-  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available harnesses: `claude-code`, `hermes`, `antigravity`, `custom`\./)
+  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `custom`\./)
   const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const agents = await workspace.suggestOptions({
     type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
     block_id: picker.block_id, action_id: "pick_agent", value: "",
   }, (await workspace.current())!)
-  assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "custom"])
+  assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "opencode", "custom"])
   // Re-enabling restores the full catalog without a restart.
   await store.putSetting("disabled_harnesses", null)
-  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`, `hermes`, `antigravity`, `custom`\./)
+  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`, `hermes`, `antigravity`, `opencode`, `custom`\./)
   assert.equal(starts.length, 1)
 })
 
@@ -4148,6 +4151,19 @@ test("!agent and !model render pickers whose staged choice applies on Save", asy
   await workspace.handleInteraction(save("1701.003", `moyai_pick:${root}`, "pick_agent", "codex"))
   assert.match(responses.at(-1)!.text, /Already running Codex/)
   assert.equal(starts.length, 1)
+})
+
+test("a thread owner's mentioned !model includes large catalog options without a suggestion request", async t => {
+  const ids = Array.from({ length: 125 }, (_, i) => `models/model-${i}`)
+  const { send, reply, delivered, root } = await sharedThread(t,
+    async () => ids.map(id => ({ id, provider: "litellm" })))
+  await send(reply("1700.101", "!model", "U2"))
+  const blocks = delivered.at(-1)?.blocks as KnownBlock[] | undefined
+  const actions = blocks?.find(block => block.type === "actions" && block.block_id === `moyai_pick_model:${root}`)
+  assert.equal(actions?.type, "actions")
+  const select = actions.elements[0]
+  assert.equal(select.type, "static_select")
+  assert.deepEqual(new Set(select.option_groups?.flatMap(group => group.options.map(option => option.value))), new Set(ids))
 })
 
 test("a mentioned !model opens the thread's session and shows the picker", async t => {
@@ -4359,7 +4375,7 @@ test("signed suggestions search all three menus for the linked thread owner with
     block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "",
     channel: undefined, container: { type: "message", channel_id: "C1" },
   })
-  assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "custom"])
+  assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "opencode", "custom"])
   await send(reply("1700.102", "!profile save fast", "U2"))
   const profiles = { block_id: `moyai_profile:${root}`, action_id: "pick_profile", value: "fable" }
   assert.equal((await suggest(profiles)).options[0].value, "fast")

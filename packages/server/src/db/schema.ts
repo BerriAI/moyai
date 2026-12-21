@@ -487,6 +487,13 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
   PRIMARY KEY (subject, bucket)
 )`,
 `CREATE INDEX IF NOT EXISTS request_budgets_window ON request_budgets (window_start)`,
+`CREATE TABLE IF NOT EXISTS consumed_preview_tickets (
+  nonce TEXT PRIMARY KEY,
+  expires_at TIMESTAMPTZ NOT NULL
+)`,
+`CREATE INDEX IF NOT EXISTS consumed_preview_tickets_expiry ON consumed_preview_tickets (expires_at)`,
+`CREATE INDEX IF NOT EXISTS session_events_preview_id ON session_events ((payload->>'id'))
+WHERE kind = 'preview_published'`,
 `CREATE TABLE IF NOT EXISTS session_feedback (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,

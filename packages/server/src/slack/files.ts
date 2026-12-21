@@ -234,7 +234,7 @@ async function confirmFileShare(bot: WebClient, fileId: string, channel: string,
   const unconfirmed = () => new WorkspaceError("Slack file share unconfirmed.", 409)
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)])
   const client = filePublisher(bot, deadline)
-  for (const wait of [0, 250, 500, 1_000]) {
+  for (const wait of [0, 250, 500, 1_000, 1_000, 1_500, 2_000]) {
     if (wait) await delay(wait, undefined, { signal: deadline }).catch(() => { throw unconfirmed() })
     const result = await client.files.info({ file: fileId }).catch(error => {
       if (error instanceof WebAPIPlatformError) {

@@ -144,8 +144,8 @@ describe("delegated LiteLLM sign-in", () => {
     now += 550000
     assert.deepEqual(await Promise.all([gateway.listModels(user.id), gateway.listModels(user.id)]), [[], []])
     assert.equal(refreshes, 1)
-    assert.equal(proofs.length, 4)
-    assert.equal(new Set(proofs.map((p) => p.jti)).size, 4)
+    assert.equal(proofs.length, 3)
+    assert.equal(new Set(proofs.map((p) => p.jti)).size, 3)
     for (const p of proofs) assert.deepEqual(p.jwk, proofs[0].jwk)
     now += 550000
     await assert.rejects(login.identify(session), SignInRequired)
@@ -595,7 +595,9 @@ describe("delegated LiteLLM sign-in", () => {
     const run = await store.getRun(scheduled.runId)
     assert.equal(run?.initiatorUserId, userId)
     assert.equal(run?.initiatorSource, "automation")
-    assert.equal(scheduled.orchestration, undefined)
+    // The admitted automation task turn may orchestrate children, but gets no
+    // GitHub delegation, git relay, or personal secrets.
+    assert.ok(scheduled.orchestration)
     assert.equal(scheduled.delegation, undefined)
     assert.equal(scheduled.env.MOYAI_GIT_READ_RELAY, undefined)
     assert.deepEqual(scheduled.personalSecrets, {})
@@ -1053,6 +1055,17 @@ describe("delegated LiteLLM sign-in", () => {
     let missingInfo = false
     let noImage = false
     let listOnly = false
+    let wildcardCatalog = false
+    const catalogOnly = [
+      "bedrock/amazon.titan-image-generator-v2", "bedrock/stability.stable-image-ultra-v1:1", "openai/gpt-image-1.5",
+    ]
+    const concreteImage = "openai/gpt-image-2"
+    const slowImage = "slow-image"
+    const deploymentLookups: string[] = []
+    let slowLookup: AbortSignal | undefined
+    let deniedDeployment = false
+    let uncertainEditAlias = false
+    const fallbackEdit = "fallback-edit"
     const gptImage = "openai/gpt-image-2.6-flare"
     let listGptImage = false
     let editKey = "example/legacy"
@@ -1063,18 +1076,51 @@ describe("delegated LiteLLM sign-in", () => {
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === issuer + "/token") return Response.json({ ...token, team_id: team })
       if (url === issuer + "/revoke") return new Response()
-      checkProof(init, url, token.access_token)
+      checkProof(init, url.split("?")[0], token.access_token)
       if (catalogFailure && url === issuer + "/v1/model/info") {
         if (catalogFailure === "timeout") throw new DOMException("deadline", "TimeoutError")
         return new Response("private details")
       }
       if (missingInfo && url === issuer + "/model/info") return new Response(null, { status: 404 })
       if (listOnly && url === issuer + "/v1/model/info") return new Response(null, { status: 404 })
+      if (url.startsWith(issuer + "/model/info?") || url.startsWith(issuer + "/v1/model/info?")) {
+        const id = new URL(url).searchParams.get("litellm_model_id")
+        const model_name = id === fallbackEdit ? fallbackEdit
+          : id === "concrete-image" ? concreteImage : id === "openai-wildcard" ? "openai/*" : "bedrock/*"
+        assert.ok(id)
+        deploymentLookups.push(id)
+        if (deniedDeployment && id === "bedrock-wildcard") return new Response(null, { status: 503 })
+        if (uncertainEditAlias && id === "gpt-edit") return new Response(null, { status: 503 })
+        if (id === slowImage) {
+          const signal = init.signal!
+          slowLookup = signal
+          await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+          signal.throwIfAborted()
+        }
+        return Response.json({ data: [{ model_name, litellm_params: { model: model_name }, model_info: { id } }] })
+      }
       if (url === issuer + "/model/info" || url === issuer + "/v1/model/info") return Response.json({ data: [
         { model_name: "chat", model_info: { supported_endpoints: hosted ? ["/v1/responses"] : [] } },
+        ...(wildcardCatalog ? catalogOnly.map(model_name => ({
+          model_name, litellm_params: { model: model_name },
+          model_info: { id: model_name.split("/")[0] + "-wildcard", mode: "image_generation" },
+        })) : []),
+        ...(wildcardCatalog ? [{
+          model_name: concreteImage, litellm_params: { model: concreteImage },
+          model_info: { id: "concrete-image", mode: "image_generation" },
+        }, {
+          model_name: slowImage, model_info: { id: slowImage, mode: "image_generation" },
+        }] : []),
         { model_name: "high/1024-x-1536/art", model_info: { mode: "image_generation" } },
         { model_name: "art", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
         { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
+        ...(uncertainEditAlias ? [{
+          model_name: "edit",
+          model_info: { id: "gpt-edit", key: "openai/gpt-image-2", mode: "image_generation", supported_endpoints: ["/v1/images/edits"] },
+        }, {
+          model_name: fallbackEdit,
+          model_info: { id: fallbackEdit, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] },
+        }] : []),
         { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
         { model_name: "hidden", model_info: { mode: "image_generation" } },
         { model_name: gptImage, model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
@@ -1085,7 +1131,10 @@ describe("delegated LiteLLM sign-in", () => {
         return Response.json({ data: [
           { id: "chat" }, { id: "blocked" },
           { id: "high/1024-x-1536/art", mode: "image_generation" },
+          ...(wildcardCatalog ? catalogOnly.map(id => ({ id, mode: "image_generation" })) : []),
+          ...(wildcardCatalog ? [{ id: concreteImage, mode: "image_generation" }, { id: slowImage }] : []),
           ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : []),
+          ...(uncertainEditAlias ? [{ id: fallbackEdit }] : []),
           ...(listGptImage ? [
             { id: "other/gpt-image-2", mode: "image_generation" },
             { id: "openai/gpt-image-2-preview", mode: "image_generation" },
@@ -1098,8 +1147,12 @@ describe("delegated LiteLLM sign-in", () => {
       }
       const body = init.body instanceof FormData ? init.body : JSON.parse(String(init.body))
       calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
+      if (wildcardCatalog && body.model === concreteImage) {
+        assert.equal(slowLookup?.reason?.name, "AbortError", "generation must not wait for the unused lookup to time out")
+      }
       if (noImage) return Response.json({ output: [{ type: "message", text: "private text" }] })
       if (refused) return new Response("private details", { status: 403 })
+      if (wildcardCatalog && catalogOnly.includes(body.model)) return new Response(null, { status: 400 })
       if (invalid || (url.endsWith("/images/generations") && body.response_format !== "b64_json")) {
         return Response.json({ data: [{ url: "https://example.test/image.png" }] })
       }
@@ -1324,9 +1377,39 @@ describe("delegated LiteLLM sign-in", () => {
       tool_choice: { type: "image_generation" }, max_tool_calls: 1,
     })
     assert.equal(calls.length, 16)
+    wildcardCatalog = true
+    hosted = false
+    const generated = await relay()
+    const generatedModel = (calls.at(-1)?.body as { model?: string } | undefined)?.model
+    assert.equal(generated.statusCode, 200, `Expected the deployed image model, got ${generatedModel}`)
+    assert.equal(generated.rawPayload.toString("base64"), png)
+    assert.equal(generatedModel, concreteImage)
+    assert.deepEqual(deploymentLookups.sort(), ["bedrock-wildcard", "concrete-image", "openai-wildcard", slowImage])
+    for (const image_model of catalogOnly) {
+      const unsupported = await relay({ image_model })
+      assert.equal(unsupported.statusCode, 403)
+      assert.equal(unsupported.headers["x-moyai-image-error"], "no_model")
+    }
+    assert.equal(calls.length, 17, "catalog-only models never start generation")
+    deniedDeployment = true
+    assert.equal((await relay()).statusCode, 200, "a catalog error for one deployment must not hide a usable model")
+    assert.equal((calls.at(-1)?.body as { model?: string })?.model, concreteImage)
+    const unavailableDeployment = await relay({ image_model: catalogOnly[0] })
+    assert.equal(unavailableDeployment.statusCode, 503)
+    assert.equal(unavailableDeployment.headers["x-moyai-image-error"], "catalog")
+    uncertainEditAlias = true
+    direct = true
+    editKey = "example/legacy"
+    const unavailableEdit = await relay({ ...reference, image_model: "edit" })
+    assert.equal(unavailableEdit.statusCode, 503, "do not submit an edit when its GPT Image requirements are uncertain")
+    assert.equal(unavailableEdit.headers["x-moyai-image-error"], "catalog")
+    assert.equal((await relay(reference)).statusCode, 200, "an uncertain edit alias must not hide a verified fallback")
+    const fallbackForm = calls.at(-1)!.body
+    assert.ok(fallbackForm instanceof FormData)
+    assert.equal(fallbackForm.get("model"), fallbackEdit)
     await login.revokeGrant(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 16)
+    assert.equal(calls.length, 19)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })
