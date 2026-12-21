@@ -224,9 +224,11 @@ export class SlackSteering {
   async route(request: SlackRequest, workspaceId: string, sender: SenderProfile, current?: Admission["current"],
     onDecision?: WorkspaceContext["onDecision"]): Promise<ConversationRoute | string | undefined> {
     const { installation, isMention, command, threadTs, ts, channel } = request
-    const chatCommand = !command && this.sessionCommands.isChatCommand(request.message.text)
+    // An agent-authored opening (start_thread) is a prompt, never a command:
+    // "use sonnet" written by a model must not change the requester's settings.
+    const chatCommand = !command && !request.agentAuthored && this.sessionCommands.isChatCommand(request.message.text)
     const steers = command?.action === "allow" || command?.action === "revoke"
-    const prepared = this.sessionCommands.prepare(request, sender, current)
+    const prepared = request.agentAuthored ? undefined : this.sessionCommands.prepare(request, sender, current)
     const thread = await this.thread(request, sender, prepared?.validateOpening)
     if (typeof thread === "string") return thread
     if (!thread || !threadTs) {

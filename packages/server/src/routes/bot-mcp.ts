@@ -33,13 +33,18 @@ export function botMcpServers(selection: Selection, request?: Request) {
 
 // MCP Streamable HTTP allows either JSON or SSE. Return just the matching
 // JSON-RPC response, preserving pagination and the gateway's tool schemas.
-export async function selectedToolList(response: Response, selection: Selection, id: RequestId | undefined) {
-  const allowed = new Set(selection.flatMap(entry => entry.tools))
+export async function selectedToolList(response: Response, selection: Selection | undefined, id: RequestId | undefined) {
+  const allowed = selection && new Set(selection.flatMap(entry => entry.tools))
   function filter(raw: unknown) {
     const { data } = JSONRPCResponseSchema.safeParse(raw)
     if (!data || data.id !== id) return
     if ("error" in data) return data
-    const tools = listedTools.parse(data.result.tools).filter(tool => allowed.has(tool.name))
+    // The run-scoped Knowledge server binds the correct actor and bot. Hide
+    // LiteLLM's unbound copy, including when the gateway offers all built-ins.
+    const tools = listedTools.parse(data.result.tools).filter(tool => {
+      const schema = tool.inputSchema as { properties?: { litellm_tool_target?: { const?: string } } }
+      return schema?.properties?.litellm_tool_target?.const !== "litellm_memory" && (!allowed || allowed.has(tool.name))
+    })
     return { ...data, result: { ...data.result, tools } }
   }
   if (response.body && response.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream")) {

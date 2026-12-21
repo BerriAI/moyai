@@ -7,6 +7,7 @@ import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
 import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
+import { readHarnessPolicy, type HarnessPolicyConfig } from "../harness-policy.js"
 import { signInNotice } from "./sign-in-notice.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
 
@@ -243,7 +244,7 @@ export class WorkspaceMessages {
   constructor(
     private readonly channel: { id: string; name: string },
     private readonly store: Store,
-    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel">,
+    private readonly config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel"> & HarnessPolicyConfig,
     private readonly sessions: WorkspaceSessions,
     private readonly login?: SenderLogin,
     private readonly isActive?: (directoryId: string) => Promise<boolean>,
@@ -385,7 +386,7 @@ export class WorkspaceMessages {
     return { text: notice(), blocks: signInBlocks(nonce, link, notice(true), "Sign in to Moyai") }
   }
 
-  async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
+  async storedLinkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
     const prefix = `${this.channel.id}:sender:${installation}:`
     const rows = senderId
       ? [{ key: prefix + senderId, encrypted: await this.store.getGatewayGrant(prefix + senderId) }]
@@ -403,6 +404,11 @@ export class WorkspaceMessages {
         allowOrganization: link.allowOrganization !== false,
       }
     }
+    return match
+  }
+
+  async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
+    const match = await this.storedLinkedSender(installation, owner, senderId)
     let linkedRevision: string | undefined
     if (match && this.login) {
       const { user, revision, senderRevision } = await this.login.account(owner.userId, match.loginRevision, "sender")
@@ -953,7 +959,8 @@ export class WorkspaceMessages {
       let configure = existing && binding?.openingMessageId !== message.id ? route.configure : undefined
       if (!session) {
         context.progress?.("starting")
-        const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel })
+        const { disabled } = await readHarnessPolicy(this.store, { userId, teamId }, this.config)
+        const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled)
         // The model this person last picked on the web or in Slack, while their gateway still offers it.
         const person = owner.account.directoryId ?? userId
         const picked = await preferredModel(this.store, person)

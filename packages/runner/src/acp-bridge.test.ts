@@ -3471,7 +3471,7 @@ describe("ACP process reuse", () => {
       history: [{ role: "user" as const, content: "earlier question" }],
       prompt: "stop before recovery completes",
     }
-    let nativeSessionId = req.nativeSessionId
+    let nativeSessionId: string | null = req.nativeSessionId
     await assert.rejects(bridge.runTurn(req, root, new AbortController().signal, event => {
       if (event.type === "native_session") nativeSessionId = event.nativeSessionId
     }), /ACP stopped with max_tokens/)

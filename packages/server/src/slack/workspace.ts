@@ -2,8 +2,8 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
-import { definitelyRejected } from "./delivery.js"
-import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
+import { definitelyRejected, digestOf, type Receipt } from "./delivery.js"
+import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps } from "./managed.js"
 import type { SlackAuthorship } from "./avatar.js"
 import { SlackNotices } from "./notices.js"
@@ -17,6 +17,7 @@ import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./tel
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
+import type { HarnessPolicyConfig } from "../harness-policy.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, signInBlocks, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
@@ -26,6 +27,7 @@ const oauthStateKey = "slack:oauth-state"
 const oauthStateTtlMs = 10 * 60_000
 const refreshBufferMs = 5 * 60_000
 const profileLinkTtlMs = 5 * 60_000
+const agentThreadIntentMs = 15 * 60_000
 const statusRefreshMs = 60_000
 const statusLeaseMs = 2 * statusRefreshMs
 const statusUpdateMs = 1500
@@ -359,7 +361,7 @@ export class SlackWorkspace {
 
   constructor(
     private readonly store: Store,
-    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp">,
+    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp"> & HarnessPolicyConfig,
     sessions: SlackWorkspaceSessions,
     login?: SenderLogin,
     private readonly verify = testSlackToken,
@@ -386,7 +388,7 @@ export class SlackWorkspace {
     this.profiles = new ProfileStore(store, this.box)
     const commands = new SlackSessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
-      listModels, this.profiles)
+      listModels, this.profiles, config)
     this.commands = commands
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
       installation => this.botClient(installation), commands)
@@ -416,22 +418,44 @@ export class SlackWorkspace {
     return bindings.filter(binding => !binding.conversationId.startsWith("bot-")).map(binding => binding.sessionId)
   }
 
-  // The thread this session was synced to from the web, while Slack is still connected and the session still holds it.
-  private async webSync(session: Pick<Session, "id" | "userId" | "teamId">) {
+  // The Slack thread that shares this session's web messages, while Slack is still connected and the session still holds it:
+  // the thread it was synced to from the web, or else the thread it started in, through the owner's linked Slack profile.
+  private async webSync(session: Pick<Session, "id" | "userId" | "teamId">): Promise<{ sync: WebSync; startedInWorkspace?: string } | undefined> {
     const key = webSyncKey(session.id)
     const sync = this.box.open<WebSync>(key, await this.store.getGatewayGrant(key))
-    if (!sync || sync.installation !== (await this.current())?.installation) return
+    if (!sync) {
+      // Every web message asks, even in sessions that never touched Slack, so a Slack failure must not block sending.
+      return this.startedThread(session).catch(error => {
+        console.warn("Slack thread lookup failed; the web message stays in Moyai", error)
+        return undefined
+      })
+    }
+    if (sync.installation !== (await this.current())?.installation) return
     const { channel, threadTs, senderId } = sync.target
-    if (await this.messages.ownsConversation(sync.installation, senderId, `${channel}:${threadTs}`, session)) return sync
+    return await this.messages.ownsConversation(sync.installation, senderId, slackConversationId(channel, threadTs), session) ? { sync } : undefined
   }
 
-  // A web-synced session shares the composer's new messages. Queue the exact
+  // The saved binding for the thread, or whole top-level DM, where this session started.
+  private async startedThread(session: Pick<Session, "id" | "userId" | "teamId">) {
+    const thread = await this.threadFor(session)
+    if (!thread) return
+    const { installation, workspaceId, channel, threadTs, senderId } = thread
+    if (!threadTs && !channel.startsWith("D")) return
+    const sender = await this.messages.storedLinkedSender(installation, session, senderId)
+    if (!sender || !await this.messages.ownsConversation(installation, senderId, slackConversationId(channel, threadTs), session)) return
+    return {
+      sync: { installation, linkId: sender.linkId, target: { channel, ...(threadTs && { threadTs }), senderId } },
+      startedInWorkspace: workspaceId,
+    }
+  }
+
+  // A session synced to Slack, or started there, shares the composer's new messages. Queue the exact
   // event with its admission, then wake the Slack worker once that commits.
   async webMessage(session: Pick<Session, "id" | "userId" | "teamId">) {
-    const sync = await this.webSync(session)
-    return sync && {
+    const sharing = await this.webSync(session)
+    return sharing && {
       onQueued: (tx: Store, runId: string, seq: number) =>
-        this.notices.watch(tx, runId, { ...sync, cursor: seq, nativeReply: true, webMessages: [seq] }),
+        this.notices.watch(tx, runId, { ...sharing.sync, cursor: seq, nativeReply: true, webMessages: [seq] }),
       publish: (runId: string) => void this.notices.notify(runId, "message").catch(() => console.warn("Slack delivery pending")),
     }
   }
@@ -490,6 +514,20 @@ export class SlackWorkspace {
     return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
   }
 
+  /** The Slack thread a managed bot's session was opened from, if it belongs to this workspace. */
+  async managedThreadFor(session: Pick<Session, "id" | "userId" | "teamId" | "botId">): Promise<SlackThread | null> {
+    if (!session.botId) return null
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId) return null
+    const prefix = `${session.botId}/`
+    const bindings = await this.messages.conversations(settings.installation, { id: session.userId, teamId: session.teamId })
+    const binding = bindings.find(b => b.sessionId === session.id && b.conversationId.startsWith(prefix))
+    if (!binding) return null
+    const [channel, threadTs] = binding.conversationId.slice(prefix.length).split("/")
+    if (!channel || !threadTs) return null
+    return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
+  }
+
   isActiveThread(installation: string, channel: string, threadTs: string) {
     return this.threads.active(installation, channel, threadTs)
   }
@@ -523,7 +561,14 @@ export class SlackWorkspace {
     }
     const { installation, channel, threadTs, senderId } = thread
     const { botUserId } = settings
-    const base = { channel, senderId, botUserId, ...(await this.webSync(session) && { webMessages: true }) }
+    const sharing = await this.webSync(session)
+    let webMessages = Boolean(sharing)
+    if (sharing?.startedInWorkspace && !sharing.sync.target.channel.startsWith("D")) {
+      const { sync, startedInWorkspace } = sharing
+      webMessages = await this.botClient(sync.installation)
+        .then(bot => canSyncTo(bot, startedInWorkspace, sync.target.senderId, sync.target.channel)).catch(() => true)
+    }
+    const base = { channel, senderId, botUserId, ...(webMessages && { webMessages: true }) }
     // Never read the bot DM history. It can contain private linking codes.
     if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
     const token = await this.activeBotToken(installation)
@@ -1134,6 +1179,93 @@ export class SlackWorkspace {
     await this.inbox.receive(request, linkId, waitingForMention)
   }
 
+  /**
+   * Start a session in a thread the agent just posted, attributed to the
+   * requester. The bot's own post never produces a dispatched Slack event
+   * (bot_author), so the request is synthesized here; it carries the
+   * agent-authored marker, which grants no destination authority. The inbox
+   * admits it in the background with the same retry window as a mention.
+   */
+  async startAgentThread(binding: { installation: string; senderId: string }, channel: string, ts: string, text: string) {
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId || !settings.botUserId
+      || settings.installation !== binding.installation) throw new WorkspaceError("Slack access is no longer available for this turn.", 403)
+    const request: SlackRequest = {
+      installation: settings.installation, channel, ts, threadTs: ts, userId: binding.senderId,
+      direct: false, isMention: true, isChannelReply: false, agentAuthored: true,
+      telemetry: { subtype: "agent_thread", channel, ts },
+      message: {
+        id: `${channel}:${ts}`, text,
+        metadata: { team_id: settings.workspaceId, channel_type: "channel", channel, ts },
+      },
+    }
+    const linkId = await this.messages.profileId(settings.installation, binding.senderId)
+    await this.inbox.receive(request, linkId)
+  }
+
+  /**
+   * A crash between the Slack post and the inbox ticket must not strand the
+   * posted thread. The intent persists alongside the delivery receipt until
+   * recovery settles it or, with no confirmed post of this exact payload, it
+   * expires. The payload digest matches deliverOnce's, so a reused request ID
+   * can never pair this intent with another action's receipt.
+   */
+  async saveAgentThreadIntent(binding: { installation: string; senderId: string }, deliveryKey: string, payload: { kind: string; channel: string; text: string }) {
+    const key = `slack:agent-thread:${binding.installation}:${digestOf(deliveryKey)}`
+    const digest = digestOf(payload)
+    let held = false
+    await this.store.updateGatewayGrant(key, async raw => {
+      // A reused request ID must not displace an interrupted thread's intent.
+      const existing = this.box.open<{ digest: string }>(key, raw)
+      if (existing && existing.digest !== digest) {
+        held = true
+        return raw
+      }
+      return this.box.seal(key, { binding, deliveryKey, digest, text: payload.text, until: Date.now() + agentThreadIntentMs })
+    })
+    // Refuse before anything is posted: a post here could strand its thread,
+    // since recovery only settles the receipt matching the stored intent.
+    if (held) throw new WorkspaceError("A Slack request ID was reused for another action.")
+    return key
+  }
+
+  /** Clears the intent only while it still describes the given payload. */
+  async clearAgentThreadIntent(key: string, digest?: string) {
+    await this.store.updateGatewayGrant(key, async raw => {
+      if (digest && this.box.open<{ digest: string }>(key, raw)?.digest !== digest) return raw
+      return null
+    })
+  }
+
+  private async settleAgentThreads() {
+    const settings = await this.current()
+    for (const { key, encrypted } of await this.store.listGatewayGrants("slack:agent-thread:")) {
+      if (this.abort.signal.aborted) return
+      const intent = this.box.open<{
+        binding: { installation: string; senderId: string }; deliveryKey: string; digest: string; text: string; until: number
+      }>(key, encrypted)
+      if (!intent) continue
+      try {
+        // A retired installation can never settle; drop its intent now.
+        if (settings?.installation === intent.binding.installation) {
+          const delivery = this.box.open<{ digest: string; receipt?: Receipt }>(
+            intent.deliveryKey, await this.store.getGatewayGrant(intent.deliveryKey))
+          // Only this action's own confirmed receipt settles. The inbox
+          // deduplicates on the posted message, so settling twice is safe.
+          if (delivery?.digest === intent.digest && delivery.receipt?.ts) {
+            await this.startAgentThread(intent.binding, delivery.receipt.channel, delivery.receipt.ts, intent.text)
+          } else if (intent.until > Date.now()) continue
+        }
+        await this.clearAgentThreadIntent(key, intent.digest)
+      } catch (error) {
+        // One failing intent must not block the rest of recovery. Repeated
+        // failures end with the intent's own expiry.
+        slackDecision({ installation: intent.binding.installation }, "failed", "dispatch_error", { error })
+        if (intent.until <= Date.now()) await this.clearAgentThreadIntent(key, intent.digest).catch(() => {})
+      }
+    }
+  }
+
   private async dispatch(request: SlackRequest, settings: SlackSettings, admission?: Admission) {
     const { channel, ts, threadTs, userId, direct, isMention, isChannelReply, message } = request
     const event = slackRequestEvent(request)
@@ -1245,6 +1377,7 @@ export class SlackWorkspace {
         kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
         ...(threadTs && { threadTs }),
         ...(isChannelReply && { intent: "reply" }),
+        ...(request.agentAuthored && { agentAuthored: "true" }),
       },
       linkId: admission?.linkId,
       profileLinkRefresh,
@@ -1297,6 +1430,7 @@ export class SlackWorkspace {
 
   async recover() {
     await this.inbox.recover(request => this.steering.ignoresReply(request))
+    await this.settleAgentThreads()
     await this.notices.recover(this.abort.signal)
     await this.interactions.recover()
   }

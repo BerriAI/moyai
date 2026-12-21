@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { createHash, createPublicKey, verify } from "node:crypto"
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
 import { request as httpRequest } from "node:http"
 import { describe, it, type TestContext } from "node:test"
 import { setImmediate } from "node:timers/promises"
@@ -595,7 +595,9 @@ describe("delegated LiteLLM sign-in", () => {
     const run = await store.getRun(scheduled.runId)
     assert.equal(run?.initiatorUserId, userId)
     assert.equal(run?.initiatorSource, "automation")
-    assert.equal(scheduled.orchestration, undefined)
+    // The admitted automation task turn may orchestrate children, but gets no
+    // GitHub delegation, git relay, or personal secrets.
+    assert.ok(scheduled.orchestration)
     assert.equal(scheduled.delegation, undefined)
     assert.equal(scheduled.env.MOYAI_GIT_READ_RELAY, undefined)
     assert.deepEqual(scheduled.personalSecrets, {})
@@ -736,69 +738,79 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await call(initial, "files-read")).statusCode, 403)
   })
 
-  it("gives a scheduled wake the personal session's interactive tools", async t => {
-    const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
-    const { store, orchestrator, close } = await createServer({ config, sandboxes })
-    const login = new GatewayLogin(config, store)
-    const turns: Array<RunnerTurnRequest & { finish: () => void }> = []
-    t.after(async () => {
-      for (const turn of turns) turn.finish()
-      await close()
+  for (const kind of ["personal session", "owner's bot thread"] as const) {
+    it(`gives a scheduled wake the ${kind}'s interactive tools`, async t => {
+      const sandboxes = new WarmEndpointPoolProvider(["https://runner.example.test"])
+      const { store, orchestrator, close } = await createServer({ config, sandboxes })
+      const login = new GatewayLogin(config, store)
+      const turns: Array<RunnerTurnRequest & { finish: () => void }> = []
+      t.after(async () => {
+        for (const turn of turns) turn.finish()
+        await close()
+      })
+      t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+        if (url === `${issuer}/token`) return Response.json(token)
+        if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+        const turn: RunnerTurnRequest = JSON.parse(String(init.body))
+        await new Promise<void>(finish => turns.push({ ...turn, finish }))
+        return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
+      })
+      const flow = await login.begin()
+      const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
+      const { id: userId } = await login.identify(cookie)
+      const next = async (count: number) => {
+        for (let i = 0; i < 400 && turns.length < count; i++) await new Promise(resolve => setTimeout(resolve, 5))
+        assert.equal(turns.length, count)
+        return turns[count - 1]
+      }
+      // A bot owner's own bot thread keeps their access on a timer, like their other sessions.
+      const botId = kind === "owner's bot thread" ? randomUUID() : undefined
+      if (botId) {
+        const now = new Date().toISOString()
+        await store.upsertBot(BotSchema.parse({ id: botId, ownerId: userId, name: "What If", createdAt: now, updatedAt: now }))
+      }
+      const session = await orchestrator.createSession({ userId, botId })
+      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true,
+        initiator: { source: "web", userId } })
+      const first = await next(1)
+      const wake = await orchestrator.wakes.schedule(
+        (await store.getSession(session.id))!, (await store.getRun(run.id))!, "Check again", { delaySeconds: 60 })
+      assert.ok(wake.dueAt)
+      first.finish()
+      for (let i = 0; i < 400 && !(await store.getRun(run.id))?.finishedAt; i++) {
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      assert.equal((await store.getRun(run.id))?.status, "completed")
+      await orchestrator.wakes.tick(new Date(wake.dueAt))
+      const resumed = await next(2)
+      assert.notEqual(resumed.runId, first.runId)
+      assert.ok(resumed.prompt.includes("keeps the access of the conversation"))
+      assert.ok(resumed.gatewayMcpToken)
+      assert.ok(resumed.gatewayScriptToken)
+      assert.ok(resumed.skills?.token)
+      assert.ok(resumed.computerKey)
+      // Images and session search stay in private sessions (BotPolicy.canGenerateImages, canSearchSessions).
+      const personal = kind === "personal session"
+      assert.equal(!!resumed.gatewayImageToken, personal)
+      assert.equal(!!resumed.sessionLookup, personal)
+      // A timer minted by the background wake turn itself carries no owner authority.
+      const chained = await orchestrator.wakes.schedule(
+        (await store.getSession(session.id))!, (await store.getRun(resumed.runId))!, "Check later", { delaySeconds: 60 })
+      assert.ok(chained.dueAt)
+      resumed.finish()
+      for (let i = 0; i < 400 && !(await store.getRun(resumed.runId))?.finishedAt; i++) {
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      await orchestrator.wakes.tick(new Date(chained.dueAt))
+      const restricted = await next(3)
+      assert.ok(restricted.prompt.includes("not new authorization"))
+      assert.equal(restricted.gatewayMcpToken, undefined)
+      assert.equal(restricted.skills, undefined)
+      assert.equal(restricted.computerKey, undefined)
+      assert.equal(restricted.sessionLookup, undefined)
+      restricted.finish()
     })
-    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-      if (url === `${issuer}/token`) return Response.json(token)
-      if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
-      const turn: RunnerTurnRequest = JSON.parse(String(init.body))
-      await new Promise<void>(finish => turns.push({ ...turn, finish }))
-      return new Response(JSON.stringify({ type: "complete", text: "done" }) + "\n")
-    })
-    const flow = await login.begin()
-    const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
-    const { id: userId } = await login.identify(cookie)
-    const next = async (count: number) => {
-      for (let i = 0; i < 400 && turns.length < count; i++) await new Promise(resolve => setTimeout(resolve, 5))
-      assert.equal(turns.length, count)
-      return turns[count - 1]
-    }
-    const session = await orchestrator.createSession({ userId })
-    const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "hello", interactive: true,
-      initiator: { source: "web", userId } })
-    const first = await next(1)
-    const wake = await orchestrator.wakes.schedule(
-      (await store.getSession(session.id))!, (await store.getRun(run.id))!, "Check again", { delaySeconds: 60 })
-    assert.ok(wake.dueAt)
-    first.finish()
-    for (let i = 0; i < 400 && !(await store.getRun(run.id))?.finishedAt; i++) {
-      await new Promise(resolve => setTimeout(resolve, 5))
-    }
-    assert.equal((await store.getRun(run.id))?.status, "completed")
-    await orchestrator.wakes.tick(new Date(wake.dueAt))
-    const resumed = await next(2)
-    assert.notEqual(resumed.runId, first.runId)
-    assert.ok(resumed.prompt.includes("keeps the access of the conversation"))
-    assert.ok(resumed.gatewayMcpToken)
-    assert.ok(resumed.gatewayImageToken)
-    assert.ok(resumed.gatewayScriptToken)
-    assert.ok(resumed.skills?.token)
-    assert.ok(resumed.computerKey)
-    assert.ok(resumed.sessionLookup)
-    // A timer minted by the background wake turn itself carries no owner authority.
-    const chained = await orchestrator.wakes.schedule(
-      (await store.getSession(session.id))!, (await store.getRun(resumed.runId))!, "Check later", { delaySeconds: 60 })
-    assert.ok(chained.dueAt)
-    resumed.finish()
-    for (let i = 0; i < 400 && !(await store.getRun(resumed.runId))?.finishedAt; i++) {
-      await new Promise(resolve => setTimeout(resolve, 5))
-    }
-    await orchestrator.wakes.tick(new Date(chained.dueAt))
-    const restricted = await next(3)
-    assert.ok(restricted.prompt.includes("not new authorization"))
-    assert.equal(restricted.gatewayMcpToken, undefined)
-    assert.equal(restricted.skills, undefined)
-    assert.equal(restricted.computerKey, undefined)
-    assert.equal(restricted.sessionLookup, undefined)
-    restricted.finish()
-  })
+  }
 
   it("binds an interactive turn without mentions to the sign-in used at admission", async t => {
     const memory = new MemoryStore()
