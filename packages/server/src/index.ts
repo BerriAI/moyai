@@ -13,7 +13,7 @@ import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
-import { POSTHOG_PROJECT_KEY, readTelemetryEnabled, startHeartbeat } from "./usage-heartbeat.js"
+import { readTelemetryEnabled, startHeartbeat } from "./telemetry/index.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
@@ -129,7 +129,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   await store.init()
   await gatewaySettings?.seed()
   let stopHeartbeat: (() => void) | undefined
-  if (mainPool && !deps.store && POSTHOG_PROJECT_KEY) {
+  if (mainPool && !deps.store) {
     let version = "unknown"
     try {
       version = String(JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version)

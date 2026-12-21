@@ -1,14 +1,15 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import pg from "pg"
-import { MemoryStore, PostgresStore } from "./db/store.js"
-import { collectHeartbeat, HEARTBEAT_EVENT, readTelemetryEnabled, sendHeartbeat, writeTelemetryEnabled } from "./usage-heartbeat.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
+import { collectHeartbeat, DeploymentActivity, GatewayUsage, HEARTBEAT_EVENT, HeartbeatPayload, readTelemetryEnabled, sendHeartbeat, writeTelemetryEnabled } from "./index.js"
 
 const DAY = 86_400_000
 
 function recorder() {
   const sent: Array<{ url: string; body: Record<string, any> }> = []
   const fetch = (async (url: string, init: RequestInit) => {
+    if (url.startsWith("https://down.test")) return new Response("", { status: 403 })
     sent.push({ url, body: JSON.parse(String(init.body)) })
     return new Response("{}", { status: 200 })
   }) as unknown as typeof globalThis.fetch
@@ -25,9 +26,16 @@ describe("telemetry setting", () => {
 })
 
 describe("usage heartbeat", () => {
-  it("stays idle without a PostHog project key", async () => {
-    const pool = { connect: async () => { throw new Error("should not connect") } }
-    assert.equal(await sendHeartbeat(pool, { version: "1", apiKey: "" }), undefined)
+  it("builds the PostHog capture body from the payload classes", () => {
+    const payload = new HeartbeatPayload("dep", "2.0.0", new GatewayUsage(3, 0, 1), new DeploymentActivity(2, 1, 5, 0, 0, 0, ["codex", "claude"]))
+    const event = payload.toCaptureEvent("phc_test", new Date("2026-12-21T00:00:00Z"))
+    assert.equal(event.event, HEARTBEAT_EVENT)
+    assert.equal(event.distinct_id, "dep")
+    assert.deepEqual(event.properties.harnesses, ["claude", "codex"])
+    assert.equal(event.properties.uses_ai_gateway, true)
+    assert.equal(event.properties.uses_mcp_gateway, false)
+    assert.equal(event.properties.uses_skills_gateway, true)
+    assert.equal(event.properties.$process_person_profile, false)
   })
 
   it("counts gateway turns, distinct MCP calls and skill loads from Postgres", async t => {
@@ -54,16 +62,16 @@ describe("usage heartbeat", () => {
         )
       }
       const result = await collectHeartbeat(pool as never, "dep", "2.0.0", new Date(Date.now() - DAY))
-      assert.ok(result.ai_gateway_requests >= 2)
-      assert.ok(result.harnesses.includes("claude") && result.harnesses.includes("codex"))
+      assert.ok(result.gateways.aiGatewayRequests >= 2)
+      assert.ok(result.activity.harnesses.includes("claude") && result.activity.harnesses.includes("codex"))
       const scoped = await pool.query(
         `SELECT count(*) AS n FROM session_events WHERE session_id <> $1 AND kind = 'tool_call'`, [session])
       if (Number(scoped.rows[0].n) === 0) {
-        assert.equal(result.mcp_tool_calls, 2)
-        assert.equal(result.skill_loads, 1)
+        assert.equal(result.gateways.mcpToolCalls, 2)
+        assert.equal(result.gateways.skillLoads, 1)
       }
-      assert.equal(result.uses_mcp_gateway, true)
-      assert.equal(result.uses_skills_gateway, true)
+      assert.equal(result.gateways.usesMcpGateway, true)
+      assert.equal(result.gateways.usesSkillsGateway, true)
     } finally {
       await pool.query("DELETE FROM session_events WHERE session_id = $1", [session])
       await pool.query("DELETE FROM runs WHERE session_id = $1", [session])
@@ -82,7 +90,7 @@ describe("usage heartbeat", () => {
       const { sent, fetch } = recorder()
       const start = Date.parse("2026-12-01T12:00:00Z")
       let now = start
-      const options = { version: "2.0.0", apiKey: "phc_test", endpoint: "https://example.test", fetch, now: () => new Date(now) }
+      const options = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://down.test", "https://example.test"], fetch, now: () => new Date(now) }
 
       assert.equal(await sendHeartbeat(pool, options), undefined, "first start only records the install time")
       now = start + DAY - 1
@@ -93,11 +101,11 @@ describe("usage heartbeat", () => {
       const properties = await sendHeartbeat(pool, options)
       assert.ok(properties)
       assert.equal(sent.length, 1)
-      assert.equal(sent[0].url, "https://example.test/i/v0/e/")
+      assert.equal(sent[0].url, "https://example.test/i/v0/e/", "falls back to the next endpoint")
       assert.equal(sent[0].body.event, HEARTBEAT_EVENT)
-      assert.equal(sent[0].body.distinct_id, properties.deployment_id)
+      assert.equal(sent[0].body.distinct_id, properties.deploymentId)
       assert.equal(sent[0].body.properties.$process_person_profile, false)
-      assert.equal(typeof properties.uses_mcp_gateway, "boolean")
+      assert.equal(typeof sent[0].body.properties.uses_mcp_gateway, "boolean")
 
       now = start + DAY + 3_600_000
       assert.equal(await sendHeartbeat(pool, options), undefined, "one event per UTC day")
@@ -110,7 +118,7 @@ describe("usage heartbeat", () => {
       await writeTelemetryEnabled(store, true)
       await sendHeartbeat(pool, options)
       assert.equal(sent.length, 2)
-      assert.equal(sent[1].body.distinct_id, properties.deployment_id, "deployment id is stable")
+      assert.equal(sent[1].body.distinct_id, properties.deploymentId, "deployment id is stable")
     } finally {
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.close()

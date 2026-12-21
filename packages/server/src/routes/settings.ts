@@ -12,7 +12,7 @@ import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, S
 import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HarnessRoleScope, readHarnessSettings, sameHarnessRole } from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
-import { readTelemetryEnabled, writeTelemetryEnabled } from "../usage-heartbeat.js"
+import { readTelemetryEnabled, writeTelemetryEnabled } from "../telemetry/index.js"
 
 const Role = z.enum(["admin", "member"])
 const TeamId = z.string().trim().max(255).transform(value => value || null).nullable()
