@@ -14,7 +14,7 @@ import { errors } from "playwright-core"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, turnMcpServers } from "./acp-bridge.js"
 import { Computer } from "./computer/computer.js"
-import { Capture } from "./computer/capture.js"
+import { Capture, RecordingError } from "./computer/capture.js"
 import { Display } from "./computer/display.js"
 import { CaptureFiles } from "./computer/files.js"
 import { computerMcp } from "./computer/mcp.js"
@@ -259,6 +259,34 @@ it("reports a cancelled handoff as a tool failure without suggesting a retry", a
     isError: true,
     content: [{ type: "text", text: "Moyai tool error: computer.cancelled\nThe user cancelled. Do not assume success or repeat the action." }],
   })
+})
+
+it("preserves safe recording guidance without exposing unexpected capture errors", async t => {
+  const computer = new Computer()
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {} }))
+  const server = computerMcp(computer, new AbortController().signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+
+  const capture = (action: string) => client.callTool({ name: "capture", arguments: { action } })
+  const failure = (text: string) => ({
+    isError: true, content: [{ type: "text", text: "Moyai tool error: computer.capture_failed\n" + text }],
+  })
+  assert.deepEqual(await capture("stop_recording"), failure("No recording in progress"))
+  const dir = await mkdtemp(join(tmpdir(), "moyai-recording-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const part = await new CaptureFiles(dir).prepare("recording")
+  const partial = "Recording stopped during startup. Saved a partial clip in Computer."
+  let error: Error = new RecordingError("Already recording")
+  t.mock.method(Capture.prototype, "start", async () => { throw error })
+  assert.deepEqual(await capture("start_recording"), failure("Already recording"))
+  error = new RecordingError(partial, part)
+  assert.deepEqual(await capture("start_recording"), failure(partial + " Saved in the sandbox at " + part.path))
+  error = new Error(partial + " Saved in the sandbox at " + randomUUID())
+  assert.deepEqual(await capture("start_recording"), failure("Could not capture the desktop."))
 })
 
 it("distinguishes pending handoff, inspect-first, and closed desktop failures", { timeout: 5000 }, async t => {

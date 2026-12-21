@@ -6,6 +6,7 @@ import { errors } from "playwright-core"
 import { z } from "zod"
 import { getRunnerTracer } from "../telemetry.js"
 import { failedTool, type ComputerErrorClass } from "../tool-errors.js"
+import { RecordingError } from "./capture.js"
 import { DesktopConflict, type Computer } from "./computer.js"
 import type { Display } from "./display.js"
 
@@ -157,7 +158,8 @@ async function callDesktop(
     })
   } catch (error) {
     return computerFailure(error, signal, started ? errorClass : "computer.desktop_acquire_failed",
-      started ? message : "Could not prepare the desktop.")
+      !started ? "Could not prepare the desktop."
+        : errorClass === "computer.capture_failed" && error instanceof RecordingError ? error.message : message)
   }
 }
 
