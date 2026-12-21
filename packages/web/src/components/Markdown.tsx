@@ -2,6 +2,9 @@ import React from "react"
 import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import remarkBreaks from "remark-breaks"
+import rehypeRaw from "rehype-raw"
+import rehypeSanitize, { defaultSchema } from "rehype-sanitize"
+import GithubSlugger from "github-slugger"
 import { Check, Copy } from "lucide-react"
 
 function CopyCodeButton({ getText }: { getText: () => string }) {
@@ -59,19 +62,37 @@ const primitives: Components = {
 
 const plugins = [remarkGfm]
 const chatPlugins = [remarkGfm, remarkBreaks]
+const documentSchema = { ...defaultSchema, tagNames: [...new Set([...(defaultSchema.tagNames ?? []), "details", "summary"])] }
+
+type HtmlNode = { type?: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HtmlNode[] }
+function documentHeadings() {
+  return (tree: HtmlNode) => {
+    const slugger = new GithubSlugger()
+    const text = (node: HtmlNode): string => node.value ?? node.children?.map(text).join("") ?? ""
+    const visit = (node: HtmlNode) => {
+      if (node.tagName && /^h[1-6]$/.test(node.tagName)) {
+        node.properties = { ...node.properties, id: "document-heading-" + slugger.slug(text(node)) }
+      }
+      node.children?.forEach(visit)
+    }
+    visit(tree)
+  }
+}
 
 /**
  * Shared Markdown renderer: GFM (tables, task lists, strikethrough,
  * autolinks) plus the primitives above. `breaks` treats single newlines as
  * hard breaks for chat-style text such as Slack messages.
  */
-export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false }: {
+export const Markdown = React.memo(function Markdown({ text, urlTransform, breaks = false, document = false }: {
   text: string
   urlTransform?: UrlTransform
   breaks?: boolean
+  document?: boolean
 }) {
   return <div className="markdown">
     <ReactMarkdown remarkPlugins={breaks ? chatPlugins : plugins} urlTransform={urlTransform}
+      rehypePlugins={document ? [rehypeRaw, [rehypeSanitize, documentSchema], documentHeadings] : undefined}
       components={primitives}>{text}</ReactMarkdown>
   </div>
 })

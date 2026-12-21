@@ -375,7 +375,7 @@ it("streams native Gemini only for the active Antigravity run and forces the run
   assert.deepEqual(calls, [`${issuer}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`])
 })
 
-describe("gateway-relay SSE stream timing", () => {
+describe("gateway-relay tracing", () => {
   let exporter: InMemorySpanExporter
   let provider: NodeTracerProvider
 
@@ -388,6 +388,71 @@ describe("gateway-relay SSE stream timing", () => {
   after(async () => {
     await provider.shutdown()
     trace.disable()
+  })
+
+  it("records only the forwarded effort enum and its source on model spans", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let modelId: string
+    let forwarded: Record<string, unknown> = {}
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) {
+        return Response.json({ data: [{ model_name: modelId, model_info: {
+          mode: "chat", supports_reasoning: true, supports_adaptive_thinking: true,
+        } }] })
+      }
+      assert.ok(url.startsWith(`${issuer}/v1/`))
+      forwarded = JSON.parse(String(init?.body))
+      return Response.json({})
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    modelId = session.modelId
+    const sandboxId = "effort-sandbox"
+    await store.updateSession(session.id, { sandboxId })
+    const run = await store.createRun({
+      id: "effort-run", sessionId: session.id, operationKey: "effort-op", status: "running", prompt: "s",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "effort-trace")
+    const invalidEffort = "not-an-effort"
+    const cases = [
+      { path: "messages", input: {}, output: { output_config: { effort: "medium" } }, effort: "medium", source: "policy_default" },
+      { path: "messages", input: { thinking: { type: "adaptive" }, output_config: {} },
+        output: { output_config: { effort: "medium" } }, effort: "medium", source: "policy_default" },
+      { path: "messages", input: { output_config: { effort: "medium" } },
+        output: { output_config: { effort: "medium" } }, effort: "medium", source: "request" },
+      { path: "messages", input: { thinking: { type: "disabled" } },
+        output: { output_config: undefined }, effort: "none", source: "none" },
+      { path: "messages", input: { output_config: { effort: invalidEffort } },
+        output: { output_config: { effort: invalidEffort } }, effort: "none", source: "none" },
+      { path: "responses", input: {}, output: { reasoning: { effort: "medium" } }, effort: "medium", source: "policy_default" },
+      { path: "chat/completions", input: { reasoning_effort: "none" },
+        output: { reasoning_effort: "none" }, effort: "none", source: "request" },
+    ]
+    for (const { path, input, output, effort, source } of cases) {
+      exporter.reset()
+      const res = await app.inject({
+        method: "POST", url: `/api/internal/gateway/v1/${path}`,
+        headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+        payload: input,
+      })
+      assert.equal(res.statusCode, 200)
+      for (const [field, value] of Object.entries(output)) assert.deepEqual(forwarded[field], value)
+      const span = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+      assert.ok(span)
+      assert.equal(span.attributes["moyai.gateway.thinking_effort"], effort)
+      assert.equal(span.attributes["moyai.gateway.thinking_effort_source"], source)
+      assert.ok(!JSON.stringify(span.attributes).includes(invalidEffort))
+    }
   })
 
   it("relays model requests while a tool approval is pending but refuses a finished run", async t => {
