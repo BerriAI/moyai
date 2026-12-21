@@ -1,8 +1,7 @@
 import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import type { SecretBox } from "../workspace/messages.js"
-import type { AgentChatDeliveryPolicy } from "../agentchat/adapter.js"
-import { deliverOnce as deliverOnceVia, DeliveryError, UnpublishedDeliveryError, digestOf } from "../agentchat/delivery.js"
+import { deliverOnce as deliverOnceVia, type AgentChatDeliveryPolicy, DeliveryError, UnpublishedDeliveryError, digestOf } from "../agentchat/delivery.js"
 import { WorkspaceError } from "../workspace/messages.js"
 
 export { DeliveryError, UnpublishedDeliveryError, digestOf }

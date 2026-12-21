@@ -1,9 +1,12 @@
 import { SLACK_COMMANDS_SUMMARY } from "@moyai/shared"
-import type { ReplyContext } from "../agentchat/style.js"
+import { defineChatSurface } from "../agentchat/definition.js"
 
-/** Slack-specific reply rules appended to the shared chat instructions. */
-export function slackReplyStyle({ delivery, channel, threadTs, ts }: ReplyContext): string[] {
-  return [
+/** Slack's static AgentChat definition. The surface itself is SlackWorkspace. */
+export const slackDefinition = defineChatSurface({
+  id: "slack",
+  displayName: "Slack",
+  capabilities: { ephemeral: true, threadStatus: "native", editMessages: true },
+  replyStyle: ({ delivery, channel, threadTs, ts }) => [
     ...(delivery === "thread" ? [
       `Slack channel ${channel}, threadTs ${threadTs ?? ts}, message ts ${ts}.`,
       "Answer direct follow-up questions.",
@@ -16,5 +19,5 @@ export function slackReplyStyle({ delivery, channel, threadTs, ts }: ReplyContex
     "Leave the rest in the PR or session: no report headings, recap of tests or counts, restating the request, or narration after the opening acknowledgement. Give more detail only if explicitly requested.",
     "When you verified a UI change or generated a visual artifact, attach the screenshot or recording directly with send_file instead of only describing it.",
     SLACK_COMMANDS_SUMMARY,
-  ]
-}
+  ],
+})

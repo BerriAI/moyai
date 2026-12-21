@@ -8,19 +8,19 @@ import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { GatewayLogin } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
-import { registerTeamsRoutes } from "../routes/teams.js"
+import { AgentChatRegistry } from "../agentchat/registry.js"
+import { registerAgentChatRoutes } from "../routes/agentchat.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { workspaceReply } from "../workspace/reply.js"
 import { SecretBox, type WorkspaceSessions } from "../workspace/messages.js"
-import { deliverOnce, DeliveryError } from "../agentchat/delivery.js"
-import { connectorConversation, parseActivity, teamsText, type TeamsActivity } from "./activity.js"
-import { teamsDeliveryPolicy } from "./adapter.js"
+import { deliverOnce, DeliveryError, type AgentChatDeliveryPolicy } from "../agentchat/delivery.js"
+import {
+  connectorConversation, parseActivity, renderTeamsCard, teamsActivity, teamsText, trustedServiceUrl, type TeamsActivity,
+} from "./activity.js"
 import { TeamsTokenClient, TeamsTokenVerifier } from "./auth.js"
-import { renderTeamsCard, teamsActivity } from "./cards.js"
-import { TeamsApiError, trustedServiceUrl } from "./connector.js"
-import { createTeamsChat } from "./index.js"
+import { TeamsApiError, TeamsChat } from "./index.js"
 
 const appId = "00000000-0000-0000-0000-0000000000a1"
 const tenant = "11111111-1111-1111-1111-111111111111"
@@ -158,6 +158,12 @@ test("Teams connector only sends the bot token to Microsoft hosts", () => {
 test("Teams delivery policy: 4xx releases the key, timeouts and 5xx hold it", async () => {
   const store = new MemoryStore()
   const box = new SecretBox("teams delivery")
+  const teams = new TeamsChat(config.teams!, store, config, {} as WorkspaceSessions)
+  const teamsDeliveryPolicy: AgentChatDeliveryPolicy = {
+    name: teams.displayName, rejected: error => teams.isRejected(error), rejection: error => teams.rejectionMessage(error),
+  }
+  assert.equal(teams.isRejected(new TeamsApiError(429, "send")), true)
+  assert.equal(teams.isRejected(new TeamsApiError(408, "send")), false)
   await assert.rejects(deliverOnce(teamsDeliveryPolicy, store, box, "a", {}, async () => { throw new TeamsApiError(403, "send") }),
     (error: unknown) => error instanceof DeliveryError && /rejected the message/.test(error.message))
   assert.deepEqual(await deliverOnce(teamsDeliveryPolicy, store, box, "a", {}, async () => ({ ok: true })), { ok: true })
@@ -194,9 +200,11 @@ function harness() {
     },
   }
   const bf = botFramework()
-  const teams = createTeamsChat(config.teams!, store, config, sessions, login, undefined, undefined, bf.fetcher)
+  const teams = new TeamsChat(config.teams!, store, config, sessions, { login }, bf.fetcher)
   const app = Fastify()
-  registerTeamsRoutes(app, routeConfig, teams)
+  const surfaces = new AgentChatRegistry()
+  surfaces.register(teams)
+  registerAgentChatRoutes(app, routeConfig, surfaces)
   const post = (body: TeamsActivity, authorization = bf.token()) =>
     app.inject({ method: "POST", url: "/hooks/teams/messages", headers: { authorization }, payload: body })
   // The linked Moyai user is signed in to the gateway.
@@ -255,9 +263,9 @@ test("Teams end to end: a channel mention from an unlinked person gets the link 
   }
 })
 
-test("Teams routes report not configured without a bot registration", async () => {
+test("Teams routes do not exist without a bot registration", async () => {
   const app = Fastify()
-  registerTeamsRoutes(app, config)
+  registerAgentChatRoutes(app, config, new AgentChatRegistry())
   try {
     assert.equal((await app.inject({ method: "POST", url: "/hooks/teams/messages", payload: {} })).statusCode, 404)
   } finally {

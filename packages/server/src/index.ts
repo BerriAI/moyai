@@ -60,8 +60,8 @@ import { SlackTools } from "./slack/access.js"
 import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { AgentChatRegistry } from "./agentchat/registry.js"
-import { registerTeamsRoutes } from "./routes/teams.js"
-import { createTeamsChat } from "./teams/index.js"
+import { registerAgentChatRoutes } from "./routes/agentchat.js"
+import { TeamsChat } from "./teams/index.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
@@ -323,17 +323,19 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       registerSlackFiles(app, tools)
     }
   }
-  // Microsoft Teams runs only with a bot registration and encrypted storage.
-  const teams = config.databaseUrl && config.teams
-    ? createTeamsChat(config.teams, store, config, orchestrator, slackLogin?.senderLogin,
-      accounts && (id => accounts.isActive(id)),
-      (userId, revision, options) => gateway.listModels(userId, revision, "sender", options))
-    : undefined
-  registerTeamsRoutes(app, config, teams)
   // Every chat surface starts and stops through the AgentChat registry.
+  // Webhook surfaces also get the shared /hooks/<id>/messages and linking routes.
   const chats = new AgentChatRegistry()
   if (slack) chats.register(slack)
-  if (teams) chats.register(teams)
+  // Microsoft Teams runs only with a bot registration and encrypted storage.
+  if (config.databaseUrl && config.teams) {
+    chats.register(new TeamsChat(config.teams, store, config, orchestrator, {
+      login: slackLogin?.senderLogin,
+      isActive: accounts && (id => accounts.isActive(id)),
+      listModels: (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
+    }))
+  }
+  registerAgentChatRoutes(app, config, chats)
   app.addHook("onReady", async () => chats.start())
   app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)

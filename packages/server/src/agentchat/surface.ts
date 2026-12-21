@@ -1,0 +1,289 @@
+import { hasVisibleText } from "@moyai/shared"
+import type { AppConfig } from "../config.js"
+import type { Store } from "../db/store.js"
+import { stripTrailingSlashes } from "../gateway/url.js"
+import type { HarnessPolicyConfig } from "../harness-policy.js"
+import {
+  SecretBox, WorkspaceMessages, type SenderLogin, type TurnNotice, type WorkspaceSessions,
+} from "../workspace/messages.js"
+import { workspaceOutput } from "../workspace/output.js"
+import { deliverOnce } from "./delivery.js"
+import type {
+  AgentChatMessage, AgentChatReceipt, AgentChatReply, ChatSurfaceId, ConversationRef, InboundEvent,
+  RawRequest, RawResponse,
+} from "./types.js"
+import type { AgentChatDefinition } from "./definition.js"
+
+export { defineChatSurface, type AgentChatDefinition, type ReplyContext } from "./definition.js"
+
+export type AgentChatConfig = Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel"> & HarnessPolicyConfig
+export type ModelCatalog = (userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean }) =>
+  Promise<readonly { id: string }[]>
+
+export interface AgentChatDeps {
+  login?: SenderLogin
+  isActive?: (directoryId: string) => Promise<boolean>
+  listModels?: ModelCatalog
+}
+
+const typingEveryMs = 3_000
+const typingForMs = 10 * 60_000
+
+const turnNotices: Partial<Record<Exclude<TurnNotice, object>, string>> = {
+  failed: "Moyai hit an error on that request. Open the session in Moyai for details.",
+  interrupted: "That request was stopped.",
+  timeout: "This is taking longer than an hour. I'll keep working; check the session in Moyai for progress.",
+  reply_unavailable: "I finished, but couldn't send my reply here. Open the session in Moyai to read it.",
+}
+
+/**
+ * Base class for every AgentChat surface (Slack, Microsoft Teams, ...).
+ *
+ * The base class runs the chat loop: verify and parse a webhook, link the
+ * sender, start or continue their session, show progress, post the agent's
+ * opening line and final answer, link approvals back to Moyai, and deliver
+ * each message at most once. A surface subclass only translates between its
+ * platform and the neutral types in `types.ts` by filling in the hooks below.
+ * See `agentchat/README.md` for a walkthrough.
+ *
+ * Required hooks: `sendReply`, `isRejected`.
+ * Webhook surfaces also implement `installation`, `verifyRequest` and `parseRequest`;
+ * the shared routes then serve `POST /hooks/<id>/messages` and account linking.
+ * Optional hooks: `editReply`, `showTyping`, `rejectionMessage`, `ack`, `welcome`, `recover`.
+ */
+export abstract class AgentChatSurface {
+  readonly messages: WorkspaceMessages
+  protected readonly box: SecretBox
+  protected readonly abort = new AbortController()
+  protected readonly publicUrl: string
+  private readonly conversations = new Map<string, unknown>()
+  private readonly typing = new Map<string, ReturnType<typeof setInterval>>()
+  private readonly openings = new Set<string>()
+
+  constructor(
+    readonly definition: AgentChatDefinition,
+    protected readonly store: Store,
+    config: AgentChatConfig,
+    sessions: WorkspaceSessions,
+    deps: AgentChatDeps = {},
+  ) {
+    this.box = new SecretBox(config.sessionSecret)
+    this.publicUrl = stripTrailingSlashes(config.publicUrl)
+    this.messages = new WorkspaceMessages({ id: definition.id, name: definition.displayName },
+      store, config, sessions, deps.login, deps.isActive, deps.listModels)
+  }
+
+  get id(): ChatSurfaceId { return this.definition.id }
+  get displayName() { return this.definition.displayName }
+  get capabilities() { return this.definition.capabilities }
+
+  // ---------------------------------------------------------------------------
+  // Hooks a surface fills in
+  // ---------------------------------------------------------------------------
+
+  /** Required. Posts a reply into a conversation and returns its platform message ID. */
+  abstract sendReply(ref: ConversationRef, reply: AgentChatReply): Promise<AgentChatReceipt>
+
+  /**
+   * Required. True when the platform definitely refused a send, so nothing was
+   * posted and a retry is safe. Timeouts and server errors must return false.
+   */
+  abstract isRejected(error: unknown): boolean
+
+  /** Optional. A friendlier message for a rejected send; undefined rethrows the original error. */
+  rejectionMessage?(error: unknown): string | undefined
+
+  /** Optional. Replaces a message the bot posted earlier. */
+  editReply?(receipt: AgentChatReceipt, reply: AgentChatReply): Promise<void>
+
+  /** Optional. Shows a typing indicator; called every few seconds while a turn runs. */
+  showTyping?(ref: ConversationRef): Promise<void>
+
+  /** Webhook surfaces: the one bot registration this surface serves. Used for account linking. */
+  readonly installation?: string
+
+  /** Webhook surfaces: checks the request really came from the platform. */
+  verifyRequest?(request: RawRequest): Promise<boolean>
+
+  /** Webhook surfaces: turns a verified request into neutral events. May remember per-conversation data. */
+  parseRequest?(request: RawRequest): Promise<InboundEvent[]>
+
+  /** Optional. The HTTP answer to the platform once events are queued. */
+  ack(_events: InboundEvent[]): RawResponse {
+    return { status: 200, body: {} }
+  }
+
+  /** Optional. Sent when the bot is added to a direct conversation. */
+  welcome(): string | undefined {
+    return "Hi, I'm Moyai. Send me `link` to connect your Moyai account, then message me to start a task."
+  }
+
+  /** Optional. Resumes work a previous process left unfinished. */
+  async recover(): Promise<void> {}
+
+  start(): void {}
+
+  async close() {
+    this.abort.abort()
+    for (const runId of [...this.typing.keys()]) this.stopTyping(runId)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shared chat loop
+  // ---------------------------------------------------------------------------
+
+  get receivesWebhooks() {
+    return !!(this.installation && this.verifyRequest && this.parseRequest)
+  }
+
+  /** Handles one webhook POST. Turns keep running after the fast acknowledgement. */
+  async receive(request: RawRequest): Promise<RawResponse> {
+    if (!this.verifyRequest || !this.parseRequest) return { status: 404, body: { error: `${this.displayName} does not take webhooks.` } }
+    if (!await this.verifyRequest(request)) return { status: 401, body: { error: "Unauthorized" } }
+    const events = await this.parseRequest(request)
+    for (const event of events) {
+      if (event.type === "message") {
+        void this.handleMessage(event.message).catch(error => {
+          console.warn(`${this.displayName} message handling failed`, {
+            messageId: event.message.id, error: error instanceof Error ? error.message : "unknown",
+          })
+        })
+      } else if (event.type === "install" && event.ref.direct) {
+        const text = this.welcome()
+        if (text) {
+          void this.deliverReply(`${this.id}:welcome:${event.ref.installation}:${event.ref.conversation}`, event.ref, text)
+            .catch(() => {})
+        }
+      }
+    }
+    return this.ack(events)
+  }
+
+  /** Runs one neutral message through the session engine and posts the immediate answer, if any. */
+  protected async handleMessage(message: AgentChatMessage) {
+    const { ref } = message
+    if (!ref.direct && message.intent === "reply" && !message.text) return
+    const ts = (message.receivedAt / 1000).toFixed(6)
+    const result = await this.messages.handle(ref.installation, {
+      source: {
+        kind: this.id, channel: ref.conversation, ts, senderId: message.sender.id,
+        botUserId: message.botName ?? this.displayName,
+        delivery: ref.direct ? "dm" : "thread",
+        ...(ref.thread && { threadTs: ref.thread }),
+        ...(message.intent === "reply" && { intent: "reply" }),
+      },
+      sender: { id: message.sender.id },
+      message: { id: message.id, text: message.text, metadata: { ts } },
+      conversation: { id: ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation },
+      signal: this.abort.signal,
+      followUpOnly: message.intent === "reply",
+      notifyTurn: (runId, notice) => this.notifyTurn(ref, runId, notice),
+    }, ref.direct)
+    if (result) await this.deliverReply(`${this.id}:reply:${ref.installation}:${message.id}`, ref, result)
+  }
+
+  /** Shows a turn's progress and output in the conversation it came from. */
+  protected async notifyTurn(ref: ConversationRef, runId: string, notice: TurnNotice | "started") {
+    if (notice === "started") return this.startTyping(ref, runId)
+    if (typeof notice === "object") {
+      const run = await this.store.getRun(runId)
+      const url = run ? `${this.publicUrl}/sessions/${encodeURIComponent(run.sessionId)}` : this.publicUrl
+      const text = "An action needs the session owner's approval in Moyai."
+      await this.deliverReply(`${this.id}:turn:${runId}:approval:${notice.approvalId}`, ref,
+        { text, card: { kind: "link", url, text, label: "Review in Moyai" } })
+      return
+    }
+    if (notice === "message") return this.postOpening(ref, runId)
+    this.stopTyping(runId)
+    if (notice === "completed") return this.postFinal(ref, runId)
+    const text = turnNotices[notice]
+    if (text) await this.deliverReply(`${this.id}:turn:${runId}:${notice}`, ref, text)
+  }
+
+  private async runOutput(runId: string, streaming: boolean) {
+    const run = await this.store.getRun(runId)
+    if (!run) return
+    const events = (await this.store.listEvents(run.sessionId)).filter(event => event.runId === runId)
+    const first = events.find(event => event.kind === "tool_call" || event.kind === "assistant_segment")
+    const messages = workspaceOutput(events, streaming)
+      .filter(message => typeof message.text === "string" && hasVisibleText(message.text))
+    return { messages, startedWithTool: first?.kind === "tool_call" }
+  }
+
+  // The agent is asked to say what it will do before its first tool call. Post that line live.
+  private async postOpening(ref: ConversationRef, runId: string) {
+    if (this.openings.has(runId)) return
+    const output = await this.runOutput(runId, true)
+    if (!output || output.startedWithTool) return
+    const opening = output.messages[0]
+    if (!opening || opening.final) return
+    this.openings.add(runId)
+    await this.deliverReply(`${this.id}:turn:${runId}:message:${opening.seq}:${opening.index ?? 0}`, ref, opening.text)
+  }
+
+  private async postFinal(ref: ConversationRef, runId: string) {
+    const output = await this.runOutput(runId, false)
+    this.openings.delete(runId)
+    const final = output?.messages.find(message => message.final)
+    if (!final) return
+    await this.deliverReply(`${this.id}:turn:${runId}:message:${final.seq}:${final.index ?? 0}`, ref, final.text)
+  }
+
+  private startTyping(ref: ConversationRef, runId: string) {
+    if (this.capabilities.threadStatus !== "typing" || !this.showTyping || this.typing.has(runId)) return
+    const started = Date.now()
+    const tick = () => {
+      if (this.abort.signal.aborted || Date.now() - started > typingForMs) return this.stopTyping(runId)
+      this.showTyping?.(ref).catch(() => {})
+    }
+    tick()
+    this.typing.set(runId, setInterval(tick, typingEveryMs).unref())
+  }
+
+  private stopTyping(runId: string) {
+    clearInterval(this.typing.get(runId))
+    this.typing.delete(runId)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Helpers for subclasses
+  // ---------------------------------------------------------------------------
+
+  /** Posts at most once per key, using this surface's rule for retryable failures. */
+  protected deliverOnce<R extends object>(key: string, payload: object, send: () => Promise<R>, beforeSend?: () => Promise<void>) {
+    return deliverOnce({
+      name: this.displayName,
+      rejected: error => this.isRejected(error),
+      rejection: error => this.rejectionMessage?.(error),
+    }, this.store, this.box, key, payload, send, beforeSend)
+  }
+
+  /** Sends a reply through `sendReply`, at most once for this key. */
+  protected deliverReply(key: string, ref: ConversationRef, reply: string | AgentChatReply): Promise<AgentChatReceipt> {
+    const value = typeof reply === "string" ? { text: reply } : reply
+    return this.deliverOnce(key, { ref, value }, () => this.sendReply(ref, value))
+  }
+
+  private conversationKey(ref: Pick<ConversationRef, "installation" | "conversation">) {
+    return `${this.id}:conversation:${ref.installation}:${ref.conversation}`
+  }
+
+  /** Stores small encrypted per-conversation data, such as where to send replies, across restarts and replicas. */
+  protected async rememberConversation<T extends object>(ref: ConversationRef, data: T) {
+    const key = this.conversationKey(ref)
+    const same = (value: unknown) => JSON.stringify(value) === JSON.stringify(data)
+    if (same(this.conversations.get(key))) return
+    await this.store.updateGatewayGrant(key, async raw => same(this.box.open<T>(key, raw)) ? raw : this.box.seal(key, data))
+    this.conversations.set(key, data)
+  }
+
+  /** Reads what `rememberConversation` stored. */
+  protected async recallConversation<T extends object>(ref: ConversationRef): Promise<T | undefined> {
+    const key = this.conversationKey(ref)
+    const cached = this.conversations.get(key) as T | undefined
+    if (cached) return cached
+    const stored = this.box.open<T>(key, await this.store.getGatewayGrant(key)) ?? undefined
+    if (stored) this.conversations.set(key, stored)
+    return stored
+  }
+}

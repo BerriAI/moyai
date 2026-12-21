@@ -1,4 +1,7 @@
-import type { AgentChatMessage, ConversationRef, InboundEvent } from "../agentchat/types.js"
+import type { AgentChatCard, AgentChatMessage, AgentChatReply, ConversationRef, InboundEvent } from "../agentchat/types.js"
+
+// Microsoft Teams wire format: Bot Framework activities in, activities and
+// Adaptive Cards out. Pure functions, no I/O.
 
 // The subset of a Bot Framework activity that Moyai reads.
 export interface TeamsActivity {
@@ -16,11 +19,6 @@ export interface TeamsActivity {
   entities?: { type?: string; text?: string; mentioned?: { id?: string } }[]
   attachments?: { contentType?: string; contentUrl?: string; name?: string }[]
   membersAdded?: { id?: string }[]
-}
-
-export interface TeamsInbound {
-  activity: TeamsActivity
-  events: InboundEvent[]
 }
 
 const threadSuffix = ";messageid="
@@ -102,6 +100,62 @@ export function parseActivity(activity: TeamsActivity, installation: string, now
       .filter(file => file.contentType === "application/vnd.microsoft.teams.file.download.info" && file.name)
       .map((file, index) => ({ id: `${activity.id}:${index}`, name: file.name })),
     receivedAt: Number.isFinite(parsed) ? parsed : now,
+    ...(activity.recipient?.name && { botName: activity.recipient.name }),
   }
   return [{ type: "message", message }]
+}
+
+// Only Microsoft's connector hosts may receive the bot token.
+const trustedHosts = [/\.botframework\.com$/, /\.trafficmanager\.net$/, /\.teams\.microsoft\.com$/, /\.botframework\.azure\.us$/]
+
+/** The activity's service URL if it is an HTTPS Microsoft connector host, normalized without a trailing slash. */
+export function trustedServiceUrl(value: string | undefined): string | undefined {
+  if (!value) return
+  try {
+    const url = new URL(value)
+    if (url.protocol !== "https:" || url.username || url.password) return
+    if (!trustedHosts.some(host => host.test(url.hostname))) return
+    return url.origin + url.pathname.replace(/\/+$/, "")
+  } catch {
+    return undefined
+  }
+}
+
+const adaptiveCard = (body: unknown[], actions: unknown[] = []) => ({
+  contentType: "application/vnd.microsoft.card.adaptive",
+  content: {
+    $schema: "http://adaptivecards.io/schemas/adaptive-card.json",
+    type: "AdaptiveCard",
+    version: "1.4",
+    body,
+    ...(actions.length && { actions }),
+  },
+})
+
+const textBlock = (value: string) => ({ type: "TextBlock", text: value, wrap: true })
+
+/** Renders a neutral AgentChat card as a Teams Adaptive Card attachment. */
+export function renderTeamsCard(card: AgentChatCard) {
+  switch (card.kind) {
+    case "signIn":
+    case "link":
+      return adaptiveCard([textBlock(card.text)], [{ type: "Action.OpenUrl", title: card.label, url: card.url }])
+    case "picker":
+      return adaptiveCard([
+        textBlock(card.title),
+        {
+          type: "Input.ChoiceSet", id: "choice", value: card.selected,
+          choices: card.options.map(option => ({ title: option.label, value: option.id })),
+        },
+      ], [{ type: "Action.Submit", title: "Save", data: { action: card.action } }])
+    case "notice":
+      return adaptiveCard([textBlock(card.text)])
+  }
+}
+
+/** A Bot Framework message activity for a reply. Slack-native blocks are ignored. */
+export function teamsActivity(reply: AgentChatReply) {
+  // A card carries its own text; the plain text becomes the notification summary.
+  if (reply.card) return { type: "message", summary: reply.text, attachments: [renderTeamsCard(reply.card)] }
+  return { type: "message", text: reply.text, textFormat: "markdown" }
 }

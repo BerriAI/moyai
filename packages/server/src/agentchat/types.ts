@@ -1,7 +1,8 @@
-// AgentChat is Moyai's chat layer. These types are platform neutral: a chat
-// surface (Slack, Microsoft Teams, ...) translates its own events and layouts
-// to and from them in an adapter, and everything above the adapter is shared.
+// AgentChat is Moyai's chat layer. These types are platform neutral: each chat
+// surface (Slack, Microsoft Teams, ...) translates its own events and layouts to
+// and from them in its AgentChatSurface subclass. See agentchat/README.md.
 
+/** Every surface ID. Adding one here requires a definition in agentchat/surfaces.ts. */
 export const chatSurfaceIds = ["slack", "teams"] as const
 export type ChatSurfaceId = typeof chatSurfaceIds[number]
 
@@ -9,7 +10,7 @@ export function isChatSurfaceId(value: unknown): value is ChatSurfaceId {
   return typeof value === "string" && (chatSurfaceIds as readonly string[]).includes(value)
 }
 
-/** Stable address of a conversation. Only the owning adapter interprets the fields. */
+/** Stable address of a conversation. Only the owning surface interprets the fields. */
 export interface ConversationRef {
   surface: ChatSurfaceId
   /** Slack team ID; Teams `${tenantId}:${botAppId}`. */
@@ -46,9 +47,11 @@ export interface AgentChatMessage {
   intent: "mention" | "reply" | "dm"
   files: AgentChatFile[]
   receivedAt: number
+  /** How the bot was addressed, for the agent's instructions. Defaults to the surface name. */
+  botName?: string
 }
 
-/** Platform-neutral rich content. Each adapter renders it natively (Block Kit, Adaptive Cards). */
+/** Platform-neutral rich content. Each surface renders it natively (Block Kit, Adaptive Cards). */
 export type AgentChatCard =
   | { kind: "signIn"; text: string; url: string; label: string; nonce: string }
   | { kind: "picker"; title: string; action: string; options: { id: string; label: string }[]; selected?: string }
@@ -61,7 +64,7 @@ export interface AgentChatReply {
   card?: AgentChatCard
   /**
    * A layout native to the surface that produced it, such as Slack Block Kit
-   * built by a Slack command. Only that surface's adapter renders it.
+   * built by a Slack command. Only that surface renders it.
    */
   blocks?: readonly unknown[]
 }

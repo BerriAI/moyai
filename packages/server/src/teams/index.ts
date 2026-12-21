@@ -1,21 +1,119 @@
-import type { AgentChatConfig, ModelCatalog } from "../agentchat/host.js"
+import { AgentChatSurface, type AgentChatConfig, type AgentChatDeps } from "../agentchat/surface.js"
+import type { AgentChatReceipt, AgentChatReply, ConversationRef, InboundEvent, RawRequest } from "../agentchat/types.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { SecretBox, type SenderLogin, type WorkspaceSessions } from "../workspace/messages.js"
-import { TeamsAdapter } from "./adapter.js"
+import type { WorkspaceSessions } from "../workspace/messages.js"
+import {
+  activityTenant, connectorConversation, parseActivity, readActivity, teamsActivity, trustedServiceUrl,
+} from "./activity.js"
 import { TeamsTokenClient, TeamsTokenVerifier } from "./auth.js"
-import { TeamsChat } from "./chat.js"
-import { TeamsConnector } from "./connector.js"
-import { TeamsReferences } from "./references.js"
+import { teamsDefinition } from "./definition.js"
 
-/** Wires a Teams bot registration into an AgentChat host. */
-export function createTeamsChat(
-  teams: NonNullable<AppConfig["teams"]>, store: Store, config: AgentChatConfig, sessions: WorkspaceSessions,
-  login?: SenderLogin, isActive?: (directoryId: string) => Promise<boolean>, listModels?: ModelCatalog,
-  fetcher: typeof fetch = fetch,
-) {
-  const references = new TeamsReferences(store, new SecretBox(config.sessionSecret))
-  const connector = new TeamsConnector(new TeamsTokenClient(teams, { fetch: fetcher }), fetcher)
-  const adapter = new TeamsAdapter(teams.appId, new TeamsTokenVerifier(teams.appId, { fetch: fetcher }), connector, references, teams.allowedTenants)
-  return new TeamsChat(adapter, references, store, config, sessions, login, isActive, listModels)
+/** A Bot Connector response. `status` decides whether a failed send is safe to retry. */
+export class TeamsApiError extends Error {
+  constructor(readonly status: number, action: string) {
+    super(`Microsoft Teams returned ${status} while trying to ${action}.`)
+  }
+}
+
+/** Per conversation: the regional connector URL that delivered its last activity. */
+type TeamsConversation = { serviceUrl: string }
+
+/**
+ * Microsoft Teams on AgentChat, through the Bot Framework connector.
+ *
+ * Inbound: Bot Framework activities, authenticated by their JWT (auth.ts) and
+ * parsed into neutral messages (activity.ts). Outbound: Connector REST calls.
+ * Everything else (linking, sessions, typing, replies, approvals) is the
+ * shared AgentChat loop.
+ */
+export class TeamsChat extends AgentChatSurface {
+  /** One Azure Bot registration is one installation: its app ID. */
+  readonly installation: string
+  private readonly verifier: Pick<TeamsTokenVerifier, "verify">
+  private readonly tokens: Pick<TeamsTokenClient, "token">
+  private readonly allowedTenants: readonly string[]
+
+  constructor(
+    teams: NonNullable<AppConfig["teams"]>, store: Store, config: AgentChatConfig, sessions: WorkspaceSessions,
+    deps: AgentChatDeps = {}, private readonly fetcher: typeof fetch = fetch,
+  ) {
+    super(teamsDefinition, store, config, sessions, deps)
+    this.installation = teams.appId
+    this.allowedTenants = teams.allowedTenants
+    this.verifier = new TeamsTokenVerifier(teams.appId, { fetch: fetcher })
+    this.tokens = new TeamsTokenClient(teams, { fetch: fetcher })
+  }
+
+  // Inbound ------------------------------------------------------------------
+
+  async verifyRequest(request: RawRequest) {
+    const activity = readActivity(request.body)
+    if (!activity) return false
+    const header = request.headers.authorization
+    return this.verifier.verify(Array.isArray(header) ? header[0] : header, activity)
+  }
+
+  /** Activities from tenants outside `allowedTenants` are ignored. */
+  async parseRequest(request: RawRequest): Promise<InboundEvent[]> {
+    const activity = readActivity(request.body)
+    if (!activity) return [{ type: "ignored", reason: "invalid_body" }]
+    const tenant = activityTenant(activity)
+    if (this.allowedTenants.length && (!tenant || !this.allowedTenants.includes(tenant))) {
+      return [{ type: "ignored", reason: "tenant_not_allowed" }]
+    }
+    const events = parseActivity(activity, this.installation)
+    // Replies must go to the regional URL that delivered the conversation, even after a restart.
+    const serviceUrl = trustedServiceUrl(activity.serviceUrl)
+    for (const event of events) {
+      if (serviceUrl && event.type !== "ignored") {
+        await this.rememberConversation<TeamsConversation>(event.type === "message" ? event.message.ref : event.ref, { serviceUrl })
+      }
+    }
+    return events
+  }
+
+  // Outbound -----------------------------------------------------------------
+
+  async sendReply(ref: ConversationRef, reply: AgentChatReply): Promise<AgentChatReceipt> {
+    const response = await this.connector(ref, "POST", teamsActivity(reply), "send a message")
+    const body = await response.json().catch(() => ({})) as { id?: unknown }
+    return { ref, ...(typeof body.id === "string" && { messageId: body.id }) }
+  }
+
+  override async editReply(receipt: AgentChatReceipt, reply: AgentChatReply) {
+    if (!receipt.messageId) return
+    await this.connector(receipt.ref, "PUT", teamsActivity(reply), "update a message", receipt.messageId)
+  }
+
+  override async showTyping(ref: ConversationRef) {
+    await this.connector(ref, "POST", { type: "typing" }, "show typing")
+  }
+
+  /** A 4xx (including 429) means the connector refused the activity. Timeouts, network errors and 5xx might have posted. */
+  isRejected(error: unknown) {
+    return error instanceof TeamsApiError && error.status >= 400 && error.status < 500 && error.status !== 408
+  }
+
+  override rejectionMessage(error: unknown) {
+    return error instanceof TeamsApiError && error.status !== 429
+      ? "Microsoft Teams rejected the message. Check that the bot is still in this conversation."
+      : undefined
+  }
+
+  /** One Bot Connector REST call into the conversation's reply chain. The bot token only goes to Microsoft hosts. */
+  private async connector(ref: ConversationRef, method: string, body: object, action: string, activityId?: string) {
+    const base = trustedServiceUrl((await this.recallConversation<TeamsConversation>(ref))?.serviceUrl)
+    if (!base) throw new TeamsApiError(404, action)
+    const conversation = encodeURIComponent(connectorConversation(ref))
+    const path = `/v3/conversations/${conversation}/activities${activityId ? `/${encodeURIComponent(activityId)}` : ""}`
+    const response = await this.fetcher(base + path, {
+      method,
+      headers: { authorization: `Bearer ${await this.tokens.token()}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!response.ok) throw new TeamsApiError(response.status, action)
+    return response
+  }
 }
