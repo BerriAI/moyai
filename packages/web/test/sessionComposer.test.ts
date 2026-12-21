@@ -43,10 +43,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
   const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
   const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
-  const { notifyManager, timeoutManager } = await import("@tanstack/react-query")
+  const { timeoutManager } = await import("@tanstack/react-query")
   timeoutManager.setTimeoutProvider(queryTimers)
-  // Query results land in a microtask, where React's act waits for them like any other fetch.
-  notifyManager.setScheduler(queueMicrotask)
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
   const { createRoot } = await import("react-dom/client")
   const container = document.querySelector("#root")!
@@ -606,7 +604,7 @@ test("the visible Weekly account brief starter fills a new bot schedule", async 
   assert.match(modal.querySelector("textarea")?.value ?? "", /upcoming customer conversations/)
 })
 
-test("bot schedules show each write at once, keep an older list response out, show only the latest failure and start empty for the next sign-in", async t => {
+test("bot schedules show each write at once, keep an older or abandoned list response out, show only the latest failure and start empty for the next sign-in", async t => {
   const { bot, chat } = botChat()
   type Stored = ReturnType<typeof AutomationSchema.parse>
   const created = { id: "brief", ownerId: bot.ownerId, createdAt: bot.createdAt, updatedAt: bot.updatedAt }
@@ -672,6 +670,11 @@ test("bot schedules show each write at once, keep an older list response out, sh
   list = hold
   await click("General")
   await click("Automations")
+  const leftVisit = deliverOld
+  await click("General")
+  await click("Automations")
+  await deliverOldList([], leftVisit)
+  assert.match(row(), /Weekly account brief/)
   list = current
   const removed = saved
   await click("Remove")
@@ -681,26 +684,29 @@ test("bot schedules show each write at once, keep an older list response out, sh
   assert.equal(row(), "")
 })
 
-test("the bot Slack tab asks for the full status on each visit and only checks on a running app update until it finishes", async t => {
+test("the bot Slack tab asks for its own full status on each visit and only checks on a running app update until it finishes", async t => {
   const { bot, chat } = botChat()
   const fetches: string[] = []
   t.mock.timers.enable({ apis: ["setInterval"] })
   t.mock.method(globalThis, "fetch", async (path: string) => {
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (!path.includes("/slack")) return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
-    if (fetches.push(path) === 4) return Response.json({ error: "Check failed" }, { status: 500 })
-    return Response.json({ available: true, linked: true, authorized: true, name: "Scout", migrating: fetches.length < 5 })
+    if (fetches.push(path) === 2) return new Promise<Response>(() => {})
+    if (fetches.length === 5) return Response.json({ error: "Check failed" }, { status: 500 })
+    return Response.json({ available: true, linked: true, authorized: true, name: "Scout", migrating: fetches.length < 6 })
   })
   const { render } = await sessionView(t, "/sessions/alex?bot_slack=connected")
   await render(false, chat(bot.ownerId))
-  await clickButton(document.body, "General")
-  await clickButton(document.body, "Slack")
-  for (const _check of [3, 4]) await act(async () => t.mock.timers.tick(1000))
+  for (const _visit of [2, 3]) {
+    await clickButton(document.body, "General")
+    await clickButton(document.body, "Slack")
+  }
+  for (const _check of [4, 5]) await act(async () => t.mock.timers.tick(1000))
   assert.match(document.body.textContent!, /Updating…/)
   assert.doesNotMatch(document.body.textContent!, /Check failed/)
-  await act(async () => t.mock.timers.tick(1000))
+  for (const _check of [6, "none"]) await act(async () => t.mock.timers.tick(1000))
   assert.doesNotMatch(document.body.textContent!, /Updating…/)
-  assert.deepEqual(fetches.map(path => path.endsWith("?checkOnly=true")), [false, false, true, true, true])
+  assert.deepEqual(fetches.map(path => path.endsWith("?checkOnly=true")), [false, false, false, true, true, true])
 })
 
 test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {

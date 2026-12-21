@@ -76,7 +76,7 @@ export function BotSchedules({
   const setFilter = onFilterChange ?? setLocalFilter
   const clearFilters = onClearFilters ?? (() => { setLocalSearch(""); setLocalFilter("all") })
   const queryClient = useQueryClient()
-  const automations = useQuery({ queryKey: automationsKey, queryFn: () => api.listAutomations() })
+  const automations = useQuery({ queryKey: automationsKey, queryFn: ({ signal }) => api.listAutomations(signal) })
   const [bots, setBots] = React.useState<Bot[]>([])
   const [notice, setNotice] = React.useState("")
   const [open, setOpen] = React.useState(false)
@@ -222,7 +222,7 @@ export function BotSchedules({
     <div className="panel-content">
       {scopedBot ? <div className="bot-work-heading"><h2>Schedules</h2><Button size="sm" disabled={!scopedBot.enabled} onClick={() => openEditor()}><Plus />New schedule</Button></div>
         : <PanelHeader title="Automations"><Button onClick={() => openEditor()}><Plus />New automation</Button></PanelHeader>}
-      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => { rowAction.reset(); void automations.refetch() }}>Refresh</Button></ErrorNotice>}
+      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => { if (rowAction.isError) rowAction.reset(); void automations.refetch() }}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
       {items.length > 0 && <div className="management-toolbar">
         <SearchField value={search} onChange={setSearch} placeholder="Search automations" />
