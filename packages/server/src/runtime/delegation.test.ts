@@ -147,17 +147,18 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       if (scenario === "child-release") {
         parentTurn.finish({ type: "complete", text: "Initial response." })
         await finished(origin.id)
-        config.blueprintIdleTimeouts = { "portable-default": 0 }
-        childTurn.finish({ type: "complete", text: "Found a missing assertion." })
-        await finished(first.run.id)
-        const continuation = await eventually(async () => (await store.listRuns(parent.id)).find(run => run.id !== origin.id))
+        config.releaseTaskSandboxesAfterTurn = true
+        let continuation
         try {
+          childTurn.finish({ type: "complete", text: "Found a missing assertion." })
+          await finished(first.run.id)
+          continuation = await eventually(async () => (await store.listRuns(parent.id)).find(run => run.id !== origin.id))
           const finishCheckpoint = await eventually(async () => checkpoint)
           finishCheckpoint()
           await eventually(async () => (await store.listEvents(first.session.id)).find(event => event.kind === "sandbox_released"))
           assert.equal((await store.getSession(first.session.id))?.status, "paused")
         } finally {
-          delete config.blueprintIdleTimeouts
+          config.releaseTaskSandboxesAfterTurn = false
           checkpoint = undefined
         }
         const followup = await submit(continuation)

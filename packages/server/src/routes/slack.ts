@@ -6,8 +6,9 @@ import type { Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { serveAttachment } from "../slack/files.js"
+import { slackInteractionBodyLimit } from "../slack/profiles.js"
 import { slackDecision, type SlackEventTelemetry } from "../slack/telemetry.js"
-import { managerCallback, slackEventsPath, SlackSyncRequest } from "@moyai/shared"
+import { BotSlackAccess, BotSlackDirectory, BotSlackSetup, managerCallback, slackEventsPath, SlackSyncRequest } from "@moyai/shared"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
 import { captureWebhookBodies, isRecord, slackSignatureVerifier } from "./integrations.js"
@@ -61,7 +62,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
     hooks.post(events, { bodyLimit: 131_072 }, receive)
     hooks.post("/hooks/slack/bots/:id", { bodyLimit: 131_072 }, receive)
     // Actions echo the entire picker, including all dropdown options.
-    hooks.post(interactive, { bodyLimit: 1_048_576 }, receive)
+    hooks.post(interactive, { bodyLimit: slackInteractionBodyLimit }, receive)
 
     async function receive(request: FastifyRequest<{ Params: { id?: string }; Querystring: { bot?: unknown } }>, reply: FastifyReply) {
       const isInteraction = request.routeOptions.url === interactive
@@ -80,9 +81,8 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         }
         const verify = slackSignatureVerifier(request, rawBodies.get(request))
         const settings = verify ? await slack.current() : null
-        const secret = id
-          ? settings && (await slack.managed.get(settings.installation, id))?.signingSecret
-          : settings?.signingSecret ?? config.slackApp?.signingSecret
+        const managed = id && settings ? await slack.managed.get(settings.installation, id) : undefined
+        const secret = id ? managed?.signingSecret : settings?.signingSecret ?? config.slackApp?.signingSecret
         if (!secret || !verify?.(secret)) {
           if (!isInteraction) slackDecision(telemetry, "rejected", "invalid_signature")
           return reply.code(401).send({ error: "Invalid Slack signature." })
@@ -143,7 +143,7 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         } else if (body.type !== "event_callback") {
           slackDecision(telemetry, "filtered", "unsupported_event_type")
         } else {
-          if (!id) await slack.observeEvent(body, settings, telemetry)
+          if (!id || managed?.appId === body.api_app_id) await slack.observeEvent(body, settings, telemetry, id)
           await slack.handleEvent(body, settings, id, telemetry)
         }
         return { ok: true }
@@ -186,26 +186,50 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
       return slack.sessionSync(getRequestUser(request, config)!, request.params.id, parsed.data)
     })
     const managerCookie = "moyai_bot_slack_state"
-    routes.get<{ Params: { id: string }; Querystring: { checkOnly?: string } }>("/api/bots/:id/slack", async request => {
+    const botSlack = "/api/bots/:id/slack"
+    routes.get<{ Params: { id: string }; Querystring: { checkOnly?: string } }>(botSlack, async (request, reply) => {
+      reply.header("cache-control", "no-store")
       const user = getRequestUser(request, config)!
       if (slack) return slack.managed.status(user, request.params.id, request.query.checkOnly === "true")
       if ((await store?.getBot(request.params.id))?.ownerId !== user.id) throw new WorkspaceError("Bot unavailable.", 404)
       return { available: false }
     })
-    routes.post<{ Params: { id: string } }>("/api/bots/:id/slack", async (request, reply) => {
+    routes.post<{ Params: { id: string } }>(botSlack, async (request, reply) => {
       if (!slack) {
         if ((await store?.getBot(request.params.id))?.ownerId !== getRequestUser(request, config)!.id) {
           throw new WorkspaceError("Bot unavailable.", 404)
         }
         throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
       }
-      const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(request.body)
-      const result = await slack.managed.start(getRequestUser(request, config)!, request.params.id, sessionId)
+      const input = BotSlackSetup.safeParse(request.body)
+      if (!input.success) throw new WorkspaceError("Choose a valid bot and a Slack name of up to 35 characters.")
+      const { sessionId, action, name } = input.data
+      const result = await slack.managed.start(getRequestUser(request, config)!, request.params.id, sessionId, action, name)
       if (!("url" in result) || !result.cookie) return result
       reply.setCookie(managerCookie, result.cookie, {
         httpOnly: true, sameSite: "lax", secure: secureCookie, path: managerCallback, maxAge: 600,
       })
       return { url: result.url }
+    })
+    routes.get<{ Params: { id: string } }>(`${botSlack}/choices`, async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      if (!slack) throw new WorkspaceError("Connect Slack first.", 409)
+      const query = z.object({ kind: BotSlackDirectory }).safeParse(request.query)
+      if (!query.success) throw new WorkspaceError("Choose channels or members.")
+      return slack.managed.choices(getRequestUser(request, config)!, request.params.id, query.data.kind)
+    })
+    routes.patch<{ Params: { id: string } }>(botSlack, async request => {
+      if (!slack) throw new WorkspaceError("Connect Slack first.", 409)
+      const access = BotSlackAccess.safeParse(request.body)
+      if (!access.success) throw new WorkspaceError("Choose up to 200 channels and 200 workspace members.")
+      return slack.managed.saveAccess(getRequestUser(request, config)!, request.params.id, access.data)
+    })
+    routes.post<{ Params: { id: string } }>(`${botSlack}/channels`, async request => {
+      if (!slack) throw new WorkspaceError("Connect Slack first.", 409)
+      const input = z.object({ channel: BotSlackAccess.shape.allowedChannels.element }).strict().safeParse(request.body)
+      if (!input.success) throw new WorkspaceError("Choose a public Slack channel.")
+      await slack.managed.join(getRequestUser(request, config)!, request.params.id, input.data.channel)
+      return { ok: true }
     })
     routes.get(managerCallback, async (request, reply) => {
       reply.clearCookie(managerCookie, { path: managerCallback })
