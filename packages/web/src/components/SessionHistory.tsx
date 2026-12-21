@@ -13,6 +13,16 @@ function displayTitle(title: string, slack: boolean, preview: string) {
   return clean.trim() || preview || title
 }
 
+export const goalStateLabel = { active: "Working", verifying: "Verifying", paused: "Paused", blocked: "Needs attention" } as const
+
+/** Sessions still working toward a goal, surfaced like a task list above the history. */
+export function goalSessions(sessions: Session[]) {
+  return sessions
+    .filter((session): session is Session & { goal: NonNullable<Session["goal"]> } =>
+      Boolean(session.goal && session.goal.state in goalStateLabel))
+    .sort((a, b) => b.goal.updatedAt.localeCompare(a.goal.updatedAt))
+}
+
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
   return sessions.map(session => {
     const message = session.lastUserMessage
@@ -158,6 +168,31 @@ export function SessionHistory({ rows, folders = [], flat, ...actions }: Actions
   </>
 }
 
+/** Small families stay expanded; larger ones start collapsed unless the open session is inside. */
+const AUTO_OPEN_CHILDREN = 3
+/** Long child lists render in pages so hundreds of children don't flood the sidebar. */
+const CHILD_PAGE = 20
+
+function ChildGroup({ parent, rows, ...rowProps }: Actions & { parent: Row; rows: Row[] }) {
+  const active = rows.some(row => row.session.id === rowProps.selected)
+  const [open, setOpen] = React.useState(active || rows.length <= AUTO_OPEN_CHILDREN)
+  const [limit, setLimit] = React.useState(CHILD_PAGE)
+  React.useEffect(() => { if (active) setOpen(true) }, [active, rowProps.selected])
+  const activeIndex = rows.findIndex(row => row.session.id === rowProps.selected)
+  const shown = rows.slice(0, Math.max(limit, activeIndex + 1))
+  const label = `${rows.length} child session${rows.length === 1 ? "" : "s"}`
+  return <div className="session-children" role="group" aria-label={`Child sessions of ${parent.session.title}`}>
+    <button className="session-children-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+      {open ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}{label}
+    </button>
+    {open && shown.map(childRow => <SessionRow key={childRow.session.id} row={childRow} child {...rowProps} />)}
+    {open && shown.length < rows.length &&
+      <button className="session-children-toggle" onClick={() => setLimit(shown.length + CHILD_PAGE)}>
+        Show {Math.min(CHILD_PAGE, rows.length - shown.length)} more of {rows.length - shown.length}
+      </button>}
+  </div>
+}
+
 function DayGroups({ rows, flat, ...rowProps }: Actions & { rows: Row[]; flat?: boolean }) {
   const today = new Date()
   const yesterday = new Date(today)
@@ -201,9 +236,7 @@ function DayGroups({ rows, flat, ...rowProps }: Actions & { rows: Row[]; flat?: 
         const nested = descendants(row.session.id, new Set())
         return <React.Fragment key={row.session.id}>
           <SessionRow row={row} child={flat && Boolean(row.session.parentSessionId)} {...rowProps} />
-          {nested.length > 0 && <div className="session-children" role="group" aria-label={`Child sessions of ${row.session.title}`}>
-            {nested.map(childRow => <SessionRow key={childRow.session.id} row={childRow} child {...rowProps} />)}
-          </div>}
+          {nested.length > 0 && <ChildGroup parent={row} rows={nested} {...rowProps} />}
         </React.Fragment>
       })}
     </details>

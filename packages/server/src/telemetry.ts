@@ -1,5 +1,5 @@
 import type { IncomingHttpHeaders } from "node:http"
-import type { FastifyInstance, FastifyRequest } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import {
   context,
   defaultTextMapGetter,
@@ -134,10 +134,18 @@ export const moyaiMetrics = {
   warmPoolMisses: meter.createCounter("moyai.sandbox.warm_pool_misses", {
     description: "Number of sandbox allocations that missed warm pool",
   }),
-  timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
-    description: "Latency from run start to first streamed token",
-    unit: "ms",
-  }),
+  get timeToFirstOutputMs() {
+    return metrics.getMeter("moyai-server", "2.0.0").createHistogram("moyai.run.time_to_first_output_ms", {
+      description: "Latency from run start to first streamed token",
+      unit: "ms",
+    })
+  },
+  get resumedTimeToFirstOutputMs() {
+    return metrics.getMeter("moyai-server", "2.0.0").createHistogram("moyai.run.resumed_time_to_first_output_ms", {
+      description: "Latency from run recovery to first streamed delta on a reattached runner stream",
+      unit: "ms",
+    })
+  },
   checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
     description: "Duration of workspace + harness state checkpointing",
     unit: "ms",
@@ -196,6 +204,12 @@ export interface HttpTelemetryOptions {
   resolveFallbackTraceparent?: (request: FastifyRequest) => string | undefined
 }
 
+const httpErrorDetails = new WeakMap<FastifyReply, string>()
+
+export function setHttpErrorDetail(reply: FastifyReply, detail: string): void {
+  httpErrorDetails.set(reply, detail)
+}
+
 export function registerHttpTelemetry(
   app: FastifyInstance,
   options: HttpTelemetryOptions = {},
@@ -252,8 +266,10 @@ export function registerHttpTelemetry(
     if (span) {
       spans.delete(request)
       span.setAttribute("http.response.status_code", reply.statusCode)
+      const detail = httpErrorDetails.get(reply)
+      if (detail) span.setAttribute("moyai.gateway.error_detail", detail)
       if (reply.statusCode >= 500) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${reply.statusCode}` })
+        span.setStatus({ code: SpanStatusCode.ERROR, message: detail ? `HTTP ${reply.statusCode}: ${detail}` : `HTTP ${reply.statusCode}` })
       } else {
         span.setStatus({ code: SpanStatusCode.OK })
       }

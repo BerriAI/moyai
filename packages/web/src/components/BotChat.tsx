@@ -1,18 +1,20 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { CheckCircle2, ClipboardList, Plus, Settings } from "lucide-react"
+import { CalendarClock, CheckCircle2, ClipboardList, Plus, Settings, Slack, Wrench } from "lucide-react"
 import type { Bot, BotActivity, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
 import { BotSchedules } from "./BotSchedules"
 import { BotTools } from "./BotTools"
-import { BotEditor, BotSlack, BotTaskDialog } from "./BotsPanel"
+import { BotEditor, BotTaskDialog } from "./BotsPanel"
+import { BotSlack } from "./BotSlack"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 
 type BotView = "work" | "needs-you" | "settings"
 const workPageSize = 30
 const settingsTabs = ["General", "Tools", "Slack", "Automations"] as const
+const settingsIcons = { General: Settings, Tools: Wrench, Slack, Automations: CalendarClock }
 const visibilityLabels = { private: "Private", team: "My team", organization: "Everyone in this workspace" } as const
 function returningFromSlack(search: string) {
   const query = new URLSearchParams(search)
@@ -27,13 +29,18 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
   const [error, setError] = React.useState("")
   const [botError, setBotError] = React.useState("")
   const [loadingMore, setLoadingMore] = React.useState(false)
-  const [view, setView] = React.useState<BotView | null>(() => botId && returningFromSlack(search) ? "settings" : null)
+  const [view, setView] = React.useState<BotView | null>(null)
   const interacted = React.useRef(false)
   const request = React.useRef(0)
+  const botRequest = React.useRef(0)
   const workPages = React.useRef(1)
   const previousWorkCount = React.useRef<number>(undefined)
   const loadedWorkCount = React.useRef(0)
-  const select = (next: BotView | null) => { interacted.current = true; setView(next) }
+  React.useEffect(() => {
+    if (!botId || !returningFromSlack(search)) return
+    interacted.current = true
+    setView("settings")
+  }, [botId, search])
   const refresh = React.useCallback(async (loadMore = false) => {
     if (!botId) return
     if (loadMore) workPages.current++
@@ -67,16 +74,35 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
   }, [botId])
   const loadBot = React.useCallback(async () => {
     if (!botId) return
+    const id = ++botRequest.current
     try {
       const result = await api.listBots()
+      if (botRequest.current !== id) return
       const found = result.bots.find(item => item.id === botId)
       if (!found) throw new Error("Bot not found.")
       setBot(found)
       setCanShareWithTeam(result.canShareWithTeam === true)
       setBotError("")
-    } catch (cause) { setBot(undefined); setBotError(errorMessage(cause)) }
+    } catch (cause) {
+      if (botRequest.current === id) {
+        setBot(undefined)
+        setBotError(errorMessage(cause))
+      }
+    }
   }, [botId])
-  React.useEffect(() => { void loadBot() }, [loadBot])
+  const select = (next: BotView | null) => {
+    interacted.current = true
+    if (next === "settings") {
+      setBot(undefined)
+      setBotError("")
+      void loadBot()
+    }
+    setView(next)
+  }
+  React.useEffect(() => {
+    void loadBot()
+    return () => { botRequest.current++ }
+  }, [loadBot])
   React.useEffect(() => {
     if (!botId) return
     void refresh()
@@ -180,9 +206,11 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
         {activeTab === "Tools" && <Button disabled={busy || toolDraft === undefined}
           onClick={() => void update({ mcpAccess: toolDraft })}>{busy ? "Saving…" : "Save tools"}</Button>}
       </>}>
-      {owner && <div className="management-filters" role="group" aria-label="Bot settings">
-        {settingsTabs.filter(label => label !== "Tools" || model.toolsEnabled).map(label =>
-          <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}>{label}</button>)}
+      {owner && <div className="management-filters bot-settings-tabs" role="group" aria-label="Bot settings">
+        {settingsTabs.filter(label => label !== "Tools" || model.toolsEnabled).map(label => {
+          const Icon = settingsIcons[label]
+          return <button key={label} aria-pressed={tab === label} onClick={() => setTab(label)}><Icon size={16} />{label}</button>
+        })}
       </div>}
       {!bot ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void model.loadBot()}>Retry</Button></ErrorNotice>
         : <p className="management-muted" role="status">Loading settings…</p>
@@ -210,7 +238,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
         </div> : activeTab === "Tools" ? <div className="bot-general">
           <BotTools value={toolDraft ?? bot.mcpAccess ?? "all"} onChange={setToolDraft} disabled={busy} />
           {error && <ErrorNotice>{error}</ErrorNotice>}
-        </div> : activeTab === "Slack" ? <BotSlack bot={bot} sessionId={session.id} owner={owner} />
+        </div> : activeTab === "Slack" ? <BotSlack key={bot.id} bot={bot} sessionId={session.id} />
         : <BotSchedules scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
     </ManagementDialog>
     {edit && bot && <BotEditor open bot={bot} onClose={() => setEdit(false)} onSaved={saved} />}

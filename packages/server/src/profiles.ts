@@ -1,4 +1,4 @@
-import { profileLimit, type SessionProfile, type SessionProfiles } from "@moyai/shared"
+import type { SessionProfile, SessionProfiles } from "@moyai/shared"
 import type { Store } from "./db/store.js"
 import type { SecretBox } from "./workspace/messages.js"
 
@@ -22,9 +22,6 @@ export class ProfileStore {
 
   async save(userId: string, name: string, profile: SessionProfile) {
     return this.update(userId, profiles => {
-      if (!Object.hasOwn(profiles, name) && Object.keys(profiles).length >= profileLimit) {
-        return { result: undefined, changed: false }
-      }
       profiles[name] = profile
       return { result: profiles, changed: true }
     })

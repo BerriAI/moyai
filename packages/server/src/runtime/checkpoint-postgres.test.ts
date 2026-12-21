@@ -325,11 +325,13 @@ describe("PostgreSQL checkpoint relay", { skip: !databaseUrl }, () => {
     const { track, rows } = await connect(t)
     const megabyte = 1024 * 1024
     const bytes = 65 * megabyte
-    const config = loadConfig({
-      DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false", MOYAI_PUBLIC_URL: baseUrl,
-      MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: randomBytes(32).toString("hex"),
-      MOYAI_CHECKPOINT_MAX_BYTES: String(bytes),
-    })
+    const config = {
+      ...loadConfig({
+        DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "false", MOYAI_PUBLIC_URL: baseUrl,
+        MOYAI_AUTH_MODE: "proxy", MOYAI_AUTH_PROXY_SECRET: randomBytes(32).toString("hex"),
+      }),
+      checkpointMaxBytes: bytes,
+    }
     const server = await createServer({ config })
     t.after(() => server.close())
     const origin = await server.app.listen({ host: "127.0.0.1", port: 0 })

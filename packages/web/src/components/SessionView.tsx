@@ -2,21 +2,25 @@ import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, LoaderCircle, Route, Slack, Square, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
-import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Mention, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ArtifactViewer } from "./Artifacts"
 import { ComputerPanel } from "./ComputerPanel"
 import { WorkspacePanel } from "./WorkspacePanel"
-import { SessionDetails, SessionToggles } from "./SessionDetails"
+import { SessionDetails, sessionDetailRows, SessionToggles } from "./SessionDetails"
+import { ArtifactPanel } from "./ArtifactPanel"
+import { tabFromHash, tabKey, type ArtifactTab } from "./artifactTabs"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 import type { MessageFiles } from "../v2-api"
 import { useComposerUploads } from "./ComposerUploads"
 import { Transcript } from "./Transcript"
 import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
+import { EffortSelect } from "./EffortSelect"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
+import { SessionGoal } from "./SessionGoal"
 import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
 import type { PromptEditor } from "./PromptInput"
@@ -48,7 +52,8 @@ interface SessionViewProps {
   selectedHarness: string
   selectedModel: string
   profiles?: SessionProfiles
-  onApplyProfile?: (profile: SessionProfile) => Promise<void>
+  appliedProfileName?: string
+  onApplyProfile?: (name: string, profile: SessionProfile) => Promise<void>
   homeFolders?: SessionFolder[]
   homeFolderId?: string | null
   onChangeHomeFolder?: (id: string | null) => void
@@ -72,6 +77,8 @@ interface SessionViewProps {
   onManageRepositories: () => void
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void | Promise<void>
+  selectedEffort?: ReasoningEffort | null
+  onChangeEffort?: (effort: ReasoningEffort | null) => void | Promise<void>
   onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
   hasRuns: boolean
   onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
@@ -79,6 +86,7 @@ interface SessionViewProps {
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
   onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
+  onGoalChange?: (goal: Session["goal"]) => void
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
 
@@ -94,6 +102,7 @@ export function SessionView({
   selectedHarness,
   selectedModel,
   profiles,
+  appliedProfileName = "",
   onApplyProfile,
   homeFolders = [],
   homeFolderId,
@@ -115,6 +124,8 @@ export function SessionView({
   onManageRepositories,
   onChangeHarness,
   onChangeModel,
+  selectedEffort = null,
+  onChangeEffort,
   onSubmitPrompt,
   hasRuns,
   onStartBacklog,
@@ -122,6 +133,7 @@ export function SessionView({
   onCheckpoint,
   onSwitchHarness,
   onDecideApproval,
+  onGoalChange,
   onSendNow,
 }: SessionViewProps) {
   const botChat = useBotChatView(session?.isBotChat ? session.botId ?? undefined : undefined,
@@ -138,8 +150,13 @@ export function SessionView({
   const latestEvent = latest?.[1]
   // SessionView is keyed by session. Only a new publish should open over chat.
   const lastArtifactEvent = React.useRef(latestEvent)
-  const [mediaOpen, setMediaOpen] = React.useState(false)
-  const [filesOpen, setFilesOpen] = React.useState(false)
+  const [panel, setPanel] = React.useState<"files" | "media" | null>(null)
+  const [panelExpanded, setPanelExpanded] = React.useState(false)
+  const [tabs, setTabs] = React.useState<ArtifactTab[]>([])
+  const rows = session && sessionDetailRows(session, sessions, computer, timeline.files)
+  const canShowFiles = Boolean(rows?.workspaceReady || rows?.changes || tabs.length)
+  const filesOpen = !computer.open && panel === "files" && canShowFiles
+  const mediaOpen = !computer.open && panel === "media"
   React.useEffect(() => {
     const changed = lastArtifactEvent.current !== latestEvent
     lastArtifactEvent.current = latestEvent
@@ -149,11 +166,31 @@ export function SessionView({
     }
     if (changed) setArtifact(latest[0])
   }, [session?.id, latestEvent, computer.open, filesOpen, mediaOpen, botChat.view])
-  const [filesExpanded, setFilesExpanded] = React.useState(false)
-  const [mediaExpanded, setMediaExpanded] = React.useState(false)
-  const [detailsOpen, setDetailsOpen] = React.useState(() => window.matchMedia?.("(min-width: 1180px)").matches ?? true)
+  const [activeTab, setActiveTab] = React.useState<string>()
+  const [chatWidth, setChatWidth] = React.useState(38)
+  const panelOpener = React.useRef<HTMLElement>(null)
+  const workspaceButton = React.useRef<HTMLButtonElement>(null)
+  const openFileList = React.useRef(false)
+  const publishedTabs = React.useMemo(() => timeline.items.flatMap((item): ArtifactTab[] =>
+    item.kind === "artifact" ? [{ kind: "artifact", ...item.artifact }]
+      : item.kind === "preview" ? [{ kind: "preview", ...item.preview }] : []), [timeline.items])
+  const active = tabs.find(tab => tabKey(tab) === activeTab)
+  const latestPublications = React.useMemo(() => new Map(publishedTabs.map(tab => [tabKey(tab), tab])), [publishedTabs])
+  const displayTabs = tabs.map(tab => latestPublications.get(tabKey(tab)) ?? tab)
+  const selectTab = (tab: ArtifactTab, opener?: HTMLElement) => {
+    if (opener) panelOpener.current = opener
+    if (!filesOpen) selectPanel("files")
+    setTabs(current => current.some(open => tabKey(open) === tabKey(tab)) ? current : [...current, tab])
+    setActiveTab(tabKey(tab))
+  }
+  const closeFiles = () => {
+    selectPanel(null)
+    const opener = panelOpener.current
+    requestAnimationFrame(() => (opener?.isConnected ? opener : workspaceButton.current)?.focus())
+  }
   // Bot chats open on their own side surface, so their details card starts closed.
-  const [botDetailsOpen, setBotDetailsOpen] = React.useState(false)
+  const [detailsOpen, setDetailsOpen] = React.useState(() =>
+    !session?.isBotChat && (window.matchMedia?.("(min-width: 1180px)").matches ?? true))
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
   const prompt = draft.text
   const [submitting, setSubmitting] = React.useState(false)
@@ -214,32 +251,35 @@ export function SessionView({
   }, [session])
 
   React.useEffect(() => {
-    setFilesOpen(false)
-    setFilesExpanded(false)
-    setMediaOpen(false)
-    setMediaExpanded(false)
+    setPanel(null)
+    setPanelExpanded(false)
+    setTabs([])
+    setActiveTab(undefined)
+    openFileList.current = false
+    panelOpener.current = null
+    if (!session?.id) return
+    const openLinkedTab = () => {
+      const tab = tabFromHash(window.location.hash)
+      if (!tab) return
+      setPanelExpanded(false)
+      setTabs(current => current.some(open => tabKey(open) === tabKey(tab)) ? current : [...current, tab])
+      setActiveTab(tabKey(tab))
+      setPanel("files")
+    }
+    openLinkedTab()
+    window.addEventListener("hashchange", openLinkedTab)
+    return () => window.removeEventListener("hashchange", openLinkedTab)
   }, [session?.id])
 
-  // Pausing releases the sandbox. Keep the panel only if it still has PRs.
-  // A writer change clears the computer state until the first poll completes.
+  // Pausing can release the sandbox. Keep saved media, PRs and recorded edits reachable.
   const loadingMedia = Boolean(session?.sandboxId && !computer.state && (!session.botId || session.botPersonalTools))
   const hasSessionItems = loadingMedia || Boolean(computer.state?.media?.length || session?.pullRequests?.length)
   React.useEffect(() => {
-    if (!hasSessionItems) {
-      setMediaOpen(false)
-      setMediaExpanded(false)
+    if (computer.open || (panel === "files" && !canShowFiles) || (panel === "media" && !hasSessionItems)) {
+      setPanel(null)
+      setPanelExpanded(false)
     }
-  }, [hasSessionItems])
-
-  // The desktop, workspace and media share the side panel; the desktop takes precedence when it opens.
-  React.useEffect(() => {
-    if (computer.open) {
-      setFilesOpen(false)
-      setFilesExpanded(false)
-      setMediaOpen(false)
-      setMediaExpanded(false)
-    }
-  }, [computer.open])
+  }, [computer.open, panel, canShowFiles, hasSessionItems])
 
   React.useLayoutEffect(() => {
     const input = promptRef.current
@@ -319,6 +359,9 @@ export function SessionView({
   if (currentRefusal !== refusal) setRefusal(currentRefusal)
   const shownRefusal = currentRefusal && submissionRefusalVisible(currentRefusal, activeRunId, flags) ? currentRefusal.message : ""
   const hint = submissionError || shownRefusal ? null : queueRefusalHint(message, flags)
+  const appliedProfile = appliedProfileName && profiles?.[appliedProfileName]
+  const profileValue = appliedProfile && appliedProfile.harnessId === (session?.harnessId ?? selectedHarness)
+    && appliedProfile.modelId === selectedModel ? appliedProfileName : ""
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
@@ -343,12 +386,12 @@ export function SessionView({
               { value: "", label: "No project" },
               ...homeFolders.map(folder => ({ value: folder.id, label: folder.name })),
             ]} onChange={id => onChangeHomeFolder?.(id || null)} />}
-          {profiles && onApplyProfile && Object.keys(profiles).length > 0 && <SearchSelect compact label="Profile" value=""
+          {profiles && onApplyProfile && Object.keys(profiles).length > 0 && <SearchSelect compact label="Profile" value={profileValue}
             disabled={blocked || running || desktopBusy || modelsLoading || models.length === 0}
             title={modelsLoading ? "Loading models…" : models.length === 0 ? "No models available" : undefined}
             options={Object.entries(profiles).sort(([a], [b]) => a.localeCompare(b, "en")).map(([name, profile]) => ({
               value: name, label: name, icon: <HarnessLogo harnessId={profile.harnessId} size={15} />,
-            }))} onChange={name => void perform(() => onApplyProfile(profiles[name]))} />}
+            }))} onChange={name => void perform(() => onApplyProfile(name, profiles[name]))} />}
           {harnesses.length > 0 && <SearchSelect compact label="Harness" value={session?.harnessId ?? selectedHarness}
             disabled={blocked || running || desktopBusy} title={desktopBusy ? "Close Computer before switching harnesses" : undefined}
             options={harnesses.map(h => ({ value: h.id, label: h.name, icon: <HarnessLogo harnessId={h.id} size={15} /> }))}
@@ -358,6 +401,8 @@ export function SessionView({
               badge: m.isAutoRouter ? { label: "Auto router", icon: <Route size={12} aria-hidden /> } : undefined,
             }))}
             onChange={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }} />
+          {onChangeEffort && <EffortSelect modelId={selectedModel} value={selectedEffort}
+            disabled={blocked} onChange={effort => void perform(async () => onChangeEffort(effort))} />}
         </div>
         {controls.stop.visible &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
@@ -393,22 +438,23 @@ export function SessionView({
   )
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
-  const showWorkspace = !session.isBotChat || Boolean(session.botPersonalTools)
   const panelOpen = computer.open || filesOpen || mediaOpen
-  const toggleFiles = () => {
-    if (!filesOpen && computer.open) computer.show(false)
-    setMediaOpen(false)
-    setMediaExpanded(false)
-    setFilesExpanded(false)
-    setFilesOpen(!filesOpen)
+  const showDetails = Boolean(rows && detailsOpen && !panelOpen && !artifact && botChat.view !== "settings")
+  function selectPanel(next: typeof panel) {
+    if (computer.open) computer.show(false)
+    setArtifact(undefined)
+    setPanelExpanded(false)
+    setPanel(next)
   }
-  const toggleComputer = () => {
-    if (!computer.open) setFilesOpen(false)
-    computer.show(!computer.open)
+  const toggleFiles: React.MouseEventHandler<HTMLButtonElement> = event => {
+    if (!filesOpen) panelOpener.current = event.currentTarget
+    selectPanel(filesOpen ? null : "files")
   }
-  const details = session.isBotChat ? botDetailsOpen : detailsOpen
-  const toggleDetails = () => session.isBotChat ? setBotDetailsOpen(!botDetailsOpen) : setDetailsOpen(!detailsOpen)
-  const showDetails = details && !panelOpen && !artifact && !(session.isBotChat && botChat.view === "settings")
+  const toggleComputer = () => computer.show(!computer.open)
+  const toggleDetails = () => {
+    selectPanel(null)
+    setDetailsOpen(!showDetails)
+  }
   const isSlack = slack.has(session.id)
   return (
     <div className="conversation">
@@ -441,43 +487,32 @@ export function SessionView({
           )}
         </div>
         <div className="header-controls">
-          {session.isBotChat && session.botId && <BotChatControls model={botChat} panelObscured={filesOpen || mediaOpen || computer.open || !!artifact}
+          {session.isBotChat && session.botId && <BotChatControls model={botChat} panelObscured={panelOpen || !!artifact || showDetails}
             onSelect={view => {
-              setArtifact(undefined)
-              setFilesOpen(false)
-              setFilesExpanded(false)
-              setMediaOpen(false)
-              setMediaExpanded(false)
-              if (computer.open) computer.show(false)
-              setBotDetailsOpen(false)
+              selectPanel(null)
+              setDetailsOpen(false)
               botChat.select(view)
             }} />}
           {parent && session.taskKey &&
             <Button variant="ghost" size="sm" onClick={() => onSelectSession(parent.id)}>Back to chat</Button>}
           {latest && <Button size="sm" variant={artifact ? "secondary" : "outline"} aria-expanded={!!artifact}
             title="View published pages from this session" onClick={() => {
-              if (computer.open) computer.show(false)
-              setFilesOpen(false)
-              setMediaOpen(false)
+              selectPanel(null)
               setArtifact(artifact ? undefined : latest[0])
             }}>
             <FileText /> Artifacts ({timeline.artifacts.length})
           </Button>}
           <SessionMediaButton prCount={session.pullRequests?.length ?? 0} media={computer.state?.media ?? []} open={mediaOpen}
-            onToggle={() => {
-              if (!mediaOpen && computer.open) computer.show(false)
-              setFilesOpen(false)
-              setFilesExpanded(false)
-              setMediaExpanded(false)
-              setMediaOpen(!mediaOpen)
-            }} />
-          <SessionToggles details={details} onDetails={toggleDetails}
-            workspace={filesOpen} onWorkspace={showWorkspace && session.sandboxId ? toggleFiles : undefined}
-            computer={computer} onComputer={toggleComputer} />
+            onToggle={() => selectPanel(mediaOpen ? null : "media")} />
+          {rows && <SessionToggles rows={rows} details={showDetails} onDetails={toggleDetails}
+            filesOpen={filesOpen} workspaceButton={workspaceButton} onWorkspace={toggleFiles}
+            computer={computer} onComputer={toggleComputer} />}
         </div>
       </header>
-      <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen && filesExpanded || mediaOpen && mediaExpanded) && !computer.open ? " files-expanded" : ""}`}>
+      <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen || mediaOpen) && panelExpanded ? " files-expanded" : ""}${filesOpen && active ? " artifact-split" : ""}`}
+        style={{ "--artifact-chat-width": `${chatWidth}%` } as React.CSSProperties}>
         <div className="chat" {...uploads.dropZone}>
+          {session.goal && <SessionGoal goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
           {approvalTarget.handled && <div className="bot-approval-notice management-muted">
             <span role="status">This approval was already handled.</span>
             <Button variant="ghost" size="sm" onClick={approvalTarget.dismiss}>Dismiss</Button>
@@ -492,7 +527,7 @@ export function SessionView({
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
-                onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} />}
+                onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} onOpenTab={selectTab} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Backlog draft">
               <div className="backlog-draft-header">
@@ -505,24 +540,57 @@ export function SessionView({
             {composer}
           </div>
         </div>
-        {artifact && !computer.open && !filesOpen && !mediaOpen && timeline.artifacts.some(([id]) => id === artifact) &&
+        {artifact && !panelOpen && timeline.artifacts.some(([id]) => id === artifact) &&
           <ArtifactViewer key={artifact + latestEvent} id={artifact} items={timeline.artifacts.map(([id]) => id)}
             select={setArtifact} close={() => setArtifact(undefined)} />}
-        {!artifact && session.isBotChat && session.botId && (!filesOpen && !mediaOpen && !computer.open && !showDetails || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
+        {!artifact && session.isBotChat && session.botId && (!panelOpen && !showDetails || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
           onOpenSession={onSelectSession} onReview={approvalTarget.review} />}
-        {showDetails && <SessionDetails key={session.id} session={session} sessions={session.isBotChat ? [] : sessions} computer={computer}
-          files={files} filesTruncated={filesTruncated} completedTurn={timeline.completedTurn}
-          busy={busy} desktopBusy={Boolean(desktopBusy)} showGit={showWorkspace}
-          onComputer={toggleComputer} onWorkspace={toggleFiles}
-          onCheckpoint={() => void perform(onCheckpoint)} onSelectSession={onSelectSession} />}
+        {rows && <React.Activity mode={showDetails ? "visible" : "hidden"}>
+          <SessionDetails session={session} rows={rows} computer={computer}
+            files={files} filesTruncated={filesTruncated} completedTurn={timeline.completedTurn}
+            busy={busy} desktopBusy={Boolean(desktopBusy)}
+            onComputer={toggleComputer} onWorkspace={toggleFiles}
+            onCheckpoint={() => void perform(onCheckpoint)} onSelectSession={onSelectSession} />
+        </React.Activity>}
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
-        {filesOpen && !computer.open && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
-          completedTurn={timeline.completedTurn} expanded={filesExpanded} onExpand={setFilesExpanded}
-          onClose={() => { setFilesOpen(false); setFilesExpanded(false) }} />}
-        {mediaOpen && !computer.open && !filesOpen && <SessionMediaPanel key={`media-${session.id}-${session.writerEpoch}`}
+        {filesOpen && active && !panelExpanded && <div className="artifact-splitter" role="separator" aria-orientation="vertical" aria-label="Resize preview panel"
+          aria-valuemin={25} aria-valuemax={75} aria-valuenow={chatWidth} tabIndex={0}
+          onKeyDown={event => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return
+            event.preventDefault()
+            setChatWidth(current => event.key === "Home" ? 25 : event.key === "End" ? 75
+              : Math.max(25, Math.min(75, current + (event.key === "ArrowRight" ? 2 : -2))))
+          }}
+          onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
+          onPointerMove={event => {
+            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+            const bounds = event.currentTarget.parentElement?.getBoundingClientRect()
+            if (bounds?.width) setChatWidth(Math.round(Math.max(25, Math.min(75, (event.clientX - bounds.left) / bounds.width * 100))))
+          }} />}
+        {active && <div className="artifact-panel-slot" hidden={!filesOpen}>
+          <ArtifactPanel session={session} tabs={displayTabs} publications={publishedTabs} active={displayTabs.find(tab => tabKey(tab) === activeTab) ?? active}
+              expanded={panelExpanded} onSelect={selectTab} onAdd={() => { openFileList.current = true; setActiveTab(undefined) }}
+              onRemove={tab => {
+                const remaining = tabs.filter(open => tabKey(open) !== tabKey(tab))
+                setTabs(remaining)
+                if (activeTab === tabKey(tab)) {
+                  const at = tabs.findIndex(open => tabKey(open) === activeTab)
+                  const next = remaining[at] ?? remaining[at - 1]
+                  if (!next) openFileList.current = true
+                  setActiveTab(next && tabKey(next))
+                }
+              }}
+              resumeDisabled={busy || submitting} onExpand={() => setPanelExpanded(!panelExpanded)} onClose={closeFiles}
+              onResume={tab => void perform(() => onSubmitPrompt(`Restart the application for the existing preview named ${JSON.stringify(tab.name)}. Use publish_preview with the same name once it is running.`))} />
+        </div>}
+        {filesOpen && !active && <WorkspacePanel key={`files-${session.id}-${session.writerEpoch}`} session={session}
+              timeline={timeline} expanded={panelExpanded} onExpand={setPanelExpanded}
+              startInFiles={openFileList.current} onOpenFile={file => selectTab({ kind: "workspace", id: file, name: file.split("/").at(-1) ?? file })}
+              openTabs={displayTabs} onSelectTab={selectTab}
+              onClose={closeFiles} />}
+        {mediaOpen && <SessionMediaPanel key={`media-${session.id}-${session.writerEpoch}`}
           media={computer.state?.media ?? []} session={session}
-          expanded={mediaExpanded} onExpand={setMediaExpanded}
-          onClose={() => { setMediaOpen(false); setMediaExpanded(false) }} />}
+          expanded={panelExpanded} onExpand={setPanelExpanded} onClose={() => selectPanel(null)} />}
       </div>
     </div>
   )

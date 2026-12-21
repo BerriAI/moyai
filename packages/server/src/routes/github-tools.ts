@@ -1,8 +1,11 @@
-import { setTimeout as sleep } from "node:timers/promises"
+import timers from "node:timers/promises"
+import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { GitHubRepoName } from "@moyai/shared"
+import { GitHubRepoName, toolErrorContent, type GitHubActionErrorReason, type GitHubChecksErrorClass, type GitHubClassifiedAction } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubApiError, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
+
+const MAX_POLL_TIMEOUT_SECONDS = 240
 
 const PR_TEMPLATE_PATHS = [
   ".github/pull_request_template.md",
@@ -26,11 +29,50 @@ function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }] }
 }
 
-function fail(error: unknown) {
+function failedChecks(errorClass: GitHubChecksErrorClass, message: string) {
+  return { isError: true, content: [toolErrorContent(errorClass, message)] }
+}
+
+function prChecksError(error: unknown): GitHubChecksErrorClass {
+  const status = error instanceof GitHubApiError ? error.failureStatus
+    : error instanceof GitHubAccessError ? error.statusCode : undefined
+  switch (status) {
+    case 401:
+    case 403: return "github.checks_access_denied"
+    case 404: return "github.checks_not_found"
+    case 429: return "github.checks_rate_limited"
+    default: return status !== undefined && status >= 400 && status < 500
+      ? "github.checks_request_rejected" : "github.checks_unavailable"
+  }
+}
+
+function githubActionFailure(error: unknown, action: GitHubClassifiedAction): GitHubActionErrorReason {
+  const status = error instanceof GitHubApiError ? error.failureStatus
+    : error instanceof GitHubAccessError ? error.statusCode : undefined
+  switch (status) {
+    case 400: return "invalid_arguments"
+    case 401:
+    case 403: return "access_denied"
+    case 404: return "not_found"
+    case 405: return action === "merge_pr" ? "not_mergeable" : "conflict"
+    case 409: return "conflict"
+    case 422: return "validation_failed"
+    case 429: return "rate_limited"
+    default: return status !== undefined && status >= 500 ? "unavailable" : "failed"
+  }
+}
+
+type ClassifiedAction = GitHubClassifiedAction | "pr_checks"
+
+function fail(error: unknown, action?: ClassifiedAction) {
   const message = error instanceof GitHubAccessError
     ? error.message
     : error instanceof Error ? error.message : "GitHub request failed."
-  return { isError: true, content: [{ type: "text" as const, text: message }] }
+  if (action === "pr_checks") return failedChecks(prChecksError(error), message)
+  const content = action
+    ? toolErrorContent(`github.${action}_${githubActionFailure(error, action)}`, message)
+    : { type: "text" as const, text: message }
+  return { isError: true, content: [content] }
 }
 
 async function readApiJson<T = unknown>(response: Response): Promise<T> {
@@ -45,16 +87,17 @@ async function readApiJson<T = unknown>(response: Response): Promise<T> {
     const detail = parsed && typeof parsed === "object" && "message" in parsed && typeof (parsed as { message?: unknown }).message === "string"
       ? (parsed as { message: string }).message
       : text.slice(0, 300) || `HTTP ${response.status}`
-    throw new GitHubAccessError(`GitHub API error (${response.status}): ${detail}`, response.status >= 400 && response.status < 500 ? response.status : 502)
+    throw new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
+      response.status >= 400 && response.status < 500 ? response.status : 502, githubHttpFailureStatus(response, detail))
   }
   return parsed as T
 }
 
-async function fetchChecksSnapshot(github: GitHubAccess, userId: string, repository: string, ref: string) {
+async function fetchChecksSnapshot(github: GitHubAccess, userId: string, repository: string, ref: string, signal?: AbortSignal) {
   const base = repoPath(repository)
   const [runsRes, statusRes] = await Promise.all([
-    github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/check-runs?per_page=100`, { repository }),
-    github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/status`, { repository }),
+    github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/check-runs?per_page=100`, { repository, signal }),
+    github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/status`, { repository, signal }),
   ])
   const [runs, status] = await Promise.all([
     readApiJson<{ check_runs: Array<Record<string, unknown>> }>(runsRes),
@@ -84,24 +127,47 @@ async function fetchChecksSnapshot(github: GitHubAccess, userId: string, reposit
   return { ref, combinedStatus: status.state, pending, failed, checkRuns, commitStatuses }
 }
 
+function checksDeadline(timeoutSeconds: number) {
+  return Date.now() + Math.min(Math.max(timeoutSeconds, 1), MAX_POLL_TIMEOUT_SECONDS) * 1_000
+}
+
 async function pollChecks(
   github: GitHubAccess,
   userId: string,
   repository: string,
   ref: string,
   wait: "none" | "all" | "failure",
-  timeoutSeconds: number,
+  deadline: number,
   pollIntervalSeconds: number,
 ) {
-  const deadline = Date.now() + Math.min(Math.max(timeoutSeconds, 1), 600) * 1_000
   const intervalMs = Math.min(Math.max(pollIntervalSeconds, 2), 60) * 1_000
+  let lastSnap: Awaited<ReturnType<typeof fetchChecksSnapshot>> | undefined
   for (;;) {
-    const snap = await fetchChecksSnapshot(github, userId, repository, ref)
-    if (wait === "none") return snap
-    if (wait === "failure" && snap.failed) return snap
-    if (!snap.pending) return snap
-    if (Date.now() >= deadline) return { ...snap, timedOut: true }
-    await sleep(Math.min(intervalMs, Math.max(100, deadline - Date.now())))
+    const signal = lastSnap ? AbortSignal.timeout(Math.min(30_000, Math.max(1, deadline - Date.now()))) : undefined
+    try {
+      const snapshot = fetchChecksSnapshot(github, userId, repository, ref, signal)
+      lastSnap = await (signal ? Promise.race([
+        snapshot,
+        aborted(signal, snapshot).then(() => { throw signal.reason }),
+      ]) : snapshot)
+    } catch (error) {
+      if (lastSnap && Date.now() >= deadline && (signal?.aborted ||
+        (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")))) {
+        return { ...lastSnap, timedOut: true }
+      }
+      throw error
+    }
+    if (wait === "none" || (wait === "failure" && lastSnap.failed) || !lastSnap.pending) return lastSnap
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return { ...lastSnap, timedOut: true }
+    if (remaining <= intervalMs) {
+      for (let left = remaining; left > 0; left = deadline - Date.now()) {
+        await timers.setTimeout(left)
+      }
+      return { ...lastSnap, timedOut: true }
+    }
+    await timers.setTimeout(intervalMs)
+    if (Date.now() >= deadline) return { ...lastSnap, timedOut: true }
   }
 }
 
@@ -158,15 +224,17 @@ async function requireReviewThread(
 
 export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
-  const wrap = <T>(fn: (input: T) => Promise<unknown>) => async (input: T) => {
+  const wrap = <T>(fn: (input: T) => Promise<unknown>, action?: ClassifiedAction) => async (input: T) => {
     try {
       if (input && typeof input === "object" && "repository" in input &&
           (typeof input.repository !== "string" || !allowed.has(input.repository.toLowerCase()))) {
-        throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403)
+        const message = "This repository is outside the run's GitHub grant."
+        if (action === "pr_checks") return failedChecks("github.checks_repo_outside_grant", message)
+        throw new GitHubAccessError(message, 403)
       }
       return ok(await fn(input))
     } catch (error) {
-      return fail(error)
+      return fail(error, action)
     }
   }
 
@@ -452,7 +520,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     })
     const pr = await readApiJson<Record<string, unknown>>(res)
     return { number: pr.number, state: pr.state, htmlUrl: pr.html_url }
-  }))
+  }, "close_pr"))
 
   server.registerTool("github_reopen_pr", {
     description: "Reopen a closed pull request.",
@@ -508,7 +576,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       }),
     })
     return readApiJson(res)
-  }))
+  }, "merge_pr"))
 
   // --- PR Triage, Comments & Reviews ---
 
@@ -740,7 +808,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
   // --- CI, Checks & Actions ---
 
   server.registerTool("github_pr_checks", {
-    description: "Get CI check runs and commit statuses for a pull request, with optional server-side polling until completion or first failure.",
+    description: `Get CI check runs and commit statuses for a pull request, with optional server-side polling until completion or first failure (capped at ${MAX_POLL_TIMEOUT_SECONDS} seconds).`,
     inputSchema: {
       repository: GitHubRepoName,
       prNumber: z.number().int().positive(),
@@ -749,13 +817,14 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       pollIntervalSeconds: z.number().int().min(2).max(60).optional().default(15),
     },
   }, wrap(async ({ repository, prNumber, wait, timeoutSeconds, pollIntervalSeconds }) => {
+    const deadline = checksDeadline(timeoutSeconds)
     const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<{ head: { sha: string } }>(prRes)
-    return pollChecks(github, userId, repository, pr.head.sha, wait, timeoutSeconds, pollIntervalSeconds)
-  }))
+    return pollChecks(github, userId, repository, pr.head.sha, wait, deadline, pollIntervalSeconds)
+  }, "pr_checks"))
 
   server.registerTool("github_commit_checks", {
-    description: "Get CI check runs and commit statuses for a commit SHA or branch ref, with optional server-side polling.",
+    description: `Get CI check runs and commit statuses for a commit SHA or branch ref, with optional server-side polling (capped at ${MAX_POLL_TIMEOUT_SECONDS} seconds).`,
     inputSchema: {
       repository: GitHubRepoName,
       ref: z.string().trim().min(1),
@@ -764,7 +833,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       pollIntervalSeconds: z.number().int().min(2).max(60).optional().default(15),
     },
   }, wrap(async ({ repository, ref, wait, timeoutSeconds, pollIntervalSeconds }) =>
-    pollChecks(github, userId, repository, ref, wait, timeoutSeconds, pollIntervalSeconds)))
+    pollChecks(github, userId, repository, ref, wait, checksDeadline(timeoutSeconds), pollIntervalSeconds)))
 
   server.registerTool("github_ci_job_logs", {
     description: "Fetch plain-text logs for a GitHub Actions job by jobId.",
@@ -774,9 +843,8 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       tailLines: z.number().int().min(1).max(2_000).optional().default(200),
     },
   }, wrap(async ({ repository, jobId, tailLines }) => {
-    const res = await github.apiRequest(userId, `${repoPath(repository)}/actions/jobs/${jobId}/logs`, { repository })
-    if (!res.ok) await readApiJson(res)
-    const text = await res.text()
+    const logs = await github.fetchJobLogs(userId, repository, jobId)
+    const text = typeof logs === "string" ? logs : await readApiJson<never>(logs)
     const lines = text.split("\n")
     const sliced = lines.length > tailLines ? lines.slice(-tailLines) : lines
     return { jobId, totalLines: lines.length, returnedLines: sliced.length, logs: sliced.join("\n") }
@@ -819,7 +887,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     })
     if (!res.ok) await readApiJson(res)
     return { ok: true, action, workflowId, ref }
-  }))
+  }, "workflow_runs"))
 
   // --- Issues & Repository Labels ---
 
