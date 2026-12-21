@@ -798,8 +798,8 @@ test("the visible Weekly account brief starter fills a new bot schedule", async 
   const { container, render } = await sessionView(t)
   await render(false, chat(bot.ownerId))
   await clickButton(container, "Settings")
-  await clickButton(document.body, "Automations")
-  await clickButton(document.body, "New schedule")
+  await clickButton(document.body, "Triggers")
+  await clickButton(document.body, "New trigger")
   const modal = [...document.querySelectorAll('[role="dialog"]')].at(-1)!
   const starter = [...modal.querySelectorAll("button")].find(button => button.textContent === "Weekly account brief")
   assert.ok(starter)
@@ -808,6 +808,50 @@ test("the visible Weekly account brief starter fills a new bot schedule", async 
   assert.equal(modal.querySelector("input")?.value, "Weekly account brief")
   assert.match(modal.textContent, /Every Monday/)
   assert.match(modal.querySelector("textarea")?.value ?? "", /upcoming customer conversations/)
+})
+
+test("a bot webhook trigger shows its dedicated URL and token once", async t => {
+  const { bot, chat } = botChat()
+  const created: unknown[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/automations" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body))
+      created.push(body)
+      return Response.json({
+        automation: { ...body, id: "auto-1", ownerId: bot.ownerId, enabled: true, webhookToken: "secret-token", lastRunAt: null, createdAt: "", updatedAt: "" },
+        webhookUrl: "https://moyai.example/hooks/automations/auto-1",
+      }, { status: 201 })
+    }
+    if (path === "/api/automations") return Response.json({ automations: [] })
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat(bot.ownerId))
+  await clickButton(container, "Settings")
+  await clickButton(document.body, "Triggers")
+  await clickButton(document.body, "New trigger")
+  const modal = [...document.querySelectorAll('[role="dialog"]')].at(-1)!
+  const trigger = [...modal.querySelectorAll<HTMLElement>("button, [role=combobox]")].find(el => el.textContent?.trim() === "Schedule")!
+  await act(async () => trigger.click())
+  const option = [...document.querySelectorAll<HTMLElement>("[role=option]")].find(el => el.textContent?.trim() === "Webhook")!
+  await act(async () => option.click())
+  assert.match(modal.textContent ?? "", /dedicated URL and token/)
+  const setValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    const proto = el instanceof window.HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, value)
+    el.dispatchEvent(new window.Event("input", { bubbles: true }))
+  }
+  await act(async () => {
+    setValue(modal.querySelector("input")!, "Deploy triage")
+    setValue(modal.querySelector("textarea")!, "Investigate the failed deploy.")
+  })
+  await clickButton(document.body, "Create trigger")
+  assert.deepEqual(created.map(body => (body as Record<string, unknown>).triggerType), ["webhook"])
+  assert.equal((created[0] as Record<string, unknown>).webhookProvider, "webhook")
+  assert.equal((created[0] as Record<string, unknown>).botId, bot.id)
+  assert.match(document.body.textContent ?? "", /hooks\/automations\/auto-1/)
+  assert.match(document.body.textContent ?? "", /secret-token/)
 })
 
 test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {

@@ -13,8 +13,8 @@ import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 
 type BotView = "work" | "needs-you" | "settings"
 const workPageSize = 30
-const settingsTabs = ["General", "Tools", "Slack", "Automations"] as const
-const settingsIcons = { General: Settings, Tools: Wrench, Slack, Automations: CalendarClock }
+const settingsTabs = ["General", "Tools", "Slack", "Triggers"] as const
+const settingsIcons = { General: Settings, Tools: Wrench, Slack, Triggers: CalendarClock }
 const visibilityLabels = { private: "Private", team: "My team", organization: "Everyone in this workspace" } as const
 function returningFromSlack(search: string) {
   const query = new URLSearchParams(search)
