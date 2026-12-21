@@ -1,4 +1,4 @@
-import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, profileLimit, profileNamePattern, ReasoningEffortSchema, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@moyai/shared"
+import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, profileLimit, profileNamePattern, ReasoningEffortSchema, SLACK_COMMAND_KEYWORDS, slackMessageUrl, stripFeedbackQuotes } from "@moyai/shared"
 import type { HarnessEntry, ReasoningEffort, Session, SessionProfile } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { rememberModel } from "../session-defaults.js"
@@ -66,7 +66,7 @@ const modelIdMax = 512
  */
 export function parseSlackCommand(rawText: string, botUserId?: string): SlackCommand | undefined {
   const trimmed = rawText.trim()
-  const mention = /^<@([A-Z0-9]+)>\s+(\S[\s\S]*)$/.exec(trimmed)
+  const mention = /^<@([A-Z0-9]+)>(?:\s+|(?=!))(\S[\s\S]*)$/.exec(trimmed)
   if (mention && mention[1] !== botUserId) return
   const commandText = mention ? mention[2].trim() : trimmed
   if (mention && commandText.toLowerCase() === "sleep") return { action: "sleep" }
@@ -311,15 +311,17 @@ export class SlackSessionCommands {
     const link = withLink(this.sessionLink(session.id))
     const started = `Started a session running ${this.harnessName(catalog, session.harnessId)} with model ` +
       `\`${session.modelId}\`${link}.`
-    const hint = "Reply in this thread to give it a task."
-    const task = `${started} ${hint}`
+    const { channel, threadTs, ts } = request
+    const originalCommand = threadTs === ts ? slackMessageUrl(channel, ts) : undefined
+    const hint = (thread: string) => `Reply in ${thread} to give it a task.`
+    const task = `${started} ${hint(originalCommand ? `the thread on [your original command](${originalCommand})` : "this thread")}`
     // Slack shows blocks instead of the fallback text when a picker is available.
     const ready = (reply: string | WorkspaceReply): string | WorkspaceReply => {
       if (typeof reply === "string" || !reply.blocks) return reply
-      const text = `Session started${link}. ${hint}`
+      const thread = originalCommand ? `the thread on <${originalCommand}|your original command>` : "this thread"
+      const text = `Session started${link}. ${hint(thread)}`
       return { ...reply, blocks: [...reply.blocks, { type: "section", text: { type: "mrkdwn", text } }] }
     }
-    const { threadTs } = request
     if (!threadTs) return task
     const current = { harnessId: session.harnessId, modelId: session.modelId }
     if (command.action === "model") {

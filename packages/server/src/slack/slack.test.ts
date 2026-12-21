@@ -4299,11 +4299,24 @@ test("all opening pickers show the session link and first task instructions in S
   const { send, delivered, starts } = await sharedThread(t, async () => [{ id: "test/model", provider: "litellm" }])
   for (const [i, command] of ["!agent", "!model", "!profile"].entries()) {
     const fallback = await send(slackEvent(command, "channel", "U2", { ts: `1800.11${i}` }))
-    assert.match(fallback!, /Reply in this thread to give it a task/)
+    const hint = `Reply in the thread on <https://slack.com/archives/C1/p180011${i}|your original command> to give it a task.`
+    assert.ok(fallback && formatSlackReply(fallback).includes(hint))
     const blocks = JSON.stringify(delivered.at(-1)!.blocks)
-    assert.match(blocks, /Session started.*\/sessions\/.*Reply in this thread to give it a task/)
+    assert.match(blocks, /Session started.*\/sessions\//)
+    assert.ok(blocks.includes(hint))
   }
   assert.equal(starts.length, 1)
+})
+
+test("top-level Slack commands reply to the requester without an existing thread", async t => {
+  const { send, delivered, root, reply } = await sharedThread(t, async () => [{ id: "test/model", provider: "litellm" }])
+  for (const [i, command] of ["!model", "!harness", "!help"].entries()) {
+    assert.ok(await send(slackEvent(command, "channel", "U2", { ts: `1800.12${i}` })))
+    const { channel, senderId, threadTs } = delivered.at(-1)!.target
+    assert.deepEqual({ channel, senderId, threadTs }, { channel: "C1", senderId: "U2", threadTs: undefined })
+  }
+  assert.equal(await send(reply("1700.101", "!help", "U2")), slackCommandHelp)
+  assert.deepEqual(delivered.at(-1)!.target, { channel: "C1", senderId: "U2", threadTs: root })
 })
 
 test("an opening !agent mention starts the session on that agent and model directly", async t => {

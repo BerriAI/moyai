@@ -1410,7 +1410,9 @@ export class SlackWorkspace {
       ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
       : undefined
     // Account links, approval requests and failure notices belong only to the requester.
-    const reply = (response: string | WorkspaceReply) => this.notifyRequester(settings.installation, target, response)
+    // Slack only shows threaded ephemerals in active threads.
+    const replyTarget = request.command && threadTs === ts ? { channel, senderId: userId } : target
+    const reply = (response: string | WorkspaceReply) => this.notifyRequester(settings.installation, replyTarget, response)
     const context: WorkspaceContext = {
       source: {
         kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
