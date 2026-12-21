@@ -1966,7 +1966,9 @@ export class SessionOrchestrator {
     const originalRequester = toolBinding && !repositories.promptPrefix
       ? (await this.credentials.github.originalRequester(sessionId))?.initiatorUserId : null
     const canRequestHandoff = originalRequester && originalRequester !== userId
-    const delegationPayload = toolBinding && ((session.isBotChat && policy?.isPrivateChat && userId === session.userId)
+    // A task-scoped inherited child holds only what its background parent held:
+    // the connector token. GitHub delegation and workload identity stay out.
+    const delegationPayload = toolBinding && !inheritedMcp && ((session.isBotChat && policy?.isPrivateChat && userId === session.userId)
       || repositories.promptPrefix || canRequestHandoff || pending.length)
       ? internalMcpAccess(this.config, "delegation", {
         ...toolBinding, repositories: repositories.repositories ?? [],
@@ -1977,7 +1979,15 @@ export class SessionOrchestrator {
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
     if (sessionLookup) secrets.push(sessionLookup.token)
-    const orchestration = toolBinding && userId === session.userId ? internalMcpAccess(this.config, "orchestration", toolBinding) : undefined
+    // The admitted automation task turn may orchestrate children even though
+    // it runs without a human principal; its creator is the session owner
+    // (verified at admission) and the grant check matches run.initiatorUserId.
+    const orchestrationUserId = userId
+      ?? (automation && session.automationId && session.taskKey === run.operationKey ? run.initiatorUserId : null)
+    const orchestration = session.sandboxId && orchestrationUserId && orchestrationUserId === session.userId
+      ? internalMcpAccess(this.config, "orchestration", {
+        sessionId, runId: run.id, userId: orchestrationUserId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      }) : undefined
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
@@ -1990,7 +2000,7 @@ export class SessionOrchestrator {
     secrets.push(...bundle.redactions)
     let workloadIdentity
     let cloudAccessHint
-    if (userId === session.userId && this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
+    if (userId === session.userId && !inheritedMcp && this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
       const owner = await this.store.getUser(session.userId).catch(() => null)
       // Directory deployments resolve the owner's current team so announced
       // targets match the team claim minted tokens will actually carry.

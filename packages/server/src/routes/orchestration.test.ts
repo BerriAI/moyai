@@ -506,6 +506,9 @@ describe("control plane orchestration MCP", () => {
     assert.equal(wakeChildRun.initiatorUserId, "alex")
     const wakeStart = await store.turnStart(wakeChild.session.id, wakeChildRun.id)
     assert.equal((wakeStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
+    // The wake holds the full interactive grant, so its worker starts as a
+    // live owner turn rather than a background one.
+    assert.equal(wakeStart?.background, false)
 
     // The admitted automation task turn passes its grant on the same way.
     const auto = await orchestrator.createSession({ userId: "alex", title: "Automation Task" })
@@ -525,6 +528,9 @@ describe("control plane orchestration MCP", () => {
     assert.equal(autoChildRun.initiatorUserId, "alex")
     const autoStart = await store.turnStart(autoChild.session.id, autoChildRun.id)
     assert.equal((autoStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
+    // An automation task turn holds only the task-scoped grant, so its worker
+    // stays background.
+    assert.equal(autoStart?.background, true)
 
     // The inherited mark is what lets a grandchild spawn keep the grant too.
     // Wait out the (sandbox-less) child turn before staging it as active.

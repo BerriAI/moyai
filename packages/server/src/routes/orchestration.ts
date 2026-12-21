@@ -138,10 +138,15 @@ export function registerOrchestration(
         || (run.initiatorSource === "automation" && caller.taskKey === run.operationKey)
         || callerOrigin?.delegateMcp === true)
       && (!caller.botId || (await BotPolicy.load(store, caller))?.isOwnedBy(principal) === true)
+    // A caller whose turn holds the full interactive grant (a live turn or an
+    // owner-authorized wake) passes that same level down; an automation task
+    // turn or an already task-scoped child passes down the task-scoped grant.
+    const inheritInteractive = inheritMcp && (!background || turn?.interactive === true)
     const childGrant = (targetIsBot: boolean) => inheritMcp && !targetIsBot
       ? {
           taskOrigin: { parentRunId: run.id, delegateMcp: true },
           initiator: { source: "web" as const, userId: principal },
+          ...(inheritInteractive ? { interactive: true, background: false } : {}),
         }
       : {}
     // A bot owner's own live turn may hand its principal to the tasks it starts
@@ -513,7 +518,8 @@ export function registerOrchestration(
           userId: caller.userId,
           teamId: caller.teamId,
           interactive, background,
-          ...childGrant(!!target.botId),
+          // Only sessions in the caller's own subtree inherit its grant.
+          ...(collectDescendantIds(caller.id, owned).has(target.id) ? childGrant(!!target.botId) : {}),
           // A worker the owner's thread prepared starts with the same grant as one started immediately.
           ...(target.parentSessionId === caller.id && !!target.taskKey && { ownerDelegation: await ownerTask() }),
         })
