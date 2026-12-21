@@ -40,13 +40,13 @@ const ORCHESTRATION_INSTRUCTIONS = [
 
 const OUTCOME_INSTRUCTIONS = "If this bot owns an outcome, use outcome_state, read_feed, define_metric, record_metric, upsert_dashboard and post_feed to measure it, keep its dashboards current and report progress. Write tools act on the outcome this session works on."
 
-function textResult(data: unknown, errorClass?: OrchestrationToolErrorClass) {
+function textResult(data: unknown, failure?: true | OrchestrationToolErrorClass) {
   return {
     content: [
-      ...(errorClass ? [toolErrorContent(errorClass, "")] : []),
+      ...(typeof failure === "string" ? [toolErrorContent(failure, "")] : []),
       { type: "text" as const, text: JSON.stringify(data, null, 2) },
     ],
-    ...(errorClass ? { isError: true } : {}),
+    ...(failure ? { isError: true } : {}),
   }
 }
 

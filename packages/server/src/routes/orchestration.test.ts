@@ -82,7 +82,9 @@ function toolCaller(
 
 function parseJson(result: ToolResult | undefined) {
   assert.ok(result, "Expected MCP tool result")
-  return JSON.parse(result.content[result.isError ? 1 : 0].text)
+  const block = result.content.at(-1)
+  assert.ok(block, "Expected MCP tool content")
+  return JSON.parse(block.text)
 }
 
 describe("control plane orchestration MCP", () => {
