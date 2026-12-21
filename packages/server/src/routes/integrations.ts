@@ -12,6 +12,8 @@ import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 
+const MAX_WEBHOOK_PROMPT = 20_000
+
 export function hookVerificationRequired(config: AppConfig): boolean {
   return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey].some(Boolean)
 }
@@ -365,6 +367,14 @@ export function registerIntegrationRoutes(
         return reply.status(401).send({ error: "Invalid automation webhook token." })
       }
       if (!isRecord(request.body)) return reply.status(400).send({ error: "Expected a JSON object." })
+      const { prompt: rawPrompt, ...event } = request.body
+      if (rawPrompt !== undefined && rawPrompt !== null && typeof rawPrompt !== "string") {
+        return reply.status(400).send({ error: "prompt must be a string." })
+      }
+      const requestPrompt = typeof rawPrompt === "string" ? rawPrompt.trim() : ""
+      if (requestPrompt.length > MAX_WEBHOOK_PROMPT) {
+        return reply.status(400).send({ error: `prompt must be at most ${MAX_WEBHOOK_PROMPT} characters.` })
+      }
       const body = request.body
       const rawDelivery = String(request.headers["x-webhook-id"] ?? request.headers["x-delivery-id"] ?? randomUUID())
       // A newline cannot appear in an HTTP delivery header, so a shared
@@ -389,7 +399,10 @@ export function registerIntegrationRoutes(
         // Admission serializes identical operation keys across replicas. Only
         // acknowledge a duplicate after the original task has committed.
         const receipt: NonNullable<Parameters<AutomationScheduler["trigger"]>[6]> = { key: deliveryKey }
-        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, undefined, receipt)
+        const sessionId = await scheduler.trigger(
+          auto, Object.keys(event).length ? JSON.stringify(event) : undefined, deliveryKey, false, true, undefined, receipt,
+          requestPrompt || undefined,
+        )
         if (!sessionId && !receipt.result) {
           return reply.status(503).send({ ok: false, deduplicated: false, deliveryId: rawDelivery, triggeredSessions: [] })
         }

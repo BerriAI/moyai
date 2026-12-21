@@ -852,6 +852,7 @@ test("a bot webhook trigger shows its dedicated URL and token once", async t => 
   assert.equal((created[0] as Record<string, unknown>).botId, bot.id)
   assert.match(document.body.textContent ?? "", /hooks\/automations\/auto-1/)
   assert.match(document.body.textContent ?? "", /secret-token/)
+  assert.match(document.body.textContent ?? "", /"prompt":/)
 })
 
 test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {

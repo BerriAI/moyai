@@ -186,7 +186,7 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
     finally { setBusy(undefined) }
   }
 
-  const exampleRequest = credentials && `curl --request POST '${credentials.url.replace(/'/g, "'\\''")}' \\\n  --header 'Content-Type: application/json' \\\n  --header 'Authorization: Bearer ${credentials.token}' \\\n  --header 'x-webhook-id: your-unique-event-id' \\\n  --data '{"event":"deployment.completed"}'`
+  const exampleRequest = credentials && `curl --request POST '${credentials.url.replace(/'/g, "'\\''")}' \\\n  --header 'Content-Type: application/json' \\\n  --header 'Authorization: Bearer ${credentials.token}' \\\n  --header 'x-webhook-id: your-unique-event-id' \\\n  --data '{"prompt":"Summarize what changed in this deploy","event":"deployment.completed"}'`
 
   return <div className="bot-scoped-automations">
     <div className="panel-content">
@@ -268,7 +268,7 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
           </div>
           <small role="status">{schedulePreview} · {scheduleTimezone ?? (timezone || "Server time")}</small>
         </div> : <div className="automation-trigger-help">
-          Each request runs one task with this bot. The JSON body is passed to the bot as event context.
+          Each request runs one task with this bot. An optional <code>prompt</code> field adds the task for that run. The rest of the JSON body is passed as event context.
           {!editing || editing.triggerType !== "webhook" ? " You get a dedicated URL and token after saving." : ""}
         </div>}
         <Field label="What should run?"><textarea required rows={4} placeholder="What should run?"
@@ -285,7 +285,7 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
         <CopyValue label="Request URL" value={credentials.url} />
         <CopyValue label="Bearer token" value={credentials.token} />
         {exampleRequest && <CopyValue label="Example request" value={exampleRequest} multiline />}
-        <small>Use a unique <code>x-webhook-id</code> per event and reuse it for retries.</small>
+        <small>Add an optional <code>prompt</code> to give this run its task. Use a unique <code>x-webhook-id</code> per event and reuse it for retries.</small>
       </div>
     </ManagementDialog>}
     {history && <ManagementDialog open title={`Runs for ${history.name}`} onOpenChange={open => { if (!open) setHistory(undefined) }}>
