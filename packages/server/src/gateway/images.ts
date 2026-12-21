@@ -37,9 +37,8 @@ type Request = (path: string, init: RequestInit) => Promise<Response>
 const isWildcard = (deployment: Deployment) =>
   deployment.model_name.includes("*") || deployment.litellm_params?.model?.includes("*")
 
-async function verifyImageDeployments(request: Request, infoPath: string, ids: Set<string>) {
-  const signal = AbortSignal.timeout(4000)
-  const results = await Promise.allSettled([...ids].map(async id => {
+function verifyImageDeployments(request: Request, infoPath: string, ids: Set<string>, signal: AbortSignal) {
+  const verify = async (id: string) => {
     const response = await request(`${infoPath}?litellm_model_id=${encodeURIComponent(id)}`, { signal })
     if (!response.ok) {
       await response.body?.cancel()
@@ -50,8 +49,11 @@ async function verifyImageDeployments(request: Request, infoPath: string, ids: S
     if (!Array.isArray(data)) throw new ImageError(502, "catalog")
     const original = data.length === 1 ? data[0] : undefined
     return original?.model_info?.id === id && Boolean(original.model_name) && !isWildcard(original)
-  }))
-  return new Map([...ids].map((id, index) => [id, results[index]]))
+  }
+  return new Map([...ids].map(id => [id, verify(id).then(
+    concrete => ({ concrete }),
+    (error: unknown) => ({ concrete: false, failure: { error } }),
+  )]))
 }
 
 // Look up capabilities only when the tool is called. Some gateways expose
@@ -118,24 +120,47 @@ async function imageModel(request: Request, chat: string, requested: string | un
     for (const { model_info } of match.deployments) if (model_info?.id) ids.add(model_info.id)
     if (!match.deployments.length || match.deployments.some(d => !d.model_info?.id)) break
   }
-  const verified = await verifyImageDeployments(request, infoPath, ids)
-  const concrete = (deployment: Deployment) => {
+  const unused = new AbortController()
+  const verified = verifyImageDeployments(request, infoPath, ids, AbortSignal.any([unused.signal, AbortSignal.timeout(4000)]))
+  let firstFailure: { error: unknown } | undefined
+  const concrete = async (deployment: Deployment) => {
     const id = deployment.model_info?.id
     if (!id) return true
-    const result = verified.get(id)
-    if (result?.status === "rejected") throw result.reason
-    return result?.value === true
+    const result = await verified.get(id)
+    if (result && "failure" in result) firstFailure ??= result.failure
+    return result?.concrete === true
   }
   // The edits adapter forwards response_format even with drop_params.
   // GPT Image always returns bytes and rejects that field, including behind an alias.
   const isGptImage = (name?: string) => name && /(?:^|\/)gpt-image(?:-|$)/i.test(name)
-  for (const { id, deployments } of matches) {
-    if (deployments.length && !deployments.some(concrete)) continue
-    const inlineOnly = edit && (isGptImage(id) || deployments.some(d =>
-      [d.model_info?.key, d.model_info?.base_model, d.litellm_params?.model].some(isGptImage) && concrete(d)))
-    return { id, inlineOnly }
+  try {
+    for (const { id, deployments } of matches) {
+      let usable = !deployments.length
+      for (const deployment of deployments) {
+        if (await concrete(deployment)) {
+          usable = true
+          break
+        }
+      }
+      if (!usable) continue
+      let inlineOnly = edit && Boolean(isGptImage(id))
+      if (edit && !inlineOnly) {
+        for (const deployment of deployments) {
+          const { model_info, litellm_params } = deployment
+          if ([model_info?.key, model_info?.base_model, litellm_params?.model].some(isGptImage) &&
+              await concrete(deployment)) {
+            inlineOnly = true
+            break
+          }
+        }
+      }
+      return { id, inlineOnly }
+    }
+    if (firstFailure) throw firstFailure.error
+    throw new ImageError(403, "no_model")
+  } finally {
+    unused.abort()
   }
-  throw new ImageError(403, "no_model")
 }
 
 // Accept inline raster data only. Never fetch an image URL provided by a model.

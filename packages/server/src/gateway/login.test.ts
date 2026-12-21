@@ -1058,7 +1058,10 @@ describe("delegated LiteLLM sign-in", () => {
       "bedrock/amazon.titan-image-generator-v2", "bedrock/stability.stable-image-ultra-v1:1", "openai/gpt-image-1.5",
     ]
     const concreteImage = "openai/gpt-image-2"
+    const slowImage = "slow-image"
     const deploymentLookups: string[] = []
+    let slowLookup: AbortSignal | undefined
+    let deniedDeployment = false
     const gptImage = "openai/gpt-image-2.6-flare"
     let listGptImage = false
     let editKey = "example/legacy"
@@ -1081,6 +1084,13 @@ describe("delegated LiteLLM sign-in", () => {
         const model_name = id === "concrete-image" ? concreteImage : id === "openai-wildcard" ? "openai/*" : "bedrock/*"
         assert.ok(id)
         deploymentLookups.push(id)
+        if (deniedDeployment && id === "bedrock-wildcard") return new Response(null, { status: 503 })
+        if (id === slowImage) {
+          const signal = init.signal!
+          slowLookup = signal
+          await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+          signal.throwIfAborted()
+        }
         return Response.json({ data: [{ model_name, litellm_params: { model: model_name }, model_info: { id } }] })
       }
       if (url === issuer + "/model/info" || url === issuer + "/v1/model/info") return Response.json({ data: [
@@ -1092,6 +1102,8 @@ describe("delegated LiteLLM sign-in", () => {
         ...(wildcardCatalog ? [{
           model_name: concreteImage, litellm_params: { model: concreteImage },
           model_info: { id: "concrete-image", mode: "image_generation" },
+        }, {
+          model_name: slowImage, model_info: { id: slowImage, mode: "image_generation" },
         }] : []),
         { model_name: "high/1024-x-1536/art", model_info: { mode: "image_generation" } },
         { model_name: "art", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
@@ -1107,7 +1119,7 @@ describe("delegated LiteLLM sign-in", () => {
           { id: "chat" }, { id: "blocked" },
           { id: "high/1024-x-1536/art", mode: "image_generation" },
           ...(wildcardCatalog ? catalogOnly.map(id => ({ id, mode: "image_generation" })) : []),
-          ...(wildcardCatalog ? [{ id: concreteImage, mode: "image_generation" }] : []),
+          ...(wildcardCatalog ? [{ id: concreteImage, mode: "image_generation" }, { id: slowImage }] : []),
           ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : []),
           ...(listGptImage ? [
             { id: "other/gpt-image-2", mode: "image_generation" },
@@ -1121,6 +1133,9 @@ describe("delegated LiteLLM sign-in", () => {
       }
       const body = init.body instanceof FormData ? init.body : JSON.parse(String(init.body))
       calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
+      if (wildcardCatalog && body.model === concreteImage) {
+        assert.equal(slowLookup?.reason?.name, "AbortError", "generation must not wait for the unused lookup to time out")
+      }
       if (noImage) return Response.json({ output: [{ type: "message", text: "private text" }] })
       if (refused) return new Response("private details", { status: 403 })
       if (wildcardCatalog && catalogOnly.includes(body.model)) return new Response(null, { status: 400 })
@@ -1355,16 +1370,22 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal(generated.statusCode, 200, `Expected the deployed image model, got ${generatedModel}`)
     assert.equal(generated.rawPayload.toString("base64"), png)
     assert.equal(generatedModel, concreteImage)
-    assert.deepEqual(deploymentLookups.sort(), ["bedrock-wildcard", "concrete-image", "openai-wildcard"])
+    assert.deepEqual(deploymentLookups.sort(), ["bedrock-wildcard", "concrete-image", "openai-wildcard", slowImage])
     for (const image_model of catalogOnly) {
       const unsupported = await relay({ image_model })
       assert.equal(unsupported.statusCode, 403)
       assert.equal(unsupported.headers["x-moyai-image-error"], "no_model")
     }
     assert.equal(calls.length, 17, "catalog-only models never start generation")
+    deniedDeployment = true
+    assert.equal((await relay()).statusCode, 200, "a catalog error for one deployment must not hide a usable model")
+    assert.equal((calls.at(-1)?.body as { model?: string })?.model, concreteImage)
+    const unavailableDeployment = await relay({ image_model: catalogOnly[0] })
+    assert.equal(unavailableDeployment.statusCode, 503)
+    assert.equal(unavailableDeployment.headers["x-moyai-image-error"], "catalog")
     await login.revokeGrant(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 17)
+    assert.equal(calls.length, 18)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })
