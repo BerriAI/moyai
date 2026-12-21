@@ -203,6 +203,7 @@ function App({ account, onAccountChange }: {
     ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draft)
   const accountId = account?.id
   const [profileState, setProfileState] = React.useState<{ owner?: string; profiles: SessionProfiles }>()
+  const [appliedProfile, setAppliedProfile] = React.useState<{ accountId?: string; sessionId: string | null; name: string }>()
   const [profileError, setProfileError] = React.useState("")
   const profileRequest = React.useRef(0)
   const profiles = profileState?.owner === accountId ? profileState?.profiles : undefined
@@ -681,13 +682,18 @@ function App({ account, onAccountChange }: {
     return session
   }
 
-  const applyProfile = async (profile: SessionProfile) => {
+  const applyProfile = async (name: string, profile: SessionProfile) => {
     if (!harnesses.some(harness => harness.id === profile.harnessId)) throw new Error("This profile’s agent is unavailable.")
     if (!models.some(model => model.id === profile.modelId)) throw new Error("This profile’s model is unavailable.")
+    let sessionId = activeSessionId
     if (!activeSessionId) setDraftChoice(profile)
     else if (activeSession?.isBotChat || profile.harnessId !== selectedHarness) {
-      await switchSessionHarness(profile.harnessId, profile.modelId)
+      const session = await switchSessionHarness(profile.harnessId, profile.modelId)
+      if (session) sessionId = session.id
     } else setSessionChoice(profile)
+    if (activeSessionIdRef.current === activeSessionId || activeSessionIdRef.current === sessionId) {
+      setAppliedProfile({ accountId, sessionId, name })
+    }
   }
 
   const resolveCommandModel = (wanted: string) => {
@@ -948,6 +954,8 @@ function App({ account, onAccountChange }: {
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
             profiles={profiles}
+            appliedProfileName={appliedProfile?.accountId === accountId && appliedProfile?.sessionId === activeSessionId
+              ? appliedProfile.name : undefined}
             onApplyProfile={applyProfile}
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}

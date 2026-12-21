@@ -320,6 +320,36 @@ test("the new-session composer holds a typed draft until models finish loading",
   assert.equal(input.value, "")
 })
 
+test("the composer displays the applied profile name only while its choices match", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const { render, form } = await sessionView(t)
+  const profile = { harnessId: "claude-code", modelId: "test-model" }
+  const onApplyProfile = t.mock.fn(async () => {})
+  const choices = {
+    profiles: { fast: profile, "quick-review": profile },
+    onApplyProfile, selectedHarness: profile.harnessId, selectedModel: profile.modelId,
+  }
+  const show = (overrides = {}) => render(false, null, [], undefined, [], { ...choices, ...overrides })
+  const picker = () => form().querySelector<HTMLButtonElement>('button[aria-label^="Profile"]')!
+  const text = () => picker().querySelector(".select-value")?.textContent
+
+  await show()
+  assert.equal(text(), "Profile")
+  await act(() => picker().click())
+  const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+  await act(async () => options.find(option => option.textContent === "quick-review")!.click())
+  assert.deepEqual(onApplyProfile.mock.calls.map(call => call.arguments), [["quick-review", profile]])
+
+  await show({ appliedProfileName: "quick-review" })
+  assert.equal(text(), "quick-review")
+  assert.equal(picker().title, "quick-review")
+  assert.equal(picker().getAttribute("aria-label"), "Profile, quick-review")
+  await show({ appliedProfileName: "quick-review", selectedModel: "other-model" })
+  assert.equal(text(), "Profile")
+  await show({ appliedProfileName: "quick-review", profiles: { fast: profile } })
+  assert.equal(text(), "Profile")
+})
+
 test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { window, form, container, submit, render: show } = await sessionView(t)
@@ -375,6 +405,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
     await act(() => picker().click())
     await act(async () => document.querySelector<HTMLButtonElement>("[role='option']")!.click())
     assert.match(notice(), /model is unavailable/)
+    assert.equal(picker().querySelector(".select-value")?.textContent, "Profile")
   }
   assert.equal(onApplyProfile.mock.callCount(), 2)
   await show(false, session({ status: "running" }), [claude], false, [], choices)
