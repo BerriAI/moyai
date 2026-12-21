@@ -1,0 +1,38 @@
+name: Build and Publish Sandbox Plugin Image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t local/sandbox-plugin:test .
+
+      - name: Verify Moyai runner contract
+        run: docker run --rm --entrypoint bash local/sandbox-plugin:test -lc "$(cat hooks/verify.sh)"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        if: github.event_name != 'pull_request'
+        run: |
+          IMAGE="ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}"
+          TAG="${GITHUB_REF_NAME#v}"
+          docker tag local/sandbox-plugin:test "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:${TAG}"

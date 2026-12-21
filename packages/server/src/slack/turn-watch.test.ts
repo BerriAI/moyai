@@ -17,7 +17,10 @@ const config = loadConfig({
 const box = new SecretBox(config.sessionSecret)
 const installation = "inst-1"
 
-async function fixture(channel: string, link: Record<string, unknown> | null, correction?: Partial<Record<string, string>>) {
+async function fixture(
+  channel: string, link: Record<string, unknown> | null, correction?: Partial<Record<string, string>>,
+  opening?: Record<string, string>,
+) {
   const store = new MemoryStore()
   const sessions = new SessionOrchestrator(config, store, new WarmEndpointPoolProvider([]),
     createCheckpointStorage(config), new LiteLLMGateway(config))
@@ -33,7 +36,7 @@ async function fixture(channel: string, link: Record<string, unknown> | null, co
     text: "Check tomorrow",
     source: {
       kind: "slack", channel, senderId: "U2", linkId, delivery: channel.startsWith("D") ? "dm" : "thread",
-      botUserId: "U1", ts: "1700.1", ...(channel.startsWith("D") ? {} : { threadTs: "1700.1" }),
+      botUserId: "U1", ts: "1700.1", ...(channel.startsWith("D") ? {} : { threadTs: "1700.1" }), ...opening,
     },
   })
   if (correction) await store.appendEvent(session.id, run.id, "user_message", {
@@ -70,6 +73,19 @@ test("a relinked, missing or foreign Slack profile never carries tools into a wa
   assert.equal(foreign?.ownerTools, false)
   const otherTeam = await fixture("C1", { account: { userId: "owner", teamId: "other" }, allowChannelTools: true })
   assert.equal(otherTeam?.ownerTools, false)
+})
+
+test("an agent-authored opening keeps its marker through a wake until a person speaks", async () => {
+  const owner = { account: { userId: "owner", teamId: "team" }, allowChannelTools: true }
+  const marked = await fixture("C1", owner, undefined, { agentAuthored: "true" })
+  assert.equal(marked?.message.source.agentAuthored, "true")
+  // The owner's own later message speaks for them and drops the marker.
+  const human = await fixture("C1", owner, { ts: "1700.2" }, { agentAuthored: "true" })
+  assert.equal(human?.ownerText, "Post to <#C5>")
+  assert.equal(human?.message.source.agentAuthored, undefined)
+  // A later agent-authored message never gains authority.
+  const chained = await fixture("C1", owner, { ts: "1700.2", agentAuthored: "true" }, { agentAuthored: "true" })
+  assert.equal(chained?.message.source.agentAuthored, "true")
 })
 
 test("a correction can select recipients only for the same Slack owner and thread", async () => {

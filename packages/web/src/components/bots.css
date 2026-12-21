@@ -128,4 +128,42 @@ button.bot-connector-heading:hover:not(:disabled), .bot-connector-heading[aria-e
 .bot-sidebar-list h3 { color: var(--ui-muted); padding: 20px 10px 6px; font-size: 13px; font-weight: 500; }
 .bot-sidebar-list h3 ~ button { font-size: 13px; min-height: 36px; }
 .bot-sidebar > .sidebar-link { color: var(--ui-muted); font-size: 13px; }
-.bot-slack-name { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; overflow-wrap: anywhere; }
+.bot-settings-tabs button { display: inline-flex; align-items: center; gap: 9px; }
+.bot-slack { display: grid; gap: 12px; min-width: 0; font-size: 14px; margin-top: 16px; }
+.bot-slack h3 { font-weight: 550; font-size: 15px; margin: 4px 0 0; }
+.bot-slack header h3 { font-size: 19px; margin: 0 0 5px; }
+.bot-slack p { color: var(--ui-muted); line-height: 1.45; }
+.bot-slack-card, .bot-slack-examples { border: 1px solid var(--ui-border); border-radius: 12px; }
+.bot-slack-card { display: grid; gap: 22px; padding: 18px; }
+.bot-slack-row { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.bot-slack-copy { min-width: 0; flex: 1; }
+.bot-slack-copy h4 { font-size: 14px; font-weight: 500; margin: 0 0 2px; }
+.bot-slack-copy a, .bot-slack-examples span { color: var(--ui-accent); }
+.bot-slack-step { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--ui-secondary); font-weight: 500; }
+.bot-slack-step[data-complete=true] { background: #008b4b; color: white; }
+.bot-slack-row > button { max-width: 50%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+.bot-slack-link { text-decoration: underline dotted; text-underline-offset: 4px; color: var(--ui-foreground); }
+.bot-slack-link:disabled { opacity: .6; }
+.bot-slack-examples { background: var(--ui-secondary); }
+.bot-slack-examples p { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 12px 18px; }
+.bot-slack-examples strong { color: var(--ui-foreground); font-weight: 550; }
+.bot-slack-examples p + p { color: var(--ui-foreground); border-top: 1px solid var(--ui-border); }
+.bot-slack-picker { display: grid; gap: 10px; }
+.bot-slack-picker > div:last-child { max-height: 45dvh; overflow-y: auto; }
+.bot-slack-picker label small { margin-left: auto; color: var(--ui-muted); }
+@media (min-width: 860px) {
+  .management-dialog-wide:has(.bot-settings-tabs) { width: min(1000px, calc(100vw - 48px)); }
+  .management-dialog-body:has(> .bot-settings-tabs) {
+    display: grid; grid-template-columns: 186px minmax(0, 1fr); gap: 28px; align-items: start;
+  }
+  .bot-settings-tabs { position: sticky; top: 0; flex-direction: column; }
+  .bot-settings-tabs button { min-height: 38px; border-radius: 9px; }
+  .bot-settings-tabs + * { margin-top: 0; padding-left: 28px; border-left: 1px solid var(--ui-border); }
+}
+@media (max-width: 600px) {
+  .bot-slack-card { padding: 14px; }
+  .bot-slack-row { flex-wrap: wrap; gap: 8px; }
+  .bot-slack-copy { flex-basis: calc(100% - 36px); }
+  .bot-slack-row > button { max-width: 100%; }
+  .bot-slack-step ~ button { margin-left: 34px; }
+}

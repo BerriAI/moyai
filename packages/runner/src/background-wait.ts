@@ -124,8 +124,10 @@ type Watch = {
 const WAIT_ENDED = "The wait ended with the turn. The background task may still be running."
 
 async function watchTask(
-  workspace: string, signal: AbortSignal, deadline: number, statusFile?: string, logFile?: string, pattern?: string,
+  workspace: string, signal: AbortSignal, deadline: number, onWait: () => void,
+  statusFile?: string, logFile?: string, pattern?: string,
 ): Promise<WatchOutcome> {
+  let waiting = false
   while (true) {
     signal.throwIfAborted()
     if (statusFile) {
@@ -140,6 +142,11 @@ async function watchTask(
     }
     const remaining = deadline - performance.now()
     if (remaining <= 0) return { outcome: "timeout" }
+    signal.throwIfAborted()
+    if (!waiting) {
+      waiting = true
+      onWait()
+    }
     await delay(Math.min(POLL_MS, remaining), undefined, { signal, ref: false })
   }
 }
@@ -149,7 +156,7 @@ function waitResult(result: Record<string, unknown>, restarted: boolean) {
   return { content: [{ type: "text" as const, text }] }
 }
 
-function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: number, watchGraceMs: number) {
+function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: number, watchGraceMs: number, onWait: () => void) {
   const invalidFiles = "Watch regular, non-hidden files inside the workspace. " + waitFileLocation(workspace) +
     " If the task is already running with files elsewhere, monitor it using the launching shell tool; do not relaunch it."
   const watches = new Map<string, Watch>()
@@ -196,7 +203,7 @@ function watchSession(workspace: string, signal: AbortSignal, callBudgetMs: numb
       watches.set(taskId, task)
       const timer = setTimeout(() => removeWatch(taskId), timeout_seconds * 1000 + watchGraceMs)
       expiry.set(taskId, timer.unref())
-      void watchTask(workspace, watching, task.deadline, status_file, log_file, pattern).then(async outcome => {
+      void watchTask(workspace, watching, task.deadline, onWait, status_file, log_file, pattern).then(async outcome => {
         const logTail = log_file ? await readWatched(workspace, log_file, TAIL_BYTES) : undefined
         watching.throwIfAborted()
         task.result = { ...outcome, waitedMs: Math.floor(performance.now() - started), ...(logTail !== undefined && { logTail }) }
@@ -261,10 +268,10 @@ export function registerBackgroundWait(
 ) {
   const mcp = registerTurnMcp(app, "/background-wait/mcp")
   return {
-    begin(abort: AbortSignal) {
+    begin(abort: AbortSignal, onWait: () => void = () => {}) {
       let waitForTask: ReturnType<typeof watchSession> | undefined
       return mcp.begin(abort, signal => {
-        waitForTask ??= watchSession(workspace, signal, callBudgetMs, watchGraceMs)
+        waitForTask ??= watchSession(workspace, signal, callBudgetMs, watchGraceMs, onWait)
         return waitMcp(workspace, waitForTask)
       })
     },
