@@ -626,6 +626,9 @@ test("bot schedules stay in step with each write, show only the latest failure a
     return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
   })
   const { container, render, renderProfiles } = await sessionView(t)
+  const { onlineManager } = await import("@tanstack/react-query")
+  onlineManager.setOnline(false)
+  t.after(() => onlineManager.setOnline(true))
   const page = () => document.body.textContent!
   const click = (name: string) => clickButton(document.body, name)
   const openSchedules = async () => {
