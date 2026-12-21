@@ -109,4 +109,57 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
       })
     }
   })
+
+  void app.register(async routes => {
+    routes.removeAllContentTypeParsers()
+    routes.addContentTypeParser("*", { parseAs: "buffer" }, (_request, payload, done) => done(null, payload))
+    for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"] as const) {
+      routes.route<{ Params: { "*": string }; Body: Buffer }>({
+        method,
+        url: "/api/internal/github/api/*",
+        bodyLimit: 10 * 1024 * 1024,
+        async handler(request, reply) {
+          const auth = request.headers.authorization
+          const token = auth?.startsWith("Bearer ") ? auth.slice(7) : auth?.startsWith("token ") ? auth.slice(6) : undefined
+          if (!token) return reply.code(401).send()
+          const rawUrl = request.raw.url ?? ""
+          const prefix = "/api/internal/github/api"
+          const headerPath = typeof request.headers["x-moyai-github-path"] === "string"
+            ? request.headers["x-moyai-github-path"].trim()
+            : ""
+          const apiPath = headerPath.startsWith("/")
+            ? headerPath
+            : rawUrl.startsWith(prefix) ? rawUrl.slice(prefix.length) || "/" : `/${request.params["*"]}`
+          const headers: Record<string, string> = {}
+          for (const key of ["accept", "content-type", "if-none-match", "if-modified-since", "x-github-api-version"]) {
+            const value = request.headers[key]
+            if (typeof value === "string") headers[key] = value
+          }
+          try {
+            const response = await broker.github.githubApi(token, apiPath, {
+              method: request.method,
+              headers,
+              body: request.method !== "GET" && request.method !== "HEAD" && Buffer.isBuffer(request.body) && request.body.length > 0
+                ? new Uint8Array(request.body) : undefined,
+              signal: AbortSignal.timeout(60_000),
+            })
+            if (!response) return reply.code(403).send({ message: "Forbidden" })
+            reply.code(response.status).header("cache-control", "no-store")
+            for (const key of ["content-type", "link", "etag", "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "x-ratelimit-used", "x-oauth-scopes"]) {
+              const value = response.headers.get(key)
+              if (value) reply.header(key, value)
+            }
+            if (!response.body || request.method === "HEAD") {
+              await response.body?.cancel()
+              return reply.send()
+            }
+            return reply.send(Readable.fromWeb(response.body))
+          } catch (error) {
+            return reply.code(error instanceof GitHubAccessError ? error.statusCode : 502)
+              .send({ message: error instanceof GitHubAccessError ? error.message : "GitHub API relay request failed." })
+          }
+        },
+      })
+    }
+  })
 }

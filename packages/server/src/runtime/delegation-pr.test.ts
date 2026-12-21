@@ -103,6 +103,10 @@ async function setup(options: {
   const { server: runnerServer, endpoint: runnerEndpoint, pushBodies } = await makeRunnerServer(options.pushError)
 
   const store = new MemoryStore()
+  await store.createUser({
+    id: "user-1", email: "member@example.test", name: "Member", role: "member", teamId: null, passwordHash: null,
+    disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
 
   const session: Session = {
     id: "sess-pr-test",
@@ -224,8 +228,77 @@ async function setup(options: {
   const config = loadConfig(baseConfigValues)
   const sessions = new SessionOrchestrator(config, store, {} as never, {} as never, new LiteLLMGateway(config), github)
 
-  return { config, sessions, run, session, store, githubCalls, pushBodies, patchBodies, runnerServer }
+  return { config, sessions, run, session, store, github, githubCalls, pushBodies, patchBodies, runnerServer }
 }
+
+it("honors old delegation grants for OAuth PRs only, including at git relay redemption", async t => {
+  const { config, sessions, run, store, github, githubCalls, pushBodies, runnerServer } = await setup()
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions, github)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const binding = { runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch }
+  // Reproduce the pre-upgrade format independently of the current issuer.
+  const legacyContext = "moyai-internal-mcp-v1"
+  const legacy = new SecretBox(config.sessionSecret, legacyContext).seal("delegation", {
+    ...binding, expires: Date.now() + 60_000,
+  })
+  const current = internalMcpAccess(config, "delegation", binding)
+  const call = async (token: string, list = false) => {
+    const response = await app.inject({
+      method: "POST", url: new URL(current.url).pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", ...(list ? { method: "tools/list" } : {
+        method: "tools/call", params: { name: "open_pull_request", arguments: prInput },
+      }) },
+    })
+    assert.equal(response.statusCode, 200)
+    return response.json().result
+  }
+  assert.deepEqual((await call(legacy, true)).tools.map((tool: { name: string }) => tool.name), ["open_pull_request"])
+  assert.match((await call(current.token)).content[0].text, /outside the run's GitHub grant/)
+  const requestOnly = internalMcpAccess(config, "delegation", { ...binding, handoffOnly: true })
+  assert.match((await call(requestOnly.token)).content[0].text, /only request a handoff/)
+  assert.equal(githubCalls.length, 0)
+  assert.match((await call(legacy)).content[0].text, /\/pull\/42$/)
+  assert.equal(pushBodies.length, 1)
+  await github.connections.disconnect(run.initiatorUserId!)
+  assert.match((await call(legacy)).content[0].text, /Connect your GitHub account/)
+  const { relay } = pushBodies[0] as { relay: { capability: string } }
+  t.mock.method(globalThis, "fetch", async () => assert.fail("Unexpected Git transport"))
+  await assert.rejects(sessions.credentials.github.gitWrite(relay.capability, prInput.repository, undefined,
+    new AbortController().signal), /Connect your GitHub account/)
+  assert.equal(githubCalls.includes("installation"), false)
+})
+
+it("checks the requesting and approving scopes before creating, notifying or consuming a handoff", async t => {
+  const { sessions, run, githubCalls, pushBodies, runnerServer } = await setup()
+  t.after(() => { runnerServer.close() })
+  t.mock.method(sessions.credentials.github, "originalRequester", async () => ({ ...run, id: "first", initiatorUserId: "original" }))
+  const request = t.mock.method(sessions.credentials.github, "requestPullRequestHandoff")
+  const consume = t.mock.method(sessions.credentials.github, "consumePullRequest")
+  let notices = 0
+  sessions.notifyCredentialHandoff = async () => { notices++ }
+  const input = { ...prInput, baseBranch: "main", asOriginalRequester: true }
+  const blocked: Array<string[] | "legacy"> = [[], ["Example/other"], "legacy"]
+  for (const scope of blocked) {
+    await assert.rejects(sessions.openPullRequestFromRun(run, input, scope), { statusCode: 403 })
+  }
+  assert.equal(request.mock.callCount(), 0)
+  assert.equal(notices, 0)
+  const pending = await sessions.openPullRequestFromRun(run, input, [prInput.repository.toLowerCase()])
+  assert.ok("actionId" in pending)
+  assert.equal(notices, 1)
+  const approval = { ...prInput, handoffId: pending.actionId }
+  await assert.rejects(sessions.openPullRequestFromRun(run, approval, ["Example/other"]), { statusCode: 403 })
+  await assert.rejects(sessions.openPullRequestFromRun(run, approval, "handoff-only"), { statusCode: 403 })
+  await assert.rejects(sessions.openPullRequestFromRun(run, prInput, "handoff-only"), { statusCode: 403 })
+  assert.equal(consume.mock.callCount(), 0)
+  const requestOnly = await sessions.openPullRequestFromRun(run, input, "handoff-only")
+  assert.deepEqual(requestOnly, pending)
+  assert.equal(githubCalls.length, 0)
+  assert.equal(pushBodies.length, 0)
+})
 
 it("traces MCP pull request failures before push and on push conflict without changing HTTP 200", async t => {
   const exporter = new InMemorySpanExporter()
@@ -242,6 +315,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
   registerDelegation(app, config, store, sessions)
   t.after(async () => { await app.close(); runnerServer.close() })
   const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
     runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
     sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
   })
@@ -255,6 +329,10 @@ it("traces MCP pull request failures before push and on push conflict without ch
     return response.json().result
   }
 
+  const denied = await call({ ...prInput, repository: "Example/other" })
+  assert.equal(denied.isError, true)
+  assert.match(denied.content[0].text, /outside the run's GitHub grant/)
+  assert.equal(githubCalls.length, 0)
   const invalidBranch = await call({ ...prInput, branch: "main" })
   assert.equal(invalidBranch.isError, true)
   assert.match(invalidBranch.content[0].text, /Create a feature branch/)
@@ -272,12 +350,13 @@ it("traces MCP pull request failures before push and on push conflict without ch
 
   const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.open_pull_request")
   assert.deepEqual(spans.map(span => span.status), [
+    { code: SpanStatusCode.ERROR, message: "HTTP 403" },
     { code: SpanStatusCode.ERROR, message: "HTTP 422" },
     { code: SpanStatusCode.ERROR, message: "HTTP 409" },
     { code: SpanStatusCode.OK },
   ])
-  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "push", "publish"])
-  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, reason, undefined])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "prepare", "push", "publish"])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, undefined, reason, undefined])
 })
 
 it("records a filtered exception for an unexpected MCP pull request failure", async t => {
@@ -299,6 +378,7 @@ it("records a filtered exception for an unexpected MCP pull request failure", as
     return getSession(id)
   })
   const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
     runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
     sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
   })

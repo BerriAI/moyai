@@ -602,30 +602,6 @@ describe("organization GitHub App access", () => {
     }
   })
 
-  it("denies installation review comments and finds matching comments from the configured actor", async () => {
-    const bodies: string[] = []
-    const github = new GitHubAccess(config, async (input, init) => {
-      const url = new URL(String(input))
-      if (url.pathname.endsWith("/installation")) return json(installation)
-      if (url.pathname.endsWith("/access_tokens")) {
-        return json({ token: "fixture-installation", expires_at: new Date(now + 3_600_000).toISOString() })
-      }
-      assert.equal(url.pathname, "/repos/Example/repo-1/issues/19/comments")
-      if (init?.method === "POST") {
-        bodies.push(JSON.parse(String(init.body)).body)
-        return json({}, 201)
-      }
-      return json([
-        { id: 7, body: "@greptileai", user: { login: "moyai-test[bot]" } },
-        { id: 8, body: "bugbot run", user: { login: "moyai-test[bot]" } },
-        { id: 9, body: "@greptileai", user: { login: "other-user" } },
-      ])
-    }, () => now)
-    await assert.rejects(github.commentOnSessionPullRequest("member", "Example/repo-1", 19, "@greptileai"), { statusCode: 403 })
-    assert.deepEqual(bodies, [])
-    assert.equal(await github.latestSessionPullRequestTrigger("member", "Example/repo-1", 19, "@greptileai"), 7)
-  })
-
   it("prefers a linked legacy OAuth client over the legacy installation", async () => {
     const origin = "https://moyai.example.com"
     const user = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
@@ -834,13 +810,13 @@ describe("organization GitHub App access", () => {
     const { promptPrefix } = await githubFixture().github.workspaceContext()
     assert.match(promptPrefix, /Questions and reviews are read-only/)
     assert.match(promptPrefix, /current requester asks.*open or update a PR by default using their linked GitHub account/)
-    assert.match(promptPrefix, /use only open_pull_request on the moyai MCP server/)
+    assert.match(promptPrefix, /use open_pull_request on the moyai MCP server/)
     assert.match(promptPrefix, /open_pull_request tool on the moyai MCP server/)
     assert.doesNotMatch(promptPrefix, /push the task branch to origin/)
     assert.match(promptPrefix, /bring any remote commits into your local branch without force-pushing/)
     assert.match(promptPrefix, /Never push without GitHub authorization or to the base or default branch/)
     assert.match(promptPrefix, /local-only changes local.*no PR, push only if explicitly requested/)
-    assert.match(promptPrefix, /Do not use gh pr create.*GitHub access from the shell is read-only/)
+    assert.match(promptPrefix, /structured github_\* MCP tools.*authenticated gh CLI/)
     assert.match(promptPrefix, /Link the PR and any verified preview/)
   })
 

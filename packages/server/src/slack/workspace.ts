@@ -17,6 +17,7 @@ import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./tel
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
+import type { HarnessPolicyConfig } from "../harness-policy.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, signInBlocks, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
@@ -359,7 +360,7 @@ export class SlackWorkspace {
 
   constructor(
     private readonly store: Store,
-    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp">,
+    config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp"> & HarnessPolicyConfig,
     sessions: SlackWorkspaceSessions,
     login?: SenderLogin,
     private readonly verify = testSlackToken,
@@ -386,7 +387,7 @@ export class SlackWorkspace {
     this.profiles = new ProfileStore(store, this.box)
     const commands = new SlackSessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
-      listModels, this.profiles)
+      listModels, this.profiles, config)
     this.commands = commands
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
       installation => this.botClient(installation), commands)
@@ -490,6 +491,20 @@ export class SlackWorkspace {
     return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
   }
 
+  /** The Slack thread a managed bot's session was opened from, if it belongs to this workspace. */
+  async managedThreadFor(session: Pick<Session, "id" | "userId" | "teamId" | "botId">): Promise<SlackThread | null> {
+    if (!session.botId) return null
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId) return null
+    const prefix = `${session.botId}/`
+    const bindings = await this.messages.conversations(settings.installation, { id: session.userId, teamId: session.teamId })
+    const binding = bindings.find(b => b.sessionId === session.id && b.conversationId.startsWith(prefix))
+    if (!binding) return null
+    const [channel, threadTs] = binding.conversationId.slice(prefix.length).split("/")
+    if (!channel || !threadTs) return null
+    return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
+  }
+
   isActiveThread(installation: string, channel: string, threadTs: string) {
     return this.threads.active(installation, channel, threadTs)
   }
@@ -532,19 +547,34 @@ export class SlackWorkspace {
     await checkMembership(client, channel, senderId)
     if (!cursor) await this.threads.watch(installation, channel, threadTs, session.id, senderId)
     const page = await replyPage(client, channel, threadTs, botUserId, cursor, undefined, oldest)
-    const authors = new Map<string, Promise<string>>()
+    const names = new Map<string, Promise<string | undefined>>()
+    const resolve = (id: string) => {
+      if (!names.has(id)) names.set(id, lookupSlackUser(token, id).then(profile => profile.displayName))
+      return names.get(id)!
+    }
     for (const message of page.messages) {
       const id = message.senderId
-      if (!id || message.bot || id === senderId || id === botUserId || authors.has(id)) continue
-      authors.set(id, lookupSlackUser(token, id).then(profile => profile.displayName ?? id))
+      if (id && !message.bot && id !== senderId && id !== botUserId) void resolve(id)
+      for (const [, mention] of message.text.matchAll(/<@([A-Z0-9]+)>/g)) {
+        if (mention !== botUserId) void resolve(mention)
+      }
     }
-    for (const message of page.messages) message.author = await authors.get(message.senderId) ?? message.author
+    const users: Record<string, string> = {}
+    for (const [id, pending] of names) {
+      const name = await pending
+      if (name) users[id] = name
+    }
+    for (const message of page.messages) {
+      const id = message.senderId
+      if (id && !message.bot && id !== senderId && users[id]) message.author = users[id]
+    }
     // A reconnect, unlink or team change during Slack I/O invalidates the result.
     if ((await this.current())?.installation !== installation ||
         !await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    return { ...base, threadTs, messages: page.messages, nextCursor: page.nextCursor }
+    return { ...base, threadTs, messages: page.messages, nextCursor: page.nextCursor,
+      ...(Object.keys(users).length ? { users } : {}) }
   }
 
   async attachmentSource(owner: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {

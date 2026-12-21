@@ -113,6 +113,11 @@ test("unfinished Slack markup cannot absorb the next link or channel", () => {
   assert.equal(slackVisibleText(text), "<https://example.org/start R&D <#C1|open #release")
 })
 
+test("Slack mentions use known display names and fall back to the raw user ID", () => {
+  assert.equal(slackVisibleText("<@U1> ask <@U9> and <@U7>", "U1", { U9: "Riley" }), "@Moyai ask @Riley and @U7")
+  assert.equal(slackVisibleText("ping <@U9>"), "ping @U9")
+})
+
 test("Slack command summary documents every supported command keyword", () => {
   for (const keyword of SLACK_COMMAND_KEYWORDS) {
     assert.ok(SLACK_COMMANDS_SUMMARY.includes(`!${keyword}`), `missing !${keyword} in SLACK_COMMANDS_SUMMARY`)

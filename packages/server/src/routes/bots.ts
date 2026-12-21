@@ -11,6 +11,7 @@ import { canUseBot } from "../runtime/bot-access.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { readHarnessPolicy } from "../harness-policy.js"
 
 const BotUpdateSchema = BotSchema.pick({
   name: true,
@@ -19,6 +20,7 @@ const BotUpdateSchema = BotSchema.pick({
   avatarColor: true,
   systemPrompt: true,
   harnessId: true,
+  blueprintId: true,
   modelId: true,
   maxChildSessions: true,
   enabled: true,
@@ -77,7 +79,9 @@ export function registerBotRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
-  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask">,
+  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask" | "getBlueprint"> & {
+    sandboxRegistry?: Pick<SessionOrchestrator["sandboxRegistry"], "refreshIfStale">
+  },
   skills: SkillsHub,
 ): void {
   const visibleBot = (bot: Bot, userId: string) =>
@@ -124,7 +128,11 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const now = new Date().toISOString()
     const body = (request.body ?? {}) as Record<string, unknown>
-    const defaults = body.harnessId == null || body.modelId == null ? await resolveSessionDefaults(store, config) : undefined
+    const defaults = body.harnessId == null || body.modelId == null
+      ? await resolveSessionDefaults(store, config, (await readHarnessPolicy(store, {
+          userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
+        }, config)).disabled)
+      : undefined
     const parsed = BotSchema.safeParse({
       id: `bot-${randomUUID()}`,
       name: body.name,
@@ -145,6 +153,12 @@ export function registerBotRoutes(
     })
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = parsed.data
+    await orchestrator.sandboxRegistry?.refreshIfStale()
+    try {
+      orchestrator.getBlueprint(bot.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
+    } catch {
+      return reply.status(400).send({ error: `Unknown sandbox '${bot.blueprintId}'.` })
+    }
     await store.upsertBot(bot)
     return reply.status(201).send({ bot })
   })
@@ -153,10 +167,20 @@ export function registerBotRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
+    const parsed = BotUpdateSchema.safeParse(request.body ?? {})
+    if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
+    if (parsed.data.blueprintId !== undefined) {
+      await orchestrator.sandboxRegistry?.refreshIfStale()
+      try {
+        orchestrator.getBlueprint(parsed.data.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
+      } catch {
+        return reply.status(400).send({ error: `Unknown sandbox '${parsed.data.blueprintId}'.` })
+      }
+    }
     const bot = await store.withTaskLock(id, null, async tx => {
       const existing = await tx.getBot(id)
       if (!existing || existing.ownerId !== user.id) return null
-      const { expectedUpdatedAt, ...patch } = BotUpdateSchema.parse(request.body ?? {})
+      const { expectedUpdatedAt, ...patch } = parsed.data
       if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updatedAt) {
         throw taskError(409, "This bot changed while you were editing. Reload to see its latest instructions.")
       }
@@ -177,7 +201,7 @@ export function registerBotRoutes(
     const bot = await store.getBot(id)
     if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
-    const session = await orchestrator.createSession({ ...chatSettings(bot), userId: user.id, teamId: user.teamId })
+    const session = await orchestrator.createSession({ ...chatSettings(bot), userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" })
     return { session }
   })
 

@@ -683,6 +683,74 @@ describe("bot child sessions", () => {
     })
   }
 
+  it("hands the owner's principal and the bot's MCP selection to workers started from the owner's bot thread", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    const access = t.mock.method(LiteLLMGateway.prototype, "runnerAccess")
+    const userId = "user-dev"
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name: "What If", systemPrompt: "Gather customer intel.", harnessId: "codex", maxChildSessions: 3,
+    } })).json().bot
+    // A managed-bot Slack thread: the owner's bot session that is not a private chat.
+    const thread = await orchestrator.createSession({ userId, botId: bot.id })
+    const detail = await app.inject({ method: "GET", url: "/api/sessions/" + thread.id })
+    assert.equal(detail.json().session.botPersonalTools, false)
+    const turns: RunnerTurnRequest[] = []
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(turn)
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Intel gathered." }) + "\n")
+    })
+    const wait = async (condition: () => boolean | Promise<boolean>) => {
+      for (let i = 0; i < 250; i++) {
+        if (await condition()) return
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      assert.fail("Expected bot turn did not arrive")
+    }
+    const { run } = await orchestrator.startTurn({ userId, sessionId: thread.id, interactive: true, prompt: "Run the drop",
+      initiator: { source: "slack", userId } })
+    await wait(() => pending.has(run.id))
+    const invoke = (name: string, args: Record<string, unknown>) => toolCaller(app, config, store)(run.id, undefined, name, args)
+    const created = await invoke("create_session", { prompt: "Collect Linear issues", operationKey: "worker" })
+    assert.ok(!created.result?.isError)
+    const sessionId = parseJson(created.result).session.id
+    await wait(() => turns.length === 2)
+    assert.equal(turns[1].sessionId, sessionId)
+    // The owner's thread turn gets tools; the worker gets only the task MCP grant under the owner.
+    assert.deepEqual(access.mock.calls.map(call => [call.arguments[3], call.arguments[6]]), [[true, undefined], [false, "owner-task"]])
+    const childRun = await store.getRun(turns[1].runId)
+    assert.equal(childRun?.initiatorUserId, userId)
+    assert.equal(childRun?.initiatorSource, "slack")
+    assert.equal(turns[1].computerKey, undefined)
+    assert.equal(turns[1].sessionLookup, undefined)
+    assert.equal(turns[1].steeringKey, undefined)
+    // Workers cannot pass the owner's principal further down.
+    const nested = await toolCaller(app, config, store)(turns[1].runId, undefined, "create_session", { prompt: "Nested" })
+    if (!nested.result?.isError) {
+      await wait(() => turns.length === 3)
+      assert.equal((await store.getRun(turns[2].runId))?.initiatorUserId, null)
+      assert.equal(access.mock.calls[2]?.arguments[6], undefined)
+    }
+    // A worker the thread prepares first and starts later gets the same grant.
+    const prepared = parseJson((await invoke("create_session", { title: "Showdown", operationKey: "later" })).result)
+    assert.equal(prepared.run, null)
+    const count = turns.length
+    const sent = await invoke("send_message", { sessionId: prepared.session.id, prompt: "Compare models", operationKey: "first" })
+    assert.equal(parseJson(sent.result).delivery, "started")
+    await wait(() => turns.length === count + 1)
+    const preparedTurn = turns[count]
+    assert.equal(preparedTurn.sessionId, prepared.session.id)
+    assert.equal((await store.getRun(preparedTurn.runId))?.initiatorUserId, userId)
+    assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
+    for (const finish of pending.values()) finish()
+    await wait(async () => !!(await store.getRun(turns[1].runId))?.finishedAt)
+  })
+
   it("respects chat-only settings for both immediate and prepared work", async t => {
     const { app, config, store, orchestrator, close } = await fixture()
     t.after(close)
@@ -790,9 +858,11 @@ describe("session scheduling tools", () => {
       event, prompt: "Report the latest result", repository, prNumber, ...extra,
     })
     let allowed = false
+    let state: "open" | "closed" = "open"
+    t.mock.method(GitHubAccess.prototype, "isRegisteredGitHubLogin", async (login: string) => login === "alice")
     t.mock.method(GitHubAccess.prototype, "sessionPullRequestDetails", async () => {
       if (!allowed) throw new Error("Forbidden")
-      return { state: "open", headSha, mergeable: true, mergeableState: "clean" }
+      return { state, headSha, mergeable: true, mergeableState: "clean" }
     })
     assert.equal((await watch("pr_comment")).result?.isError, true)
     allowed = true
@@ -828,9 +898,12 @@ describe("session scheduling tools", () => {
     assert.equal((await rows()).filter(r => r.dueAt).length, 3)
     await call("watching", undefined, "cancel_scheduled_task", { id: comments.id })
     await store.updateRun("watching", { status: "completed", finishedAt: new Date().toISOString() })
+    const tickWhenIdle = async () => {
+      for (let i = 0; i < 100 && await store.hasUnfinishedRun(session.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
+      await orchestrator.wakes.tick()
+    }
     await orchestrator.wakes.tick()
-    for (let i = 0; i < 100 && await store.hasUnfinishedRun(session.id); i++) await new Promise(resolve => setTimeout(resolve, 5))
-    await orchestrator.wakes.tick()
+    await tickWhenIdle()
     assert.equal((await store.listRuns(session.id)).filter(r => r.prompt.includes("concluded success")).length, 1)
     assert.deepEqual((await rows()).map(r => [r.id, r.dueAt]), [[check.id, null]])
     const fork = { action: "completed", check_run: { ...completed, name: "lint", pull_requests: [] } }
@@ -843,7 +916,17 @@ describe("session scheduling tools", () => {
     await store.deleteWebhookDelivery("github:fork-check")
     assert.equal((await send("check_run", fork, "fork-check")).json().deduplicated, false)
     assert.equal((await rows())[0].dueAt, null)
-    await send("pull_request", { action: "closed", pull_request: { number: prNumber, head: { sha: headSha } } })
+    // This PR was opened outside Moyai. Its watch owner verifies the close,
+    // so a stale delivery after reopening cannot cancel the watch.
+    const closed = { action: "closed", pull_request: { number: prNumber, head: { sha: headSha } } }
+    const turns = (await store.listRuns(session.id)).length
+    await send("pull_request", closed)
+    await tickWhenIdle()
+    assert.deepEqual((await rows()).map(r => [r.id, r.dueAt]), [[check.id, null]])
+    assert.equal((await store.listRuns(session.id)).length, turns)
+    state = "closed"
+    await send("pull_request", closed)
+    await orchestrator.wakes.tick()
     assert.deepEqual(await rows(), [])
   })
 })
