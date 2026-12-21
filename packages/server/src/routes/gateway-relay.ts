@@ -487,7 +487,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               relaySpan.setAttribute("gen_ai.request.model", modelId)
             }
             const policy = path === "/v1/messages/count_tokens" ? undefined
-              : await gateway.modelPolicy(modelId, access.service ? null : access.userId, access.service ? undefined : revision)
+              : await gateway.modelPolicy(modelId, access.service ? null : access.userId, access.service ? undefined : revision,
+                !script && modelId === run.modelId ? run.reasoningEffort : undefined)
             if (script) {
               await checkOwner() // Discovery can outlast the turn.
               await checkScriptTeam()

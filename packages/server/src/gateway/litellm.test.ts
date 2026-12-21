@@ -136,6 +136,40 @@ describe("gateway model metadata", () => {
     assert.equal(count.mock.calls.filter(call => new URL(String(call.arguments[0])).pathname === "/model/info").length, 1)
   })
 
+  it("derives per-model effort levels from declared lists and capability flags", async t => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const path = new URL(String(input)).pathname
+      if (path === "/v1/models") return Response.json({ data: [{ id: "declared" }] })
+      if (path === "/v1/model/info") return Response.json({ data: [] })
+      assert.equal(path, "/model/info")
+      return Response.json({ data: [
+        { model_name: "declared", model_info: { mode: "chat", supports_reasoning: true, reasoning_effort_levels: ["high", "low", "none", "xhigh"] } },
+        { model_name: "flagged", model_info: { mode: "chat", supports_reasoning: true, supports_minimal_reasoning_effort: true, supports_xhigh_reasoning_effort: true } },
+        { model_name: "adaptive", model_info: { mode: "chat", supports_adaptive_thinking: true } },
+        { model_name: "plain", model_info: { mode: "chat" } },
+        { model_name: "split", model_info: { mode: "chat", supports_reasoning: true, reasoning_effort_levels: ["low", "medium"] } },
+        { model_name: "split", model_info: { mode: "chat", supports_reasoning: true, reasoning_effort_levels: ["medium", "high"] } },
+      ] })
+    })
+    const gateway = new LiteLLMGateway(config)
+    assert.deepEqual(await gateway.supportedEfforts("declared"), ["low", "high", "xhigh"])
+    assert.deepEqual(await gateway.supportedEfforts("flagged"), ["minimal", "low", "medium", "high", "xhigh"])
+    assert.deepEqual(await gateway.supportedEfforts("adaptive"), ["low", "medium", "high", "max"])
+    // Adaptive-only models keep a policy so a pinned session effort has a vehicle.
+    assert.deepEqual(await gateway.modelPolicy("adaptive"),
+      { reasoningEffort: undefined, adaptiveThinking: true, maxOutputTokens: undefined })
+    const adaptive = { maxOutputTokens: undefined, adaptiveThinking: true, reasoningEffort: "max", reasoningEffortPinned: true }
+    assert.deepEqual(await gateway.modelPolicy("adaptive", undefined, undefined, "max"), adaptive)
+    assert.deepEqual((await gateway.directModelMetadata("adaptive", "max"))?.policy, adaptive)
+    assert.equal((await gateway.directModelMetadata("declared", "max"))?.policy?.reasoningEffortPinned, undefined)
+    assert.equal((await gateway.modelPolicy("split", undefined, undefined, "low"))?.reasoningEffortPinned, undefined)
+    assert.equal((await gateway.modelPolicy("declared"))?.reasoningEffort, undefined)
+    assert.deepEqual(await gateway.supportedEfforts("plain"), [])
+    assert.equal(await gateway.supportedEfforts("unknown"), undefined)
+    // Only levels every deployment of a group accepts can be offered.
+    assert.deepEqual(await gateway.supportedEfforts("split"), ["medium"])
+  })
+
   it("scopes metadata by caller and sign-in revision and preserves the list if metadata is unavailable", async () => {
     const metadataCalls: string[] = []
     const login = {

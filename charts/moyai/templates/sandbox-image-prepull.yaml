@@ -81,6 +81,20 @@ metadata:
     {{- include "moyai.labels" $root | nindent 4 }}
     app.kubernetes.io/component: {{ $entry.component }}
 spec:
+  {{- $strategy := $prepull.updateStrategy | default dict }}
+  {{- $strategyType := $strategy.type | default "RollingUpdate" }}
+  updateStrategy:
+    type: {{ $strategyType }}
+    {{- if eq $strategyType "RollingUpdate" }}
+    {{- $rollingUpdate := $strategy.rollingUpdate | default (dict "maxUnavailable" "25%" "maxSurge" 0) }}
+    {{- $unavailableIsZero := regexMatch "^0+%?$" (dig "maxUnavailable" 1 $rollingUpdate | toString) }}
+    {{- $surgeIsZero := regexMatch "^0+%?$" (dig "maxSurge" 0 $rollingUpdate | toString) }}
+    {{- if eq $unavailableIsZero $surgeIsZero }}
+    {{- fail (printf "%s: exactly one of rollingUpdate.maxUnavailable and rollingUpdate.maxSurge must be non-zero" $prepullName) }}
+    {{- end }}
+    rollingUpdate:
+      {{- toYaml $rollingUpdate | nindent 6 }}
+    {{- end }}
   selector:
     matchLabels:
       {{- include "moyai.selectorLabels" $root | nindent 6 }}

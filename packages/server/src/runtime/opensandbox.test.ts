@@ -12,11 +12,12 @@ import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER, type SandboxPoolsConfig }
 import { createRunnerApp } from "@moyai/runner"
 import pg from "pg"
 import { loadConfig } from "../config.js"
-import { PostgresStore } from "../db/store.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
 import {
   createSandboxProvider, OpenSandboxProvider, waitForReadyReserve, WarmPoolExhausted, type SandboxProvider,
 } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
+import { RuntimeSettings } from "./runtime-settings.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
 const idleActivity = { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null }
@@ -102,12 +103,13 @@ describe("OpenSandbox ready timeout configuration", () => {
   it("applies live blueprint images and placement without claiming a warm runner from the previous configuration", async t => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
     let settings: SandboxPoolsConfig = { pools: [], blueprintOverrides: {} }
-    const provider = new OpenSandboxProvider(loadConfig({
+    const config = loadConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:default",
-      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
-      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
-    }), undefined, undefined, async () => settings)
+    })
+    const runtimeSettings = new RuntimeSettings(config, new MemoryStore())
+    await runtimeSettings.save({ openSandboxWarmPoolMin: 1, openSandboxWarmPoolMax: 1 })
+    const provider = new OpenSandboxProvider(config, undefined, undefined, runtimeSettings, async () => settings)
     t.after(() => provider.close())
     const create = t.mock.method(Sandbox, "create", async (_options: Parameters<typeof Sandbox.create>[0]) => ({
       id: `runner-${create.mock.callCount() + 1}`,
@@ -512,7 +514,7 @@ describe("OpenSandbox warm capacity", () => {
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_RESERVE: "17",
       MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "5",
-    }), undefined, undefined, async () => {
+    }), undefined, undefined, undefined, async () => {
       if (++reads === 1) throw new Error("settings unavailable")
       return { pools: [], blueprintOverrides: { [blueprint.id]: { imageRef } } }
     })

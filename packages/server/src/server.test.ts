@@ -947,7 +947,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
       durable: Store; config: ReturnType<typeof loadConfig>; sandboxes: SandboxProvider
     }
     orchestrator.durable = server.store
-    orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+    const savedRuntime = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: { blueprints: { "portable-default": { idleTimeoutSeconds: 0 } } },
+    })
+    assert.equal(savedRuntime.statusCode, 200, savedRuntime.body)
     const renewals: [string, number][] = []
     orchestrator.sandboxes.renew = async (sandboxId, seconds) => { renewals.push([sandboxId, seconds]) }
 
@@ -1044,7 +1049,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
       getCommandTrace: async () => ({}),
       withSession: server.store.withSession.bind(server.store),
     }
-    orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+    const savedRuntime = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: { blueprints: { "portable-default": { idleTimeoutSeconds: 0 } } },
+    })
+    assert.equal(savedRuntime.statusCode, 200, savedRuntime.body)
 
     const delivery = server.orchestrator.deliverControl({
       id: `interrupt-${run!.id}`, kind: "interrupt", runId: run!.id, sessionId,
@@ -1084,7 +1094,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
             hasDeliveredInterrupt: async () => true,
           }), session)),
       }
-      orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+      const savedRuntime = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: { blueprints: { "portable-default": { idleTimeoutSeconds: 0 } } },
+    })
+    assert.equal(savedRuntime.statusCode, 200, savedRuntime.body)
 
       if (path === "interruptSession") {
         assert.equal(await server.orchestrator.interruptSession(sessionId), true)
@@ -2770,7 +2785,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal((await store.getSession(sourceId))?.status, "idle")
 
     // Recovery: a checkpoint whose renewal used the whole window and whose POST is still in flight.
-    const session = { id: sourceId, status: "checkpointing", sandboxId: "sb", updatedAt: new Date(startedAt).toISOString() }
+    const session = { id: sourceId, status: "checkpointing", sandboxId: "sb", checkpointStartedAt: new Date(startedAt).toISOString() }
     const run = { id: "run-1", sessionId: sourceId, finishedAt: null }
     let claims = 0
     const recovery = orchestrator as unknown as { durable: unknown }
@@ -2795,7 +2810,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(checkpointAbandonedAfterMs(storage), budget + CHECKPOINT_RECOVERY_MARGIN_MS)
     assert.equal(checkpointAbandonedAfterMs(storage, true), budget + CHECKPOINT_RECOVERY_MARGIN_MS + CHECKPOINT_LEASE_RENEWAL_WINDOW_MS)
     delete sandboxes.renew
-    session.updatedAt = new Date(Date.now() - budget - CHECKPOINT_RECOVERY_MARGIN_MS).toISOString()
+    session.checkpointStartedAt = new Date(Date.now() - budget - CHECKPOINT_RECOVERY_MARGIN_MS).toISOString()
     await orchestrator.recoverTurn(command, signal)
     assert.equal(claims, 2)
   })
