@@ -10,7 +10,7 @@ describe("platform tools JSON catalog", () => {
   it("parses the declarative JSON catalog with all platform feature groups", () => {
     const parsed = PlatformToolCatalogSchema.parse(PLATFORM_TOOLS_CATALOG)
     assert.equal(parsed.version, "1.0")
-    assert.deepEqual(Object.keys(parsed.features).sort(), ["automations", "bots", "schedules", "sessions"])
+    assert.deepEqual(Object.keys(parsed.features).sort(), ["automations", "bots", "outcomes", "schedules", "sessions"])
     assert.ok(parsed.features.automations.tools.some((t) => t.name === "create_automation" && t.access === "write"))
     assert.ok(parsed.features.automations.tools.some((t) => t.name === "list_automations" && t.access === "read"))
   })
@@ -42,5 +42,15 @@ describe("platform tools JSON catalog", () => {
     assert.ok(resolved.allowedTools.includes("create_automation"))
     assert.ok(!resolved.allowedTools.includes("create_session"))
     assert.ok(!resolved.allowedTools.includes("delegate_to_bot"))
+  })
+  it("lets every caller read outcomes but only bots and background turns write them", () => {
+    const writers = ["define_metric", "record_metric", "upsert_dashboard", "post_feed"]
+    const person = resolveAllowedPlatformTools("interactive_user")
+    for (const tool of ["list_outcomes", "outcome_state", "read_feed"]) assert.ok(person.allowedTools.includes(tool))
+    for (const tool of writers) assert.ok(!person.allowedTools.includes(tool), `expected ${tool} to be denied for people`)
+    for (const role of ["bot", "background"] as const) {
+      const resolved = resolveAllowedPlatformTools(role)
+      for (const tool of writers) assert.ok(resolved.allowedTools.includes(tool), `expected ${tool} for ${role}`)
+    }
   })
 })

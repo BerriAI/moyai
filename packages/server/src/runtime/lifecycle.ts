@@ -16,6 +16,7 @@ import {
   redactRunnerEvent,
   RunnerStreamEventSchema,
   RunnerGitPushConflictReason,
+  RunnerGitRebaseResult,
   type Blueprint,
   type Bot,
   type HarnessEntry,
@@ -47,12 +48,14 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { MemoryStore, PostgresStore, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
+import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
+import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
+import type { HindsightSettings } from "./hindsight-settings.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -73,7 +76,7 @@ import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
-import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
+import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession extends HarnessSubject {
@@ -81,6 +84,7 @@ interface NewSession extends HarnessSubject {
   harnessId?: string
   blueprintId?: string
   modelId?: string
+  reasoningEffort?: Session["reasoningEffort"]
   folderId?: string | null
   boardStage?: Session["boardStage"]
   backlogDraft?: Session["backlogDraft"]
@@ -115,6 +119,7 @@ interface TurnInput {
   sessionId: string
   prompt: string
   modelId?: string
+  reasoningEffort?: Session["reasoningEffort"]
   operationKey?: string
   userId: string
   teamId?: string | null
@@ -378,6 +383,8 @@ export class SessionOrchestrator {
     workspaceTools?: WorkspaceTools,
     private readonly workloadIdentity?: WorkloadIdentity,
     sandboxRegistry?: SandboxRegistry,
+    private readonly runtimeSettings?: RuntimeSettings,
+    private readonly hindsightSettings?: HindsightSettings,
   ) {
     this.sandboxRegistry = sandboxRegistry ?? new SandboxRegistry(store)
     this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
@@ -435,8 +442,26 @@ export class SessionOrchestrator {
     return h
   }
 
+  private runtime(): Pick<
+    EffectiveRuntimeSettings,
+    | "sandboxIdleTimeoutSeconds"
+    | "releaseTaskSandboxesAfterTurn"
+    | "blueprintPrepareCommands"
+    | "blueprintIdleTimeouts"
+    | "blueprints"
+  > {
+    if (this.runtimeSettings) return this.runtimeSettings.snapshot()
+    return {
+      sandboxIdleTimeoutSeconds: this.config.sandboxIdleTimeoutSeconds,
+      releaseTaskSandboxesAfterTurn: this.config.releaseTaskSandboxesAfterTurn,
+      blueprintPrepareCommands: this.config.blueprintPrepareCommands ?? {},
+      blueprintIdleTimeouts: this.config.blueprintIdleTimeouts ?? {},
+      blueprints: this.blueprints,
+    }
+  }
+
   listBlueprints(teamId?: string | null): Blueprint[] {
-    const byId = new Map<string, Blueprint>(this.blueprints)
+    const byId = new Map<string, Blueprint>(this.runtime().blueprints)
     for (const blueprint of this.sandboxRegistry.listBlueprints(teamId !== undefined ? { teamId } : {})) {
       byId.set(blueprint.id, blueprint)
     }
@@ -444,7 +469,7 @@ export class SessionOrchestrator {
   }
 
   private findBlueprint(id: string): Blueprint | undefined {
-    return this.sandboxRegistry.getBlueprint(id) ?? this.blueprints.get(id)
+    return this.sandboxRegistry.getBlueprint(id) ?? this.runtime().blueprints.get(id)
   }
 
   getBlueprint(id = "portable-default", access?: { teamId?: string | null; isAdmin?: boolean; includeDisabled?: boolean }): Blueprint {
@@ -455,7 +480,7 @@ export class SessionOrchestrator {
       }
       return this.sandboxRegistry.getBlueprint(id)!
     }
-    const b = this.blueprints.get(id)
+    const b = this.runtime().blueprints.get(id)
     if (!b) throw new Error(`Unknown blueprint '${id}'`)
     return b
   }
@@ -928,6 +953,7 @@ export class SessionOrchestrator {
       harnessId: harness.id,
       blueprintId: blueprint.id,
       modelId: params.modelId,
+      reasoningEffort: params.reasoningEffort ?? null,
       runtimeProfile: blueprint.runtimeProfile,
       status: "idle",
       nativeSessionId: null,
@@ -1067,6 +1093,7 @@ export class SessionOrchestrator {
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
         modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
+        reasoningEffort: input.prepared ? input.reasoningEffort : undefined,
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
         initiator,
         mentions: input.mentions,
@@ -1145,10 +1172,14 @@ export class SessionOrchestrator {
       modelId = !session.botChatModelOverride && bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
+    // A web model switch and its new effort arrive together on the first message.
+    const reasoningEffort = modelId === session.modelId ? session.reasoningEffort ?? null
+      : modelId === params.modelId ? params.reasoningEffort ?? null : null
     const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
     if (modelId !== session.modelId || clearStage || session.backlogDraft) {
       await store.updateSession(session.id, {
         modelId,
+        ...(modelId !== session.modelId && { reasoningEffort }),
         ...(clearStage && { boardStage: null }),
         ...(session.backlogDraft && { backlogDraft: null }),
       })
@@ -1163,7 +1194,7 @@ export class SessionOrchestrator {
     const initiator = (!params.background || delegatedChild) && (!params.followup || timer) && params.initiator
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
-      prompt: params.prompt, harnessId: session.harnessId, modelId,
+      prompt: params.prompt, harnessId: session.harnessId, modelId, reasoningEffort,
       initiatorUserId: automationCreatorId ?? (initiator ? initiator.userId : null),
       initiatorSource: automationCreatorId ? "automation" : initiator ? initiator.source : "system",
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
@@ -1289,16 +1320,25 @@ export class SessionOrchestrator {
     return this.emitEvent(sessionId, runId, kind, payload)
   }
 
+  private checkpointInProgress(session: Session, now = Date.now()): boolean {
+    return !!session.checkpointStartedAt && now - Date.parse(session.checkpointStartedAt) <
+      checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)
+  }
+
+  private async observeCheckpoint(tx: Store, session: Session): Promise<boolean> {
+    if (session.status !== "checkpointing") return false
+    if (session.checkpointStartedAt) return this.checkpointInProgress(session)
+    await tx.updateSession(session.id, { checkpointStartedAt: new Date().toISOString() })
+    return true
+  }
+
   async recoverTurn(command: SessionCommand, signal: AbortSignal) {
     if (!await this.durable?.hasCommand(command)) return
     const workerId = randomUUID()
     const claim = await this.withRunFinalization(command.sessionId, async (tx, session, finish) => {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
-      // The abandonment clock covers both lease renewal and the storage-derived runner deadline.
-      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)) {
-        throw new Error("Checkpoint in progress")
-      }
+      if (await this.observeCheckpoint(tx, session)) return "checkpointing" as const
       const state = await tx.claimTurn(run.id, workerId, this.gateway.login ? Date.now() + RUN_CREDENTIAL_TTL_MS : undefined)
       if (!state) return
       if (!state.submitted) {
@@ -1308,11 +1348,15 @@ export class SessionOrchestrator {
           return
         }
         await tx.updateRun(run.id, { status: "running" })
-        await tx.updateSession(session.id, { status: session.sandboxId ? "running" : "allocating" })
+        await tx.updateSession(session.id, {
+          status: session.sandboxId ? "running" : "allocating",
+          ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
+        })
         if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })
       }
       return { run, ...state }
     })
+    if (claim === "checkpointing") throw new Error("Checkpoint in progress")
     if (claim) await this.executeRun(claim.run, claim, { ...claim, workerId, signal })
   }
 
@@ -1542,7 +1586,10 @@ export class SessionOrchestrator {
         ...init,
         headers: injectTraceHeaders({ ...headers, ...(init?.body ? { "content-type": "application/json" } : {}) }),
         redirect: "error",
-        signal: AbortSignal.timeout(init?.body ? SESSION_GIT_TIMEOUTS.pushRequestMs : SESSION_GIT_TIMEOUTS.statusRequestMs),
+        signal: AbortSignal.timeout(
+          path === "/git/rebase" ? SESSION_GIT_TIMEOUTS.rebaseRequestMs
+            : init?.body ? SESSION_GIT_TIMEOUTS.pushRequestMs : SESSION_GIT_TIMEOUTS.statusRequestMs,
+        ),
       })
     } catch {
       throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
@@ -1550,14 +1597,85 @@ export class SessionOrchestrator {
     const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown } | null
     if (response.ok) return body
     const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
-    if (onPushConflict && path === "/git/push" && response.status === 409) {
+    if (onPushConflict && (path === "/git/push" || path === "/git/rebase") && response.status === 409) {
       const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
       if (reason.success) {
         onPushConflict(reason.data)
-        throw new GitHubAccessError(`${message} (${reason.data})`, 409)
+        throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
     throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
+  }
+
+  private async pushSessionBranch(
+    session: Session,
+    input: OpenSessionPullRequest,
+    options: { run?: Run; mode?: "linked-user" | "user-or-app"; allowRebase?: boolean; assertActive?: () => Promise<void>; span?: ReturnType<typeof trace.getActiveSpan> } = {},
+  ): Promise<string> {
+    const maxRebaseRetries = options.allowRebase === false ? 0 : 2
+    let commit = input.commit
+    for (let attempt = 0; attempt <= maxRebaseRetries; attempt++) {
+      await options.assertActive?.()
+      const current = await this.store.getSession(session.id)
+      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
+        if (!options.run) throw new SessionBusy()
+        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409, "workspace_changed_before_push")
+      }
+      if (!options.run && !canUseSessionGit(current.status)) throw new SessionBusy()
+      let conflictReason: RunnerGitPushConflictReason | undefined
+      let pushError: unknown
+      try {
+        await this.gitRequest(session, "/git/push", {
+          method: "POST",
+          body: JSON.stringify({
+            sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
+            repository: input.repository, branch: input.branch, commit,
+            relay: this.credentials.github.gitPushRelay(session, { ...input, commit }, options.run, options.mode),
+            ...(options.run ? { runId: options.run.id } : {}),
+          }),
+        }, reason => { conflictReason = reason })
+        return commit
+      } catch (error) {
+        if (conflictReason !== "non_fast_forward" || attempt >= maxRebaseRetries) {
+          if (conflictReason) options.span?.setAttribute("moyai.pull_request.push_reason", conflictReason)
+          throw error
+        }
+        pushError = error
+      }
+      await options.assertActive?.()
+      const beforeRebase = await this.store.getSession(session.id)
+      if (!beforeRebase || beforeRebase.sandboxId !== session.sandboxId || beforeRebase.writerEpoch !== session.writerEpoch) {
+        if (!options.run) throw new SessionBusy()
+        throw new GitHubAccessError("Session workspace changed before rebase. Try again.", 409, "workspace_changed_before_push")
+      }
+      if (!options.run && !canUseSessionGit(beforeRebase.status)) throw new SessionBusy()
+      let rebased: unknown
+      try {
+        rebased = await this.gitRequest(session, "/git/rebase", {
+          method: "POST",
+          body: JSON.stringify({
+            sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
+            repository: input.repository, branch: input.branch, commit,
+            relay: this.credentials.github.gitReadRelay(session, input.repository, options.run),
+            ...(options.run ? { runId: options.run.id } : {}),
+          }),
+        }, reason => { options.span?.setAttribute("moyai.pull_request.push_reason", reason) })
+      } catch (rebaseError) {
+        // Older runners without /git/rebase return 404 with no repository error; preserve the original non-fast-forward conflict.
+        if (rebaseError instanceof GitHubAccessError && rebaseError.statusCode === 404 && !rebaseError.message.includes("repository")) {
+          options.span?.setAttribute("moyai.pull_request.push_reason", "non_fast_forward")
+          throw pushError
+        }
+        throw rebaseError
+      }
+      const parsed = RunnerGitRebaseResult.safeParse(rebased)
+      if (!parsed.success) {
+        throw new GitHubAccessError("The session workspace returned an invalid rebase response.")
+      }
+      commit = parsed.data.commit
+      options.span?.setAttribute("moyai.pull_request.rebased", true)
+    }
+    return commit
   }
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
@@ -1627,21 +1745,11 @@ export class SessionOrchestrator {
     if (!repo || repo.repository !== input.repository || repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
       throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)
     }
+    let pushedCommit = input.commit
     const opened = await this.github.openSessionPullRequest(session.userId, input, async () => {
-      const current = await this.store.getSession(session.id)
-      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch ||
-          !canUseSessionGit(current.status)) {
-        throw new SessionBusy()
-      }
-      await this.gitRequest(session, "/git/push", {
-        method: "POST",
-        body: JSON.stringify({
-          sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input),
-        }),
-      })
+      pushedCommit = await this.pushSessionBranch(session, input)
     })
-    await this.pullRequestEvents.trackPullRequest(session, input, opened.url).catch(() => {})
+    await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
     return opened
   }
 
@@ -1657,30 +1765,30 @@ export class SessionOrchestrator {
     span?.setAttribute("moyai.pull_request.stage", "prepare")
     const session = await this.store.getSession(run.sessionId)
     if (!session || !session.sandboxId || !session.sandboxEndpoint) {
-      throw new GitHubAccessError("Session workspace is not active.", 409)
+      throw new GitHubAccessError("Session workspace is not active.", 409, "workspace_inactive")
     }
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
-      throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
+      throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409, "workspace_changed")
     }
-    if (!run.initiatorUserId || run.initiatorSource === "automation") throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403)
+    if (!run.initiatorUserId || run.initiatorSource === "automation") throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
     const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
       writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS }
     const assertActive = async () => {
-      if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403)
+      if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403, "turn_inactive")
     }
     await assertActive()
     if (Array.isArray(scope) && !scope.some(repo => repo.toLowerCase() === input.repository.toLowerCase())) {
-      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403)
+      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403, "repo_outside_grant")
     }
-    if (scope === "legacy" && input.handoffId) throw new GitHubAccessError("Start a fresh turn to approve a repository-scoped handoff.", 403)
+    if (scope === "legacy" && input.handoffId) throw new GitHubAccessError("Start a fresh turn to approve a repository-scoped handoff.", 403, "legacy_handoff_grant")
     if (input.asOriginalRequester && !input.handoffId) {
       const original = await this.credentials.github.originalRequester(session.id)
-      if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403)
+      if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403, "original_requester_unverified")
       if (original.initiatorUserId !== run.initiatorUserId) {
-        if (scope === "legacy") throw new GitHubAccessError("Start a fresh turn to request a repository-scoped handoff.", 403)
-        if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422)
+        if (scope === "legacy") throw new GitHubAccessError("Start a fresh turn to request a repository-scoped handoff.", 403, "legacy_handoff_grant")
+        if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422, "handoff_missing_base_branch")
         const action = await this.credentials.github.requestPullRequestHandoff(run, original, input)
-        if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403)
+        if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403, "handoff_invalid")
         const message = `To approve opening the pull request for ${input.repository} (${input.branch} → ${input.baseBranch}, ${input.commit}), the original requester must send a fresh message: approve pr ${action.id}`
         if (action.created) {
           await this.emitEvent(session.id, run.id, "status", { code: "credential_handoff_required", message })
@@ -1689,31 +1797,22 @@ export class SessionOrchestrator {
         return { code: "credential_handoff_required" as const, actionId: action.id }
       }
     }
-    if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403)
+    if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403, "handoff_only_turn")
+    const approvedHandoff = Boolean(input.handoffId)
     if (input.handoffId) {
       const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
-      if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403)
+      if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403, "handoff_invalid")
       input = consumed
     }
     const mode = scope === "legacy" ? "linked-user" : "user-or-app"
+    let pushedCommit = input.commit
     const opened = await this.credentials.github.openPullRequest(run, { ...input, updateExisting: true }, async () => {
       await assertActive()
       span?.setAttribute("moyai.pull_request.stage", "push")
-      const current = await this.store.getSession(session.id)
-      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
-        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
-      }
-      await this.gitRequest(session, "/git/push", {
-        method: "POST",
-        body: JSON.stringify({
-          sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input, run, mode),
-          runId: run.id,
-        }),
-      }, reason => { span?.setAttribute("moyai.pull_request.push_reason", reason) })
+      pushedCommit = await this.pushSessionBranch(session, input, { run, mode, allowRebase: !approvedHandoff, assertActive, span })
       span?.setAttribute("moyai.pull_request.stage", "publish")
     }, assertActive, mode)
-    if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, input, opened.url).catch(() => {})
+    if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
     return opened
   }
 
@@ -1864,7 +1963,7 @@ export class SessionOrchestrator {
   }
 
   private prepareCommands(blueprint: Blueprint): string[] {
-    return this.config.blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
+    return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
   private async runnerRequest(
@@ -1935,7 +2034,7 @@ export class SessionOrchestrator {
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
     await repositories.revalidate?.()
-    const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
+    const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId, run.reasoningEffort)
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,
@@ -2027,7 +2126,11 @@ export class SessionOrchestrator {
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
-    const hindsight = userId === session.userId && policy?.hasMemory ? this.config.hindsightMcp?.[userId]?.[policy.bot.id] : undefined
+    const hindsight = userId === session.userId && policy?.hasMemory
+      ? (this.hindsightSettings
+          ? await this.hindsightSettings.lookup(userId, policy.bot.id)
+          : this.config.hindsightMcp?.[userId]?.[policy.bot.id])
+      : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.hasMemory ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
@@ -2068,7 +2171,8 @@ export class SessionOrchestrator {
         cloudAccessHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
-      harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
+      harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
+      modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       steeringKey, uploadToken: fileToken,
       publication: {
         token: publicationToken(this.config, run.id, session.writerEpoch),
@@ -2185,13 +2289,25 @@ export class SessionOrchestrator {
     const parentContext = recovery?.traceparent
       ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
       : undefined
+    let handoff: { error: unknown } | undefined
+    const withHandoff = (fn: (span: Span, traceparent: string) => Promise<void>) =>
+      async (span: Span, traceparent: string) => {
+        try {
+          await fn(span, traceparent)
+        } catch (error) {
+          if (!recovery?.signal.aborted) throw error
+          span.setAttribute("moyai.run.handoff", true)
+          span.setStatus({ code: SpanStatusCode.OK })
+          handoff = { error }
+        }
+      }
     await withSpan("moyai.session.run", {
       "moyai.session_id": sessionId, "moyai.run_id": run.id,
       "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
       "moyai.user_id": actor.userId,
       "moyai.run.stream_mode": "fresh",
       ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
-    }, async (span, traceparent) => {
+    }, withHandoff(async (span, traceparent) => {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
@@ -2216,7 +2332,10 @@ export class SessionOrchestrator {
       }
       let response: Response | undefined
       let cancelPreparedMcp: (() => Promise<boolean>) | undefined
-      const cancelOnAbort = () => { void cancelPreparedMcp?.() }
+      const workerShuttingDown = () => recovery?.signal.reason?.message === "WORKER_SHUTDOWN"
+      const cancelOnAbort = () => {
+        if (!workerShuttingDown()) void cancelPreparedMcp?.()
+      }
       let followup: QueuedFollowup | undefined
       let reapAfterTurn = false
       const finish = async (
@@ -2256,7 +2375,9 @@ export class SessionOrchestrator {
         }
         // Commit the terminal event with the finished run and session, so its notification never precedes them.
         const finished = !recovery
-          ? await this.store.withSession(sessionId, tx => apply(tx))
+          ? await this.store.withSession(sessionId, tx => apply(tx)).catch(error => {
+              if (!(error instanceof SessionNotFound) || error.sessionId !== sessionId) throw error
+            })
           : await this.writeRun(run, recovery, apply, allowCancelledAllocationFailure)
         if (finished && released && releaseReclaimed) this.releaseStaleSandbox(released)
         reapAfterTurn = Boolean(finished && !released && followup?.run.sessionId !== sessionId)
@@ -2356,7 +2477,7 @@ export class SessionOrchestrator {
             }
             await withSpan("moyai.sandbox.lease_renew",
               { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId },
-              () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint, this.config)))
+              () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint, this.runtime())))
           }
           if (!leaseRenewed) await withPreSubmitSpan("lease_renew.initial", renew)
             .catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
@@ -2445,7 +2566,7 @@ export class SessionOrchestrator {
             "moyai.sandbox.id": sandboxId,
             "http.request.method": recovery?.submitted ? "GET" : "POST",
           },
-          async (turnSpan) => {
+          withHandoff(async (turnSpan) => {
             let resumedStream = false
             const postTurn = (body: string | undefined) => fetch(`${endpoint}/turns`, {
               method: "POST",
@@ -2500,7 +2621,7 @@ export class SessionOrchestrator {
             const streamMode = resumedStream ? "resumed" : "fresh"
             span.setAttribute("moyai.run.stream_mode", streamMode)
             turnSpan.setAttribute("http.response.status_code", response.status)
-            if (cancelPreparedMcp) signal?.throwIfAborted()
+            signal?.throwIfAborted()
             if (response.status === 409 && response.headers.get(RUNNER_TURN_INTERRUPTED_HEADER) === "true") {
               if (cancelPreparedMcp && !await cancelPreparedMcp()) throw new Error("Could not discard prepared MCP session.")
               await finish("interrupted", "Run interrupted by user")
@@ -2544,8 +2665,8 @@ export class SessionOrchestrator {
             const seenToolCalls = new Set<string>()
             let currentSegment = ""
             for await (const event of runnerEvents(response.body, secrets)) {
+              signal?.throwIfAborted()
               if (event.type === "prepared_mcp_prompt") {
-                signal?.throwIfAborted()
                 cancelPreparedMcp = undefined
                 if (recovery) await this.writeRun(run, recovery, async store => {
                   if (store instanceof PostgresStore) await store.advanceCursor(run.id)
@@ -2662,10 +2783,21 @@ export class SessionOrchestrator {
               })
             }
             throw new Error("Runner stream ended without a terminal result")
-          },
+          }),
           { kind: SpanKind.CLIENT },
         )
+        if (handoff) throw handoff.error
       } catch (error) {
+        if (error instanceof SandboxAllocationFailed && !workerShuttingDown()) {
+          await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
+            if (!(cause instanceof LostOwnership)) throw cause
+          })
+          return
+        }
+        if (recovery?.signal.aborted) {
+          if (!workerShuttingDown()) await cancelPreparedMcp?.()
+          throw error
+        }
         if (cancelPreparedMcp) {
           const finishOom = async () => {
             if (!submitted || recovery?.signal.aborted || error instanceof LostOwnership) return false
@@ -2681,7 +2813,7 @@ export class SessionOrchestrator {
           if (!disposed) {
             if (await finishOom()) return
             await finish("failed", error instanceof HarnessDisabledError ? error.message : "Could not discard prepared MCP session.",
-              undefined, boundSession, true)
+              undefined, boundSession)
             return
           }
           if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
@@ -2704,12 +2836,6 @@ export class SessionOrchestrator {
           return
         }
         if (error instanceof WarmCapacityWait) throw error
-        if (error instanceof SandboxAllocationFailed) {
-          await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
-            if (!(cause instanceof LostOwnership)) throw cause
-          })
-          return
-        }
         if (recovery?.signal.aborted) throw error
         if (!submitted && error instanceof SandboxNotReady) {
           await finish("failed", admissionUnavailable, undefined, unrestoredBinding())
@@ -2752,7 +2878,8 @@ export class SessionOrchestrator {
         this.dispatchTaskFollowup(followup)
         if (reapAfterTurn) void this.reapAfterTurn(sessionId)
       }
-    }, { parentContext })
+    }), { parentContext })
+    if (handoff) throw handoff.error
   }
 
   private async turnContext(run: Run) {
@@ -3060,9 +3187,7 @@ export class SessionOrchestrator {
       const harness = this.getHarness(session.harnessId)
       const checkpointKey = `checkpoints/${session.id}/epoch-${session.writerEpoch}-${Date.now()}.tar.gz`
       const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
-      const started = Date.now()
-
-      const previousStatus = await this.store.withSession(sessionId, async (tx, current) => {
+      const { previousStatus, checkpointStartedAt } = await this.store.withSession(sessionId, async (tx, current) => {
         if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
             current.sandboxId !== session.sandboxId || current.sandboxEndpoint !== session.sandboxEndpoint ||
             await hasBlockingEventsSince(tx, sessionId, session.latestEventSeq, current.latestEventSeq)) {
@@ -3075,8 +3200,9 @@ export class SessionOrchestrator {
         if ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId)) {
           throw new SessionHasUnfinishedRun()
         }
-        await tx.updateSession(sessionId, { status: "checkpointing" })
-        return current.status
+        const checkpointStartedAt = new Date().toISOString()
+        await tx.updateSession(sessionId, { status: "checkpointing", checkpointStartedAt })
+        return { previousStatus: current.status, checkpointStartedAt }
       })
       let followup: QueuedFollowup | undefined
       try {
@@ -3085,7 +3211,7 @@ export class SessionOrchestrator {
           // Cover the whole request plus the recovery margin so normal lease expiry cannot reap the
           // sandbox mid-checkpoint. Never shorten the regular lease.
           const seconds = Math.max(
-            leaseSeconds(this.getBlueprint(session.blueprintId), this.config),
+            leaseSeconds(this.getBlueprint(session.blueprintId), this.runtime()),
             Math.ceil(checkpointAbandonedAfterMs(this.storage, true) / 1000),
           )
           // Bounded by the renewal window, which recoverTurn adds to the abandonment clock. A wedged
@@ -3125,12 +3251,12 @@ export class SessionOrchestrator {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
           throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
         }
-        moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
+        moyaiMetrics.checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
           harness: harness.id,
           profile: session.runtimeProfile,
         })
 
-        followup = await this.finishCheckpoint(session, {
+        followup = await this.finishCheckpoint(session, checkpointStartedAt, {
           latestCheckpointKey: checkpointKey,
           sandboxId: null,
           sandboxEndpoint: null,
@@ -3145,7 +3271,7 @@ export class SessionOrchestrator {
         }))
       } catch (err) {
         if (!(err instanceof LostOwnership)) {
-          this.dispatchTaskFollowup(await this.finishCheckpoint(session, { status: previousStatus }))
+          this.dispatchTaskFollowup(await this.finishCheckpoint(session, checkpointStartedAt, { status: previousStatus }))
         }
         throw err
       }
@@ -3241,16 +3367,20 @@ export class SessionOrchestrator {
   }
 
   private async finishCheckpoint(
-    session: Session, patch: Partial<Session>, publish?: (store: Store, session: Session) => Promise<void>,
+    session: Session, checkpointStartedAt: string, patch: Partial<Session>,
+    publish?: (store: Store, session: Session) => Promise<void>,
   ) {
     const finish = async (store: Store, current: Session) => {
       if (current.status !== "checkpointing" || current.writerEpoch !== session.writerEpoch ||
-          current.sandboxId !== session.sandboxId) throw new LostOwnership()
+          current.sandboxId !== session.sandboxId || current.checkpointStartedAt !== checkpointStartedAt) {
+        throw new LostOwnership()
+      }
       if (publish) await publish(store, current)
       // The archive holds this harness's native state as of now; record which session that is
       // in the same write that publishes the key.
       const updated = await store.updateSession(session.id, {
         ...patch,
+        checkpointStartedAt: null,
         ...(patch.latestCheckpointKey && patch.checkpointNativeSessionId === undefined ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
       }, this.storage.requiresArchive)
       if (updated) return this.enqueueTaskFollowup(store, updated)
@@ -3355,12 +3485,15 @@ export class SessionOrchestrator {
     const harness = this.getHarness(params.harnessId)
     const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
     const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
-    const patchFor = (bot: { harnessId: string; modelId: string }) => ({
-      harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
-      modelId: params.modelId ?? (source.botChatModelOverride ? source.modelId
+    const patchFor = (bot: { harnessId: string; modelId: string }) => {
+      const modelId = params.modelId ?? (source.botChatModelOverride ? source.modelId
         : bot.harnessId === harness.id ? bot.modelId
-        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId),
-    })
+        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId)
+      return {
+        harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
+        modelId, ...(modelId !== source.modelId && { reasoningEffort: null }),
+      }
+    }
     const authorize = async (store: Store, current: Session) => {
       const bot = await store.getBot(botId)
       if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
@@ -3578,12 +3711,14 @@ export class SessionOrchestrator {
   }
 
   private releasesSandboxAfterTurn(session: Session): boolean {
-    return (this.config.releaseTaskSandboxesAfterTurn && !!session.taskKey) ||
-      this.config.blueprintIdleTimeouts?.[session.blueprintId] === 0 ||
+    const runtime = this.runtime()
+    return (runtime.releaseTaskSandboxesAfterTurn && !!session.taskKey) ||
+      runtime.blueprintIdleTimeouts?.[session.blueprintId] === 0 ||
       this.findBlueprint(session.blueprintId)?.cleanupMode === "after_turn"
   }
 
   private async reapAfterTurn(sessionId: string): Promise<void> {
+    await this.runtimeSettings?.current().catch(() => {})
     try {
       await this.sandboxRegistry.refreshIfStale()
       const session = await this.store.getSession(sessionId)
@@ -3596,10 +3731,31 @@ export class SessionOrchestrator {
   }
 
   private async reapIdleSession(s: Session, now = Date.now()): Promise<boolean> {
+    if (s.status === "checkpointing") {
+      if (!this.checkpointInProgress(s, now)) {
+        try {
+          const recovery = await this.store.withSession(s.id, async (tx, current) => {
+            if (current.status !== "checkpointing" || await this.observeCheckpoint(tx, current)) return
+            const updated = await tx.updateSession(s.id, { status: "idle", checkpointStartedAt: null })
+            if (!updated) return
+            const event = await tx.appendEvent(s.id, null, "status", { status: "idle", code: "checkpoint_abandoned" })
+            return { event, followup: await this.enqueueTaskFollowup(tx, updated) }
+          })
+          if (recovery) {
+            this.bus.emit(`session:${s.id}`, recovery.event)
+            this.dispatchTaskFollowup(recovery.followup)
+          }
+        } catch (error) {
+          if (!(error instanceof SessionNotFound)) console.warn(`Could not recover abandoned checkpoint for session ${s.id}.`)
+        }
+      }
+      return false
+    }
     if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) return false
+    const runtime = this.runtime()
     const blueprint = this.findBlueprint(s.blueprintId)
-    const timeout = this.releasesSandboxAfterTurn(s) ? 0 : this.config.blueprintIdleTimeouts?.[s.blueprintId] ??
-      blueprint?.idleTimeoutSeconds ?? this.config.sandboxIdleTimeoutSeconds
+    const timeout = this.releasesSandboxAfterTurn(s) ? 0 : runtime.blueprintIdleTimeouts?.[s.blueprintId] ??
+      blueprint?.idleTimeoutSeconds ?? runtime.sandboxIdleTimeoutSeconds
     if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) return false
     try {
       await this.checkpointAndRelease(s.id, undefined, true)
@@ -3614,7 +3770,7 @@ export class SessionOrchestrator {
         }
       } else if (blueprint && (error instanceof SessionHasUnfinishedRun ||
         !(error instanceof SandboxNotReady || error instanceof SessionBusy))) {
-        await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, this.config)).catch(() => {})
+        await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, runtime)).catch(() => {})
       }
       if (!(error instanceof SandboxNotReady || error instanceof SessionBusy)) {
         let host = "unknown"

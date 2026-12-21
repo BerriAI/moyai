@@ -7,6 +7,7 @@ import {
   GeneratedImageName,
   ManualBoardStageSchema,
   OpenSessionPullRequest,
+  ReasoningEffortSchema,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
@@ -162,12 +163,13 @@ export function registerSessionRoutes(
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
       z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
+      z.object({ reasoningEffort: ReasoningEffortSchema.nullable() }).strict(),
     ]).parse(request.body)
     if ("title" in input) {
       if (!await store.updateSession(id, { title: input.title, titleEdited: true })) {
         return reply.code(404).send({ error: "Session not found" })
       }
-    } else if ("pinned" in input || "boardStage" in input) {
+    } else if ("pinned" in input || "boardStage" in input || "reasoningEffort" in input) {
       const session = await store.updateSession(id, input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
@@ -321,6 +323,7 @@ export function registerSessionRoutes(
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,
+      reasoningEffort: input.reasoningEffort,
       folderId,
       boardStage: input.boardStage ?? null,
       backlogDraft: backlog && input.prompt?.trim() ? { content: input.prompt, mentions: input.mentions } : undefined,
@@ -516,7 +519,7 @@ export function registerSessionRoutes(
       initiator: { source: "web", userId: user.id },
       onQueued: shared?.onQueued,
       ...selection,
-      modelId: input.modelId,
+      modelId: input.modelId, reasoningEffort: input.reasoningEffort,
       operationKey,
       userId: user.id,
       teamId: user.teamId,

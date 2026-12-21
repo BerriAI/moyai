@@ -6,33 +6,34 @@ import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload } from "@moyai/shared"
 import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
-import { failedTool } from "./tool-errors.js"
+import { failedTool, type SlackFileErrorClass } from "./tool-errors.js"
 
 const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
 
-const unconfirmed = () => result("File delivery is unconfirmed. Check the Slack conversation. Do not resend automatically.", true)
+const deliveryUnconfirmed = "File delivery is unconfirmed. Check the Slack conversation. Do not resend automatically."
 
 async function failure(response: Response, upload = false) {
   await response.body?.cancel()
   if (upload) {
     const reason = response.headers.get("x-moyai-slack-upload-error")
     if (response.status === 504 && reason === "transfer_timeout") {
-      return result("Slack’s file upload server timed out. No file was shared.", true)
+      return failedTool("slack.file_transfer_timeout", "Slack’s file upload server timed out. No file was shared.")
     }
     if (response.status === 502 && reason === "transfer_failed") {
-      return result("Could not transfer the file to Slack. No file was shared.", true)
+      return failedTool("slack.file_transfer_failed", "Could not transfer the file to Slack. No file was shared.")
     }
     if (response.status === 502 && reason === "permission_check_failed") {
-      return result("Could not recheck Slack channel permissions. No file was shared.", true)
+      return failedTool("slack.file_permission_check_failed", "Could not recheck Slack channel permissions. No file was shared.")
     }
   }
+  const fail = (errorClass: SlackFileErrorClass, message: string) => upload ? failedTool(errorClass, message) : result(message, true)
   switch (response.status) {
-    case 403: return result("Check Slack access, the file’s conversation and your channel membership.", true)
-    case 404: return result("No Slack user with that ID is visible in this workspace.", true)
-    case 409: return unconfirmed()
-    case 424: return result("Ask a workspace admin to add files:read and files:write and reinstall the Slack app.", true)
-    case 429: return result("Slack is rate limiting file requests. Try again later.", true)
-    default: return result("Slack could not complete the file transfer.", true)
+    case 403: return fail("slack.file_access_denied", "Check Slack access, the file’s conversation and your channel membership.")
+    case 404: return fail("slack.file_destination_not_found", "No Slack user with that ID is visible in this workspace.")
+    case 409: return fail("slack.file_delivery_unconfirmed", deliveryUnconfirmed)
+    case 424: return fail("slack.file_missing_scope", "Ask a workspace admin to add files:read and files:write and reinstall the Slack app.")
+    case 429: return fail("slack.file_rate_limited", "Slack is rate limiting file requests. Try again later.")
+    default: return fail("slack.file_transfer_failed", "Slack could not complete the file transfer.")
   }
 }
 
@@ -109,10 +110,10 @@ function fileMcp(
   }, async ({ path, ...target }, extra) => {
     const active = AbortSignal.any([signal, extra.signal])
     const meta = SlackUpload.safeParse({ ...target, filename: basename(path), requestId: extra.requestId })
-    if (!meta.success) return result("Check the filename, destination and file comment. No file was sent.", true)
+    if (!meta.success) return failedTool("slack.file_invalid_metadata", "Check the filename, destination and file comment. No file was sent.")
     const metadata = Buffer.from(JSON.stringify(meta.data))
     const file = await openAttachment(workspace, path, capture).catch(() => undefined)
-    if (!file) return result("Choose a regular, non-secret workspace file or a saved desktop capture.", true)
+    if (!file) return failedTool("slack.file_unreadable", "Choose a regular, non-secret workspace file or a saved desktop capture.")
     const body = uploadBody(metadata, file.handle)
     try {
       const init = {
@@ -128,7 +129,7 @@ function fileMcp(
       const { channel, fileId } = await response.json() as { channel: string; fileId: string }
       return result(JSON.stringify({ channel, fileId }))
     } catch {
-      return unconfirmed()
+      return failedTool("slack.file_delivery_unconfirmed", deliveryUnconfirmed)
     } finally {
       await body.return(undefined).catch(() => {})
       await file.handle.close()

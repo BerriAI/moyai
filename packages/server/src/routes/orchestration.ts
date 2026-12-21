@@ -14,6 +14,8 @@ import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
+import { OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS } from "@moyai/shared"
+import type { OutcomeService } from "../runtime/outcomes.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -30,9 +32,12 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested short-lived follow-up in this session. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
+  "Unlike turn-local shell monitors, schedule_task and watch (when available) survive sandbox restarts. Use schedule_task to check external review bots: pr_comment watches only match registered Moyai collaborators.",
   "When the user asks you to pursue an objective persistently until completion (for example a !goal message), or to keep working for a stated amount of time (\"work on this for 3 hours\"), call goal_create once with the objective and externally checkable acceptance criteria — pass maxHours when they gave a time box — then end every working turn with goal_update; the server re-wakes this session until the goal is done, blocked on the owner, cancelled, or past an explicitly requested budget. The owner controls it with !goal status, pause, resume and cancel.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
+
+const OUTCOME_INSTRUCTIONS = "If this bot owns an outcome, use outcome_state, read_feed, define_metric, record_metric, upsert_dashboard and post_feed to measure it, keep its dashboards current and report progress. Write tools act on the outcome this session works on."
 
 function textResult(data: unknown, isError = false) {
   return {
@@ -100,6 +105,7 @@ export function registerOrchestration(
   orchestrator: SessionOrchestrator,
   connections: GitHubConnections,
   automations?: AutomationService,
+  outcomes?: OutcomeService,
 ) {
   app.post<{ Params: { runId: string } }>("/api/internal/orchestration/:runId", async (request, reply) => {
     const { runId } = request.params
@@ -167,7 +173,11 @@ export function registerOrchestration(
     const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(connections))
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
-      { instructions: registry.allows("watch") ? `${ORCHESTRATION_INSTRUCTIONS} Use watch for GitHub events.` : ORCHESTRATION_INSTRUCTIONS },
+      { instructions: [
+        ORCHESTRATION_INSTRUCTIONS,
+        registry.allows("watch") ? "Use watch for GitHub events." : "",
+        outcomes && registry.allows("post_feed") ? OUTCOME_INSTRUCTIONS : "",
+      ].filter(Boolean).join(" ") },
     )
     const registerTool = registry.registrar(server)
 
@@ -286,7 +296,7 @@ export function registerOrchestration(
     }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
 
     registerTool("watch", {
-      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery.",
+      description: "Wake this session on comments from registered Moyai collaborators or completed CI suites on an accessible GitHub PR. Like schedule_task, this watch survives sandbox restarts, unlike turn-local shell monitors. Use schedule_task to check external review bots. Requires GitHub webhook delivery.",
       inputSchema: {
         repository: GitHubRepoName,
         prNumber: z.number().int().positive(),
@@ -716,6 +726,114 @@ export function registerOrchestration(
         return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
       }
     })
+
+    if (outcomes) {
+      const service = outcomes
+      // Bots only write to the outcome their session works on. Reads may also
+      // name any outcome the session's owner has.
+      const readable = async (outcomeId?: string) => {
+        if (!outcomeId) return service.forSession(caller)
+        const outcome = await store.getOutcome(outcomeId)
+        return outcome?.ownerId === caller.userId ? outcome : null
+      }
+      const writable = async () => {
+        const outcome = await service.forSession(caller)
+        return outcome && outcome.botId === caller.botId && outcome.state !== "done" ? outcome : null
+      }
+      const noOutcome = () => textResult({ error: "This session isn't working on an outcome. Pass outcomeId, or call list_outcomes." }, true)
+      async function outcomeTool(action: () => Promise<unknown>) {
+        try {
+          const result = await action()
+          return result === null ? textResult({ error: "Outcome not found." }, true) : textResult(result)
+        } catch (error) {
+          return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+        }
+      }
+      const outcomeId = z.string().trim().min(1).optional().describe("Outcome id. Defaults to the outcome this session works on.")
+
+      registerTool("list_outcomes", {
+        title: "List outcomes",
+        description: "List the owner's outcomes with their bot, state and primary metric.",
+        inputSchema: {},
+      }, async () => outcomeTool(async () => ({ outcomes: await service.list(caller.userId) })))
+
+      registerTool("outcome_state", {
+        title: "Read outcome state",
+        description: "Read an outcome: its statement, metrics with recent points, and dashboards. Call this first on every check-in.",
+        inputSchema: { outcomeId, recentPoints: z.number().int().min(1).max(200).optional().describe("Points per metric to return (default 12).") },
+      }, async ({ outcomeId: id, recentPoints }) => {
+        const outcome = await readable(id)
+        return outcome ? outcomeTool(() => service.state(outcome, recentPoints)) : noOutcome()
+      })
+
+      registerTool("read_feed", {
+        title: "Read outcome feed",
+        description: "Read an outcome's feed posts, newest first.",
+        inputSchema: {
+          outcomeId,
+          limit: z.number().int().min(1).max(100).optional(),
+          before: z.string().optional().describe("Only posts created before this ISO timestamp, for paging."),
+        },
+      }, async ({ outcomeId: id, limit, before }) => {
+        const outcome = await readable(id)
+        return outcome ? outcomeTool(async () => ({ posts: await store.listOutcomePosts(outcome.id, limit ?? 20, before) })) : noOutcome()
+      })
+
+      registerTool("define_metric", {
+        title: "Define outcome metric",
+        description: "Create or update a metric for your outcome. Explain how it's computed so a person can audit it. Mark the one number that says whether the outcome is met as primary.",
+        inputSchema: {
+          id: z.string().describe("Stable metric id, e.g. pypi_28d_growth."),
+          name: z.string().describe("Human-readable name."),
+          howComputed: z.string().describe("Source and formula, precise enough to reproduce."),
+          unit: z.string().optional().describe("Unit, e.g. %, downloads, ms."),
+          target: z.number().nullable().optional().describe("Target value, if any."),
+          isPrimary: z.boolean().optional(),
+        },
+      }, async (input) => {
+        const outcome = await writable()
+        return outcome ? outcomeTool(async () => { await service.defineMetric(outcome, input); return { ok: true } }) : noOutcome()
+      })
+
+      registerTool("record_metric", {
+        title: "Record metric values",
+        description: "Record dated values for a metric. A value for an existing date replaces it.",
+        inputSchema: {
+          id: z.string(),
+          points: z.array(z.object({ date: z.string().describe("YYYY-MM-DD or ISO timestamp of the period."), value: z.number() })).min(1).max(OUTCOME_LIMITS.pointsPerMetric),
+        },
+      }, async (input) => {
+        const outcome = await writable()
+        return outcome ? outcomeTool(() => service.recordMetric(outcome, input)) : noOutcome()
+      })
+
+      registerTool("upsert_dashboard", {
+        title: "Create or replace dashboard",
+        description: "Create or replace a dashboard. Keep it simple. Panels: stat (latest value of one metric), line (metrics over time), bar (last N points), table (columns + rows you provide), note (markdown text).",
+        inputSchema: {
+          id: z.string(),
+          title: z.string(),
+          description: z.string().optional(),
+          panels: z.array(OutcomePanelSchema).min(1).max(OUTCOME_LIMITS.panelsPerDashboard),
+        },
+      }, async (input) => {
+        const outcome = await writable()
+        return outcome ? outcomeTool(() => service.upsertDashboard(outcome, input)) : noOutcome()
+      })
+
+      registerTool("post_feed", {
+        title: "Post to outcome feed",
+        description: "Post to your outcome's feed: update (what you did), finding (what you're seeing), blocked, win, or lesson. Short and specific.",
+        inputSchema: {
+          kind: OutcomePostKindSchema,
+          text: z.string().trim().min(1).max(OUTCOME_LIMITS.postChars),
+          metricId: z.string().optional(),
+        },
+      }, async (input) => {
+        const outcome = await writable()
+        return outcome ? outcomeTool(async () => ({ post: await service.post(outcome, input, caller.id) })) : noOutcome()
+      })
+    }
 
     return serveMcp(server, request, reply, () => {})
   })

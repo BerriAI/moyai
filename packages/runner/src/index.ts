@@ -12,6 +12,7 @@ import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
+  RunnerGitRebase,
   type RunnerGitPushConflictReason,
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
@@ -44,12 +45,14 @@ import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
+import { harnessSettingsWrites } from "./harness-settings.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
-import { AcpBridge } from "./acp-bridge.js"
+import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
+import { startMemoryMonitor } from "./memory-monitor.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
-import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, rebaseWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
   addRedactedSecret,
@@ -210,16 +213,22 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     if (target === undefined && !requireSandboxId) return
     const peer = request.raw.socket.remoteAddress?.replace(/^::ffff:/, "")
     if (target === undefined && (peer === "::1" || peer === "127.0.0.1") && route && localMcpRoutes.has(route)) return
-    if (route === "/git/push") {
+    if (route === "/git/push" || route === "/git/rebase") {
       return reply.status(409).send({ error: "Request is addressed to another sandbox", code: "STALE_WRITER",
         reason: "sandbox_mismatch" satisfies RunnerGitPushConflictReason })
     }
     throw new StaleWriterError("Request is addressed to another sandbox")
   })
   const bridge = new AcpBridge()
+  let memoryMonitor: ReturnType<typeof startMemoryMonitor> | undefined
   app.addHook("onReady", async () => {
     if (agentIsolation) process.umask(0o002)
     await resetAgent()
+    memoryMonitor = startMemoryMonitor({
+      logger: {
+        warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
+      },
+    })
   })
   // Harness processes inherit the runner environment, so installing here puts
   // the moyai-oidc CLI on PATH for every shell in the sandbox.
@@ -273,6 +282,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   }
 
   app.addHook("preClose", async () => {
+    memoryMonitor?.stop()
     if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
     if (preparedMcp) await dropPreparedMcp(preparedMcp)
     await bridge.close()
@@ -568,6 +578,35 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     } catch (error) {
       if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message, reason: error.reason })
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
+    } finally {
+      pushing = false
+      activity.finishRun(operation)
+    }
+  })
+
+  app.post("/git/rebase", async (request, reply) => {
+    const parsed = RunnerGitRebase.safeParse(request.body)
+    if (!parsed.success) return reply.status(400).send({ error: "Invalid branch rebase request." })
+    const conflict = (reason: RunnerGitPushConflictReason, error: string) =>
+      reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
+    const { sessionId, writerEpoch, runId } = parsed.data
+    if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
+    if (runId !== undefined && !activity.isRunActive(runId)) {
+      return conflict("run_inactive", "This run is no longer active.")
+    }
+    if (runId === undefined ? computer?.busy : computer?.hasHumanControl) {
+      return conflict("desktop_in_use", "A person is using the desktop. Wait for them to finish and try again.")
+    }
+    pushing = true
+    const operation = "git-rebase"
+    activity.startRun(operation)
+    try {
+      const commit = await rebaseWorkspaceBranch(resolve(workspaceDir), parsed.data)
+      return { ok: true, commit }
+    } catch (error) {
+      if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message, reason: error.reason })
+      return reply.status(502).send({ error: "The workspace branch could not be rebased." })
     } finally {
       pushing = false
       activity.finishRun(operation)
@@ -949,10 +988,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           }
           delete parsed.nativeStateKey
           controller.signal.throwIfAborted()
-          if (files.length > 0) {
+          const writeWorkspaceFiles = async (entries: [string, string][]) => {
             await withRunnerSpan(
               "moyai.runner.workspace_files",
-              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": files.length },
+              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": entries.length },
               async () => {
                 if (agentIsolation) {
                   const writer = isolatedHarness(process.execPath, ["-e", `
@@ -968,10 +1007,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                       cwd: wsRoot, env: {}, signal: controller.signal,
                     }, error => error ? reject(new Error("Could not write workspace files")) : resolve())
                     child.stdin?.on("error", reject)
-                    child.stdin?.end(JSON.stringify(files))
+                    child.stdin?.end(JSON.stringify(entries))
                   })
                 } else {
-                  for (const [relPath, content] of files) {
+                  for (const [relPath, content] of entries) {
                     const fullPath = resolve(wsRoot, relPath)
                     await mkdir(dirname(fullPath), { recursive: true })
                     await writeFile(fullPath, content, "utf8")
@@ -980,9 +1019,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               },
             )
           }
+          if (files.length > 0) await writeWorkspaceFiles(files)
           controller.signal.throwIfAborted()
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
+          controller.signal.throwIfAborted()
+          // After preparation so the settings land in the directory the
+          // harness will actually start in (a lone repository checkout once
+          // cloned, otherwise the workspace root). Runs even without a
+          // document so a cleared one gets unapplied from this workspace.
+          const settingsWrites = await harnessSettingsWrites(
+            wsRoot, await repositoryCwd(wsRoot), parsed.harness.id, parsed.harness.settingsFile, parsed.harnessSettings)
+          if (settingsWrites.length > 0) await writeWorkspaceFiles(settingsWrites)
           controller.signal.throwIfAborted()
           const preparingResume = resumePreparation && !workspaceLost
             ? bridge.prepareRestoredResume(parsed, workspaceDir, Boolean((computer && parsed.computerKey) || parsed.gatewayImageToken),
