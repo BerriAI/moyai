@@ -859,28 +859,28 @@ describe("bot child sessions", () => {
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
       await new Promise<void>(resolve => {
         pending.set(turn.runId, resolve)
-        runner.emit("turn", turn)
+        runner.emit(turn.runId)
       })
       return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
     })
-    const nextTurn = async (): Promise<RunnerTurnRequest> => {
-      const [turn] = await once(runner, "turn", { signal: t.signal })
-      return turn
+    const waitForTurn = async (runId: string) => {
+      if (!pending.has(runId)) await once(runner, runId, { signal: t.signal })
     }
     const start = async (key: string, interactive: boolean) => (await orchestrator.startTurn({
       userId, sessionId: thread.id, followup: true, interactive, operationKey: wakePrefix + key, prompt: "Scheduled drop",
       ...(interactive && { initiator: { source: "slack" as const, userId } }),
     })).run
     // The owner's own timer: the wake and its worker both act for the owner.
-    const firstTurn = nextTurn()
     const wake = await start("owner:1", true)
-    assert.equal((await firstTurn).runId, wake.id)
+    await waitForTurn(wake.id)
     const invoke = (runId: string) => toolCaller(app, config, store)(runId, undefined, "create_session",
       { prompt: "Collect Linear issues", operationKey: "worker-" + runId })
-    const workerTurn = nextTurn()
-    assert.ok(!(await invoke(wake.id)).result?.isError)
-    assert.equal((await store.getRun((await workerTurn).runId))?.initiatorUserId, userId)
-    assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
+    const worker = await invoke(wake.id)
+    assert.ok(!worker.result?.isError)
+    const workerId = parseJson(worker.result).run.id as string
+    await waitForTurn(workerId)
+    assert.equal((await store.getRun(workerId))?.initiatorUserId, userId)
+    assert.equal(access.mock.calls.find(call => call.arguments[1] === workerId)?.arguments[6], "owner-task")
     const wakeFinished = new Promise<void>((resolve, reject) => {
       t.after(orchestrator.watchEvents(thread.id, 0, event => {
         if (event.runId !== wake.id) return
@@ -891,9 +891,8 @@ describe("bot child sessions", () => {
     pending.get(wake.id)!()
     await wakeFinished
     // An automatic wake without the owner's grant still hands workers nothing.
-    const nextWake = nextTurn()
     const automatic = await start("automatic:1", false)
-    assert.equal((await nextWake).runId, automatic.id)
+    await waitForTurn(automatic.id)
     // It has no principal, so orchestration refuses it outright.
     const refused = await invoke(automatic.id)
     assert.equal(refused.result, undefined)
