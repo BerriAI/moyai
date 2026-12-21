@@ -14,7 +14,7 @@ describe("disabled harness policy", () => {
     const store = new MemoryStore()
     await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: ["codex", "warp", 7] })
     assert.deepEqual([...await readDisabledHarnesses(store)], ["codex"])
-    await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "custom"] })
+    await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "custom"] })
     assert.deepEqual([...await readDisabledHarnesses(store)], [])
     await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: "codex" })
     assert.deepEqual([...await readDisabledHarnesses(store)], [])
@@ -68,7 +68,7 @@ describe("disabled harness policy", () => {
 
     const catalog = await server.app.inject("/api/harnesses")
     assert.equal(catalog.statusCode, 200)
-    assert.deepEqual((catalog.json().harnesses as HarnessEntry[]).map(harness => harness.id), ["claude-code", "hermes", "antigravity", "opencode", "custom"])
+    assert.deepEqual((catalog.json().harnesses as HarnessEntry[]).map(harness => harness.id), ["claude-code", "hermes", "antigravity", "opencode", "pi", "custom"])
     assert.equal(catalog.json().defaults.harnessId, "claude-code")
 
     const created = await server.app.inject({ method: "POST", url: "/api/sessions", payload: { harnessId: "codex" } })
