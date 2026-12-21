@@ -122,7 +122,11 @@ function App({ account, onAccountChange }: {
     : undefined
   const pendingSkillRef = React.useRef(pendingSkill)
   pendingSkillRef.current = pendingSkill
+  // Where the app was last asked to go, recorded synchronously: the rendered
+  // route in routeRef lags a navigation until React commits it.
+  const lastRequestedRoute = React.useRef<AppRoute | null>(null)
   const navigate = React.useCallback((next: AppRoute, options?: { replace?: boolean; pendingSkill?: SkillRef; approvalId?: string }) => {
+    lastRequestedRoute.current = next
     setApprovalTarget(next.tab === "sessions" && options?.approvalId
       ? { sessionId: next.sessionId, id: options.approvalId } : undefined)
     if (next.tab === "sessions") {
@@ -290,7 +294,6 @@ function App({ account, onAccountChange }: {
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     if (routeRef.current.tab === tab) return
-    if (tab === "bots") setBotsOpenError("")
     if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", agent: null })
     else if (tab === "settings") navigate({ tab, section: lastSettingsSection.current })
     else navigate(defaultRoute(tab))
@@ -304,6 +307,11 @@ function App({ account, onAccountChange }: {
   // the catalog stays behind the explicit "All Bots" links for management.
   const openingBots = React.useRef(false)
   const [botsOpenError, setBotsOpenError] = React.useState("")
+  // The notice explains the landing that just happened; leaving the catalog
+  // retires it so history or a direct URL doesn't resurface it.
+  React.useEffect(() => {
+    if (activeTab !== "bots") setBotsOpenError("")
+  }, [activeTab])
   const openBots = async () => {
     setMobileOpen(false)
     const selected = sessions.find(s => s.id === activeSessionIdRef.current)
@@ -325,10 +333,15 @@ function App({ account, onAccountChange }: {
     // visible yet; the catalog avoids starting a chat nobody asked for.
     if (!foldersLoaded) return navigate(defaultRoute("bots"))
     openingBots.current = true
-    // The route object only changes on navigation, so a changed reference
-    // means the person moved on while a request was pending.
-    const origin = routeRef.current
-    const moved = () => routeRef.current !== origin
+    // Same-page route updates (search edits, canonical replaces) keep the key;
+    // a different key — from the rendered route or a navigation requested but
+    // not yet committed — means the person moved on while a request was pending.
+    const routeKey = (r: AppRoute) => r.tab === "sessions" ? `sessions:${r.sessionId ?? ""}` : r.tab
+    lastRequestedRoute.current = routeRef.current
+    const origin = routeKey(routeRef.current)
+    const moved = () =>
+      routeKey(routeRef.current) !== origin ||
+      routeKey(lastRequestedRoute.current ?? routeRef.current) !== origin
     try {
       const { bots } = await api.listBots()
       if (moved()) return
