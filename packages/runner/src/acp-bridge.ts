@@ -2001,9 +2001,13 @@ export class AcpBridge {
               }
               finishSegment()
               const approvalId = randomUUID()
-              const toolName = params.toolCall.title ?? "permission"
-              pending.add(approvalId)
               const callId = params.toolCall.toolCallId
+              const tool = activeTools.get(callId)
+              const shell = isCodex && (params.toolCall.kind === "execute" || tool?.shell)
+              const toolName = params.toolCall.title ?? (shell ? "Shell command requires approval" : "permission")
+              const command = shell && params.toolCall.rawInput == null ? tool?.details?.command : undefined
+              const input = command ? { ...params.toolCall, rawInput: { command } } : params.toolCall
+              pending.add(approvalId)
               // Hermes can resume on its own timeout before its ACP failure notification arrives.
               const tracked = isHermes ? { id: approvalId, release: req.onApprovalExpiry && entry.relay?.holdModelRequests(),
                 expired: false } : undefined
@@ -2025,7 +2029,7 @@ export class AcpBridge {
               try {
                 const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
                 emit({ type: "approval_request", approvalId, toolName,
-                  summary: params.toolCall.kind ?? "Harness requested tool permission", input: params.toolCall })
+                  summary: params.toolCall.kind ?? "Harness requested tool permission", input })
                 const { approved } = await decision
                 if (activeApprovalSpans.delete(approvalId)) {
                   approvalSpan.setAttribute("moyai.approval.approved", approved)
