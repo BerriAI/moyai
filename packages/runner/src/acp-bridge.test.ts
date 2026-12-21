@@ -2720,8 +2720,10 @@ describe("ACP process reuse", () => {
     const output = (message: string) => [message, ...sensitive].join("\n")
     const content = (text: string) => [{ type: "content", content: { type: "text", text } }]
     const cases = [
-      { name: "mcp__litellm__litellm_publish_files", reason: "not found",
+      { name: "mcp__litellm__litellm_publish_files", reason: "artifact.upload_missing", errorClass: "artifact.upload_missing",
         terminal: { rawOutput: { content: [{ type: "text", text: output("Upload missing, expired, or already used.") }] } } },
+      { name: "litellm: litellm_share_artifact", reason: "artifact.not_found_or_inaccessible", errorClass: "artifact.not_found_or_inaccessible",
+        terminal: { rawOutput: { result: { content: [{ type: "text", text: "Artifact not found" }] } } } },
       { name: "mcp__orchestration__create_session", reason: "invalid arguments",
         terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",
@@ -2765,6 +2767,10 @@ describe("ACP process reuse", () => {
         progress: [{ stderr: "x".repeat(65_536) + "\nconnect ECONN" }, { stderr: output("REFUSED") }],
         terminal: { rawOutput: { stdout: "Source not found" } } },
       { name: "cancelled", reason: "request cancelled", terminal: { rawOutput: output("Request aborted") } },
+      { name: "mcp__litellm__litellm_share_artifact", reason: "request cancelled",
+        terminal: { rawOutput: output("Request aborted") } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "request timed out",
+        terminal: { rawOutput: output("Deadline exceeded") } },
       { name: "limit", reason: "rate or quota limit exceeded",
         terminal: { content: content(output("This bot has reached its background task limit.")) } },
       { name: "connection", reason: "network error", terminal: { rawOutput: output("connect ECONNREFUSED") } },
@@ -2808,7 +2814,7 @@ describe("ACP process reuse", () => {
       const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], "progress" in outcome && outcome.progress ? "Bash" : name)
-      assert.equal(span.attributes["moyai.tool.error.type"], errorClass, name)
+      assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
       assert.equal(span.attributes["moyai.tool.permission.non_execution_kind"], nonExecutionKind, name)
       assert.equal(span.attributes["moyai.tool.permission.decision_reason_type"], decisionReasonType, name)
       if (reason) {
