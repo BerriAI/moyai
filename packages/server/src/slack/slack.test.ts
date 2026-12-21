@@ -3317,6 +3317,41 @@ test("a Slack follow-up keeps waiting through approval and checkpointing after a
   }
 })
 
+test("Slack follow-ups share one waiting notice per pending approval", async t => {
+  const { workspace, store, turns, sessions, delivered, send, link, signIn, starts } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await send(slackEvent("start", "im", "U2", { ts: "1700.200" }))
+  const session = (await store.getSession(starts[0].sessionId))!
+  const [run] = await store.listRuns(session.id)
+  const { installation } = (await workspace.current())!
+  const sender = (await workspace.messages.linkedSender(installation, session, "U2"))!
+  const target = { channel: "D1", senderId: "U2" }
+  await store.updateRun(run.id, { status: "running", finishedAt: null })
+  await watchTurn(store, new SecretBox(config.sessionSecret), run.id, { installation, target, cursor: 0, linkId: sender.linkId })
+  turns.decideApproval = sessions.decideApproval.bind(sessions)
+  const approval = await store.createApproval({
+    id: randomUUID(), sessionId: session.id, runId: run.id, toolName: "exec",
+    input: {}, summary: "execute", status: "pending",
+    createdAt: new Date().toISOString(), decidedAt: null, decidedBy: null,
+  })
+  await workspace.recover()
+  const first = send(slackEvent("first follow-up", "im", "U2", { ts: "1700.201" }))
+  const second = send(slackEvent("second follow-up", "im", "U2", { ts: "1700.202" }))
+  try {
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    assert.equal(starts.length, 1)
+    const notices = delivered.filter(post => post.text.includes("after the pending approval"))
+    assert.equal(notices.length, 1)
+    assert.match(JSON.stringify(notices[0].blocks), /approve_once/)
+    assert.match(JSON.stringify(notices[0].blocks), new RegExp(approval.id))
+  } finally {
+    await workspace.close()
+    await Promise.all([first, second])
+  }
+})
+
 test("rotating Slack app credentials during an in-flight turn keeps its result private", async () => {
   const store = new MemoryStore()
   const devConfig = loadConfig({

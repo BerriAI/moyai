@@ -67,11 +67,12 @@ export class SlackNotices {
     if (notice === "timeout") return // Recovery continues watching for approvals and the result.
     const key = `slack:turn:${runId}:watch`
     const id = randomUUID()
-    const kind = typeof notice === "string" ? notice : `approval:${notice.approvalId}`
+    const kind = typeof notice === "string" ? notice : `${notice.followUpSenderId ? "approval-followup" : "approval"}:${notice.approvalId}`
     let watch: Watch | null = null
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.box.open<Watch>(key, raw)
       if (!current || (notice === "completed" && !current.nativeReply)) return null
+      if (typeof notice === "object" && notice.followUpSenderId && current.target.senderId !== notice.followUpSenderId) return raw
       // Every notice delivers a web turn's messages, so every notice waits out Slack's retry delay for one.
       if ((notice === "completed" || notice === "message" || current.webMessages) && (current.retryAt ?? 0) > Date.now()) return raw
       if (current.sent?.includes(kind) || (current.lease && current.lease.until > Date.now())) return raw
@@ -149,11 +150,12 @@ export class SlackNotices {
     } else if (typeof notice === "object") {
       const approval = await this.store.getApproval(notice.approvalId)
       if (run.finishedAt || approval?.runId !== runId || approval.status !== "pending") return
+      const followUp = notice.followUpSenderId ? "I’ll pick up your messages after the pending approval. " : ""
       // ACP supplies toolName from the tool call title, which can include private arguments.
       if (watch.managedBotId || !this.sessions.decideApproval || !sender || approval.sessionId !== session.id) {
-        return notify("Review the pending approval in Moyai.")
+        return notify(followUp + "Review the pending approval in Moyai.")
       }
-      const prompt = `${approvalReference(approval.id)} needs your approval.`
+      const prompt = `${followUp}${approvalReference(approval.id)} needs your approval.`
       const link = this.workspace.sessionLink(session.id)
       return notify({
         text: `${prompt} Approve once or deny in Slack.`,
