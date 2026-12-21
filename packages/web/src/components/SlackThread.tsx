@@ -87,7 +87,7 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
     current?.page || events.some(event => event.payload.source) ? slackTimeline(events, current?.page) : events,
   [current?.page])
   const destination = current?.page?.webMessages
-    ? current.page.channel.startsWith("D") ? "your Slack DM" : "the synced Slack channel" : undefined
+    ? current.page.channel.startsWith("D") ? "your Slack DM" : "the Slack thread" : undefined
   return { project, changed, failed: current?.failed, retry, destination }
 }
 

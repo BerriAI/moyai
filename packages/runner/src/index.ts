@@ -1,5 +1,6 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
 import { execFile } from "node:child_process"
+import { AsyncLocalStorage } from "node:async_hooks"
 import { lstatSync } from "node:fs"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -38,6 +39,7 @@ import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
 import { publicationsPath, registerPublications } from "./publications.js"
 import { registerRunnerPreview } from "./preview.js"
+import { registerOnePassword } from "./onepassword.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
@@ -50,6 +52,7 @@ import { WorkloadIdentityLease } from "./workload-identity.js"
 import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
+  addRedactedSecret,
   initRunnerTelemetry,
   redactRunnerError,
   redactRunnerText,
@@ -117,6 +120,7 @@ function collectTurnSecrets(req: {
   uploadToken?: string
   publication?: { token: string; previewKey?: string }
   sessionLookup?: { token?: string }
+  onePasswordGrant?: string
   orchestration?: { token?: string }
   hindsight?: { token?: string }
   acpPeerToken?: string
@@ -150,6 +154,7 @@ function collectTurnSecrets(req: {
     if (req.publication.previewKey) secrets.push(req.publication.previewKey)
   }
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
+  if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
   if (req.acpPeerToken) secrets.push(req.acpPeerToken)
@@ -167,7 +172,7 @@ function collectTurnSecrets(req: {
   return secrets
 }
 
-const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp", publicationsPath])
+const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/onepassword/mcp", "/skills/mcp", "/slack-files/mcp", publicationsPath])
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
@@ -221,6 +226,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
   const publications = registerPublications(app, workspaceDir)
+  const onePassword = registerOnePassword(app)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
@@ -229,6 +235,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   let turn: TurnStream | undefined
   let previousPrincipal: string | null | undefined
   let nativeStateKey: string | undefined
+  // Once a field has been read, only resume an ID issued by a subsequent
+  // turn on this binding. Null blocks all resumes until we see a fresh ID.
+  let allowedNativeSessionId: string | null | undefined
+  let nativeResetPending = false
+  async function discardNativeState() {
+    nativeResetPending = true
+    await bridge.clear()
+    await resetAgent()
+    nativeResetPending = false
+  }
   let steering: TurnSteering | undefined
   registerSteering(app, () => steering)
   const acpPeer = registerAcpServer(app, {
@@ -609,6 +625,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       )
       previousPrincipal = undefined
       nativeStateKey = undefined
+      allowedNativeSessionId = undefined
+      nativeResetPending = false
       if (bind) activity.bind(bind, 0)
       allowedOrigins = nextOrigins
       return reply.send({ ok: true })
@@ -708,7 +726,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     // The ack is a fence: callers persist retryable failures on it and the user's
     // retry turn must be admissible, so it cannot precede the workspace release.
     if (interrupted) await activity.whenReleased(runId)
-    return reply.send({ ok: interrupted })
+    const retired = turn?.runId === runId && turn.nativeSessionId() === null
+    return reply.send({ ok: interrupted, ...(retired && { nativeSessionId: null }) })
   })
 
   app.post("/approvals/:approvalId/decide", async (request, reply) => {
@@ -793,6 +812,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
+    // The server can miss the retirement event and retry the old ID across
+    // multiple failed turns. An intervening turn alone cannot lift the fence.
+    if (allowedNativeSessionId !== undefined && parsed.nativeSessionId !== allowedNativeSessionId) {
+      parsed.nativeSessionId = null
+    }
     const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
@@ -818,7 +842,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.raw.setHeader(RUNNER_BOOT_ID_HEADER, bootId)
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
-    const hasPersonalSecrets = Object.keys(parsed.personalSecrets ?? {}).length > 0
+    let hasPersonalSecrets = Object.keys(parsed.personalSecrets ?? {}).length > 0
     const missingUploadServer = parsed.uploadToken && !readInput
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
@@ -839,6 +863,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         },
         async () => {
           let workspaceLost = false
+          if (nativeResetPending) await discardNativeState()
           if (agentIsolation && previousPrincipal === undefined && !parsed.restoreUrl) parsed.nativeSessionId = null
           if (principalChanged) {
             await resetAgent()
@@ -950,6 +975,20 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               AbortSignal.any([controller.signal, resumePreparation.signal])).catch(() => {})
             : undefined
           const additionalServers: Record<string, { url: string; token: string }> = {}
+          if (parsed.onePasswordGrant) {
+            const local = onePassword.begin(parsed.onePasswordGrant, controller.signal, AsyncLocalStorage.bind((value: string) => {
+              // A command can print the field into the adapter's private transcript
+              // before stream redaction. Retire it before exposing the file path.
+              allowedNativeSessionId = null
+              nativeStateKey = undefined
+              stream.emit({ type: "native_session", nativeSessionId: null }, secrets)
+              hasPersonalSecrets = true
+              secrets.push(value)
+              addRedactedSecret(value)
+            }))
+            if (local) additionalServers.onepassword = local
+            delete parsed.onePasswordGrant
+          }
           const prepared = await skills.begin(parsed, controller.signal)
           if (slack) {
             additionalServers.slack = slack
@@ -1000,9 +1039,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       })
       .finally(() => images.end())
       .finally(() => publications.end())
+      .finally(() => onePassword.end())
       .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
       .finally(async () => {
+        const nativeId = stream.nativeSessionId()
+        if (nativeId === null) {
+          await discardNativeState().catch(() => {
+            terminal = { type: "error", message: "Could not clear the private agent session." }
+          })
+        } else if (allowedNativeSessionId !== undefined && nativeId !== undefined) {
+          allowedNativeSessionId = nativeId
+        }
         if (resumePreparation) {
           resumePreparation.abort()
           await bridge.discardRestoredResume(parsed.runId)
