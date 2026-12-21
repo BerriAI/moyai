@@ -68,7 +68,8 @@ export class SlackNotices {
     const key = `slack:turn:${runId}:watch`
     const id = randomUUID()
     const followUpSenderId = typeof notice === "object" ? notice.followUpSenderId : undefined
-    const kind = typeof notice === "string" ? notice : `${followUpSenderId ? "approval-followup" : "approval"}:${notice.approvalId}`
+    const kind = typeof notice === "string" ? notice : followUpSenderId
+      ? `approval-followup:${notice.approvalId}:${followUpSenderId}` : `approval:${notice.approvalId}`
     let watch: Watch | null = null
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.box.open<Watch>(key, raw)

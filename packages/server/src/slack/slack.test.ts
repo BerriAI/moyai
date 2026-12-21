@@ -3398,6 +3398,12 @@ test("Slack approval follow-up notices use the web watch and honor Slack retry d
     assert.deepEqual(sends.map(({ sender }) => sender), [notice.followUpSenderId, notice.followUpSenderId])
     assert.match(sends[1].text, /after the pending approval/)
     if (webMessages) assert.match(sends[1].text, /Review the pending approval in Moyai/)
+    else {
+      const ownerNotice = { ...notice, followUpSenderId: target.senderId }
+      await notices.notify(run.id, ownerNotice)
+      await notices.notify(run.id, ownerNotice)
+      assert.deepEqual(sends.map(({ sender }) => sender), ["U3", "U3", "U2"])
+    }
   }
 })
 
