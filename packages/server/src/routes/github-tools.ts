@@ -1,4 +1,4 @@
-import { setTimeout as sleep } from "node:timers/promises"
+import timers from "node:timers/promises"
 import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { GitHubRepoName, toolErrorContent, type GitHubActionErrorReason, type GitHubChecksErrorClass, type GitHubClassifiedAction } from "@moyai/shared"
@@ -160,7 +160,13 @@ async function pollChecks(
     if (wait === "none" || (wait === "failure" && lastSnap.failed) || !lastSnap.pending) return lastSnap
     const remaining = deadline - Date.now()
     if (remaining <= 0) return { ...lastSnap, timedOut: true }
-    await sleep(Math.min(intervalMs, remaining))
+    if (remaining <= intervalMs) {
+      for (let left = remaining; left > 0; left = deadline - Date.now()) {
+        await timers.setTimeout(left)
+      }
+      return { ...lastSnap, timedOut: true }
+    }
+    await timers.setTimeout(intervalMs)
     if (Date.now() >= deadline) return { ...lastSnap, timedOut: true }
   }
 }

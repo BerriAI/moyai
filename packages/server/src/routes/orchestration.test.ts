@@ -850,13 +850,11 @@ describe("bot child sessions", () => {
       name: "What If", systemPrompt: "Gather customer intel.", harnessId: "codex", maxChildSessions: 3,
     } })).json().bot
     const thread = await orchestrator.createSession({ userId, botId: bot.id })
-    const turns: RunnerTurnRequest[] = []
     const pending = new Map<string, () => void>()
     t.after(() => { for (const finish of pending.values()) finish() })
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
-      turns.push(turn)
       await new Promise<void>(resolve => pending.set(turn.runId, resolve))
       return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
     })
@@ -876,10 +874,13 @@ describe("bot child sessions", () => {
     await wait(() => pending.has(wake.id))
     const invoke = (runId: string) => toolCaller(app, config, store)(runId, undefined, "create_session",
       { prompt: "Collect Linear issues", operationKey: "worker-" + runId })
-    assert.ok(!(await invoke(wake.id)).result?.isError)
-    await wait(() => turns.length === 2)
-    assert.equal((await store.getRun(turns[1].runId))?.initiatorUserId, userId)
-    assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
+    const created = await invoke(wake.id)
+    assert.equal(created.statusCode, 200)
+    assert.ok(created.result && !created.result.isError)
+    const childRunId = parseJson(created.result).run.id as string
+    await wait(() => pending.has(childRunId))
+    assert.equal((await store.getRun(childRunId))?.initiatorUserId, userId)
+    assert.equal(access.mock.calls.find(call => call.arguments[1] === childRunId)?.arguments[6], "owner-task")
     pending.get(wake.id)?.()
     await wait(async () => !!(await store.getRun(wake.id))?.finishedAt)
     // An automatic wake without the owner's grant still hands workers nothing.
