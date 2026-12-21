@@ -1,13 +1,14 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { CheckCircle2, ClipboardList, Plus, Settings } from "lucide-react"
+import { CheckCircle2, ClipboardList, Pencil, Plus, Settings } from "lucide-react"
 import type { Bot, BotActivity, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
+import { BotAvatar } from "./BotAvatar"
 import { BotSchedules } from "./BotSchedules"
 import { BotTools } from "./BotTools"
 import { BotEditor, BotSlack, BotTaskDialog } from "./BotsPanel"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, Select, errorMessage } from "./ManagementUI"
 import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 
 type BotView = "work" | "needs-you" | "settings"
@@ -174,7 +175,11 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
     } finally { setBusy(false) }
   }
   return <>
-    <ManagementDialog open title={`${bot?.name ?? session.title} / Settings`} wide
+    <ManagementDialog open wide title={bot
+      ? <span className="bot-settings-title"><BotAvatar bot={bot} />{bot.name}
+        {owner && <Button variant="ghost" size="icon" aria-label="Edit bot name" onClick={() => setEdit(true)}><Pencil size={16} /></Button>}
+      </span>
+      : session.title}
       onOpenChange={open => { if (!open) select(null) }} footer={<>
         <Button variant="outline" onClick={() => select(null)}>Back to bot</Button>
         {activeTab === "Tools" && <Button disabled={busy || toolDraft === undefined}
@@ -187,11 +192,11 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
       {!bot ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void model.loadBot()}>Retry</Button></ErrorNotice>
         : <p className="management-muted" role="status">Loading settings…</p>
         : activeTab === "General" ? <div className="bot-general">
-          <dl><dt>Name</dt><dd>{bot.name}</dd><dt>Description</dt><dd>{bot.description || "No description"}</dd>
+          <dl><dt>Description</dt><dd>{bot.description || "No description"}</dd>
             {owner && <><dt>Instructions</dt><dd className="bot-instructions-preview">{bot.systemPrompt || "No instructions"}</dd></>}</dl>
           {owner ? <>
             <div className="management-form"><Field label="Visibility">
-              <select value={visibility} disabled={busy} onChange={event => {
+              <Select value={visibility} disabled={busy} onChange={event => {
                 const value = event.target.value as keyof typeof visibilityLabels
                 void update({ visibility: value })
               }}>
@@ -199,7 +204,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
                 {model.canShareWithTeam && <option value="team">{visibilityLabels.team}</option>}
                 {!model.canShareWithTeam && visibility === "team" && <option value="team" hidden>{visibilityLabels.team}</option>}
                 <option value="organization">{visibilityLabels.organization}</option>
-              </select>
+              </Select>
             </Field></div>
             <p className="management-muted">Sharing lets others open their own chats. Your chats and work stay private.</p>
             {error && !confirm && <ErrorNotice>{error}</ErrorNotice>}

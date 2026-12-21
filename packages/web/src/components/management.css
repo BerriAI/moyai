@@ -73,6 +73,20 @@
   color: var(--ui-foreground); font-size: 14px; line-height: 1.5; font-weight: 420;
 }
 .management-field textarea { resize: vertical; }
+.management-select { position: relative; display: block; min-width: 0; }
+.management-select select {
+  appearance: none; display: block; width: 100%; min-height: var(--ui-control-height);
+  padding: 9px 38px 9px 12px; border-radius: var(--ui-radius);
+  background: var(--ui-secondary); color: var(--ui-foreground);
+  font-size: 14px; line-height: 1.5; font-weight: 420; cursor: pointer;
+  transition: background-color 140ms;
+}
+.management-select select:enabled:hover { background: var(--ui-hover); }
+.management-select select:disabled { color: var(--ui-muted); cursor: default; }
+.management-select > svg {
+  position: absolute; top: 50%; right: 12px; transform: translateY(-50%);
+  color: var(--ui-muted); pointer-events: none;
+}
 .management-field :is(input, textarea):disabled { color: var(--ui-muted); }
 .management-details summary { color: var(--ui-muted); font-weight: 480; }
 .management-details summary:hover { color: var(--ui-foreground); }

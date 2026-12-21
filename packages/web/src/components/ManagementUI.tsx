@@ -1,11 +1,11 @@
 import React from "react"
 import { Dialog } from "radix-ui"
-import { AlertCircle, Check, Copy, Search, X, type LucideIcon } from "lucide-react"
+import { AlertCircle, Check, ChevronDown, Copy, Search, X, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import "./management.css"
 
 export function ManagementDialog({ open, onOpenChange, title, description, children, footer, wide = false, onEscapeKeyDown, onOpenAutoFocus }: {
-  open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: string;
+  open: boolean; onOpenChange: (open: boolean) => void; title: React.ReactNode; description?: string;
   children: React.ReactNode; footer?: React.ReactNode; wide?: boolean;
   onEscapeKeyDown?: React.ComponentProps<typeof Dialog.Content>["onEscapeKeyDown"];
   onOpenAutoFocus?: React.ComponentProps<typeof Dialog.Content>["onOpenAutoFocus"];
@@ -60,6 +60,13 @@ export function SearchField({ value, onChange, placeholder = "Search" }: {
 
 export function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return <label className="management-field"><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>
+}
+
+export function Select(props: React.ComponentProps<"select">) {
+  return <span className="management-select">
+    <select {...props} />
+    <ChevronDown size={16} aria-hidden="true" />
+  </span>
 }
 
 export function errorMessage(error: unknown) { return error instanceof Error ? error.message : "Something went wrong. Please try again." }
