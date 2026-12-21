@@ -159,7 +159,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       store, config, orchestrator, slackLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
-      (userId, revision) => gateway.listModels(userId, revision, "sender"),
+      (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
     )
     : undefined
   if (slack) {

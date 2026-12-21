@@ -848,9 +848,21 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const missingUploadServer = parsed.uploadToken && !readInput
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
+    let hasReply = false
+    let reportedLongWait = false
+    const reportLongWait = (message: string) => {
+      if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
+      reportedLongWait = true
+      stream.emit({ type: "status", code: "long_wait", message }, secrets)
+    }
     const emit = (event: RunnerStreamEvent) => {
+      if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
+      if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
+      if (event.type === "tool_call" && event.name === "Compact conversation") {
+        reportLongWait("I’m compacting the conversation so I can continue.")
+      }
       if (event.type === "complete" || event.type === "error") terminal = event
-      else if (!hasPersonalSecrets || (event.type !== "delta" && event.type !== "thought_delta")) stream.emit(event, secrets)
+      else stream.emit(event, secrets)
     }
 
     await withRedactedSecrets(secrets, () =>
@@ -1015,7 +1027,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           if (publicationServer) additionalServers.publications = publicationServer
           preview.bind(parsed.sessionId, parsed.writerEpoch, parsed.publication?.previewKey)
           delete parsed.publication
-          const waitServer = waits.begin(controller.signal)
+          const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])

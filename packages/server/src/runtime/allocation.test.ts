@@ -3,7 +3,8 @@ import { randomBytes, randomUUID } from "node:crypto"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { trace } from "@opentelemetry/api"
+import { metrics, trace } from "@opentelemetry/api"
+import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -208,6 +209,13 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   const tracing = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
   tracing.register()
   t.after(async () => { await tracing.shutdown(); trace.disable() })
+  const reader = new class extends MetricReader {
+    protected async onForceFlush() {}
+    protected async onShutdown() {}
+  }()
+  const meterProvider = new MeterProvider({ readers: [reader] })
+  assert.equal(metrics.setGlobalMeterProvider(meterProvider), true)
+  t.after(async () => { metrics.disable(); await meterProvider.shutdown() })
   const store = new PostgresStore(databaseUrl!)
   await store.init()
   const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
@@ -244,11 +252,16 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   t.after(async () => { await store.deleteSession(session.id); await store.close() })
   let atSubmit: string[] = []
   let reattachRun: string | undefined
+  let fallbackRun: string | undefined
   let warmFollowUp: string | undefined
   const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
     if (reattachRun) {
       assert.match(url, new RegExp(`^http://runner[.]test/turns/${reattachRun}/events[?]`))
       assert.equal(options?.method ?? "GET", "GET")
+    } else if (fallbackRun && (options?.method ?? "GET") === "GET") {
+      assert.equal(new URL(url).searchParams.get("after"), "0")
+      assert.equal(new URL(url).pathname, `/turns/${fallbackRun}/events`)
+      return new Response(null, { status: 404 })
     } else {
       assert.equal(url, endpoint + "/turns")
       assert.equal(options?.method, "POST")
@@ -264,7 +277,8 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       { type: "tool_call", callId: "compact", name: "Compact conversation", input: {} },
       { type: "tool_result", callId: "compact", output: "", isError: false },
     ] : []
-    return new Response([...compaction, { type: "complete", text: "Warm turn worked" }]
+    const output = warmFollowUp ? [] : [{ type: "delta", text: "Warm turn worked" }]
+    return new Response([...compaction, ...output, { type: "complete", text: "Warm turn worked" }]
       .map(event => JSON.stringify(event) + "\n").join(""))
   })
   const execute = (runId: string) => sessions.recoverTurn({ id: runId, runId, sessionId: session.id, kind: "turn" }, new AbortController().signal)
@@ -281,6 +295,10 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   assert.equal(submit.mock.callCount(), 1)
   const spans = exporter.getFinishedSpans()
   const runSpan = spans.find(span => span.name === "moyai.session.run")!
+  const admissionSpan = spans.find(span => span.name === "moyai.session.admission")
+  assert.ok(admissionSpan)
+  assert.ok(atSubmit.includes(admissionSpan.name))
+  assert.equal(admissionSpan.parentSpanId, runSpan.spanContext().spanId)
   const requestSpan = spans.find(span => span.name === "moyai.session.build_request")
   const stages = ["bind_persist", "lease_renew.initial", "activity_probe", "build_request", "submit_write",
     "build_request.slack_auth", "build_request.gateway_access", "build_request.github_context"].map(name => "moyai.session." + name)
@@ -291,8 +309,8 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     const span = spans.find(span => span.name === name)
     assert.ok(span, name)
     assert.ok(atSubmit.includes(name), name + " must finish before POST /turns")
-    const parent = name.startsWith("moyai.session.build_request.") ? requestSpan! : runSpan
-    assert.equal(span.parentSpanId, parent.spanContext().spanId, name)
+    const parentSpanId: string = (name.startsWith("moyai.session.build_request.") ? requestSpan! : admissionSpan).spanContext().spanId
+    assert.equal(span.parentSpanId, parentSpanId, name)
   }
   const { run: followUp } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Follow up", initiator: principal })
   warmFollowUp = followUp.id
@@ -312,6 +330,39 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   assert.equal((await store.getRun(reattach.id))?.status, "completed")
   assert.equal(submit.mock.callCount(), 3)
   assert.equal(workspaceContext.mock.callCount(), 2, "reattach must not build GitHub context")
+  reattachRun = undefined
+
+  const { run: fallback } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Fallback", initiator: principal })
+  await store.markSubmitted(fallback.id, "test-scope", false)
+  fallbackRun = fallback.id
+  await execute(fallback.id)
+  assert.equal((await store.getRun(fallback.id))?.status, "completed")
+  assert.equal(submit.mock.callCount(), 5)
+
+  for (const [id, mode] of [[run.id, "fresh"], [followUp.id, "fresh"], [reattach.id, "resumed"], [fallback.id, "fresh"]]) {
+    const traced = exporter.getFinishedSpans().find(span => span.name === "moyai.session.run" && span.attributes["moyai.run_id"] === id)
+    assert.equal(traced?.attributes["moyai.run.stream_mode"], mode)
+  }
+  for (const [id, count] of [[run.id, 1], [reattach.id, 0], [fallback.id, 1]] as const) {
+    for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+      const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === id)
+      assert.ok(span, name)
+      assert.equal(span.events.filter(event => event.name === "first_token").length, count, `${name} first_token count for ${id}`)
+    }
+  }
+  const { resourceMetrics } = await reader.collect()
+  const instruments = resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
+  for (const [name, mode, count] of [
+    ["moyai.run.time_to_first_output_ms", "fresh", 2],
+    ["moyai.run.resumed_time_to_first_output_ms", "resumed", 1],
+  ] as const) {
+    const instrument = instruments.find(metric => metric.descriptor.name === name)
+    assert.equal(instrument?.descriptor.unit, "ms")
+    assert.deepEqual(instrument?.dataPoints.map(point => ({
+      mode: point.attributes.stream_mode,
+      count: typeof point.value === "object" && "count" in point.value ? point.value.count : undefined,
+    })), [{ mode, count }])
+  }
 })
 
 // Regression: a warm sandbox with an orphaned active run must be rejected at attach
