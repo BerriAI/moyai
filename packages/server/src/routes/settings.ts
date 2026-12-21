@@ -30,16 +30,17 @@ const Profile = z.object({ name: DisplayName })
 const PasswordChange = z.object({ currentPassword: z.string().max(256), password: Password })
 const HarnessScopeQuery = z.object({}).strict().transform(() => null).or(HarnessRoleScope)
 
-export function registerSettingsRoutes(
-  app: FastifyInstance, config: AppConfig, accounts: Accounts, store: Store, sso?: SsoConfiguration,
-  gateway?: GatewaySettings, gatewayLogin?: Pick<AccountLogin, "exchange">,
+export function registerSessionDefaultsRoutes(
+  app: FastifyInstance,
+  config: AppConfig,
+  store: Store,
 ): void {
   app.register(async routes => {
     routes.addHook("onRequest", async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) return reply.code(401).send({ error: "Not authenticated" })
-      if (request.routeOptions.url?.startsWith("/api/admin/") && user.role !== "admin") {
-        return reply.code(403).send({ error: "Only admins can manage users and sign-in settings." })
+      if (user.role !== "admin") {
+        return reply.code(403).send({ error: "Only admins can manage session defaults." })
       }
     })
 
@@ -55,6 +56,21 @@ export function registerSettingsRoutes(
         await tx.putSetting(SESSION_DEFAULTS_KEY, harnessId || modelId ? { harnessId, modelId } : null)
         return { harnessId, modelId, fallback: deploymentSessionDefaults(config) }
       })
+    })
+  })
+}
+
+export function registerSettingsRoutes(
+  app: FastifyInstance, config: AppConfig, accounts: Accounts, store: Store, sso?: SsoConfiguration,
+  gateway?: GatewaySettings, gatewayLogin?: Pick<AccountLogin, "exchange">,
+): void {
+  app.register(async routes => {
+    routes.addHook("onRequest", async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) return reply.code(401).send({ error: "Not authenticated" })
+      if (request.routeOptions.url?.startsWith("/api/admin/") && user.role !== "admin") {
+        return reply.code(403).send({ error: "Only admins can manage users and sign-in settings." })
+      }
     })
 
     const harnessesPath = "/api/admin/settings/harnesses"

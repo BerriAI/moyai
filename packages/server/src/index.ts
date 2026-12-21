@@ -12,12 +12,14 @@ import websocket from "@fastify/websocket"
 import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
+import { readSessionDefaults } from "./session-defaults.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
+import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
@@ -34,7 +36,7 @@ import { GatewaySpendClient } from "./gateway/spend.js"
 import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
-import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
 import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
 import { registerAppSettingsRoutes } from "./routes/app-settings.js"
 import { RuntimeSettings } from "./runtime/runtime-settings.js"
@@ -157,7 +159,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const warmSlots = config.openSandboxDomain && store instanceof PostgresStore
     ? store.warmSlots(config.internalUrl)
     : undefined
-  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings)
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings, () => readSandboxPoolsConfig(store))
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)
@@ -177,7 +179,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       store, config, orchestrator, slackLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
-      (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
+      async (userId, revision, options) => {
+        const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
+        return gateway.listModels(userId, revision, "sender", { ...options, fallbackDefaultModel })
+      },
       undefined,
       (modelId, userId, revision) => gateway.supportedEfforts(modelId, userId, revision),
     )
@@ -185,6 +190,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (slack) {
     tools = new SlackTools(store, config.sessionSecret, slack)
     orchestrator.notifyCredentialHandoff = (...args) => slack.notifyCredentialHandoff(...args)
+    // Cosmetic and best effort: never hold the GitHub webhook response on Slack.
+    orchestrator.onPullRequestMerged = async pr => {
+      void slack.reactToMerge(pr.sessionId).catch(() => console.warn("Could not react to a merged PR in Slack."))
+    }
   }
   const connectorFlow = gatewayLogin
     ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))
@@ -301,6 +310,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
+  registerSessionDefaultsRoutes(app, config, store)
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
   registerAppSettingsRoutes(app, config, gatewayOptions, hindsightSettings)
@@ -316,7 +326,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
-  registerSandboxRoutes(app, config, sandboxRegistry, sandboxes)
+  registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
   registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
     gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)

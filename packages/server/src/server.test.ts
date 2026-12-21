@@ -631,19 +631,21 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
   await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
   const address = gateway.address()
   assert.ok(address && typeof address !== "string")
-  const server = await createServer({ config: loadConfig({
-    MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_AUTH_MODE: "dev",
-    MOYAI_TEMPORAL_ENABLED: "false",
-    MOYAI_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
-    MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
-    LITELLM_API_BASE: `http://127.0.0.1:${address.port}/v1`,
-    LITELLM_API_KEY: gatewayApiKey,
-    DATABASE_URL: databaseUrl,
-    MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
-    MOYAI_BLUEPRINT_IDLE_TIMEOUTS: blueprintIdleTimeouts,
-    MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN: releaseTaskSandboxesAfterTurn,
-  }) })
+  const server = await createServer({ config: {
+    ...loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
+      LITELLM_API_BASE: `http://127.0.0.1:${address.port}/v1`,
+      LITELLM_API_KEY: gatewayApiKey,
+      DATABASE_URL: databaseUrl,
+      MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
+    }),
+    ...(blueprintIdleTimeouts ? { blueprintIdleTimeouts: JSON.parse(blueprintIdleTimeouts) } : {}),
+    ...(releaseTaskSandboxesAfterTurn !== undefined ? { releaseTaskSandboxesAfterTurn: releaseTaskSandboxesAfterTurn === "true" } : {}),
+  } })
   t.after(() => server.close())
 
   async function workspaceFor(sessionId: string) {
@@ -1326,16 +1328,34 @@ describe("@moyai/server end-to-end lifecycle", () => {
       requests.push(request)
       return Response.json({ code: "INVALID_PARAMETER", message: "test sandbox unavailable" }, { status: 400 })
     })
-    const config = loadConfig({
-      MOYAI_CHECKPOINT_STORAGE: "local",
-      MOYAI_TEMPORAL_ENABLED: "false",
-      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
-      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
-      ...(blueprintResources ? { MOYAI_BLUEPRINT_RESOURCES: JSON.stringify(blueprintResources) } : {}),
-    })
+    const config = {
+      ...loadConfig({
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+        OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      }),
+      openSandboxWarmPoolMin: 0,
+      openSandboxWarmPoolMax: 0,
+    }
     const server = await createServer({ config })
     t.after(() => server.close())
+    if (blueprintResources) {
+      const blueprints: Record<string, { cpu?: string; cpuRequest?: string; memory?: string }> = {}
+      for (const [id, spec] of Object.entries(blueprintResources)) {
+        const res = spec as { cpu?: string | number; cpuRequest?: string | number; memory?: string }
+        blueprints[id] = {
+          ...(res.cpu !== undefined ? { cpu: String(res.cpu) } : {}),
+          ...(res.cpuRequest !== undefined ? { cpuRequest: String(res.cpuRequest) } : {}),
+          ...(res.memory !== undefined ? { memory: res.memory } : {}),
+        }
+      }
+      const saved = await server.app.inject({
+        method: "PUT",
+        url: "/api/admin/settings/runtime",
+        payload: { blueprints },
+      })
+      assert.equal(saved.statusCode, 200, saved.body)
+    }
     const blueprint = server.orchestrator.getBlueprint(blueprintId)
     await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
     assert.equal(requests.length, 1)
@@ -1385,13 +1405,20 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const config = loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({
-        "portable-default": { cpu: 4, memory: "32Gi" },
-        "fast-sandbox-kvm": { memory: "16Gi" },
-      }),
     })
     const server = await createServer({ config })
     t.after(() => server.close())
+    const saved = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: {
+        blueprints: {
+          "portable-default": { cpu: "4", memory: "32Gi" },
+          "fast-sandbox-kvm": { memory: "16Gi" },
+        },
+      },
+    })
+    assert.equal(saved.statusCode, 200, saved.body)
     const portable = server.orchestrator.getBlueprint("portable-default")
     const kvm = server.orchestrator.getBlueprint("fast-sandbox-kvm")
     assert.equal(portable.cpuLimit, "4")
@@ -1406,36 +1433,70 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const config = loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpuRequest: "250m" } }),
     })
     const server = await createServer({ config })
     t.after(() => server.close())
+    const saved = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: { blueprints: { "portable-default": { cpuRequest: "250m" } } },
+    })
+    assert.equal(saved.statusCode, 200, saved.body)
     const portable = server.orchestrator.getBlueprint("portable-default")
     assert.equal(portable.cpuLimit, "1")
     assert.equal(portable.cpuRequest, "250m")
     assert.equal(portable.memoryLimit, "4Gi")
   })
 
-  it("parses non-negative integer idle timeouts by blueprint ID", () => {
-    const parse = (timeouts?: Record<string, unknown>) => loadConfig({
-      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: timeouts && JSON.stringify(timeouts),
+  it("validates non-negative integer idle timeouts by blueprint ID via admin runtime settings", async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
     })
-    assert.equal(parse().blueprintIdleTimeouts, undefined)
-    assert.deepEqual(parse({ "portable-default": 0, "fast-sandbox-kvm": 42 }).blueprintIdleTimeouts, {
-      "portable-default": 0, "fast-sandbox-kvm": 42,
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const saved = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: {
+        blueprints: {
+          "portable-default": { idleTimeoutSeconds: 0 },
+          "fast-sandbox-kvm": { idleTimeoutSeconds: 42 },
+        },
+      },
     })
-    for (const invalid of [{ unknown: 0 }, { "portable-default": -1 }, { "portable-default": 1.5 }, { "portable-default": "0" }]) {
-      assert.throws(() => parse(invalid), /blueprintIdleTimeouts/)
+    assert.equal(saved.statusCode, 200, saved.body)
+    for (const invalid of [
+      { unknown: { idleTimeoutSeconds: 0 } },
+      { "portable-default": { idleTimeoutSeconds: -1 } },
+      { "portable-default": { idleTimeoutSeconds: 1.5 } },
+      { "portable-default": { idleTimeoutSeconds: "0" } },
+    ]) {
+      const res = await server.app.inject({
+        method: "PUT",
+        url: "/api/admin/settings/runtime",
+        payload: { blueprints: invalid },
+      })
+      assert.equal(res.statusCode, 400)
     }
   })
 
-  it("rejects CPU requests above the blueprint's effective limit", () => {
-    const parse = (cpuRequest: string, cpu?: number) => loadConfig({
-      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpu, cpuRequest } }),
+  it("rejects CPU requests above the blueprint's effective limit via admin runtime settings", async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
     })
-    assert.throws(() => parse("1001m"), /CPU request must not exceed the CPU limit/)
-    assert.throws(() => parse("501m", 0.5), /CPU request must not exceed the CPU limit/)
-    assert.equal(parse("1001m", 1.001).blueprintResources?.["portable-default"]?.cpuRequest, "1001m")
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const save = (cpuRequest: string, cpu?: string) => server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: { blueprints: { "portable-default": { ...(cpu ? { cpu } : {}), cpuRequest } } },
+    })
+    assert.equal((await save("1001m")).statusCode, 400)
+    assert.equal((await save("501m", "0.5")).statusCode, 400)
+    assert.equal((await save("1001m", "1.001")).statusCode, 200)
+    assert.equal(server.orchestrator.getBlueprint("portable-default").cpuRequest, "1001m")
   })
 
   it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async t => {
@@ -1981,6 +2042,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
         await server.store.appendEvent(session.id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
         const switched = await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex" })
         assert.equal(switched.statusCode, 200, switched.body)
+        assert.ok((await server.store.listEvents(session.id)).some(event =>
+          event.kind === "status" && event.payload.message === "Switched harness from Claude Code to Codex"))
         const first = await send(session.id, "Continue from the switch")
         const handoff = await readFile(join(await workspaceFor(session.id), ".moyai", "handoff-context.md"), "utf8")
         assert.match(handoff, /Tool failed: Read[\s\S]+Found a regression/)

@@ -683,7 +683,7 @@ function App({ account, onAccountChange }: {
   }
 
   const applyProfile = async (name: string, profile: SessionProfile) => {
-    if (!harnesses.some(harness => harness.id === profile.harnessId)) throw new Error("This profile’s agent is unavailable.")
+    if (!harnesses.some(harness => harness.id === profile.harnessId)) throw new Error("This profile’s harness is unavailable.")
     if (!models.some(model => model.id === profile.modelId)) throw new Error("This profile’s model is unavailable.")
     let sessionId = activeSessionId
     if (!activeSessionId) setDraftChoice(profile)

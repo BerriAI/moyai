@@ -1108,7 +1108,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         const nativeId = stream.nativeSessionId()
         if (nativeId === null) {
           await discardNativeState().catch(() => {
-            terminal = { type: "error", message: "Could not clear the private agent session." }
+            terminal = { type: "error", message: "Could not clear the private harness session." }
           })
         } else if (allowedNativeSessionId !== undefined && nativeId !== undefined) {
           allowedNativeSessionId = nativeId
