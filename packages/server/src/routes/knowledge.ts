@@ -15,7 +15,7 @@ import { SignInRequired } from "../gateway/login.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import { internalMcpAccess, internalMcpGrant } from "../runtime/delegation-access.js"
 
-const destination = { scope: KnowledgeScope.optional(), scope_id: z.string().min(1).max(256).optional() }
+const destination = { scope: KnowledgeScope.optional(), scope_id: z.string().min(1).max(256).optional().describe("Only supply with scope when choosing between spaces.") }
 const query = z.string().trim().max(300).optional()
 const list = z.object({ ...destination, query, page: z.coerce.number().int().positive().max(1000000).optional() }).strict()
 const content = z.string().trim().min(1).max(2000)

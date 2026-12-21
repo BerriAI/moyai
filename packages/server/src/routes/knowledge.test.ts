@@ -41,6 +41,8 @@ it("detects legacy and disabled memory without returning legacy contents", async
   assert.deepEqual(all.spaces, [personal])
   assert.deepEqual(all.memories.map(m => m.scope), ["personal"])
   await assert.rejects(() => legacy.save("test", "agent", agent.scope_id))
+  await assert.rejects(() => mixed.search({ scope_id: team.scope_id }), { statusCode: 400 })
+  await assert.rejects(() => mixed.save("test", undefined, team.scope_id), { statusCode: 400 })
 })
 
 it("keeps user notes separate from a bot even when a caller supplies a known fact ID", async () => {
@@ -63,6 +65,7 @@ it("keeps user notes separate from a bot even when a caller supplies a known fac
   assert.deepEqual(data.memories.map(m => m.scope), ["agent", "team"])
   await assert.rejects(() => knowledge.change(fact.memory_id, "new"))
   await assert.rejects(() => knowledge.change(fact.memory_id))
+  await assert.rejects(() => knowledge.search({ scope_id: team.scope_id }), { statusCode: 400 })
   await assert.rejects(() => knowledge.save("test", "personal"))
   await assert.rejects(() => knowledge.search({ scope: "agent", scope_id: other.scope_id }))
   await assert.rejects(() => new Knowledge(async () => Response.json({ ...fact, ...agent })).change(fact.memory_id))

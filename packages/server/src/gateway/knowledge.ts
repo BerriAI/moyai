@@ -59,6 +59,7 @@ export class Knowledge {
 
   async search(filters: Filters): Promise<KnowledgeResult> {
     const { scope, scope_id, query = "", page = 1, page_size = 50 } = filters
+    if (scope_id && !scope) throw new AccountError("Choose a scope when specifying scope_id.", 400)
     if (this.bot && !scope) return this.searchSpaces(filters)
     const target = scope ? this.target(scope, scope_id) : { request: this.user, scope_id }
     const params = new URLSearchParams({ query, page: String(page), page_size: String(page_size) })
@@ -99,9 +100,10 @@ export class Knowledge {
     })
   }
 
-  async save(content: string, scope: Scope = this.defaultScope, id?: string) {
-    const { request, scope_id } = this.target(scope, id)
-    const row = await send(request, memory, "POST", { content, scope, scope_id })
+  async save(content: string, scope?: Scope, id?: string) {
+    if (id && !scope) throw new AccountError("Choose a scope when specifying scope_id.", 400)
+    const { request, ...destination } = this.target(scope ?? this.defaultScope, id)
+    const row = await send(request, memory, "POST", { content, ...destination })
     return z.object({ memory_id: z.string().uuid() }).parse(row)
   }
 
