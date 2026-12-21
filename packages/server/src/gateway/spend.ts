@@ -107,29 +107,31 @@ function parseDateKey(raw: string | number | undefined): string {
   return new Date().toISOString().slice(0, 10)
 }
 
-function rollupEntry(
-  metrics: RollupMetrics,
-  date: string,
-  sessionId: string | null,
-  model: string,
-  tags: string[],
-  share = 1,
-): GatewaySpendEntry {
-  const promptTokens = safeNonNegative(metrics.prompt_tokens) * share
-  const completionTokens = safeNonNegative(metrics.completion_tokens) * share
-  const totalTokens = (safeNonNegative(metrics.total_tokens) * share) || (promptTokens + completionTokens)
+function tokenMetrics(metrics: RollupMetrics) {
+  const prompt = safeNonNegative(metrics.prompt_tokens)
+  const completion = safeNonNegative(metrics.completion_tokens)
+  return {
+    spend: safeNonNegative(metrics.spend),
+    prompt,
+    completion,
+    total: safeNonNegative(metrics.total_tokens) || (prompt + completion),
+  }
+}
+
+function sessionEntry(metrics: RollupMetrics, date: string, sessionId: string, tag: string): GatewaySpendEntry {
+  const usage = tokenMetrics(metrics)
   return {
     sessionId,
     userId: null,
     teamId: null,
-    model,
-    provider: model ? inferProvider(model) : "",
-    spendUsd: safeNonNegative(metrics.spend) * share,
-    totalTokens: Math.round(totalTokens),
-    promptTokens: Math.round(promptTokens),
-    completionTokens: Math.round(completionTokens),
+    model: "",
+    provider: "",
+    spendUsd: usage.spend,
+    totalTokens: usage.total,
+    promptTokens: usage.prompt,
+    completionTokens: usage.completion,
     date,
-    tags,
+    tags: [MOYAI_TAG, tag],
   }
 }
 
@@ -145,7 +147,14 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
 
   async fetchSpend(params: GatewaySpendParams & { refresh?: boolean }): Promise<GatewaySpendResult> {
     const sessionIds = [...new Set(params.sessionIds ?? [])].sort()
-    const cacheKey = JSON.stringify([params.startDate, params.endDate, params.userId ?? "", params.revision ?? "", sessionIds])
+    const cacheKey = JSON.stringify([
+      await this.gatewayIdentity(),
+      params.startDate,
+      params.endDate,
+      params.userId ?? "",
+      params.revision ?? "",
+      sessionIds,
+    ])
     const cached = this.cache.get(cacheKey)
     const age = cached ? Date.now() - cached.fetchedAt : Infinity
     if (!params.refresh && cached && age < SPEND_CACHE_STALE_MS) {
@@ -173,9 +182,25 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     return promise
   }
 
+  /** Changes whenever the configured gateway or its saved credential changes, so cached spend is never reused across gateways. */
+  private async gatewayIdentity(): Promise<string> {
+    if (this.settings) {
+      const connection = await this.settings.current().catch(() => null)
+      return connection ? `${connection.url}#${connection.revision ?? ""}` : ""
+    }
+    return this.config.litellmApiBase.trim()
+  }
+
   private async loadSpend(params: GatewaySpendParams): Promise<GatewaySpendResult> {
     const availability = await this.checkAvailability()
     if (availability) return availability
+    if (!this.config.gatewayRequestTagsEnabled) {
+      return {
+        source: "unavailable",
+        message: "Usage analytics reads spend from LiteLLM tag rollups. Enable gateway request tags (MOYAI_GATEWAY_REQUEST_TAGS_ENABLED=true) to see spend.",
+        entries: [],
+      }
+    }
 
     const rollup = await this.fetchTagRollup(params)
     if (rollup !== "unsupported") return rollup
@@ -215,30 +240,55 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     }
 
     const entries: GatewaySpendEntry[] = []
-    const attributedByDate = new Map<string, number>()
+    const attributedByDate = new Map<string, { spend: number; prompt: number; completion: number; total: number }>()
     for (const response of parsed.slice(1)) {
       for (const day of response.results) {
         const date = parseDateKey(day.date)
         for (const [tag, bucket] of Object.entries(day.breakdown?.entities ?? {})) {
           if (!tag.startsWith("moyai-session:")) continue
-          const entry = rollupEntry(bucket.metrics, date, tag.slice("moyai-session:".length), "", [MOYAI_TAG, tag])
+          const entry = sessionEntry(bucket.metrics, date, tag.slice("moyai-session:".length), tag)
           if (entry.spendUsd <= 0 && entry.totalTokens <= 0) continue
           entries.push(entry)
-          attributedByDate.set(date, (attributedByDate.get(date) ?? 0) + entry.spendUsd)
+          const attributed = attributedByDate.get(date) ?? { spend: 0, prompt: 0, completion: 0, total: 0 }
+          attributed.spend += entry.spendUsd
+          attributed.prompt += entry.promptTokens
+          attributed.completion += entry.completionTokens
+          attributed.total += entry.totalTokens
+          attributedByDate.set(date, attributed)
         }
       }
     }
 
-    // Remaining `moyai` spend (untagged sessions, older traffic, or sessions outside the list) split by model.
+    // Remaining `moyai` usage (untagged sessions, older traffic, or sessions outside the list), split by model.
+    // Spend and each token count are apportioned independently so totals reconcile with the `moyai` tag.
     for (const day of parsed[0].results) {
       const date = parseDateKey(day.date)
       const models = Object.entries(day.breakdown?.model_groups ?? day.breakdown?.models ?? {})
-      const total = models.reduce((sum, [, bucket]) => sum + safeNonNegative(bucket.metrics.spend), 0)
-      const residual = total - (attributedByDate.get(date) ?? 0)
-      if (total <= 0 || residual <= 1e-9) continue
-      const share = residual / total
-      for (const [model, bucket] of models) {
-        const entry = rollupEntry(bucket.metrics, date, null, model, [MOYAI_TAG], share)
+        .map(([model, bucket]) => ({ model, ...tokenMetrics(bucket.metrics) }))
+      const attributed = attributedByDate.get(date) ?? { spend: 0, prompt: 0, completion: 0, total: 0 }
+      const residual = (key: "spend" | "prompt" | "completion" | "total") => {
+        const total = models.reduce((sum, row) => sum + row[key], 0)
+        const left = total - attributed[key]
+        return (row: (typeof models)[number]) => (total > 0 && left > 1e-9 ? row[key] * (left / total) : 0)
+      }
+      const spendOf = residual("spend")
+      const promptOf = residual("prompt")
+      const completionOf = residual("completion")
+      const totalOf = residual("total")
+      for (const row of models) {
+        const entry: GatewaySpendEntry = {
+          sessionId: null,
+          userId: null,
+          teamId: null,
+          model: row.model,
+          provider: inferProvider(row.model),
+          spendUsd: spendOf(row),
+          promptTokens: Math.round(promptOf(row)),
+          completionTokens: Math.round(completionOf(row)),
+          totalTokens: Math.round(totalOf(row)),
+          date,
+          tags: [MOYAI_TAG],
+        }
         if (entry.spendUsd > 0 || entry.totalTokens > 0) entries.push(entry)
       }
     }

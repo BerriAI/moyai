@@ -398,6 +398,9 @@ describe("GatewaySpendClient", () => {
       const unattributed = result.entries.filter(entry => !entry.sessionId)
       assert.ok(Math.abs(unattributed.reduce((sum, entry) => sum + entry.spendUsd, 0) - 4) < 1e-9)
       assert.ok(Math.abs(result.entries.reduce((sum, entry) => sum + entry.spendUsd, 0) - 10) < 1e-9)
+      // Tokens reconcile with the `moyai` tag independently of spend (sessions use more tokens per dollar here).
+      assert.equal(result.entries.reduce((sum, entry) => sum + entry.totalTokens, 0), 1200)
+      assert.equal(result.entries.reduce((sum, entry) => sum + entry.promptTokens, 0), 950)
     } finally {
       server.closeAllConnections()
       server.close()
@@ -455,6 +458,29 @@ describe("GatewaySpendClient", () => {
       assert.equal(result.source, "unavailable")
       assert.match(result.message ?? "", /daily tag activity/)
       assert.deepEqual(paths, ["/tag/daily/activity/aggregated"])
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it("reports unavailable without calling the gateway when request tags are disabled", async () => {
+    let calls = 0
+    const server = createHttpServer((_req, res) => {
+      calls++
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ results: [] }))
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const client = new GatewaySpendClient(loadConfig({
+        LITELLM_API_BASE: `http://127.0.0.1:${port}/v1`,
+        MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false",
+      }))
+      const result = await client.fetchSpend({ startDate: "2026-04-09", endDate: "2026-04-15" })
+      assert.equal(result.source, "unavailable")
+      assert.match(result.message ?? "", /MOYAI_GATEWAY_REQUEST_TAGS_ENABLED/)
+      assert.equal(calls, 0)
     } finally {
       server.closeAllConnections()
       server.close()
