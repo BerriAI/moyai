@@ -13,7 +13,7 @@ One `moyai_heartbeat` event, shaped like this:
   "deployment_id": "6f1c2b9e-1d4a-4f7e-9a51-2c8d3e0b7a44",
   "moyai_version": "2.0.0",
   "window_hours": 24,
-  "ai_gateway_requests": 412,
+  "turns": 412,
   "uses_ai_gateway": true,
   "uses_mcp_gateway": true,
   "uses_skills_gateway": true,
@@ -28,6 +28,7 @@ One `moyai_heartbeat` event, shaped like this:
 ```
 
 - `deployment_id` is a random UUID, created on first start and stored in `app_settings`. It isn't derived from anything about the deployment.
+- `turns` counts agent turns that started in the window (queued turns that never ran are left out). This is daily request volume. Moyai sends model calls to its LiteLLM gateway, so `uses_ai_gateway` is `turns > 0`.
 - MCP and skills are only yes/no: whether the deployment used them at all that day. The server's gateway relay writes a timestamp to `app_settings` when it forwards a LiteLLM MCP tool call or loads a skill from LiteLLM. Built-in Moyai skills don't count. No tool, server or skill names are stored.
 - Every other field is a count, a yes/no flag, the version, or a harness ID.
 - The counts are exact. They're read from the deployment's own Postgres (`runs`, `users`, `session_pull_requests`, `automations`, `bots`, `app_settings`).
@@ -48,7 +49,7 @@ The event goes to PostHog through `https://telemetry.litellm.ai/i/v0/e/`. If tha
 
 ## Turning it off
 
-Admins turn it off under **Settings → Telemetry**. The setting is stored in the database and takes effect on the next hourly check.
+Admins turn it off under **Settings → Telemetry**. That page also says when the server can't send at all (no `DATABASE_URL`). The setting is stored in the database and takes effect on the next hourly check.
 
 ## Files
 

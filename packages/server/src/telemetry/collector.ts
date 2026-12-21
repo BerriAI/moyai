@@ -15,7 +15,7 @@ export async function collectHeartbeat(client: Query, deploymentId: string, vers
     `SELECT count(*) AS turns, count(DISTINCT session_id) AS sessions,
             count(DISTINCT initiator_user_id) AS users,
             coalesce(array_agg(DISTINCT harness_id), '{}') AS harnesses
-     FROM runs WHERE started_at >= $1`,
+     FROM runs WHERE started_at >= $1 AND status <> 'queued'`,
     [since],
   )).rows[0]
   // Timestamps written by the gateway relay when it forwards an MCP call or a remote skill load.

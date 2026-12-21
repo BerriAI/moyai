@@ -65,6 +65,8 @@ export function registerSessionDefaultsRoutes(
 export function registerSettingsRoutes(
   app: FastifyInstance, config: AppConfig, accounts: Accounts, store: Store, sso?: SsoConfiguration,
   gateway?: GatewaySettings, gatewayLogin?: Pick<AccountLogin, "exchange">,
+  /** Whether this server runs the daily heartbeat (it needs the server's own Postgres pool). */
+  telemetryAvailable = false,
 ): void {
   app.register(async routes => {
     routes.addHook("onRequest", async (request, reply) => {
@@ -76,11 +78,11 @@ export function registerSettingsRoutes(
     })
 
     const telemetryPath = "/api/admin/settings/telemetry"
-    routes.get(telemetryPath, async () => ({ enabled: await readTelemetryEnabled(store) }))
+    routes.get(telemetryPath, async () => ({ enabled: await readTelemetryEnabled(store), available: telemetryAvailable }))
     routes.put(telemetryPath, async request => {
       const { enabled } = TelemetryInput.parse(request.body)
       await writeTelemetryEnabled(store, enabled)
-      return { enabled }
+      return { enabled, available: telemetryAvailable }
     })
 
     const harnessesPath = "/api/admin/settings/harnesses"

@@ -52,6 +52,20 @@ describe("usage heartbeat", () => {
     assert.doesNotThrow(() => recordGatewayUse(failing, "skills", t0))
   })
 
+  it("writes the latest throttled use when the interval ends, so the daily window sees it", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const store = new MemoryStore()
+    const t0 = Date.parse("2026-12-21T11:55:00Z")
+    recordGatewayUse(store, "mcp", t0)
+    recordGatewayUse(store, "mcp", t0 + 5 * 60_000)
+    recordGatewayUse(store, "mcp", t0 + 10 * 60_000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((await store.getSetting(USAGE_KEYS.mcp))?.value.at, new Date(t0).toISOString())
+    t.mock.timers.tick(15 * 60_000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((await store.getSetting(USAGE_KEYS.mcp))?.value.at, new Date(t0 + 10 * 60_000).toISOString())
+  })
+
   it("counts gateway turns and reads MCP and skills use recorded by the relay", async t => {
     const database = process.env.MOYAI_TEST_DATABASE_URL
     if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
@@ -69,10 +83,19 @@ describe("usage heartbeat", () => {
       await store.putSetting(USAGE_KEYS.mcp, { at: new Date(since.getTime() - 1000).toISOString() })
       await store.putSetting(USAGE_KEYS.skills, null)
       let result = await collectHeartbeat(pool as never, "dep", "2.0.0", since)
-      assert.ok(result.gateways.aiGatewayRequests >= 2)
+      assert.ok(result.gateways.turns >= 2)
       assert.ok(result.activity.harnesses.includes("claude") && result.activity.harnesses.includes("codex"))
       assert.equal(result.gateways.usesMcpGateway, false, "use before the window does not count")
       assert.equal(result.gateways.usesSkillsGateway, false, "never used")
+
+      await pool.query(
+        `INSERT INTO runs (id, session_id, operation_key, status, prompt, harness_id, model_id, writer_epoch, initiator_user_id)
+         VALUES ($1, $2, 'c', 'queued', 'p', 'claude', 'm', 1, 'u3')`,
+        [`${session}-3`, session],
+      )
+      const turns = result.gateways.turns
+      result = await collectHeartbeat(pool as never, "dep", "2.0.0", since)
+      assert.equal(result.gateways.turns, turns, "a turn that never started is not counted")
 
       await store.putSetting(USAGE_KEYS.mcp, { at: new Date().toISOString() })
       await store.putSetting(USAGE_KEYS.skills, { at: new Date().toISOString() })

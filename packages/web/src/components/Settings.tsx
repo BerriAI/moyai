@@ -755,8 +755,9 @@ function TelemetrySettings() {
       <label className="management-check">
         <input type="checkbox" checked={data.enabled} disabled={busy} aria-label="Send anonymous usage telemetry"
           onChange={event => void toggle(event.target.checked)} />
-        {data.enabled ? "Sending anonymous usage telemetry" : "Telemetry is off"}
+        {!data.enabled ? "Telemetry is off" : data.available ? "Sending anonymous usage telemetry" : "Telemetry is on"}
       </label>
+      {!data.available && <p className="management-muted">This deployment doesn't send telemetry because Moyai isn't using its own database (DATABASE_URL).</p>}
     </div>}
   </section>
 }

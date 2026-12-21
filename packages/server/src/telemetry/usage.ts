@@ -12,14 +12,35 @@ export const USAGE_KEYS: Record<GatewayProduct, string> = {
 }
 
 // At most one write per product per process per interval keeps this off the hot path.
+// Uses inside the interval are not dropped: the latest one is written when it ends.
 const WRITE_INTERVAL_MS = 15 * 60_000
-const lastWrite = new WeakMap<object, Map<GatewayProduct, number>>()
+
+interface Pending { writtenAt: number; latest: number; timer?: ReturnType<typeof setTimeout> }
+const state = new WeakMap<object, Map<GatewayProduct, Pending>>()
+
+function write(store: Pick<Store, "putSetting">, product: GatewayProduct, entry: Pending, at: number): void {
+  entry.writtenAt = at
+  store.putSetting(USAGE_KEYS[product], { at: new Date(at).toISOString() }).catch(() => { entry.writtenAt = -Infinity })
+}
 
 /** Notes that this deployment used a LiteLLM product. Never throws and never blocks the request. */
 export function recordGatewayUse(store: Pick<Store, "putSetting">, product: GatewayProduct, now = Date.now()): void {
-  let writes = lastWrite.get(store)
-  if (!writes) lastWrite.set(store, writes = new Map())
-  if (now - (writes.get(product) ?? -Infinity) < WRITE_INTERVAL_MS) return
-  writes.set(product, now)
-  store.putSetting(USAGE_KEYS[product], { at: new Date(now).toISOString() }).catch(() => writes.delete(product))
+  let products = state.get(store)
+  if (!products) state.set(store, products = new Map())
+  let entry = products.get(product)
+  if (!entry) products.set(product, entry = { writtenAt: -Infinity, latest: -Infinity })
+  const pending = entry
+  if (now - pending.writtenAt >= WRITE_INTERVAL_MS) {
+    if (pending.timer) clearTimeout(pending.timer)
+    pending.timer = undefined
+    write(store, product, pending, now)
+    return
+  }
+  pending.latest = Math.max(pending.latest, now)
+  if (pending.timer) return
+  pending.timer = setTimeout(() => {
+    pending.timer = undefined
+    write(store, product, pending, pending.latest)
+  }, Math.max(0, pending.writtenAt + WRITE_INTERVAL_MS - now))
+  pending.timer.unref?.()
 }

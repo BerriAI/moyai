@@ -149,7 +149,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   let stopHeartbeat: (() => void) | undefined
   // Only deployments with the admin Settings page get telemetry, so every install that
   // sends it also has the off switch.
-  if (mainPool && !deps.store && accounts) {
+  const telemetryAvailable = Boolean(mainPool && !deps.store && accounts)
+  if (telemetryAvailable && mainPool) {
     let version = "unknown"
     try {
       version = String(JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version)
@@ -325,7 +326,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   registerSessionDefaultsRoutes(app, config, store)
-  if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
+  if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
   registerAppSettingsRoutes(app, config, gatewayOptions, hindsightSettings)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)

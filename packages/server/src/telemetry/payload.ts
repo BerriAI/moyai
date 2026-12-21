@@ -7,15 +7,15 @@ export const HEARTBEAT_EVENT = "moyai_heartbeat"
 /** Which LiteLLM products this deployment used in the last 24 hours. */
 export class GatewayUsage {
   constructor(
-    /** Agent turns, each routed through the LiteLLM AI gateway. Doubles as daily request volume. */
-    readonly aiGatewayRequests: number,
+    /** Agent turns that started. Their model calls go to the deployment's LiteLLM AI gateway. Daily request volume. */
+    readonly turns: number,
     /** At least one tool call went to an MCP server on the LiteLLM MCP gateway. */
     readonly usesMcpGateway: boolean,
     /** At least one skill was loaded from the LiteLLM skills gateway. */
     readonly usesSkillsGateway: boolean,
   ) {}
 
-  get usesAiGateway(): boolean { return this.aiGatewayRequests > 0 }
+  get usesAiGateway(): boolean { return this.turns > 0 }
 }
 
 /** How much Moyai itself was used in the last 24 hours. */
@@ -51,7 +51,7 @@ export class HeartbeatPayload {
       deployment_id: this.deploymentId,
       moyai_version: this.moyaiVersion,
       window_hours: this.windowHours,
-      ai_gateway_requests: g.aiGatewayRequests,
+      turns: g.turns,
       uses_ai_gateway: g.usesAiGateway,
       uses_mcp_gateway: g.usesMcpGateway,
       uses_skills_gateway: g.usesSkillsGateway,
