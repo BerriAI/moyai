@@ -6,6 +6,7 @@ import Fastify from "fastify"
 import { RunSchema, SessionSchema, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
+import type { GatewayAppOptions } from "../gateway/app-options.js"
 import { GatewaySpendClient, type GatewaySpendFetcher } from "../gateway/spend.js"
 import { UsageAnalyticsService } from "./usage.js"
 import { registerAnalyticsRoutes } from "../routes/analytics.js"
@@ -481,6 +482,86 @@ describe("GatewaySpendClient", () => {
       assert.equal(result.source, "unavailable")
       assert.match(result.message ?? "", /request tags/)
       assert.equal(calls, 0)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it("apportions whole residual tokens without changing the total", async () => {
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      const tags = (url.searchParams.get("tags") ?? "").split(",")
+      res.writeHead(200, { "content-type": "application/json" })
+      if (tags.includes("moyai")) {
+        res.end(JSON.stringify({
+          results: [{
+            date: "2026-04-14",
+            breakdown: {
+              model_groups: {
+                "model-a": { metrics: { spend: 1, prompt_tokens: 1, completion_tokens: 0, total_tokens: 1 } },
+                "model-b": { metrics: { spend: 1, prompt_tokens: 1, completion_tokens: 0, total_tokens: 1 } },
+              },
+            },
+          }],
+        }))
+        return
+      }
+      res.end(JSON.stringify({
+        results: [{
+          date: "2026-04-14",
+          breakdown: {
+            entities: { "moyai-session:sess-a": { metrics: { spend: 1, prompt_tokens: 1, completion_tokens: 0, total_tokens: 1 } } },
+          },
+        }],
+      }))
+    })
+
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const client = new GatewaySpendClient(loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` }))
+      const result = await client.fetchSpend({ startDate: "2026-04-09", endDate: "2026-04-15", sessionIds: ["sess-a"] })
+
+      assert.equal(result.source, "litellm")
+      // One of the two residual tokens is attributed to the session; rounding 0.5 per model must not create a third.
+      assert.equal(result.entries.reduce((sum, entry) => sum + entry.totalTokens, 0), 2)
+      assert.equal(result.entries.reduce((sum, entry) => sum + entry.promptTokens, 0), 2)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it("stops serving cached spend once request tags are disabled", async () => {
+    const server = createHttpServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({
+        results: [{
+          date: "2026-04-14",
+          breakdown: { model_groups: { "model-a": { metrics: { spend: 5, total_tokens: 100 } } } },
+        }],
+      }))
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const config = loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` })
+      let tagsEnabled = true
+      const options = {
+        current: async () => ({ ...config, gatewayRequestTagsEnabled: tagsEnabled, gatewayExtraRequestTags: [] }),
+        snapshot: () => ({ ...config, gatewayRequestTagsEnabled: tagsEnabled, gatewayExtraRequestTags: [] }),
+      } as unknown as GatewayAppOptions
+      const client = new GatewaySpendClient(config, undefined, undefined, options)
+      const params = { startDate: "2026-04-09", endDate: "2026-04-15" }
+
+      const first = await client.fetchSpend(params)
+      assert.equal(first.source, "litellm")
+
+      tagsEnabled = false
+      const second = await client.fetchSpend(params)
+      assert.equal(second.source, "unavailable")
+      assert.match(second.message ?? "", /request tags/i)
     } finally {
       server.closeAllConnections()
       server.close()

@@ -119,6 +119,28 @@ function tokenMetrics(metrics: RollupMetrics) {
   }
 }
 
+/**
+ * Splits an integer token amount across weights proportionally while preserving the exact total
+ * (largest-remainder method), so per-model rounding never creates or loses tokens.
+ */
+function apportionTokens(weights: number[], amount: number): number[] {
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0)
+  const target = Math.round(amount)
+  if (totalWeight <= 0 || target <= 0) return weights.map(() => 0)
+  const exact = weights.map(weight => (weight * amount) / totalWeight)
+  const shares = exact.map(Math.floor)
+  let left = target - shares.reduce((sum, share) => sum + share, 0)
+  const byRemainder = exact
+    .map((value, index) => ({ index, remainder: value - Math.floor(value) }))
+    .sort((a, b) => b.remainder - a.remainder)
+  for (const { index } of byRemainder) {
+    if (left <= 0) break
+    shares[index] += 1
+    left--
+  }
+  return shares
+}
+
 function sessionEntry(metrics: RollupMetrics, date: string, sessionId: string, tag: string): GatewaySpendEntry {
   const usage = tokenMetrics(metrics)
   return {
@@ -162,7 +184,8 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     ])
     const cached = this.cache.get(cacheKey)
     const age = cached ? Date.now() - cached.fetchedAt : Infinity
-    if (!params.refresh && cached && age < SPEND_CACHE_STALE_MS) {
+    // Tags can be turned off while a result is cached; the cache must not keep reporting spend then.
+    if (!params.refresh && cached && age < SPEND_CACHE_STALE_MS && (await this.effectiveOptions()).gatewayRequestTagsEnabled) {
       if (age >= SPEND_CACHE_FRESH_MS) void this.load(cacheKey, params).catch(() => undefined)
       return cached.result
     }
@@ -278,28 +301,30 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
       const residual = (key: "spend" | "prompt" | "completion" | "total") => {
         const total = models.reduce((sum, row) => sum + row[key], 0)
         const left = total - attributed[key]
-        return (row: (typeof models)[number]) => (total > 0 && left > 1e-9 ? row[key] * (left / total) : 0)
+        return total > 0 && left > 1e-9 ? left : 0
       }
-      const spendOf = residual("spend")
-      const promptOf = residual("prompt")
-      const completionOf = residual("completion")
-      const totalOf = residual("total")
-      for (const row of models) {
+      const spendLeft = residual("spend")
+      const spendTotal = models.reduce((sum, row) => sum + row.spend, 0)
+      const spendShares = models.map(row => (spendLeft > 0 ? row.spend * (spendLeft / spendTotal) : 0))
+      const promptShares = apportionTokens(models.map(row => row.prompt), residual("prompt"))
+      const completionShares = apportionTokens(models.map(row => row.completion), residual("completion"))
+      const totalShares = apportionTokens(models.map(row => row.total), residual("total"))
+      models.forEach((row, index) => {
         const entry: GatewaySpendEntry = {
           sessionId: null,
           userId: null,
           teamId: null,
           model: row.model,
           provider: inferProvider(row.model),
-          spendUsd: spendOf(row),
-          promptTokens: Math.round(promptOf(row)),
-          completionTokens: Math.round(completionOf(row)),
-          totalTokens: Math.round(totalOf(row)),
+          spendUsd: spendShares[index],
+          promptTokens: promptShares[index],
+          completionTokens: completionShares[index],
+          totalTokens: totalShares[index],
           date,
           tags: [MOYAI_TAG],
         }
         if (entry.spendUsd > 0 || entry.totalTokens > 0) entries.push(entry)
-      }
+      })
     }
 
     return { source: "litellm", entries }
