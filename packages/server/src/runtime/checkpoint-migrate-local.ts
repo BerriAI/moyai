@@ -128,8 +128,9 @@ async function main() {
         if (typeof stored === "number" && Number.isInteger(stored) && stored >= 1) {
           checkpointMaxBytes = stored
         }
-      } catch {
-        // settings table may not exist yet in legacy migrations; fall back to default.
+      } catch (err) {
+        // Only ignore PostgreSQL undefined_table (42P01) in legacy migrations; stop on permission or connection errors.
+        if ((err as { code?: string } | null)?.code !== "42P01") throw err
       }
       const store = new PostgresCheckpointStore(pool, { maxBytes: checkpointMaxBytes })
       const counts = await migrateLocalCheckpoints(db, store, sourceDir)
