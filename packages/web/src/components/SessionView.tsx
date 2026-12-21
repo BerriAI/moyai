@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, LoaderCircle, Route, Slack, Square, WifiOff } from "lucide-react"
-import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, feedbackCommand, slackTitle } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -42,6 +42,8 @@ const PromptInput = React.lazy(() => import("./PromptInput"))
 interface SessionViewProps {
   session: Session | null
   slackDestination?: string
+  /** The linked Slack thread, once its history loads. */
+  slackHeading?: { url: string; botUserId: string; users?: Record<string, string> }
   sessions: Session[]
   timeline: SessionTimeline
   approvals: Approval[]
@@ -89,6 +91,7 @@ interface SessionViewProps {
 export function SessionView({
   session,
   slackDestination,
+  slackHeading,
   sessions,
   timeline,
   approvals,
@@ -444,6 +447,7 @@ export function SessionView({
     setDetailsOpen(!showDetails)
   }
   const isSlack = slack.has(session.id)
+  const title = botChat.bot?.name ?? (isSlack && !session.titleEdited ? slackTitle(session.title, slackHeading) : session.title)
   return (
     <div className="conversation">
       <header className="topbar">
@@ -453,10 +457,13 @@ export function SessionView({
               onClick={() => onSelectSession(parent.id)}>{parent.title}</button>
             <ChevronRight size={13} className="crumb-separator" aria-hidden />
           </>}
-          <h1 title={session.title}>
-            {isSlack && <Slack size={15} aria-label="Slack" />}
-            {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
-        </h1>
+          <h1 title={slackHeading && isSlack ? undefined : title}>
+            {isSlack && slackHeading
+              ? <a className="session-slack-link" href={slackHeading.url} target="_blank" rel="noreferrer" title={`Open in Slack: ${title}`}>
+                  <Slack size={15} aria-label="Slack" />{title}
+                </a>
+              : <>{isSlack && <Slack size={15} aria-label="Slack" />}{title}</>}
+          </h1>
           {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}

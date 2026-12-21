@@ -250,6 +250,21 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
+/** A Slack session title without the source prefix, a leading bot mention or raw mention markup. */
+export function slackTitle(title: string, page?: Pick<SlackThreadPage, "botUserId" | "users">) {
+  const bot = page?.botUserId
+  const text = title.replace(/^Slack · /, "")
+  // Slack sessions start from a bot mention, so a leading mention is the bot when its ID is not known yet.
+  const lead = text.replace(new RegExp(`^<@${bot ?? "[A-Z0-9]+"}(?:\\|[^<>]*)?>\\s*`), "")
+  const visible = (value: string) => slackVisibleText(value.replace(/<@([A-Z0-9]+)\|[^<>]*>/g, "<@$1>"), bot, page?.users).trim()
+  return visible(lead) || visible(text)
+}
+
+/** The Slack link for a session's thread, or its DM when there is no thread. */
+export function slackThreadUrl(page: Pick<SlackThreadPage, "channel" | "threadTs">) {
+  return page.threadTs ? slackMessageUrl(page.channel, page.threadTs) : `https://slack.com/archives/${encodeURIComponent(page.channel)}`
+}
+
 export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal"] as const
 
 export const SLACK_COMMANDS_SUMMARY =

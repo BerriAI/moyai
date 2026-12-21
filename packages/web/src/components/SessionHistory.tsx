@@ -1,14 +1,14 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, Link2, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
-import { canSyncToSlack, type Session, type SessionFolder } from "@moyai/shared"
+import { canSyncToSlack, slackTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
 
 function displayTitle(title: string, slack: boolean, preview: string) {
-  const clean = slack ? title.replace(/^Slack · /, "").replace(/^\*[^*]+\*\s*\[\d{1,2}:\d{2}\s*[AP]M\]\s*/i, "") : title
+  const clean = slack ? slackTitle(title).replace(/^\*[^*]+\*\s*\[\d{1,2}:\d{2}\s*[AP]M\]\s*/i, "") : title
   if (preview && /^(hi|hey|hello|can (we|you) fix this|why did that fail)[?!. ]*$/i.test(clean)) return preview
   return clean.trim() || preview || title
 }
