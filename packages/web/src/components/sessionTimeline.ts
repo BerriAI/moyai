@@ -1,5 +1,5 @@
 import {
-  ArtifactPublication, PreviewPublication, GeneratedImageName, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
+  ArtifactPublication, PreviewPublication, GeneratedImageName, SharedFile, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
   type PlanEntry, type SessionEvent, type ToolActivityDetails,
 } from "@moyai/shared"
 
@@ -28,6 +28,7 @@ interface Activity {
 
 type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number }
 type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string; name: string }
+  | { kind: "media"; id: string; sessionId: string; file: SharedFile }
   | { kind: "artifact"; id: string; artifact: ArtifactPublication }
   | { kind: "preview"; id: string; preview: PreviewPublication }
 interface Turn {
@@ -275,7 +276,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
       pendingTasks.set(payload.taskId, event.id)
-    } else if (!["user_message", "generated_image", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
+    } else if (!["user_message", "generated_image", "shared_file", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
     const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
@@ -306,6 +307,12 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const sessionId = typeof payload.sourceSession === "string" ? payload.sourceSession : event.sessionId
       if (!name.success) return false
       insert(messageKey(event.id), { kind: "image", id: event.id, sessionId, name: name.data })
+      return true
+    }
+    if (kind === "shared_file") {
+      const file = SharedFile.safeParse(payload)
+      if (!file.success) return false
+      insert(messageKey(event.id), { kind: "media", id: event.id, sessionId: event.sessionId, file: file.data })
       return true
     }
     if (kind === "tool_call" || kind === "tool_result") {

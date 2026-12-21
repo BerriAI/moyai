@@ -382,6 +382,27 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   bytes BYTEA NOT NULL,
   PRIMARY KEY (session_id, name)
 )`,
+`CREATE TABLE IF NOT EXISTS session_media (
+  storage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  blob_id UUID NOT NULL,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  request_key TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size BIGINT NOT NULL,
+  chunks INTEGER,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (session_id, name),
+  UNIQUE (session_id, request_key)
+)`,
+`CREATE TABLE IF NOT EXISTS session_media_chunks (
+  storage_id UUID NOT NULL REFERENCES session_media(storage_id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (storage_id, seq)
+)`,
+`CREATE INDEX IF NOT EXISTS session_media_created ON session_media(created_at)`,
+`CREATE INDEX IF NOT EXISTS session_media_blob ON session_media(blob_id)`,
 `CREATE INDEX IF NOT EXISTS sessions_latest_checkpoint ON sessions (latest_checkpoint_key) WHERE latest_checkpoint_key IS NOT NULL`,
 `CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,

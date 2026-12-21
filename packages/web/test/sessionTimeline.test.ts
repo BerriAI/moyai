@@ -70,6 +70,19 @@ test("a generated image appears once between activity and the final response", (
   assert.ok(linked[0].kind === "image" && linked[0].sessionId === "original")
 })
 
+test("a file shown with send_file appears inline once, and malformed payloads are dropped", () => {
+  const file = { name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4", text: "5s demo" }
+  const shared = event("shared_file", file)
+  const result = sessionTimeline([
+    event("tool_call", { callId: "a", name: "mcp__publications__send_file" }),
+    shared, event("shared_file", { ...file, name: "../private.mp4" }), event("shared_file", { ...file, mimeType: "text/html" }),
+    event("tool_result", { callId: "a", output: "" }),
+    event("assistant_message", { text: "Here it is" }),
+  ])
+  assert.deepEqual(result.map(entry => entry.kind), ["activity", "media", "message"])
+  assert.deepEqual(result[1], { kind: "media", id: shared.id, sessionId: shared.sessionId, file })
+})
+
 test("shows the result and continuation without an automatic user bubble", () => {
   const prompt = event("user_message", { text: "Check the tests." }, "original")
   const result = event("task_result", { taskId: "child", text: "Tests passed." }, null)
@@ -213,7 +226,7 @@ test("keeps a commandless read label when the result adds execution diagnostics"
 function rows(events: SessionEvent[]) {
   return sessionTimeline(events).map(item => item.kind === "activity"
     ? item.tools.map(step => step.name) : item.kind === "message" ? item.text
-      : item.kind === "artifact" ? item.artifact.name : item.kind === "preview" ? item.preview.name : item.name)
+      : item.kind === "artifact" ? item.artifact.name : item.kind === "preview" ? item.preview.name : item.kind === "media" ? item.file.filename : item.name)
 }
 
 test("progress stays between the tools that prompted it and the answer appears once", () => {
