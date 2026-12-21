@@ -36,7 +36,7 @@ import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSec
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
-import { draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
+import { draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -189,6 +189,7 @@ function App({ account, onAccountChange }: {
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
   const [defaults, setDefaults] = React.useState<SessionDefaults>()
+  const [harnessCatalogFailed, setHarnessCatalogFailed] = React.useState(false)
   const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
   const refreshHarnessCatalog = React.useMemo(() => createCatalogRefresher(api.harnesses, result => {
     setHarnesses(result.harnesses)
@@ -242,7 +243,10 @@ function App({ account, onAccountChange }: {
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
   const [modelsLoading, setModelsLoading] = React.useState(true)
+  const preferenceCatalogStatus = draftPreferenceCatalogStatus(account?.sessionPreference, draftChoice, defaults, harnessCatalogFailed)
   const awaitingPersonalProfile = account?.sessionPreference?.kind === "profile" && !draftChoice && !profiles && !profileError
+  const awaitingPersonalDefault = !activeSessionId && (preferenceCatalogStatus === "loading"
+    || (preferenceCatalogStatus !== "unavailable" && awaitingPersonalProfile))
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
@@ -418,11 +422,15 @@ function App({ account, onAccountChange }: {
     let cancelled = false
     setModelError("")
     setModelsLoading(true)
+    setHarnessCatalogFailed(false)
     const failed = (error: unknown) => {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
     }
     const catalog = Promise.all([
-      refreshHarnessCatalog(() => !cancelled).catch(failed),
+      refreshHarnessCatalog(() => !cancelled).catch(error => {
+        if (!cancelled) setHarnessCatalogFailed(true)
+        failed(error)
+      }),
       api.models().then((r) => {
         if (cancelled) return
         setModelsLoading(false)
@@ -797,7 +805,7 @@ function App({ account, onAccountChange }: {
       return
     }
     if (!activeSessionId) {
-      const options = draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError)
+      const options = draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError, preferenceCatalogStatus)
       await openCreatedSession(() => api.createSession({
         prompt, mentions,
         ...options,
@@ -947,7 +955,7 @@ function App({ account, onAccountChange }: {
             approvals={approvals}
             harnesses={harnesses}
             models={models}
-            modelsLoading={modelsLoading || awaitingPersonalProfile}
+            modelsLoading={modelsLoading || awaitingPersonalDefault}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
             profiles={profiles}

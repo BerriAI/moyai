@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { draftAwaitingModels, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
 
 test("a draft uses its pick, then its chosen agent's model, then the person's last pick, each only while the gateway offers it", () => {
   const models = [{ id: "anthropic/claude-haiku-5-5" }, { id: "openai/gpt-5.4" }]
@@ -52,6 +52,22 @@ test("does not submit the implicit catalog model before server defaults load", (
   assert.deepEqual(draftSessionOptions([{ id: selectedModel }], selectedModel, undefined, undefined, true, ""), {
     harnessId: undefined, modelId: undefined,
   })
+})
+
+test("a saved default prevents implicit submission while the harness catalog is pending or unavailable", () => {
+  const modelId = "openai/gpt-5.5"
+  const models = [{ id: modelId }]
+  const preference = { kind: "harness", id: "codex" } as const
+  const options = (choice?: { modelId: string }, defaults?: { harnessId: string; modelId: string }, failed = false) =>
+    draftSessionOptions(models, modelId, choice, defaults, true, "",
+      draftPreferenceCatalogStatus(preference, choice, defaults, failed))
+
+  assert.throws(() => options(), /default is still loading/)
+  assert.throws(() => options(undefined, undefined, true), /Couldn’t load your session default/)
+  assert.deepEqual(options({ modelId }, undefined, true), { harnessId: undefined, modelId })
+  const defaults = { harnessId: "codex", modelId }
+  assert.deepEqual(options(undefined, defaults), defaults)
+  assert.equal(draftPreferenceCatalogStatus(null, undefined, undefined, false), undefined)
 })
 
 test("holds the first prompt while models load instead of rejecting it", () => {
