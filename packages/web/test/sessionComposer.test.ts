@@ -727,7 +727,7 @@ test("bot Settings is named after the bot alone and keeps first focus off the he
   const edit = () => document.querySelector<HTMLButtonElement>('[role="dialog"] header button[aria-label="Edit bot"]')
   await render(false, chat("sam"))
   await act(async () => settings().click())
-  assert.ok(!edit())
+  assert.equal(document.querySelectorAll('[role="dialog"] header button').length, 1)
   await render(false, chat(bot.ownerId))
   await act(async () => settings().click())
   const dialog = document.querySelector('[role="dialog"]')!

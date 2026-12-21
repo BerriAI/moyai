@@ -61,7 +61,7 @@
 .management-dialog-header p { margin-top: 6px; color: var(--ui-muted); }
 .management-dialog-header > button { margin: -4px -6px 0 0; color: var(--ui-muted); }
 .management-dialog-heading { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.management-dialog-heading > button { flex: none; color: var(--ui-muted); }
+.management-dialog-heading > button { color: var(--ui-muted); }
 .management-dialog-heading > button:hover { color: var(--ui-foreground); }
 .management-dialog-body { padding: 4px var(--inset) var(--inset); min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .management-dialog-footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 8px var(--inset) var(--inset); }
