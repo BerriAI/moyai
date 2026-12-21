@@ -359,6 +359,54 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(requests.length, before)
   })
 
+  it("classifies workflow run, merge and close failures without changing successful tool results", async t => {
+    let override: Response | undefined
+    const { app, run, mcpToken, requests } = await createLiveFixture(path =>
+      /\/actions\/runs$|\/pulls\/10(?:\/merge)?$|^\/graphql$/.test(path) ? override : undefined)
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    const pull = { repository, prNumber: 10 }
+    const call = (action: string, args: Record<string, unknown>, error?: string) =>
+      callMcpTool(app, run.id, mcpToken, "github_" + action, args,
+        error && new RegExp("^Moyai tool error: github\\." + action + "_" + error + "\n") || undefined)
+
+    override = json({ workflow_runs: [] })
+    assert.deepEqual(await call("workflow_runs", { repository }), [])
+    for (const [action, status, reason] of [
+      ["workflow_runs", 403, "access_denied"], ["workflow_runs", 429, "rate_limited"],
+      ["workflow_runs", 502, "unavailable"], ["merge_pr", 405, "not_mergeable"],
+      ["merge_pr", 409, "conflict"], ["close_pr", 404, "not_found"], ["close_pr", 422, "validation_failed"],
+    ] as const) {
+      override = json({ message: "Private upstream detail" }, status)
+      await call(action, action === "workflow_runs" ? { repository } : pull, reason)
+    }
+    override = new Response(null, { status: 403, headers: { "x-ratelimit-remaining": "0" } })
+    await call("workflow_runs", { repository }, "rate_limited")
+    override = json({ message: "You have exceeded a secondary rate limit." }, 403)
+    await call("workflow_runs", { repository }, "rate_limited")
+    const before = requests.length
+    await call("workflow_runs", { repository, action: "rerun" }, "invalid_arguments")
+    await call("workflow_runs", { repository, action: "dispatch" }, "invalid_arguments")
+    await call("close_pr", { ...pull, repository: "Example/other" }, "access_denied")
+    assert.equal(requests.length, before)
+  })
+
+  it("classifies GraphQL errors for auto-merge even when the HTTP status is 200", async t => {
+    let type = ""
+    const { app, run, mcpToken } = await createLiveFixture(path => path === "/graphql"
+      ? json({ errors: [{ type, message: "Private upstream detail" }] }) : undefined)
+    t.after(() => app.close())
+    for (const [error, reason] of [
+      ["FORBIDDEN", "access_denied"], ["NOT_FOUND", "not_found"], ["RATE_LIMITED", "rate_limited"],
+      ["UNPROCESSABLE", "validation_failed"],
+    ]) {
+      type = error!
+      await callMcpTool(app, run.id, mcpToken, "github_merge_pr",
+        { repository: "Example/repo-1", prNumber: 10, autoMerge: true },
+        new RegExp("^Moyai tool error: github\\.merge_pr_" + reason + "\n"))
+    }
+  })
+
   it("fails polling when either check source is unreadable, even if the other is green", async t => {
     const { app, run, mcpToken } = await createLiveFixture(path => {
       if (path.endsWith("/check-runs") && !path.includes("/missing/")) return json({ message: "Forbidden" }, 403)
@@ -373,6 +421,45 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(view.checks, null)
     assert.deepEqual(view.unavailable, ["checks"])
     assert.equal(view.reviewThreads[0].id, "PRRT_1")
+  })
+
+  it("returns safe classes for pull request checks failures", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/pulls/404")) return json({ message: "Not Found" }, 404)
+      if (path.includes("/check-runs")) return json({ message: "Forbidden" }, 403)
+    })
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 10, wait: "all" },
+      /^Moyai tool error: github.checks_access_denied\n.*403.*Forbidden/)
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository: "Example/other", prNumber: 10 },
+      /^Moyai tool error: github.checks_repo_outside_grant\n.*outside the run's GitHub grant/)
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 404 },
+      /^Moyai tool error: github.checks_not_found\n.*404.*Not Found/)
+  })
+
+  it("distinguishes GitHub primary and secondary rate limits from denied access", async t => {
+    const responses = [
+      { message: "Forbidden", headers: { "x-ratelimit-remaining": "0" } },
+      { message: "Forbidden", headers: { "retry-after": "30" } },
+      { message: "You have exceeded a secondary rate limit.", headers: {} },
+      { message: "Abuse detection triggered.", headers: {} },
+    ]
+    let failure = responses[0]!
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (!path.includes("/check-runs")) return
+      const response = json({ message: failure.message }, 403)
+      for (const [name, value] of Object.entries(failure.headers)) {
+        if (value !== undefined) response.headers.set(name, value)
+      }
+      return response
+    })
+    t.after(() => app.close())
+    for (const response of responses) {
+      failure = response
+      await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository: "Example/repo-1", prNumber: 10 },
+        /^Moyai tool error: github.checks_rate_limited\nGitHub API error \(403\)/)
+    }
   })
 
   it("counts the PR lookup toward the 240-second cap without rejecting longer timeouts", async t => {
@@ -435,7 +522,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     t.after(() => app.close())
     await callMcpTool(app, run.id, mcpToken, "github_pr_checks", {
       repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds: 60, pollIntervalSeconds: 2,
-    }, /^GitHub request timed out$/)
+    }, /^Moyai tool error: github.checks_unavailable\nGitHub request timed out$/)
     assert.equal(polls, 2)
   })
 

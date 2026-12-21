@@ -15,17 +15,19 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { backgroundWaitInstructions } from "./background-wait.js"
+import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import { readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -302,6 +304,10 @@ function pullRequestFailureOutput(update: ToolCall | ToolCallUpdate, name: strin
   }
 }
 
+type ToolFailureState = {
+  details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
+}
+
 function shellToolFailure(update: ToolCall | ToolCallUpdate, exitCode: number | undefined, signals: string[]) {
   const signal = textField(terminalExit(update), "signal")
   if (signal && /^SIG[A-Z0-9]+$/.test(signal)) {
@@ -315,10 +321,17 @@ function shellToolFailure(update: ToolCall | ToolCallUpdate, exitCode: number | 
   }
 }
 
-function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: {
-  shell: boolean; details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
-}, permissionDenial?: string): { reason: string; type?: string } {
-  if (permissionDenial) return { reason: "permission denied" }
+function isSkillsManagementCall(update: ToolCall | ToolCallUpdate) {
+  const isCanonicalName = (name: unknown) => name === "mcp__skills__manage_skills" || name === "mcp__skills__manage_mcp"
+  if (isCanonicalName(update.name) || isCanonicalName(update.title) ||
+      isCanonicalName(textField(update._meta?.claudeCode, "toolName"))) return true
+  const input = update.rawInput
+  const tool = textField(input, "tool")
+  return update._meta?.is_mcp_tool_call === true && textField(input, "server") === "skills" &&
+    (tool === "manage_skills" || tool === "manage_mcp")
+}
+
+function toolFailureSignals(update: ToolCall | ToolCallUpdate) {
   const raw = update.rawOutput
   const error = field(raw, "error")
   const signals = [
@@ -337,10 +350,54 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: {
       if (field(block, "type") === "text") signals.push(textField(block, "text"))
     }
   }
+  return signals
+}
+
+function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
+  if (name === "Read" || name === "WebSearch") {
+    for (const text of signals) {
+      const errorClass = readBuiltinToolErrorClass(name, text)
+      if (errorClass) return errorClass
+    }
+    return name === "Read" ? "read.failed" : "web_search.failed"
+  }
+  const raw = update.rawOutput
+  for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
+    if (!Array.isArray(blocks)) continue
+    for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+      const value = field(block, "type") === "content" ? field(block, "content") : block
+      if (field(value, "type") !== "text") continue
+      const errorClass = readToolErrorClass(name, textField(value, "text"))
+      if (errorClass) return errorClass
+    }
+  }
+}
+
+function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
+  name: string; shell: boolean; skillsManagement: boolean
+}, permissionDenial?: string): { reason: string; type?: string } {
+  if (permissionDenial) return { reason: "permission denied" }
+  const signals = toolFailureSignals(update)
+  const raw = update.rawOutput
+  if (tool.skillsManagement) {
+    const resultContent = field(field(raw, "result"), "content")
+    if (Array.isArray(resultContent)) {
+      for (const block of resultContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+        if (field(block, "type") === "text") signals.push(textField(block, "text"))
+      }
+    }
+    for (const signal of signals) {
+      const match = /^(?:Error: )?HTTP ([45]\d{2}): ([^\r\n]+)$/m.exec(signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? "")
+      const detail = safeManagementErrorDetail(match?.[2])
+      if (match && detail) return { reason: `HTTP ${match[1]}: ${redactRunnerText(detail)}` }
+    }
+  }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
   const boundedSignals = signals.filter((signal): signal is string => !!signal).map(signal =>
     signal.length > FAILURE_SIGNAL_WINDOW * 2
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
+  const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
+  if (errorClass) return { reason: errorClass, type: errorClass }
   if (tool.shell) {
     const failure = shellToolFailure(update, tool.details?.exitCode, boundedSignals)
     if (failure) return failure
@@ -349,10 +406,11 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: {
     const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
     if (httpStatus) return { reason: `HTTP ${httpStatus}` }
     if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return { reason: "permission denied" }
-    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return { reason: "request timed out", ...(tool.shell && { type: "TimeoutError" }) }
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) return { reason: "request timed out", ...(tool.shell && { type: "TimeoutError" }) }
     if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return { reason: "request cancelled" }
-    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i.test(text)) return { reason: "invalid arguments" }
-    if (/\b(?:not found|missing upload|upload (?:is )?missing)\b/i.test(text)) return { reason: "not found" }
+    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|MCP error -32602)\b/i.test(text)) return { reason: "invalid arguments" }
+    if (/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(text)) return { reason: "credential handoff required" }
+    if (/\b(?:not found|missing upload|upload (?:is )?missing|no such tool|MCP error -32601)\b/i.test(text)) return { reason: "not found" }
     if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return { reason: "rate or quota limit exceeded" }
     if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return { reason: "network error" }
   }
@@ -568,6 +626,7 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "codex-acp": return { executable: "codex-acp", args: [] }
     case "hermes": return { executable: "hermes", args: ["acp"] }
     case "agy": return { executable: "agy", args: ["acp"] }
+    case "opencode": return { executable: "opencode", args: ["acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
   }
 }
@@ -583,6 +642,7 @@ function spawnEnvironment(
   const env = { ...inherited, ...overrides }
   return {
     ...env,
+    ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env),
     // OpenSandbox still constrains egress; the adapter keeps its approval,
     // reviewer and filesystem policies when applying this workspace-write default.
     ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
@@ -591,6 +651,10 @@ function spawnEnvironment(
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
+    // OpenCode runs on one gateway provider with exactly the selected model;
+    // a caller-supplied config still takes precedence.
+    ...(harness.command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
+      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model) } : {}),
     // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
     // uniformly for all claude-code turns so prewarm and claim envs always match.
     ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
@@ -601,6 +665,34 @@ function spawnEnvironment(
 }
 
 const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
+
+// OpenCode addresses models as "<provider>/<model>"; route every turn through one
+// OpenAI-compatible provider on the gateway. The key is read from the spawn env.
+const OPENCODE_PROVIDER = "moyai"
+function openCodeModelId(model: string) {
+  return `${OPENCODE_PROVIDER}/${model}`
+}
+
+function openCodeConfig(model: string) {
+  return JSON.stringify({
+    $schema: "https://opencode.ai/config.json",
+    autoupdate: false,
+    share: "disabled",
+    providers: {
+      [OPENCODE_PROVIDER]: {
+        package: "@opencode/ai/providers/openai-compatible",
+        name: "Moyai",
+        settings: { baseURL: "${OPENAI_BASE_URL}", apiKey: "{env:OPENAI_API_KEY}" },
+        models: { [model]: { name: model } },
+      },
+    },
+    model: openCodeModelId(model),
+    policies: [
+      { action: "provider.use", resource: "*", effect: "deny" },
+      { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
+    ],
+  })
+}
 
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, relay: AcpRelaySession,
@@ -1077,6 +1169,8 @@ export class AcpBridge {
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
+          // Keep CLI notices out of assistant chunks; standalone notices are not replies.
+          session: { notices: {} },
           _meta: { terminal_output: true, terminal_output_delta: true },
         },
         clientInfo: { name: "moyai-runner", version: "2.0.0" },
@@ -1664,6 +1758,7 @@ export class AcpBridge {
             name: string
             kind: ToolCall["kind"]
             shell: boolean
+            skillsManagement: boolean
             details?: ToolActivityDetails
             terminal?: ToolActivityOutput
             stderrBuffer?: ToolActivityOutput
@@ -1858,6 +1953,7 @@ export class AcpBridge {
                   name,
                   kind: update.kind,
                   shell,
+                  skillsManagement: isSkillsManagementCall(update),
                   details,
                   terminal,
                   stderrBuffer,
@@ -1870,6 +1966,7 @@ export class AcpBridge {
                 emit({ type: "tool_call", callId, name, input: {}, details })
               } else if (tool && update.sessionUpdate === "tool_call_update") {
                 tool.computer ||= !!computerName
+                tool.skillsManagement ||= isSkillsManagementCall(update)
                 if (tool.computer) {
                   tool.terminal = undefined
                   tool.stderrBuffer = undefined
@@ -1910,7 +2007,8 @@ export class AcpBridge {
                 }
                 return
               }
-              const isError = update.status === "failed"
+              const isError = update.status === "failed" || (tool?.skillsManagement === true &&
+                update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
               if (tool) {
@@ -2183,6 +2281,7 @@ export class AcpBridge {
                     ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&
                       entry.hermesRelayProfile?.gatewayUrl === modelBaseUrl && model.currentValue === entry.hermesRelayProfile.selection
                     : model.currentValue === req.modelId ||
+                      (req.harness.command === "opencode" && model.currentValue === openCodeModelId(req.modelId)) ||
                       (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
                 if (!modelAlreadySelected) {
                   try {

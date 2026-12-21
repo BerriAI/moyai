@@ -43,10 +43,18 @@ const skillsPath = "/v1/skills"
 const geminiPath = "/v1beta/models/:modelOperation"
 const artifactUploadPath = "/public/artifact/upload"
 const gatewayRelayPrefix = "/api/internal/gateway"
+const thinkingEffort = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+const thinkingConfig = z.object({ effort: thinkingEffort })
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
 ])
+
+function modelThinkingEffort(path: string, body: Record<string, unknown>) {
+  if (path === "messages") return thinkingConfig.safeParse(body.output_config).data?.effort
+  if (path === "responses") return thinkingConfig.safeParse(body.reasoning).data?.effort
+  return thinkingEffort.safeParse(body.reasoning_effort).data
+}
 
 function relayPurpose(path: string) {
   if (path.startsWith("/scripts/")) return "run-scripts"
@@ -491,9 +499,18 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               body = requested.input
             } else {
               headers.set("content-type", "application/json")
-              body = JSON.stringify(gemini
-                ? applyModelPolicy("gemini/streamGenerateContent", request.body as Record<string, unknown>, policy)
-                : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: modelId }, policy))
+              const endpoint = gemini ? "gemini/streamGenerateContent" : path.slice("/v1/".length)
+              const params = request.body as Record<string, unknown>
+              const forwarded = applyModelPolicy(endpoint, gemini ? params : { ...params, model: modelId }, policy)
+              if (endpoint === "messages" || endpoint === "responses" || endpoint === "chat/completions") {
+                const effort = modelThinkingEffort(endpoint, forwarded)
+                relaySpan.setAttributes({
+                  "moyai.gateway.thinking_effort": effort ?? "none",
+                  "moyai.gateway.thinking_effort_source": effort === undefined ? "none"
+                    : effort === modelThinkingEffort(endpoint, params) ? "request" : "policy_default",
+                })
+              }
+              body = JSON.stringify(forwarded)
             }
             const init = { method: "POST", headers, body, signal: abort.signal }
             firstTokenSpan = getTracer().startSpan("moyai.gateway.first_token", {

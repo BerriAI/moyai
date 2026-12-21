@@ -12,12 +12,14 @@ import { strToU8, zipSync } from "fflate"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import Fastify from "fastify"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS } from "./background-wait.js"
 import { MOYAI_DOCS_URL, MOYAI_PRODUCT_PROMPT, moyaiDeploymentBlurb } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
+import { registerImages } from "./images.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
 import { createWorkspaceBundle } from "./workspace.js"
@@ -31,6 +33,7 @@ const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...v
 let slackFiles
 let delegation
 let wait
+let clientCapabilities
 if (fs.existsSync(join(process.cwd(), "slow-exit"))) {
   const hold = setInterval(() => {}, 1000)
   process.on("SIGTERM", () => setTimeout(() => { clearInterval(hold); process.exit() }, 200))
@@ -50,7 +53,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
     model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
-    managedDir: process.env.HERMES_MANAGED_DIR,
+    managedDir: process.env.HERMES_MANAGED_DIR, openCodeConfig: process.env.OPENCODE_CONFIG_CONTENT,
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     claudeEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL,
@@ -61,6 +64,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
+    clientCapabilities = params.clientCapabilities
     if (basename(process.argv[1]) === process.env.ACP_TEST_BLOCK_INITIALIZE) {
       const gate = join(process.cwd(), "initialize-ready")
       while (!fs.existsSync(gate)) await new Promise(resolve => setTimeout(resolve, 10))
@@ -126,6 +130,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     let configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
+    if (basename(process.argv[1]) === "opencode" && process.env.OPENCODE_CONFIG_CONTENT) {
+      const currentValue = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).model
+      configOptions = [{ id: "model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] }]
+    }
     if (report) {
       const file = join(process.env.HERMES_MANAGED_DIR || process.cwd(), "config.yaml")
       const seed = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).model
@@ -432,6 +440,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
     const update = update => send({ method: "session/update", params: { sessionId: params.sessionId, update } })
     const chunk = (text, messageId) => update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } })
     const thought = text => update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } })
+    if (text === "notice then answer" || text === "notice only") {
+      const { clientSupportsNotices, informationalNotice, noticeOrTranscriptUpdate } =
+        await import(${JSON.stringify(new URL("./session-notices.js", import.meta.resolve("@agentclientprotocol/claude-agent-acp")).href)})
+      const message = { level: "warning", content: "The configured gateway does not support classifier billing." }
+      update(noticeOrTranscriptUpdate(informationalNotice(message), clientSupportsNotices(clientCapabilities),
+        "**Warning:** " + message.content, { claudeCode: { kind: "informational", level: message.level } }))
+      if (text === "notice then answer") chunk("The check passed.", "answer")
+      reply({ stopReason: "end_turn" })
+      return
+    }
     if (text.startsWith("thought-timer:")) {
       const secret = text.slice("thought-timer:".length)
       const split = Math.floor(secret.length / 2)
@@ -711,6 +729,30 @@ describe("ACP process reuse", () => {
     }])
   })
 
+  it("routes OpenCode through the gateway provider for the selected model without a redundant model switch", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "opencode")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const log = join(root, "opencode.log")
+    await turn(bridge, { ...request(), harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log } })
+    const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+    const config = JSON.parse(lines.find(line => line.method === "session/new").openCodeConfig)
+    assert.equal(config.model, "moyai/openai/gpt-5.1")
+    assert.deepEqual(config.autoupdate, false)
+    assert.deepEqual(config.share, "disabled")
+    assert.deepEqual(Object.keys(config.providers), ["moyai"])
+    assert.deepEqual(config.providers.moyai.settings, { baseURL: "${OPENAI_BASE_URL}", apiKey: "{env:OPENAI_API_KEY}" })
+    assert.deepEqual(Object.keys(config.providers.moyai.models), ["openai/gpt-5.1"])
+    assert.deepEqual(config.policies, [
+      { action: "provider.use", resource: "*", effect: "deny" },
+      { action: "provider.use", resource: "moyai", effect: "allow" },
+    ])
+    assert.ok(!lines.some(line => line.method === "session/set_model" || line.method === "session/set_config_option"))
+  })
+
   it("includes workspace instructions alongside the existing prompt on fresh and resumed ACP turns", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -780,7 +822,7 @@ describe("ACP process reuse", () => {
     assert.equal(events.find(event => event.type === "complete")?.text, "Result")
   })
 
-  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, and custom ACP turns", async t => {
+  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, OpenCode, and custom ACP turns", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const calls: Array<{ path?: string; tags?: string | string[]; agent?: string; session?: string | string[] }> = []
@@ -800,10 +842,10 @@ describe("ACP process reuse", () => {
     await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
     t.after(() => { gateway.closeAllConnections(); gateway.close() })
     const gatewayBaseUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`
-    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", custom: "/v1/chat/completions" }
+    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", opencode: "/v1/chat/completions", custom: "/v1/chat/completions" }
     for (const [id, path] of Object.entries(paths)) {
       const harness = DEFAULT_HARNESSES.find(harness => harness.id === id)!
-      if (id === "hermes" || id === "antigravity" || id === "custom") {
+      if (id === "hermes" || id === "antigravity" || id === "opencode" || id === "custom") {
         const executable = join(root, harness.command)
         await writeFile(executable, adapter, { mode: 0o700 })
         t.after(() => rm(executable))
@@ -859,7 +901,7 @@ describe("ACP process reuse", () => {
     await assert.rejects(readFile(logPath), { code: "ENOENT" })
   })
 
-  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity and custom process attribution", async t => {
+  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity, OpenCode and custom process attribution", async t => {
     const bridge = new AcpBridge({ maxProcesses: 4 })
     t.after(() => bridge.close())
     for (const harness of DEFAULT_HARNESSES.slice(2)) {
@@ -886,7 +928,7 @@ describe("ACP process reuse", () => {
       const native = await turn(bridge, req)
       const active = (await messages()).slice(before + idle.length)
       const prompt = active.find(line => line.method === "session/prompt")!
-      if (harness.id === "antigravity" || harness.id === "custom") {
+      if (harness.id === "antigravity" || harness.id === "opencode" || harness.id === "custom") {
         assert.equal(prepared, undefined)
         assert.equal(prompt.envSession, req.sessionId)
         assert.equal(prompt.envRun, req.runId)
@@ -1703,6 +1745,21 @@ describe("ACP process reuse", () => {
     const req = { ...request(), prompt: "tool only", env: { ACP_TEST_LOG: join(root, "phases.log") } }
     await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
     assert.deepEqual(events.at(-1), { type: "complete", text: "", blankFinal: false, usage: undefined })
+  })
+
+  it("keeps Claude Code notices out of the streamed answer", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    for (const [prompt, answer] of [["notice then answer", "The check passed."], ["notice only", ""]]) {
+      const events: RunnerStreamEvent[] = []
+      const req = { ...request(), prompt, streamMessages: true }
+      await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+      const textEvents = events.filter(e => e.type === "delta" || e.type === "message" || e.type === "complete")
+      assert.deepEqual(textEvents, [
+        ...(answer ? [{ type: "delta", text: answer }, { type: "message", text: answer }] : []),
+        { type: "complete", text: answer, blankFinal: false, usage: undefined },
+      ])
+    }
   })
 
   it("marks a dropped invisible reply after a progress message as blank", async t => {
@@ -2646,7 +2703,7 @@ describe("ACP process reuse", () => {
     assert.ok(!JSON.stringify(events).includes(secret))
   })
 
-  it("exports only fixed reasons for failed tool calls and leaves successful spans unchanged", async t => {
+  it("exports safe failure reasons for tool calls and leaves successful spans unchanged", async t => {
     const bridge = new AcpBridge()
     const exporter = new InMemorySpanExporter()
     const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
@@ -2678,14 +2735,24 @@ describe("ACP process reuse", () => {
           _meta: { claudeCode: { nonExecutionKind: "permission-rule",
             toolResponse: { decisionReasonType: secrets[0], decisionReason: output("The rule explanation.") } } } } },
       ...["automode-unavailable", "automode-parsing-error"].map(nonExecutionKind => ({
-        name: nonExecutionKind, reason: "permission denied", nonExecutionKind, decisionReasonType: undefined,
+        name: nonExecutionKind, reason: "permission denied", nonExecutionKind, decisionReasonType: undefined, errorClass: undefined,
         terminal: { content: content(output("Permission denied.")), _meta: { claudeCode: { nonExecutionKind } } },
       })),
       { name: "unstructured-denial", reason: "permission denied",
         terminal: { content: content(output("Permission denied.")) } },
       { name: "mcp__slack__read_thread", reason: "HTTP 429",
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
-      { name: "timeout", reason: "request timed out", progress: output("Deadline exceeded") },
+      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured",
+        terminal: { content: content("HTTP 503: Security scanning is not configured") } },
+      { name: "Manage Skills", reason: "HTTP 503: Security scanning is not configured",
+        terminal: { _meta: { claudeCode: { toolName: "mcp__skills__manage_skills" } },
+          content: content("HTTP 503: Security scanning is not configured") } },
+      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured",
+        start: { _meta: { is_mcp_tool_call: true }, rawInput: { server: "skills", tool: "manage_skills", arguments: {} } },
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "HTTP 503: Security scanning is not configured" },
+        ] }, error: null } } },
+      { name: "timeout", reason: "request timed out", errorClass: "TimeoutError", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },
       { name: "terminal-content", reason: "invalid arguments", progress: "Source not found",
@@ -2701,21 +2768,47 @@ describe("ACP process reuse", () => {
       { name: "limit", reason: "rate or quota limit exceeded",
         terminal: { content: content(output("This bot has reached its background task limit.")) } },
       { name: "connection", reason: "network error", terminal: { rawOutput: output("connect ECONNREFUSED") } },
+      { name: "mcp__images__generate_image", errorClass: "image.reference_unreadable", reason: "image.reference_unreadable",
+        terminal: { content: content("```\n" + output("Moyai tool error: image.reference_unreadable\nUnreadable file") + "\n```") } },
+      { name: "mcp__moyai__github_pr_checks", errorClass: "github.checks_access_denied", reason: "github.checks_access_denied",
+        terminal: { content: content("```\n" + output("Moyai tool error: github.checks_access_denied\nGitHub API error (403): Forbidden") + "\n```") } },
+      { name: "mcp__moyai__github_pr_checks", reason: "request timed out",
+        terminal: { content: content(output("Moyai tool error: github.checks_unknown\nGitHub request timed out")) } },
+      { name: "mcp__moyai__github_pr_checks", reason: "permission denied", nonExecutionKind: "automode-blocked",
+        terminal: { content: content(output("Moyai tool error: github.checks_unavailable\nGitHub request timed out")),
+          _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
+      { name: "mcp__slack_files__send_file", errorClass: "slack.file_unreadable", reason: "slack.file_unreadable",
+        terminal: { rawOutput: { content: [{ type: "text", text: output("Moyai tool error: slack.file_unreadable\nChoose a regular file.") }] } } },
+      { name: "slack_files: send_file", reason: "tool call failed",
+        terminal: { content: content(output("Moyai tool error: github.checks_not_found\nNot available.")) } },
+      { name: "images: generate_image", reason: "HTTP 400",
+        terminal: { content: content(output("Moyai tool error: " + secrets[0] + "\nHTTP 400")) } },
+      { name: "another tool", reason: "HTTP 400",
+        terminal: { content: content(output("Moyai tool error: image.denied\nHTTP 400")) } },
+      { name: "mcp-invalid-params", reason: "invalid arguments",
+        terminal: { content: content(output("MCP error -32602: schema mismatch")) } },
+      { name: "mcp-method-not-found", reason: "not found",
+        terminal: { content: content(output("MCP error -32601: unknown method")) } },
+      { name: "mcp-timeout", reason: "request timed out",
+        terminal: { content: content(output("MCP error -32001: upstream failure")) } },
+      { name: "mcp-handoff-required", reason: "credential handoff required",
+        terminal: { content: content(output("The original requester must start a fresh turn before this operation can continue.")) } },
       { name: "unknown", reason: "tool call failed", terminal: { rawOutput: output("Unexpected response") } },
       { name: "empty", reason: "tool call failed" },
       { name: "success", terminal: { status: "completed", rawOutput: output("HTTP 500") } },
     ]
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, nonExecutionKind, decisionReasonType, ...outcome }) => outcome)) } })
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, ...outcome }) => outcome)) } })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
     for (const [i, outcome] of cases.entries()) {
-      const { name, reason, nonExecutionKind, decisionReasonType } = outcome
+      const { name, reason, errorClass, nonExecutionKind, decisionReasonType } = outcome
       const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], "progress" in outcome && outcome.progress ? "Bash" : name)
+      assert.equal(span.attributes["moyai.tool.error.type"], errorClass, name)
       assert.equal(span.attributes["moyai.tool.permission.non_execution_kind"], nonExecutionKind, name)
       assert.equal(span.attributes["moyai.tool.permission.decision_reason_type"], decisionReasonType, name)
       if (reason) {
@@ -2730,6 +2823,61 @@ describe("ACP process reuse", () => {
       for (const value of [...secrets, ...sensitive, "Authorization", "Cookie", "MY_PRIVATE_ENV"]) {
         assert.ok(!exported.includes(value), `${name} exported sensitive output`)
       }
+    }
+  })
+
+  it("records allowlisted MCP and builtin tool failure classes on ACP spans", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const privateInput = randomUUID()
+    const text = (message: string) => ({ type: "text", text: message + "\n" + privateInput })
+    const raw = (message: string) => ({ rawOutput: { result: { content: [text(message)] } } })
+    const content = (message: string) => ({ content: [{ type: "content", content: text(message) }] })
+    const cases = [
+      ["mcp__moyai__github_workflow_runs", "github.workflow_runs_rate_limited", raw("Moyai tool error: github.workflow_runs_rate_limited")],
+      ["moyai: github_merge_pr", "github.merge_pr_not_mergeable", content("Moyai tool error: github.merge_pr_not_mergeable")],
+      ["mcp__moyai__github_close_pr", "github.close_pr_not_found", content("```\nMoyai tool error: github.close_pr_not_found")],
+      ["mcp__slack_files__download_profile_picture", "slack.avatar_user_not_found", content("Moyai tool error: slack.avatar_user_not_found")],
+      ["slack_files: download_profile_picture", "slack.avatar_interrupted", content("Moyai tool error: slack.avatar_interrupted")],
+      ["mcp__computer__browser", "computer.browser_navigation_timeout", content("Moyai tool error: computer.browser_navigation_timeout")],
+      ["Computer · browser", "computer.browser_navigation_network_error", raw("Moyai tool error: computer.browser_navigation_network_error")],
+      ["mcp__moyai__github_close_pr", undefined, raw("Moyai tool error: github.merge_pr_not_mergeable")],
+      ["moyai: github_workflow_runs", undefined, raw("Moyai tool error: github.workflow_runs_" + privateInput)],
+      ["mcp__computer__desktop", undefined, content("Moyai tool error: computer.browser_navigation_timeout")],
+      ["Read", "read.not_found", { rawOutput: "ENOENT: /workspace/" + privateInput }],
+      ["Read", "read.is_directory", content("EISDIR: illegal operation on a directory")],
+      ["Read", "read.permission_denied", { rawOutput: { error: { message: "EACCES: " + privateInput } } }],
+      ["Read", "read.too_large", content("File content exceeds maximum allowed tokens")],
+      ["Read", "read.invalid_arguments", content("Invalid offset")],
+      ["Read", "read.not_found", {}, { stderr: "ENOENT: /workspace/" + privateInput }],
+      ["Read", "read.failed", {}],
+      ["Read", undefined, { ...content("ENOENT"), status: "completed" }],
+      ["WebSearch", "web_search.rate_limited", content("Received HTTP status 429")],
+      ["WebSearch", "web_search.timeout", content("Search timed out")],
+      ["WebSearch", "web_search.network_error", content("fetch failed")],
+      ["WebSearch", "web_search.invalid_arguments", content("Invalid query")],
+      ["WebSearch", "web_search.rate_limited", {}, { output: "Received HTTP status 429 for " + privateInput }],
+      ["WebSearch", "web_search.failed", content("Unexpected response")],
+    ] as const
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes", env: { ...req.env,
+      ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(([name, , terminal, progress]) => ({ name, terminal, progress }))) } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.equal(spans.length, cases.length)
+    for (const [index, [name, errorClass]] of cases.entries()) {
+      const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + index)
+      assert.ok(span, name)
+      assert.equal(span.attributes["moyai.tool.error.type"], errorClass, name)
+      if (errorClass) {
+        assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: errorClass }, name)
+        assert.deepEqual(span.events.map(event => event.attributes?.["exception.message"]), [errorClass], name)
+      }
+      assert.ok(!JSON.stringify({ status: span.status, attributes: span.attributes, events: span.events }).includes(privateInput), name)
     }
   })
 
@@ -4507,7 +4655,8 @@ const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...v
 const notify = (method, params) => send({ method, params })
 let threads = 0
 let turns = 0
-createInterface({ input: process.stdin }).on("line", line => {
+let imageMcp
+createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params } = JSON.parse(line)
   if (method === undefined) return
   log({ method, params })
@@ -4525,6 +4674,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       return reply({ data: [{ id: "gpt-5.4", model: "gpt-5.4", displayName: "GPT 5.4", description: "",
         supportedReasoningEfforts: [], defaultReasoningEffort: "medium", isDefault: true, isRecommended: true }], nextCursor: null })
     case "thread/start": {
+      imageMcp = params.config?.mcp_servers?.images
       const thread = { id: "thread-" + ++threads, parentThreadId: null, status: { type: "idle" },
         path: null, cwd: params.cwd, preset: null, metadata: null }
       reply({ thread })
@@ -4544,6 +4694,25 @@ createInterface({ input: process.stdin }).on("line", line => {
         status: "completed", error: null, startedAt: null, completedAt: null, durationMs: null }
       reply({ turn: { ...turn, status: "inProgress" } })
       notify("turn/started", { threadId: params.threadId, turn: { ...turn, status: "inProgress" } })
+      if (imageMcp) {
+        const item = (id, prompt) => ({ id, type: "mcpToolCall", server: "images", tool: "generate_image",
+          arguments: { prompt }, status: "inProgress", result: null, error: null })
+        const update = (method, item) => notify(method, { threadId: params.threadId, turnId: turn.id, item })
+        const items = [item("missing", "missing"), item("timeout", "timeout")]
+        for (const pending of items) update("item/started", pending)
+        const results = await Promise.all(items.map(async pending => {
+          const response = await fetch(imageMcp.url, {
+            method: "POST", headers: { ...imageMcp.http_headers, "content-type": "application/json",
+              accept: "application/json, text/event-stream" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: pending.id, method: "tools/call",
+              params: { name: pending.tool, arguments: pending.arguments } }),
+          })
+          if (!response.ok) throw new Error("Image MCP returned " + response.status)
+          const { result } = await response.json()
+          return { ...pending, result, status: result.isError ? "failed" : "completed" }
+        }))
+        for (const completed of results.reverse()) update("item/completed", completed)
+      }
       notify("item/completed", { threadId: params.threadId, turnId: turn.id,
         item: { id: "item-" + turns, type: "agentMessage", text: "ok", phase: null } })
       return notify("turn/completed", { threadId: params.threadId, turn, usage: null })
@@ -4560,6 +4729,7 @@ describe("Codex workspace-write sandbox network access", () => {
   let appServerLog: string
   let gatewayBaseUrl: string
   let gateway: ReturnType<typeof createServer>
+  let imageRequests: string[]
   const originalPath = process.env.PATH
   // Ambient personal settings change the effective Codex policy: an inherited
   // CODEX_CONFIG makes spawnEnvironment defer to it (deliberate in production),
@@ -4586,10 +4756,21 @@ describe("Codex workspace-write sandbox network access", () => {
     await mkdir(join(root, "codex-home"))
     await mkdir(join(root, "workspace"))
     process.env.PATH = [bin, originalPath].filter(Boolean).join(delimiter)
-    gateway = createServer((req, res) => {
+    imageRequests = []
+    gateway = createServer(async (req, res) => {
       if (req.url?.endsWith("/models")) {
         res.setHeader("content-type", "application/json")
         res.end(JSON.stringify({ object: "list", data: [{ id: "gpt-5.4", object: "model", created: 0, owned_by: "openai" }] }))
+        return
+      }
+      if (req.url?.endsWith("/images/generations")) {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const { prompt } = JSON.parse(Buffer.concat(chunks).toString())
+        imageRequests.push(prompt)
+        res.writeHead(prompt === "timeout" ? 504 : 403, {
+          "x-moyai-image-error": prompt === "timeout" ? "timeout" : "no_model",
+        }).end("private gateway details")
         return
       }
       res.statusCode = 404
@@ -4622,7 +4803,7 @@ describe("Codex workspace-write sandbox network access", () => {
     })
   }
 
-  async function runCodexTurn(req: ReturnType<typeof codexRequest>) {
+  async function runCodexTurn(req: Parameters<AcpBridge["runTurn"]>[0]) {
     const bridge = new AcpBridge()
     const events: RunnerStreamEvent[] = []
     try {
@@ -4670,5 +4851,34 @@ describe("Codex workspace-write sandbox network access", () => {
     const manifest = JSON.parse(await readFile(join(adapterDir, "package.json"), "utf8")) as { version: string }
     assert.ok(dockerfile.includes(`@agentclientprotocol/codex-acp@${manifest.version}`),
       `Dockerfile must install the codex-acp version the regression test drives (${manifest.version})`)
+  })
+
+  it("records distinct safe image failures from concurrent calls through the Codex adapter", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const runner = Fastify()
+    const workspace = join(root, "workspace")
+    const serverUrl = gatewayBaseUrl.slice(0, -"/v1".length)
+    const images = registerImages(runner, workspace, serverUrl)
+    t.after(async () => { images.end(); await runner.close(); await provider.shutdown(); trace.disable() })
+    await runner.listen({ host: "localhost", port: 0 })
+
+    const req = { ...codexRequest("image-errors"), gatewayBaseUrl: serverUrl + "/api/internal/gateway/v1",
+      gatewayImageToken: randomUUID() }
+    const imagesEndpoint = images.begin(req, new AbortController().signal, () => {})
+    assert.ok(imagesEndpoint)
+    await runCodexTurn({ ...req, additionalServers: { images: imagesEndpoint } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.deepEqual(imageRequests.sort(), ["missing", "timeout"])
+    assert.deepEqual(spans.map(span => [
+      span.attributes["moyai.tool.call_id"], span.attributes["moyai.tool.error.type"], span.status,
+    ]), [
+      ["timeout", "image.timeout", { code: SpanStatusCode.ERROR, message: "image.timeout" }],
+      ["missing", "image.no_model", { code: SpanStatusCode.ERROR, message: "image.no_model" }],
+    ])
+    assert.doesNotMatch(JSON.stringify(spans.map(({ attributes, events, status }) => ({ attributes, events, status }))),
+      /private gateway details|Delivery is unknown|No image request was sent/)
   })
 })

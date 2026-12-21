@@ -97,6 +97,10 @@ test("the Git upload-pack relay only reaches GitHub for repositories in its run 
   assert.equal(fetch.mock.callCount(), 0)
   assert.equal((await broker.github.gitRead(token, "org/repo", "info/refs", {}))?.ok, true)
   assert.equal(fetch.mock.callCount(), 1)
+  const runRelay = broker.github.gitReadRelay(session, "org/repo", run)
+  assert.equal(await broker.github.gitRead(runRelay.capability, "org/other", "info/refs", {}), undefined)
+  assert.equal((await broker.github.gitRead(runRelay.capability, "org/repo", "info/refs", {}))?.ok, true)
+  assert.equal(fetch.mock.callCount(), 2)
 })
 
 test("the Git receive-pack relay uses the principal token server-side and consumes the write once", async t => {
