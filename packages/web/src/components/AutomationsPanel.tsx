@@ -67,6 +67,7 @@ export function AutomationsPanel({
   const [wakes, setWakes] = React.useState<LiveSessionWake[]>([])
   const [bots, setBots] = React.useState<Bot[]>([])
   const [timezone, setTimezone] = React.useState("")
+  const [viewerId, setViewerId] = React.useState("")
   const [nextRuns, setNextRuns] = React.useState<Record<string, string | null>>({})
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
@@ -86,6 +87,7 @@ export function AutomationsPanel({
       setItems(result.automations)
       setWakes(result.sessionWakes ?? [])
       setTimezone(result.schedulerTimezone ?? "")
+      setViewerId(result.viewerId ?? "")
       setNextRuns(result.nextRuns ?? {})
       setError("")
     } catch (cause) { setError(errorMessage(cause)) }
@@ -196,10 +198,12 @@ export function AutomationsPanel({
             const toggleLabel = item.enabled ? "Pause" : "Resume"
             const tz = item.timezone || timezone
             const status = runStatusLabel(item.lastRunStatus)
+            const owned = !viewerId || item.ownerId === viewerId
             return <article className="management-row automation-row" key={item.id}>
               <Icon size={20} aria-hidden />
               <div className="management-row-copy">
                 <strong className="automation-name">{item.name}</strong>
+                {!owned && <span className="management-status">Team</span>}
                 {!item.enabled && <span className="management-status">Paused</span>}
                 {status && <span className={`management-status automation-status-${status.tone}`}>{status.text}</span>}
                 <p>{[automationScheduleLabel(item), item.triggerType === "cron" && tz, bot?.name].filter(Boolean).join(" · ")}</p>
@@ -213,20 +217,22 @@ export function AutomationsPanel({
                 </details>
               </div>
               <div className="management-actions">
-                {item.lastRunSessionId && <Button variant="ghost" size="sm" onClick={() => onOpenSession(item.lastRunSessionId!)}>
+                {owned && item.lastRunSessionId && <Button variant="ghost" size="sm" onClick={() => onOpenSession(item.lastRunSessionId!)}>
                   <ExternalLink />Last run
                 </Button>}
-                <Button variant="ghost" size="sm" disabled={Boolean(busy)} onClick={() => void run(item)}>
-                  {action === "run" ? <Loader2 className="spinning" /> : <Play />}Run now
-                </Button>
-                <Button size="icon" variant="ghost" disabled={Boolean(busy)} title={toggleLabel}
-                  aria-label={`${toggleLabel} ${item.name}`} onClick={() => void toggle(item)}>
-                  {action === "toggle" ? <Loader2 className="spinning" /> : item.enabled ? <Pause /> : <Play />}
-                </Button>
-                <Button size="icon" variant="ghost" disabled={Boolean(busy)} title="Delete automation"
-                  aria-label={`Delete ${item.name}`} onClick={() => setConfirmDelete(item)}>
-                  <Trash2 />
-                </Button>
+                {owned && <>
+                  <Button variant="ghost" size="sm" disabled={Boolean(busy)} onClick={() => void run(item)}>
+                    {action === "run" ? <Loader2 className="spinning" /> : <Play />}Run now
+                  </Button>
+                  <Button size="icon" variant="ghost" disabled={Boolean(busy)} title={toggleLabel}
+                    aria-label={`${toggleLabel} ${item.name}`} onClick={() => void toggle(item)}>
+                    {action === "toggle" ? <Loader2 className="spinning" /> : item.enabled ? <Pause /> : <Play />}
+                  </Button>
+                  <Button size="icon" variant="ghost" disabled={Boolean(busy)} title="Delete automation"
+                    aria-label={`Delete ${item.name}`} onClick={() => setConfirmDelete(item)}>
+                    <Trash2 />
+                  </Button>
+                </>}
               </div>
             </article>
           })}</div>}

@@ -400,6 +400,7 @@ export const api = {
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
+    viewerId?: string
   }>("/api/automations"),
   createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),

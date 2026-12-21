@@ -385,6 +385,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
         id: "auto-otel-1",
         name: "OTel test automation",
         ownerId: "dev-user",
+        teamId: null,
         botId: null,
         triggerType: "cron" as const,
         cronExpression: "0 * * * *",
