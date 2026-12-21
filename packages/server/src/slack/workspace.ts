@@ -419,13 +419,12 @@ export class SlackWorkspace {
 
   // The Slack thread that shares this session's web messages, while Slack is still connected and the session still holds it:
   // the thread it was synced to from the web, or else the thread it started in, through the owner's linked Slack profile.
-  // Sending also checks the room a Slack-started session lives in. Reading the thread skips that Slack call.
-  private async webSync(session: Pick<Session, "id" | "userId" | "teamId">, sending = false): Promise<WebSync | undefined> {
+  private async webSync(session: Pick<Session, "id" | "userId" | "teamId">): Promise<WebSync | undefined> {
     const key = webSyncKey(session.id)
     const sync = this.box.open<WebSync>(key, await this.store.getGatewayGrant(key))
     if (!sync) {
       // Every web message asks, even in sessions that never touched Slack, so a Slack failure must not block sending.
-      return this.startedThread(session, sending).catch(error => {
+      return this.startedThread(session).catch(error => {
         console.warn("Slack thread lookup failed; the web message stays in Moyai", error)
         return undefined
       })
@@ -436,7 +435,7 @@ export class SlackWorkspace {
   }
 
   // The thread, or whole top-level DM, this session started in, if the owner can still post web messages there.
-  private async startedThread(session: Pick<Session, "id" | "userId" | "teamId">, sending: boolean): Promise<WebSync | undefined> {
+  private async startedThread(session: Pick<Session, "id" | "userId" | "teamId">): Promise<WebSync | undefined> {
     const thread = await this.threadFor(session)
     if (!thread) return
     const { installation, workspaceId, channel, threadTs, senderId } = thread
@@ -444,16 +443,16 @@ export class SlackWorkspace {
     if (!threadTs && !dm) return
     const sender = await this.messages.linkedSender(installation, session, senderId)
     if (!sender || !await this.messages.ownsConversation(installation, senderId, slackConversationId(channel, threadTs), session)) return
-    // Never queue a message the share step would refuse, such as one for a room shared with another organization.
-    // A Slack error here is not a refusal: delivery retries and tells the owner if it fails.
-    if (sending && !dm && !await canSyncTo(await this.botClient(installation), workspaceId, senderId, channel).catch(() => true)) return
+    // The composer promises, and sending queues, only what the share step accepts: never a room shared with another
+    // organization or one the owner left. A Slack error is not a refusal: delivery retries and tells the owner if it fails.
+    if (!dm && !await this.botClient(installation).then(bot => canSyncTo(bot, workspaceId, senderId, channel)).catch(() => true)) return
     return { installation, linkId: sender.linkId, target: { channel, ...(threadTs && { threadTs }), senderId } }
   }
 
   // A session synced to Slack, or started there, shares the composer's new messages. Queue the exact
   // event with its admission, then wake the Slack worker once that commits.
   async webMessage(session: Pick<Session, "id" | "userId" | "teamId">) {
-    const sync = await this.webSync(session, true)
+    const sync = await this.webSync(session)
     return sync && {
       onQueued: (tx: Store, runId: string, seq: number) =>
         this.notices.watch(tx, runId, { ...sync, cursor: seq, nativeReply: true, webMessages: [seq] }),

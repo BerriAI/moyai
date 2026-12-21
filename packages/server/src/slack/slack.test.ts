@@ -547,6 +547,10 @@ test("a session started in a room the owner cannot share to keeps web messages i
   controls.gone = true
   assert.ok(await workspace.webMessage(started))
   controls.gone = false
+  // Nor is a failure to get the bot's client.
+  const client = t.mock.method(workspace, "botClient", async () => { throw new Error("token refresh failed") })
+  assert.ok(await workspace.webMessage(started))
+  client.mock.restore()
   // Without a readable Slack binding, web messages still send, and stay in Moyai.
   t.mock.method(workspace.messages, "conversations", async () => { throw new Error("cannot decrypt") })
   assert.equal(await workspace.webMessage(started), undefined)
@@ -3289,7 +3293,13 @@ test("only a current owner, linked sender and channel member can page through a 
   let member = true
   let unlink = false
   let failure: string | undefined
+  let shared = false
   const calls = t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    // Whether web messages are shared depends on the room: it must belong to this workspace alone.
+    if (method === "conversations.info") {
+      return { ok: true, channel: { id: body.channel, name: "release", is_member: true, is_channel: true, is_archived: false,
+        is_private: false, context_team_id: "T1", is_ext_shared: shared, is_shared: shared } }
+    }
     if (method === "conversations.members") {
       return body.cursor
         ? { ok: true, members: member ? ["U2"] : [] }
@@ -3326,7 +3336,13 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.deepEqual(first.messages.map(m => m.author), ["U2", "Sam", "Sam"])
   assert.equal(first.messages[1].edited, true)
   assert.deepEqual(first.users, { U3: "Sam", U9: "Riley" })
-  assert.equal(calls.mock.callCount(), 6)
+  assert.equal(first.webMessages, true)
+  // The room check adds conversations.info and both members pages.
+  assert.equal(calls.mock.callCount(), 9)
+  shared = true
+  assert.equal((await workspace.sessionThread(user, id)).webMessages, undefined)
+  assert.equal(await workspace.webMessage((await store.getSession(id))!), undefined)
+  shared = false
   assert.ok(await workspace.isActiveThread(installation, "C1", root))
   const next = await workspace.sessionThread(user, id, first.nextCursor)
   assert.equal(next.threadTs, root)
