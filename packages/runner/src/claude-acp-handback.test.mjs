@@ -58,7 +58,7 @@ const outcome = (autonomous = false, result = "") => frame({
   ...(autonomous && { origin: { kind: "task-notification" } }),
 })
 
-async function replay({ overlap, resultOnly, missingRequestMarker, withPreamble, drainIdle, drainBeforeInterimIdle }) {
+async function replay({ overlap, resultOnly, missingRequestMarker, withPreamble, drainIdle, singleIdle }) {
   const chunks = []
   const drained = Promise.withResolvers()
   const endStream = Promise.withResolvers()
@@ -86,12 +86,11 @@ async function replay({ overlap, resultOnly, missingRequestMarker, withPreamble,
     }
     yield text(interim)
     yield outcome(true, interim)
-    if (!drainBeforeInterimIdle) yield system("session_state_changed", { state: "idle" })
+    if (!overlap && !singleIdle) yield system("session_state_changed", { state: "idle" })
     if (!overlap) {
       yield done("c")
       yield done("d")
     }
-    if (drainBeforeInterimIdle) yield system("session_state_changed", { state: "idle" })
     if (!drainIdle) {
       if (!missingRequestMarker) yield system("status", { status: "requesting" })
       if (withPreamble) yield text(preamble)
@@ -141,7 +140,8 @@ for (const [name, options] of [
   ["resultOnly: delivers an answer carried only by the final follow-up result", { resultOnly: true }],
   ["settles on a post-drain result without a request marker", { overlap: true, missingRequestMarker: true }],
   ["settles on drain idle when no follow-up starts after the drain", { drainIdle: true }],
-  ["ignores an interim result's idle when the tasks drain after that result", { drainBeforeInterimIdle: true }],
+  ["delivers the follow-up when the tasks drain after an interim result and before the only idle", { singleIdle: true }],
+  ["settles on the only drain idle after an interim result", { drainIdle: true, singleIdle: true }],
   ["delivers a distinct result-only answer after a preamble in the same cycle", { resultOnly: true, withPreamble: true }],
 ]) {
   test(name, async () => {

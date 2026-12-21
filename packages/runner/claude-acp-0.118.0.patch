@@ -51,23 +51,7 @@
                  this.startAutonomousCycle(params.sessionId, session, message);
                  // From CLI 2.1.270 the state stays `running` while background agents
                  // run, so a turn that their notification starts has no `running`
-@@ -3884,7 +3910,14 @@
-                                         if (session.owedTrailingIdles > 0) {
-                                             session.owedTrailingIdles--;
-                                         }
--                                        await settleDeferredIfDrained();
-+                                        const { subagentsDrainedAt, followupStartedAt, awaitsInterimIdle } = session.activeTurn;
-+                                        session.activeTurn.awaitsInterimIdle = false;
-+                                        // An idle trailing the overlapping result is not the drain idle.
-+                                        if (!awaitsInterimIdle &&
-+                                            subagentsDrainedAt !== undefined &&
-+                                            (followupStartedAt ?? sdkFrame) >= subagentsDrainedAt) {
-+                                            await settleDeferredIfDrained();
-+                                        }
-                                     }
-                                     else if (isSteeredSettleReady(session.activeTurn)) {
-                                         // A steered turn whose steered work has produced its result
-@@ -4446,6 +4479,16 @@
+@@ -4446,6 +4472,15 @@
                          const answersPrompt = answersPendingPrompt(message);
                          const startedByClaudeCode = asyncTasks.startedByClaudeCode(message, answersPrompt);
                          const isAutonomousResult = startedByClaudeCode && !answersPrompt;
@@ -76,7 +60,6 @@
 +                        if (!isAutonomousResult || message.num_turns > 0 || message.is_error) {
 +                            if (isHeldOpen(heldTurn)) {
 +                                heldTurn.followupStartedAt = undefined;
-+                                heldTurn.awaitsInterimIdle = false;
 +                            }
 +                            lastAssistantMessageId = undefined;
 +                            lastAssistantMessageText = "";
@@ -84,7 +67,7 @@
                          // A result with no turn to claim it also ends the cycle that
                          // Claude Code started on its own, whatever its origin says. A
                          // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
-@@ -4735,7 +4778,29 @@
+@@ -4735,7 +4770,27 @@
                                  // it; the real followup result (num_turns ≥ 1) or the drain
                                  // idle settles the turn.
                                  if (message.num_turns > 0) {
@@ -103,19 +86,17 @@
 +                                            lastAssistantMessageText = "";
 +                                        }
 +                                    }
-+                                    if (isHeldOpen(heldTurn)) {
-+                                        if (heldTurn.subagentsDrainedAt !== undefined &&
-+                                            (followupStartedAt ?? sdkFrame) >= heldTurn.subagentsDrainedAt) {
-+                                            await settleDeferredIfDrained();
-+                                        }
-+                                        else {
-+                                            heldTurn.awaitsInterimIdle = true;
-+                                        }
++                                    // Only a cycle started after the drain can settle at its result.
++                                    // Otherwise wait: the CLI's idle comes after all queued follow-ups.
++                                    if (isHeldOpen(heldTurn) &&
++                                        heldTurn.subagentsDrainedAt !== undefined &&
++                                        (followupStartedAt ?? sdkFrame) >= heldTurn.subagentsDrainedAt) {
++                                        await settleDeferredIfDrained();
 +                                    }
                                  }
                                  // With no turn in flight OR QUEUED (also after the settle
                                  // above), the stretch holds only autonomous prose — close
-@@ -9508,7 +9573,14 @@
+@@ -9508,7 +9563,14 @@
          onAgent(agent);
      })
          .onNotification(methods.agent.mcp.message, mcp.handleNotification)
