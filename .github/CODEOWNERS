@@ -1,0 +1,13 @@
+# Changes to build, release, and supply-chain paths need review from release admins.
+# Everything else follows the normal review flow.
+
+/Dockerfile                        @BerriAI/litellm-moyai-release-admins
+/sandboxes/                        @BerriAI/litellm-moyai-release-admins
+/charts/                           @BerriAI/litellm-moyai-release-admins
+/scripts/install.sh                @BerriAI/litellm-moyai-release-admins
+/scripts/check-supply-chain*.mjs   @BerriAI/litellm-moyai-release-admins
+/tools/agent-clis/                 @BerriAI/litellm-moyai-release-admins
+/package-lock.json                 @BerriAI/litellm-moyai-release-admins
+/.github/                          @BerriAI/litellm-moyai-release-admins
+/AGENTS.md                         @BerriAI/litellm-moyai-release-admins
+/SECURITY.md                       @BerriAI/litellm-moyai-release-admins
