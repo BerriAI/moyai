@@ -35,6 +35,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
+  const { SandboxesSettings } = await server.ssrLoadModule("/components/SandboxesSettings.tsx") as typeof import("../src/components/SandboxesSettings")
   const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
   const { createRoot } = await import("react-dom/client")
@@ -71,7 +72,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
     }),
   ))
   const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
-  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, submit, startBacklog, createSessionTimeline }
+  const renderSandboxes = () => act(() => root.render(React.createElement(SandboxesSettings)))
+  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderSandboxes, submit, startBacklog, createSessionTimeline }
 }
 
 test("an attachment chip opens rendered Markdown and switches to the source", async t => {
@@ -151,6 +153,44 @@ test("Profiles settings show empty, limit, and deletion feedback", async t => {
   await act(async () => button("Delete profile", document).click())
   assert.match(document.body.textContent!, /Profile not found/)
   assert.equal(fetchProfile.mock.callCount(), 1)
+})
+
+test("Sandbox settings refresh and close a stale editor rather than retrying the save", async t => {
+  const initialRevision = crypto.randomUUID()
+  const newRevision = crypto.randomUUID()
+  const submissions: Array<{ revision: string }> = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sandboxes") return Response.json({ sandboxes: [] })
+    assert.equal(path, "/api/admin/sandboxes/pools")
+    const updated = submissions.length > 0
+    if (init?.method === "PUT") {
+      submissions.push(JSON.parse(String(init.body)))
+      if (!updated) return Response.json({ error: "Settings changed" }, { status: 409 })
+    }
+    return Response.json({
+      revision: updated ? newRevision : initialRevision,
+      pools: [{ id: "gpu", name: updated ? "Updated pool" : "Original pool", nodePool: "gpu-workers" }],
+      blueprintOverrides: {},
+      blueprints: [],
+    })
+  })
+  const { renderSandboxes } = await sessionView(t)
+  const click = async (name: string) => {
+    const button = Array.from(document.querySelectorAll("button")).find(button => button.textContent?.trim() === name)
+    assert.ok(button, `Missing button: ${name}`)
+    await act(async () => button.click())
+  }
+  await renderSandboxes()
+  await click("Edit")
+  assert.match(document.body.textContent!, /Edit Original pool/)
+  await click("Save")
+  assert.equal(document.querySelector("[role=dialog]"), null)
+  assert.match(document.body.textContent!, /Sandbox settings changed while you were editing/)
+  assert.match(document.body.textContent!, /Updated pool/)
+  assert.equal(submissions.length, 1)
+  await click("Edit")
+  await click("Save")
+  assert.deepEqual(submissions.map(submission => submission.revision), [initialRevision, newRevision])
 })
 
 test("generates and rotates a webhook secret without displaying it after dismissal", async t => {
