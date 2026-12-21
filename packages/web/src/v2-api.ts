@@ -13,6 +13,7 @@ import type {
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  KnowledgeResult,
   LiveSessionWake,
   ManualBoardStage,
   Run,
@@ -148,6 +149,10 @@ export function startBacklogTask(sessionId: string, draft: NonNullable<Session["
 }
 
 export const api = {
+  knowledge: (params: URLSearchParams, signal: AbortSignal) =>
+    req<KnowledgeResult>("/api/knowledge?" + params, { signal }),
+  saveKnowledge: (method: "POST" | "PUT" | "DELETE", id?: string, input?: object, botId?: string) =>
+    req<{ ok: true }>("/api/knowledge" + (id ? "/" + encodeURIComponent(id) : "") + (botId ? "?botId=" + encodeURIComponent(botId) : ""), { method, body: JSON.stringify(input) }),
   artifact: <T>(path: string, init?: RequestInit) => req<T>("/api/artifacts" + path, { ...init, cache: "no-store" }),
   secretNames: () => req<{ names: string[] }>("/api/settings/secrets"),
   onePassword: () => req<{ vaults: string[] }>("/api/admin/onepassword"),

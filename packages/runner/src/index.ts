@@ -119,6 +119,7 @@ function collectTurnSecrets(req: {
   delegation?: { token?: string }
   uploadToken?: string
   publication?: { token: string; previewKey?: string }
+  knowledge?: { token?: string }
   sessionLookup?: { token?: string }
   onePasswordGrant?: string
   orchestration?: { token?: string }
@@ -153,6 +154,7 @@ function collectTurnSecrets(req: {
     secrets.push(req.publication.token)
     if (req.publication.previewKey) secrets.push(req.publication.previewKey)
   }
+  if (req.knowledge?.token) secrets.push(req.knowledge.token)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
