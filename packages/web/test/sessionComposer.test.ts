@@ -362,6 +362,36 @@ test("the new-session composer holds a typed draft until models finish loading",
   assert.equal(input.value, "")
 })
 
+test("the composer displays the applied profile name only while its choices match", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const { render, form } = await sessionView(t)
+  const profile = { harnessId: "claude-code", modelId: "test-model" }
+  const onApplyProfile = t.mock.fn(async () => {})
+  const choices = {
+    profiles: { fast: profile, "quick-review": profile },
+    onApplyProfile, selectedHarness: profile.harnessId, selectedModel: profile.modelId,
+  }
+  const show = (overrides = {}) => render(false, null, [], undefined, [], { ...choices, ...overrides })
+  const picker = () => form().querySelector<HTMLButtonElement>('button[aria-label^="Profile"]')!
+  const text = () => picker().querySelector(".select-value")?.textContent
+
+  await show()
+  assert.equal(text(), "Profile")
+  await act(() => picker().click())
+  const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+  await act(async () => options.find(option => option.textContent === "quick-review")!.click())
+  assert.deepEqual(onApplyProfile.mock.calls.map(call => call.arguments), [["quick-review", profile]])
+
+  await show({ appliedProfileName: "quick-review" })
+  assert.equal(text(), "quick-review")
+  assert.equal(picker().title, "quick-review")
+  assert.equal(picker().getAttribute("aria-label"), "Profile, quick-review")
+  await show({ appliedProfileName: "quick-review", selectedModel: "other-model" })
+  assert.equal(text(), "Profile")
+  await show({ appliedProfileName: "quick-review", profiles: { fast: profile } })
+  assert.equal(text(), "Profile")
+})
+
 test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
   const { window, form, container, submit, render: show } = await sessionView(t)
@@ -417,6 +447,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
     await act(() => picker().click())
     await act(async () => document.querySelector<HTMLButtonElement>("[role='option']")!.click())
     assert.match(notice(), /model is unavailable/)
+    assert.equal(picker().querySelector(".select-value")?.textContent, "Profile")
   }
   assert.equal(onApplyProfile.mock.callCount(), 2)
   await show(false, session({ status: "running" }), [claude], false, [], choices)
@@ -501,6 +532,25 @@ function clickButton(container: ParentNode, text: string) {
   assert.ok(button, `Expected a button labeled "${text}"`)
   return act(async () => button.click())
 }
+
+test("reopening bot settings shows instructions saved during chat", async t => {
+  const { bot, chat } = botChat()
+  let systemPrompt = "Original instructions"
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [{ ...bot, systemPrompt }] })
+    if (path.includes("/activity")) return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+    return Response.json({ repositories: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat(bot.ownerId))
+  const instructions = () => window.document.querySelector(".bot-instructions-preview")?.textContent
+  await clickButton(container, "Settings")
+  assert.equal(instructions(), "Original instructions")
+  await clickButton(window.document, "Back to bot")
+  systemPrompt = "Instructions saved in chat"
+  await clickButton(container, "Settings")
+  assert.equal(instructions(), "Instructions saved in chat")
+})
 
 test("refreshing loaded bot work keeps older tasks and updates their status", async t => {
   const { bot, chat } = botChat()
@@ -874,4 +924,15 @@ test("hiding details preserves the repository, PR draft and newly opened PR", as
   await toggle()
   assert.equal(container.querySelector(".details-repo")?.textContent, "example/second")
   assert.equal(container.querySelector(".session-details a")?.getAttribute("href"), url)
+})
+
+test("Profiles settings label the runtime as a harness", async t => {
+  const { renderProfiles, container } = await sessionView(t)
+  await renderProfiles()
+  assert.match(container.textContent!, /Save a harness and model together/)
+  assert.match(container.textContent!, /reuse your favorite harness and model/)
+  await renderProfiles({ profiles: { fast: { harnessId: "codex", modelId: "provider/model" } } })
+  assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
+  await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
+  assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
 })

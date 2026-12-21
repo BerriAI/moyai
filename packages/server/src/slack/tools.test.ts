@@ -64,7 +64,7 @@ async function fixture(
     history: [] as Record<string, unknown>[],
     historyArgs: [] as Record<string, unknown>[],
     replies: [] as Record<string, unknown>[],
-    user: {} as Record<string, unknown>,
+    user: {} as Record<string, unknown>, directoryError: undefined as string | undefined,
     tooLong: false, reject: false, timeout: false, missingScope: false,
     member: true, unavailable: false, unlinkOnRead: false, leaveOnRead: false,
     stream: [] as RunnerStreamEvent[], question: "check", offlineTools: false,
@@ -181,6 +181,7 @@ async function fixture(
         { id: "C1", name: "dev" }, { id: "C2", name: "private" }, ...controls.channels.values(),
       ] }
       case "users.list":
+        if (controls.directoryError) throw new WebAPIPlatformError({ ok: false, error: controls.directoryError })
         if (args.cursor === "crowd") return { ok: true, members: Array.from({ length: 30 }, (_, i) => (
           { id: `U10${i}`, team_id: "T1", name: `crew-${i}`, real_name: `Crew ${i}` }
         )) }
@@ -294,6 +295,36 @@ async function fixture(
   }
   return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files, tools, turns, receive }
 }
+
+test("Slack tools classify platform access denials without exposing provider codes", async t => {
+  const { start, call, controls } = await fixture(t)
+  await start(false)
+  for (const [i, [error, expected]] of [
+    ["token_revoked", "access_denied"],
+    ["invalid_auth", "access_denied"],
+    ["access_denied", "access_denied"],
+    ["missing_scope", "missing_scope"],
+    ["internal_error", "unavailable"],
+  ].entries()) {
+    controls.directoryError = error
+    const response = await call(i + 1, "find_user", { query: "Moe" })
+    assert.equal(response.isError, true)
+    const [carrier, guidance] = response.content[0].text.split("\n")
+    assert.equal(carrier, "Moyai tool error: slack." + expected, error)
+    assert.ok(!guidance.includes(error))
+  }
+})
+
+test("Slack tools classify installation loss after access validation as access denied", async t => {
+  const { start, call, workspace } = await fixture(t)
+  await start(false)
+  const botClient = workspace.botClient.bind(workspace)
+  t.mock.method(workspace, "botClient", () => botClient("replaced-installation"))
+
+  const response = await call(1, "list_channels", {})
+  assert.equal(response.isError, true)
+  assert.equal(response.content[0].text, "Moyai tool error: slack.access_denied\nSlack is disconnected.")
+})
 
 test("signed Slack callbacks emit private-safe decision spans and matching logs", async t => {
   const { app, complete, turns, workspace, sessions, store } = await fixture(t)
@@ -2229,7 +2260,9 @@ test("start_thread posts a root message and starts a session the requester owns"
   controls.question = "Start a thread in <#C5> about the rollout"
   await start()
   // Only a channel tagged or named in the request qualifies.
-  assert.ok((await call(1, "start_thread", { channel: "C6", text: "Rollout kickoff" })).isError)
+  const denied = await call(1, "start_thread", { channel: "C6", text: "Rollout kickoff" })
+  assert.ok(denied.isError)
+  assert.match(denied.content[0].text, /^Moyai tool error: slack\.access_denied\n/)
   const result = await call(2, "start_thread", { channel: "C5", text: "Rollout kickoff" })
   assert.equal(result.isError, undefined)
   const receipt = JSON.parse(result.content[0].text) as { channel: string; ts: string }
@@ -2405,17 +2438,17 @@ test("a definitive rate limit allows retry but a lost response cannot duplicate 
   await start()
   const post = (id: number) => call(id, "send_message", { channel: "C5", text: "update" })
   controls.reject = true
-  assert.match((await post(1)).content[0].text, /15 seconds/)
+  assert.match((await post(1)).content[0].text, /^Moyai tool error: slack\.rate_limited\n.*15 seconds/)
   controls.reject = false
   await post(1)
   controls.tooLong = true
   assert.match((await post(2)).content[0].text, /too long/)
   controls.tooLong = false
   controls.missingScope = true
-  assert.match((await post(2)).content[0].text, /reinstall/)
+  assert.match((await post(2)).content[0].text, /^Moyai tool error: slack\.missing_scope\n.*reinstall/)
   controls.missingScope = false
   controls.timeout = true
-  assert.match((await post(2)).content[0].text, /unconfirmed/)
+  assert.match((await post(2)).content[0].text, /^Moyai tool error: slack\.delivery_unconfirmed\n.*unconfirmed/)
   controls.timeout = false
   assert.match((await post(2)).content[0].text, /unconfirmed/)
   assert.equal(sends.length, 2)
@@ -2524,6 +2557,9 @@ test("cross-channel reads require known local channels and current membership on
   const { start, call, controls, complete } = await fixture(t)
   await start()
   const query = { channel: "C5", query: "evidence" }
+  const inaccessible = await call(0, "read_thread", { channel: "C4", threadTs: "1700.202" })
+  assert.equal(inaccessible.isError, true)
+  assert.match(inaccessible.content[0].text, /^Moyai tool error: slack\.access_denied\n/)
   for (const id of ["C1", "C5"]) {
     for (const change of [
       { is_archived: true }, { is_member: false }, { is_ext_shared: true }, { is_shared: true },

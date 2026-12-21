@@ -3504,7 +3504,7 @@ export class SessionOrchestrator {
       return bot
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
-      message: `Switched agent from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
+      message: `Switched harness from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
       botChatPreviousHarness: current.harnessId,
     })
     if (changingRuntime && source.sandboxId) {
@@ -3523,7 +3523,7 @@ export class SessionOrchestrator {
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (changingRuntime) {
           if (!current.latestCheckpointKey && current.writerEpoch > 0) {
-            throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+            throw taskError(409, "Cannot switch harnesses: the source workspace is unavailable and has no checkpoint.")
           }
           await publish(store, current)
         }
