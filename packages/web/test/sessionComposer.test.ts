@@ -637,17 +637,17 @@ test("bot schedules show each write at once, keep an older list response out, sh
     await clickButton(container, "Settings")
     await click("Automations")
   }
-  const deliverOldList = (automations: Stored[]) => act(async () => deliverOld(Response.json({ automations })))
+  const deliverOldList = (automations: Stored[], deliver = deliverOld) => act(async () => deliver(Response.json({ automations })))
 
   await openSchedules()
   await click("New schedule")
   await click("Weekly account brief")
-  list = current
+  const firstLoad = deliverOld
   await click("Create schedule")
-  await deliverOldList([])
+  assert.match(row(), /Weekly account brief/)
+  await deliverOldList([], firstLoad)
   assert.match(row(), /Weekly account brief/)
 
-  list = hold
   await press("Pause")
   assert.match(row(), /Paused/)
   failing = true

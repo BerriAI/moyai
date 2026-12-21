@@ -102,11 +102,11 @@ export function BotSchedules({
     return () => clearTimeout(timer)
   }, [notice])
 
-  // Every write ends here: it shows its own response at once, then refetches the list in the background.
-  // Cancelling first keeps a list response that started before the write from landing after it.
-  async function applyWrite(change: (list: Automation[]) => Automation[]) {
-    await queryClient.cancelQueries({ queryKey: automationsKey })
-    queryClient.setQueryData<AutomationList>(automationsKey, list => list && { ...list, automations: change(list.automations) })
+  // Every write ends here: it shows its own response at once, even before the first list has loaded, then
+  // refetches the list. That refetch replaces a list request still in flight, so a response that started
+  // before the write never lands after it.
+  function applyWrite(change: (list: Automation[]) => Automation[]) {
+    queryClient.setQueryData<AutomationList>(automationsKey, list => ({ ...list, automations: change(list?.automations ?? []) }))
     void queryClient.invalidateQueries({ queryKey: automationsKey })
     if (rowAction.isError) rowAction.reset()
   }
@@ -126,7 +126,7 @@ export function BotSchedules({
         return onOpenSession(sessionId)
       }
       const { automation } = await api.updateAutomation(item.id, { enabled: !item.enabled })
-      await applyWrite(list => list.map(value => value.id === item.id ? automation : value))
+      applyWrite(list => list.map(value => value.id === item.id ? automation : value))
       setNotice(`${item.name} ${automation.enabled ? "resumed" : "paused"}.`)
     },
     onMutate: () => setNotice(""),
@@ -137,8 +137,8 @@ export function BotSchedules({
   const saveMutation = useMutation({
     mutationFn: (body: Partial<Automation>) =>
       editing ? api.updateAutomation(editing.id, body) : api.createAutomation(body),
-    onSuccess: async ({ automation }) => {
-      await applyWrite(list => editing ? list.map(item => item.id === automation.id ? automation : item) : [automation, ...list])
+    onSuccess: ({ automation }) => {
+      applyWrite(list => editing ? list.map(item => item.id === automation.id ? automation : item) : [automation, ...list])
       setOpen(false)
       setNotice(`${automation.name} ${editing ? "updated" : "created"}.`)
       clearFilters()
@@ -149,8 +149,8 @@ export function BotSchedules({
   const formIssue = formError || (saveMutation.error ? errorMessage(saveMutation.error) : "")
   const removeMutation = useMutation({
     mutationFn: (item: Automation) => api.deleteAutomation(item.id),
-    onSuccess: async (_removed, item) => {
-      await applyWrite(list => list.filter(value => value.id !== item.id))
+    onSuccess: (_removed, item) => {
+      applyWrite(list => list.filter(value => value.id !== item.id))
       setRemoving(undefined)
     },
   })
