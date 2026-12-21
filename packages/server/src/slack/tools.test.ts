@@ -414,6 +414,25 @@ test("file-only history retains visible names even when Slack omits a file ID", 
   assert.deepEqual(linked?.files, [{ id: "F1", name: file.name }])
 })
 
+test("a shared message keeps its permalink and quoted text as a share ref", () => {
+  const attachments = [
+    { from_url: "https://example.slack.com/archives/C1/p123", author_name: "ana", text: "the original message", ts: "123.456" },
+    { title_link: "http://insecure.example.com", text: "" }, // no https link and no text: dropped
+    { fallback: "x".repeat(600) },
+  ]
+  const message = threadMessage({ ts: "1.2", text: "can we address this gap?", attachments }, "U1")
+  assert.equal(message?.text, "can we address this gap?")
+  assert.deepEqual(message?.shares?.[0], {
+    url: "https://example.slack.com/archives/C1/p123", author: "ana", text: "the original message",
+  })
+  assert.equal(message?.shares?.length, 2)
+  assert.equal(message?.shares?.[1].text?.length, 501)
+  // A forward with no typed comment is still a visible message.
+  const bare = threadMessage({ ts: "1.3", attachments: [attachments[0]] }, "U1")
+  assert.equal(bare?.text, "")
+  assert.equal(bare?.shares?.length, 1)
+})
+
 test("older runners replay only the opening and result after a worker restart", async t => {
   const { store, start, complete, workspace, sessions, controls, notices } = await fixture(t)
   controls.question = "what prs do i have open"
