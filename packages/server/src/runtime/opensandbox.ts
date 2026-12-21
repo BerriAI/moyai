@@ -773,16 +773,22 @@ export class OpenSandboxProvider implements SandboxProvider {
         let reason = !max ? "disabled" : !generation ? "not_started"
           : generation.blueprint.id !== blueprint.id ? "blueprint_mismatch" : "empty"
         if (reason === "empty" && generation) {
-          const [compatibility, slots] = await Promise.all([generation.compatibility, generation.slots])
           if (waitForWarm) {
             while (!await this.ready()) await delay(200, undefined, { signal: waitSignal })
           } else {
+            const slots = await generation.slots
             void slots.recordAllocation(max - runtime.openSandboxWarmPoolMin)
               .catch(() => {}).finally(() => this.requestRefill())
           }
           do {
+            const activeGen = this.warmGeneration
+            if (!activeGen || activeGen.blueprint.id !== blueprint.id) {
+              reason = !activeGen ? "not_started" : "blueprint_mismatch"
+              break
+            }
+            const [compatibility, slots] = await Promise.all([activeGen.compatibility, activeGen.slots])
             const deadline = AbortSignal.any([waitSignal, AbortSignal.timeout(
-              Math.min(WARM_ATTACH_TIMEOUT_MS, runtime.openSandboxReadyTimeoutSeconds * 1000),
+              Math.min(WARM_ATTACH_TIMEOUT_MS, this.runtime().openSandboxReadyTimeoutSeconds * 1000),
             )])
             for (let attempt = 0; attempt < Math.min(max, MAX_WARM_ATTACH_ATTEMPTS) && !deadline.aborted; attempt++) {
               let entry: WarmSlot | undefined
@@ -802,7 +808,7 @@ export class OpenSandboxProvider implements SandboxProvider {
                   if (!(activity.canStartTurn ?? activity.canRelease)) {
                     throw new Error(`Warm sandbox is not admission-ready: ${activity.reason ?? "active work detected"}`)
                   }
-                  await this.renew(entry.sandboxId, leaseSeconds(blueprint, runtime), deadline)
+                  await this.renew(entry.sandboxId, leaseSeconds(activeGen.blueprint, this.runtime()), deadline)
                   deadline.throwIfAborted()
                   return runner
                 })
