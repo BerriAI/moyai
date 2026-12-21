@@ -28,11 +28,20 @@ const browserNavigationErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
   "computer.browser_navigation_failed",
 ] as const
-type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass |
+const computerErrorClasses = [
+  "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
+  "computer.capture_failed", "computer.cancelled", "computer.browser_timeout",
+  "computer.browser_action_failed", "computer.handoff_failed",
+  "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
+] as const
+export type ComputerErrorClass = typeof computerErrorClasses[number]
+const computerClasses = new Set<string>(computerErrorClasses)
+
+type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass |
   typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
-const browserNavigationClasses = new Set<string>(browserNavigationErrorClasses)
+const browserClasses = new Set<string>([...browserNavigationErrorClasses, ...computerErrorClasses])
 const toolClasses = new Map([
   ["mcp__images__generate_image", imageClasses],
   ["images: generate_image", imageClasses],
@@ -42,8 +51,10 @@ const toolClasses = new Map([
   ["moyai: github_pr_checks", githubChecksClasses],
   ["mcp__slack_files__download_profile_picture", slackAvatarClasses],
   ["slack_files: download_profile_picture", slackAvatarClasses],
-  ["mcp__computer__browser", browserNavigationClasses],
-  ["Computer · browser", browserNavigationClasses],
+  ["mcp__computer__browser", browserClasses],
+  ["Computer · browser", browserClasses],
+  ...["Computer", "Computer · desktop", "Computer · capture", "Computer · request_handoff"]
+    .map(name => [name, computerClasses] as const),
 ])
 for (const [action, reasons] of Object.entries(githubActionFailures)) {
   const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
