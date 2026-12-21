@@ -34,6 +34,20 @@ function oneOf(value: unknown, values: string[]) {
   return typeof value === "string" && values.includes(value) ? value : undefined
 }
 
+export function slackPostDelivered(channel: string, ts: string | undefined, body: string, hasSessionLink: boolean, hasBlocks: boolean) {
+  const visibleLength = body.replace(/\p{Cf}/gu, "").trim().length
+  console.info(JSON.stringify({
+    message: "Slack post delivered",
+    "slack.channel.id": matches(channel, /^[CDG][A-Z0-9]{1,30}$/),
+    "slack.message.ts": matches(ts, /^\d{1,16}\.\d{1,10}$/),
+    "slack.post.body_length": body.length,
+    "slack.post.visible_text_length": visibleLength,
+    "slack.post.is_empty": visibleLength === 0,
+    "slack.post.has_session_link": hasSessionLink,
+    "slack.post.has_blocks": hasBlocks,
+  }))
+}
+
 function errorClass(error: unknown) {
   if (!(error instanceof Error)) return "NonError"
   return oneOf(error.constructor.name, [

@@ -1,36 +1,119 @@
+{{- $root := . }}
 {{- $prepull := .Values.sandboxImagePrepull | default dict }}
 {{- $prepullName := printf "%s-sandbox-prepull" (include "moyai.fullname" . | trunc 47 | trimSuffix "-") }}
+{{- if $prepull.enabled }}
+{{- $defaultImage := include "moyai.sandboxImage" . }}
+{{- $defaultPullSecrets := default .Values.imagePullSecrets $prepull.imagePullSecrets }}
+{{- $pools := $prepull.pools | default list }}
+{{- if and $pools (or $prepull.nodeSelector $prepull.affinity $prepull.tolerations $prepull.extraImages) }}
+{{- fail "sandboxImagePrepull.pools replaces the single-pool fields: move nodeSelector, affinity, tolerations, and extraImages into pool entries" }}
+{{- end }}
+{{- /* Normalize into one entry per DaemonSet: either the configured pools or
+       the single pool described by the legacy top-level fields. Pools inherit
+       startupTaintKey and priorityClassName unless the entry sets its own. */}}
+{{- $entries := list }}
+{{- if $pools }}
+{{- $names := dict }}
+{{- range $pool := $pools }}
+{{- $name := $pool.name | default "" }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,28}[a-z0-9])?$" $name) }}
+{{- fail (printf "sandboxImagePrepull.pools[].name %q must be a lowercase DNS label of 1-30 characters" $name) }}
+{{- end }}
+{{- if hasKey $names $name }}
+{{- fail (printf "sandboxImagePrepull.pools has duplicate name %q" $name) }}
+{{- end }}
+{{- $_ := set $names $name true }}
+{{- $taintKey := $prepull.startupTaintKey | default "" }}
+{{- if hasKey $pool "startupTaintKey" }}{{- $taintKey = $pool.startupTaintKey | default "" }}{{- end }}
+{{- $priority := $prepull.priorityClassName | default "" }}
+{{- if hasKey $pool "priorityClassName" }}{{- $priority = $pool.priorityClassName | default "" }}{{- end }}
+{{- $images := list }}
+{{- range $reference := $pool.images }}
+{{- $images = append $images (include "moyai.imageReference" (dict "root" $root "reference" $reference)) }}
+{{- end }}
+{{- $pullSecrets := $defaultPullSecrets }}
+{{- if hasKey $pool "imagePullSecrets" }}{{- $pullSecrets = $pool.imagePullSecrets | default list }}{{- end }}
+{{- $resources := $prepull.resources | default dict }}
+{{- if hasKey $pool "resources" }}{{- $resources = $pool.resources | default dict }}{{- end }}
+{{- $entries = append $entries (dict
+      "name" (printf "%s-%s" $prepullName $name)
+      "component" (printf "sandbox-image-prepull-%s" $name)
+      "nodeSelector" ($pool.nodeSelector | default dict)
+      "affinity" ($pool.affinity | default dict)
+      "tolerations" ($pool.tolerations | default list)
+      "images" ($images | default (list $defaultImage))
+      "startupTaintKey" $taintKey
+      "priorityClassName" $priority
+      "imagePullSecrets" $pullSecrets
+      "resources" $resources) }}
+{{- end }}
+{{- else }}
+{{- $images := list }}
+{{- range $reference := $prepull.extraImages }}
+{{- $images = append $images (include "moyai.imageReference" (dict "root" $root "reference" $reference)) }}
+{{- end }}
+{{- $entries = list (dict
+      "name" $prepullName
+      "component" "sandbox-image-prepull"
+      "nodeSelector" ($prepull.nodeSelector | default dict)
+      "affinity" ($prepull.affinity | default dict)
+      "tolerations" ($prepull.tolerations | default list)
+      "images" (append $images $defaultImage)
+      "startupTaintKey" ($prepull.startupTaintKey | default "")
+      "priorityClassName" ($prepull.priorityClassName | default "")
+      "imagePullSecrets" $defaultPullSecrets
+      "resources" ($prepull.resources | default dict)) }}
+{{- end }}
+{{- $needsTaintRbac := false }}
+{{- range $index, $entry := $entries }}
+{{- if $entry.startupTaintKey }}{{- $needsTaintRbac = true }}{{- end }}
 {{- /* Any explicit placement fully replaces the built-in default, so non-Karpenter
        installs never inherit pieces of it through Helm map merging. */}}
-{{- $explicitPlacement := or $prepull.nodeSelector $prepull.affinity $prepull.tolerations }}
-{{- if $prepull.enabled }}
+{{- $explicitPlacement := or $entry.nodeSelector $entry.affinity $entry.tolerations }}
+{{- if $index }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: {{ $prepullName }}
+  name: {{ $entry.name }}
   labels:
-    {{- include "moyai.labels" . | nindent 4 }}
-    app.kubernetes.io/component: sandbox-image-prepull
+    {{- include "moyai.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $entry.component }}
 spec:
+  {{- $strategy := $prepull.updateStrategy | default dict }}
+  {{- $strategyType := $strategy.type | default "RollingUpdate" }}
+  updateStrategy:
+    type: {{ $strategyType }}
+    {{- if eq $strategyType "RollingUpdate" }}
+    {{- $rollingUpdate := $strategy.rollingUpdate | default (dict "maxUnavailable" "25%" "maxSurge" 0) }}
+    {{- $unavailableIsZero := regexMatch "^0+%?$" (dig "maxUnavailable" 1 $rollingUpdate | toString) }}
+    {{- $surgeIsZero := regexMatch "^0+%?$" (dig "maxSurge" 0 $rollingUpdate | toString) }}
+    {{- if eq $unavailableIsZero $surgeIsZero }}
+    {{- fail (printf "%s: exactly one of rollingUpdate.maxUnavailable and rollingUpdate.maxSurge must be non-zero" $prepullName) }}
+    {{- end }}
+    rollingUpdate:
+      {{- toYaml $rollingUpdate | nindent 6 }}
+    {{- end }}
   selector:
     matchLabels:
-      {{- include "moyai.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: sandbox-image-prepull
+      {{- include "moyai.selectorLabels" $root | nindent 6 }}
+      app.kubernetes.io/component: {{ $entry.component }}
   template:
     metadata:
       labels:
-        {{- include "moyai.selectorLabels" . | nindent 8 }}
-        app.kubernetes.io/component: sandbox-image-prepull
+        {{- include "moyai.selectorLabels" $root | nindent 8 }}
+        app.kubernetes.io/component: {{ $entry.component }}
     spec:
-      {{- if $prepull.startupTaintKey }}
+      {{- if $entry.startupTaintKey }}
       serviceAccountName: {{ $prepullName }}
       {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 0
-      {{- with include "moyai.imagePullSecrets" (default .Values.imagePullSecrets $prepull.imagePullSecrets) }}
+      {{- with include "moyai.imagePullSecrets" $entry.imagePullSecrets }}
       {{- . | nindent 6 }}
       {{- end }}
-      {{- with $prepull.nodeSelector }}
+      {{- with $entry.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -40,13 +123,13 @@ spec:
       nodeSelector:
         karpenter.sh/nodepool: opensandbox-sandboxes
       {{- end }}
-      {{- with $prepull.affinity }}
+      {{- with $entry.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or $prepull.tolerations $prepull.startupTaintKey (not $explicitPlacement) }}
+      {{- if or $entry.tolerations $entry.startupTaintKey (not $explicitPlacement) }}
       tolerations:
-        {{- with $prepull.tolerations }}
+        {{- with $entry.tolerations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- if not $explicitPlacement }}
@@ -54,13 +137,13 @@ spec:
           operator: Exists
           effect: NoSchedule
         {{- end }}
-        {{- with $prepull.startupTaintKey }}
+        {{- with $entry.startupTaintKey }}
         - key: {{ . | quote }}
           operator: Exists
           effect: NoSchedule
         {{- end }}
       {{- end }}
-      {{- with $prepull.priorityClassName }}
+      {{- with $entry.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
       securityContext:
@@ -69,9 +152,14 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
-        {{- range $index, $reference := $prepull.extraImages }}
-        - name: extra-image-{{ $index }}
-          image: {{ include "moyai.imageReference" (dict "root" $ "reference" $reference) | quote }}
+        {{- $imageCount := len $entry.images }}
+        {{- range $imageIndex, $reference := $entry.images }}
+        {{- if lt (add1 $imageIndex) $imageCount }}
+        - name: extra-image-{{ $imageIndex }}
+        {{- else }}
+        - name: sandbox-image
+        {{- end }}
+          image: {{ $reference | quote }}
           imagePullPolicy: IfNotPresent
           command: ["/bin/true"]
           securityContext:
@@ -79,30 +167,17 @@ spec:
             capabilities:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
-          {{- with $prepull.resources }}
+          {{- with $entry.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
         {{- end }}
-        - name: sandbox-image
-          image: {{ include "moyai.sandboxImage" . | quote }}
-          imagePullPolicy: IfNotPresent
-          command: ["/bin/true"]
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
-            readOnlyRootFilesystem: true
-          {{- with $prepull.resources }}
-          resources:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-        {{- if $prepull.startupTaintKey }}
+        {{- if $entry.startupTaintKey }}
         # Runs on the runner image itself, so the kubelet cannot start it — and the
         # startup taint cannot come off — before every image above is cached locally.
         # It also waits for the node to report Ready before removing the taint.
         - name: remove-startup-taint
-          image: {{ include "moyai.sandboxImage" . | quote }}
+          image: {{ last $entry.images | quote }}
           imagePullPolicy: IfNotPresent
           command: ["node", "-e"]
           args:
@@ -174,7 +249,7 @@ spec:
                 fieldRef:
                   fieldPath: spec.nodeName
             - name: STARTUP_TAINT_KEY
-              value: {{ $prepull.startupTaintKey | quote }}
+              value: {{ $entry.startupTaintKey | quote }}
           volumeMounts:
             - name: sandbox-prepull-api
               mountPath: /var/run/sandbox-prepull-api
@@ -184,24 +259,24 @@ spec:
             capabilities:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
-          {{- with $prepull.resources }}
+          {{- with $entry.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
         {{- end }}
       containers:
         - name: pause
-          image: {{ include "moyai.imageReference" (dict "root" . "reference" $prepull.pauseImage "defaultReference" "registry.k8s.io/pause:3.10.1") | quote }}
+          image: {{ include "moyai.imageReference" (dict "root" $root "reference" $prepull.pauseImage "defaultReference" "registry.k8s.io/pause:3.10.1") | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
-          {{- with $prepull.resources }}
+          {{- with $entry.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-      {{- if $prepull.startupTaintKey }}
+      {{- if $entry.startupTaintKey }}
       volumes:
         # The only API credential in the Pod, visible solely to remove-startup-taint.
         - name: sandbox-prepull-api
@@ -216,7 +291,8 @@ spec:
                     - key: ca.crt
                       path: ca.crt
       {{- end }}
-{{- if $prepull.startupTaintKey }}
+{{- end }}
+{{- if $needsTaintRbac }}
 ---
 apiVersion: v1
 kind: ServiceAccount

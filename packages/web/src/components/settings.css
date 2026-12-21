@@ -70,3 +70,8 @@
 }
 
 .workload-subject-keys { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.settings-card-title { margin: 0; font-size: 14px; font-weight: 600; }
+.settings-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.settings-subsection { display: grid; gap: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.settings-subsection:first-of-type { padding-top: 0; border-top: none; }
+.settings-subsection h4 { margin: 0; font-size: 13px; font-weight: 600; }

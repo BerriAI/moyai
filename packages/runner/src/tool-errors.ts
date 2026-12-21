@@ -1,4 +1,5 @@
 import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
@@ -27,7 +28,7 @@ const browserNavigationErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
   "computer.browser_navigation_failed",
 ] as const
-type ToolErrorClass = ImageErrorClass | SlackFileErrorClass |
+type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass |
   typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
@@ -50,19 +51,27 @@ for (const [action, reasons] of Object.entries(githubActionFailures)) {
   toolClasses.set("moyai: github_" + action, classes)
 }
 
-const maxClassLength = Math.max(...[...toolClasses.values()].flatMap(classes => [...classes].map(value => value.length)))
+const maxClassLength = Math.max(...[artifactClasses, ...toolClasses.values()].flatMap(classes => [...classes].map(value => value.length)))
 
 export function failedTool(errorClass: ToolErrorClass, message: string) {
   return { isError: true, content: [toolErrorContent(errorClass, message)] }
 }
 
+function isArtifactCall(name: string) {
+  return isArtifactTool(/^(?:mcp__litellm__|litellm: )(.+)$/.exec(name)?.[1])
+}
+
 export function readToolErrorClass(name: string, text: string | undefined) {
-  const classes = toolClasses.get(name)
+  const artifact = isArtifactCall(name)
+  const classes = artifact ? artifactClasses : toolClasses.get(name)
   if (!classes || !text) return
   // Claude Code wraps some failed MCP results in a code fence.
   const fence = "```\n"
   const start = text.startsWith(fence) ? fence.length : 0
-  if (!text.startsWith(prefix, start)) return
+  if (!text.startsWith(prefix, start)) {
+    if (artifact) return artifactResultErrorClass(text.slice(start, start + 240).split("\n", 1)[0])
+    return
+  }
   const classStart = start + prefix.length
   const errorClass = text.slice(classStart, classStart + maxClassLength + 1).split("\n", 1)[0]
   if (classes.has(errorClass) && text[classStart + errorClass.length] === "\n") return errorClass

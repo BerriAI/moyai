@@ -19,11 +19,11 @@ import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { registerHttpTelemetry } from "../telemetry.js"
-import { SecretBox, WorkspaceError, type SenderLogin } from "../workspace/messages.js"
+import { SecretBox, WorkspaceError, type SenderLogin, type WorkspaceReply } from "../workspace/messages.js"
 import { SlackTools } from "./access.js"
 import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
-import { threadMessage } from "./thread.js"
+import { slackThreadContext, threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
 import { deliverSlackReply, SlackWorkspace } from "./workspace.js"
 
@@ -412,6 +412,48 @@ test("file-only history retains visible names even when Slack omits a file ID", 
   const linked = threadMessage({ ts: "1.2", files: [{ ...file, id: "F1" }] }, "U1")
   assert.equal(linked?.text, "")
   assert.deepEqual(linked?.files, [{ id: "F1", name: file.name }])
+})
+
+test("a shared message keeps its permalink and quoted text as a share ref", () => {
+  const attachments = [
+    { from_url: "https://example.slack.com/archives/C1/p123", author_name: "ana", text: "the original message", ts: "123.456" },
+    { title_link: "http://insecure.example.com", text: "" }, // no https link and no text: dropped
+    { fallback: "x".repeat(600) },
+    { from_url: "https://a.example.com/" + "y".repeat(700), author_name: "b".repeat(200), text: "long url dropped" },
+  ]
+  const message = threadMessage({ ts: "1.2", text: "can we address this gap?", attachments }, "U1")
+  assert.equal(message?.text, "can we address this gap?")
+  assert.deepEqual(message?.shares?.[0], {
+    url: "https://example.slack.com/archives/C1/p123", author: "ana", text: "the original message",
+  })
+  assert.equal(message?.shares?.length, 3)
+  assert.equal(message?.shares?.[1].text?.length, 501)
+  // Oversized URLs are dropped and authors truncated so shares stay bounded.
+  assert.deepEqual(message?.shares?.[2], { author: "b".repeat(120), text: "long url dropped" })
+  // A forward with no typed comment is still a visible message.
+  const bare = threadMessage({ ts: "1.3", attachments: [attachments[0]] }, "U1")
+  assert.equal(bare?.text, "")
+  assert.equal(bare?.shares?.length, 1)
+})
+
+test("Slack history trims large forwards per message and keeps the surrounding conversation", async () => {
+  const attachments = Array.from({ length: 5 }, (_, n) => ({
+    from_url: `https://example.com/${n}/${"x".repeat(365)}`, text: "q".repeat(500),
+  }))
+  const forwards = ["11", "12", "13"].map(ts => ({ ts, user: "U1", text: "forward", attachments }))
+  const messages = [{ ts: "10", user: "U1", text: "before" }, ...forwards, { ts: "14", user: "U1", text: "after" }]
+  const client = new WebClient(undefined, { fetch: async () => Response.json({ ok: true, messages }) })
+  const history = await slackThreadContext(client, "C1", "10", "15", "U1")
+  assert.ok(history)
+  assert.match(history, /Partial history · earliest visible timestamp 10/)
+  assert.ok(history.includes('"before"') && history.includes('"after"'))
+  for (const forward of forwards) {
+    const line = history.split("\n").find(line => line.startsWith(`> [${forward.ts}]`))
+    assert.ok(line)
+    assert.ok(line.length <= 2_000)
+    assert.ok(line.includes(attachments[0].from_url) && line.includes(attachments[1].from_url))
+    assert.ok(!line.includes(attachments[2].from_url))
+  }
 })
 
 test("older runners replay only the opening and result after a worker restart", async t => {
@@ -818,7 +860,7 @@ test("sleep defers a pending approval until resume and delivers it once", async 
   await other.recover()
   await worker.recover()
   assert.equal(privateNotices.length, 1)
-  assert.match(privateNotices[0], /pending approval/)
+  assertApprovalNotice(privateNotices[0])
 })
 
 test("sleep suppresses a running turn's replies during live delivery and recovery", async t => {
@@ -2575,23 +2617,52 @@ test("search reuses the active turn and both members’ channel access", async t
   await complete()
 })
 
+function assertApprovalNotice(notice: WorkspaceReply) {
+  assert.match(notice.text, /needs your approval/)
+  const actions = notice.blocks?.find(block => block.type === "actions")
+  assert.deepEqual(actions?.elements.map(element => element.action_id), ["approve_once", "deny"])
+}
+
 function recovery(t: TestContext, store: MemoryStore, sessions: SessionOrchestrator) {
-  const privateNotices: string[] = []
+  const privateNotices: WorkspaceReply[] = []
   let failNext = false
   const replica = () => new SlackWorkspace(
     store, config, sessions, undefined, undefined, undefined, undefined,
     async () => { assert.fail("No public notices") },
-    async (_token, target, text) => {
+    async (_token, target, text, _link, blocks) => {
       assert.equal(target.senderId, "U2")
       assert.equal(target.channel, "C1")
       if (failNext) { failNext = false; throw new Error("Slack was unavailable") }
-      privateNotices.push(text)
+      privateNotices.push({ text, blocks })
     },
   )
   const worker = replica(), other = replica()
   t.after(async () => { await worker.close(); await other.close() })
   return { worker, other, privateNotices, rejectNext() { failNext = true } }
 }
+
+test("concurrent approval cards identify the same requests as the session without sharing tool titles", async t => {
+  const { store, start, workspace, sessions } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await workspace.close()
+  const { worker, privateNotices } = recovery(t, store, sessions)
+  const ids = ["12345678-abcd-4000-8000-000000000001", "12345678-ef01-4000-8000-000000000002"]
+  for (const id of ids) await store.createApproval(ApprovalSchema.parse({
+    id, runId, sessionId, toolName: "private.csv", summary: "private details", createdAt: new Date().toISOString(),
+  }))
+  await worker.recover()
+  assert.equal(privateNotices.length, 2)
+  for (const id of ids) {
+    const reference = `Tool request #${id.slice(0, 13)}`
+    const notice = privateNotices.find(item => item.text.includes(reference))
+    assert.ok(notice)
+    assert.doesNotMatch(JSON.stringify(notice), /private\.csv|private details/)
+    const section = notice.blocks?.find(block => block.type === "section")
+    assert.ok(section?.text?.text.includes(reference))
+    const actions = notice.blocks?.find(block => block.type === "actions")
+    assert.deepEqual(actions?.elements.map(element => element.type === "button" && element.value), [id, id])
+  }
+})
 
 test("after restart, approval notices remain private, deduplicated and independent of posting", async t => {
   const { store, start, workspace, sessions, call, sends, complete, controls } = await fixture(t)
@@ -2600,13 +2671,13 @@ test("after restart, approval notices remain private, deduplicated and independe
   await workspace.close()
   const { worker, other, privateNotices } = recovery(t, store, sessions)
   await store.createApproval(ApprovalSchema.parse({
-    id: "approval", runId, sessionId, toolName: "private tool", summary: "private details", createdAt: new Date().toISOString(),
+    id: "approval", runId, sessionId, toolName: "private.csv", summary: "private details", createdAt: new Date().toISOString(),
   }))
   await Promise.all([worker.recover(), other.recover()])
   await worker.recover()
   assert.equal(privateNotices.length, 1)
-  assert.match(privateNotices[0], /pending approval/)
-  assert.doesNotMatch(privateNotices[0], /private tool|private details/)
+  assertApprovalNotice(privateNotices[0])
+  assert.doesNotMatch(JSON.stringify(privateNotices[0]), /private\.csv|private details/)
   assert.deepEqual(sends, [])
   assert.match((await call(1, "read_thread", {})).content[0].text, /Thread context/)
   const message = { channel: "C1", text: "still working" }
@@ -2633,12 +2704,12 @@ for (const status of ["failed", "interrupted", "completed"] as const) {
     await store.updateRun(runId, { status, error: "Private reason", finishedAt: new Date().toISOString() })
     rejectNext()
     await worker.recover()
-    assert.deepEqual(privateNotices, [])
+    assert.equal(privateNotices.length, 0)
     await Promise.all([worker.recover(), other.recover()])
     await worker.recover()
     assert.equal(privateNotices.length, 1)
-    assert.match(privateNotices[0], status === "completed" ? /couldn’t confirm delivery/ : new RegExp(status))
-    assert.doesNotMatch(privateNotices[0], /Private/)
+    assert.match(privateNotices[0].text, status === "completed" ? /couldn’t confirm delivery/ : new RegExp(status))
+    assert.doesNotMatch(JSON.stringify(privateNotices[0]), /Private/)
     assert.deepEqual(sends, [])
     assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
   })

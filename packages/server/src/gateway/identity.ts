@@ -1,6 +1,8 @@
 import type { AppConfig } from "../config.js"
 
-export function gatewayIdentityHeaders(config: AppConfig, harnessId?: string, sessionId?: string): Record<string, string> {
+export type GatewayIdentityOptions = Pick<AppConfig, "gatewayRequestTagsEnabled" | "gatewayExtraRequestTags">
+
+export function gatewayIdentityHeaders(config: GatewayIdentityOptions, harnessId?: string, sessionId?: string): Record<string, string> {
   if (!config.gatewayRequestTagsEnabled) return {}
   const tags = new Set([
     "moyai",

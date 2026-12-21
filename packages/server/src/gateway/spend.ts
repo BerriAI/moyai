@@ -3,6 +3,7 @@ import type { AppConfig } from "../config.js"
 import type { GatewaySettings } from "./settings.js"
 import type { AccountLogin } from "../auth/account-login.js"
 import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
+import type { GatewayAppOptions } from "./app-options.js"
 
 const SPEND_REQUEST_TIMEOUT_MS = 20_000
 const ROLLUP_CONCURRENCY = 6
@@ -143,6 +144,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     private readonly config: AppConfig,
     private readonly settings?: GatewaySettings,
     private readonly login?: Pick<AccountLogin, "request">,
+    private readonly options?: GatewayAppOptions,
   ) {}
 
   async fetchSpend(params: GatewaySpendParams & { refresh?: boolean }): Promise<GatewaySpendResult> {
@@ -185,6 +187,10 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     return promise
   }
 
+  private async effectiveOptions() {
+    return (await this.options?.current().catch(() => this.options?.snapshot())) ?? this.config
+  }
+
   /** Changes whenever the configured gateway or its saved credential changes, so cached spend is never reused across gateways. */
   private async gatewayIdentity(): Promise<string | null> {
     if (this.settings) {
@@ -197,10 +203,10 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
   private async loadSpend(params: GatewaySpendParams): Promise<GatewaySpendResult> {
     const availability = await this.checkAvailability()
     if (availability) return availability
-    if (!this.config.gatewayRequestTagsEnabled) {
+    if (!(await this.effectiveOptions()).gatewayRequestTagsEnabled) {
       return {
         source: "unavailable",
-        message: "Usage analytics reads spend from LiteLLM tag rollups. Enable gateway request tags (MOYAI_GATEWAY_REQUEST_TAGS_ENABLED=true) to see spend.",
+        message: "Usage analytics reads spend from LiteLLM tag rollups. Turn on request tags in Settings > AI Gateway to see spend.",
         entries: [],
       }
     }
@@ -389,7 +395,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
 
   private async requestGateway(path: string, userId?: string, revision?: string): Promise<Response> {
     const signal = AbortSignal.timeout(SPEND_REQUEST_TIMEOUT_MS)
-    const headers = new Headers(gatewayIdentityHeaders(this.config))
+    const headers = new Headers(gatewayIdentityHeaders(await this.effectiveOptions()))
     if (this.login && userId) {
       return this.login.request(userId, path, { headers, signal }, revision)
     }

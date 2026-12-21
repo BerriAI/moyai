@@ -2712,8 +2712,10 @@ describe("ACP process reuse", () => {
     const output = (message: string) => [message, ...sensitive].join("\n")
     const content = (text: string) => [{ type: "content", content: { type: "text", text } }]
     const cases = [
-      { name: "mcp__litellm__litellm_publish_files", reason: "not found",
+      { name: "mcp__litellm__litellm_publish_files", reason: "artifact.upload_missing", errorClass: "artifact.upload_missing",
         terminal: { rawOutput: { content: [{ type: "text", text: output("Upload missing, expired, or already used.") }] } } },
+      { name: "litellm: litellm_share_artifact", reason: "artifact.not_found_or_inaccessible", errorClass: "artifact.not_found_or_inaccessible",
+        terminal: { rawOutput: { result: { content: [{ type: "text", text: "Artifact not found" }] } } } },
       { name: "mcp__orchestration__create_session", reason: "invalid arguments",
         terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",
@@ -2744,6 +2746,10 @@ describe("ACP process reuse", () => {
         progress: [{ stderr: "x".repeat(65_536) + "\nconnect ECONN" }, { stderr: output("REFUSED") }],
         terminal: { rawOutput: { stdout: "Source not found" } } },
       { name: "cancelled", reason: "request cancelled", terminal: { rawOutput: output("Request aborted") } },
+      { name: "mcp__litellm__litellm_share_artifact", reason: "request cancelled",
+        terminal: { rawOutput: output("Request aborted") } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "request timed out",
+        terminal: { rawOutput: output("Deadline exceeded") } },
       { name: "limit", reason: "rate or quota limit exceeded",
         terminal: { content: content(output("This bot has reached its background task limit.")) } },
       { name: "connection", reason: "network error", terminal: { rawOutput: output("connect ECONNREFUSED") } },
@@ -2786,7 +2792,7 @@ describe("ACP process reuse", () => {
       const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], progress ? "Bash" : name)
-      assert.equal(span.attributes["moyai.tool.error.type"], errorClass, name)
+      assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
       if (reason) {
         assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: reason }, name)
         assert.deepEqual(span.events.map(event => [event.name, event.attributes?.["exception.message"]]),
@@ -3592,7 +3598,7 @@ describe("ACP process reuse", () => {
       await assert.rejects(readFile(join(workspaceDir, "background")), { code: "ENOENT" })
     }
   })
-  it("initializes after checkpoint extraction while skills load, then resumes on that adapter", async t => {
+  it("initializes after checkpoint extraction with harness settings while skills load, then resumes on that adapter", async t => {
     const source = await mkdtemp(join(root, "checkpoint-"))
     const workspaceDir = await mkdtemp(join(root, "restore-"))
     await mkdir(join(source, "repositories", "example", "project"), { recursive: true })
@@ -3630,13 +3636,17 @@ describe("ACP process reuse", () => {
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
     const nativeSessionId = "restored-native"
+    const harnessSettings = { model: "sonnet" }
     const response = await app.inject({ method: "POST", url: "/turns", payload: {
       ...request(), nativeSessionId, restoreUrl: `file://${snapshot}`,
+      harnessSettings,
       gatewayBaseUrl: server + "/api/internal/gateway/v1",
       skills: { token: "<SKILL_TOKEN>", selected: [{ name: "handoff", id: "one", version: "1", updatedAt: null }] },
     } })
     assert.match(response.body, /"type":"complete"/)
     assert.equal(await readFile(join(workspaceDir, "checkpoint.txt"), "utf8"), "restored")
+    assert.deepEqual(JSON.parse(await readFile(join(workspaceDir, "repositories", "example", "project", ".claude", "settings.json"), "utf8")),
+      harnessSettings)
     assert.ok(initializedDuringSkills, "initialize must overlap skills loading")
     const setup = (await messages()).slice(offset).filter(line => line.method === "session/resume" || line.method === "session/new")
     assert.deepEqual(setup.map(line => [line.pid, line.method, line.nativeId, line.processCwd]), [
@@ -3940,6 +3950,9 @@ describe("ACP process reuse", () => {
     assert.match(MOYAI_PRODUCT_PROMPT, /If no browser tool is available, report what remains visually unverified/)
     assert.match(MOYAI_PRODUCT_PROMPT, /If the browser cannot complete a check, report the specific blocker and leave that verification incomplete/)
     assert.match(MOYAI_PRODUCT_PROMPT, /logs and status files inside the workspace and use wait_for_task/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Before ending the turn, use schedule_task or a matching watch for durable monitoring/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /For external review bots, use schedule_task, not a PR comment watch/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Promise unattended follow-up only after the wake is confirmed and can access the needed PR data/)
   })
 
   it("includes the deployment web UI URL in the setup blurb only when MOYAI_PUBLIC_URL is a usable http(s) URL", () => {

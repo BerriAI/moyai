@@ -473,13 +473,13 @@ describe("GatewaySpendClient", () => {
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
     try {
       const { port } = server.address() as AddressInfo
-      const client = new GatewaySpendClient(loadConfig({
-        LITELLM_API_BASE: `http://127.0.0.1:${port}/v1`,
-        MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false",
-      }))
+      const client = new GatewaySpendClient({
+        ...loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` }),
+        gatewayRequestTagsEnabled: false,
+      })
       const result = await client.fetchSpend({ startDate: "2026-04-09", endDate: "2026-04-15" })
       assert.equal(result.source, "unavailable")
-      assert.match(result.message ?? "", /MOYAI_GATEWAY_REQUEST_TAGS_ENABLED/)
+      assert.match(result.message ?? "", /request tags/)
       assert.equal(calls, 0)
     } finally {
       server.closeAllConnections()
