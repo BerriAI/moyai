@@ -401,9 +401,13 @@ describe("gateway-relay tracing", () => {
   it("records only the forwarded effort enum and its source on model spans", async t => {
     const server = await createServer({ config })
     t.after(() => server.close())
-    const { app, store } = server
+    const { store } = server
     const login = new GatewayLogin(config, store)
-    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    const relayLogin = delegated(login, store)
+    const gateway = new LiteLLMGateway(config, relayLogin)
+    const app = Fastify()
+    t.after(() => app.close())
+    registerGatewayRelay(app, relayLogin, store, gateway)
     let modelId: string
     let forwarded: Record<string, unknown> = {}
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
@@ -431,6 +435,9 @@ describe("gateway-relay tracing", () => {
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "effort-trace")
+    const ref = relayLogin.open<{ revision: string }>("run", access.gatewayApiKey)
+    assert.ok(ref)
+    await gateway.modelPolicy(modelId, user.id, ref.revision)
     const invalidEffort = "not-an-effort"
     const cases = [
       { path: "messages", input: {}, output: { output_config: { effort: "medium" } }, effort: "medium", source: "policy_default" },
