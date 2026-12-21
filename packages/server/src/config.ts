@@ -340,10 +340,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ? {
         appId: env.TEAMS_APP_ID.trim(), appPassword: env.TEAMS_APP_PASSWORD,
         tenantId: env.TEAMS_TENANT_ID?.trim() || undefined,
-        // A single-tenant bot only accepts its own tenant unless more are listed.
-        allowedTenants: parseIdList(env.TEAMS_ALLOWED_TENANTS).length
-          ? parseIdList(env.TEAMS_ALLOWED_TENANTS)
-          : env.TEAMS_TENANT_ID?.trim() ? [env.TEAMS_TENANT_ID.trim()] : [],
+        // The home tenant is always accepted; TEAMS_ALLOWED_TENANTS adds others.
+        allowedTenants: [...new Set([env.TEAMS_TENANT_ID?.trim(), ...parseIdList(env.TEAMS_ALLOWED_TENANTS)].filter(id => !!id))] as string[],
       }
       : undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,

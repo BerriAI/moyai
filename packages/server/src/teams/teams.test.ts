@@ -130,6 +130,12 @@ test("Teams activities: parse mentions, reply chains and DMs into neutral messag
   })
   assert.equal(connectorConversation(event.message.ref), "19:channel@thread.tacv2;messageid=1700000000000")
   assert.equal(event.message.sender.id, senderAad)
+  // The same activity ID in another conversation is a different message.
+  const elsewhere = parseActivity(activity("deploy the fix", {
+    id: "1700000000000", mention: true, conversation: { id: "19:other@thread.tacv2", conversationType: "channel", tenantId: tenant },
+  }), appId)[0]
+  assert.equal(event.message.id, "19:channel@thread.tacv2:1700000000000")
+  assert.ok(elsewhere.type === "message" && elsewhere.message.id !== event.message.id)
 
   const [dm] = parseActivity(activity("hello"), appId)
   assert.ok(dm.type === "message" && dm.message.intent === "dm" && dm.message.ref.direct && !dm.message.ref.thread)
