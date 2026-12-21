@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowUpRight, Check, ChevronLeft, ChevronRight, FileText, Li
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Markdown } from "./Markdown"
+import { hasStaticMarkup } from "./artifactPreview"
 import "./artifacts.css"
 
 type Item = { artifact_id: string; title: string; updated_at: string | null; visibility: string; can_edit: boolean }
@@ -25,39 +26,19 @@ export function ArtifactLibrary({ id, query, open, search }: {
     </div></div>
 }
 
-const previewCache = new Map<string, Promise<Page>>()
-function loadPreview(item: Item) {
-  const key = item.artifact_id + "@" + item.updated_at
-  let pending = previewCache.get(key)
-  if (!pending) {
-    pending = api.artifact<Page>("/" + encodeURIComponent(item.artifact_id))
-    pending.catch(() => previewCache.delete(key))
-    previewCache.set(key, pending)
-  }
-  return pending
-}
-
-function hasStaticMarkup(html: string) {
-  const template = document.createElement("template")
-  template.innerHTML = html
-  template.content.querySelectorAll("script, style, title, template, noscript").forEach(node => node.remove())
-  return !!template.content.textContent?.trim() ||
-    !!template.content.querySelector("svg, img, video[poster], input, table, [style]")
-}
-
 function HtmlCover({ page, width }: { page: Page; width: number }) {
-  const showable = React.useMemo(() => hasStaticMarkup(page.source.content), [page])
+  const showable = React.useMemo(() => hasStaticMarkup(document, page.source.content), [page])
   if (!showable) return <div className="artifact-cover-title">{page.title}</div>
   return <iframe title={page.title} sandbox="" referrerPolicy="no-referrer" tabIndex={-1}
     srcDoc={policy + page.source.content} style={{ transform: `scale(${width / 960})` }} />
 }
 
-function ArtifactCover({ item }: { item: Item }) {
+type CoverProps = { item: Item; cache: Map<string, Page> }
+
+function ArtifactCover({ item, cache }: CoverProps) {
   const cover = React.useRef<HTMLDivElement>(null)
   const [visible, setVisible] = React.useState(false)
   const [width, setWidth] = React.useState(0)
-  // undefined: not loaded yet; null: preview unavailable
-  const [page, setPage] = React.useState<Page | null>()
   React.useEffect(() => {
     const element = cover.current
     if (!element) return
@@ -67,23 +48,36 @@ function ArtifactCover({ item }: { item: Item }) {
     viewport.observe(element)
     return () => { size.disconnect(); viewport.disconnect() }
   }, [])
-  React.useEffect(() => {
-    if (!visible || page !== undefined) return
-    let stale = false
-    loadPreview(item).then(result => { if (!stale) setPage(result) }, () => { if (!stale) setPage(null) })
-    return () => { stale = true }
-  }, [visible, page, item])
   return <div className="artifact-cover" ref={cover} aria-hidden="true" inert>
-    {page === null ? <div className="artifact-cover-placeholder"><FileText size={24} /></div> :
-      !page ? null :
-      page.source.format === "html" ? <HtmlCover page={page} width={width} /> :
-      <div className="artifact-cover-paper"><article className="artifact-cover-sheet">
-        <Markdown text={page.source.content.slice(0, 2400)} urlTransform={artifactUrl} />
-      </article></div>}
+    {visible && <VisiblePreview key={item.updated_at} item={item} cache={cache} width={width} />}
   </div>
 }
 
+// Unmount offscreen previews so their DOM and page state don't outlive cache eviction.
+function VisiblePreview({ item, cache, width }: CoverProps & { width: number }) {
+  const key = item.artifact_id + "@" + item.updated_at
+  const [page, setPage] = React.useState<Page | null | undefined>(() => cache.get(key))
+  React.useEffect(() => {
+    if (page !== undefined) return
+    const ctl = new AbortController()
+    api.artifact<Page>("/" + encodeURIComponent(item.artifact_id), { signal: ctl.signal }).then(result => {
+      if (ctl.signal.aborted) return
+      cache.set(key, result)
+      if (cache.size > 24) cache.delete(cache.keys().next().value!)
+      setPage(result)
+    }, () => { if (!ctl.signal.aborted) setPage(null) })
+    return () => ctl.abort()
+  }, [cache, key, item.artifact_id, page])
+  if (page === null) return <div className="artifact-cover-placeholder"><FileText size={24} /></div>
+  if (!page) return null
+  if (page.source.format === "html") return <HtmlCover page={page} width={width} />
+  return <div className="artifact-cover-paper"><article className="artifact-cover-sheet">
+    <Markdown text={page.source.content.slice(0, 2400)} urlTransform={artifactUrl} />
+  </article></div>
+}
+
 function LibraryResults({ query, open }: { query: string; open: (id: string) => void }) {
+  const [cache] = React.useState(() => new Map<string, Page>())
   const [rows, setRows] = React.useState<Item[]>([])
   const [next, setNext] = React.useState<number | null>(null)
   const [offset, setOffset] = React.useState(0)
@@ -108,7 +102,7 @@ function LibraryResults({ query, open }: { query: string; open: (id: string) => 
   return <section aria-label="Saved artifacts">
     <div className="artifact-grid">
       {rows.map(item => <button key={item.artifact_id} className="artifact-card" onClick={() => open(item.artifact_id)}>
-        <ArtifactCover item={item} />
+        <ArtifactCover item={item} cache={cache} />
         <span className="artifact-card-caption"><strong>{item.title}</strong>
           <small>{item.visibility}{item.updated_at && " · " + new Date(item.updated_at).toLocaleDateString()}</small>
         </span>

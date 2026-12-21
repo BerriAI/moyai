@@ -27,6 +27,9 @@
   background: #dce4fa; color: #192742;
 }
 .artifact-cover-sheet {
+  /* Markdown is printed on light paper in both themes. */
+  color-scheme: light;
+  --ui-secondary: #f0f1f5; --ui-muted: #53596a; --ui-border: #e5e7ec; --ui-accent: #0117be;
   background: #fffdf7; padding: 10% 9%; min-height: 115%; overflow: hidden;
   border-top: 3px solid #415be8; box-shadow: 0 2px 10px #26365920;
   font-family: Georgia, serif; font-size: 11px; line-height: 1.5;
