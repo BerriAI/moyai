@@ -218,10 +218,14 @@ export abstract class AgentChatSurface {
       || event.kind === "assistant_segment"
       || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && hasVisibleText(event.payload.text)))
     const opening = first?.kind !== "tool_call" ? messages[0] : undefined
+    // One failed message must not hold back the rest, especially the final answer.
+    let failure: unknown
     for (const message of messages) {
       if (message !== opening && replies.get(message.seq) !== "answered" && !(completed && message.final)) continue
       await this.deliverReply(`${this.id}:turn:${runId}:message:${message.seq}:${message.index ?? 0}`, ref, message.text)
+        .catch(error => { failure ??= error })
     }
+    if (failure) throw failure
   }
 
   private startTyping(ref: ConversationRef, runId: string) {
