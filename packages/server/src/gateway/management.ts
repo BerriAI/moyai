@@ -3,8 +3,10 @@ import { SignInRequired } from "./login.js"
 import { Readable } from "node:stream"
 import type { FastifyReply } from "fastify"
 import { z } from "zod"
-import { mcpActions, mcpOperation, skillActions, skillOperation, type GatewayRole } from "@moyai/shared"
+import { mcpActions, mcpOperation, safeManagementErrorDetail, skillActions, skillOperation, type GatewayRole } from "@moyai/shared"
+import { setHttpErrorDetail } from "../telemetry.js"
 import { connectorStartPath } from "./connector-oauth.js"
+import { readGatewayErrorText } from "./errors.js"
 import { mcpRequest, mcpResult } from "./mcp-management.js"
 import { skillRequest } from "./skill-management.js"
 import type { ManagementRequest } from "./management-request.js"
@@ -13,6 +15,16 @@ type Send = (path: string, init: RequestInit) => Promise<Response>
 const profile = z.object({
   user_info: z.object({ user_role: z.string(), user_id: z.string().min(1) }),
 })
+const gatewayError = z.object({ detail: z.unknown() })
+
+function managementErrorDetail(body: string) {
+  try {
+    const parsed = gatewayError.safeParse(JSON.parse(body))
+    return parsed.success ? safeManagementErrorDetail(parsed.data.detail) : undefined
+  } catch {
+    return undefined
+  }
+}
 
 interface McpContext {
   personalKey?: boolean
@@ -115,8 +127,9 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
       headers: typeof payload === "string" ? { "content-type": "application/json" } : undefined,
     })
     if (!response.ok) {
-      await response.body?.cancel()
-      return reply.code(response.status >= 400 ? response.status : 502).send({ error: "Gateway rejected the action." })
+      const detail = managementErrorDetail(await readGatewayErrorText(response.body))
+      if (detail) setHttpErrorDetail(reply, detail)
+      return reply.code(response.status >= 400 ? response.status : 502).send({ error: "Gateway rejected the action.", detail })
     }
     if (file && response.body) {
       return reply.type(file === "zip" ? "application/zip" : "text/csv").send(Readable.fromWeb(response.body))

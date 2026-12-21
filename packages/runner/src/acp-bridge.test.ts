@@ -2695,7 +2695,7 @@ describe("ACP process reuse", () => {
     assert.ok(!JSON.stringify(events).includes(secret))
   })
 
-  it("exports only fixed reasons for failed tool calls and leaves successful spans unchanged", async t => {
+  it("exports safe failure reasons for tool calls and leaves successful spans unchanged", async t => {
     const bridge = new AcpBridge()
     const exporter = new InMemorySpanExporter()
     const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
@@ -2723,6 +2723,16 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
       { name: "slack: read_thread", reason: "slack.access_denied", errorClass: "slack.access_denied",
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("Moyai tool error: slack.access_denied\nSlack access unavailable") }] } } } },
+      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured",
+        terminal: { content: content("HTTP 503: Security scanning is not configured") } },
+      { name: "Manage Skills", reason: "HTTP 503: Security scanning is not configured",
+        terminal: { _meta: { claudeCode: { toolName: "mcp__skills__manage_skills" } },
+          content: content("HTTP 503: Security scanning is not configured") } },
+      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured",
+        start: { _meta: { is_mcp_tool_call: true }, rawInput: { server: "skills", tool: "manage_skills", arguments: {} } },
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "HTTP 503: Security scanning is not configured" },
+        ] }, error: null } } },
       { name: "timeout", reason: "request timed out", errorClass: "TimeoutError", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },
