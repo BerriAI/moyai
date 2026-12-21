@@ -134,9 +134,11 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening, retry }
 }
 
-export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, toolsEnabled }: {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, toolsEnabled, openError }: {
   accountId: string | undefined
   toolsEnabled?: boolean
+  // Why the bots rail icon landed here instead of in a bot chat.
+  openError?: string
   search: string
   onSearchChange: (search: string) => void
   onOpenSession: (id: string) => void
@@ -195,6 +197,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
       </div>
       <SearchField value={search} onChange={onSearchChange} placeholder="Search bots" />
     </div>
+    {openError && !chat.error && <ErrorNotice>Couldn’t open a bot chat: {openError} Pick a bot below to try again.</ErrorNotice>}
     {error && <ErrorNotice>{error}<Button variant="outline" onClick={() => void load()}>Retry</Button></ErrorNotice>}
     {restoreError && <ErrorNotice>{restoreError}</ErrorNotice>}
     {chat.error && <ErrorNotice>{chat.error}{chat.retry && <Button variant="ghost" onClick={() => void chat.open(chat.retry!)}>Retry opening chat</Button>}</ErrorNotice>}

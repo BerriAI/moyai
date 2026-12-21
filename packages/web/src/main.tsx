@@ -290,6 +290,7 @@ function App({ account, onAccountChange }: {
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     if (routeRef.current.tab === tab) return
+    if (tab === "bots") setBotsOpenError("")
     if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", agent: null })
     else if (tab === "settings") navigate({ tab, section: lastSettingsSection.current })
     else navigate(defaultRoute(tab))
@@ -302,10 +303,14 @@ function App({ account, onAccountChange }: {
   // The bots rail icon lands in a bot chat; its sidebar covers navigation, and
   // the catalog stays behind the explicit "All Bots" links for management.
   const openingBots = React.useRef(false)
+  const [botsOpenError, setBotsOpenError] = React.useState("")
   const openBots = async () => {
     setMobileOpen(false)
     const selected = sessions.find(s => s.id === activeSessionIdRef.current)
-    if (routeRef.current.tab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey)) return
+    if (routeRef.current.tab === "sessions" && selected?.botId && selected.isBotChat) {
+      setSessionsCollapsed(false)
+      return
+    }
     const recent = sessions
       .filter(s => s.isBotChat && s.botId && s.status !== "archived")
       .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))[0]
@@ -315,18 +320,31 @@ function App({ account, onAccountChange }: {
       return
     }
     if (openingBots.current) return
+    setBotsOpenError("")
+    // Until the session list has loaded, an existing chat may just not be
+    // visible yet; the catalog avoids starting a chat nobody asked for.
+    if (!foldersLoaded) return navigate(defaultRoute("bots"))
     openingBots.current = true
+    // The route object only changes on navigation, so a changed reference
+    // means the person moved on while a request was pending.
+    const origin = routeRef.current
+    const moved = () => routeRef.current !== origin
     try {
       const { bots } = await api.listBots()
+      if (moved()) return
       const bot = bots.find(b => b.enabled)
       if (bot) {
         const { session } = await api.openBotChat(bot.id)
+        if (moved()) return
         setSessionsCollapsed(false)
         navigateSession(session.id)
         void refreshSessions().catch(() => {})
         return
       }
-    } catch { /* The catalog can report the failure and offers a retry. */ }
+    } catch (error) {
+      if (moved()) return
+      setBotsOpenError(errorMessage(error))
+    }
     finally { openingBots.current = false }
     navigate(defaultRoute("bots"))
   }
@@ -1025,6 +1043,7 @@ function App({ account, onAccountChange }: {
           <BotsPanel
             accountId={accountId}
             toolsEnabled={account?.skillsEnabled}
+            openError={botsOpenError}
             search={route.q}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onOpenSession={(id) => {
