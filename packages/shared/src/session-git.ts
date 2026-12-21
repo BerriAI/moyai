@@ -27,10 +27,18 @@ export const SESSION_GIT_TIMEOUTS = {
   pushMs,
   statusRequestMs: scanMs + requestMarginMs,
   pushRequestMs: scanMs + 2 * gitCommandMs + pushMs + requestMarginMs,
+  rebaseRequestMs: scanMs + 6 * gitCommandMs + 4 * pushMs + requestMarginMs,
 }
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
   .refine(name => !name.endsWith("/.") && !name.endsWith("/.."), "Invalid GitHub repository name")
+
+export const githubChecksErrorClasses = [
+  "github.checks_repo_outside_grant", "github.checks_access_denied", "github.checks_not_found",
+  "github.checks_rate_limited", "github.checks_request_rejected", "github.checks_unavailable",
+] as const
+export type GitHubChecksErrorClass = typeof githubChecksErrorClasses[number]
+
 const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 const selection = z.object({
   path: z.string().min(1),
@@ -77,10 +85,15 @@ export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
   // When present, the push comes from an active run via the open_pull_request MCP tool.
   runId: z.string().optional(),
 })
+export const RunnerGitRebase = RunnerGitPush
+export const RunnerGitRebaseResult = z.object({
+  ok: z.literal(true),
+  commit: commitId,
+})
 
 export const RunnerGitPushConflictReason = z.enum([
   "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",
-  "checkout_changed", "non_fast_forward",
+  "checkout_changed", "non_fast_forward", "rebase_dirty_worktree", "rebase_conflict", "rebase_failed",
 ])
 export type RunnerGitPushConflictReason = z.infer<typeof RunnerGitPushConflictReason>
 

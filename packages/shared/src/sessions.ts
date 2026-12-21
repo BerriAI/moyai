@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
 import { RuntimeProfileSchema } from "./catalog.js"
+import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
 
 export const SessionStatusSchema = z.enum([
@@ -84,6 +85,8 @@ export const SessionSchema = z.object({
   harnessId: z.string(),
   blueprintId: z.string(),
   modelId: z.string(),
+  // Null or absent means the model's default; set only for models that support it.
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   status: SessionStatusSchema.default("idle"),
   boardStage: BoardStageSchema.nullable().optional(),
@@ -118,6 +121,8 @@ export const RunSchema = z.object({
   prompt: z.string(),
   harnessId: z.string(),
   modelId: z.string(),
+  // Snapshot at admission so queued and recovered turns keep their original settings.
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   sandboxId: z.string().nullable().default(null),
   writerEpoch: z.number().int().min(0),
   traceId: z.string().nullable().default(null),
@@ -182,6 +187,11 @@ export const ApprovalSchema = z.object({
 })
 export type Approval = z.infer<typeof ApprovalSchema>
 
+// The runner assigns a random UUID. Share its first two groups for display only.
+export function approvalReference(id: string) {
+  return `Tool request #${id.slice(0, 13)}`
+}
+
 export const CreateSessionInputSchema = z.object({
   title: z.string().min(1).max(200).optional(),
   prompt: z.string().optional(),
@@ -189,6 +199,7 @@ export const CreateSessionInputSchema = z.object({
   harnessId: z.string().optional(),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
   folderId: z.string().nullable().optional(),
   boardStage: z.literal("backlog").optional(),
   parentSessionId: z.string().nullable().optional(),
@@ -202,6 +213,7 @@ export const SendMessageInputSchema = z.object({
   content: z.string().min(1),
   mentions: Mentions.optional(),
   modelId: z.string().optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
   operationKey: z.string().optional(),
   uploadIds: UploadIds,
 })

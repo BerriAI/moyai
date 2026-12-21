@@ -252,6 +252,21 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
 })
 
+test("reopening the composer reloads effort levels for the same model after a gateway change", async t => {
+  let efforts = ["low", "max"]
+  t.mock.method(globalThis, "fetch", async (path: string) =>
+    Response.json(path.includes("/models/efforts") ? { efforts } : { bots: [] }))
+  const { render, renderProfiles, container } = await sessionView(t)
+  const open = () => render(false, null, [], undefined, [], { selectedEffort: "max", onChangeEffort: () => {} })
+  const label = () => container.querySelector(".effort-trigger")?.getAttribute("aria-label")
+  await open()
+  assert.equal(label(), "Reasoning effort, Max")
+  await renderProfiles()
+  efforts = ["low", "high"]
+  await open()
+  assert.equal(label(), "Reasoning effort, model default")
+})
+
 test("the composer distinguishes auto routers in model options and the selected value", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
   const { window, form, render } = await sessionView(t)

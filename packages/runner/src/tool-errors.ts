@@ -1,4 +1,23 @@
-import { githubActionFailures, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
+
+const imageLocalReasons = [
+  "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
+  "workspace_copy_failed", "cancelled",
+] as const
+
+type ImageErrorClass = `image.${keyof typeof imageFailureReasons | typeof imageLocalReasons[number]}`
+const slackFileErrorClasses = [
+  "slack.file_invalid_metadata", "slack.file_unreadable", "slack.file_access_denied", "slack.file_destination_not_found",
+  "slack.file_missing_scope", "slack.file_rate_limited", "slack.file_delivery_unconfirmed", "slack.file_transfer_timeout",
+  "slack.file_transfer_failed", "slack.file_permission_check_failed",
+] as const
+export type SlackFileErrorClass = typeof slackFileErrorClasses[number]
+const imageClasses = new Set<string>([
+  ...Object.keys(imageFailureReasons), ...imageLocalReasons,
+].map(reason => "image." + reason))
+const slackFileClasses = new Set<string>(slackFileErrorClasses)
+const githubChecksClasses = new Set<string>(githubChecksErrorClasses)
 
 const slackAvatarErrorClasses = [
   "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
@@ -9,11 +28,18 @@ const browserNavigationErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
   "computer.browser_navigation_failed",
 ] as const
-type ToolErrorClass = typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
+type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass |
+  typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
 const browserNavigationClasses = new Set<string>(browserNavigationErrorClasses)
 const toolClasses = new Map([
+  ["mcp__images__generate_image", imageClasses],
+  ["images: generate_image", imageClasses],
+  ["mcp__slack_files__send_file", slackFileClasses],
+  ["slack_files: send_file", slackFileClasses],
+  ["mcp__moyai__github_pr_checks", githubChecksClasses],
+  ["moyai: github_pr_checks", githubChecksClasses],
   ["mcp__slack_files__download_profile_picture", slackAvatarClasses],
   ["slack_files: download_profile_picture", slackAvatarClasses],
   ["mcp__computer__browser", browserNavigationClasses],
@@ -25,19 +51,27 @@ for (const [action, reasons] of Object.entries(githubActionFailures)) {
   toolClasses.set("moyai: github_" + action, classes)
 }
 
-const maxClassLength = Math.max(...[...toolClasses.values()].flatMap(classes => [...classes].map(value => value.length)))
+const maxClassLength = Math.max(...[artifactClasses, ...toolClasses.values()].flatMap(classes => [...classes].map(value => value.length)))
 
 export function failedTool(errorClass: ToolErrorClass, message: string) {
   return { isError: true, content: [toolErrorContent(errorClass, message)] }
 }
 
+function isArtifactCall(name: string) {
+  return isArtifactTool(/^(?:mcp__litellm__|litellm: )(.+)$/.exec(name)?.[1])
+}
+
 export function readToolErrorClass(name: string, text: string | undefined) {
-  const classes = toolClasses.get(name)
+  const artifact = isArtifactCall(name)
+  const classes = artifact ? artifactClasses : toolClasses.get(name)
   if (!classes || !text) return
   // Claude Code wraps some failed MCP results in a code fence.
   const fence = "```\n"
   const start = text.startsWith(fence) ? fence.length : 0
-  if (!text.startsWith(prefix, start)) return
+  if (!text.startsWith(prefix, start)) {
+    if (artifact) return artifactResultErrorClass(text.slice(start, start + 240).split("\n", 1)[0])
+    return
+  }
   const classStart = start + prefix.length
   const errorClass = text.slice(classStart, classStart + maxClassLength + 1).split("\n", 1)[0]
   if (classes.has(errorClass) && text[classStart + errorClass.length] === "\n") return errorClass

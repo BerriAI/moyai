@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIRateLimitedError } from "@slack/web-api"
 import { watchTurn } from "./turn-watch.js"
-import type { Run } from "@moyai/shared"
+import { approvalReference, type Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import type { SecretBox, TurnNotice } from "../workspace/messages.js"
+import type { SecretBox, TurnNotice, WorkspaceReply } from "../workspace/messages.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
+import type { SlackClick } from "./profiles.js"
+import type { SlackWorkspaceSessions } from "./commands.js"
 import { recordReplyRefusal, replyInPlace, shareWebMessages, type Destination } from "./reply.js"
 
 interface Watch extends Destination {
@@ -14,6 +16,7 @@ interface Watch extends Destination {
 }
 
 const leaseMs = 60_000
+const unthreadedDM = "0.0"
 
 const messages = {
   failed: "The task failed. Open the session in Moyai for details.",
@@ -26,8 +29,33 @@ export class SlackNotices {
     private store: Store,
     private box: SecretBox,
     private workspace: SlackWorkspace,
-    private deliver: (installation: string, target: SlackTarget, text: string, sessionId: string, managedBotId?: string) => Promise<void | "deferred">,
+    private deliver: (installation: string, target: SlackTarget, text: string | WorkspaceReply, sessionId: string, managedBotId?: string) => Promise<void | "deferred">,
+    private sessions: SlackWorkspaceSessions,
   ) {}
+
+  async decide(installation: string, click: Extract<SlackClick, { kind: "approval" }>) {
+    const stale = "This approval is no longer available. Check the session in Moyai."
+    const approval = await this.store.getApproval(click.approvalId)
+    if (!approval || approval.status !== "pending" || !this.sessions.decideApproval) return stale
+    // Bind the click to the original delivery, not the session currently selected in this thread.
+    const key = `slack:turn:${approval.runId}:watch`
+    const watch = this.box.open<Watch>(key, await this.store.getGatewayGrant(key))
+    if (!watch || watch.installation !== installation || watch.webMessages || watch.managedBotId
+      || watch.target.channel !== click.channel || (watch.target.threadTs ?? unthreadedDM) !== click.threadTs
+      || watch.target.senderId !== click.userId) return stale
+    const run = await this.store.getRun(approval.runId)
+    const session = await this.store.getSession(approval.sessionId)
+    if (!session || session.status === "archived" || run?.sessionId !== session.id || run.finishedAt) return stale
+    const sender = await this.workspace.messages.linkedSender(installation, session, click.userId)
+    if (!sender || sender.linkId !== watch.linkId) return stale
+    try {
+      await this.sessions.decideApproval(approval.id, click.approved, session.userId)
+    } catch (error) {
+      if (error instanceof Error && "statusCode" in error && error.statusCode === 409) return stale
+      throw error
+    }
+    return click.approved ? "Approved once." : "Denied."
+  }
 
   async watch(tx: Store, runId: string, watch: Watch) {
     await watchTurn(tx, this.box, runId, watch)
@@ -106,7 +134,7 @@ export class SlackNotices {
       }
       return
     }
-    const notify = (text: string) => this.deliver(watch.installation, watch.target, text, session.id, watch.managedBotId)
+    const notify = (text: string | WorkspaceReply) => this.deliver(watch.installation, watch.target, text, session.id, watch.managedBotId)
     if (notice === "completed" || notice === "message") {
       if (run.status === "interrupted" || run.status === "failed") return
       if (!watch.nativeReply) return
@@ -121,7 +149,23 @@ export class SlackNotices {
     } else if (typeof notice === "object") {
       const approval = await this.store.getApproval(notice.approvalId)
       if (run.finishedAt || approval?.runId !== runId || approval.status !== "pending") return
-      return notify("Review the pending approval in Moyai.")
+      // ACP supplies toolName from the tool call title, which can include private arguments.
+      if (watch.managedBotId || !this.sessions.decideApproval || !sender || approval.sessionId !== session.id) {
+        return notify("Review the pending approval in Moyai.")
+      }
+      const prompt = `${approvalReference(approval.id)} needs your approval.`
+      const link = this.workspace.sessionLink(session.id)
+      return notify({
+        text: `${prompt} Approve once or deny in Slack.`,
+        blocks: [
+          { type: "section", text: { type: "plain_text", text: prompt } },
+          ...(link ? [{ type: "context" as const, elements: [{ type: "mrkdwn" as const, text: `Review details in Moyai ${link}` }] }] : []),
+          { type: "actions", block_id: `moyai_approval:${watch.target.threadTs ?? unthreadedDM}`, elements: [
+            { type: "button", action_id: "approve_once", value: approval.id, style: "primary", text: { type: "plain_text", text: "Approve once" } },
+            { type: "button", action_id: "deny", value: approval.id, style: "danger", text: { type: "plain_text", text: "Deny" } },
+          ] },
+        ],
+      })
     } else {
       return notify(messages[notice])
     }

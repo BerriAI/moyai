@@ -109,6 +109,7 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
     const body = request.body as { group: string }
     if (body.group === "discover") return { skills: allowed, mcp }
     calls.push(body)
+    if (allowed.includes("scan_archive")) return reply.code(503).send({ detail: "Security scanning is not configured" })
     if (allowed.includes("download")) return reply.type("application/zip").send(archive)
     return reply.send({ status: "pending_review" })
   })
@@ -155,6 +156,10 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.doesNotMatch(JSON.stringify(await schema()), /"upload"/)
   assert.ok((await invoke()).isError)
   assert.deepEqual(calls, [{ group: "skills", operation }])
+  allowed = ["scan_archive"]
+  const scan = await client.callTool({ name: "manage_skills", arguments: { operation: { ...operation, action: "scan_archive" } } })
+  assert.equal(scan.isError, true)
+  assert.deepEqual(scan.content, [{ type: "text", text: "HTTP 503: Security scanning is not configured" }])
   allowed = ["download"]
   const result = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "download", name: ref.name } } })
   const text = (result.content as { text: string }[])[0].text

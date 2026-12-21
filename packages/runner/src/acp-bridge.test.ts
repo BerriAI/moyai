@@ -12,12 +12,14 @@ import { strToU8, zipSync } from "fflate"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
 import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import Fastify from "fastify"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS } from "./background-wait.js"
 import { MOYAI_DOCS_URL, MOYAI_PRODUCT_PROMPT, moyaiDeploymentBlurb } from "./product-prompt.js"
 import { GitHubCredentialLease } from "./github-credentials.js"
+import { registerImages } from "./images.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
 import { createWorkspaceBundle } from "./workspace.js"
@@ -2693,7 +2695,7 @@ describe("ACP process reuse", () => {
     assert.ok(!JSON.stringify(events).includes(secret))
   })
 
-  it("exports only fixed reasons for failed tool calls and leaves successful spans unchanged", async t => {
+  it("exports safe failure reasons for tool calls and leaves successful spans unchanged", async t => {
     const bridge = new AcpBridge()
     const exporter = new InMemorySpanExporter()
     const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
@@ -2710,8 +2712,10 @@ describe("ACP process reuse", () => {
     const output = (message: string) => [message, ...sensitive].join("\n")
     const content = (text: string) => [{ type: "content", content: { type: "text", text } }]
     const cases = [
-      { name: "mcp__litellm__litellm_publish_files", reason: "not found",
+      { name: "mcp__litellm__litellm_publish_files", reason: "artifact.upload_missing", errorClass: "artifact.upload_missing",
         terminal: { rawOutput: { content: [{ type: "text", text: output("Upload missing, expired, or already used.") }] } } },
+      { name: "litellm: litellm_share_artifact", reason: "artifact.not_found_or_inaccessible", errorClass: "artifact.not_found_or_inaccessible",
+        terminal: { rawOutput: { result: { content: [{ type: "text", text: "Artifact not found" }] } } } },
       { name: "mcp__orchestration__create_session", reason: "invalid arguments",
         terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",
@@ -2719,7 +2723,17 @@ describe("ACP process reuse", () => {
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack__read_thread", reason: "HTTP 429",
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
-      { name: "timeout", reason: "request timed out", progress: output("Deadline exceeded") },
+      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured",
+        terminal: { content: content("HTTP 503: Security scanning is not configured") } },
+      { name: "Manage Skills", reason: "HTTP 503: Security scanning is not configured",
+        terminal: { _meta: { claudeCode: { toolName: "mcp__skills__manage_skills" } },
+          content: content("HTTP 503: Security scanning is not configured") } },
+      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured",
+        start: { _meta: { is_mcp_tool_call: true }, rawInput: { server: "skills", tool: "manage_skills", arguments: {} } },
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "HTTP 503: Security scanning is not configured" },
+        ] }, error: null } } },
+      { name: "timeout", reason: "request timed out", errorClass: "TimeoutError", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },
       { name: "terminal-content", reason: "invalid arguments", progress: "Source not found",
@@ -2732,23 +2746,53 @@ describe("ACP process reuse", () => {
         progress: [{ stderr: "x".repeat(65_536) + "\nconnect ECONN" }, { stderr: output("REFUSED") }],
         terminal: { rawOutput: { stdout: "Source not found" } } },
       { name: "cancelled", reason: "request cancelled", terminal: { rawOutput: output("Request aborted") } },
+      { name: "mcp__litellm__litellm_share_artifact", reason: "request cancelled",
+        terminal: { rawOutput: output("Request aborted") } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "request timed out",
+        terminal: { rawOutput: output("Deadline exceeded") } },
       { name: "limit", reason: "rate or quota limit exceeded",
         terminal: { content: content(output("This bot has reached its background task limit.")) } },
       { name: "connection", reason: "network error", terminal: { rawOutput: output("connect ECONNREFUSED") } },
+      { name: "mcp__images__generate_image", errorClass: "image.reference_unreadable", reason: "image.reference_unreadable",
+        terminal: { content: content("```\n" + output("Moyai tool error: image.reference_unreadable\nUnreadable file") + "\n```") } },
+      { name: "mcp__moyai__github_pr_checks", errorClass: "github.checks_access_denied", reason: "github.checks_access_denied",
+        terminal: { content: content("```\n" + output("Moyai tool error: github.checks_access_denied\nGitHub API error (403): Forbidden") + "\n```") } },
+      { name: "mcp__moyai__github_pr_checks", reason: "request timed out",
+        terminal: { content: content(output("Moyai tool error: github.checks_unknown\nGitHub request timed out")) } },
+      { name: "mcp__moyai__github_pr_checks", reason: "permission denied",
+        terminal: { content: content(output("Moyai tool error: github.checks_unavailable\nGitHub request timed out")),
+          _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
+      { name: "mcp__slack_files__send_file", errorClass: "slack.file_unreadable", reason: "slack.file_unreadable",
+        terminal: { rawOutput: { content: [{ type: "text", text: output("Moyai tool error: slack.file_unreadable\nChoose a regular file.") }] } } },
+      { name: "slack_files: send_file", reason: "tool call failed",
+        terminal: { content: content(output("Moyai tool error: github.checks_not_found\nNot available.")) } },
+      { name: "images: generate_image", reason: "HTTP 400",
+        terminal: { content: content(output("Moyai tool error: " + secrets[0] + "\nHTTP 400")) } },
+      { name: "another tool", reason: "HTTP 400",
+        terminal: { content: content(output("Moyai tool error: image.denied\nHTTP 400")) } },
+      { name: "mcp-invalid-params", reason: "invalid arguments",
+        terminal: { content: content(output("MCP error -32602: schema mismatch")) } },
+      { name: "mcp-method-not-found", reason: "not found",
+        terminal: { content: content(output("MCP error -32601: unknown method")) } },
+      { name: "mcp-timeout", reason: "request timed out",
+        terminal: { content: content(output("MCP error -32001: upstream failure")) } },
+      { name: "mcp-handoff-required", reason: "credential handoff required",
+        terminal: { content: content(output("The original requester must start a fresh turn before this operation can continue.")) } },
       { name: "unknown", reason: "tool call failed", terminal: { rawOutput: output("Unexpected response") } },
       { name: "empty", reason: "tool call failed" },
       { name: "success", terminal: { status: "completed", rawOutput: output("HTTP 500") } },
     ]
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, ...outcome }) => outcome)) } })
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, ...outcome }) => outcome)) } })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
-    for (const [i, { name, reason, progress }] of cases.entries()) {
+    for (const [i, { name, reason, progress, errorClass }] of cases.entries()) {
       const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], progress ? "Bash" : name)
+      assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
       if (reason) {
         assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: reason }, name)
         assert.deepEqual(span.events.map(event => [event.name, event.attributes?.["exception.message"]]),
@@ -4593,7 +4637,8 @@ const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...v
 const notify = (method, params) => send({ method, params })
 let threads = 0
 let turns = 0
-createInterface({ input: process.stdin }).on("line", line => {
+let imageMcp
+createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params } = JSON.parse(line)
   if (method === undefined) return
   log({ method, params })
@@ -4611,6 +4656,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       return reply({ data: [{ id: "gpt-5.4", model: "gpt-5.4", displayName: "GPT 5.4", description: "",
         supportedReasoningEfforts: [], defaultReasoningEffort: "medium", isDefault: true, isRecommended: true }], nextCursor: null })
     case "thread/start": {
+      imageMcp = params.config?.mcp_servers?.images
       const thread = { id: "thread-" + ++threads, parentThreadId: null, status: { type: "idle" },
         path: null, cwd: params.cwd, preset: null, metadata: null }
       reply({ thread })
@@ -4630,6 +4676,25 @@ createInterface({ input: process.stdin }).on("line", line => {
         status: "completed", error: null, startedAt: null, completedAt: null, durationMs: null }
       reply({ turn: { ...turn, status: "inProgress" } })
       notify("turn/started", { threadId: params.threadId, turn: { ...turn, status: "inProgress" } })
+      if (imageMcp) {
+        const item = (id, prompt) => ({ id, type: "mcpToolCall", server: "images", tool: "generate_image",
+          arguments: { prompt }, status: "inProgress", result: null, error: null })
+        const update = (method, item) => notify(method, { threadId: params.threadId, turnId: turn.id, item })
+        const items = [item("missing", "missing"), item("timeout", "timeout")]
+        for (const pending of items) update("item/started", pending)
+        const results = await Promise.all(items.map(async pending => {
+          const response = await fetch(imageMcp.url, {
+            method: "POST", headers: { ...imageMcp.http_headers, "content-type": "application/json",
+              accept: "application/json, text/event-stream" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: pending.id, method: "tools/call",
+              params: { name: pending.tool, arguments: pending.arguments } }),
+          })
+          if (!response.ok) throw new Error("Image MCP returned " + response.status)
+          const { result } = await response.json()
+          return { ...pending, result, status: result.isError ? "failed" : "completed" }
+        }))
+        for (const completed of results.reverse()) update("item/completed", completed)
+      }
       notify("item/completed", { threadId: params.threadId, turnId: turn.id,
         item: { id: "item-" + turns, type: "agentMessage", text: "ok", phase: null } })
       return notify("turn/completed", { threadId: params.threadId, turn, usage: null })
@@ -4646,6 +4711,7 @@ describe("Codex workspace-write sandbox network access", () => {
   let appServerLog: string
   let gatewayBaseUrl: string
   let gateway: ReturnType<typeof createServer>
+  let imageRequests: string[]
   const originalPath = process.env.PATH
   // Ambient personal settings change the effective Codex policy: an inherited
   // CODEX_CONFIG makes spawnEnvironment defer to it (deliberate in production),
@@ -4672,10 +4738,21 @@ describe("Codex workspace-write sandbox network access", () => {
     await mkdir(join(root, "codex-home"))
     await mkdir(join(root, "workspace"))
     process.env.PATH = [bin, originalPath].filter(Boolean).join(delimiter)
-    gateway = createServer((req, res) => {
+    imageRequests = []
+    gateway = createServer(async (req, res) => {
       if (req.url?.endsWith("/models")) {
         res.setHeader("content-type", "application/json")
         res.end(JSON.stringify({ object: "list", data: [{ id: "gpt-5.4", object: "model", created: 0, owned_by: "openai" }] }))
+        return
+      }
+      if (req.url?.endsWith("/images/generations")) {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const { prompt } = JSON.parse(Buffer.concat(chunks).toString())
+        imageRequests.push(prompt)
+        res.writeHead(prompt === "timeout" ? 504 : 403, {
+          "x-moyai-image-error": prompt === "timeout" ? "timeout" : "no_model",
+        }).end("private gateway details")
         return
       }
       res.statusCode = 404
@@ -4708,7 +4785,7 @@ describe("Codex workspace-write sandbox network access", () => {
     })
   }
 
-  async function runCodexTurn(req: ReturnType<typeof codexRequest>) {
+  async function runCodexTurn(req: Parameters<AcpBridge["runTurn"]>[0]) {
     const bridge = new AcpBridge()
     const events: RunnerStreamEvent[] = []
     try {
@@ -4756,5 +4833,34 @@ describe("Codex workspace-write sandbox network access", () => {
     const manifest = JSON.parse(await readFile(join(adapterDir, "package.json"), "utf8")) as { version: string }
     assert.ok(dockerfile.includes(`@agentclientprotocol/codex-acp@${manifest.version}`),
       `Dockerfile must install the codex-acp version the regression test drives (${manifest.version})`)
+  })
+
+  it("records distinct safe image failures from concurrent calls through the Codex adapter", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const runner = Fastify()
+    const workspace = join(root, "workspace")
+    const serverUrl = gatewayBaseUrl.slice(0, -"/v1".length)
+    const images = registerImages(runner, workspace, serverUrl)
+    t.after(async () => { images.end(); await runner.close(); await provider.shutdown(); trace.disable() })
+    await runner.listen({ host: "localhost", port: 0 })
+
+    const req = { ...codexRequest("image-errors"), gatewayBaseUrl: serverUrl + "/api/internal/gateway/v1",
+      gatewayImageToken: randomUUID() }
+    const imagesEndpoint = images.begin(req, new AbortController().signal, () => {})
+    assert.ok(imagesEndpoint)
+    await runCodexTurn({ ...req, additionalServers: { images: imagesEndpoint } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.deepEqual(imageRequests.sort(), ["missing", "timeout"])
+    assert.deepEqual(spans.map(span => [
+      span.attributes["moyai.tool.call_id"], span.attributes["moyai.tool.error.type"], span.status,
+    ]), [
+      ["timeout", "image.timeout", { code: SpanStatusCode.ERROR, message: "image.timeout" }],
+      ["missing", "image.no_model", { code: SpanStatusCode.ERROR, message: "image.no_model" }],
+    ])
+    assert.doesNotMatch(JSON.stringify(spans.map(({ attributes, events, status }) => ({ attributes, events, status }))),
+      /private gateway details|Delivery is unknown|No image request was sent/)
   })
 })

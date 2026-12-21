@@ -438,6 +438,8 @@ describe("gateway-relay tracing", () => {
     const ref = relayLogin.open<{ revision: string }>("run", access.gatewayApiKey)
     assert.ok(ref)
     await gateway.modelPolicy(modelId, user.id, ref.revision)
+    // A setting saved after admission must not change later calls in this run.
+    await store.updateSession(session.id, { reasoningEffort: "max" })
     const invalidEffort = "not-an-effort"
     const cases = [
       { path: "messages", input: {}, output: { output_config: { effort: "medium" } }, effort: "medium", source: "policy_default" },
@@ -609,7 +611,10 @@ describe("gateway-relay tracing", () => {
     assert.ok(!spanJson.includes("sse-access"), "access token must not appear in telemetry")
   })
 
-  for (const prefetch of ["ready", "pending", "cold"] as const) it(`uses cached policy without waiting at relay when prefetch is ${prefetch}`, { timeout: 5000 }, async t => {
+  for (const [prefetch, pinned] of [
+    ["ready", false], ["pending", false], ["cold", false],
+    ["pending", true], ["cold", true], ["timeout", true],
+  ] as const) it(`relays with ${prefetch} metadata and ${pinned ? "pinned" : "default"} effort`, { timeout: 5000 }, async t => {
     const { store, orchestrator, close } = await createServer({ config })
     t.after(close)
     const login = new GatewayLogin(config, store)
@@ -624,19 +629,34 @@ describe("gateway-relay tracing", () => {
     let startMetadata!: () => void
     const started = new Promise<void>(done => { startMetadata = done })
     let metadataCalls = 0
+    let modelCalls = 0
     const timeout = AbortSignal.timeout
     const longDeadline = new AbortController()
-    t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 5_000 ? longDeadline.signal : timeout(ms))
+    const shortDeadline = new AbortController()
+    t.mock.method(AbortSignal, "timeout", (ms: number) =>
+      ms === 5_000 ? longDeadline.signal : ms === 1000 ? shortDeadline.signal : timeout(ms))
+    let onJoin!: () => void
+    const joined = new Promise<void>(done => { onJoin = done })
+    if (pinned && prefetch !== "cold") {
+      const setTimer = globalThis.setTimeout
+      t.mock.method(globalThis, "setTimeout", (...args: Parameters<typeof setTimer>) => {
+        if (args[1] === 1000) onJoin()
+        return setTimer(...args)
+      })
+    }
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/model/info`) {
         metadataCalls++
-        assert.equal(init?.signal, longDeadline.signal)
+        assert.equal(init?.signal, pinned && prefetch === "cold" ? shortDeadline.signal : longDeadline.signal)
         startMetadata()
         await pending
-        return Response.json({ data: [{ model_name: run.modelId, model_info: { max_output_tokens: 1024 } }] })
+        return Response.json({ data: [{ model_name: run.modelId, model_info: {
+          max_output_tokens: 1024, supports_adaptive_thinking: true,
+        } }] })
       }
       assert.equal(url, `${issuer}/v1/messages`)
+      modelCalls++
       return Response.json(JSON.parse(String(init?.body)))
     })
     const { url, flow } = await login.begin()
@@ -649,6 +669,7 @@ describe("gateway-relay tracing", () => {
       initiatorUserId: user.id, initiatorSource: "web", harnessId: session.harnessId, modelId: session.modelId,
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, traceId: null, error: null,
       startedAt: new Date().toISOString(), finishedAt: null,
+      reasoningEffort: pinned ? "max" : null,
     })
 
     const access = prefetch === "cold"
@@ -663,10 +684,19 @@ describe("gateway-relay tracing", () => {
       payload: { max_tokens: 4096 },
     })
     if (prefetch !== "ready") {
-      const first = await send()
-      assert.equal(first.statusCode, 200, first.body)
-      assert.equal(first.json().max_tokens, 4096)
+      const first = send()
+      if (pinned) {
+        await (prefetch === "cold" ? started : joined)
+        assert.equal(modelCalls, 0)
+        if (prefetch !== "timeout") releaseMetadata()
+      }
+      const response = await first
+      const hasPolicy = pinned && prefetch !== "timeout"
+      assert.equal(response.statusCode, 200, response.body)
+      assert.equal(response.json().max_tokens, hasPolicy ? 1024 : 4096)
+      assert.equal(response.json().output_config?.effort, hasPolicy ? "max" : undefined)
       await started
+      assert.equal(longDeadline.signal.aborted, false)
     }
     releaseMetadata()
     assert.equal((await gateway.modelPolicy(run.modelId, user.id, ref.revision))?.maxOutputTokens, 1024)
@@ -675,6 +705,7 @@ describe("gateway-relay tracing", () => {
     const res = await send()
     assert.equal(res.statusCode, 200, res.body)
     assert.equal(res.json().max_tokens, 1024)
+    assert.equal(res.json().output_config?.effort, pinned ? "max" : undefined)
     assert.equal(metadataCalls, 1)
     const spans = exporter.getFinishedSpans()
     const relay = spans.find(span => span.name === "moyai.gateway.model_request")
