@@ -216,6 +216,7 @@ export class SlackToolAccess {
   get fromSlack() { return this.grant.fromSlack }
   get nativeReply() { return this.grant.nativeReply === true }
   get wake() { return this.grant.wake === true }
+  get steered() { return this.grant.participant !== undefined }
   get requesterIds(): [string, ...string[]] { return [this.binding.senderId, ...this.participants] }
 
   async validate({ refreshAudience = false } = {}) {
@@ -353,6 +354,11 @@ export class SlackToolAccess {
     const author = sourceSchema.safeParse(latest?.source)
     if (!latest?.text || !author.success || author.data.linkId !== (this.grant.conversationLinkId ?? this.binding.linkId)
       || author.data.channel !== this.origin?.channel || !this.requesterIds.includes(author.data.senderId)) throw denied()
+    // An agent-authored opening message (start_thread) is not a person's
+    // request, so it selects no destination and cannot chain new threads.
+    if (author.data.agentAuthored) {
+      throw new WorkspaceError("The latest request was agent-authored. Wait for a person's message in this thread before posting.", 403)
+    }
     if (requestTs && requestTs !== author.data.ts) throw new WorkspaceError("A newer Slack request superseded this post.", 403)
     const mentions = [...latest.text.matchAll(/<#([CG][A-Z0-9]+)(?:\|[^<>|]*)?>/g)]
     const tagged = mentions.some(match => match[1] === channel)
@@ -422,6 +428,24 @@ export class SlackToolAccess {
     if (threadTs && await this.workspace.steering.asleep(this.binding.installation, channel, threadTs)) {
       throw new WorkspaceError("Replies are paused in this Slack thread.", 403)
     }
+  }
+
+  // Post a top-level message and start a Moyai session in its thread, owned by
+  // the requester. The bot's own post never dispatches a Slack event (the
+  // bot_author guard), so the session is started directly; the dispatch
+  // deduplicates on the posted message, so a replay cannot start a second one.
+  async startThread(requestId: string | number, channel: string, text: string, requestTs?: string) {
+    if (this.wake) throw originOnly()
+    if (!this.fromSlack || !this.nativeReply || this.steered) throw denied()
+    const { bot } = await this.clients()
+    const receipt = await this.once(requestId, { channel, text }, async () => {
+      const sent = await bot.chat.postMessage({ channel, text, unfurl_links: false, unfurl_media: false })
+      if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+      return { channel, ts: sent.ts }
+    }, () => this.checkPost(bot, channel, requestTs))
+    if (!receipt.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+    await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text)
+    return { channel: receipt.channel, ts: receipt.ts }
   }
 
   // Commit the attempt before crossing the network. If Slack accepts a post

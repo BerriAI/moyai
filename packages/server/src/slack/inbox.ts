@@ -23,6 +23,8 @@ export interface SlackRequest {
   direct: boolean
   isMention: boolean
   isChannelReply: boolean
+  /** The agent wrote this opening message via a tool; it grants no destination authority. */
+  agentAuthored?: boolean
   command?: SlackCommand
   message: WorkspaceContext["message"]
   telemetry?: SlackEventTelemetry

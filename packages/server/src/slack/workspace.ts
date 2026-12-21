@@ -1149,6 +1149,30 @@ export class SlackWorkspace {
     await this.inbox.receive(request, linkId, waitingForMention)
   }
 
+  /**
+   * Start a session in a thread the agent just posted, attributed to the
+   * requester. The bot's own post never produces a dispatched Slack event
+   * (bot_author), so the request is synthesized here; it carries the
+   * agent-authored marker, which grants no destination authority. The inbox
+   * admits it in the background with the same retry window as a mention.
+   */
+  async startAgentThread(binding: { installation: string; senderId: string }, channel: string, ts: string, text: string) {
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId || !settings.botUserId
+      || settings.installation !== binding.installation) throw new WorkspaceError("Slack access is no longer available for this turn.", 403)
+    const request: SlackRequest = {
+      installation: settings.installation, channel, ts, threadTs: ts, userId: binding.senderId,
+      direct: false, isMention: true, isChannelReply: false, agentAuthored: true,
+      telemetry: { subtype: "agent_thread", channel, ts },
+      message: {
+        id: `${channel}:${ts}`, text,
+        metadata: { team_id: settings.workspaceId, channel_type: "channel", channel, ts },
+      },
+    }
+    const linkId = await this.messages.profileId(settings.installation, binding.senderId)
+    await this.inbox.receive(request, linkId)
+  }
+
   private async dispatch(request: SlackRequest, settings: SlackSettings, admission?: Admission) {
     const { channel, ts, threadTs, userId, direct, isMention, isChannelReply, message } = request
     const event = slackRequestEvent(request)
@@ -1260,6 +1284,7 @@ export class SlackWorkspace {
         kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
         ...(threadTs && { threadTs }),
         ...(isChannelReply && { intent: "reply" }),
+        ...(request.agentAuthored && { agentAuthored: "true" }),
       },
       linkId: admission?.linkId,
       profileLinkRefresh,
