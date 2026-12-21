@@ -35,3 +35,19 @@ test("a harness default does not pick an unclassified or non-chat model from a c
     { harnessId: "codex", modelId: "org-router" })
   assert.equal(resolveSessionPreference(choice, defaults, enabled, nonChatModels), undefined)
 })
+
+test("Claude Code prefers a Claude chat model with a hyphenated version", () => {
+  const organization = { harnessId: "codex", modelId: "openai/gpt-5" }
+  for (const id of ["claude-3-5-sonnet", "bedrock/us.anthropic.claude-3-7-sonnet-20250219-v1:0"]) {
+    assert.deepEqual(resolveSessionPreference({ kind: "harness", id: "claude-code" }, organization, enabled,
+      [{ id: organization.modelId }, { id }]), { harnessId: "claude-code", modelId: id })
+  }
+})
+
+test("harnesses without a preferred model family retain the harness when an alternate chat model is available", () => {
+  const offered = [{ id: "openai/text-embedding-3-small" }, { id: "openai/gpt-5" }]
+  for (const harnessId of ["hermes", "opencode", "custom"]) {
+    assert.deepEqual(resolveSessionPreference({ kind: "harness", id: harnessId }, defaults, () => true, offered),
+      { harnessId, modelId: "openai/gpt-5" })
+  }
+})

@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { looksLikeAutoRouterModel } from "./catalog.js"
+import { looksLikeAutoRouterModel, preferredHarness } from "./catalog.js"
 import { profileHarnessPattern, profileModelPattern, profileNamePattern, type SessionProfiles } from "./profiles.js"
 
 export const SessionPreferenceSchema = z.discriminatedUnion("kind", [
@@ -10,12 +10,8 @@ export const SessionPreferenceSchema = z.discriminatedUnion("kind", [
 
 export type SessionPreference = z.infer<typeof SessionPreferenceSchema>
 
-const chatFamilies: ReadonlyMap<string, RegExp> = new Map([
-  ["claude-code", /(?:^|[/.])(?:claude(?:-[\d.]+)?-(?:haiku|sonnet|opus|fable)|(?:haiku|sonnet|opus|fable)-\d)(?:$|[-.:\d])/i],
-  ["codex", /(?:^|[/.])(?:gpt-[34](?:o|\.\d+)?|gpt-[5-9](?:\.\d+)?|o[1-9]|codex)(?:$|[-.:])/i],
-  ["antigravity", /(?:^|[/.])(?:gemini-\d+(?:\.\d+)?-(?:flash|pro)|antigravity-default)(?:$|[-.:])/i],
-])
-const nonChatVariant = /(?:^|[-_.])(?:audio|realtime|live|transcribe|tts|image|imagen|embedding|moderation|search|robotics)(?:$|[-_.:])/i
+const chatModelName = /(?:^|[/.])(?:claude-(?:\d[\d.-]*-)?(?:haiku|sonnet|opus|fable)|gpt-(?:3\.5|4o?|[5-9]\d*)|o[1-9]|codex|gemini-\d+(?:\.\d+)?-(?:flash|pro)|antigravity-default)(?:$|[-.:])/i
+const nonChatVariant = /(?:^|[/_.-])(?:audio|realtime|live|transcribe|tts|image|imagen|embeddings?|moderation|search|robotics)(?:$|[/_.:-])/i
 
 export function resolveSessionPreference(
   choice: SessionPreference | null | undefined,
@@ -35,10 +31,11 @@ export function resolveSessionPreference(
     case "harness": {
       if (!harnessAvailable(choice.id)) return undefined
       const isRouter = (model: typeof models[number]) => model.isAutoRouter || looksLikeAutoRouterModel(model.id)
-      const family = chatFamilies.get(choice.id)
-      const model = models.find(model => !isRouter(model) && family?.test(model.id) && !nonChatVariant.test(model.id))
-        ?? models.find(isRouter)
-      const modelId = model?.id ?? (!models.length || offered(defaults.modelId) ? defaults.modelId : undefined)
+      const chat = models.filter(model => !isRouter(model) && chatModelName.test(model.id) && !nonChatVariant.test(model.id))
+      const model = chat.find(model => preferredHarness(model.id) === choice.id) ?? models.find(isRouter)
+      const configured = (!models.length || offered(defaults.modelId)) && !nonChatVariant.test(defaults.modelId)
+        ? defaults.modelId : undefined
+      const modelId = model?.id ?? configured ?? chat[0]?.id
       return modelId ? { harnessId: choice.id, modelId } : undefined
     }
   }
