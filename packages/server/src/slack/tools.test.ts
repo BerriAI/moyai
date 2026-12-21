@@ -19,7 +19,7 @@ import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { registerHttpTelemetry } from "../telemetry.js"
-import { SecretBox, type SenderLogin } from "../workspace/messages.js"
+import { SecretBox, WorkspaceError, type SenderLogin } from "../workspace/messages.js"
 import { SlackTools } from "./access.js"
 import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -460,6 +460,7 @@ test("tool discovery preserves the live opening and final answer across recovery
   emit({ type: "message", text: "Looking now." })
   emit({ type: "tool_call", callId: "test", name: "test", input: {} })
   emit({ type: "message", text: "Running tests." })
+  emit({ type: "status", code: "long_wait", message: "Waiting for tests." })
   for (let i = 0; i < 100; i++) {
     if ((await store.listEvents(sessionId)).some(e => e.payload.text === "Running tests.")) break
     await delay(5)
@@ -473,6 +474,140 @@ test("tool discovery preserves the live opening and final answer across recovery
   await complete()
   await workspace.recover()
   assert.deepEqual(notices, ["Looking now.", "Done."])
+})
+
+test("a long wait posts a live status after a silent tool and private narration, without replacing the final answer", async t => {
+  const { store, controls, start, complete, workspace, notices } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const { runId, sessionId } = await start()
+  emit({ type: "tool_call", callId: "start", name: "Bash", input: {} })
+  emit({ type: "tool_result", callId: "start", output: "private results", isError: false })
+  emit({ type: "delta", text: "The task is running." })
+  emit({ type: "message", text: "The task is running." })
+  emit({ type: "tool_call", callId: "wait", name: "wait_for_task", input: {} })
+  const message = "I’m waiting for the background task to finish."
+  emit({ type: "status", code: "long_wait", message })
+  for (let i = 0; !notices.length && i < 100; i++) await delay(5)
+  assert.equal((await store.getRun(runId))?.status, "running")
+  assert.deepEqual(notices, [message])
+  await workspace.recover()
+  await workspace.recover()
+  assert.equal((await store.listEvents(sessionId, 0)).filter(event =>
+    event.runId === runId && event.kind === "conversation_changed" && event.payload.mirrored).length, 1)
+  emit({ type: "delta", text: "Done." })
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream.close()
+  await complete()
+  await workspace.recover()
+  assert.deepEqual(notices, [message, "Done."])
+})
+
+test("a rejected long-wait status retries once without marking the final reply unavailable", async t => {
+  const { store, controls, start, complete, workspace, notices } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const message = "Waiting for the background task."
+  const prepareReply = workspace.prepareReply.bind(workspace)
+  let attempts = 0
+  t.mock.method(workspace, "prepareReply", async (...args: Parameters<typeof workspace.prepareReply>) => {
+    const post = await prepareReply(...args)
+    return async (target: Parameters<typeof post>[0], text: string) => {
+      if (text === message) {
+        attempts++
+        if (attempts === 1) throw new WorkspaceError("Slack channel access is unavailable.", 403)
+        throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+      }
+      return post(target, text)
+    }
+  })
+  const { runId, sessionId } = await start()
+  emit({ type: "tool_call", callId: "wait", name: "wait_for_task", input: {} })
+  emit({ type: "status", code: "long_wait", message })
+  for (let i = 0; attempts < 2 && i < 100; i++) {
+    await workspace.recover()
+    await delay(5)
+  }
+  await workspace.recover()
+  assert.equal(attempts, 2)
+  assert.equal((await store.getRun(runId))?.status, "running")
+  emit({ type: "delta", text: "Done." })
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream.close()
+  await complete()
+  await workspace.recover()
+  assert.equal(attempts, 2)
+  assert.deepEqual(notices, ["Done."])
+  assert.deepEqual(controls.ephemeralAuthors, [])
+  assert.ok(!(await store.listEvents(sessionId)).some(event => event.kind === "status" &&
+    ["reply_refused", "reply_unavailable"].includes(String(event.payload.code))))
+})
+
+test("a failed wait status can retry after the reply cursor advances without a visible reply", async t => {
+  const { store, start, workspace, sessions, complete, controls } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Done." }]
+  const { sessionId, runId } = await start()
+  await workspace.close()
+  const message = "Waiting for the background task."
+  const attempts: string[] = []
+  const worker = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+    async (_token, _target, text) => {
+      attempts.push(text)
+      if (attempts.length === 1 || text === "Still running.") {
+        throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+      }
+      return "1800.100"
+    },
+  )
+  t.after(() => worker.close())
+  await store.appendEvent(sessionId, runId, "tool_call", { name: "wait_for_task" })
+  await store.appendEvent(sessionId, runId, "status", { code: "long_wait", message })
+  await store.appendEvent(sessionId, runId, "user_message", { text: "Still running?", steered: "accepted" })
+  await store.appendEvent(sessionId, runId, "assistant_segment", { text: "Still running." })
+  await worker.recover()
+  assert.deepEqual(attempts, [message, "Still running."])
+  await worker.recover()
+  await worker.recover()
+  assert.deepEqual(attempts, [message, "Still running.", message])
+  await complete()
+})
+
+test("a rate-limited long-wait status waits for Slack's retry delay", async t => {
+  const { store, start, workspace, sessions, complete, controls } = await fixture(t)
+  controls.stream = [{ type: "complete", text: "Done." }]
+  const { sessionId, runId } = await start()
+  await workspace.close()
+  const message = "Waiting for the background task."
+  const attempts: string[] = [], posts: string[] = [], privateNotices: string[] = []
+  const worker = new SlackWorkspace(store, config, sessions, undefined, undefined, undefined, undefined,
+    async (_token, _target, text) => {
+      attempts.push(text)
+      if (attempts.length === 1) throw new WebAPIRateLimitedError(10)
+      posts.push(text)
+      return "1800.100"
+    },
+    async (_token, _target, text) => { privateNotices.push(text) },
+  )
+  t.after(() => worker.close())
+  await store.appendEvent(sessionId, runId, "tool_call", { name: "wait_for_task" })
+  await store.appendEvent(sessionId, runId, "status", { code: "long_wait", message })
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  await worker.recover()
+  t.mock.timers.tick(9_999)
+  await worker.recover()
+  assert.deepEqual(attempts, [message])
+  t.mock.timers.tick(1)
+  await worker.recover()
+  assert.deepEqual(attempts, [message, message])
+  assert.deepEqual(posts, [message])
+  await complete()
+  await worker.recover()
+  assert.deepEqual(posts, [message, "Done."])
+  assert.deepEqual(privateNotices, [])
 })
 
 test("a live correction gets its own reply, skipping narration already in flight", async t => {
