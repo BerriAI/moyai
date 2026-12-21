@@ -36,7 +36,10 @@ import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSettingsRoutes } from "./routes/settings.js"
 import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
+import { registerAppSettingsRoutes } from "./routes/app-settings.js"
 import { RuntimeSettings } from "./runtime/runtime-settings.js"
+import { HindsightSettings } from "./runtime/hindsight-settings.js"
+import { GatewayAppOptions } from "./gateway/app-options.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
 import { ProfileStore } from "./profiles.js"
 import { registerProfileRoutes } from "./routes/profiles.js"
@@ -109,14 +112,16 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }) : undefined
   const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
   if (store instanceof PostgresStore) store.attachments.bucket = createUploadBucket(config)
-  const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store) : undefined
+  const gatewayOptions = new GatewayAppOptions(config, store)
+  const hindsightSettings = new HindsightSettings(config, store)
+  const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store, gatewayOptions) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
   let sessionLogin: SessionLogin | undefined
   let gatewayLogin: AccountLogin | undefined
   let slackLogin: AccountLogin | undefined
   if (config.authMode === "litellm") {
-    const login = new GatewayLogin(config, store)
+    const login = new GatewayLogin(config, store, gatewayOptions)
     sessionLogin = gatewayLogin = slackLogin = new AccountLogin(config, store, {
       startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
     })
@@ -133,6 +138,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const runtimeSettings = new RuntimeSettings(config, store)
   await runtimeSettings.load().catch(err => {
     console.warn("Failed to load runtime settings at startup; using defaults:", err instanceof Error ? err.message : String(err))
+  })
+  await gatewayOptions.load().catch(err => {
+    console.warn("Failed to load gateway options at startup; using defaults:", err instanceof Error ? err.message : String(err))
   })
   await gatewaySettings?.seed()
   const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
@@ -152,7 +160,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings)
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
-  const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
+  const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
   let tools: SlackTools | undefined
@@ -162,6 +170,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     workloadIdentity,
     sandboxRegistry,
     runtimeSettings,
+    hindsightSettings,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
@@ -294,6 +303,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
+  registerAppSettingsRoutes(app, config, gatewayOptions, hindsightSettings)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
   registerCredentialRoutes(app, config, orchestrator.credentials)
@@ -301,7 +311,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerPublications(app, config, store, orchestrator)
   registerPreviewLink(app, config, store)
   const previews = await createPreviewServer(config, store, orchestrator)
-  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
+  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions))
   registerAnalyticsRoutes(app, config, analytics)
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)

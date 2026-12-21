@@ -55,6 +55,7 @@ import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, 
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
+import type { HindsightSettings } from "./hindsight-settings.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -381,6 +382,7 @@ export class SessionOrchestrator {
     private readonly workloadIdentity?: WorkloadIdentity,
     sandboxRegistry?: SandboxRegistry,
     private readonly runtimeSettings?: RuntimeSettings,
+    private readonly hindsightSettings?: HindsightSettings,
   ) {
     this.sandboxRegistry = sandboxRegistry ?? new SandboxRegistry(store)
     this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
@@ -2108,7 +2110,11 @@ export class SessionOrchestrator {
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
-    const hindsight = userId === session.userId && policy?.hasMemory ? this.config.hindsightMcp?.[userId]?.[policy.bot.id] : undefined
+    const hindsight = userId === session.userId && policy?.hasMemory
+      ? (this.hindsightSettings
+          ? await this.hindsightSettings.lookup(userId, policy.bot.id)
+          : this.config.hindsightMcp?.[userId]?.[policy.bot.id])
+      : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.hasMemory ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
