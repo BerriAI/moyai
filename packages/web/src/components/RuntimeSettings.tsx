@@ -237,7 +237,7 @@ function RuntimeSettingsForm({ settings, saved, onEdit, onChange }: {
                   onChange={e => updateBlueprint(bp.id, { cpu: e.target.value })} />
               </Field>
               <Field label="CPU request (optional, e.g. 500m)">
-                <input className="management-input" value={draft.cpuRequest} placeholder="Same as CPU limit"
+                <input className="management-input" value={draft.cpuRequest} placeholder="Default (leave blank to inherit)"
                   onChange={e => updateBlueprint(bp.id, { cpuRequest: e.target.value })} />
               </Field>
               <Field label="Memory limit (e.g. 4Gi)">
