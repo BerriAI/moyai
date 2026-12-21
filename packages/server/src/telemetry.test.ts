@@ -515,12 +515,12 @@ describe("@moyai/server end-to-end OTel traces", () => {
     let status = 503
     app.post(url, (request, reply) => manageGateway(request.body, async path =>
       path === "/user/info?admin_mcp=true"
-        ? Response.json({ user_info: { user_role: "internal_user", user_id: "alice" } })
+        ? Response.json({ user_info: { user_role: "proxy_admin", user_id: "alice" } })
         : Response.json({ detail: status === 503 ? "Security scanning is not configured" : "Reload the latest revision" }, { status }),
     reply, async () => true, { enabled: true, team: false, personalKey: false, tools: async () => [] }))
     const scan = () => app.inject({
       method: "POST", url,
-      payload: { group: "skills", operation: { action: "scan_archive", archive: { markdown: "# Sample" } } },
+      payload: { group: "skills", operation: { action: "scan_submission", submission_id: "pending" } },
     })
     assert.equal((await scan()).statusCode, 503)
     status = 409

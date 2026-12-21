@@ -64,7 +64,8 @@ TEMPORAL_VALUES_FILES=()
 # OpenSandbox
 OPENSANDBOX_NAMESPACE="${OPENSANDBOX_NAMESPACE:-opensandbox-system}"
 SANDBOX_NAMESPACE="${SANDBOX_NAMESPACE:-opensandbox}"
-OPENSANDBOX_VERSION="${OPENSANDBOX_VERSION:-1.3.1}"
+# OpenSandbox 1.3.1 (tag release-1.3.1), pinned to its commit so the chart cannot change.
+OPENSANDBOX_COMMIT="${OPENSANDBOX_COMMIT:-0ffc3cf1b75b88027dd208582366944e7bb0dd2d}"
 OPENSANDBOX_DOMAIN="${OPENSANDBOX_DOMAIN:-}"
 OPENSANDBOX_PROTOCOL="${OPENSANDBOX_PROTOCOL:-http}"
 OPENSANDBOX_VALUES_FILES=()
@@ -165,7 +166,8 @@ OpenSandbox:
   --opensandbox-namespace NS Controller and server namespace.
                              Default: opensandbox-system
   --sandbox-namespace NS     Namespace sandbox Pods run in. Default: opensandbox
-  --opensandbox-version V    Default: $OPENSANDBOX_VERSION
+  --opensandbox-commit SHA   OpenSandbox source commit to install the chart from.
+                             Default: $OPENSANDBOX_COMMIT (1.3.1)
   --opensandbox-values FILE  Extra OpenSandbox values file. Repeatable.
   --opensandbox-domain H:PORT
                              Use an OpenSandbox server you already run. Implies
@@ -306,7 +308,7 @@ while [ $# -gt 0 ]; do
     --temporal-address) TEMPORAL_ADDRESS="$val"; SKIP="${SKIP:+$SKIP,}temporal" ;;
     --opensandbox-namespace) OPENSANDBOX_NAMESPACE="$val" ;;
     --sandbox-namespace) SANDBOX_NAMESPACE="$val" ;;
-    --opensandbox-version) OPENSANDBOX_VERSION="$val" ;;
+    --opensandbox-commit) OPENSANDBOX_COMMIT="$val" ;;
     --opensandbox-values) OPENSANDBOX_VALUES_FILES+=("$val") ;;
     --opensandbox-domain) OPENSANDBOX_DOMAIN="$val"; SKIP="${SKIP:+$SKIP,}opensandbox" ;;
     --opensandbox-protocol) OPENSANDBOX_PROTOCOL="$val" ;;
@@ -442,7 +444,7 @@ elif has moyai; then
   info "temporal:     existing, $TEMPORAL_ADDRESS"
 fi
 if has opensandbox; then
-  info "opensandbox:  namespace $OPENSANDBOX_NAMESPACE, sandboxes in $SANDBOX_NAMESPACE, version $OPENSANDBOX_VERSION"
+  info "opensandbox:  namespace $OPENSANDBOX_NAMESPACE, sandboxes in $SANDBOX_NAMESPACE, commit $OPENSANDBOX_COMMIT"
 elif has moyai; then
   info "opensandbox:  existing, $OPENSANDBOX_PROTOCOL://$OPENSANDBOX_DOMAIN"
 fi
@@ -616,11 +618,11 @@ install_opensandbox() {
   # OpenSandbox publishes its chart in the source tree, not in a chart repository.
   local src="$TMP_DIR/opensandbox"
   mkdir -p "$src"
-  info "downloading OpenSandbox $OPENSANDBOX_VERSION"
-  curl -fsSL "https://github.com/alibaba/OpenSandbox/archive/refs/tags/release-$OPENSANDBOX_VERSION.tar.gz" |
+  info "downloading OpenSandbox $OPENSANDBOX_COMMIT"
+  curl -fsSL "https://github.com/opensandbox-group/OpenSandbox/archive/$OPENSANDBOX_COMMIT.tar.gz" |
     tar -xz -C "$src" --strip-components 1
   local charts="$src/manifests/charts"
-  [ -d "$charts/opensandbox" ] || die "OpenSandbox $OPENSANDBOX_VERSION has no chart at manifests/charts/opensandbox"
+  [ -d "$charts/opensandbox" ] || die "OpenSandbox $OPENSANDBOX_COMMIT has no chart at manifests/charts/opensandbox"
   helm dependency build "$charts/opensandbox" >/dev/null
 
   cat >"$TMP_DIR/opensandbox-values.yaml" <<EOF
@@ -650,7 +652,7 @@ EOF
       on && /^[^[:space:]#]/ { on = 0 }
       on { sub(/^  /, ""); print }' >"$toml"
     grep -q '^namespace = "opensandbox"$' "$toml" ||
-      die "could not find the sandbox namespace in the OpenSandbox $OPENSANDBOX_VERSION server config; set it with --opensandbox-values"
+      die "could not find the sandbox namespace in the OpenSandbox $OPENSANDBOX_COMMIT server config; set it with --opensandbox-values"
     {
       printf '  configToml: |\n'
       sed -e "s/^namespace = \"opensandbox\"\$/namespace = \"$SANDBOX_NAMESPACE\"/" -e 's/^/    /' "$toml"

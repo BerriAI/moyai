@@ -1,4 +1,4 @@
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
 const imageLocalReasons = [
@@ -49,6 +49,12 @@ for (const [action, reasons] of Object.entries(githubActionFailures)) {
   const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
   toolClasses.set("mcp__moyai__github_" + action, classes)
   toolClasses.set("moyai: github_" + action, classes)
+}
+
+const slackClasses = new Set<string>(slackToolErrorClasses)
+for (const name of Object.values(slackToolNames)) {
+  toolClasses.set("mcp__slack__" + name, slackClasses)
+  toolClasses.set("slack: " + name, slackClasses)
 }
 
 const maxClassLength = Math.max(...[artifactClasses, ...toolClasses.values()].flatMap(classes => [...classes].map(value => value.length)))

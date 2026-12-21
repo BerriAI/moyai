@@ -493,6 +493,36 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(polls, 1)
   })
 
+  it("does not start a new commit poll when the deadline timer wakes early", async t => {
+    let markFirstPoll!: () => void
+    const firstPoll = new Promise<void>(resolve => { markFirstPoll = resolve })
+    let polls = 0
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/check-runs") && ++polls === 1) {
+        markFirstPoll()
+        return json({ check_runs: [{ status: "in_progress" }] })
+      }
+    })
+    t.after(() => app.close())
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const startedAt = Date.now()
+    const now = t.mock.method(Date, "now", () => startedAt)
+    const result = callMcpTool(app, run.id, mcpToken, "github_commit_checks", {
+      repository: "Example/repo-1", ref: "main", wait: "all", timeoutSeconds: 1,
+    })
+    await firstPoll
+    await new Promise<void>(resolve => setImmediate(resolve))
+    now.mock.mockImplementation(() => startedAt + 999)
+    t.mock.timers.tick(1000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    now.mock.mockImplementation(() => startedAt + 1000)
+    t.mock.timers.tick(1)
+    const snapshot = await result
+    assert.equal(snapshot.pending, true)
+    assert.equal(snapshot.timedOut, true)
+    assert.equal(polls, 1)
+  })
+
   it("returns the last pending PR snapshot when a subsequent poll stalls", async t => {
     let polls = 0
     const { app, run, mcpToken } = await createLiveFixture((path, _body, init) => {
