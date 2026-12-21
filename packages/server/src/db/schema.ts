@@ -105,6 +105,8 @@ export const approvalsTable = pgTable("approvals", {
   status: text("status").notNull().default("pending"),
   decidedBy: text("decided_by"),
   decidedAt: timestamp("decided_at", { withTimezone: true }),
+  // The decider chose Always allow; durable delivery forwards it to the runner.
+  always: boolean("always").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
@@ -320,6 +322,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_restart_notice TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS permission_mode TEXT NOT NULL DEFAULT 'yolo'`,
+`ALTER TABLE approvals ADD COLUMN IF NOT EXISTS always BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
 `CREATE INDEX IF NOT EXISTS sessions_bot_tasks ON sessions(bot_id) WHERE task_key IS NOT NULL`,

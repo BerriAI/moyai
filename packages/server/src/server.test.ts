@@ -3647,6 +3647,23 @@ describe("stale approval expiry", () => {
     assert.match(decide.json().error, /no longer active/, "error message should mention approval is no longer active")
   })
 
+  it("keeps a session's ask mode when switching harness", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    const patched = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "ask" } })
+    assert.equal(patched.statusCode, 200, patched.body)
+    const switched = await server.app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/switch-harness`, payload: { harnessId: "codex" },
+    })
+    assert.equal(switched.statusCode, 201, switched.body)
+    const linked = await server.store.getSession(switched.json().session.id)
+    assert.equal(linked?.harnessId, "codex")
+    assert.equal(linked?.permissionMode, "ask")
+  })
+
   it("defaults turns to yolo, switches an asking session with Always allow, and honors the governance toggle", async t => {
     let approvalId = "ap-always"
     const turns: Array<{ permissionMode?: string }> = []
@@ -3701,6 +3718,7 @@ describe("stale approval expiry", () => {
     const decided = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
     assert.equal(decided.statusCode, 200, decided.body)
     assert.equal(decisions.at(-1)?.always, true)
+    assert.equal((await server.store.getApproval(approvalId))?.always, true, "the decider's Always allow is stored for durable delivery")
     assert.equal((await server.store.getSession(session.id))?.permissionMode, "yolo")
     await settle(asking)
 
@@ -3718,6 +3736,7 @@ describe("stale approval expiry", () => {
     const once = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true } })
     assert.equal(once.statusCode, 200, once.body)
     assert.equal(decisions.at(-1)?.always, false)
+    assert.equal((await server.store.getApproval(approvalId))?.always, false, "Allow once never records Always allow")
     await settle(governed)
   })
 

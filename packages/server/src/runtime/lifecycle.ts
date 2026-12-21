@@ -89,6 +89,7 @@ interface NewSession extends HarnessSubject {
   linkedFromSessionId?: string | null
   botId?: string | null
   isBotChat?: boolean
+  permissionMode?: Session["permissionMode"]
   conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
 }
 
@@ -917,6 +918,7 @@ export class SessionOrchestrator {
       blueprintId: blueprint.id,
       modelId: params.modelId,
       runtimeProfile: blueprint.runtimeProfile,
+      ...(params.permissionMode && { permissionMode: params.permissionMode }),
       status: "idle",
       nativeSessionId: null,
       sandboxId: null,
@@ -2787,7 +2789,7 @@ export class SessionOrchestrator {
         if (this.durable) {
           return this.durable.withSession(session.id, async tx => {
             const updated = await tx.changeApproval(approval, session, {
-              status: approved ? "approved" : "denied", decidedBy: userId, decidedAt: new Date().toISOString(),
+              status: approved ? "approved" : "denied", decidedBy: userId, decidedAt: new Date().toISOString(), always,
             })
             if (!updated) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
             if (always) await tx.updateSession(session.id, { permissionMode: "yolo" })
@@ -2812,6 +2814,7 @@ export class SessionOrchestrator {
           status: approved ? "approved" : "denied",
           decidedBy: userId,
           decidedAt: new Date().toISOString(),
+          always,
         })
         if (!updated) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
         let decisionStatus: number | undefined
@@ -2828,7 +2831,7 @@ export class SessionOrchestrator {
           if (decisionStatus === 404) {
             await this.expireRunnerApproval(this.store, session, approval.runId, approvalId)
           } else {
-            await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null })
+            await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null, always: false })
           }
           throw error
         }
@@ -2905,8 +2908,8 @@ export class SessionOrchestrator {
           const approval = await this.store.getApproval(command.id)
           if (!approval || approval.runId !== run.id || approval.status === "pending" || approval.status === "expired") return
           const approved = approval.status === "approved"
-          // decideApproval commits the session's switch to yolo with this command.
-          const always = approved && session.permissionMode === "yolo" && await readYoloAllowed(this.store)
+          // Forward only the decider's own Always allow choice, never one inferred from the session's mode.
+          const always = approved && approval.always === true && await readYoloAllowed(this.store)
           const res = await fetch(`${endpoint}/approvals/${encodeURIComponent(approval.id)}/decide`, {
             ...options,
             headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
@@ -3204,6 +3207,7 @@ export class SessionOrchestrator {
       title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
       folderId: source.folderId,
       linkedFromSessionId: source.id,
+      permissionMode: source.permissionMode,
     })
 
     const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId

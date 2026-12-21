@@ -157,6 +157,7 @@ export const ApprovalSchema = z.object({
   status: ApprovalStatusSchema.default("pending"),
   decidedBy: z.string().nullable().default(null),
   decidedAt: z.string().nullable().default(null),
+  always: z.boolean().optional(),
   createdAt: z.string(),
 })
 export type Approval = z.infer<typeof ApprovalSchema>
