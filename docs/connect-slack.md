@@ -8,11 +8,20 @@ Install the Moyai bot in your Slack workspace. You need a Moyai admin who can in
 4. Invite the bot to a channel and @mention it with a task. Follow the account-link prompt if needed, then check the thread for a reply. Prompts like `/review` resume automatically. Send Slack controls like `!model` again after linking.
 5. In that thread, send `@Moyai !model` and type a provider or model name in the menu. Choose a result and tap **Save** to use it on the next turn. Use `@Moyai !harness` to search harnesses. To try profile search, save your current settings with `@Moyai !profile save fast`, then send `@Moyai !profile` and search for `fast`. If menus stay empty, check **Options Load URL**. If **Save** fails, check **Request URL**.
 
+## Install an individual bot
+
+1. Open a bot you own and go to **Settings → Slack**. Link your Slack profile and choose **Authorize**. You can reuse that authorization for your other bots in this workspace.
+2. Choose **Add to Slack**. For an older mention-only install, choose **Update app** to enable DMs, thread replies and channel selection on the existing app.
+3. Use **Select channels** to approve and join public channels in this workspace. Use `/invite` in Slack for private channels. **Allowed channels** controls future joins.
+4. Choose the Slack members who can use this bot. Each person links their own Moyai account. This grants access in Slack only. Set **Who can message** to **Only me** to pause sharing.
+
+An authorized member can DM the bot or @mention it in a channel. Replies in the same channel thread continue that member’s conversation. Other channel members can see answers posted in the thread.
+
 ## Managed bots
 
 Moyai sets managed apps' Events API URL to `https://<moyai-host>/hooks/slack/events?bot=<botId>`. The managed app uses its own signing secret. Keep this endpoint and the signed PNG route under `/hooks/slack/events/avatar/` reachable without interactive sign-in.
 
-For an existing workspace app, update its manifest with the permissions below before reauthorizing. Moyai checks existing managed apps when their owner opens the bot's Slack settings and migrates them using the owner's manager grant. If Moyai shows **Reauthorize in Slack**, follow the prompt using the linked Slack account. A workspace admin may need to approve the permissions; after approval, return to Moyai and retry if needed. Slack messages posted by a managed bot use its Moyai avatar automatically via `chat:write.customize`.
+For an existing workspace app, update its manifest with the permissions below before reauthorizing. Moyai checks the delivery URL for older managed apps when their owner opens the bot's Slack settings and migrates it using the owner's manager grant. If Moyai shows **Authorize**, follow the prompt using the linked Slack account. A workspace admin may need to approve the permissions. While waiting, you can still remove members or choose **Only me**. After approval, retry **Update app**. Slack messages posted by a managed bot use its Moyai avatar automatically via `chat:write.customize`.
 
 ## Permissions and events
 
@@ -45,6 +54,10 @@ Moyai uses the workspace app's user OAuth grant for these app configuration oper
 - `channels:read` — Verify public channel membership.
 - `groups:read` — Verify private channel membership.
 - `chat:write.customize` — Use the Moyai bot's name and avatar on its Slack replies.
+- `im:history` — Receive direct messages to the managed bot.
+- `channels:history` — Receive replies in public channels the bot has joined.
+- `groups:history` — Receive replies in private channels the bot has joined.
+- `channels:join` — Join public channels the owner allows.
 
 ### Workspace bot events
 
@@ -56,3 +69,6 @@ Moyai uses the workspace app's user OAuth grant for these app configuration oper
 ### Managed bot events
 
 - `app_mention` — Route a mention to the corresponding Moyai bot.
+- `message.im` — Handle direct messages to this bot.
+- `message.channels` — Continue a sender’s public channel thread.
+- `message.groups` — Continue a sender’s private channel thread.
