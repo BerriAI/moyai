@@ -1184,13 +1184,19 @@ export class SlackWorkspace {
   async saveAgentThreadIntent(binding: { installation: string; senderId: string }, deliveryKey: string, payload: { kind: string; channel: string; text: string }) {
     const key = `slack:agent-thread:${binding.installation}:${digestOf(deliveryKey)}`
     const digest = digestOf(payload)
+    let held = false
     await this.store.updateGatewayGrant(key, async raw => {
-      // A reused request ID must not displace an interrupted thread's intent;
-      // the delivery layer rejects the reuse before anything is posted.
-      const held = this.box.open<{ digest: string }>(key, raw)
-      if (held && held.digest !== digest) return raw
+      // A reused request ID must not displace an interrupted thread's intent.
+      const existing = this.box.open<{ digest: string }>(key, raw)
+      if (existing && existing.digest !== digest) {
+        held = true
+        return raw
+      }
       return this.box.seal(key, { binding, deliveryKey, digest, text: payload.text, until: Date.now() + agentThreadIntentMs })
     })
+    // Refuse before anything is posted: a post here could strand its thread,
+    // since recovery only settles the receipt matching the stored intent.
+    if (held) throw new WorkspaceError("A Slack request ID was reused for another action.")
     return key
   }
 

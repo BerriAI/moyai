@@ -1981,6 +1981,10 @@ test("recovery settles a posted thread whose session start was interrupted", asy
   assert.ok((await call(1, "start_thread", { channel: "C5", text: "Rollout kickoff" })).isError)
   assert.equal(sends.length, 1)
   assert.equal(turns.length, 1)
+  // Reusing the interrupted request ID with another payload posts nothing and
+  // leaves the pending intent intact.
+  assert.ok((await call(1, "start_thread", { channel: "C5", text: "Different" })).isError)
+  assert.equal(sends.length, 1)
   failing.mock.restore()
   await workspace.recover()
   for (let i = 0; i < 100 && turns.length < 2; i++) await delay(2)
