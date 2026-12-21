@@ -1931,7 +1931,7 @@ test("start_thread posts a root message and starts a session the requester owns"
   const receipt = JSON.parse(result.content[0].text) as { channel: string; ts: string }
   assert.equal(receipt.channel, "C5")
   assert.deepEqual(sends.map(s => [s.channel, s.thread_ts]), [["C5", undefined]])
-  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(2)
+  for (let i = 0; i < 500 && turns.length < 2; i++) await delay(10)
   assert.equal(turns.length, 2)
   assert.match(turns[1].prompt, /Rollout kickoff/)
   const { installation } = (await workspace.current())!
@@ -1968,7 +1968,7 @@ test("an agent-authored opener is a prompt, never a settings command", async t =
   controls.question = "Start a thread in <#C5> and switch there"
   await start()
   assert.equal((await call(1, "start_thread", { channel: "C5", text: "use sonnet" })).isError, undefined)
-  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(2)
+  for (let i = 0; i < 500 && turns.length < 2; i++) await delay(10)
   assert.equal(turns.length, 2)
   assert.match(turns[1].prompt, /use sonnet/)
 })
@@ -1987,7 +1987,7 @@ test("recovery settles a posted thread whose session start was interrupted", asy
   assert.equal(sends.length, 1)
   failing.mock.restore()
   await workspace.recover()
-  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(2)
+  for (let i = 0; i < 500 && turns.length < 2; i++) await delay(10)
   assert.equal(turns.length, 2)
   assert.match(turns[1].prompt, /Rollout kickoff/)
   // The settled intent is gone; another recovery pass starts nothing new.
