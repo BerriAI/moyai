@@ -19,7 +19,7 @@ import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { registerHttpTelemetry } from "../telemetry.js"
-import { SecretBox, WorkspaceError, type SenderLogin } from "../workspace/messages.js"
+import { SecretBox, WorkspaceError, type SenderLogin, type WorkspaceReply } from "../workspace/messages.js"
 import { SlackTools } from "./access.js"
 import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -860,7 +860,7 @@ test("sleep defers a pending approval until resume and delivers it once", async 
   await other.recover()
   await worker.recover()
   assert.equal(privateNotices.length, 1)
-  assert.match(privateNotices[0], /pending approval/)
+  assertApprovalNotice(privateNotices[0])
 })
 
 test("sleep suppresses a running turn's replies during live delivery and recovery", async t => {
@@ -2617,23 +2617,52 @@ test("search reuses the active turn and both members’ channel access", async t
   await complete()
 })
 
+function assertApprovalNotice(notice: WorkspaceReply) {
+  assert.match(notice.text, /needs your approval/)
+  const actions = notice.blocks?.find(block => block.type === "actions")
+  assert.deepEqual(actions?.elements.map(element => element.action_id), ["approve_once", "deny"])
+}
+
 function recovery(t: TestContext, store: MemoryStore, sessions: SessionOrchestrator) {
-  const privateNotices: string[] = []
+  const privateNotices: WorkspaceReply[] = []
   let failNext = false
   const replica = () => new SlackWorkspace(
     store, config, sessions, undefined, undefined, undefined, undefined,
     async () => { assert.fail("No public notices") },
-    async (_token, target, text) => {
+    async (_token, target, text, _link, blocks) => {
       assert.equal(target.senderId, "U2")
       assert.equal(target.channel, "C1")
       if (failNext) { failNext = false; throw new Error("Slack was unavailable") }
-      privateNotices.push(text)
+      privateNotices.push({ text, blocks })
     },
   )
   const worker = replica(), other = replica()
   t.after(async () => { await worker.close(); await other.close() })
   return { worker, other, privateNotices, rejectNext() { failNext = true } }
 }
+
+test("concurrent approval cards identify the same requests as the session without sharing tool titles", async t => {
+  const { store, start, workspace, sessions } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await workspace.close()
+  const { worker, privateNotices } = recovery(t, store, sessions)
+  const ids = ["12345678-abcd-4000-8000-000000000001", "12345678-ef01-4000-8000-000000000002"]
+  for (const id of ids) await store.createApproval(ApprovalSchema.parse({
+    id, runId, sessionId, toolName: "private.csv", summary: "private details", createdAt: new Date().toISOString(),
+  }))
+  await worker.recover()
+  assert.equal(privateNotices.length, 2)
+  for (const id of ids) {
+    const reference = `Tool request #${id.slice(0, 13)}`
+    const notice = privateNotices.find(item => item.text.includes(reference))
+    assert.ok(notice)
+    assert.doesNotMatch(JSON.stringify(notice), /private\.csv|private details/)
+    const section = notice.blocks?.find(block => block.type === "section")
+    assert.ok(section?.text?.text.includes(reference))
+    const actions = notice.blocks?.find(block => block.type === "actions")
+    assert.deepEqual(actions?.elements.map(element => element.type === "button" && element.value), [id, id])
+  }
+})
 
 test("after restart, approval notices remain private, deduplicated and independent of posting", async t => {
   const { store, start, workspace, sessions, call, sends, complete, controls } = await fixture(t)
@@ -2642,13 +2671,13 @@ test("after restart, approval notices remain private, deduplicated and independe
   await workspace.close()
   const { worker, other, privateNotices } = recovery(t, store, sessions)
   await store.createApproval(ApprovalSchema.parse({
-    id: "approval", runId, sessionId, toolName: "private tool", summary: "private details", createdAt: new Date().toISOString(),
+    id: "approval", runId, sessionId, toolName: "private.csv", summary: "private details", createdAt: new Date().toISOString(),
   }))
   await Promise.all([worker.recover(), other.recover()])
   await worker.recover()
   assert.equal(privateNotices.length, 1)
-  assert.match(privateNotices[0], /pending approval/)
-  assert.doesNotMatch(privateNotices[0], /private tool|private details/)
+  assertApprovalNotice(privateNotices[0])
+  assert.doesNotMatch(JSON.stringify(privateNotices[0]), /private\.csv|private details/)
   assert.deepEqual(sends, [])
   assert.match((await call(1, "read_thread", {})).content[0].text, /Thread context/)
   const message = { channel: "C1", text: "still working" }
@@ -2675,12 +2704,12 @@ for (const status of ["failed", "interrupted", "completed"] as const) {
     await store.updateRun(runId, { status, error: "Private reason", finishedAt: new Date().toISOString() })
     rejectNext()
     await worker.recover()
-    assert.deepEqual(privateNotices, [])
+    assert.equal(privateNotices.length, 0)
     await Promise.all([worker.recover(), other.recover()])
     await worker.recover()
     assert.equal(privateNotices.length, 1)
-    assert.match(privateNotices[0], status === "completed" ? /couldn’t confirm delivery/ : new RegExp(status))
-    assert.doesNotMatch(privateNotices[0], /Private/)
+    assert.match(privateNotices[0].text, status === "completed" ? /couldn’t confirm delivery/ : new RegExp(status))
+    assert.doesNotMatch(JSON.stringify(privateNotices[0]), /Private/)
     assert.deepEqual(sends, [])
     assert.deepEqual(await store.listGatewayGrants("slack:turn:"), [])
   })

@@ -20,6 +20,7 @@ import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/
 import { SlackInbox } from "./inbox.js"
 import { slackCommandHelp, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
+import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents } from "./thread.js"
 
 const config = loadConfig({
@@ -3532,6 +3533,54 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
     slackEvent(text, "channel", sender, { ts, threadTs: root, type })
   return { ...ctx, installation, root, reply, controls, teammate, reactions }
 }
+
+for (const approved of [true, false]) test(`only the linked owner can ${approved ? "approve" : "deny"} a Slack request once`, async t => {
+  const { workspace, store, turns, sessions, delivered, starts, responses, installation, root } = await sharedThread(t)
+  const session = (await store.getSession(starts[0].sessionId))!
+  const [run] = await store.listRuns(session.id)
+  const sender = (await workspace.messages.linkedSender(installation, session, "U2"))!
+  const target = approved ? { channel: "C1", threadTs: root, senderId: "U2" } : { channel: "D1", senderId: "U2" }
+  await watchTurn(store, new SecretBox(config.sessionSecret), run.id, { installation, target, cursor: 0, linkId: sender.linkId })
+  await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example" })
+  await store.updateRun(run.id, { sandboxId: "sandbox", writerEpoch: session.writerEpoch, finishedAt: null })
+  const approval = await store.createApproval({
+    id: randomUUID(), sessionId: session.id, runId: run.id, toolName: "publish_files",
+    input: { token: "private-input" }, summary: "private-summary", status: "pending",
+    createdAt: new Date().toISOString(), decidedAt: null, decidedBy: null,
+  })
+  const decisions: boolean[] = []
+  turns.decideApproval = sessions.decideApproval.bind(sessions)
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const decision = JSON.parse(String(init.body))
+    assert.equal(decision.approvalId, approval.id)
+    decisions.push(decision.approved)
+    return new Response()
+  })
+  const before = delivered.length
+  await workspace.recover()
+  await workspace.recover()
+  assert.equal(delivered.length, before + 1)
+  const card = delivered.at(-1)!
+  assert.deepEqual(card.target, target)
+  assert.doesNotMatch(JSON.stringify(card), /private-|publish_files/)
+  const actions = card.blocks!.at(-1) as { block_id: string; elements: Record<string, unknown>[] }
+  const tap = (ts: string, who = "U2", channel = target.channel, index = approved ? 0 : 1) => workspace.handleInteraction({
+    type: "block_actions", team: { id: "T1" }, user: { id: who }, channel: { id: channel },
+    response_url: "https://hooks.slack.com/actions/T1/9/z",
+    actions: [{ ...actions.elements[index], block_id: actions.block_id, action_ts: ts }],
+  })
+  await tap("1701.001", "U3")
+  await tap("1701.002", "U2", "C2")
+  assert.deepEqual(decisions, [])
+  await tap("1701.003")
+  assert.equal(responses.at(-1)?.replace, true)
+  assert.equal(responses.at(-1)?.text, approved ? "Approved once." : "Denied.")
+  await tap("1701.003")
+  await tap("1701.004", "U2", target.channel, approved ? 1 : 0)
+  assert.deepEqual(decisions, [approved])
+  assert.equal((await store.getApproval(approval.id))?.decidedBy, user.id)
+  assert.match(responses.at(-1)!.text, /no longer available/)
+})
 
 test("a top-level feedback mention still reaches the linked sender's agent", async t => {
   const { starts, send, teammate } = await sharedThread(t)
