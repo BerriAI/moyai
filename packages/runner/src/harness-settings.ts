@@ -28,50 +28,11 @@ export function mergeSettings(existing: unknown, overrides: Record<string, unkno
 }
 
 /**
- * Removes values a previous admin document applied that the next document no
- * longer sets, leaving values the repository or user changed since untouched.
+ * Unapplies the previous document while preserving local edits.
  */
 export function stripSettings(
-  existing: Record<string, unknown>, previous: Record<string, unknown>, next: Record<string, unknown>,
+  existing: Record<string, unknown>, previous: Record<string, unknown>,
   originals: Record<string, unknown> = {},
-): Record<string, unknown> {
-  const base = { ...existing }
-  for (const [key, prevValue] of Object.entries(previous)) {
-    if (!(key in base)) continue
-    const nextValue = next[key]
-    const original = originals[key]
-    if (nextValue === undefined) {
-      // An abandoned subtree is removed only where it still holds exactly
-      // what was applied; once the user edited any applied value inside it,
-      // the whole subtree stays intact rather than being partially gutted.
-      if (deepEqual(base[key], prevValue)) restoreOriginal(base, key, originals)
-      else if (isPlainObject(base[key]) && isPlainObject(prevValue) && !editedSince(base[key] as Record<string, unknown>, prevValue)) {
-        const stripped = removeApplied(base[key] as Record<string, unknown>, prevValue, isPlainObject(original) ? original : {})
-        if (Object.keys(stripped).length === 0) delete base[key]
-        else base[key] = stripped
-      }
-    } else if (isPlainObject(base[key]) && isPlainObject(prevValue) && isPlainObject(nextValue)) {
-      base[key] = stripSettings(base[key] as Record<string, unknown>, prevValue, nextValue, isPlainObject(original) ? original : {})
-    }
-  }
-  return base
-}
-
-/** Whether any value the previous document applied was changed since. */
-function editedSince(existing: Record<string, unknown>, previous: Record<string, unknown>): boolean {
-  for (const [key, prevValue] of Object.entries(previous)) {
-    if (!(key in existing)) continue
-    const value = existing[key]
-    if (isPlainObject(value) && isPlainObject(prevValue)) {
-      if (editedSince(value, prevValue)) return true
-    } else if (!deepEqual(value, prevValue)) return true
-  }
-  return false
-}
-
-/** Removes unchanged applied values, keeping everything added since. */
-function removeApplied(
-  existing: Record<string, unknown>, previous: Record<string, unknown>, originals: Record<string, unknown>,
 ): Record<string, unknown> {
   const base = { ...existing }
   for (const [key, prevValue] of Object.entries(previous)) {
@@ -79,8 +40,8 @@ function removeApplied(
     if (deepEqual(base[key], prevValue)) restoreOriginal(base, key, originals)
     else if (isPlainObject(base[key]) && isPlainObject(prevValue)) {
       const original = originals[key]
-      const stripped = removeApplied(base[key] as Record<string, unknown>, prevValue, isPlainObject(original) ? original : {})
-      if (Object.keys(stripped).length === 0) delete base[key]
+      const stripped = stripSettings(base[key] as Record<string, unknown>, prevValue, isPlainObject(original) ? original : {})
+      if (Object.keys(stripped).length === 0 && !isPlainObject(original)) delete base[key]
       else base[key] = stripped
     }
   }
@@ -210,14 +171,20 @@ export async function harnessSettingsWrites(
   let current: AppliedDocument | undefined
 
   for (const document of previous) {
-    const previousTarget = await containedTarget(root, root, document.file)
+    let previousTarget: string | undefined
+    try {
+      previousTarget = await containedTarget(root, root, document.file)
+    } catch {
+      applied.push(document)
+      continue
+    }
     if (!previousTarget) continue
     if (previousTarget === target) {
       current = document
       continue
     }
     const result = await rewriteTarget(root, previousTarget, existing =>
-      isPlainObject(existing) ? stripSettings(existing, document.settings, {}, document.originals) : {})
+      isPlainObject(existing) ? stripSettings(existing, document.settings, document.originals) : {})
     if (result.write) writes.push(result.write)
     if (result.untouched) applied.push(document)
   }
@@ -225,7 +192,7 @@ export async function harnessSettingsWrites(
   if (next && target) {
     let originals: Record<string, unknown> = {}
     const result = await rewriteTarget(root, target, existing => {
-      const base = current && isPlainObject(existing) ? stripSettings(existing, current.settings, {}, current.originals) : existing
+      const base = current && isPlainObject(existing) ? stripSettings(existing, current.settings, current.originals) : existing
       originals = overwrittenSettings(base, next)
       return mergeSettings(base, next)
     })

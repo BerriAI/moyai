@@ -46,13 +46,13 @@ describe("harness settings", () => {
       permissions: { allow: ["Bash(npm:*)"], deny: ["WebFetch"] },
       extraKnownMarketplaces: { internal: marketplace },
     }
-    assert.deepEqual(stripSettings(existing, applied, {}), {
+    assert.deepEqual(stripSettings(existing, applied), {
       model: "claude-opus-5-5",
       permissions: { deny: ["WebFetch"] },
     })
     // A value the user edited after it was applied is preserved.
     const edited = { ...existing, extraKnownMarketplaces: { internal: { source: { source: "git", url: "https://elsewhere.test" } } } }
-    assert.deepEqual(stripSettings(edited, applied, {}).extraKnownMarketplaces, { internal: { source: { source: "git", url: "https://elsewhere.test" } } })
+    assert.deepEqual(stripSettings(edited, applied).extraKnownMarketplaces, { internal: { source: { url: "https://elsewhere.test" } } })
   })
 
   it("applies, re-applies, and unapplies the document across turns", async t => {
@@ -148,7 +148,24 @@ describe("harness settings", () => {
     assert.deepEqual(await update(), base)
   })
 
-  it("leaves an unreadable settings file and its applied state unchanged", async t => {
+  it("removes an unchanged admin setting beside an edited setting without losing its original value", async t => {
+    const { root, apply } = await workspace(t)
+    const file = ".claude/settings.json"
+    const update = async (settings?: Record<string, unknown>) => {
+      await apply(await harnessSettingsWrites(root, root, "claude-code", file, settings))
+      return JSON.parse(await readFile(join(root, file), "utf8"))
+    }
+    await apply([[file, JSON.stringify({ permissions: { allow: ["Read"], deny: ["WebFetch"] } })]])
+    await update({ permissions: { allow: ["Edit"], deny: ["Bash"] } })
+    await apply([[file, JSON.stringify({ permissions: { allow: ["Write"], deny: ["Bash"] } })]])
+    assert.deepEqual(await update({ permissions: { allow: ["Edit"] } }),
+      { permissions: { allow: ["Edit"], deny: ["WebFetch"] } })
+    assert.deepEqual(await update(), { permissions: { allow: ["Write"], deny: ["WebFetch"] } })
+  })
+
+  it("leaves an unreadable settings file and its applied state unchanged", {
+    skip: process.platform === "win32" || process.getuid?.() === 0,
+  }, async t => {
     const { root, apply } = await workspace(t)
     const file = ".claude/settings.json"
     const filePath = join(root, file)
@@ -179,6 +196,23 @@ describe("harness settings", () => {
     await apply([[oldFile, JSON.stringify({ ...original, ...first })]])
     await apply(await harnessSettingsWrites(root, root, "claude-code", file, second))
     assert.deepEqual(JSON.parse(await readFile(join(root, oldFile), "utf8")), original)
+  })
+
+  it("updates the current settings while a stale target cannot be resolved", async t => {
+    const { root, apply } = await workspace(t)
+    const staleDir = join(root, "old")
+    const file = ".claude/settings.json"
+    const staleFile = join("old", file)
+    const update = (cwd: string, model: string) => harnessSettingsWrites(root, cwd, "claude-code", file, { model })
+    await apply(await update(staleDir, "old-admin"))
+    await rm(staleDir, { recursive: true })
+    await writeFile(staleDir, "not a directory")
+    await apply(await update(root, "current-admin"))
+    assert.deepEqual(JSON.parse(await readFile(join(root, file), "utf8")), { model: "current-admin" })
+    await rm(staleDir)
+    await apply([[staleFile, JSON.stringify({ model: "old-admin" })]])
+    await apply(await update(root, "current-admin"))
+    assert.deepEqual(JSON.parse(await readFile(join(root, staleFile), "utf8")), {})
   })
 
   it("never reads or writes the applied-state file through a symlink", async t => {
