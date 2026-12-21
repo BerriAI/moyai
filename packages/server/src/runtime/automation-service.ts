@@ -64,7 +64,7 @@ export function workflowPrompt(auto: Pick<Automation, "prompt" | "steps">): stri
 This automation is a multi-step workflow:
 ${steps}
 
-Before starting, call goal_create with exactly these step titles, in this order, as the criteria. Mark each criterion passed with evidence as you finish its step. Run review steps in a separate child session. At an approval step, call goal_update with status "blocked" saying what the owner needs to approve, and do not continue past it until they reply. If they request changes, return to the step before the gate, rework it, and ask again.`
+Before starting, call goal_create with exactly these step titles, in this order, as the criteria. Mark each criterion passed with evidence as you finish its step. Work through the steps in this turn until an approval step or the end: run each review step in a separate child session and wait for its result here with get_session and read_session instead of ending the turn. Automatic follow-up turns can only report progress, so if one finds a review still to start, call goal_update with status "blocked" asking the owner to reply "continue". At an approval step, call goal_update with status "blocked" saying what the owner needs to approve, and do not continue past it until they reply. If they request changes, return to the step before the gate, rework it, and ask again.`
 }
 
 export function isValidTimezone(timezone: string): boolean {

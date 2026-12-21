@@ -59,6 +59,19 @@ test("lays out a BPMN-style graph with a gateway and a changes-requested loop", 
   assert.equal(workflowSummary({ steps }, states, progress({ steps: ["passed", "pending"], titles: ["Implement", "Test"] })), "The latest run started before this workflow changed")
 })
 
+test("a run blocked away from a gate is not called an approval", () => {
+  const p = progress({ goalState: "blocked", steps: ["passed", "pending", "pending", "pending"] })
+  const states = workflowNodeStates({ steps, lastRunStatus: "running" }, p)
+  assert.deepEqual(states, ["done", "waiting", "idle", "idle"])
+  assert.equal(workflowSummary({ steps }, states, p), "The run is blocked and needs you")
+})
+
+test("a completed run of an older workflow does not complete the current graph", () => {
+  const p = progress({ goalState: "done", steps: ["passed", "passed"], titles: ["Implement", "Test"] })
+  const graph = workflowGraph({ steps, lastRunStatus: "succeeded" }, workflowNodeStates({ steps, lastRunStatus: "succeeded" }, p), p)
+  assert.equal(graph.nodes.at(-1)?.state, "idle")
+})
+
 test("draws no loop without a human gate", () => {
   const plain: AutomationStep[] = [{ title: "Upgrade", kind: "agent" }, { title: "Open PR", kind: "action" }]
   const graph = workflowGraph({ steps: plain, lastRunStatus: null }, workflowNodeStates({ steps: plain, lastRunStatus: null }))

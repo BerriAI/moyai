@@ -47,7 +47,9 @@ export function workflowSummary(
   if (progressMismatch(auto, progress)) return "The latest run started before this workflow changed"
   const done = states.filter((state) => state === "done").length
   if (progress.goalState === "done") return "Last run completed every step"
-  if (states.includes("waiting")) return "Waiting for your approval"
+  const waiting = states.indexOf("waiting")
+  // Only a human gate is an approval; a run can also block elsewhere on a question.
+  if (waiting >= 0) return auto.steps[waiting]?.kind === "approval" ? "Waiting for your approval" : "The run is blocked and needs you"
   if (states.includes("failed")) return "Last run stopped at a failed step"
   if (states.includes("current")) return `Running, ${done} of ${states.length} steps done`
   return done ? `Last run finished ${done} of ${states.length} steps` : null
@@ -100,7 +102,7 @@ export function workflowGraph(
     const size = shape === "gateway" ? { w: gate, h: gate } : task
     place({ key: `step-${index}`, shape, step: index, ...size, state: states[index] ?? "idle" })
   })
-  place({ key: "end", shape: "end", w: event, h: event, state: progress?.goalState === "done" ? "done" : "idle" })
+  place({ key: "end", shape: "end", w: event, h: event, state: progress?.goalState === "done" && !progressMismatch(auto, progress) ? "done" : "idle" })
   const height = y - gap + pad
 
   const reached = (node: WorkflowGraphNode) => node.state !== "idle"

@@ -52,9 +52,11 @@ export function AutomationDetail({ automation, progress, bot, scheduleLabel, tim
     if (!editSession) return
     let cancelled = false
     const poll = async () => {
-      const [lookup, refreshed] = await Promise.allSettled([api.getSession(editSession, true), onRefresh()])
+      // Look up the session first, then reload the list, so a finished turn is
+      // always judged against a list fetched after it ended.
+      const [lookup] = await Promise.allSettled([api.getSession(editSession, true)])
+      const loaded = await onRefresh().catch(() => false)
       if (cancelled) return
-      const loaded = refreshed.status === "fulfilled" && refreshed.value
       let waiting = false
       let over = false
       if (lookup.status === "fulfilled") {
