@@ -27,6 +27,10 @@ test("profile routes authenticate, validate, and isolate profile CRUD by user", 
     ["fast", { ...profile, modelId: "bad model" }],
     ["fast", { harnessId: profile.harnessId }],
   ] as const) assert.equal((await request("PUT", name, "alice", body)).statusCode, 400)
+  assert.deepEqual((await request("PUT", "fast", "alice", { ...profile, harnessId: "missing-harness" })).json(),
+    { error: "Choose a known harness." })
+  assert.deepEqual((await request("PUT", "fast", "alice", { harnessId: profile.harnessId })).json(),
+    { error: "Provide a valid harness and model." })
   assert.equal((await request("DELETE", "Invalid", "alice")).statusCode, 400)
   assert.deepEqual((await request("PUT", "fast", "alice", profile)).json(), { profiles: { fast: profile } })
   assert.deepEqual((await request("GET", "", "bob")).json(), { profiles: {} })
