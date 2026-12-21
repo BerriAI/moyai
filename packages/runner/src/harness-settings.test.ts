@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
@@ -130,6 +130,55 @@ describe("harness settings", () => {
     const cleared = await harnessSettingsWrites(root, root, "claude-code", ".claude/settings.json", undefined)
     assert.deepEqual(JSON.parse(cleared[0][1]), { model: "claude-opus-5-5" })
     assert.deepEqual(JSON.parse(cleared[1][1]), {})
+  })
+
+  it("restores overwritten repository settings when admin overrides are narrowed or cleared", async t => {
+    const { root, apply } = await workspace(t)
+    const file = ".claude/settings.json"
+    const base = { permissions: { allow: ["Read"], deny: ["WebFetch"] }, model: "original", enabled: null }
+    const update = async (settings?: Record<string, unknown>) => {
+      await apply(await harnessSettingsWrites(root, root, "claude-code", file, settings))
+      return JSON.parse(await readFile(join(root, file), "utf8"))
+    }
+    await apply([[file, JSON.stringify(base)]])
+    assert.deepEqual(await update({ permissions: { allow: ["Edit"] }, model: "admin", enabled: true }),
+      { permissions: { allow: ["Edit"], deny: ["WebFetch"] }, model: "admin", enabled: true })
+    assert.deepEqual(await update({ permissions: { allow: ["Write"] }, model: "updated" }),
+      { ...base, permissions: { allow: ["Write"], deny: ["WebFetch"] }, model: "updated" })
+    assert.deepEqual(await update(), base)
+  })
+
+  it("leaves an unreadable settings file and its applied state unchanged", async t => {
+    const { root, apply } = await workspace(t)
+    const file = ".claude/settings.json"
+    const filePath = join(root, file)
+    await apply(await harnessSettingsWrites(root, root, "claude-code", file, { model: "before" }))
+    await chmod(filePath, 0o200)
+    try {
+      await assert.rejects(readFile(filePath), { code: "EACCES" })
+      assert.deepEqual(await harnessSettingsWrites(root, root, "claude-code", file, { model: "after" }), [])
+    } finally {
+      await chmod(filePath, 0o600)
+    }
+    assert.deepEqual(JSON.parse(await readFile(filePath, "utf8")), { model: "before" })
+  })
+
+  it("retries old cleanup after the settings target moves and the old file is repaired", async t => {
+    const { root, apply } = await workspace(t)
+    const checkout = join(root, "repositories/acme/app")
+    const file = ".claude/settings.json"
+    const oldFile = join("repositories/acme/app", file)
+    const original = { model: "repository" }
+    const first = { permissions: { allow: ["Read"] } }
+    const second = { permissions: { allow: ["Edit"] } }
+    await apply([[oldFile, JSON.stringify(original)]])
+    await apply(await harnessSettingsWrites(root, checkout, "claude-code", file, first))
+    await apply([[oldFile, "{ not json"]])
+    await apply(await harnessSettingsWrites(root, root, "claude-code", file, second))
+    assert.deepEqual(JSON.parse(await readFile(join(root, file), "utf8")), second)
+    await apply([[oldFile, JSON.stringify({ ...original, ...first })]])
+    await apply(await harnessSettingsWrites(root, root, "claude-code", file, second))
+    assert.deepEqual(JSON.parse(await readFile(join(root, oldFile), "utf8")), original)
   })
 
   it("never reads or writes the applied-state file through a symlink", async t => {
