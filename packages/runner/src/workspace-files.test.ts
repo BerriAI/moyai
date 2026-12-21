@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import { checkoutChanges, parseChangedFiles, workspaceFilePatch } from "./session-git.js"
-import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
+import { listWorkspaceDirectory, readWorkspaceFile, readWorkspaceMedia, WorkspaceReadError } from "./workspace-files.js"
 
 async function workspaceFixture(t: { after(fn: () => Promise<unknown>): void }) {
   const root = await mkdtemp(join(tmpdir(), "moyai-workspace-files-"))
@@ -198,4 +198,24 @@ it("lists a real checkout's staged, unstaged and untracked changes", async t => 
   // A plain folder is not a checkout: the caller reports it as changed/missing, not an empty diff.
   await mkdir(join(root, "plain"))
   assert.equal(await checkoutChanges(root, "plain"), undefined)
+})
+
+it("reads whole media files and refuses other types, oversize files and symlinks", async t => {
+  const root = await workspaceFixture(t)
+  await mkdir(join(root, "out"))
+  const video = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.alloc(300 * 1024, 7)])
+  await writeFile(join(root, "out", "clip.MP4"), video)
+  assert.deepEqual(await readWorkspaceMedia(root, "out/clip.MP4"), video)
+
+  await writeFile(join(root, "page.svg"), "<svg/>")
+  await assert.rejects(readWorkspaceMedia(root, "page.svg"), (error: WorkspaceReadError) => error.statusCode === 415)
+  await assert.rejects(readWorkspaceMedia(root, "missing.png"), (error: WorkspaceReadError) => error.statusCode === 404)
+  await assert.rejects(readWorkspaceMedia(root, "../x.png"), (error: WorkspaceReadError) => error.statusCode === 400)
+  await symlink(join(root, "out", "clip.MP4"), join(root, "alias.mp4"))
+  await assert.rejects(readWorkspaceMedia(root, "alias.mp4"), (error: WorkspaceReadError) => error.statusCode === 404)
+
+  const big = join(root, "big.wav")
+  await writeFile(big, "")
+  await truncate(big, 50 * 1024 * 1024 + 1)
+  await assert.rejects(readWorkspaceMedia(root, "big.wav"), (error: WorkspaceReadError) => error.statusCode === 413)
 })

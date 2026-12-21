@@ -85,6 +85,22 @@ export const SESSION_WORKSPACE_LIMITS = {
   entries: 500,
   changedFiles: 500,
   fileBytes: 256 * 1024,
+  mediaBytes: 50 * 1024 * 1024,
+}
+
+// Only formats browsers render without running script; SVG and HTML are left out on purpose.
+const WORKSPACE_MEDIA_TYPES: Record<string, string> = {
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif",
+  mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime",
+  mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", oga: "audio/ogg", opus: "audio/ogg", m4a: "audio/mp4",
+  aac: "audio/aac", flac: "audio/flac",
+}
+
+/** The content type a workspace file previews as, or undefined when it is not a supported image, video or audio file. */
+export function workspaceMediaType(file: string): string | undefined {
+  const name = file.split("/").at(-1) ?? ""
+  const dot = name.lastIndexOf(".")
+  return dot > 0 ? WORKSPACE_MEDIA_TYPES[name.slice(dot + 1).toLowerCase()] : undefined
 }
 
 export const SessionGitChange = z.object({

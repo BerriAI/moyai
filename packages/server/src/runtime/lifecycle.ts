@@ -31,6 +31,7 @@ import {
   SessionGitFilePatch,
   SessionGitStatus,
   SessionWorkspaceFile,
+  SESSION_WORKSPACE_LIMITS,
   SessionWorkspaceListing,
   type SessionEvent,
   type SessionEventKind,
@@ -1597,6 +1598,35 @@ export class SessionOrchestrator {
   async workspaceFile(session: Session, file: string): Promise<SessionWorkspaceFile> {
     const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), file })
     return this.workspaceRead(session, `/workspace/file?${query}`, SessionWorkspaceFile)
+  }
+
+  async workspaceMedia(session: Session, file: string): Promise<Buffer> {
+    if (!session.sandboxId || !session.sandboxEndpoint || !canUseSessionGit(session.status)) {
+      throw new GitHubAccessError("The session workspace is not ready. Try again shortly.", 409)
+    }
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), file })
+    let response: Response
+    let bytes: Buffer
+    try {
+      const { endpoint, headers } = await this.runner(session)
+      response = await fetch(`${endpoint}/workspace/media?${query}`, {
+        headers: injectTraceHeaders({ ...headers }),
+        redirect: "error",
+        signal: AbortSignal.timeout(60_000),
+      })
+      bytes = Buffer.from(await response.arrayBuffer())
+    } catch {
+      throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
+    }
+    if (!response.ok) {
+      const body = (() => { try { return JSON.parse(bytes.toString()) as { error?: unknown } } catch { return null } })()
+      const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
+      throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
+    }
+    if (bytes.length > SESSION_WORKSPACE_LIMITS.mediaBytes) {
+      throw new GitHubAccessError("The session workspace returned an invalid response.")
+    }
+    return bytes
   }
 
   async openPullRequest(session: Session, input: OpenSessionPullRequest) {

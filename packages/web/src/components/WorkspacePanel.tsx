@@ -1,6 +1,6 @@
 import React from "react"
 import { ChevronDown, ChevronRight, File, Folder, Link2, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
-import { canUseSessionGit, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry, type SessionWorkspaceFile } from "@moyai/shared"
+import { canUseSessionGit, workspaceMediaType, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry, type SessionWorkspaceFile } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
@@ -245,8 +245,10 @@ function WorkspaceFiles({ session, completedTurn }: { session: Session; complete
     return () => controller.abort()
   }, [id, dir, file, completedTurn, reload])
 
+  const mediaType = file ? workspaceMediaType(file) : undefined
+
   React.useEffect(() => {
-    if (!file) return
+    if (!file || mediaType) return
     const controller = new AbortController()
     const target = file
     void api.workspaceFile(id, target, controller.signal)
@@ -261,7 +263,7 @@ function WorkspaceFiles({ session, completedTurn }: { session: Session; complete
         setError(errorMessage(err))
       })
     return () => controller.abort()
-  }, [id, file, completedTurn, reload])
+  }, [id, file, mediaType, completedTurn, reload])
 
   const segments = dir === "." ? [] : dir.split("/")
   const navigate = (nextDir: string) => {
@@ -285,7 +287,8 @@ function WorkspaceFiles({ session, completedTurn }: { session: Session; complete
       {error && <p className="workspace-error" role="alert">{error}</p>}
       {/* A failed read hides the previous result: a deleted file must not keep its old preview. */}
       {error ? null : file ? (
-        !content ? <WorkspaceLoading /> : <FileView file={file} content={content} />
+        mediaType ? <MediaView key={`${file}:${reload}`} sessionId={id} file={file} type={mediaType} />
+          : !content ? <WorkspaceLoading /> : <FileView file={file} content={content} />
       ) : !entries ? <WorkspaceLoading /> : (
         <>
           <ul className="workspace-entries" aria-label="Folder contents">
@@ -341,6 +344,46 @@ function FileView({ file, content }: { file: string; content: SessionWorkspaceFi
             ))}
           </div>
         )}
+    </div>
+  )
+}
+
+// Unlike text previews, media is not re-read when a turn completes: that would cut off playback. Reopening the file re-reads it.
+function MediaView({ sessionId, file, type }: { sessionId: string; file: string; type: string }) {
+  const [media, setMedia] = React.useState<{ url: string; size: number }>()
+  const [error, setError] = React.useState("")
+
+  React.useEffect(() => {
+    const controller = new AbortController()
+    let url: string | undefined
+    void api.workspaceMedia(sessionId, file, controller.signal)
+      .then(blob => {
+        if (controller.signal.aborted) return
+        // The server already restricts the type; re-tag the blob so the element never sniffs it.
+        url = URL.createObjectURL(new Blob([blob], { type }))
+        setMedia({ url, size: blob.size })
+        setError("")
+      })
+      .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
+    return () => {
+      controller.abort()
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [sessionId, file, type])
+
+  const name = file.split("/").at(-1)
+  return (
+    <div className="workspace-file" aria-label={file}>
+      {error ? <p className="workspace-error" role="alert">{error}</p> : !media ? <WorkspaceLoading /> : <>
+        <p className="workspace-file-meta">
+          {formatByteSize(media.size)} · <a href={media.url} download={name}>Download</a>
+        </p>
+        <div className="workspace-media">
+          {type.startsWith("image/") ? <img src={media.url} alt={name} />
+            : type.startsWith("video/") ? <video src={media.url} controls playsInline />
+              : <audio src={media.url} controls />}
+        </div>
+      </>}
     </div>
   )
 }
