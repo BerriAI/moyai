@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
-import { definitelyRejected } from "./delivery.js"
+import { definitelyRejected, digestOf, type Receipt } from "./delivery.js"
 import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps } from "./managed.js"
 import type { SlackAuthorship } from "./avatar.js"
@@ -27,6 +27,7 @@ const oauthStateKey = "slack:oauth-state"
 const oauthStateTtlMs = 10 * 60_000
 const refreshBufferMs = 5 * 60_000
 const profileLinkTtlMs = 5 * 60_000
+const agentThreadIntentMs = 15 * 60_000
 const statusRefreshMs = 60_000
 const statusLeaseMs = 2 * statusRefreshMs
 const statusUpdateMs = 1500
@@ -1178,6 +1179,93 @@ export class SlackWorkspace {
     await this.inbox.receive(request, linkId, waitingForMention)
   }
 
+  /**
+   * Start a session in a thread the agent just posted, attributed to the
+   * requester. The bot's own post never produces a dispatched Slack event
+   * (bot_author), so the request is synthesized here; it carries the
+   * agent-authored marker, which grants no destination authority. The inbox
+   * admits it in the background with the same retry window as a mention.
+   */
+  async startAgentThread(binding: { installation: string; senderId: string }, channel: string, ts: string, text: string) {
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId || !settings.botUserId
+      || settings.installation !== binding.installation) throw new WorkspaceError("Slack access is no longer available for this turn.", 403)
+    const request: SlackRequest = {
+      installation: settings.installation, channel, ts, threadTs: ts, userId: binding.senderId,
+      direct: false, isMention: true, isChannelReply: false, agentAuthored: true,
+      telemetry: { subtype: "agent_thread", channel, ts },
+      message: {
+        id: `${channel}:${ts}`, text,
+        metadata: { team_id: settings.workspaceId, channel_type: "channel", channel, ts },
+      },
+    }
+    const linkId = await this.messages.profileId(settings.installation, binding.senderId)
+    await this.inbox.receive(request, linkId)
+  }
+
+  /**
+   * A crash between the Slack post and the inbox ticket must not strand the
+   * posted thread. The intent persists alongside the delivery receipt until
+   * recovery settles it or, with no confirmed post of this exact payload, it
+   * expires. The payload digest matches deliverOnce's, so a reused request ID
+   * can never pair this intent with another action's receipt.
+   */
+  async saveAgentThreadIntent(binding: { installation: string; senderId: string }, deliveryKey: string, payload: { kind: string; channel: string; text: string }) {
+    const key = `slack:agent-thread:${binding.installation}:${digestOf(deliveryKey)}`
+    const digest = digestOf(payload)
+    let held = false
+    await this.store.updateGatewayGrant(key, async raw => {
+      // A reused request ID must not displace an interrupted thread's intent.
+      const existing = this.box.open<{ digest: string }>(key, raw)
+      if (existing && existing.digest !== digest) {
+        held = true
+        return raw
+      }
+      return this.box.seal(key, { binding, deliveryKey, digest, text: payload.text, until: Date.now() + agentThreadIntentMs })
+    })
+    // Refuse before anything is posted: a post here could strand its thread,
+    // since recovery only settles the receipt matching the stored intent.
+    if (held) throw new WorkspaceError("A Slack request ID was reused for another action.")
+    return key
+  }
+
+  /** Clears the intent only while it still describes the given payload. */
+  async clearAgentThreadIntent(key: string, digest?: string) {
+    await this.store.updateGatewayGrant(key, async raw => {
+      if (digest && this.box.open<{ digest: string }>(key, raw)?.digest !== digest) return raw
+      return null
+    })
+  }
+
+  private async settleAgentThreads() {
+    const settings = await this.current()
+    for (const { key, encrypted } of await this.store.listGatewayGrants("slack:agent-thread:")) {
+      if (this.abort.signal.aborted) return
+      const intent = this.box.open<{
+        binding: { installation: string; senderId: string }; deliveryKey: string; digest: string; text: string; until: number
+      }>(key, encrypted)
+      if (!intent) continue
+      try {
+        // A retired installation can never settle; drop its intent now.
+        if (settings?.installation === intent.binding.installation) {
+          const delivery = this.box.open<{ digest: string; receipt?: Receipt }>(
+            intent.deliveryKey, await this.store.getGatewayGrant(intent.deliveryKey))
+          // Only this action's own confirmed receipt settles. The inbox
+          // deduplicates on the posted message, so settling twice is safe.
+          if (delivery?.digest === intent.digest && delivery.receipt?.ts) {
+            await this.startAgentThread(intent.binding, delivery.receipt.channel, delivery.receipt.ts, intent.text)
+          } else if (intent.until > Date.now()) continue
+        }
+        await this.clearAgentThreadIntent(key, intent.digest)
+      } catch (error) {
+        // One failing intent must not block the rest of recovery. Repeated
+        // failures end with the intent's own expiry.
+        slackDecision({ installation: intent.binding.installation }, "failed", "dispatch_error", { error })
+        if (intent.until <= Date.now()) await this.clearAgentThreadIntent(key, intent.digest).catch(() => {})
+      }
+    }
+  }
+
   private async dispatch(request: SlackRequest, settings: SlackSettings, admission?: Admission) {
     const { channel, ts, threadTs, userId, direct, isMention, isChannelReply, message } = request
     const event = slackRequestEvent(request)
@@ -1289,6 +1377,7 @@ export class SlackWorkspace {
         kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
         ...(threadTs && { threadTs }),
         ...(isChannelReply && { intent: "reply" }),
+        ...(request.agentAuthored && { agentAuthored: "true" }),
       },
       linkId: admission?.linkId,
       profileLinkRefresh,
@@ -1341,6 +1430,7 @@ export class SlackWorkspace {
 
   async recover() {
     await this.inbox.recover(request => this.steering.ignoresReply(request))
+    await this.settleAgentThreads()
     await this.notices.recover(this.abort.signal)
     await this.interactions.recover()
   }

@@ -124,6 +124,19 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   } else if (!access.wake) {
     server.registerTool("send_message", { description: "Send a Slack message as Moyai to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
   }
+  if (!access.wake && access.nativeReply && access.fromSlack && !access.steered) {
+    server.registerTool("start_thread", {
+      description: "Post a top-level message in a channel tagged or named in the request and start a new Moyai session in that thread, owned by the requester. Replies in the new thread steer that session, not this one. Use only when the request asks for a new thread with its own session; for a plain top-level post, use send_message.",
+      inputSchema: z.object({
+        channel: z.string().regex(/^[CG][A-Z0-9]+$/).describe("Channel ID tagged or named in the request"),
+        text: text.describe("The thread's opening message. It is also the new session's opening request."),
+        requestTs,
+      }).strict(),
+    }, ({ channel, text, requestTs }, extra) => result(async () => {
+      const receipt = await access.startThread(extra.requestId, channel, formatSlackReply(text), requestTs)
+      return { ...receipt, note: "Thread posted and a session is starting there for the requester. Do not start it again." }
+    }))
+  }
   if (!access.wake && connectors && access.fromSlack && access.origin && access.requesterIds.length === 1) {
     server.registerTool("request_connector_auth", {
       description: "Post a Connect button in this Slack conversation for a gateway connector (MCP server) that needs the person's own OAuth sign-in. Use when a requested connector is configured on the gateway but not yet authorized. After they authorize, the session resumes automatically with the connector's tools.",
