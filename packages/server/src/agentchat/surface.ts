@@ -8,7 +8,7 @@ import {
   SecretBox, WorkspaceMessages, type SenderLogin, type TurnNotice, type WorkspaceSessions,
 } from "../workspace/messages.js"
 import { repliesToDirections, workspaceOutput } from "../workspace/output.js"
-import { deliverOnce } from "./delivery.js"
+import { deliverOnce, UnpublishedDeliveryError } from "./delivery.js"
 import type {
   AgentChatMessage, AgentChatReceipt, AgentChatReply, ChatSurfaceId, ConversationRef, InboundEvent,
   RawRequest, RawResponse,
@@ -58,9 +58,10 @@ export abstract class AgentChatSurface {
   protected readonly abort = new AbortController()
   protected readonly publicUrl: string
   /**
-   * Waits between retries of a send the platform rejected. Retries happen inside
-   * the deliver-once claim, so the final answer, failure notices and approval
-   * cards (which get no later notice) are not lost to a transient rejection.
+   * Waits between retries of a send the platform rejected. Each rejected attempt
+   * releases its deliver-once claim before the wait, so the final answer, failure
+   * notices and approval cards (which get no later notice) survive a transient
+   * rejection, and a restart mid-wait leaves nothing stranded.
    */
   protected retryDelaysMs: readonly number[] = [1_000, 5_000]
   private readonly typing = new Map<string, ReturnType<typeof setInterval>>()
@@ -264,19 +265,23 @@ export abstract class AgentChatSurface {
   }
 
   /** Sends a reply through `sendReply`, at most once for this key. */
-  protected deliverReply(key: string, ref: ConversationRef, reply: string | AgentChatReply): Promise<AgentChatReceipt> {
+  protected async deliverReply(key: string, ref: ConversationRef, reply: string | AgentChatReply): Promise<AgentChatReceipt> {
     const value = typeof reply === "string" ? { text: reply } : reply
-    return this.deliverOnce(key, { ref, value }, async () => {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          return await this.sendReply(ref, value)
-        } catch (error) {
-          const wait = this.retryDelaysMs[attempt]
-          if (wait === undefined || !this.isRejected(error) || this.abort.signal.aborted) throw error
-          await delay(wait, undefined, { signal: this.abort.signal }).catch(() => { throw error })
-        }
+    for (let attempt = 0; ; attempt++) {
+      let released = false
+      try {
+        return await this.deliverOnce(key, { ref, value }, () => this.sendReply(ref, value).catch(error => {
+          // deliverOnce releases the claim for these, so a retry cannot post twice.
+          released = error instanceof UnpublishedDeliveryError || this.isRejected(error)
+          throw error
+        }))
+      } catch (error) {
+        const wait = this.retryDelaysMs[attempt]
+        if (!released || wait === undefined || this.abort.signal.aborted) throw error
+        // Waits outside the claim: if the process stops here, the next attempt can still send.
+        await delay(wait, undefined, { signal: this.abort.signal }).catch(() => { throw error })
       }
-    })
+    }
   }
 
   private conversationKey(ref: Pick<ConversationRef, "installation" | "conversation">) {

@@ -263,9 +263,11 @@ test("the shared loop retries a rejected final answer within its claim", async (
   echo.reject = 2
   await notify("failed")
   assert.equal(echo.sent.length, 1)
-  // It gives up after the configured retries.
+  // It gives up after the configured retries, and leaves the claim released rather than unconfirmed.
   echo.reject = 3
   await assert.rejects(notify("interrupted"), /rejected/)
+  await notify("interrupted")
+  assert.equal(echo.sent.length, 2)
   await echo.close()
 })
 
