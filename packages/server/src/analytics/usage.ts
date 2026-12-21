@@ -269,6 +269,11 @@ export class UsageAnalyticsService {
         acc.promptTokens += entry.promptTokens
         acc.completionTokens += entry.completionTokens
         sessionSpend.set(matchedSession.id, acc)
+        // Rollups don't split a session's spend by model, so count the session under its configured model.
+        if (matchedSession.modelId) {
+          addModelSpend(matchedSession.modelId, "", 0, 0)
+          modelSpend.get(matchedSession.modelId)!.sessions.add(matchedSession.id)
+        }
       }
 
       // Session-attributed spend gets its model split from spendResult.sessionModels below.

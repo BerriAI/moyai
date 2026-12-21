@@ -187,8 +187,9 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     const pending = this.inflight.get(cacheKey)
     if (pending) return pending
     const promise = this.loadSpend(params).then(result => {
-      this.cache.delete(cacheKey)
+      // Keep serving the last good result if a background refresh fails.
       if (result.source === "litellm") {
+        this.cache.delete(cacheKey)
         if (this.cache.size >= 64) {
           const oldest = this.cache.keys().next().value
           if (oldest) this.cache.delete(oldest)

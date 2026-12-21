@@ -451,6 +451,39 @@ describe("GatewaySpendClient", () => {
     }
   })
 
+  it("keeps serving cached spend when a background refresh fails", async () => {
+    let fail = false
+    let calls = 0
+    const server = createHttpServer((_req, res) => {
+      calls++
+      if (fail) return void res.writeHead(500).end()
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ results: [] }))
+    })
+
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    const realNow = Date.now
+    try {
+      const { port } = server.address() as AddressInfo
+      const client = new GatewaySpendClient(loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` }))
+      const params = { startDate: "2026-04-09", endDate: "2026-04-15" }
+      assert.equal((await client.fetchSpend(params)).source, "litellm")
+
+      fail = true
+      const start = realNow()
+      Date.now = () => start + 2 * 60_000
+      assert.equal((await client.fetchSpend(params)).source, "litellm", "stale entry is served while refreshing")
+      while (calls < 2) await new Promise(resolve => setTimeout(resolve, 5))
+      await new Promise(resolve => setTimeout(resolve, 20))
+
+      assert.equal((await client.fetchSpend(params)).source, "litellm", "a failed refresh must not drop the cached entry")
+    } finally {
+      Date.now = realNow
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
   it("reports unavailable when the gateway has no daily activity rollup API", async () => {
     const paths: string[] = []
     const server = createHttpServer((req, res) => {
