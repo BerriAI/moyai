@@ -750,6 +750,25 @@ test("a new Slack session starts on the model its owner last picked while the ga
   assert.equal(await opened(), config.defaultModel)
 })
 
+test("a new Slack session infers the harness from its owner's last-picked model unless an admin pins one", async () => {
+  const opus = "anthropic/claude-opus-5-5"
+  const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, { ...config, defaultModel: "openai/gpt-5.4" },
+    async () => [{ id: opus, provider: "litellm" }, { id: "openai/gpt-5.4", provider: "litellm" }])
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await rememberModel(store, user.subject, opus)
+  const opened = async () => {
+    await send(slackEvent("start", "channel"))
+    const session = await store.getSession(starts.at(-1)!.sessionId)
+    return [session?.harnessId, session?.modelId]
+  }
+  assert.deepEqual(await opened(), ["claude-code", opus])
+  await store.putSetting("session_defaults", { modelId: "openai/gpt-5.4" })
+  assert.deepEqual(await opened(), ["claude-code", opus])
+  await store.putSetting("session_defaults", { harnessId: "codex", modelId: "openai/gpt-5.4" })
+  assert.deepEqual(await opened(), ["codex", "openai/gpt-5.4"])
+})
+
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
   const { send, link, starts, signIn } = await setup()
   await signIn("first")
