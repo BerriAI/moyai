@@ -223,10 +223,15 @@ test("the shared loop posts the opening, answers to steered directions and the f
   await notify("message")
   assert.deepEqual(texts(), ["On it.", "Checked X too."])
 
+  // A failed earlier reply does not hold back the final answer.
+  await event("user_message", { text: "and Y?", steered: true })
+  await event("assistant_segment", { text: "Y is fine." })
   await event("assistant_segment", { text: "Done: here is the answer." })
   await event("assistant_message", { text: "Done: here is the answer." })
-  await notify("completed")
-  await notify("completed")
+  echo.reject = 1
+  await assert.rejects(notify("completed"), /rejected/)
   assert.deepEqual(texts(), ["On it.", "Checked X too.", "Done: here is the answer."])
+  await notify("completed")
+  assert.deepEqual(texts(), ["On it.", "Checked X too.", "Done: here is the answer.", "Y is fine."])
   await echo.close()
 })
