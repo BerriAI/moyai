@@ -221,7 +221,7 @@ function App({ account, onAccountChange }: {
     }
   }, [accountId])
   React.useEffect(() => {
-    if (activeTab === "sessions" || activeTab === "settings") void refreshProfiles()
+    if (activeTab === "sessions" || activeTab === "settings" || activeTab === "board") void refreshProfiles()
     window.addEventListener("focus", refreshProfiles)
     return () => {
       ++profileRequest.current
@@ -243,10 +243,10 @@ function App({ account, onAccountChange }: {
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
   const [modelsLoading, setModelsLoading] = React.useState(true)
-  const preferenceCatalogStatus = draftPreferenceCatalogStatus(account?.sessionPreference, draftChoice, defaults, harnessCatalogFailed)
-  const awaitingPersonalProfile = account?.sessionPreference?.kind === "profile" && !draftChoice && !profiles && !profileError
-  const awaitingPersonalDefault = !activeSessionId && (preferenceCatalogStatus === "loading"
-    || (preferenceCatalogStatus !== "unavailable" && awaitingPersonalProfile))
+  const awaitingPersonalProfile = account?.sessionPreference?.kind === "profile" && !profiles && !profileError
+  const personalDefaultStatus = draftPreferenceCatalogStatus(account?.sessionPreference, undefined, defaults, harnessCatalogFailed, awaitingPersonalProfile)
+  const preferenceCatalogStatus = draftChoice ? undefined : personalDefaultStatus
+  const awaitingPersonalDefault = !activeSessionId && preferenceCatalogStatus === "loading"
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
@@ -1040,8 +1040,9 @@ function App({ account, onAccountChange }: {
             folders={folders}
             harnesses={harnesses}
             models={models}
-            defaults={defaults}
+            defaults={composerDefaults}
             modelsLoading={modelsLoading}
+            personalDefaultStatus={personalDefaultStatus}
             modelError={modelError}
             signedIn={Boolean(account)}
             scope={boardScope}

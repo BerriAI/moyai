@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { looksLikeAutoRouterModel, preferredHarness } from "./catalog.js"
+import { looksLikeAutoRouterModel } from "./catalog.js"
 import { profileHarnessPattern, profileModelPattern, profileNamePattern, type SessionProfiles } from "./profiles.js"
 
 export const SessionPreferenceSchema = z.discriminatedUnion("kind", [
@@ -9,6 +9,13 @@ export const SessionPreferenceSchema = z.discriminatedUnion("kind", [
 ])
 
 export type SessionPreference = z.infer<typeof SessionPreferenceSchema>
+
+const chatFamilies: ReadonlyMap<string, RegExp> = new Map([
+  ["claude-code", /(?:^|[/.])(?:claude(?:-[\d.]+)?-(?:haiku|sonnet|opus|fable)|(?:haiku|sonnet|opus|fable)-\d)(?:$|[-.:\d])/i],
+  ["codex", /(?:^|[/.])(?:gpt-[34](?:o|\.\d+)?|gpt-[5-9](?:\.\d+)?|o[1-9]|codex)(?:$|[-.:])/i],
+  ["antigravity", /(?:^|[/.])(?:gemini-\d+(?:\.\d+)?-(?:flash|pro)|antigravity-default)(?:$|[-.:])/i],
+])
+const nonChatVariant = /(?:^|[-_.])(?:audio|realtime|live|transcribe|tts|image|imagen|embedding|moderation|search|robotics)(?:$|[-_.:])/i
 
 export function resolveSessionPreference(
   choice: SessionPreference | null | undefined,
@@ -28,8 +35,11 @@ export function resolveSessionPreference(
     case "harness": {
       if (!harnessAvailable(choice.id)) return undefined
       const isRouter = (model: typeof models[number]) => model.isAutoRouter || looksLikeAutoRouterModel(model.id)
-      const model = models.find(model => !isRouter(model) && preferredHarness(model.id) === choice.id) ?? models.find(isRouter)
-      return { harnessId: choice.id, modelId: model?.id ?? (offered(defaults.modelId) ? defaults.modelId : models[0]?.id ?? defaults.modelId) }
+      const family = chatFamilies.get(choice.id)
+      const model = models.find(model => !isRouter(model) && family?.test(model.id) && !nonChatVariant.test(model.id))
+        ?? models.find(isRouter)
+      const modelId = model?.id ?? (!models.length || offered(defaults.modelId) ? defaults.modelId : undefined)
+      return modelId ? { harnessId: choice.id, modelId } : undefined
     }
   }
 }

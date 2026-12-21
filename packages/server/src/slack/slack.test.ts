@@ -760,13 +760,6 @@ test("new Slack threads use the linked person's profile unless it is unavailable
   await link((await send(slackEvent("link")))!.split("`")[1], false)
   const profiles = new ProfileStore(store, new SecretBox(config.sessionSecret))
   await profiles.save(user.id, "review", { harnessId: "codex", modelId })
-  const ownerId = "password-account"
-  await store.ensureUser({
-    id: ownerId, name: "Linked person", email: "linked@example.test", role: "member",
-    teamId: user.teamId, passwordHash: null, disabled: false, sessionEpoch: 0,
-    grantIds: [user.subject, user.id], createdAt: new Date().toISOString(), lastSignInAt: null,
-  })
-  await writeSessionPreference(store, ownerId, { kind: "profile", id: "review" })
   const opened = async (text = "start a task") => {
     const count = starts.length
     await send(slackEvent(text, "channel"))
@@ -774,6 +767,16 @@ test("new Slack threads use the linked person's profile unless it is unavailable
     const session = await store.getSession(starts.at(-1)!.sessionId)
     return [session?.harnessId, session?.modelId]
   }
+  await writeSessionPreference(store, user.subject, { kind: "profile", id: "review" })
+  assert.deepEqual(await opened(), ["codex", modelId])
+
+  const ownerId = "password-account"
+  await store.ensureUser({
+    id: ownerId, name: "Linked person", email: "linked@example.test", role: "member",
+    teamId: user.teamId, passwordHash: null, disabled: false, sessionEpoch: 0,
+    grantIds: [user.subject, user.id], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
+  await writeSessionPreference(store, ownerId, { kind: "profile", id: "review" })
   assert.deepEqual(await opened(), ["codex", modelId])
   assert.deepEqual(await opened("switch to claude code"), ["claude-code", config.defaultModel])
   offered = []
@@ -781,6 +784,9 @@ test("new Slack threads use the linked person's profile unless it is unavailable
   offered = [modelId]
   await profiles.remove(ownerId, "review")
   assert.deepEqual(await opened(), ["claude-code", config.defaultModel])
+  await writeSessionPreference(store, ownerId, { kind: "harness", id: "codex" })
+  offered = ["openai/text-embedding-3-small", modelId]
+  assert.deepEqual(await opened(), ["codex", modelId])
 })
 
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {

@@ -97,10 +97,11 @@ export function draftAwaitingModels(hasSession: boolean, modelsLoading: boolean)
 
 export function draftPreferenceCatalogStatus(
   preference: SessionPreference | null | undefined, choice: Partial<SessionDefaults> | undefined,
-  defaults: SessionDefaults | undefined, catalogFailed: boolean,
+  defaults: SessionDefaults | undefined, catalogFailed: boolean, awaitingProfile = false,
 ) {
-  if (!preference || choice || defaults) return
-  return catalogFailed ? "unavailable" : "loading"
+  if (!preference || choice) return
+  if (!defaults) return catalogFailed ? "unavailable" : "loading"
+  if (awaitingProfile) return "loading"
 }
 
 export function draftSessionOptions(

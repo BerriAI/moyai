@@ -88,7 +88,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     if (choice?.kind === "harness" && !DEFAULT_HARNESSES.some(harness => harness.id === choice.id)) {
       return reply.status(400).send({ error: "Choose a known harness." })
     }
-    if (choice?.kind === "profile" && !await profiles.get(owner, choice.id)) {
+    if (choice?.kind === "profile" && !await profiles.get(user.id, choice.id)) {
       return reply.status(400).send({ error: "Choose one of your saved profiles." })
     }
     await writeSessionPreference(store, owner, choice)

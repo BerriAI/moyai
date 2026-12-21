@@ -4,6 +4,7 @@ import { describe, it, type TestContext } from "node:test"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import { AccountLogin } from "./account-login.js"
+import { signSessionToken } from "./auth.js"
 import { GatewayLogin } from "../gateway/login.js"
 import { Accounts, SSO_SETTING_KEY, hashPassword } from "./accounts.js"
 import { SsoConfiguration } from "./sso.js"
@@ -124,6 +125,27 @@ describe("accounts, roles and settings", () => {
 
   it("refuses to start without a database, so a restart cannot reopen first-run setup", async () => {
     await assert.rejects(createServer({ config }), /requires DATABASE_URL/)
+  })
+
+  it("keeps profiles under the sign-in ID when a session has no directory row", async t => {
+    const { call, store } = await moyai(t, { ...config, authMode: "dev" })
+    const user = {
+      id: "team-alice", subject: "alice", teamId: "team-default",
+      name: "Alice", email: "alice@example.test", role: "member" as const,
+    }
+    const cookies = { moyai_session: signSessionToken(user, config.sessionSecret) }
+    const profiles = new ProfileStore(store, new SecretBox(config.sessionSecret))
+    const review = { harnessId: "codex", modelId: "openai/gpt-5" }
+    await profiles.save(user.id, "review", review)
+    assert.equal((await call("GET", "/api/me", cookies)).json().directoryId, null)
+    assert.deepEqual((await call("GET", "/api/profiles", cookies)).json().profiles, { review })
+    const choice = { kind: "profile", id: "review" }
+    assert.equal((await call("PUT", "/api/me/session-preference", cookies, { accountId: user.subject, choice })).statusCode, 200)
+    assert.deepEqual((await call("GET", "/api/me", cookies)).json().sessionPreference, choice)
+    assert.equal((await call("PUT", "/api/profiles/another", cookies, review)).statusCode, 200)
+    assert.deepEqual(await profiles.get(user.id, "another"), review)
+    assert.equal((await call("DELETE", "/api/profiles/review", cookies)).statusCode, 200)
+    assert.deepEqual(await profiles.all(user.id), { another: review })
   })
 
   it("finds a person for background work by directory ID or by a team-scoped sign-in ID", async () => {

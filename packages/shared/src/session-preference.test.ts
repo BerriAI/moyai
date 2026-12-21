@@ -23,3 +23,15 @@ test("a saved profile supplies both settings or falls back as a pair", () => {
   assert.equal(resolveSessionPreference(choice, defaults, enabled, [], { review }), undefined)
   assert.equal(resolveSessionPreference(choice, defaults, id => id !== "codex", models, { review }), undefined)
 })
+
+test("a harness default does not pick an unclassified or non-chat model from a catalog without metadata", () => {
+  const choice = { kind: "harness", id: "codex" } as const
+  const nonChatModels = [
+    { id: "openai/text-embedding-3-small" }, { id: "openai/gpt-4o-audio-preview" }, { id: "unknown-alias" },
+  ]
+  assert.deepEqual(resolveSessionPreference(choice, defaults, enabled, [...nonChatModels, ...models]),
+    { harnessId: "codex", modelId: "openai/gpt-5" })
+  assert.deepEqual(resolveSessionPreference(choice, defaults, enabled, [...nonChatModels, { id: "org-router", isAutoRouter: true }]),
+    { harnessId: "codex", modelId: "org-router" })
+  assert.equal(resolveSessionPreference(choice, defaults, enabled, nonChatModels), undefined)
+})

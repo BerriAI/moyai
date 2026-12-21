@@ -6,6 +6,7 @@ import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, HarnessEntrySchema, Sessi
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
+import type { KanbanBoard } from "../src/components/KanbanBoard"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
@@ -73,8 +74,51 @@ async function sessionView(t: TestContext, initialPath = "/") {
   ))
   const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
   const renderSandboxes = () => act(() => root.render(React.createElement(SandboxesSettings)))
-  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderSandboxes, submit, startBacklog, createSessionTimeline }
+  const renderBoard = async (props: Partial<React.ComponentProps<typeof KanbanBoard>>) => {
+    const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
+    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(KanbanBoard, {
+      sessions: [], folders: [], harnesses: [], models: [], modelsLoading: false, modelError: "", signedIn: true,
+      scope: { kind: "all" }, search: "", harnessFilter: null, layout: "board", sidebarCollapsed: false,
+      onSelectScope: noop, onSearchChange: noop, onHarnessFilterChange: noop, onLayoutChange: noop, onClearFilters: noop,
+      onOpenSession: noop, onOrganized: async () => {}, onFolderCreated: noop, onAction: noop, onDeleteSession: noop,
+      ...props,
+    }))))
+  }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderSandboxes, renderBoard, submit, startBacklog, createSessionTimeline }
 }
+
+test("a board task waits for the personal profile and submits its harness and model", async t => {
+  const requests: object[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sessions" && init?.method === "POST") {
+      requests.push(JSON.parse(String(init.body)))
+      return Response.json({ session: { id: "task", title: "Review the release" } })
+    }
+    return Response.json({})
+  })
+  const { window, container, renderBoard } = await sessionView(t, "/board")
+  const modelId = "openai/gpt-5.5"
+  const organization = { harnessId: "claude-code", modelId: "claude-opus" }
+  const props = {
+    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
+    models: [organization.modelId, modelId].map(id => ({ id, provider: "test" })),
+  }
+  await renderBoard({ ...props, defaults: organization, personalDefaultStatus: "loading" })
+  await clickButton(container, "New task")
+  const input = document.querySelector<HTMLTextAreaElement>("#kanban-new-task textarea")!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Review the release")
+    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  const start = () => document.querySelector<HTMLButtonElement>('button[form="kanban-new-task"]')!
+  assert.equal(start().disabled, true)
+  await renderBoard({ ...props, defaults: { harnessId: "codex", modelId } })
+  assert.equal(start().disabled, false)
+  await act(async () => start().click())
+  assert.deepEqual(requests.map(request => ({ ...request, operationKey: undefined })), [{
+    prompt: "Review the release", harnessId: "codex", modelId, operationKey: undefined, folderId: null,
+  }])
+})
 
 test("an attachment chip opens rendered Markdown and switches to the source", async t => {
   const largeId = crypto.randomUUID()

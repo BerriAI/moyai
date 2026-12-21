@@ -980,7 +980,7 @@ export class WorkspaceMessages {
         if (typeof selection === "string") return selection
         const personal = preference && !selection?.harnessId && !selection?.modelId && !selection?.botId && !selection?.blueprintId
           ? resolveSessionPreference(preference, base, id => !disabled.has(id) && DEFAULT_HARNESSES.some(harness => harness.id === id),
-            offered ?? [], preference.kind === "profile" ? await this.profiles.all(person) : undefined)
+            offered ?? [], preference.kind === "profile" ? await this.profiles.all(userId) : undefined)
           : undefined
         // Opening with only a model named is the person's own pick; saved first so a retry completes both.
         if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)

@@ -70,6 +70,14 @@ test("a saved default prevents implicit submission while the harness catalog is 
   assert.equal(draftPreferenceCatalogStatus(null, undefined, undefined, false), undefined)
 })
 
+test("a saved profile stays pending after the harness catalog loads", () => {
+  const profile = { kind: "profile", id: "review" } as const
+  const defaults = { harnessId: "codex", modelId: "openai/gpt-5.5" }
+  assert.equal(draftPreferenceCatalogStatus(profile, undefined, defaults, false, true), "loading")
+  assert.equal(draftPreferenceCatalogStatus(profile, undefined, defaults, false, false), undefined)
+  assert.equal(draftPreferenceCatalogStatus(profile, defaults, defaults, false, true), undefined)
+})
+
 test("holds the first prompt while models load instead of rejecting it", () => {
   const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" }
   // Before /api/models resolves, submitting the draft would throw and reject
