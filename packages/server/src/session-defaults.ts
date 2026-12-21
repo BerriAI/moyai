@@ -44,11 +44,17 @@ export function deploymentSessionDefaults(config: Pick<AppConfig, "defaultModel"
   return { harnessId: preferredHarness(config.defaultModel), modelId: config.defaultModel }
 }
 
+/**
+ * The harness and model a new session starts on. A person's own model pick replaces the
+ * admin or deployment model, and the harness is inferred from whichever model wins unless
+ * an admin pinned one; a pick that does not fit a pinned harness is set aside.
+ */
 export async function resolveSessionDefaults(
-  store: Store, config: Pick<AppConfig, "defaultModel">, disabledHarnesses?: ReadonlySet<string>,
+  store: Store, config: Pick<AppConfig, "defaultModel">, disabledHarnesses?: ReadonlySet<string>, pickedModelId?: string,
 ) {
   const [saved, disabled] = await Promise.all([readSessionDefaults(store), disabledHarnesses ?? readDisabledHarnesses(store)])
-  const modelId = saved.modelId ?? config.defaultModel
+  const picked = pickedModelId && (!saved.harnessId || preferredHarness(pickedModelId) === saved.harnessId) ? pickedModelId : undefined
+  const modelId = picked ?? saved.modelId ?? config.defaultModel
   const harnessId = saved.harnessId ?? preferredHarness(modelId)
   return { harnessId: disabled.has(harnessId) ? firstEnabledHarnessId(disabled) : harnessId, modelId }
 }

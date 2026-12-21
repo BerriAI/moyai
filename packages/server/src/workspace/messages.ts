@@ -960,12 +960,12 @@ export class WorkspaceMessages {
       if (!session) {
         context.progress?.("starting")
         const { disabled } = await readHarnessPolicy(this.store, { userId, teamId }, this.config)
-        const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled)
         // The model this person last picked on the web or in Slack, while their gateway still offers it.
         const person = owner.account.directoryId ?? userId
         const picked = await preferredModel(this.store, person)
         const offered = picked && await this.listModels?.(userId, revision, { includeAutoRouterLabels: false }).catch(() => [])
-        if (picked && (!offered || offered.some(model => model.id === picked))) defaults.modelId = picked
+        const stillOffered = picked && (!offered || offered.some(model => model.id === picked)) ? picked : undefined
+        const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled, stillOffered)
         const selection = await route.openingSettings?.(defaults.modelId)
         if (route.openingSettings) {
           if (signal.aborted) return
