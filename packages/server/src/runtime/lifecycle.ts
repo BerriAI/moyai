@@ -48,7 +48,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
+import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
@@ -367,6 +367,8 @@ export class SessionOrchestrator {
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
+  /** Set by the Slack integration to mark merged PRs in their session's thread. */
+  onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
   readonly goals: GoalManager
@@ -395,6 +397,7 @@ export class SessionOrchestrator {
     this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
     this.pullRequestEvents = new PullRequestEvents(store, this.github, {
       notify: event => this.wakes.notify(event),
+      onMerged: async pr => this.onPullRequestMerged?.(pr),
     })
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
@@ -3501,7 +3504,7 @@ export class SessionOrchestrator {
       return bot
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
-      message: `Switched agent from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
+      message: `Switched harness from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
       botChatPreviousHarness: current.harnessId,
     })
     if (changingRuntime && source.sandboxId) {
@@ -3520,7 +3523,7 @@ export class SessionOrchestrator {
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (changingRuntime) {
           if (!current.latestCheckpointKey && current.writerEpoch > 0) {
-            throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+            throw taskError(409, "Cannot switch harnesses: the source workspace is unavailable and has no checkpoint.")
           }
           await publish(store, current)
         }

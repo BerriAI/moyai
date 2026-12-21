@@ -84,7 +84,10 @@ export class SecretBox {
 }
 
 export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
-export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | { approvalId: string }
+export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | {
+  approvalId: string
+  followUpSenderId?: string
+}
 
 function toolProgress({ name, details }: SessionEvent["payload"]) {
   const kind = details && typeof details === "object" && "kind" in details ? details.kind : undefined
@@ -165,6 +168,8 @@ export interface WorkspaceContext {
   }
   source?: Record<string, string>
   conversation: { id: string }
+  resolveConversation?(owner: SenderProfile): Promise<string>
+  onRouting?(scope: string, sessionId: string, created: boolean): void
   onSession?(sessionId: string, ownerId: string): Promise<void>
   signal: AbortSignal
   followUpOnly?: boolean
@@ -474,6 +479,19 @@ export class WorkspaceMessages {
     const session = binding && await this.store.getSession(binding.id)
     if (!session || session.userId !== userId) return
     return session
+  }
+
+  async aliasConversation(installation: string, senderId: string, account: Pick<LinkedAccount, "userId" | "teamId">,
+    source: string, alias: string, expectedSessionId: string) {
+    const key = `${this.channel.id}:conversation:${installation}:${senderId}:${account.userId}:${alias}`
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (raw) return raw
+      const sourceKey = `${this.channel.id}:conversation:${installation}:${senderId}:${account.userId}:${source}`
+      const binding = this.box.open<{ id: string }>(sourceKey, await tx.getGatewayGrant(sourceKey))
+      const session = binding?.id === expectedSessionId && await tx.getSession(binding.id)
+      if (!session || session.userId !== account.userId || session.teamId !== account.teamId || session.status === "archived") return raw
+      return this.box.seal(key, { id: session.id })
+    })
   }
 
   /**
@@ -828,7 +846,8 @@ export class WorkspaceMessages {
     const signIn = () => this.signInNotice(installation, sender.id, context)
     // Follow-ups share a single admission queue, including directions from teammates.
     const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
-    const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`
+    let conversationId = context.conversation.id
+    let queueKey = `${this.channel.id}:follow-ups:${installation}:${conversationId}`
     let claim: string | undefined
     let waiter: string | undefined
     let startHeartbeat: ReturnType<typeof setInterval> | undefined
@@ -919,10 +938,14 @@ export class WorkspaceMessages {
       const { owner } = route
       ownerId = owner.senderId
       const { userId, teamId, revision } = owner.account
+      if (direct && context.resolveConversation) {
+        conversationId = await context.resolveConversation(owner)
+        queueKey = `${this.channel.id}:follow-ups:${installation}:${conversationId}`
+      }
       const canDeliver = () => this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
       const linkUnchanged = async () => await this.profileId(installation, owner.senderId) === owner.linkId
       const linkChanged = () => context.onDecision?.("link_changed", "ignored")
-      const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
+      const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${conversationId}`
       const readBinding = async () =>
         this.box.open<{ id: string; openingMessageId?: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
       let binding = await readBinding()
@@ -956,6 +979,7 @@ export class WorkspaceMessages {
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
       context.progress?.("queued")
       let session = existing
+      let created = false
       let configure = existing && binding?.openingMessageId !== message.id ? route.configure : undefined
       if (!session) {
         context.progress?.("starting")
@@ -985,16 +1009,16 @@ export class WorkspaceMessages {
             openingMessageId: message.id,
           },
         })
-        if (route.configure) {
-          const saved = await readBinding()
-          if (saved && saved.openingMessageId !== message.id) {
-            configure = route.configure
-            await registerFollowUp()
-            await release()
-          }
+        const saved = route.configure || context.onRouting ? await readBinding() : undefined
+        created = saved?.openingMessageId === message.id
+        if (route.configure && saved && !created) {
+          configure = route.configure
+          await registerFollowUp()
+          await release()
         }
       }
       let threadContext: string | undefined
+      context.onRouting?.(conversationId, session.id, created)
       await context.onSession?.(session.id, owner.senderId)
       // A retry after binding must repeat the setup reply, never submit the command as a task.
       if (!configure && route.openingCommand) return await route.openingCommand(session) ?? undefined
@@ -1020,11 +1044,12 @@ export class WorkspaceMessages {
         if (signal.aborted) return context.onDecision?.("shutdown", "ignored")
         if (admission === "expired") return context.onDecision?.("admission_expired", "ignored")
         if (admission === "admitted") {
-          const current = await this.conversationSession(installation, owner.senderId, userId, context.conversation.id)
+          const current = await this.conversationSession(installation, owner.senderId, userId, conversationId)
           if (!current || current.teamId !== teamId) return
           if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
           if (current.id !== session.id) {
             threadContext = undefined
+            context.onRouting?.(conversationId, current.id, false)
             await context.onSession?.(current.id, owner.senderId)
           }
           session = current
@@ -1050,6 +1075,12 @@ export class WorkspaceMessages {
                 configure = undefined
               } finally {
                 if (heartbeat) clearInterval(heartbeat)
+              }
+            }
+            if (session.status === "waiting_approval" && context.notifyTurn) {
+              const approvals = await this.store.listPendingApprovals([session.id])
+              for (const approval of approvals) {
+                await context.notifyTurn(approval.runId, { approvalId: approval.id, followUpSenderId: sender.id }).catch(() => {})
               }
             }
             if (session.status === "archived" || session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
