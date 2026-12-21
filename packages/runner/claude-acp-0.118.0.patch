@@ -56,12 +56,12 @@
                                              session.owedTrailingIdles--;
                                          }
 -                                        await settleDeferredIfDrained();
-+                                        const { subagentsDrainedAt, followupStartedAt, overlappingResultAt } = session.activeTurn;
-+                                        session.activeTurn.overlappingResultAt = undefined;
++                                        const { subagentsDrainedAt, followupStartedAt, awaitsInterimIdle } = session.activeTurn;
++                                        session.activeTurn.awaitsInterimIdle = false;
 +                                        // An idle trailing the overlapping result is not the drain idle.
-+                                        if (subagentsDrainedAt !== undefined &&
-+                                            (followupStartedAt ?? sdkFrame) >= subagentsDrainedAt &&
-+                                            (overlappingResultAt === undefined || overlappingResultAt < subagentsDrainedAt)) {
++                                        if (!awaitsInterimIdle &&
++                                            subagentsDrainedAt !== undefined &&
++                                            (followupStartedAt ?? sdkFrame) >= subagentsDrainedAt) {
 +                                            await settleDeferredIfDrained();
 +                                        }
                                      }
@@ -76,7 +76,7 @@
 +                        if (!isAutonomousResult || message.num_turns > 0 || message.is_error) {
 +                            if (isHeldOpen(heldTurn)) {
 +                                heldTurn.followupStartedAt = undefined;
-+                                heldTurn.overlappingResultAt = undefined;
++                                heldTurn.awaitsInterimIdle = false;
 +                            }
 +                            lastAssistantMessageId = undefined;
 +                            lastAssistantMessageText = "";
@@ -84,7 +84,7 @@
                          // A result with no turn to claim it also ends the cycle that
                          // Claude Code started on its own, whatever its origin says. A
                          // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
-@@ -4735,7 +4778,28 @@
+@@ -4735,7 +4778,29 @@
                                  // it; the real followup result (num_turns ≥ 1) or the drain
                                  // idle settles the turn.
                                  if (message.num_turns > 0) {
@@ -103,18 +103,19 @@
 +                                            lastAssistantMessageText = "";
 +                                        }
 +                                    }
-+                                    if (isHeldOpen(heldTurn) && heldTurn.subagentsDrainedAt !== undefined) {
-+                                        if ((followupStartedAt ?? sdkFrame) >= heldTurn.subagentsDrainedAt) {
++                                    if (isHeldOpen(heldTurn)) {
++                                        if (heldTurn.subagentsDrainedAt !== undefined &&
++                                            (followupStartedAt ?? sdkFrame) >= heldTurn.subagentsDrainedAt) {
 +                                            await settleDeferredIfDrained();
 +                                        }
 +                                        else {
-+                                            heldTurn.overlappingResultAt = sdkFrame;
++                                            heldTurn.awaitsInterimIdle = true;
 +                                        }
 +                                    }
                                  }
                                  // With no turn in flight OR QUEUED (also after the settle
                                  // above), the stretch holds only autonomous prose — close
-@@ -9508,7 +9572,14 @@
+@@ -9508,7 +9573,14 @@
          onAgent(agent);
      })
          .onNotification(methods.agent.mcp.message, mcp.handleNotification)
