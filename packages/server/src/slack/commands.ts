@@ -17,7 +17,7 @@ import type { SlackThreadEvents } from "./thread.js"
 import type { GoalSummary } from "../runtime/goals.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
-  & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals">>
+  & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals" | "decideApproval">>
 export type SlackModelCatalog = (
   userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean },
 ) => ReturnType<LiteLLMGateway["listModels"]>

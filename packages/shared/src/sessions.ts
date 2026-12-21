@@ -182,6 +182,11 @@ export const ApprovalSchema = z.object({
 })
 export type Approval = z.infer<typeof ApprovalSchema>
 
+// The runner assigns a random UUID. Share its first two groups for display only.
+export function approvalReference(id: string) {
+  return `Tool request #${id.slice(0, 13)}`
+}
+
 export const CreateSessionInputSchema = z.object({
   title: z.string().min(1).max(200).optional(),
   prompt: z.string().optional(),

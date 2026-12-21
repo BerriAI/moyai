@@ -231,8 +231,9 @@ interface ClickBase {
   deliveryKey: string
 }
 
-/** A picker click; the value is absent when nothing is picked in the dropdown yet. */
+/** An approval or picker click; the value is absent when nothing is picked in the dropdown yet. */
 export type SlackClick = ClickBase & (
+  | { kind: "approval"; approvalId: string; approved: boolean }
   | { kind: "profile"; name?: string }
   | { kind: "agent"; harnessId?: string }
   | { kind: "model"; modelId?: string }
@@ -266,7 +267,7 @@ function legacyPick(payload: Record<string, unknown>, action: Record<string, unk
     && isRecord(action.selected_option)) return action.selected_option.value
 }
 
-function pickerContext(payload: Record<string, unknown>, blockId: unknown) {
+function actionContext(payload: Record<string, unknown>, blockId: unknown) {
   const teamId = isRecord(payload.team) ? payload.team.id : undefined
   const userId = isRecord(payload.user) ? payload.user.id : undefined
   const channel = isRecord(payload.channel) ? payload.channel.id
@@ -279,15 +280,15 @@ function pickerContext(payload: Record<string, unknown>, blockId: unknown) {
   const control = block === profileActionBlock || block === pickAgentBlock || block === pickModelBlock
     ? pickers[block]
     : undefined
-  if (!control) return
-  return { teamId, userId, channel, threadTs, control }
+  return { teamId, userId, channel, threadTs, block, control }
 }
 
 export function parseSlackSuggestion(payload: Record<string, unknown>) {
   if (payload.type !== "block_suggestion" || typeof payload.value !== "string") return
-  const context = pickerContext(payload, payload.block_id)
-  if (!context || payload.action_id !== context.control.select) return
-  return { ...context, query: payload.value }
+  const context = actionContext(payload, payload.block_id)
+  if (!context?.control || payload.action_id !== context.control.select) return
+  const { teamId, userId, channel, threadTs, control } = context
+  return { teamId, userId, channel, threadTs, control, query: payload.value }
 }
 
 function slackResponseUrl(value: unknown) {
@@ -311,22 +312,29 @@ export function parseSlackSignInClick(payload: unknown) {
   return { teamId, userId, nonce, responseUrl }
 }
 
-/** Reads a signed Save tap or a one-tap control posted before Save was introduced. */
+/** Reads a signed approval, Save tap or legacy one-tap control. */
 export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (!isRecord(payload) || payload.type !== "block_actions") return
   const action = Array.isArray(payload.actions) && payload.actions.length === 1 && isRecord(payload.actions[0])
     ? payload.actions[0]
     : undefined
   if (!action) return
-  const context = pickerContext(payload, action.block_id)
+  const context = actionContext(payload, action.block_id)
   if (!context) return
-  const { teamId, userId, channel, threadTs, control } = context
+  const { teamId, userId, channel, threadTs } = context
   if (typeof action.action_ts !== "string" || !slackTs.test(action.action_ts)) return
   const responseUrl = slackResponseUrl(payload.response_url)
   const base: ClickBase = {
     teamId, userId, channel, threadTs, responseUrl,
     deliveryKey: `slack:interactive:${channel}:${userId}:${action.action_ts}`,
   }
+  if (context.block === "moyai_approval") {
+    if (action.type !== "button" || typeof action.value !== "string" || !/^[\w-]{1,128}$/.test(action.value)) return
+    if (action.action_id !== "approve_once" && action.action_id !== "deny") return
+    return { ...base, kind: "approval", approvalId: action.value, approved: action.action_id === "approve_once" }
+  }
+  const { control } = context
+  if (!control) return
   let picked: string | undefined
   if (action.action_id === "save") {
     const values = isRecord(payload.state) && isRecord(payload.state.values) ? payload.state.values : undefined
