@@ -629,10 +629,28 @@ function piModelId(model: string) {
   return `${PI_PROVIDER}/${model}`
 }
 
+// Every variable Pi 1.10 reads as a built-in provider credential (pi-ai env-api-keys.ts),
+// plus Moyai's CODEX_API_KEY. Ambient cloud credentials (AWS_*, GOOGLE_APPLICATION_CREDENTIALS,
+// GOOGLE_CLOUD_PROJECT) stay because shell tools need them, so Bedrock and Vertex ADC can
+// still surface as providers in a sandbox that carries them.
+const PI_PROVIDER_KEY_VARS = [
+  "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "GEMINI_API_KEY",
+  "CODEX_API_KEY", "AI_GATEWAY_API_KEY", "ANT_LING_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "AZURE_OPENAI_API_KEY",
+  "BASETEN_API_KEY", "CEREBRAS_API_KEY", "CLOUDFLARE_API_KEY", "COPILOT_GITHUB_TOKEN", "DEEPSEEK_API_KEY",
+  "FIREWORKS_API_KEY", "GOOGLE_CLOUD_API_KEY", "GROQ_API_KEY", "HF_TOKEN", "KIMI_API_KEY", "META_API_KEY",
+  "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MISTRAL_API_KEY", "MOONSHOT_API_KEY", "NVIDIA_API_KEY",
+  "OPENCODE_API_KEY", "OPENROUTER_API_KEY", "QWEN_TOKEN_PLAN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY",
+  "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+  "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "RADIUS_API_KEY", "TOGETHER_API_KEY", "TYPESAFE_API_KEY", "XAI_API_KEY",
+  "XIAOMI_API_KEY", "XIAOMI_TOKEN_PLAN_AMS_API_KEY", "XIAOMI_TOKEN_PLAN_CN_API_KEY", "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+  "ZAI_API_KEY", "ZAI_CODING_CN_API_KEY",
+]
+
 function piEnvironment(env: NodeJS.ProcessEnv, model: string, gateway: string, overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   if (overrides.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_DIR) return env
-  const { OPENAI_API_KEY, ANTHROPIC_API_KEY: _anthropic, GEMINI_API_KEY: _gemini, CODEX_API_KEY: _codex, ...rest } = env
-  return { ...rest, MOYAI_PI_API_KEY: OPENAI_API_KEY, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: piAgentDirectory(model, gateway) }
+  const rest = { ...env }
+  for (const name of PI_PROVIDER_KEY_VARS) delete rest[name]
+  return { ...rest, MOYAI_PI_API_KEY: env.OPENAI_API_KEY, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: piAgentDirectory(model, gateway) }
 }
 
 function piAgentDirectory(model: string, gateway: string) {
@@ -666,6 +684,12 @@ function writePiMcpServers(directory: string, servers: McpServer[]) {
     url: server.url, headers: Object.fromEntries(server.headers.map(header => [header.name, header.value])), timeout: 900,
   }]] : []))
   writeFileSync(join(directory, "mcp.json"), JSON.stringify({ mcpServers }), { mode: agentFileMode })
+}
+
+// pi-acp advertises mcpCapabilities.http as false, yet Pi reads the turn's servers from the
+// generated agent directory's mcp.json, so MCP guidance and the reply check must count it.
+function receivesHttpMcp(entry: { capabilities?: AgentCapabilities; piAgentDirectory?: string }): boolean {
+  return Boolean(entry.capabilities?.mcpCapabilities?.http || entry.piAgentDirectory)
 }
 
 function generatedPiAgentDirectory(env: NodeJS.ProcessEnv) {
@@ -2272,7 +2296,7 @@ export class AcpBridge {
                 entry.sessionId = sessionId
                 entry.cwd = cwd
               }
-              if (req.replyServer && (!entry.capabilities?.mcpCapabilities?.http || !upstreamMcp.some(server => server.name === req.replyServer))) {
+              if (req.replyServer && (!receivesHttpMcp(entry) || !upstreamMcp.some(server => server.name === req.replyServer))) {
                 emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })
               }
               clearTimeout(requestTimer)
@@ -2313,8 +2337,8 @@ export class AcpBridge {
                   const prompt = [
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
-                    req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
-                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http
+                    req.skillServer && receivesHttpMcp(entry) ? req.skillServer.instructions : null,
+                    req.additionalServers?.wait && receivesHttpMcp(entry)
                       ? backgroundWaitInstructions(req.harness.command, workspaceRoot) : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,

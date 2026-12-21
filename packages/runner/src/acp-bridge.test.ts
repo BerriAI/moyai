@@ -55,7 +55,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
     piConfig: process.env.PI_CODING_AGENT_DIR && method === "session/new" ? Object.fromEntries(["models.json", "settings.json", "mcp.json"]
       .map(name => [name, JSON.parse(fs.readFileSync(join(process.env.PI_CODING_AGENT_DIR, name), "utf8"))])) : undefined,
     piKey: process.env.MOYAI_PI_API_KEY, piOffline: process.env.PI_OFFLINE,
-    providerKeys: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "CODEX_API_KEY"].filter(name => process.env[name] !== undefined),
+    providerKeys: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "CODEX_API_KEY",
+      "OPENROUTER_API_KEY", "HF_TOKEN"].filter(name => process.env[name] !== undefined),
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     claudeEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL,
@@ -89,7 +90,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
         ...(process.env.ACP_TEST_NO_SYSTEM_PROMPT === "1" ? {} : { systemPrompt: {} }),
       },
       ...(process.env.ACP_TEST_LOAD_ONLY === "1" ? { loadSession: true } : {}),
-      mcpCapabilities: { http: true },
+      // The real pi-acp cannot take ACP mcpServers; Pi reads them from its generated mcp.json.
+      mcpCapabilities: { http: basename(process.argv[1]) !== "pi-acp" },
       ...(process.env.ACP_TEST_PROVIDERS === "1" ? { providers: {} } : {}),
     } })
   } else if (method === "authenticate" && process.env.ACP_TEST_GEMINI === "1") {
@@ -758,14 +760,23 @@ describe("ACP process reuse", () => {
     t.after(() => rm(executable))
     const log = join(root, "pi.log")
     const req = request()
-    await bridge.runTurn({ ...req, harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log },
-      additionalServers: { deploys: { url: "http://127.0.0.1:9/mcp", token: "deploy-token" } } }, root, new AbortController().signal, () => {})
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...req, harness, modelId: "openai/gpt-5.1", replyServer: "deploys",
+      env: { ACP_TEST_LOG: log, ANTHROPIC_AUTH_TOKEN: "direct", OPENROUTER_API_KEY: "direct", HF_TOKEN: "direct" },
+      additionalServers: {
+        deploys: { url: "http://127.0.0.1:9/mcp", token: "deploy-token" },
+        wait: { url: "http://127.0.0.1:9/background-wait/mcp", token: "<WAIT_GRANT>" },
+      } }, root, new AbortController().signal, event => events.push(event))
     const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
     const setup = lines.find(line => line.method === "session/new")
     // pi-acp does not forward ACP mcpServers, so they reach Pi through its own mcp.json.
     assert.equal(setup.piConfig["mcp.json"].mcpServers.deploys.url, "http://127.0.0.1:9/mcp")
     assert.equal(setup.piConfig["mcp.json"].mcpServers.deploys.headers.Authorization, "Bearer deploy-token")
     assert.equal(setup.piConfig["mcp.json"].mcpServers.deploys.timeout, 900)
+    // Pi still gets MCP guidance and reply tools even though pi-acp reports no HTTP MCP capability.
+    assert.deepEqual(setup.mcpNames, [])
+    assert.ok(events.find(event => event.type === "complete")?.text.includes(BACKGROUND_WAIT_INSTRUCTIONS))
+    assert.ok(!events.some(event => event.type === "status" && event.code === "reply_unavailable"))
     assert.deepEqual(setup.providerKeys, [])
     assert.equal(setup.piKey, req.gatewayApiKey)
     assert.equal(setup.piOffline, "1")
