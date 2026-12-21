@@ -9,7 +9,8 @@ import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
-import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
@@ -122,6 +123,15 @@ export function registerOrchestration(
     // root session into exercising the owner's account permissions.
     const delegated = Boolean(caller.parentSessionId || turn?.taskOrigin || shared)
     const restricted = background || !!caller.botId || delegated
+    // A bot owner's own live turn may hand its principal to the tasks it starts
+    // (see BotPolicy.canDelegateOwnerAccess). Background, participant-steered
+    // and task turns never pass it on.
+    const ownerTask = async () => {
+      const source = run.initiatorSource
+      if (background || shared || turn?.taskOrigin || !caller.botId || (source !== "web" && source !== "slack")) return {}
+      if (!(await BotPolicy.load(store, caller))?.canDelegateOwnerAccess(principal)) return {}
+      return { delegateMcp: true, initiator: { source, userId: principal } }
+    }
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
     const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(connections))
     const server = new McpServer(
@@ -213,7 +223,7 @@ export function registerOrchestration(
         },
       }, async ({ id, ...patch }) => scheduled(async () => {
         const automation = await automations.update(caller.userId, id, patch)
-        return { automation }
+        return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }))
 
       registerTool("delete_automation", {
@@ -245,7 +255,7 @@ export function registerOrchestration(
     }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
 
     registerTool("watch", {
-      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery. A watch replaces this session's default automatic response to a matching event.",
+      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery.",
       inputSchema: {
         repository: GitHubRepoName,
         prNumber: z.number().int().positive(),
@@ -300,7 +310,7 @@ export function registerOrchestration(
           }
           const started = await orchestrator.startTask({
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
-            bot, child: settings, prompt, operationKey,
+            bot, child: settings, prompt, operationKey, ...await ownerTask(),
           })
           if (!started) return textResult({ error: "This bot has reached its background task limit." }, true)
           return textResult({
@@ -450,7 +460,7 @@ export function registerOrchestration(
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
-        const interactive = !background && (!target.botId || (!!caller.botId && (await botContext(store, target))?.personal === true))
+        const interactive = !background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true))
         if (steerIfRunning && interactive) {
           const steered = await orchestrator.steerWebTurn({
             sessionId: target.id,
@@ -477,6 +487,8 @@ export function registerOrchestration(
           userId: caller.userId,
           teamId: caller.teamId,
           interactive, background,
+          // A worker the owner's thread prepared starts with the same grant as one started immediately.
+          ...(target.parentSessionId === caller.id && !!target.taskKey && { ownerDelegation: await ownerTask() }),
         })
         if (!started) {
           return textResult({ error: "Could not start a turn on the target session." }, true)
@@ -615,6 +627,7 @@ export function registerOrchestration(
           parentSessionId: caller.id, parentRunId: run.id,
           prompt,
           operationKey: operationKey ?? `orch-bot-${randomUUID()}`,
+          ...await ownerTask(),
         })
         if (!started) {
           return textResult({ error: "Could not delegate task to bot." }, true)

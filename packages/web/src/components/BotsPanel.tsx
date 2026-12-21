@@ -1,10 +1,10 @@
 import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Slack } from "lucide-react"
-import type { Bot, Session } from "@moyai/shared"
+import type { Bot, SandboxPlugin, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { BotAvatar, BotAvatarPicker, downloadBotAvatar } from "./BotAvatar"
+import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
@@ -21,14 +21,19 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
   open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
 }) {
   const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
+  const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "ubuntu-dev")
+  const [sandboxes, setSandboxes] = React.useState<SandboxPlugin[]>([])
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
+  React.useEffect(() => {
+    void api.listSandboxes().then(res => { if (Array.isArray(res?.sandboxes)) setSandboxes(res.sandboxes) }).catch(() => {})
+  }, [])
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!draft?.name.trim() || busy) return
     setBusy(true); setError("")
     try {
-      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor }
+      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, blueprintId }
       const res = bot ? await api.updateBot(bot, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess })
       onSaved(res.bot); onClose()
     } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
@@ -60,6 +65,17 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
       <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
         <summary>Instructions and settings</summary>
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
+        <Field label="Sandbox" hint="Execution environment, privilege level, and cleanup policy for this bot.">
+          <select value={blueprintId} onChange={e => setBlueprintId(e.target.value)}>
+            {sandboxes.length === 0 && <option value={blueprintId}>{blueprintId}</option>}
+            {sandboxes.map(s => <option key={s.id} value={s.id}>
+              {s.name} ({s.security.runAsRoot ? "root" : s.security.allowSudo ? "sudo" : "non-root"})
+            </option>)}
+            {sandboxes.length > 0 && !sandboxes.some(s => s.id === blueprintId) && (
+              <option value={blueprintId}>{blueprintId}</option>
+            )}
+          </select>
+        </Field>
         <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
       </details>
     </form>}
@@ -160,7 +176,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
     <BotAvatar bot={bot} />
     <div className="management-row-copy">
       <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
-      {bot.description && <p>{bot.description}</p>}
+      <p>{bot.description ? `${bot.description} · ` : ""}<span className="settings-tag">{bot.blueprintId}</span></p>
     </div>
     <div className="management-actions">
       {bot.enabled ? <Button variant="ghost" size="sm" disabled={Boolean(chat.opening)} onClick={() => void chat.open(bot)}>
@@ -294,7 +310,6 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
   const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.botSlack>>>()
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
-  const [avatarError, setAvatarError] = React.useState(false)
   const [retry, setRetry] = React.useState(0)
   React.useEffect(() => {
     let active = true
@@ -347,18 +362,7 @@ export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: strin
         <p>Invite @{status.name} to a channel, then mention it with your request. Replies stay in that Slack thread.</p>
         {owner && status.reauthorize && <Button variant="outline" disabled={busy || status.migrating} onClick={() => void add()}>
           <Slack />{busy ? "Connecting…" : "Reauthorize in Slack"}
-        </Button>}
-        {owner && status.appId && <div data-bot-color={bot.avatarColor}>
-          <p>Slack requires you to upload the app icon. Download this bot’s avatar and upload it under Display Information in <a
-            href={`https://api.slack.com/apps/${encodeURIComponent(status.appId)}/general`}
-            target="_blank" rel="noreferrer">Slack app settings</a>.</p>
-          <Button variant="outline" onClick={event => {
-            setAvatarError(false)
-            const tint = getComputedStyle(event.currentTarget).getPropertyValue("--tint").trim()
-            void downloadBotAvatar(bot, tint).catch(() => setAvatarError(true))
-          }}>Download avatar</Button>
-          {avatarError && <ErrorNotice>Couldn’t download this bot’s avatar. Try again.</ErrorNotice>}
-        </div>}</>
+        </Button>}</>
         : <><strong>Not connected</strong>
           {!status.available ? <p>Ask a Moyai admin to connect Slack.</p>
             : owner && status.owner !== false ? <div><Button variant="outline" disabled={busy || status.migrating} onClick={() => void add()}>

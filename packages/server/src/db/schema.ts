@@ -20,6 +20,7 @@ export const sessionsTable = pgTable("sessions", {
   linkedFromSessionId: text("linked_from_session_id"),
   botId: text("bot_id"),
   isBotChat: boolean("is_bot_chat").notNull().default(false),
+  botChatModelOverride: boolean("bot_chat_model_override").notNull().default(false),
   automationId: text("automation_id"),
   taskKey: text("task_key"),
   harnessId: text("harness_id").notNull(),
@@ -32,6 +33,8 @@ export const sessionsTable = pgTable("sessions", {
   nativeSessionId: text("native_session_id"),
   sandboxId: text("sandbox_id"),
   sandboxEndpoint: text("sandbox_endpoint"),
+  sandboxBootId: text("sandbox_boot_id"),
+  workspaceRestartNotice: text("workspace_restart_notice"),
   writerEpoch: integer("writer_epoch").notNull().default(0),
   latestCheckpointKey: text("latest_checkpoint_key"),
   checkpointNativeSessionId: text("checkpoint_native_session_id"),
@@ -169,13 +172,8 @@ export const sessionPullRequestsTable = pgTable(
     sessionId: text("session_id").notNull(),
     branch: text("branch").notNull(),
     headSha: text("head_sha").notNull(),
-    greptileCleanSha: text("greptile_clean_sha"),
-    bugbotCleanSha: text("bugbot_clean_sha"),
-    greptileTriggeredSha: text("greptile_triggered_sha"),
-    bugbotTriggeredSha: text("bugbot_triggered_sha"),
-    pendingPrompt: text("pending_prompt"),
-    pendingOperationKey: text("pending_operation_key"),
     status: text("status").notNull().default("open"),
+    closeCheckAt: timestamp("close_check_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.repository, t.prNumber] })],
@@ -205,6 +203,13 @@ export const usersTable = pgTable("users", {
 export const appSettingsTable = pgTable("app_settings", {
   key: text("key").primaryKey(),
   value: jsonb("value").notNull().$type<Record<string, unknown>>(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+})
+
+export const sandboxPluginsTable = pgTable("sandbox_plugins", {
+  id: text("id").primaryKey(),
+  plugin: jsonb("plugin").notNull().$type<Record<string, unknown>>(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
@@ -306,9 +311,12 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS title_edited BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_user_message JSONB`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS is_bot_chat BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bot_chat_model_override BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS sandbox_boot_id TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_restart_notice TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
@@ -594,6 +602,12 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   value JSONB NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`CREATE TABLE IF NOT EXISTS sandbox_plugins (
+  id TEXT PRIMARY KEY,
+  plugin JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
 `CREATE TABLE IF NOT EXISTS webhook_deliveries (
   delivery_id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
@@ -605,15 +619,12 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   session_id TEXT NOT NULL,
   branch TEXT NOT NULL,
   head_sha TEXT NOT NULL,
-  greptile_clean_sha TEXT,
-  bugbot_clean_sha TEXT,
-  greptile_triggered_sha TEXT,
-  bugbot_triggered_sha TEXT,
-  pending_prompt TEXT,
-  pending_operation_key TEXT,
   status TEXT NOT NULL DEFAULT 'open',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (repository, pr_number)
 )`,
 `CREATE INDEX IF NOT EXISTS session_pull_requests_session ON session_pull_requests (session_id)`,
+`ALTER TABLE session_pull_requests ADD COLUMN IF NOT EXISTS close_check_at TIMESTAMPTZ`,
+`CREATE INDEX IF NOT EXISTS session_pull_requests_close_check ON session_pull_requests (close_check_at, repository, pr_number)
+  WHERE close_check_at IS NOT NULL`,
 ]

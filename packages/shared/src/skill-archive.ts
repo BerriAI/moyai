@@ -23,6 +23,51 @@ export async function readSkillZip(response: Response): Promise<Buffer> {
   return Buffer.concat(chunks, bytes)
 }
 
+// A minimal stored-entry ZIP writer for hub uploads, so publishing a skill
+// written in the editor needs no archiver dependency. readSkillArchive and
+// LiteLLM's unpacker both accept the output.
+export function buildSkillArchive(files: Record<string, string | Buffer>): Buffer {
+  const chunks: Buffer[] = []
+  const directory: Buffer[] = []
+  let offset = 0
+  const entries = Object.entries(files)
+  for (const [path, content] of entries) {
+    const name = Buffer.from(path, "utf-8")
+    const data = typeof content === "string" ? Buffer.from(content, "utf-8") : content
+    const crc = crc32.buf(data) >>> 0
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4) // minimum version
+    local.writeUInt16LE(0x0800, 6) // UTF-8 names
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(data.length, 18) // stored, so both sizes match
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(name.length, 26)
+    chunks.push(local, name, data)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20 | (3 << 8), 4) // made by Unix, so external attrs carry the mode
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(0x0800, 8)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(name.length, 28)
+    central.writeUInt32LE((0o100644 << 16) >>> 0, 38) // regular, non-executable file
+    central.writeUInt32LE(offset, 42)
+    directory.push(central, name)
+    offset += 30 + name.length + data.length
+  }
+  const tail = Buffer.concat(directory)
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50, 0)
+  end.writeUInt16LE(entries.length, 8)
+  end.writeUInt16LE(entries.length, 10)
+  end.writeUInt32LE(tail.length, 12)
+  end.writeUInt32LE(offset, 16)
+  return Buffer.concat([...chunks, tail, end])
+}
+
 type SaveFile = (path: string, data: Buffer, executable: boolean) => Promise<void>
 
 // The control plane only previews the manifest. Only the sandbox writes files.
