@@ -1181,16 +1181,25 @@ export class SlackWorkspace {
    * expires. The payload digest matches deliverOnce's, so a reused request ID
    * can never pair this intent with another action's receipt.
    */
-  async saveAgentThreadIntent(binding: { installation: string; senderId: string }, deliveryKey: string, payload: { channel: string; text: string }) {
+  async saveAgentThreadIntent(binding: { installation: string; senderId: string }, deliveryKey: string, payload: { kind: string; channel: string; text: string }) {
     const key = `slack:agent-thread:${binding.installation}:${digestOf(deliveryKey)}`
-    await this.store.updateGatewayGrant(key, async () => this.box.seal(key, {
-      binding, deliveryKey, digest: digestOf(payload), text: payload.text, until: Date.now() + agentThreadIntentMs,
-    }))
+    const digest = digestOf(payload)
+    await this.store.updateGatewayGrant(key, async raw => {
+      // A reused request ID must not displace an interrupted thread's intent;
+      // the delivery layer rejects the reuse before anything is posted.
+      const held = this.box.open<{ digest: string }>(key, raw)
+      if (held && held.digest !== digest) return raw
+      return this.box.seal(key, { binding, deliveryKey, digest, text: payload.text, until: Date.now() + agentThreadIntentMs })
+    })
     return key
   }
 
-  async clearAgentThreadIntent(key: string) {
-    await this.store.updateGatewayGrant(key, async () => null)
+  /** Clears the intent only while it still describes the given payload. */
+  async clearAgentThreadIntent(key: string, digest?: string) {
+    await this.store.updateGatewayGrant(key, async raw => {
+      if (digest && this.box.open<{ digest: string }>(key, raw)?.digest !== digest) return raw
+      return null
+    })
   }
 
   private async settleAgentThreads() {
@@ -1212,12 +1221,12 @@ export class SlackWorkspace {
             await this.startAgentThread(intent.binding, delivery.receipt.channel, delivery.receipt.ts, intent.text)
           } else if (intent.until > Date.now()) continue
         }
-        await this.clearAgentThreadIntent(key)
+        await this.clearAgentThreadIntent(key, intent.digest)
       } catch (error) {
         // One failing intent must not block the rest of recovery. Repeated
         // failures end with the intent's own expiry.
         slackDecision({ installation: intent.binding.installation }, "failed", "dispatch_error", { error })
-        if (intent.until <= Date.now()) await this.clearAgentThreadIntent(key).catch(() => {})
+        if (intent.until <= Date.now()) await this.clearAgentThreadIntent(key, intent.digest).catch(() => {})
       }
     }
   }

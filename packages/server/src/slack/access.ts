@@ -440,7 +440,10 @@ export class SlackToolAccess {
     const { bot } = await this.clients()
     // The intent outlives a crash between the Slack post and the inbox ticket:
     // recovery settles a confirmed receipt of this exact payload into a session.
-    const payload = { channel, text }
+    // The kind keeps the digest distinct from send_message's, so only a
+    // start_thread delivery can ever settle into a session.
+    const payload = { kind: "start_thread", channel, text }
+    const digest = digestOf(payload)
     const intent = await this.workspace.saveAgentThreadIntent(this.binding, this.deliveryKey(requestId), payload)
     let receipt: Receipt
     try {
@@ -453,14 +456,14 @@ export class SlackToolAccess {
       // A definitively rejected post leaves nothing to recover: no receipt for
       // this payload committed. An ambiguous failure keeps the intent so
       // recovery can settle a receipt that did commit.
-      if (definitelyRejected(error)) await this.workspace.clearAgentThreadIntent(intent)
+      if (definitelyRejected(error)) await this.workspace.clearAgentThreadIntent(intent, digest)
       throw error
     }
     // A committed post keeps its intent through any later failure: recovery
     // finishes the session start instead of stranding the posted thread.
     if (!receipt.ts) throw new WorkspaceError("Slack did not confirm delivery.")
     await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text)
-    await this.workspace.clearAgentThreadIntent(intent)
+    await this.workspace.clearAgentThreadIntent(intent, digest)
     return { channel: receipt.channel, ts: receipt.ts }
   }
 
