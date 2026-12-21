@@ -14,8 +14,6 @@ One `moyai_heartbeat` event, shaped like this:
   "moyai_version": "2.0.0",
   "window_hours": 24,
   "ai_gateway_requests": 412,
-  "mcp_tool_calls": 96,
-  "skill_loads": 7,
   "uses_ai_gateway": true,
   "uses_mcp_gateway": true,
   "uses_skills_gateway": true,
@@ -30,8 +28,9 @@ One `moyai_heartbeat` event, shaped like this:
 ```
 
 - `deployment_id` is a random UUID, created on first start and stored in `app_settings`. It isn't derived from anything about the deployment.
+- MCP and skills are only yes/no: whether the deployment used them at all that day. Moyai doesn't count those calls.
 - Every other field is a count, a yes/no flag, the version, or a harness ID.
-- The counts are exact. They're read from the deployment's own Postgres (`runs`, `session_events`, `users`, `session_pull_requests`, `automations`, `bots`). For tool calls, only the tool name is read, to tell MCP-gateway and skill calls apart.
+- The counts are exact. They're read from the deployment's own Postgres (`runs`, `session_events`, `users`, `session_pull_requests`, `automations`, `bots`). For tool calls, Moyai only checks whether any tool name matches the LiteLLM MCP gateway or skill loading.
 - [`payload.ts`](payload.ts) is the full list of fields. Nothing outside it is sent.
 
 PostHog sees the IP address of the request and turns it into a country. Moyai doesn't add an IP or location to the event.

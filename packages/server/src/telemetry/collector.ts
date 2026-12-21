@@ -21,14 +21,15 @@ export async function collectHeartbeat(client: Query, deploymentId: string, vers
      FROM runs WHERE started_at >= $1`,
     [since],
   )).rows[0]
-  // A tool call is streamed as several events with the same callId, so count distinct calls.
-  // Only the tool name is read, never its input or output.
+  // Only whether a matching tool name exists is read, never tool inputs or outputs.
   const tools = (await client.query(
-    `SELECT count(DISTINCT (e.session_id, e.payload->>'callId')) FILTER (WHERE e.payload->>'name' ~ $2) AS mcp,
-            count(DISTINCT (e.session_id, e.payload->>'callId')) FILTER (WHERE e.payload->>'name' ~ $3) AS skills
-     FROM session_events e
-     WHERE e.kind = 'tool_call' AND e.created_at >= $1
-       AND e.session_id IN (SELECT session_id FROM runs WHERE started_at >= $1 - interval '1 day')`,
+    `WITH recent AS (
+       SELECT e.payload->>'name' AS name FROM session_events e
+       WHERE e.kind = 'tool_call' AND e.created_at >= $1
+         AND e.session_id IN (SELECT session_id FROM runs WHERE started_at >= $1 - interval '1 day')
+     )
+     SELECT EXISTS (SELECT 1 FROM recent WHERE name ~ $2) AS mcp,
+            EXISTS (SELECT 1 FROM recent WHERE name ~ $3) AS skills`,
     [since, MCP_GATEWAY_TOOL, SKILL_LOAD_TOOL],
   )).rows[0]
   const users = (await client.query(`SELECT count(*) AS n FROM users WHERE NOT disabled`)).rows[0]
@@ -39,7 +40,7 @@ export async function collectHeartbeat(client: Query, deploymentId: string, vers
   return new HeartbeatPayload(
     deploymentId,
     version,
-    new GatewayUsage(count(activity, "turns"), count(tools, "mcp"), count(tools, "skills")),
+    new GatewayUsage(count(activity, "turns"), tools?.mcp === true, tools?.skills === true),
     new DeploymentActivity(
       count(activity, "sessions"),
       count(activity, "users"),
