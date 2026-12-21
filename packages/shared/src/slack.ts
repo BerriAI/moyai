@@ -197,8 +197,16 @@ export const SlackUpload = z.object({
 export const SlackFileRef = z.object({ id: z.string().regex(/^F[A-Z0-9]+$/), name: z.string().optional() })
 export type SlackFileRef = z.infer<typeof SlackFileRef>
 
+/** A message share or link unfurl carried in a Slack message's attachments. */
+export interface SlackShareRef {
+  url?: string
+  author?: string
+  text?: string
+}
+
 export interface SlackThreadMessage {
   files?: SlackFileRef[]
+  shares?: SlackShareRef[]
   ts: string
   author: string
   senderId: string
