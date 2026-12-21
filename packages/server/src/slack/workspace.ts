@@ -1,13 +1,13 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
+import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { slackClient } from "./client.js"
 import { definitelyRejected, digestOf, type Receipt } from "./delivery.js"
 import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps, managedConversation } from "./managed.js"
-import type { SlackAuthorship } from "./avatar.js"
+import { firstNonEmpty, safeHttpsUrl, withSlackAuthorship, type SlackAuthorship } from "./avatar.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackMessageId, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
@@ -103,24 +103,6 @@ function fileSetChanged(previous: unknown, next: unknown) {
   return before.size !== after.size || [...before].some(id => !after.has(id))
 }
 
-function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
-  for (const value of values) {
-    const trimmed = value?.trim()
-    if (trimmed) return trimmed
-  }
-  return undefined
-}
-
-function safeHttpsUrl(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value.trim()) return undefined
-  try {
-    const url = new URL(value)
-    return url.protocol === "https:" ? url.toString() : undefined
-  } catch {
-    return undefined
-  }
-}
-
 async function lookupSlackUser(
   botToken: string,
   slackUserId: string,
@@ -211,16 +193,6 @@ function withSessionLink(body: string, link?: string) {
 
 export function formatSlackReply(text: string, link?: string) {
   return withSessionLink(formatSlackBody(text), link)
-}
-
-async function withSlackAuthorship<T>(author: SlackAuthorship | undefined, send: (author?: SlackAuthorship) => Promise<T>) {
-  try {
-    return await send(author)
-  } catch (error) {
-    if (!author || !(error instanceof WebAPIPlatformError)
-      || error.data.error !== "missing_scope" || !("needed" in error.data) || error.data.needed !== slackCustomizeScope) throw error
-    return send()
-  }
 }
 
 export async function deliverSlackReply(
