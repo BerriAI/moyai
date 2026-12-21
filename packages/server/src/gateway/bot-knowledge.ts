@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { z } from "zod"
 import type { Store } from "../db/store.js"
 import type { DelegatedGatewayLogin } from "./login.js"
@@ -10,7 +10,8 @@ type Connection = NonNullable<Awaited<ReturnType<GatewaySettings["current"]>>>
 type Registry = {
   agents: Record<string, { id: string; name: string }>
   grants: string[]
-  reader?: { user_id: string; key: string }
+  issued?: boolean
+  reader: { user_id: string; key: string }
 }
 const agent = z.object({ agent_name: z.string(), agent_id: z.string().uuid() })
 const unavailable = () => new AccountError("Bot knowledge isn’t ready. Check that the gateway service account can manage agents and their grants.", 503)
@@ -26,7 +27,7 @@ export class BotKnowledge {
   constructor(private store: Store, private settings: GatewaySettings, private login: Pick<DelegatedGatewayLogin, "seal" | "open">) {}
 
   private async connection() {
-    const connection = await this.settings.current()
+    const connection = await this.settings.botConnection()
     if (connection?.token && !isDirectProvider(connection.url)) return connection
   }
 
@@ -34,11 +35,26 @@ export class BotKnowledge {
     const connection = await this.connection()
     if (!connection) throw unavailable()
     const key = registryKey(connection)
-    const registry = this.login.open<Registry>(key, await this.store.getGatewayGrant(key))
+    const read = async () => this.login.open<Registry>(key, await this.store.getGatewayGrant(key))
+    let registry = await read()
+    if (!registry?.grants.includes(registry.agents[botId]?.id)) {
+      // A first chat can start before background provisioning has committed.
+      await this.sync()
+      registry = await read()
+    }
     const id = registry?.agents[botId]?.id
     const token = registry?.reader?.key
-    if (!id || !token) throw unavailable()
+    if (!id || !token || !registry?.grants.includes(id)) throw unavailable()
     return { id, request: (path: string, init: RequestInit) => this.settings.request({ ...connection, token }, path, init) }
+  }
+
+  async setup() {
+    const connection = await this.connection()
+    if (!connection) return
+    const response = await this.settings.request(connection, "/memory/settings", { signal: AbortSignal.timeout(3000) })
+    const data = await response.json().catch(() => null)
+    if (response.status === 404) return "upgrade" as const
+    if (response.ok && z.object({ enabled: z.literal(false) }).safeParse(data).success) return "enable" as const
   }
 
   async sync() {
@@ -58,21 +74,29 @@ export class BotKnowledge {
     if (!bots.length && !await this.store.getGatewayGrant(key)) return
     const status = await send("/memory/settings")
     if (!z.object({ enabled: z.literal(true) }).safeParse(status).success) return
+    // Persist the intended identity before any remote writes. A retry after a
+    // crash can then upsert the same user and recover the same restricted key.
+    if (!await this.store.getGatewayGrant(key)) {
+      await this.store.updateGatewayGrant(key, async previous => previous ?? this.login.seal(key, {
+        agents: {}, grants: [],
+        reader: { user_id: "moyai-memory-" + randomUUID(), key: "sk-" + randomBytes(32).toString("hex") },
+      } satisfies Registry))
+    }
     // Serialize provisioning across replicas. Keep the same agent through renames.
     await this.store.updateGatewayGrant(key, async (previous, tx) => {
       const registry = this.login.open<Registry>(key, previous)
-      if (previous && !registry) throw unavailable()
-      const agents = { ...registry?.agents }
+      if (!registry) throw unavailable()
+      const { agents, reader } = registry
       const current = await tx.listBots()
       const active = current.filter(bot => bot.enabled)
       const changed = current.filter(bot => agents[bot.id]?.name !== bot.name && (bot.enabled || agents[bot.id]))
       const removed = Object.keys(agents).filter(id => !current.some(bot => bot.id === id))
       const grants = active.map(bot => agents[bot.id]?.id)
-      if (!changed.length && !removed.length && registry?.reader &&
+      if (!changed.length && !removed.length &&
         JSON.stringify(grants.sort()) === JSON.stringify(registry.grants)) return previous
       // Recover a registration if the worker exited between the POST and commit.
       const existing = changed.some(bot => !agents[bot.id])
-        ? z.array(agent).parse(await send("/v1/agents")) : []
+        ? z.array(z.object({ agent_name: z.string(), agent_id: z.string() })).parse(await send("/v1/agents")) : []
       for (const bot of changed) {
         const name = bot.name + " (Moyai " + bot.id + ")"
         const prior = agents[bot.id]
@@ -86,18 +110,26 @@ export class BotKnowledge {
         delete agents[id]
       }
       const ids = active.map(bot => agents[bot.id].id).sort()
-      let reader = registry?.reader
-      const object_permission = { agents: ids }
-      if (!reader && ids.length) {
-        // /user/new does not apply allowed_routes to its auto-created key.
-        const user_id = "moyai-memory-" + randomUUID()
-        await send("/user/new", "POST", { user_id, user_role: "internal_user", auto_create_key: false, object_permission })
-        const issued = await send("/key/generate", "POST", { user_id, allowed_routes: ["/v1/memory", "/v1/memory/*"] })
-        reader = { user_id, key: z.object({ key: z.string().min(1) }).parse(issued).key }
-      } else if (reader && JSON.stringify(ids) !== JSON.stringify(registry?.grants)) {
-        await send("/user/update", "POST", { user_id: reader.user_id, object_permission })
+      if (JSON.stringify(ids) !== JSON.stringify(registry.grants)) {
+        await send("/user/update", "POST", {
+          user_id: reader.user_id, user_role: "internal_user", object_permission: { agents: ids },
+        })
       }
-      return this.login.seal(key, { agents, grants: ids, reader })
+      if (ids.length && !registry.issued) {
+        try {
+          const issued = await send("/key/generate", "POST", { ...reader, allowed_routes: ["/v1/memory", "/v1/memory/*"] })
+          if (z.object({ key: z.string() }).parse(issued).key !== reader.key) throw unavailable()
+        } catch {
+          // A previous request may have committed before its response was lost.
+          const probe = await this.settings.request({ ...connection, token: reader.key }, "/v1/memory?query=&page_size=1",
+            { signal: AbortSignal.timeout(3000) })
+          const result = z.object({ spaces: z.array(z.object({ scope: z.string(), scope_id: z.string() })) })
+            .safeParse(await probe.json().catch(() => null))
+          if (!probe.ok || !result.data?.spaces.some(s => s.scope === "personal" && s.scope_id === reader.user_id)) throw unavailable()
+        }
+        registry.issued = true
+      }
+      return this.login.seal(key, { ...registry, grants: ids })
     })
   }
 }

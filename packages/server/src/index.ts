@@ -290,7 +290,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes)
   registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
-  if (gatewaySettings && gatewayLogin) gateway.botKnowledge = new BotKnowledge(store, gatewaySettings, gatewayLogin)
+  if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
+    gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)
+  }
   const syncBots = () => {
     void gateway.botKnowledge?.sync().catch(() => app.log.warn("Bot knowledge registration failed. Will retry."))
   }

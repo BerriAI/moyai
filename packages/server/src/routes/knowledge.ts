@@ -119,6 +119,10 @@ export function registerKnowledge(app: FastifyInstance, config: AppConfig, gatew
         return await knowledge.change(entry!, update?.content)
       } catch (error) {
         const problem = failure(error)
+        if (params && !botId && problem.statusCode === 403) {
+          const setup = await gateway.botKnowledge?.setup().catch(() => undefined)
+          if (setup) return { setup }
+        }
         return reply.code(problem.statusCode).send({ error: problem.message })
       }
     } })

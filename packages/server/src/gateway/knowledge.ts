@@ -61,16 +61,18 @@ export class Knowledge {
     const { scope, scope_id, query = "", page = 1, page_size = 50 } = filters
     if (this.bot && !scope) {
       // Never mix a user's personal facts into a bot turn.
-      const [own, ...shared] = await Promise.all((["agent", "team", "org"] as const).map(
-        part => this.search({ ...filters, scope: part })))
-      if ("setup" in own) return own
-      for (const result of shared) {
+      const scopes = ["agent", "team", "org"] as const
+      const pages: KnowledgePage[] = []
+      const results = await Promise.all(scopes.map(part => this.search({ ...filters, scope: part, page: 1 })))
+      for (const result of results) {
         if ("setup" in result) return result
-        own.spaces.push(...result.spaces)
-        own.memories.push(...result.memories)
-        own.total = Math.max(own.total, result.total)
+        pages.push(result)
       }
-      return own
+      return combinedPage(pages, page, page_size, async (index, number) => {
+        const next = await this.search({ ...filters, scope: scopes[index], page: number })
+        if ("setup" in next) throw forbidden()
+        return next
+      })
     }
     const target = scope ? this.target(scope, scope_id) : { request: this.user, scope_id }
     const params = new URLSearchParams({ query, page: String(page), page_size: String(page_size) })
@@ -84,6 +86,10 @@ export class Knowledge {
       if (!result.spaces.some(s => s.scope === "agent" && s.scope_id === this.bot!.id)) throw forbidden()
       result.spaces = [{ scope, scope_id: this.bot!.id, name: this.bot!.name }]
     } else {
+      // Older builds may include unrelated agent rows in an unscoped response.
+      const visible = result.memories.filter(m => m.scope !== "agent")
+      result.total -= result.memories.length - visible.length
+      result.memories = visible
       result.spaces = result.spaces.filter(s => s.scope !== "agent" && (!this.bot || s.scope === scope))
     }
     if (result.memories.some(m => !result.spaces.some(s => s.scope === m.scope && s.scope_id === m.scope_id))) throw forbidden()
@@ -115,4 +121,39 @@ export class Knowledge {
     await send(request, path, content === undefined ? "DELETE" : "PUT", content === undefined ? undefined : { content })
     return { ok: true }
   }
+}
+
+// Interleave equally ranked matches so a long bot history cannot hide the
+// first team or organization match. Each source retains its gateway ordering.
+async function combinedPage(pages: KnowledgePage[], page: number, size: number,
+  fetchPage: (index: number, page: number) => Promise<KnowledgePage>): Promise<KnowledgePage> {
+  const total = pages.reduce((sum, p) => sum + p.total, 0)
+  const spaces = pages.flatMap(p => p.spaces)
+  const start = (page - 1) * size
+  if (start >= total) return { spaces, total, memories: [] }
+
+  // Find the first rank on this page without loading every preceding page.
+  const before = (rank: number) => pages.reduce((sum, p) => sum + Math.min(rank, p.total), 0)
+  let rank = 0
+  let end = start + 1
+  while (rank + 1 < end) {
+    const mid = Math.floor((rank + end) / 2)
+    if (before(mid) <= start) rank = mid
+    else end = mid
+  }
+  const rows: Promise<KnowledgeEntry | undefined>[] = []
+  const sources = pages.map(p => new Map([[1, Promise.resolve(p)]]))
+  let offset = before(rank)
+  for (; offset < Math.min(total, start + size); rank++) {
+    for (const [i, source] of pages.entries()) {
+      if (rank >= source.total || offset++ < start) continue
+      const number = Math.floor(rank / size) + 1
+      const current = sources[i].get(number) ?? fetchPage(i, number)
+      sources[i].set(number, current)
+      const index = rank % size
+      rows.push(current.then(p => p.memories[index]))
+      if (rows.length === size) break
+    }
+  }
+  return { spaces, total, memories: (await Promise.all(rows)).filter((m): m is KnowledgeEntry => !!m) }
 }

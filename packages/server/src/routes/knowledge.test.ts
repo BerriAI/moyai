@@ -30,6 +30,11 @@ it("detects legacy and disabled memory without returning legacy contents", async
     detail: "Content search requires a gateway user or an authenticated agent.",
   }, { status: 403 }))
   assert.deepEqual(await disabled.search({}), { setup: "enable" })
+  const mixed = new Knowledge(async () => page([personal, agent], [{ ...fact, ...personal }, { ...fact, ...agent }]))
+  const all = await mixed.search({})
+  assert.ok("spaces" in all)
+  assert.deepEqual(all.spaces, [personal])
+  assert.deepEqual(all.memories.map(m => m.scope), ["personal"])
   await assert.rejects(() => legacy.save("test", "agent", agent.scope_id))
 })
 
@@ -58,35 +63,62 @@ it("keeps user notes separate from a bot even when a caller supplies a known fac
   await assert.rejects(() => new Knowledge(async () => Response.json({ ...fact, ...agent })).change(fact.memory_id))
 })
 
+it("paginates unequal inherited sources as one ranked list", async () => {
+  const org = { ...team, scope: "org", scope_id: "org" }
+  const slices = [[agent, 2], [team, 7], [org, 1]] as const
+  const request = async (path: string) => {
+    const params = new URL(path, "https://example.test").searchParams
+    const [space, total] = slices.find(([s]) => s.scope === params.get("scope"))!
+    const start = (Number(params.get("page")) - 1) * 3
+    const all = Array.from({ length: total }, (_, i) => ({ ...fact, ...space, value: space.scope + i }))
+    return Response.json({ total, spaces: [space], memories: all.slice(start, start + 3) })
+  }
+  const knowledge = new Knowledge(request, { request, id: agent.scope_id, name: bot.name })
+  const values = []
+  for (let page = 1; page <= 4; page++) {
+    const data = await knowledge.search({ page, page_size: 3 })
+    assert.ok("memories" in data)
+    assert.equal(data.total, 10)
+    assert.equal(data.memories.length, page === 4 ? 1 : 3)
+    values.push(...data.memories.map(m => m.value))
+  }
+  assert.deepEqual(values, ["agent0", "team0", "org0", "agent1", "team1", "team2", "team3", "team4", "team5", "team6"])
+})
+
 it("backfills once, preserves the agent through renames, and updates only the dedicated identity", async () => {
   const store = new MemoryStore()
   const settings = new GatewaySettings(config, store)
   settings.current = async () => ({ url: "https://gateway.example.test", method: "service-account", token: randomUUID() })
-  const issued = randomUUID()
+  let issued = ""
   let registrations = 0
+  let registered: object[] = []
   let identity = ""
   let deleted = false
   settings.request = async (connection, path, init) => {
     const body = init.body && JSON.parse(String(init.body))
     if (path === "/memory/settings") return Response.json({ enabled: true })
-    if (path === "/v1/agents" && !body) return Response.json([])
-    if (path === "/v1/agents") registrations++
-    if (path === "/user/new") {
-      assert.equal(body.auto_create_key, false)
-      identity = body.user_id
-      assert.deepEqual(body.object_permission.agents, [agent.scope_id])
-      return Response.json({})
+    if (path === "/v1/agents" && !body) return Response.json(registered)
+    if (path === "/v1/agents") {
+      registrations++
+      registered = [{ agent_id: agent.scope_id, agent_name: body.agent_name }]
     }
     if (path === "/key/generate") {
       assert.equal(body.user_id, identity)
       assert.deepEqual(body.allowed_routes, ["/v1/memory", "/v1/memory/*"])
+      if (!issued) {
+        issued = body.key
+        throw new Error("Interrupted")
+      }
+      assert.equal(body.key, issued)
       return Response.json({ key: issued })
     }
     if (path === "/user/update") {
+      if (!identity) identity = body.user_id
       assert.equal(body.user_id, identity)
-      assert.deepEqual(body.object_permission.agents, [])
+      assert.deepEqual(body.object_permission.agents, deleted ? [] : [agent.scope_id])
       return Response.json({})
     }
+    if (path.includes("/v1/memory?")) return Response.json({}, { status: 401 })
     if (path === "/v1/memory") {
       assert.equal(connection.token, issued)
       return page([agent])
@@ -97,7 +129,8 @@ it("backfills once, preserves the agent through renames, and updates only the de
   const box = new SecretBox(randomUUID())
   const registry = new BotKnowledge(store, settings, box)
   await store.upsertBot(bot)
-  await Promise.all([registry.sync(), registry.sync()])
+  await assert.rejects(registry.sync())
+  await Promise.all([registry.sync(), registry.forBot(bot.id)])
   await store.upsertBot({ ...bot, name: "Renamed" })
   await registry.sync()
   const grant = await registry.forBot(bot.id)
@@ -109,6 +142,12 @@ it("backfills once, preserves the agent through renames, and updates only the de
   await registry.sync()
   assert.ok(deleted)
   await assert.rejects(() => registry.forBot(bot.id))
+})
+
+it("uses the deployment connection for native LiteLLM sign-in", async () => {
+  const url = "https://gateway.example.test"
+  const settings = new GatewaySettings({ ...config, authMode: "litellm", litellmApiUrl: url, litellmApiKey: randomUUID() }, new MemoryStore())
+  assert.equal((await settings.botConnection())?.url, url)
 })
 
 it("binds the four MCP tools to the current bot, principal and active turn", async t => {

@@ -175,7 +175,7 @@ export function KnowledgeSettings() {
       <div className="knowledge-toolbar">
         <nav aria-label="Knowledge categories">{(Object.keys(labels) as Tab[]).map(t =>
           <button key={t} aria-pressed={t === tab} onClick={() => select(t)}>{labels[t]}</button>)}</nav>
-        <SearchField value={query} onChange={q => { setQuery(q); setPage(1) }} placeholder="Search knowledge" />
+        <SearchField value={query} onChange={q => { setQuery(q.slice(0, 300)); setPage(1) }} placeholder="Search knowledge" />
       </div>
       {tab !== "personal" && tab !== "all" && <div className="knowledge-chips">
         {tab !== "agent" && <button aria-pressed={!id} onClick={() => select(tab)}>All {labels[tab].toLowerCase()}</button>}

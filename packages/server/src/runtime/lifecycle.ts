@@ -1886,7 +1886,7 @@ export class SessionOrchestrator {
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
       (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
-        ? knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.loginRevision ?? undefined)
+        ? knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)
         : undefined,
     ])
     const access = policy ? policy.withholdUnusable(granted) : granted
