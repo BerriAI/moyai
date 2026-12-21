@@ -8,15 +8,15 @@ function count(row: Record<string, unknown> | undefined, key: string): number {
   return Number(row?.[key] ?? 0)
 }
 
-/** Reads exact values for the window starting at `since` from the deployment's own Postgres. */
-export async function collectHeartbeat(client: Query, deploymentId: string, version: string, since: Date): Promise<HeartbeatPayload> {
+/** Reads exact values for the window [since, until) from the deployment's own Postgres. */
+export async function collectHeartbeat(client: Query, deploymentId: string, version: string, since: Date, until = new Date()): Promise<HeartbeatPayload> {
   // One pooled client cannot run queries in parallel, so these run in order.
   const activity = (await client.query(
     `SELECT count(*) AS turns, count(DISTINCT session_id) AS sessions,
             count(DISTINCT initiator_user_id) AS users,
             coalesce(array_agg(DISTINCT harness_id), '{}') AS harnesses
-     FROM runs WHERE started_at >= $1`,
-    [since],
+     FROM runs WHERE started_at >= $1 AND started_at < $2`,
+    [since, until],
   )).rows[0]
   // Timestamps written by the gateway relay when it forwards an MCP call or a remote skill load.
   const usage = await client.query(
@@ -25,7 +25,7 @@ export async function collectHeartbeat(client: Query, deploymentId: string, vers
   )
   const usedSince = (key: string) => usage.rows.some(row => row.key === key && Date.parse(row.at) >= since.getTime())
   const users = (await client.query(`SELECT count(*) AS n FROM users WHERE NOT disabled`)).rows[0]
-  const pulls = (await client.query(`SELECT count(*) AS n FROM session_pull_requests WHERE updated_at >= $1`, [since])).rows[0]
+  const pulls = (await client.query(`SELECT count(*) AS n FROM session_pull_requests WHERE updated_at >= $1 AND updated_at < $2`, [since, until])).rows[0]
   const automations = (await client.query(`SELECT count(*) AS n FROM automations`)).rows[0]
   const bots = (await client.query(`SELECT count(*) AS n FROM bots`)).rows[0]
 
@@ -42,5 +42,6 @@ export async function collectHeartbeat(client: Query, deploymentId: string, vers
       count(bots, "n"),
       Array.isArray(activity?.harnesses) ? activity.harnesses.map(String) : [],
     ),
+    Math.round((until.getTime() - since.getTime()) / 360_000) / 10,
   )
 }

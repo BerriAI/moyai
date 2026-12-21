@@ -436,7 +436,9 @@ $$`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
-`CREATE INDEX IF NOT EXISTS runs_started_at ON runs (started_at)`,
+// CONCURRENTLY so upgrading a deployment with a large runs table doesn't block new turns.
+// Bootstrap runs each statement in its own implicit transaction, which CONCURRENTLY needs.
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS runs_started_at ON runs (started_at)`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (

@@ -34,14 +34,14 @@ export class DeploymentActivity {
 
 /** One daily event for one deployment. */
 export class HeartbeatPayload {
-  readonly windowHours = 24
-
   constructor(
     /** Random UUID generated on first start. Not derived from anything about the deployment. */
     readonly deploymentId: string,
     readonly moyaiVersion: string,
     readonly gateways: GatewayUsage,
     readonly activity: DeploymentActivity,
+    /** Hours since the previous heartbeat, so windows line up back to back. Usually about 24. */
+    readonly windowHours = 24,
   ) {}
 
   /** Flat properties as they appear in PostHog. */

@@ -14,6 +14,7 @@ const STATE_KEY = "telemetry.heartbeat"
 // Any constant works; it only keeps replicas from sending the same day twice.
 const LOCK_ID = 0x6d6f7961
 const DAY_MS = 86_400_000
+const MAX_WINDOW_MS = 2 * DAY_MS
 
 export interface HeartbeatOptions {
   version: string
@@ -26,7 +27,7 @@ export interface HeartbeatOptions {
   signal?: AbortSignal
 }
 
-interface HeartbeatState { deploymentId?: string; firstSeenAt?: string; lastSentDay?: string }
+interface HeartbeatState { deploymentId?: string; firstSeenAt?: string; lastSentDay?: string; lastSentAt?: string }
 
 type Client = Pick<pg.PoolClient, "query" | "release">
 type Pool = { connect(): Promise<Client> }
@@ -97,8 +98,15 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
       await client.query("ROLLBACK")
       return undefined
     }
-    const payload = await collectHeartbeat(client, state.deploymentId, options.version, new Date(now.getTime() - DAY_MS))
-    await saveState(client, { ...state, lastSentDay: day })
+    // Each heartbeat covers the time since the previous one, so consecutive events never
+    // overlap or leave a gap however far apart the hourly checks land. After a long
+    // outage (or no earlier send) it falls back to the last 24 hours.
+    const lastSent = Date.parse(state.lastSentAt ?? "")
+    const since = Number.isFinite(lastSent) && lastSent < now.getTime() && now.getTime() - lastSent <= MAX_WINDOW_MS
+      ? new Date(lastSent)
+      : new Date(now.getTime() - DAY_MS)
+    const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, now)
+    await saveState(client, { ...state, lastSentDay: day, lastSentAt: now.toISOString() })
     await client.query("COMMIT")
     claimed = { payload, previous: state }
   } catch (error) {

@@ -142,6 +142,43 @@ describe("usage heartbeat", () => {
     }
   })
 
+  it("covers back-to-back windows, so each turn is reported exactly once", async t => {
+    const database = process.env.MOYAI_TEST_DATABASE_URL
+    if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+    const pool = new pg.Pool({ connectionString: database, max: 2 })
+    const store = new PostgresStore(pool)
+    await store.init()
+    const session = `hb-window-${Date.now()}`
+    const at = (iso: string) => Date.parse(iso)
+    try {
+      await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
+      await pool.query(
+        `INSERT INTO runs (id, session_id, operation_key, status, prompt, harness_id, model_id, writer_epoch, started_at)
+         SELECT $1 || '-' || n, $1, 'op-' || n, 'done', 'p', 'claude', 'm', 1, ts
+         FROM unnest($2::timestamptz[]) WITH ORDINALITY AS t(ts, n)`,
+        [session, ["2025-06-02T11:00:00Z", "2025-06-02T13:00:00Z", "2025-06-03T00:10:00Z", "2025-06-03T01:00:00Z"]],
+      )
+      const { sent, fetch } = recorder()
+      let now = at("2025-06-01T12:00:00Z")
+      const options = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://example.test"], fetch, now: () => new Date(now) }
+      await sendHeartbeat(pool, options)
+      now = at("2025-06-02T12:00:00Z")
+      assert.ok(await sendHeartbeat(pool, options))
+      // The next UTC day's check lands only 12.5 hours later.
+      now = at("2025-06-03T00:30:00Z")
+      assert.ok(await sendHeartbeat(pool, options))
+      assert.equal(sent.length, 2)
+      assert.equal(sent[0].body.properties.turns, 1, "11:00 falls in the first window")
+      assert.equal(sent[0].body.properties.window_hours, 24, "the first send covers the last 24 hours")
+      assert.equal(sent[1].body.properties.turns, 2, "13:00 and 00:10 fall in the second window; 01:00 is after it")
+      assert.equal(sent[1].body.properties.window_hours, 12.5)
+    } finally {
+      await pool.query("DELETE FROM runs WHERE session_id = $1", [session])
+      await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
+      await store.close()
+    }
+  })
+
   it("waits a day, sends once per day, and honors the admin toggle", async t => {
     const database = process.env.MOYAI_TEST_DATABASE_URL
     if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
