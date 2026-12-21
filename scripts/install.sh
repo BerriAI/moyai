@@ -5,6 +5,12 @@ set -euo pipefail
 
 SCRIPT_NAME="${0##*/}"
 case "$SCRIPT_NAME" in bash | sh | -bash | "") SCRIPT_NAME="install.sh" ;; esac
+# Empty when the script is piped into bash rather than run from a checkout.
+SCRIPT_DIR=""
+case "${BASH_SOURCE[0]:-}" in
+  */*) SCRIPT_DIR="${BASH_SOURCE[0]%/*}" ;;
+  ?*) SCRIPT_DIR="." ;;
+esac
 
 # ---------------------------------------------------------------------------
 # Settings. Every value can come from the environment or from a flag.
@@ -52,6 +58,7 @@ POSTGRES_STORAGE_CLASS="${POSTGRES_STORAGE_CLASS:-}"
 
 # Temporal
 TEMPORAL_NAMESPACE="${TEMPORAL_NAMESPACE:-temporal}"
+TEMPORAL_CHART="${TEMPORAL_CHART:-}"
 TEMPORAL_CHART_VERSION="${TEMPORAL_CHART_VERSION:-1.9.0}"
 TEMPORAL_ADDRESS="${TEMPORAL_ADDRESS:-}"
 TEMPORAL_WORKFLOW_NAMESPACE="${TEMPORAL_WORKFLOW_NAMESPACE:-moyai}"
@@ -65,9 +72,30 @@ TEMPORAL_VALUES_FILES=()
 OPENSANDBOX_NAMESPACE="${OPENSANDBOX_NAMESPACE:-opensandbox-system}"
 SANDBOX_NAMESPACE="${SANDBOX_NAMESPACE:-opensandbox}"
 OPENSANDBOX_VERSION="${OPENSANDBOX_VERSION:-1.3.1}"
+OPENSANDBOX_CHART="${OPENSANDBOX_CHART:-}"
+OPENSANDBOX_IMAGE_REGISTRY="${OPENSANDBOX_IMAGE_REGISTRY:-sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com}"
+OPENSANDBOX_SCOPED_RBAC="${OPENSANDBOX_SCOPED_RBAC:-false}"
 OPENSANDBOX_DOMAIN="${OPENSANDBOX_DOMAIN:-}"
 OPENSANDBOX_PROTOCOL="${OPENSANDBOX_PROTOCOL:-http}"
 OPENSANDBOX_VALUES_FILES=()
+
+# The OpenSandbox release this script installs by default. Its chart is vendored
+# in charts/vendor/opensandbox (see UPSTREAM.md there). Without a checkout, the
+# same commit is downloaded and checked against the archive checksum.
+OSB_PINNED_VERSION="1.3.1"
+OSB_PINNED_COMMIT="0ffc3cf1b75b88027dd208582366944e7bb0dd2d"
+OSB_SOURCE_SHA256="7f5597d9ca7cc52f771300e0d95b42afcffae0b4ddf2d6bcea26dc2308358f12"
+# Image index digests of the release-$OSB_PINNED_VERSION images. They are the same
+# on the upstream registry and on Docker Hub (docker.io/opensandbox/*).
+osb_digest() {
+  case "$1" in
+    server) printf 'sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985' ;;
+    controller) printf 'sha256:fd5d485a4c3e409f72971812f4c3634a8b266acc4c26ce6537baa39bc3cc9b18' ;;
+    execd) printf 'sha256:773e18fdef801f446f084bda3ed38271731e79549abf27e505a3e8cc8915cda8' ;;
+    egress) printf 'sha256:848590c0e39639f6054337834b200bbc610e3cb3a0769bad5faf978b2956c9dd' ;;
+    image-committer) printf 'sha256:35df1271820ecc4afced80165107e2f19c583e2420c2db2c5e4ece0fb790e649' ;;
+  esac
+}
 
 # Fixed Secret names, matching docs/deploy.md.
 DB_SECRET="moyai-db"
@@ -115,7 +143,9 @@ Cluster:
 Moyai:
   -n, --namespace NS         Default: moyai
   --release NAME             Helm release name. Default: moyai
-  --version VERSION          Chart version. Default: the latest release.
+  --version VERSION          Chart version. Default: the latest release, looked
+                             up once and printed in the plan. Pass it to repeat
+                             the same install.
   --chart REF                Chart reference or local path.
                              Default: oci://ghcr.io/berriai/charts/moyai
   --public-url URL           URL users open in the browser. Default:
@@ -153,6 +183,8 @@ PostgreSQL (--with-postgres):
 
 Temporal:
   --temporal-namespace NS    Kubernetes namespace. Default: temporal
+  --temporal-chart REF       Chart path or OCI reference, e.g. a mirror.
+                             Default: temporal from https://temporalio.github.io/helm-charts
   --temporal-chart-version V Default: $TEMPORAL_CHART_VERSION
   --temporal-db-addr H:PORT  PostgreSQL holding the two Temporal databases.
   --temporal-db-user USER    Owner of those databases. Needs TEMPORAL_DB_PASSWORD.
@@ -168,7 +200,20 @@ OpenSandbox:
   --opensandbox-namespace NS Controller and server namespace.
                              Default: opensandbox-system
   --sandbox-namespace NS     Namespace sandbox Pods run in. Default: opensandbox
-  --opensandbox-version V    Default: $OPENSANDBOX_VERSION
+  --opensandbox-version V    Default: $OSB_PINNED_VERSION. Another version needs
+                             --opensandbox-chart, and its images are not
+                             pinned by digest.
+  --opensandbox-chart REF    Umbrella chart directory, .tgz or OCI reference,
+                             e.g. a mirror. Default: the vendored chart in
+                             charts/vendor/opensandbox, or the same commit
+                             downloaded and checksum-verified.
+  --opensandbox-image-registry HOST[/PATH]
+                             Pull OpenSandbox images from this registry, as
+                             HOST[/PATH]/opensandbox/NAME. Default:
+                             $OPENSANDBOX_IMAGE_REGISTRY
+  --opensandbox-scoped-rbac  Grant OpenSandbox secrets and pods/exec access in
+                             the sandbox namespace only, instead of cluster-wide.
+                             Needs a checkout of this repository, node and Helm 3.
   --opensandbox-values FILE  Extra OpenSandbox values file. Repeatable.
   --opensandbox-domain H:PORT
                              Use an OpenSandbox server you already run. Implies
@@ -270,6 +315,7 @@ while [ $# -gt 0 ]; do
     --uninstall) ACTION="uninstall"; takes_value="false" ;;
     --with-postgres) has postgres || COMPONENTS="postgres,$COMPONENTS"; takes_value="false" ;;
     --prepull) MOYAI_PREPULL="true"; takes_value="false" ;;
+    --opensandbox-scoped-rbac) OPENSANDBOX_SCOPED_RBAC="true"; takes_value="false" ;;
     --components) COMPONENTS="$val" ;;
     --skip) SKIP="${SKIP:+$SKIP,}$val" ;;
     --context) KUBE_CONTEXT="$val" ;;
@@ -302,6 +348,7 @@ while [ $# -gt 0 ]; do
     --postgres-storage-class) POSTGRES_STORAGE_CLASS="$val" ;;
     --postgres-image) POSTGRES_IMAGE="$val" ;;
     --temporal-namespace) TEMPORAL_NAMESPACE="$val" ;;
+    --temporal-chart) TEMPORAL_CHART="$val" ;;
     --temporal-chart-version) TEMPORAL_CHART_VERSION="$val" ;;
     --temporal-db-addr) TEMPORAL_DB_ADDR="$val" ;;
     --temporal-db-user) TEMPORAL_DB_USER="$val" ;;
@@ -313,6 +360,8 @@ while [ $# -gt 0 ]; do
     --opensandbox-namespace) OPENSANDBOX_NAMESPACE="$val" ;;
     --sandbox-namespace) SANDBOX_NAMESPACE="$val" ;;
     --opensandbox-version) OPENSANDBOX_VERSION="$val" ;;
+    --opensandbox-chart) OPENSANDBOX_CHART="$val" ;;
+    --opensandbox-image-registry) OPENSANDBOX_IMAGE_REGISTRY="$val" ;;
     --opensandbox-values) OPENSANDBOX_VALUES_FILES+=("$val") ;;
     --opensandbox-domain) OPENSANDBOX_DOMAIN="$val"; SKIP="${SKIP:+$SKIP,}opensandbox" ;;
     --opensandbox-protocol) OPENSANDBOX_PROTOCOL="$val" ;;
@@ -349,6 +398,30 @@ done
 for tool in kubectl helm openssl curl tar base64; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required but was not found on PATH"
 done
+
+OSB_POST_RENDERER=""
+if has opensandbox && [ "$ACTION" = "install" ]; then
+  if [ "$OPENSANDBOX_VERSION" != "$OSB_PINNED_VERSION" ] && [ -z "$OPENSANDBOX_CHART" ]; then
+    die "this script installs OpenSandbox $OSB_PINNED_VERSION; for $OPENSANDBOX_VERSION also pass --opensandbox-chart"
+  fi
+  OPENSANDBOX_IMAGE_REGISTRY="${OPENSANDBOX_IMAGE_REGISTRY%/}"
+  [ -n "$OPENSANDBOX_IMAGE_REGISTRY" ] || die "--opensandbox-image-registry cannot be empty"
+  case "$OPENSANDBOX_SCOPED_RBAC" in
+    true)
+      if [ -z "$SCRIPT_DIR" ] || [ ! -f "$SCRIPT_DIR/opensandbox-scoped-rbac.mjs" ]; then
+        die "--opensandbox-scoped-rbac needs scripts/opensandbox-scoped-rbac.mjs: run install.sh from a checkout of the Moyai repository"
+      fi
+      OSB_POST_RENDERER="$(cd "$SCRIPT_DIR" && pwd)/opensandbox-scoped-rbac.mjs"
+      command -v node >/dev/null 2>&1 || die "--opensandbox-scoped-rbac needs node on PATH"
+      case "$(helm version --template '{{.Version}}' 2>/dev/null)" in
+        v3.*) ;;
+        *) die "--opensandbox-scoped-rbac needs Helm 3, which runs post-renderers as executables" ;;
+      esac
+      ;;
+    false) ;;
+    *) die "OPENSANDBOX_SCOPED_RBAC must be true or false" ;;
+  esac
+fi
 if [ -z "$KUBE_CONTEXT" ]; then
   KUBE_CONTEXT="$(kubectl config current-context 2>/dev/null)" || die "kubectl has no current context; pass --context"
 fi
@@ -435,6 +508,14 @@ if has moyai; then
   fi
 fi
 
+# Install an explicit chart version, so running the script again repeats it.
+MOYAI_VERSION_NOTE=""
+if has moyai && [ -z "$MOYAI_VERSION" ]; then
+  MOYAI_VERSION="$(helm show chart "$MOYAI_CHART" 2>/dev/null | awk '/^version:/ { gsub(/["\047]/, "", $2); print $2; exit }')" || true
+  [ -n "$MOYAI_VERSION" ] || die "could not look up the latest version of $MOYAI_CHART; pass --version"
+  MOYAI_VERSION_NOTE=" (latest; pass --version $MOYAI_VERSION to repeat this install)"
+fi
+
 # ---------------------------------------------------------------------------
 # Plan
 # ---------------------------------------------------------------------------
@@ -443,17 +524,19 @@ info "cluster:      $KUBE_CONTEXT"
 info "components:   $COMPONENTS"
 if has postgres; then info "postgres:     namespace $POSTGRES_NAMESPACE, $POSTGRES_IMAGE, $POSTGRES_STORAGE volume (evaluation only)"; fi
 if has temporal; then
-  info "temporal:     namespace $TEMPORAL_NAMESPACE, chart $TEMPORAL_CHART_VERSION, database $TEMPORAL_DB_USER@$TEMPORAL_DB_ADDR"
+  info "temporal:     namespace $TEMPORAL_NAMESPACE, chart ${TEMPORAL_CHART:-temporal} $TEMPORAL_CHART_VERSION, database $TEMPORAL_DB_USER@$TEMPORAL_DB_ADDR"
 elif has moyai; then
   info "temporal:     existing, $TEMPORAL_ADDRESS"
 fi
 if has opensandbox; then
   info "opensandbox:  namespace $OPENSANDBOX_NAMESPACE, sandboxes in $SANDBOX_NAMESPACE, version $OPENSANDBOX_VERSION"
+  info "              chart ${OPENSANDBOX_CHART:-commit $OSB_PINNED_COMMIT}, images from $OPENSANDBOX_IMAGE_REGISTRY"
+  if [ "$OPENSANDBOX_SCOPED_RBAC" = "true" ]; then info "              secrets and pods/exec access limited to $SANDBOX_NAMESPACE"; fi
 elif has moyai; then
   info "opensandbox:  existing, $OPENSANDBOX_PROTOCOL://$OPENSANDBOX_DOMAIN"
 fi
 if has moyai; then
-  info "moyai:        namespace $MOYAI_NAMESPACE, release $MOYAI_RELEASE, chart $MOYAI_CHART ${MOYAI_VERSION:-latest}"
+  info "moyai:        namespace $MOYAI_NAMESPACE, release $MOYAI_RELEASE, chart $MOYAI_CHART $MOYAI_VERSION$MOYAI_VERSION_NOTE"
   info "public URL:   $MOYAI_PUBLIC_URL"
 fi
 confirm "Install into this cluster?"
@@ -592,9 +675,13 @@ EOF
 EOF
   } >"$TMP_DIR/temporal-values.yaml"
 
-  local args=(-n "$TEMPORAL_NAMESPACE" upgrade --install temporal temporal
-    --repo https://temporalio.github.io/helm-charts --version "$TEMPORAL_CHART_VERSION"
-    --wait --timeout "$TIMEOUT" -f "$TMP_DIR/temporal-values.yaml")
+  local args=(-n "$TEMPORAL_NAMESPACE" upgrade --install temporal)
+  if [ -n "$TEMPORAL_CHART" ]; then
+    args+=("$TEMPORAL_CHART")
+  else
+    args+=(temporal --repo https://temporalio.github.io/helm-charts)
+  fi
+  args+=(--version "$TEMPORAL_CHART_VERSION" --wait --timeout "$TIMEOUT" -f "$TMP_DIR/temporal-values.yaml")
   local file
   for file in ${TEMPORAL_VALUES_FILES[@]+"${TEMPORAL_VALUES_FILES[@]}"}; do args+=(-f "$file"); done
   if [ "$DRY_RUN" = "true" ]; then sed 's/^/    /' "$TMP_DIR/temporal-values.yaml"; fi
@@ -605,6 +692,65 @@ EOF
 # OpenSandbox
 # ---------------------------------------------------------------------------
 OSB_API_KEY="${OPENSANDBOX_API_KEY:-}"
+
+# osb_tag NAME and osb_image NAME: the tag, and the full reference, of an
+# OpenSandbox image. The pinned release is also pinned by digest.
+osb_tag() {
+  if [ "$OPENSANDBOX_VERSION" = "$OSB_PINNED_VERSION" ]; then
+    printf 'release-%s@%s' "$OPENSANDBOX_VERSION" "$(osb_digest "$1")"
+  else
+    printf 'release-%s' "$OPENSANDBOX_VERSION"
+  fi
+}
+osb_image() { printf '%s/opensandbox/%s:%s' "$OPENSANDBOX_IMAGE_REGISTRY" "$1" "$(osb_tag "$1")"; }
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1
+}
+
+# Set OSB_CHART_PATH to a local copy of the OpenSandbox umbrella chart with its
+# subcharts in charts/. OpenSandbox publishes the chart in its source tree, not
+# in a chart repository.
+OSB_CHART_PATH=""
+prepare_opensandbox_chart() {
+  local root="$TMP_DIR/opensandbox"
+  local vendored="${SCRIPT_DIR:+$SCRIPT_DIR/../charts/vendor/opensandbox}"
+  mkdir -p "$root"
+  case "$OPENSANDBOX_CHART" in
+    oci://*)
+      info "pulling $OPENSANDBOX_CHART $OPENSANDBOX_VERSION"
+      helm pull "$OPENSANDBOX_CHART" --version "$OPENSANDBOX_VERSION" --untar --untardir "$root" >/dev/null
+      ;;
+    "")
+      if [ -n "$vendored" ] && [ -f "$vendored/opensandbox/Chart.yaml" ]; then
+        info "using the OpenSandbox chart vendored in charts/vendor/opensandbox"
+        cp -R "$vendored/." "$root/"
+      else
+        info "downloading OpenSandbox $OSB_PINNED_VERSION, commit $OSB_PINNED_COMMIT"
+        local archive="$TMP_DIR/opensandbox-src.tar.gz"
+        curl -fsSL -o "$archive" "https://github.com/opensandbox-group/OpenSandbox/archive/$OSB_PINNED_COMMIT.tar.gz"
+        [ "$(sha256_of "$archive")" = "$OSB_SOURCE_SHA256" ] ||
+          die "the OpenSandbox source archive does not match its pinned checksum"
+        tar -xzf "$archive" -C "$root" --strip-components 3 "OpenSandbox-$OSB_PINNED_COMMIT/manifests/charts"
+      fi
+      ;;
+    *)
+      if [ -d "$OPENSANDBOX_CHART" ]; then
+        # Used in place: an unpackaged umbrella chart finds its subcharts in ../
+        OSB_CHART_PATH="${OPENSANDBOX_CHART%/}"
+        if [ ! -d "$OSB_CHART_PATH/charts" ]; then helm dependency build "$OSB_CHART_PATH" >/dev/null; fi
+        return
+      fi
+      [ -f "$OPENSANDBOX_CHART" ] || die "OpenSandbox chart not found: $OPENSANDBOX_CHART"
+      tar -xzf "$OPENSANDBOX_CHART" -C "$root"
+      ;;
+  esac
+  local found
+  found="$(find "$root" -mindepth 2 -maxdepth 2 -name Chart.yaml -exec grep -l '^name: opensandbox$' {} + | head -n 1)"
+  [ -n "$found" ] || die "no opensandbox umbrella chart in ${OPENSANDBOX_CHART:-the OpenSandbox source}"
+  OSB_CHART_PATH="${found%/Chart.yaml}"
+  if [ ! -d "$OSB_CHART_PATH/charts" ]; then helm dependency build "$OSB_CHART_PATH" >/dev/null; fi
+}
 
 install_opensandbox() {
   step "OpenSandbox"
@@ -619,15 +765,11 @@ install_opensandbox() {
   fi
   put_secret "$OPENSANDBOX_NAMESPACE" "$OSB_KEY_SECRET" OPENSANDBOX_API_KEY "$OSB_API_KEY"
 
-  # OpenSandbox publishes its chart in the source tree, not in a chart repository.
-  local src="$TMP_DIR/opensandbox"
-  mkdir -p "$src"
-  info "downloading OpenSandbox $OPENSANDBOX_VERSION"
-  curl -fsSL "https://github.com/alibaba/OpenSandbox/archive/refs/tags/release-$OPENSANDBOX_VERSION.tar.gz" |
-    tar -xz -C "$src" --strip-components 1
-  local charts="$src/manifests/charts"
-  [ -d "$charts/opensandbox" ] || die "OpenSandbox $OPENSANDBOX_VERSION has no chart at manifests/charts/opensandbox"
-  helm dependency build "$charts/opensandbox" >/dev/null
+  prepare_opensandbox_chart
+  local chart="$OSB_CHART_PATH"
+  local server
+  server="$(find "$chart/charts" -maxdepth 1 -name 'opensandbox-server*' 2>/dev/null | head -n 1)"
+  [ -n "$server" ] || die "the OpenSandbox chart at $chart has no opensandbox-server subchart"
 
   cat >"$TMP_DIR/opensandbox-values.yaml" <<EOF
 base:
@@ -637,9 +779,18 @@ base:
       system: "$OPENSANDBOX_NAMESPACE"
 opensandbox-controller:
   namespaceOverride: "$OPENSANDBOX_NAMESPACE"
+  controller:
+    image:
+      repository: "$OPENSANDBOX_IMAGE_REGISTRY/opensandbox/controller"
+      tag: "$(osb_tag controller)"
+    snapshot:
+      imageCommitterImage: "$(osb_image image-committer)"
 opensandbox-server:
   namespaceOverride: "$OPENSANDBOX_NAMESPACE"
   server:
+    image:
+      repository: "$OPENSANDBOX_IMAGE_REGISTRY/opensandbox/server"
+      tag: "$(osb_tag server)"
     env:
       - name: OPENSANDBOX_SERVER_API_KEY
         valueFrom:
@@ -647,24 +798,31 @@ opensandbox-server:
             name: $OSB_KEY_SECRET
             key: OPENSANDBOX_API_KEY
 EOF
-  if [ "$SANDBOX_NAMESPACE" != "opensandbox" ]; then
-    # The sandbox namespace lives inside the server's TOML config, so take the
-    # chart's own config and change that one line.
-    local toml="$TMP_DIR/opensandbox-config.toml"
-    helm show values "$charts/server" | awk '
-      /^configToml:/ { on = 1; next }
-      on && /^[^[:space:]#]/ { on = 0 }
-      on { sub(/^  /, ""); print }' >"$toml"
-    grep -q '^namespace = "opensandbox"$' "$toml" ||
-      die "could not find the sandbox namespace in the OpenSandbox $OPENSANDBOX_VERSION server config; set it with --opensandbox-values"
-    {
-      printf '  configToml: |\n'
-      sed -e "s/^namespace = \"opensandbox\"\$/namespace = \"$SANDBOX_NAMESPACE\"/" -e 's/^/    /' "$toml"
-    } >>"$TMP_DIR/opensandbox-values.yaml"
-  fi
+  # The sandbox namespace and two of the images live inside the server's TOML
+  # config: take the chart's own config and change those lines.
+  local toml="$TMP_DIR/opensandbox-config.toml"
+  helm show values "$server" | awk '
+    /^configToml:/ { on = 1; next }
+    on && /^[^[:space:]#]/ { on = 0 }
+    on { sub(/^  /, ""); print }' |
+    awk -v ns="$SANDBOX_NAMESPACE" -v execd="$(osb_image execd)" -v egress="$(osb_image egress)" '
+      /^\[/ { section = $0 }
+      section == "[runtime]" && /^execd_image = / { $0 = "execd_image = \"" execd "\""; n_execd++ }
+      section == "[kubernetes]" && /^namespace = / { $0 = "namespace = \"" ns "\""; n_ns++ }
+      section == "[egress]" && /^image = / { $0 = "image = \"" egress "\""; n_egress++ }
+      { print }
+      END { if (n_execd != 1 || n_ns != 1 || n_egress != 1) exit 1 }' >"$toml" ||
+    die "could not set the sandbox namespace and images in the OpenSandbox $OPENSANDBOX_VERSION server config; set configToml with --opensandbox-values"
+  {
+    printf '  configToml: |\n'
+    sed 's/^/    /' "$toml"
+  } >>"$TMP_DIR/opensandbox-values.yaml"
 
-  local args=(-n "$OPENSANDBOX_NAMESPACE" upgrade --install opensandbox "$charts/opensandbox"
+  local args=(-n "$OPENSANDBOX_NAMESPACE" upgrade --install opensandbox "$chart"
     --wait --timeout "$TIMEOUT" -f "$TMP_DIR/opensandbox-values.yaml")
+  if [ -n "$OSB_POST_RENDERER" ]; then
+    args+=(--post-renderer "$OSB_POST_RENDERER" --post-renderer-args "$SANDBOX_NAMESPACE")
+  fi
   local file
   for file in ${OPENSANDBOX_VALUES_FILES[@]+"${OPENSANDBOX_VALUES_FILES[@]}"}; do args+=(-f "$file"); done
   if [ "$DRY_RUN" = "true" ]; then sed 's/^/    /' "$TMP_DIR/opensandbox-values.yaml"; fi
@@ -760,8 +918,7 @@ EOF
   } >"$values"
 
   local args=(-n "$MOYAI_NAMESPACE" upgrade --install "$MOYAI_RELEASE" "$MOYAI_CHART"
-    --wait --timeout "$TIMEOUT" -f "$values")
-  if [ -n "$MOYAI_VERSION" ]; then args+=(--version "$MOYAI_VERSION"); fi
+    --version "$MOYAI_VERSION" --wait --timeout "$TIMEOUT" -f "$values")
   local item
   for item in ${MOYAI_VALUES_FILES[@]+"${MOYAI_VALUES_FILES[@]}"}; do args+=(-f "$item"); done
   for item in ${MOYAI_SETS[@]+"${MOYAI_SETS[@]}"}; do args+=(--set "$item"); done

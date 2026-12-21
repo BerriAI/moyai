@@ -29,12 +29,23 @@ curl -fsSL https://raw.githubusercontent.com/BerriAI/moyai/main/scripts/install.
 
 Open Moyai with the port-forward the script prints and create the admin account. The bundled PostgreSQL is one pod with one volume and no backups, so use it for evaluation only.
 
+For anything beyond a trial, run the script from a release tag rather than from `main`, and pass the Moyai chart version it printed so a rerun installs the same release. Replace `<tag>` with a tag from the [releases page](https://github.com/BerriAI/moyai/releases):
+
+```bash
+git clone --depth 1 --branch <tag> https://github.com/BerriAI/moyai.git
+bash moyai/scripts/install.sh --version <chart-version> --with-postgres
+```
+
+Without `--version`, the script looks up the latest Moyai chart once, prints it in the plan, and installs that exact version.
+
 Each part can be placed or skipped on its own:
 
 | To | Pass |
 | --- | --- |
 | Choose namespaces | `--namespace`, `--temporal-namespace`, `--opensandbox-namespace`, `--sandbox-namespace` |
-| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-version` |
+| Pin versions | `--version`, `--temporal-chart-version` |
+| Use mirrored charts or images | See [Private registry or air-gapped install](#private-registry-or-air-gapped-install) |
+| Limit OpenSandbox's secrets and `pods/exec` access to the sandbox namespace | `--opensandbox-scoped-rbac` |
 | Use a Temporal you already run | `--temporal-address HOST:PORT` |
 | Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
 | Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
@@ -44,6 +55,27 @@ Each part can be placed or skipped on its own:
 | Remove the Helm releases | `--uninstall` |
 
 OpenSandbox installs cluster-wide CRDs, so a cluster holds one install; the script stops if it finds another and asks for `--opensandbox-domain` instead. Run `bash install.sh --help` for every option.
+
+The script installs OpenSandbox 1.3.1 from the chart vendored in [`charts/vendor/opensandbox`](../charts/vendor/opensandbox/UPSTREAM.md), pinned to upstream commit `0ffc3cf1b75b88027dd208582366944e7bb0dd2d`. Run on its own, without a checkout, it downloads that commit and checks the archive's sha256 before using it. Every OpenSandbox image is pinned by digest.
+
+By default the OpenSandbox server can manage Secrets, and the controller can exec into Pods, in every namespace. `--opensandbox-scoped-rbac` moves just those two permissions into Roles in the sandbox namespace, with a Helm post-renderer. It needs a checkout of this repository, `node`, and Helm 3. Other permissions stay cluster-wide because the OpenSandbox informers watch the whole cluster.
+
+### Private registry or air-gapped install
+
+The script pulls these images and charts. Mirror them, then point the script at the mirror:
+
+| What | Default | Override |
+| --- | --- | --- |
+| OpenSandbox chart | `charts/vendor/opensandbox` in this repository | `--opensandbox-chart DIR`, `.tgz`, or `oci://...` (`OPENSANDBOX_CHART`) |
+| OpenSandbox images: `opensandbox/server`, `controller`, `execd`, `egress`, `image-committer`, tag `release-1.3.1` | `sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com` | `--opensandbox-image-registry HOST[/PATH]` (`OPENSANDBOX_IMAGE_REGISTRY`) |
+| Temporal chart | `temporal` from `https://temporalio.github.io/helm-charts` | `--temporal-chart PATH` or `oci://...` (`TEMPORAL_CHART`) |
+| Moyai chart | `oci://ghcr.io/berriai/charts/moyai` | `--chart` (`MOYAI_CHART`) |
+| Moyai and runner images | `ghcr.io` | `--set global.imageRegistry=...`, see below |
+| PostgreSQL (`--with-postgres` only) | `postgres:17` | `--postgres-image` |
+
+With `--opensandbox-image-registry mirror.example.com/proxy`, the server image becomes `mirror.example.com/proxy/opensandbox/server:release-1.3.1@sha256:...`. The digests stay pinned, so copy each image's full multi-architecture index unchanged, for example with `crane copy` or `skopeo copy --all`. The same images, with the same digests, are on Docker Hub as `docker.io/opensandbox/*`; pass `--opensandbox-image-registry docker.io` to pull them from there. Temporal's own images come from its chart; set them with `--temporal-values`.
+
+If you set `configToml` in an `--opensandbox-values` file, it replaces the script's copy: set `[runtime].execd_image`, `[egress].image`, and `[kubernetes].namespace` in it yourself.
 
 ## Connect your apps
 
@@ -126,11 +158,11 @@ Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Tem
 
 ### Install OpenSandbox
 
-Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) from its release tag and put the same generated API key in both Kubernetes namespaces that need it.
+Run these commands from a checkout of this repository. They install the [OpenSandbox 1.3.1 chart](https://github.com/opensandbox-group/OpenSandbox/blob/0ffc3cf1b75b88027dd208582366944e7bb0dd2d/manifests/HELM-DEPLOYMENT.md) vendored in `charts/vendor/opensandbox`, with its images pinned by digest, and put the same generated API key in both Kubernetes namespaces that need it. To use a mirror, also set `image.repository` for the controller and the server, and change the host in the other three image references.
 
 ```bash
-git clone --depth 1 --branch release-1.3.1 https://github.com/alibaba/OpenSandbox.git ../opensandbox-v1.3.1
-helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
+cp -R charts/vendor/opensandbox ../opensandbox-charts
+helm dependency build ../opensandbox-charts/opensandbox
 
 kubectl create namespace opensandbox-system
 kubectl create namespace opensandbox
@@ -140,20 +172,53 @@ printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n opensandbox-system create secret
 printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n moyai create secret generic moyai-opensandbox --from-file=OPENSANDBOX_API_KEY=/dev/stdin
 unset OPENSANDBOX_API_KEY
 
-helm upgrade --install opensandbox ../opensandbox-v1.3.1/manifests/charts/opensandbox \
+helm upgrade --install opensandbox ../opensandbox-charts/opensandbox \
   -n opensandbox-system --wait --timeout 10m -f - <<'EOF'
 base:
   fastSandbox:
     namespaces:
       createSystem: false
+opensandbox-controller:
+  controller:
+    image:
+      tag: release-1.3.1@sha256:fd5d485a4c3e409f72971812f4c3634a8b266acc4c26ce6537baa39bc3cc9b18
+    snapshot:
+      imageCommitterImage: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.1@sha256:35df1271820ecc4afced80165107e2f19c583e2420c2db2c5e4ece0fb790e649
 opensandbox-server:
   server:
+    image:
+      tag: release-1.3.1@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985
     env:
       - name: OPENSANDBOX_SERVER_API_KEY
         valueFrom:
           secretKeyRef:
             name: opensandbox-api-key
             key: OPENSANDBOX_API_KEY
+  # The chart's default server config, with the two images pinned by digest.
+  configToml: |
+    [server]
+    host = "0.0.0.0"
+    port = 80
+    api_key = ""
+
+    [log]
+    level = "INFO"
+
+    [runtime]
+    type = "kubernetes"
+    execd_image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/execd:release-1.3.1@sha256:773e18fdef801f446f084bda3ed38271731e79549abf27e505a3e8cc8915cda8"
+
+    [kubernetes]
+    kubeconfig_path = ""
+    namespace = "opensandbox"
+    informer_resync_seconds = 300
+    informer_watch_timeout_seconds = 60
+    workload_provider = "batchsandbox"
+    batchsandbox_template_file = "/etc/opensandbox/example.batchsandbox-template.yaml"
+
+    [egress]
+    image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:release-1.3.1@sha256:848590c0e39639f6054337834b200bbc610e3cb3a0769bad5faf978b2956c9dd"
+    mode = "dns+nft"
 EOF
 ```
 
@@ -184,7 +249,7 @@ If you already use a custom template, add `spec.template.spec.imagePullSecrets` 
 
 ### Install Moyai
 
-Install the latest Moyai chart from the OCI registry. Leave the image settings alone so the server and sandbox runners use the image selected by the chart.
+Install the Moyai chart from the OCI registry, pinned with `--version`. Leave the image settings alone so the server and sandbox runners use the image selected by the chart.
 
 1. Create these Kubernetes Secrets in the `moyai` namespace:
 
@@ -228,7 +293,8 @@ Install the latest Moyai chart from the OCI registry. Leave the image settings a
 3. Install the chart. Set up HTTPS using your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787` in the `moyai` namespace. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin.
 
    ```bash
-   helm upgrade --install moyai oci://ghcr.io/berriai/charts/moyai \
+   helm show chart oci://ghcr.io/berriai/charts/moyai | grep '^version:'
+   helm upgrade --install moyai oci://ghcr.io/berriai/charts/moyai --version <version> \
      -n moyai -f moyai-values.yaml
    kubectl -n moyai rollout status deployment/moyai
    ```
