@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import type { InputFiles, Session, SessionEvent } from "@moyai/shared"
+import { readableTitle, type InputFiles, type Session, type SessionEvent } from "@moyai/shared"
 import type { KnownBlock } from "@slack/web-api"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
@@ -1000,7 +1000,7 @@ export class WorkspaceMessages {
         // Opening with only a model named is the person's own pick; saved first so a retry completes both.
         if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         session = await this.sessions.createSession({
-          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
+          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${readableTitle(prompt, 48)}`,
           ...defaults,
           ...selection,
           conversation: {

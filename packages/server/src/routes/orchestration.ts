@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
+import { GitHubRepoName, readableTitle, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -36,6 +36,8 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "When the user asks you to pursue an objective persistently until completion (for example a !goal message), or to keep working for a stated amount of time (\"work on this for 3 hours\"), call goal_create once with the objective and externally checkable acceptance criteria — pass maxHours when they gave a time box — then end every working turn with goal_update; the server re-wakes this session until the goal is done, blocked on the owner, cancelled, or past an explicitly requested budget. The owner controls it with !goal status, pause, resume and cancel.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
+
+const TITLE_INSTRUCTIONS = "Once you understand a new session's task, after reading any linked issue or PR, call set_session_title once with a 2 to 6 word title that says what the work is, such as \"Fix Slack session titles\". Do not rename it again as work progresses."
 
 const OUTCOME_INSTRUCTIONS = "If this bot owns an outcome, use outcome_state, read_feed, define_metric, record_metric, upsert_dashboard and post_feed to measure it, keep its dashboards current and report progress. Write tools act on the outcome this session works on."
 
@@ -176,6 +178,7 @@ export function registerOrchestration(
       { instructions: [
         ORCHESTRATION_INSTRUCTIONS,
         registry.allows("watch") ? "Use watch for GitHub events." : "",
+        registry.allows("set_session_title") ? TITLE_INSTRUCTIONS : "",
         outcomes && registry.allows("post_feed") ? OUTCOME_INSTRUCTIONS : "",
       ].filter(Boolean).join(" ") },
     )
@@ -372,7 +375,7 @@ export function registerOrchestration(
       },
     }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
       const settings = {
-        title: title ?? (prompt ? prompt.slice(0, 80) : "Child session"),
+        title: title ?? ((prompt && readableTitle(prompt, 80)) || "Child session"),
         harnessId: harnessId ?? caller.harnessId,
         blueprintId: blueprintId ?? caller.blueprintId,
         modelId: modelId ?? caller.modelId,
@@ -487,6 +490,20 @@ export function registerOrchestration(
         scope: effectiveScope,
         sessions: filtered.map(summarizeSession),
       })
+    })
+
+    registerTool("set_session_title", {
+      title: "Set session title",
+      description: "Set this session's sidebar title to a short summary of the work (2 to 6 words). Call it once, after reading any linked issue or PR. Keeps a title the user chose.",
+      inputSchema: {
+        title: z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f]+$/).describe("Short title, for example \"Fix Slack session titles\"."),
+      },
+    }, async ({ title }) => {
+      const current = await store.getSession(caller.id)
+      if (!current) return textResult({ error: "Session not found." }, true)
+      if (current.titleEdited) return textResult({ updated: false, title: current.title, reason: "The user named this session." })
+      await store.updateSession(caller.id, { title })
+      return textResult({ updated: true, title })
     })
 
     registerTool("get_session", {

@@ -1,0 +1,50 @@
+export const SESSION_TITLE_MAX_CHARS = 64
+
+const entities: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&#39;": "'" }
+
+function words(slug: string) {
+  return decodeURIComponent(slug).replace(/[-_]+/g, " ").trim()
+}
+
+/** A short, readable stand-in for a URL: an issue or PR reference when it has one, else its host. */
+export function shortLink(raw: string): string {
+  let url: URL
+  try { url = new URL(raw) } catch { return raw }
+  const host = url.hostname.replace(/^www\./, "")
+  const parts = url.pathname.split("/").filter(Boolean)
+  try {
+    if (host === "linear.app") {
+      const at = parts.indexOf("issue")
+      const key = at >= 0 ? parts[at + 1] : undefined
+      if (key) return [key.toUpperCase(), parts[at + 2] && words(parts[at + 2])].filter(Boolean).join(" ")
+    }
+    if (host === "github.com" && parts.length >= 2) {
+      const [owner, repo, kind, number] = parts
+      return (kind === "pull" || kind === "issues") && /^\d+$/.test(number ?? "") ? `${owner}/${repo}#${number}` : `${owner}/${repo}`
+    }
+  } catch { /* A malformed escape falls back to the host. */ }
+  if (/(^|\.)slack\.com$/.test(host) && parts[0] === "archives") return "Slack message"
+  return host
+}
+
+/**
+ * Turns the start of a prompt into a sidebar title: Slack markup, entities, emoji codes and
+ * raw URLs become plain words, and long text is cut at a word boundary.
+ */
+export function readableTitle(text: string, max = SESSION_TITLE_MAX_CHARS): string {
+  const clean = text
+    .replace(/&(amp|lt|gt|quot|#39);/g, entity => entities[entity])
+    .replace(/<([^<>|\s]+)\|([^<>]+)>/g, (_, target: string, label: string) => target.startsWith("@") ? "" : target.startsWith("#") ? `#${label}` : label)
+    .replace(/<[@!][^<>]*>/g, "")
+    // Older titles were cut mid-link, so the closing bracket may be missing.
+    .replace(/<?(https?:\/\/[^\s<>|]+)>?/g, (_, url: string) => shortLink(url))
+    .replace(/(^|\s):[a-z0-9][a-z0-9_+-]*:(?=\s|$)/gi, "$1")
+    .replace(/[*`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+  const chars = Array.from(clean)
+  if (chars.length <= max) return clean
+  const cut = chars.slice(0, max - 1).join("")
+  const space = cut.lastIndexOf(" ")
+  return `${(space > max / 2 ? cut.slice(0, space) : cut).replace(/[\s,.;:!?-]+$/, "")}…`
+}

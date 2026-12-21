@@ -8,6 +8,7 @@ import {
   ManualBoardStageSchema,
   OpenSessionPullRequest,
   ReasoningEffortSchema,
+  readableTitle,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
@@ -47,8 +48,6 @@ function goalSummary(goal: Goal | null): SessionGoal | null {
   }
 }
 
-const AUTO_TITLE_MAX_UNITS = 64
-
 const SessionGitPatchQuery = z.object({
   path: z.string().min(1).max(512),
   file: z.string().min(1).max(1024),
@@ -58,15 +57,6 @@ const SessionGitPatchQuery = z.object({
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
-
-function autoTitle(prompt: string): string {
-  const title = prompt.slice(0, AUTO_TITLE_MAX_UNITS)
-  if (prompt.length <= AUTO_TITLE_MAX_UNITS) return title
-  const last = title.charCodeAt(title.length - 1)
-  const next = prompt.charCodeAt(AUTO_TITLE_MAX_UNITS)
-  const splits = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
-  return splits ? title.slice(0, -1) : title
-}
 
 export function registerSessionRoutes(
   app: FastifyInstance,
@@ -319,7 +309,7 @@ export function registerSessionRoutes(
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
-      title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
+      title: input.title ?? (input.prompt === undefined ? undefined : readableTitle(input.prompt)),
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,

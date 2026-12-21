@@ -37,6 +37,7 @@ import {
   type SessionEventKind,
   Mentions,
   Upload,
+  readableTitle,
   RunnerActivitySchema,
   RUNNER_BOOT_ID_HEADER,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
@@ -1056,9 +1057,7 @@ export class SessionOrchestrator {
           ?? await store.createSession(this.newSession(await this.resolveNewSession({ ...settings, userId, teamId }, store)))
         parentSessionId = chat.id
       }
-      const promptTitle = input.prompt.trim().replace(/\s+/g, " ")
-      const boundary = promptTitle.lastIndexOf(" ", 48)
-      const summary = promptTitle.length > 48 ? `${boundary > 0 ? promptTitle.slice(0, boundary) : "Task"}…` : promptTitle
+      const summary = readableTitle(input.prompt, 48) || "Task"
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id, automationId: automation?.id,

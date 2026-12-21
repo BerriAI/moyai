@@ -398,6 +398,24 @@ describe("control plane orchestration MCP", () => {
     assert.equal(escapedRead.result?.isError, true)
   })
 
+  it("lets a session name itself once and keeps a title the user chose", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const session = await orchestrator.createSession({ userId: "alex", title: "https://linear.app/x/issue/LIT-1" })
+    await activeRun(store, session.id, "run-title")
+
+    const named = parseJson((await call("run-title", undefined, "set_session_title", { title: " Fix SSO login " })).result)
+    assert.deepEqual(named, { updated: true, title: "Fix SSO login" })
+    assert.equal((await store.getSession(session.id))!.title, "Fix SSO login")
+    assert.equal((await call("run-title", undefined, "set_session_title", { title: "bad\ntitle" })).result?.isError, true)
+
+    await store.updateSession(session.id, { title: "My name", titleEdited: true })
+    const kept = parseJson((await call("run-title", undefined, "set_session_title", { title: "Other" })).result)
+    assert.equal(kept.updated, false)
+    assert.equal((await store.getSession(session.id))!.title, "My name")
+  })
+
   it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {
     const turns: RunnerTurnRequest[] = []
     const steeredTexts: string[] = []
