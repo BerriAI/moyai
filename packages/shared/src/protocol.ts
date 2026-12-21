@@ -62,6 +62,16 @@ export type ConversationMessage = z.infer<typeof ConversationMessageSchema>
 
 export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.string().trim().min(1) })
 
+const OnePasswordName = z.string().min(1).max(512)
+export const OnePasswordList = z.object({
+  vault: OnePasswordName.optional(),
+  item: OnePasswordName.optional(),
+  query: z.string().max(256).optional(),
+  offset: z.number().int().min(0).max(1_000_000).optional(),
+}).strict()
+export const OnePasswordField = z.object({ vault: OnePasswordName, item: OnePasswordName, field: OnePasswordName }).strict()
+export const OnePasswordRequest = z.union([OnePasswordList, OnePasswordField])
+
 // Only these public explanations may cross from the image relay to the agent.
 export const imageFailureReasons = {
   catalog: "LiteLLM could not list the available image models. No image request was sent.",
@@ -140,6 +150,7 @@ export const RunnerTurnRequestSchema = z.object({
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
   sessionLookup: McpEndpointSchema.optional(),
+  onePasswordGrant: z.string().min(1).optional(),
   orchestration: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
   acpPeerToken: z.string().min(1).optional(),
@@ -252,7 +263,8 @@ export type ToolActivityDetails = z.infer<typeof ToolActivityDetailsSchema>
 
 export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("prepared_mcp_prompt") }),
-  z.object({ type: z.literal("native_session"), nativeSessionId: z.string() }),
+  // Null retires the adapter transcript. Continue from Moyai's redacted history.
+  z.object({ type: z.literal("native_session"), nativeSessionId: z.string().nullable() }),
   z.object({ type: z.literal("delta"), text: z.string() }),
   z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
   z.object({ type: z.literal("thought_delta"), text: z.string().max(THOUGHT_STREAM_LIMITS.maxBytes) }),

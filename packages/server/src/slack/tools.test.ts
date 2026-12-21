@@ -2773,7 +2773,8 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.notEqual(turn.sessionId, chat.id)
   assert.ok(turn.prompt.includes(bot.systemPrompt))
   assert.ok(turn.prompt.includes("Check the docs"))
-  assert.equal(turn.slackToken, undefined)
+  // The owner's own turn in the bot's thread gets their Slack tools, like their other Slack threads.
+  assert.ok(turn.slackToken)
   assert.equal(turn.hindsight, undefined)
   const thread = (await store.getSession(turn.sessionId))!
   const original = (await store.getRun(turn.runId))!
@@ -2797,8 +2798,9 @@ test("managed bot installation and signed mentions keep public threads separate 
     assert.equal(request.sessionLookup, undefined)
     assert.equal(request.computerKey, undefined)
     assert.equal(request.hindsight, undefined)
-    assert.equal(request.slackToken, undefined)
   }
+  // A worker has no Slack conversation of its own and gets no Slack tools.
+  assert.equal(turns[1].slackToken, undefined)
   await complete()
   for (let i = 0; i < 100 && turns.length < 3; i++) await delay(5)
   assert.equal(turns[2]?.sessionId, turn.sessionId)
@@ -2850,7 +2852,7 @@ test("managed bot installation and signed mentions keep public threads separate 
   for (let i = 0; i < 100 && turns.length < 4; i++) await delay(5)
   assert.equal(turns[3]?.sessionId, turn.sessionId)
   assert.ok(turns[3].prompt.endsWith("<@U42>"))
-  assert.equal(turns[3].slackToken, undefined)
+  assert.ok(turns[3].slackToken)
   for (let i = 0; i < 100 && !(await store.getRun(turns[3].runId))?.finishedAt; i++) await delay(5)
   await workspace.recover()
   const before = notices.length
