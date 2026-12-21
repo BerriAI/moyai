@@ -23,11 +23,12 @@ import {
   Trash2,
   X,
 } from "lucide-react"
-import type { HarnessEntry, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
+import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
 import { draftSessionOptions, selectDraftDefaults, selectDraftHarness } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
+import { EffortSelect } from "./EffortSelect"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
 import { SlackSyncAction, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
@@ -404,6 +405,7 @@ function NewTaskDialog({
     setNewFolderName("")
     setPendingFolder(null)
     setDraftChoice(undefined)
+    setDraftEffort(null)
     setError("")
     setBusy(false)
     createdFolderIdRef.current = null
@@ -422,6 +424,8 @@ function NewTaskDialog({
   function selectModel(next: string) {
     setDraftChoice(current => ({ ...current, modelId: next }))
   }
+  const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
+  React.useEffect(() => setDraftEffort(null), [selectedModel])
 
   const folderOptions = React.useMemo(() => {
     if (!pendingFolder || folders.some(folder => folder.id === pendingFolder.id)) return folders
@@ -454,6 +458,7 @@ function NewTaskDialog({
         prompt: prompt.trim(),
         harnessId: options.harnessId,
         modelId: options.modelId,
+        ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId,
         ...(backlog && { boardStage: "backlog" }),
         operationKey: `op-${crypto.randomUUID()}`,
@@ -558,6 +563,11 @@ function NewTaskDialog({
               {models.map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
             </select>
           </Field>
+        )}
+
+        {selectedModel && (
+          <EffortSelect modelId={selectedModel} value={draftEffort} disabled={busy}
+            onChange={effort => setDraftEffort(effort)} />
         )}
 
         {error && <ErrorNotice>{error}</ErrorNotice>}

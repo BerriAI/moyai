@@ -1,6 +1,5 @@
 import { z } from "zod"
 
-export const profileLimit = 10
 export const profileNamePattern = /^[a-z0-9][a-z0-9_-]{0,23}$/
 export const profileHarnessPattern = /^[a-z0-9][a-z0-9_-]{0,63}$/i
 export const profileModelPattern = /^[^\s<>`]{1,512}$/

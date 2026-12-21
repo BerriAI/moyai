@@ -4,7 +4,7 @@ import type { HarnessEntry } from "@moyai/shared"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
 import { createServer } from "./index.js"
-import { DISABLED_HARNESSES_KEY, readDisabledHarnesses, readHarnessPolicy } from "./harness-policy.js"
+import { DISABLED_HARNESSES_KEY, HARNESS_SETTINGS_KEY, harnessSettingsFor, readDisabledHarnesses, readHarnessConfigs, readHarnessPolicy } from "./harness-policy.js"
 import { resolveSessionDefaults } from "./session-defaults.js"
 
 const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
@@ -18,6 +18,22 @@ describe("disabled harness policy", () => {
     assert.deepEqual([...await readDisabledHarnesses(store)], [])
     await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: "codex" })
     assert.deepEqual([...await readDisabledHarnesses(store)], [])
+  })
+
+  it("reads only well-formed settings documents for known harnesses", async () => {
+    const store = new MemoryStore()
+    assert.deepEqual(await readHarnessConfigs(store), {})
+    const settings = { extraKnownMarketplaces: { internal: { source: { source: "git", url: "https://git.example.test/plugins.git" } } } }
+    await store.putSetting(HARNESS_SETTINGS_KEY, {
+      "claude-code": { settings },
+      codex: { settings: {} },
+      hermes: { settings: ["not", "an", "object"] },
+      warp: { settings: { model: "unknown-harness" } },
+      antigravity: "not a document",
+    })
+    assert.deepEqual(await readHarnessConfigs(store), { "claude-code": settings })
+    assert.deepEqual(await harnessSettingsFor(store, "claude-code"), settings)
+    assert.equal(await harnessSettingsFor(store, "codex"), undefined)
   })
 
   it("falls back to the first enabled harness when the default harness is disabled", async () => {
