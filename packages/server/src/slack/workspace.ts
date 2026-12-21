@@ -2,7 +2,6 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
-import { slackifyMarkdown } from "slackify-markdown"
 import { slackClient } from "./client.js"
 import { definitelyRejected, digestOf, type Receipt } from "./delivery.js"
 import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
@@ -16,6 +15,7 @@ import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type Slac
 import { ProfileStore } from "../profiles.js"
 import { SlackSteering } from "./steering.js"
 import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
+import { SlackMrkdwnRenderer } from "./mrkdwn.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -193,12 +193,7 @@ export interface SlackTarget {
 }
 
 export function formatSlackReply(text: string, link?: string) {
-  let formatted = text
-  try {
-    formatted = slackifyMarkdown(text).trimEnd() || text
-  } catch {
-    // An unparseable link must not prevent delivery of the reply.
-  }
+  const formatted = SlackMrkdwnRenderer.default.render(text)
   if (!link) return formatted
   const body = formatted.trimEnd()
   // Slack strips zero-width characters on chat.postMessage, so an
