@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -7,7 +7,8 @@ import type { PullRequestEvents } from "../runtime/pr-review-loop.js"
 import { applicationOrigin, getRequestUser } from "../auth/auth.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
 import type { GitHubConnections } from "../github-connections.js"
-import { equalSecret, hookVerificationRequired } from "./integrations.js"
+import { hookVerificationRequired } from "./integrations.js"
+import { githubWebhooks } from "../git-providers/github.js"
 
 const webhookPath = "/hooks/github"
 const webhookSettingsPath = "/api/admin/integrations/github/webhook"
@@ -160,11 +161,6 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   })
 }
 
-function verifyGitHubSignature(rawBody: Buffer | undefined, signature: unknown, secret: string): boolean {
-  if (!rawBody || typeof signature !== "string" || !/^sha256=[a-f0-9]{64}$/.test(signature)) return false
-  return equalSecret(signature, `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`)
-}
-
 /** GitHub App webhook for PR tracking and session watches (POST /hooks/github). */
 export function registerGitHubHook(app: FastifyInstance, config: AppConfig, store: Store, events: PullRequestEvents, connections: GitHubConnections): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
@@ -182,15 +178,15 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
       if (!secret && hookVerificationRequired(config)) {
         return reply.status(503).send({ error: "This trigger's request verification is not configured." })
       }
-      if (secret && !verifyGitHubSignature(rawBodies.get(request), request.headers["x-hub-signature-256"], secret)) {
+      if (secret && !githubWebhooks.verify(request.headers, rawBodies.get(request), secret)) {
         return reply.status(401).send({ error: "Invalid trigger credentials or signature." })
       }
-      const event = request.headers["x-github-event"]
+      const event = githubWebhooks.eventName(request.headers)
       const body = request.body
-      if (typeof event !== "string" || !event || body === null || typeof body !== "object" || Array.isArray(body)) {
+      if (!event || body === null || typeof body !== "object" || Array.isArray(body)) {
         return reply.status(400).send({ error: "Expected a GitHub webhook event with a JSON object payload." })
       }
-      const deliveryId = String(request.headers["x-github-delivery"] ?? randomUUID())
+      const deliveryId = githubWebhooks.deliveryId(request.headers) ?? randomUUID()
       const deliveryKey = `github:${deliveryId}`
       if (!await store.recordWebhookDelivery(deliveryKey, "github")) {
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
