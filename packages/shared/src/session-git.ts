@@ -5,6 +5,18 @@ export function canUseSessionGit(status: SessionStatus) {
   return status === "idle" || status === "failed" || status === "running" || status === "waiting_approval"
 }
 
+const githubActionErrorReasons = [
+  "invalid_arguments", "access_denied", "rate_limited", "not_found",
+  "conflict", "validation_failed", "unavailable", "failed",
+] as const
+export const githubActionFailures = {
+  workflow_runs: githubActionErrorReasons,
+  merge_pr: [...githubActionErrorReasons, "not_mergeable"],
+  close_pr: githubActionErrorReasons,
+} as const
+export type GitHubClassifiedAction = keyof typeof githubActionFailures
+export type GitHubActionErrorReason = typeof githubActionFailures[GitHubClassifiedAction][number]
+
 const gitCommandMs = 5_000
 const scanMs = 7_000
 const pushMs = 45_000
