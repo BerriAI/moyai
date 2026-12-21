@@ -92,6 +92,11 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .sidebar-session + .sidebar-session { margin-top: 2px; }
 .session-children { position: relative; display: grid; gap: 2px; margin: 2px 0 4px 15px; padding-left: 7px; }
 .session-children::before { content: ""; position: absolute; left: 0; top: 3px; bottom: 3px; border-left: 1.5px solid var(--ui-border); border-radius: 1px; }
+.session-children-toggle {
+  display: flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 6px;
+  color: var(--ui-muted); font-size: 12px; text-align: left;
+}
+.session-children-toggle:hover { color: var(--ui-foreground); background: var(--ui-hover); }
 .session-children .sidebar-session-link { padding-block: 7px; font-size: 13px; line-height: 18px; }
 .sidebar-session-link {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; flex: 1; padding: 10px;
@@ -151,7 +156,7 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
   .mobile-menu .moyai-brand img { width: 20px; height: 20px; }
 }
 @media (pointer: coarse), (max-width: 720px) {
-  .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link { min-height: 44px; }
+  .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link, .session-children-toggle { min-height: 44px; }
   .sidebar-session :is(.session-actions, .sidebar-session-pin) { width: 44px; height: 44px; }
   .sidebar-search input { font-size: 16px; }
 }

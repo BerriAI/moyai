@@ -16,6 +16,10 @@ import {
   type Automation,
   type Bot,
   type Connection,
+  type Outcome,
+  type OutcomeData,
+  type OutcomePost,
+  OutcomeDataSchema,
   type FeedbackStatus,
   type SandboxPlugin,
   type UserRole,
@@ -100,6 +104,12 @@ export class CheckpointArchiveGone extends Error {
   statusCode = 409
   constructor(key: string) {
     super(`Checkpoint archive ${key} is no longer available. Retry with a current checkpoint.`)
+  }
+}
+
+export class SessionNotFound extends Error {
+  constructor(readonly sessionId: string) {
+    super(`Session ${sessionId} not found`)
   }
 }
 
@@ -247,6 +257,10 @@ export interface Store {
     options?: PreviewOptions,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
+  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
+  previewSessionId(id: string, ownerId: string): Promise<string | undefined>
+  previewIdByName(sessionId: string, name: string): Promise<string | undefined>
+  consumePreviewTicket(nonce: string, expires: number): Promise<boolean>
   /** Optional cross-process push notification when a session appends an event. */
   subscribeEvents?(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void
   /** Optional cross-process push notification when a user's session list changes. */
@@ -280,6 +294,17 @@ export interface Store {
   getBot(id: string): Promise<Bot | null>
   botInUse(id: string): Promise<boolean>
   deleteBot(id: string): Promise<boolean>
+
+  // Outcomes
+  listOutcomes(ownerId?: string): Promise<Outcome[]>
+  getOutcome(id: string): Promise<Outcome | null>
+  upsertOutcome(outcome: Outcome): Promise<Outcome>
+  deleteOutcome(id: string): Promise<boolean>
+  getOutcomeData(id: string): Promise<OutcomeData | null>
+  // Runs under a row lock so concurrent tool calls never drop each other's writes.
+  updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null>
+  addOutcomePost(post: OutcomePost): Promise<OutcomePost>
+  listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]>
 
   // Automations
   upsertAutomation(auto: Automation, expectedRevision?: string): Promise<Automation | null>
@@ -335,6 +360,38 @@ export interface Store {
 function toIso(d: Date | string | null | undefined): string {
   if (!d) return new Date().toISOString()
   return d instanceof Date ? d.toISOString() : d
+}
+
+// Raw drizzle queries return timestamptz as Postgres text ("2026-11-20 09:00:00+00"), not ISO.
+function isoTimestamp(value: unknown): string {
+  return new Date(value instanceof Date ? value : String(value)).toISOString()
+}
+
+function mapOutcome(row: Record<string, unknown>): Outcome {
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    botId: String(row.bot_id),
+    statement: String(row.statement),
+    state: row.state as Outcome["state"],
+    automationId: row.automation_id == null ? null : String(row.automation_id),
+    cronExpression: String(row.cron_expression),
+    timezone: String(row.timezone),
+    createdAt: isoTimestamp(row.created_at),
+    updatedAt: isoTimestamp(row.updated_at),
+  }
+}
+
+function mapOutcomePost(row: Record<string, unknown>): OutcomePost {
+  return {
+    id: String(row.id),
+    outcomeId: String(row.outcome_id),
+    kind: row.kind as OutcomePost["kind"],
+    text: String(row.text),
+    metricId: row.metric_id == null ? null : String(row.metric_id),
+    sessionId: row.session_id == null ? null : String(row.session_id),
+    createdAt: isoTimestamp(row.created_at),
+  }
 }
 
 export type SessionCommand = {
@@ -416,7 +473,7 @@ export class PostgresStore implements Store {
   async withSession<T>(id: string, fn: (tx: PostgresStore, session: Session) => Promise<T>): Promise<T> {
     return this.db.transaction(async tx => {
       const [row] = await tx.select().from(sessionsTable).where(eq(sessionsTable.id, id)).for("update")
-      if (!row) throw new Error(`Session ${id} not found`)
+      if (!row) throw new SessionNotFound(id)
       return fn(new PostgresStore(this.pool, tx), mapSession(row))
     })
   }
@@ -1490,6 +1547,28 @@ export class PostgresStore implements Store {
     }))
   }
 
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+    const { rows: [event] } = await this.db.execute<{ payload: Record<string, unknown> }>(sql`
+      SELECT payload FROM session_events WHERE session_id = ${sessionId} AND kind = ${kind}
+        AND payload->>'id' = ${id} ORDER BY seq DESC LIMIT 1`)
+    return event?.payload
+  }
+
+  async previewSessionId(id: string, ownerId: string) {
+    const { rows: [event] } = await this.db.execute<{ session_id: string }>(sql`
+      SELECT event.session_id FROM session_events event JOIN sessions session ON session.id = event.session_id
+      WHERE event.kind = 'preview_published' AND event.payload->>'id' = ${id} AND session.user_id = ${ownerId}
+      LIMIT 1`)
+    return event?.session_id
+  }
+
+  async previewIdByName(sessionId: string, name: string) {
+    const { rows: [event] } = await this.db.execute<{ id: string }>(sql`
+      SELECT payload->>'id' AS id FROM session_events WHERE session_id = ${sessionId} AND kind = 'preview_published'
+        AND lower(payload->>'name') = ${name.toLowerCase()} ORDER BY seq DESC LIMIT 1`)
+    return event?.id
+  }
+
   async copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string) {
     const copied = await this.db.execute(sql`
       INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
@@ -1797,6 +1876,64 @@ export class PostgresStore implements Store {
     return res.length > 0
   }
 
+  async listOutcomes(ownerId?: string): Promise<Outcome[]> {
+    const result = ownerId
+      ? await this.db.execute(sql`SELECT * FROM outcomes WHERE owner_id = ${ownerId} ORDER BY created_at DESC`)
+      : await this.db.execute(sql`SELECT * FROM outcomes ORDER BY created_at DESC`)
+    return result.rows.map(mapOutcome)
+  }
+
+  async getOutcome(id: string): Promise<Outcome | null> {
+    const result = await this.db.execute(sql`SELECT * FROM outcomes WHERE id = ${id}`)
+    return result.rows[0] ? mapOutcome(result.rows[0]) : null
+  }
+
+  async upsertOutcome(o: Outcome): Promise<Outcome> {
+    await this.db.execute(sql`
+      INSERT INTO outcomes (id, owner_id, bot_id, statement, state, automation_id, cron_expression, timezone, created_at, updated_at)
+      VALUES (${o.id}, ${o.ownerId}, ${o.botId}, ${o.statement}, ${o.state}, ${o.automationId}, ${o.cronExpression}, ${o.timezone}, ${o.createdAt}, ${o.updatedAt})
+      ON CONFLICT (id) DO UPDATE SET bot_id = excluded.bot_id, statement = excluded.statement, state = excluded.state,
+        automation_id = excluded.automation_id, cron_expression = excluded.cron_expression, timezone = excluded.timezone,
+        updated_at = excluded.updated_at`)
+    return o
+  }
+
+  async deleteOutcome(id: string): Promise<boolean> {
+    const result = await this.db.execute(sql`DELETE FROM outcomes WHERE id = ${id} RETURNING id`)
+    return result.rows.length > 0
+  }
+
+  async getOutcomeData(id: string): Promise<OutcomeData | null> {
+    const result = await this.db.execute<{ data: unknown }>(sql`SELECT data FROM outcomes WHERE id = ${id}`)
+    return result.rows[0] ? OutcomeDataSchema.parse(result.rows[0].data ?? {}) : null
+  }
+
+  async updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null> {
+    return this.db.transaction(async tx => {
+      const result = await tx.execute<{ data: unknown }>(sql`SELECT data FROM outcomes WHERE id = ${id} FOR UPDATE`)
+      if (!result.rows[0]) return null
+      const next = OutcomeDataSchema.parse(update(OutcomeDataSchema.parse(result.rows[0].data ?? {})))
+      await tx.execute(sql`UPDATE outcomes SET data = ${JSON.stringify(next)}::jsonb WHERE id = ${id}`)
+      return next
+    })
+  }
+
+  async addOutcomePost(post: OutcomePost): Promise<OutcomePost> {
+    await this.db.execute(sql`
+      INSERT INTO outcome_posts (id, outcome_id, kind, text, metric_id, session_id, created_at)
+      VALUES (${post.id}, ${post.outcomeId}, ${post.kind}, ${post.text}, ${post.metricId}, ${post.sessionId}, ${post.createdAt})`)
+    return post
+  }
+
+  async listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]> {
+    const result = before
+      ? await this.db.execute(sql`SELECT * FROM outcome_posts WHERE outcome_id = ${outcomeId} AND created_at < ${before}
+          ORDER BY created_at DESC, id DESC LIMIT ${limit}`)
+      : await this.db.execute(sql`SELECT * FROM outcome_posts WHERE outcome_id = ${outcomeId}
+          ORDER BY created_at DESC, id DESC LIMIT ${limit}`)
+    return result.rows.map(mapOutcomePost)
+  }
+
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     return this.db.transaction(async tx => {
       const { id, ownerId, createdAt, lastRunAt, lastRunSessionId, lastRunStatus, lastRunError, lastStartError, ...settings } = a
@@ -2018,6 +2155,22 @@ export class PostgresStore implements Store {
     return row ? mapUser(row) : null
   }
 
+  async consumePreviewTicket(nonce: string, expires: number): Promise<boolean> {
+    const result = await this.db.execute(sql`
+      WITH expired AS (
+        DELETE FROM consumed_preview_tickets WHERE nonce IN (
+          SELECT nonce FROM consumed_preview_tickets
+          WHERE expires_at <= now() ORDER BY expires_at LIMIT 50 FOR UPDATE SKIP LOCKED
+        )
+      )
+      INSERT INTO consumed_preview_tickets (nonce, expires_at)
+      SELECT ${nonce}, ${new Date(expires).toISOString()}::timestamptz
+      WHERE ${new Date(expires).toISOString()}::timestamptz > now()
+      ON CONFLICT DO NOTHING RETURNING nonce
+    `)
+    return result.rows.length === 1
+  }
+
   async findUserByGrant(grantId: string): Promise<DirectoryUser | null> {
     const [row] = await this.db.select().from(usersTable).where(sql`${grantId} = ANY(${usersTable.grantIds})`).limit(1)
     return row ? mapUser(row) : null
@@ -2174,6 +2327,19 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+    return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
+  }
+  async previewSessionId(id: string, ownerId: string) {
+    for (const [sessionId, events] of this.events) {
+      if (this.sessions.get(sessionId)?.userId === ownerId && events.some(event => event.kind === "preview_published" && event.payload.id === id)) return sessionId
+    }
+  }
+  async previewIdByName(sessionId: string, name: string) {
+    const id = this.events.get(sessionId)?.findLast(event => event.kind === "preview_published" &&
+      typeof event.payload.name === "string" && event.payload.name.toLowerCase() === name.toLowerCase())?.payload.id
+    return typeof id === "string" ? id : undefined
+  }
   private folders = new Map<string, SessionFolder & { userId: string }>()
 
   async listFolders(userId: string) {
@@ -2310,6 +2476,9 @@ export class MemoryStore implements Store {
   private images = new Map<string, Map<string, Buffer>>()
   private approvals = new Map<string, Approval>()
   private bots = new Map<string, Bot>()
+  private outcomes = new Map<string, Outcome>()
+  private outcomeData = new Map<string, OutcomeData>()
+  private outcomePosts: OutcomePost[] = []
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
   private sandboxPlugins = new Map<string, SandboxPlugin>()
@@ -2346,7 +2515,7 @@ export class MemoryStore implements Store {
     const previous = this.sessionUpdates.get(id) ?? Promise.resolve()
     const pending = previous.catch(() => {}).then(async () => {
       const session = await this.getSession(id)
-      if (!session) throw new Error(`Session ${id} not found`)
+      if (!session) throw new SessionNotFound(id)
       return fn(this, session)
     })
     this.sessionUpdates.set(id, pending)
@@ -2825,6 +2994,53 @@ export class MemoryStore implements Store {
     return this.bots.delete(id)
   }
 
+  async listOutcomes(ownerId?: string): Promise<Outcome[]> {
+    return [...this.outcomes.values()].filter(o => !ownerId || o.ownerId === ownerId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+
+  async getOutcome(id: string): Promise<Outcome | null> {
+    return this.outcomes.get(id) ?? null
+  }
+
+  async upsertOutcome(o: Outcome): Promise<Outcome> {
+    const current = this.outcomes.get(o.id)
+    this.outcomes.set(o.id, { ...o, createdAt: current?.createdAt ?? o.createdAt })
+    if (!this.outcomeData.has(o.id)) this.outcomeData.set(o.id, { metrics: [], dashboards: [] })
+    return o
+  }
+
+  async deleteOutcome(id: string): Promise<boolean> {
+    this.outcomeData.delete(id)
+    this.outcomePosts = this.outcomePosts.filter(post => post.outcomeId !== id)
+    return this.outcomes.delete(id)
+  }
+
+  async getOutcomeData(id: string): Promise<OutcomeData | null> {
+    const data = this.outcomeData.get(id)
+    return data ? structuredClone(data) : null
+  }
+
+  async updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null> {
+    const data = this.outcomeData.get(id)
+    if (!data) return null
+    const next = OutcomeDataSchema.parse(update(structuredClone(data)))
+    this.outcomeData.set(id, next)
+    return structuredClone(next)
+  }
+
+  async addOutcomePost(post: OutcomePost): Promise<OutcomePost> {
+    if (!this.outcomes.has(post.outcomeId)) throw new Error(`Outcome ${post.outcomeId} not found`)
+    this.outcomePosts.push(post)
+    return post
+  }
+
+  async listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]> {
+    return this.outcomePosts.filter(post => post.outcomeId === outcomeId && (!before || post.createdAt < before))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
+      .slice(0, limit)
+  }
+
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
     if (expectedRevision && current?.updatedAt !== expectedRevision) return null
@@ -2936,6 +3152,18 @@ export class MemoryStore implements Store {
 
   private users = new Map<string, DirectoryUser>()
   private settings = new Map<string, StoredSetting>()
+  private consumedPreviewTickets = new Map<string, number>()
+
+  async consumePreviewTicket(nonce: string, expires: number): Promise<boolean> {
+    const now = Date.now()
+    if (expires <= now) return false
+    for (const [key, deadline] of this.consumedPreviewTickets) {
+      if (deadline <= now) this.consumedPreviewTickets.delete(key)
+    }
+    if (this.consumedPreviewTickets.has(nonce)) return false
+    this.consumedPreviewTickets.set(nonce, expires)
+    return true
+  }
 
   async getUser(id: string): Promise<DirectoryUser | null> {
     const user = this.users.get(id)

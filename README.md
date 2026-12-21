@@ -1,6 +1,6 @@
 # Commit
 
-Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
+Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
 **Installing Commit?** [Deploy Commit](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 

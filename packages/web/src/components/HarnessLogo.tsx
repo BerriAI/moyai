@@ -21,6 +21,14 @@ const antigravity = (
   <path fill="currentColor" d="M 20.93,21.67 C 22.16,22.59 24.00,21.97 22.32,20.29 C 17.25,15.37 18.32,1.86 12.03,1.86 C 5.73,1.86 6.81,15.37 1.74,20.29 C -0.09,22.13 1.90,22.59 3.12,21.67 C 7.88,18.44 7.58,12.76 12.03,12.76 C 16.48,12.76 16.17,18.44 20.93,21.67" />
 )
 
+// OpenCode's logomark, from opencode.ai/favicon.svg, scaled to this viewBox.
+const opencode = (
+  <g fill="currentColor">
+    <path fillRule="evenodd" d="M18 19.5H6V4.5H18V19.5ZM15 7.5H9V16.5H15V7.5Z" />
+    <path d="M15 16.5H9V10.5H15V16.5Z" />
+  </g>
+)
+
 // Generic terminal-in-a-box fallback for custom or unknown harnesses.
 const generic = (
   <g fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -35,6 +43,7 @@ const marks: Record<string, ReactElement> = {
   codex: openai,
   hermes,
   antigravity,
+  opencode,
 }
 
 export function HarnessLogo({ harnessId, label, size = 16 }: {

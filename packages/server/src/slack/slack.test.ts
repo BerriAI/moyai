@@ -18,8 +18,9 @@ import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
 import { SlackInbox } from "./inbox.js"
-import { slackCommandHelp, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
+import { slackCommandHelp, type SlackEffortCatalog, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
+import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents } from "./thread.js"
 
 const config = loadConfig({
@@ -86,6 +87,7 @@ async function setup(
   setStatus = async (_token: string, _channel: string, _threadTs: string, _status: string) => {},
   workspaceConfig = config,
   listModels?: SlackModelCatalog,
+  listEfforts?: SlackEffortCatalog,
 ) {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
@@ -167,6 +169,7 @@ async function setup(
     async (url, text, replace) => {
       responses.push({ url, text, replace })
     },
+    listEfforts,
   )
   const workspace = makeWorkspace()
   await workspace.saveApp(null, appCreds)
@@ -254,6 +257,42 @@ test("Slack never posts a reply whose only content is invisible characters", asy
   await deliverSlackReply("bot-oauth-token", target, " ​‍⁠﻿­ \n", link)
   assert.equal(calls.mock.callCount(), 0)
   assert.equal(formatSlackReply("​", link), link)
+})
+
+test("Slack delivery logs the formatted body shape without logging the reply or credentials", async t => {
+  t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true, ts: "1700.101" }))
+  const log = t.mock.method(console, "info", (_line: string) => {})
+  const target = { channel: "C1", threadTs: "1700.100", senderId: "U1" }
+  const link = "<https://example.com/sessions/sess-1|[↗︎]>"
+  const token = randomUUID()
+  await deliverSlackReply(token, target, "**Hi**\u200b", link)
+  await deliverSlackReply(token, target, "\u200b", link, [{ type: "divider" }])
+  const logs = log.mock.calls.map(call => JSON.parse(call.arguments[0]))
+  const common = {
+    message: "Slack post delivered",
+    "slack.channel.id": "C1",
+    "slack.message.ts": "1700.101",
+    "slack.post.has_session_link": true,
+  }
+  assert.deepEqual(logs, [
+    { ...common, "slack.post.body_length": 7, "slack.post.visible_text_length": 4,
+      "slack.post.is_empty": false, "slack.post.has_blocks": false },
+    { ...common, "slack.post.body_length": 1, "slack.post.visible_text_length": 0,
+      "slack.post.is_empty": true, "slack.post.has_blocks": true },
+  ])
+})
+
+test("Slack delivery logs the resolved DM channel when posting to a user ID", async t => {
+  const post = t.mock.method(WebClient.prototype, "apiCall", async (_method: string, _args: unknown) => ({
+    ok: true, channel: "D1", ts: "1700.101",
+  }))
+  const log = t.mock.method(console, "info", (_line: string) => {})
+  await deliverSlackReply(randomUUID(), { channel: "U2", senderId: "U2" }, "Hello")
+  assert.equal(post.mock.callCount(), 1)
+  assert.equal(post.mock.calls[0].arguments[0], "chat.postMessage")
+  assert.equal((post.mock.calls[0].arguments[1] as { channel: string }).channel, "U2")
+  assert.equal(log.mock.callCount(), 1)
+  assert.equal(JSON.parse(log.mock.calls[0].arguments[0])["slack.channel.id"], "D1")
 })
 
 async function webChat(t: import("node:test").TestContext) {
@@ -3462,8 +3501,8 @@ test("a turn without a reply tool sends one private notice and keeps its final t
   assert.match((await send(slackEvent("fallback")))!, /Open the session in Moyai/)
 })
 
-async function sharedThread(t: import("node:test").TestContext, listModels?: SlackModelCatalog) {
-  const ctx = await setup(undefined, undefined, undefined, config, listModels)
+async function sharedThread(t: import("node:test").TestContext, listModels?: SlackModelCatalog, listEfforts?: SlackEffortCatalog) {
+  const ctx = await setup(undefined, undefined, undefined, config, listModels, listEfforts)
   const { store, workspace, signIn, login, send } = ctx
   t.after(() => workspace.close())
   await signIn("first")
@@ -3496,6 +3535,54 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
     slackEvent(text, "channel", sender, { ts, threadTs: root, type })
   return { ...ctx, installation, root, reply, controls, teammate, reactions }
 }
+
+for (const approved of [true, false]) test(`only the linked owner can ${approved ? "approve" : "deny"} a Slack request once`, async t => {
+  const { workspace, store, turns, sessions, delivered, starts, responses, installation, root } = await sharedThread(t)
+  const session = (await store.getSession(starts[0].sessionId))!
+  const [run] = await store.listRuns(session.id)
+  const sender = (await workspace.messages.linkedSender(installation, session, "U2"))!
+  const target = approved ? { channel: "C1", threadTs: root, senderId: "U2" } : { channel: "D1", senderId: "U2" }
+  await watchTurn(store, new SecretBox(config.sessionSecret), run.id, { installation, target, cursor: 0, linkId: sender.linkId })
+  await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example" })
+  await store.updateRun(run.id, { sandboxId: "sandbox", writerEpoch: session.writerEpoch, finishedAt: null })
+  const approval = await store.createApproval({
+    id: randomUUID(), sessionId: session.id, runId: run.id, toolName: "publish_files",
+    input: { token: "private-input" }, summary: "private-summary", status: "pending",
+    createdAt: new Date().toISOString(), decidedAt: null, decidedBy: null,
+  })
+  const decisions: boolean[] = []
+  turns.decideApproval = sessions.decideApproval.bind(sessions)
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const decision = JSON.parse(String(init.body))
+    assert.equal(decision.approvalId, approval.id)
+    decisions.push(decision.approved)
+    return new Response()
+  })
+  const before = delivered.length
+  await workspace.recover()
+  await workspace.recover()
+  assert.equal(delivered.length, before + 1)
+  const card = delivered.at(-1)!
+  assert.deepEqual(card.target, target)
+  assert.doesNotMatch(JSON.stringify(card), /private-|publish_files/)
+  const actions = card.blocks!.at(-1) as { block_id: string; elements: Record<string, unknown>[] }
+  const tap = (ts: string, who = "U2", channel = target.channel, index = approved ? 0 : 1) => workspace.handleInteraction({
+    type: "block_actions", team: { id: "T1" }, user: { id: who }, channel: { id: channel },
+    response_url: "https://hooks.slack.com/actions/T1/9/z",
+    actions: [{ ...actions.elements[index], block_id: actions.block_id, action_ts: ts }],
+  })
+  await tap("1701.001", "U3")
+  await tap("1701.002", "U2", "C2")
+  assert.deepEqual(decisions, [])
+  await tap("1701.003")
+  assert.equal(responses.at(-1)?.replace, true)
+  assert.equal(responses.at(-1)?.text, approved ? "Approved once." : "Denied.")
+  await tap("1701.003")
+  await tap("1701.004", "U2", target.channel, approved ? 1 : 0)
+  assert.deepEqual(decisions, [approved])
+  assert.equal((await store.getApproval(approval.id))?.decidedBy, user.id)
+  assert.match(responses.at(-1)!.text, /no longer available/)
+})
 
 test("a top-level feedback mention still reaches the linked sender's agent", async t => {
   const { starts, send, teammate } = await sharedThread(t)
@@ -3986,6 +4073,21 @@ test("a withdrawn steering mention is not a permission denial", { timeout: 5000 
   assert.ok(!logs.mock.calls.some(call => String(call.arguments[0]).includes('"slack.reason":"not_allowed_to_steer"')))
 })
 
+test("!effort distinguishes a model without levels from an unavailable catalog", async t => {
+  let levels: Awaited<ReturnType<SlackEffortCatalog>> = []
+  const { starts, send, reply, store } = await sharedThread(t, undefined, async () => levels)
+  const command = (ts: string, text: string) => send(reply(ts, text, "U2"))
+  assert.match((await command("1700.101", "!effort high"))!, /doesn’t declare effort levels/)
+  assert.match((await command("1700.102", "!effort"))!, /doesn’t declare effort levels/)
+  levels = undefined
+  assert.match((await command("1700.103", "!effort high"))!, /couldn’t confirm/)
+  assert.match((await command("1700.104", "!effort"))!, /couldn’t confirm/)
+  assert.equal((await store.getSession(starts[0].sessionId))?.reasoningEffort, null)
+  levels = ["low", "high"]
+  assert.match((await command("1700.105", "!effort high"))!, /High.*from the next turn/)
+  assert.equal((await store.getSession(starts[0].sessionId))?.reasoningEffort, "high")
+})
+
 test("session commands show and change the model for the thread owner only", async t => {
   const { starts, send, reply, store } = await sharedThread(t)
   const sessionId = starts[0].sessionId
@@ -3993,7 +4095,9 @@ test("session commands show and change the model for the thread owner only", asy
   assert.equal(await send(reply("1700.102", "!help")), slackCommandHelp)
   assert.match((await send(reply("1700.103", "!model", "U2")))!, /model `anthropic\/claude-fable-5`/)
   assert.match((await send(reply("1700.104", "!model test/model-x")))!, /Only the session owner can change the harness or model/)
+  await store.updateSession(sessionId, { reasoningEffort: "max" })
   assert.match((await send(reply("1700.105", "!model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
+  assert.equal((await store.getSession(sessionId))!.reasoningEffort, null)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   assert.equal(await preferredModel(store, user.subject), "test/model-x")
   assert.match((await send(reply("1700.106", "!model test/model-x", "U2")))!, /Already using/)
@@ -4062,18 +4166,18 @@ test("Slack pickers and switches skip harnesses an admin disabled", async t => {
   turns.switchHarness = async () => assert.fail("a disabled harness must not switch")
   await store.putSetting("disabled_harnesses", { disabledHarnessIds: ["codex"] })
   assert.match((await send(reply("1700.101", "!agent codex", "U2")))!,
-    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `custom`\./)
+    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `custom`\./)
   assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex harness is disabled by an administrator/)
-  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available harnesses: `claude-code`, `hermes`, `antigravity`, `custom`\./)
+  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `custom`\./)
   const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const agents = await workspace.suggestOptions({
     type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
     block_id: picker.block_id, action_id: "pick_agent", value: "",
   }, (await workspace.current())!)
-  assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "custom"])
+  assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "opencode", "custom"])
   // Re-enabling restores the full catalog without a restart.
   await store.putSetting("disabled_harnesses", null)
-  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`, `hermes`, `antigravity`, `custom`\./)
+  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`, `hermes`, `antigravity`, `opencode`, `custom`\./)
   assert.equal(starts.length, 1)
 })
 
@@ -4375,7 +4479,7 @@ test("signed suggestions search all three menus for the linked thread owner with
     block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "",
     channel: undefined, container: { type: "message", channel_id: "C1" },
   })
-  assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "custom"])
+  assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "opencode", "custom"])
   await send(reply("1700.102", "!profile save fast", "U2"))
   const profiles = { block_id: `moyai_profile:${root}`, action_id: "pick_profile", value: "fable" }
   assert.equal((await suggest(profiles)).options[0].value, "fast")

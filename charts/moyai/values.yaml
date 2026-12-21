@@ -21,6 +21,10 @@ podLabels: {}
 # External browser URL. Empty preserves the internal service URL for local/dev.
 publicUrl: ""
 
+previews:
+  # Dedicated DNS suffix for *.domain, routed to the preview service port.
+  domain: ""
+
 a2a:
   # Optional base URL advertised in agent cards. Empty uses publicUrl.
   advertisedBaseUrl: ""
@@ -107,6 +111,13 @@ runnerBind:
 # Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
 sandboxImagePrepull:
   enabled: false
+  # Allow 25% of the target nodes (rounded up) to update at a time.
+  # For RollingUpdate, exactly one of maxUnavailable and maxSurge must be non-zero.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: "25%"
+      maxSurge: 0
   # Optional pause image override. Defaults to registry.k8s.io/pause:3.10.1, with global.imageRegistry replacing the host when set.
   pauseImage: ""
   # Set a non-empty list to override the chart-wide imagePullSecrets for the DaemonSet.

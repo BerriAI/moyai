@@ -7,6 +7,7 @@ import {
   GeneratedImageName,
   ManualBoardStageSchema,
   OpenSessionPullRequest,
+  ReasoningEffortSchema,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
@@ -17,6 +18,7 @@ import {
   type SessionGoal,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
+import { imageType } from "../image-type.js"
 import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
@@ -161,12 +163,13 @@ export function registerSessionRoutes(
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
       z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
+      z.object({ reasoningEffort: ReasoningEffortSchema.nullable() }).strict(),
     ]).parse(request.body)
     if ("title" in input) {
       if (!await store.updateSession(id, { title: input.title, titleEdited: true })) {
         return reply.code(404).send({ error: "Session not found" })
       }
-    } else if ("pinned" in input || "boardStage" in input) {
+    } else if ("pinned" in input || "boardStage" in input || "reasoningEffort" in input) {
       const session = await store.updateSession(id, input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
@@ -320,6 +323,7 @@ export function registerSessionRoutes(
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,
+      reasoningEffort: input.reasoningEffort,
       folderId,
       boardStage: input.boardStage ?? null,
       backlogDraft: backlog && input.prompt?.trim() ? { content: input.prompt, mentions: input.mentions } : undefined,
@@ -463,6 +467,20 @@ export function registerSessionRoutes(
     return orchestrator.workspaceFile(session, query.file)
   })
 
+  app.get("/api/sessions/:id/workspace/image", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const session = await store.getSession(id)
+    if (!session) return reply.code(404).send()
+    const query = WorkspaceFileQuery.parse(request.query)
+    const file = await orchestrator.workspaceFile(session, query.file)
+    if (file.truncated) return reply.code(404).send()
+    const bytes = Buffer.from(file.content, "base64")
+    const mediaType = imageType(bytes)
+    if (!mediaType) return reply.code(404).send()
+    return reply.type(mediaType).header("cache-control", "private, no-store")
+      .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
+  })
+
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {
     const { id } = request.params as { id: string }
     const session = await store.getSession(id)
@@ -501,7 +519,7 @@ export function registerSessionRoutes(
       initiator: { source: "web", userId: user.id },
       onQueued: shared?.onQueued,
       ...selection,
-      modelId: input.modelId,
+      modelId: input.modelId, reasoningEffort: input.reasoningEffort,
       operationKey,
       userId: user.id,
       teamId: user.teamId,
