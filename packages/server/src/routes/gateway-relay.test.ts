@@ -340,6 +340,80 @@ it("streams artifact uploads through the loopback and direct gateways without fo
   })))
 })
 
+it("serves repeated stateless tools/list discovery from a short cache with the caller's request id", async t => {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { store } = server
+  const login = new GatewayLogin(config, store)
+  const relayLogin = delegated(login, store)
+  const gateway = new LiteLLMGateway(config, relayLogin)
+  const app = Fastify()
+  t.after(() => app.close())
+  registerGatewayRelay(app, relayLogin, store, gateway)
+  const upstream: Array<{ method: string; session: string | null }> = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    const body = JSON.parse(String(init?.body)) as { id: number; method: string }
+    upstream.push({ method: body.method, session: new Headers(init?.headers).get("mcp-session-id") })
+    if (body.method === "tools/call") return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [] } })
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: {
+      tools: [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }],
+    } }, { headers: { "mcp-session-id": "native-7" } })
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  const session = await server.orchestrator.createSession({ userId: user.id })
+  await store.updateSession(session.id, { sandboxId: "mcp-cache-sandbox" })
+  const run = await store.createRun({
+    id: "mcp-cache-run", sessionId: session.id, operationKey: "mcp-cache-op", status: "running", prompt: "list tools",
+    initiatorUserId: user.id, initiatorSource: "web",
+    harnessId: session.harnessId, modelId: session.modelId, sandboxId: "mcp-cache-sandbox", writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "mcp-cache-trace", true)
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const send = (payload: object, headers: Record<string, string> = {}) => app.inject({
+    method: "POST", url: "/api/internal/gateway/mcp",
+    headers: { authorization: `Bearer ${access.gatewayMcpToken}`, ...headers }, payload,
+  })
+  const listed = () => upstream.filter(request => request.method === "tools/list").length
+  const tools = [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }]
+
+  const first = await send({ jsonrpc: "2.0", id: 7, method: "tools/list" })
+  assert.equal(first.statusCode, 200, first.body)
+  assert.deepEqual(first.json(), { jsonrpc: "2.0", id: 7, result: { tools } })
+  assert.equal(listed(), 1)
+  const sealedSession = first.headers["mcp-session-id"]
+  assert.ok(sealedSession && sealedSession !== "native-7", "the relay must seal the upstream MCP session id")
+
+  const second = await send({ jsonrpc: "2.0", id: 8, method: "tools/list" })
+  assert.equal(second.statusCode, 200, second.body)
+  assert.deepEqual(second.json(), { jsonrpc: "2.0", id: 8, result: { tools } })
+  assert.equal(listed(), 1, "fresh stateless discovery must be served from the cache with the new request id")
+  assert.equal(second.headers["mcp-session-id"], undefined, "a cached reply must never carry an MCP session id")
+
+  const scoped = await send({ jsonrpc: "2.0", id: 9, method: "tools/list" }, { "mcp-session-id": String(sealedSession) })
+  assert.equal(scoped.statusCode, 200, scoped.body)
+  assert.equal(listed(), 2, "a session-scoped tools/list must always reach the gateway")
+  assert.equal(upstream.at(-1)?.session, "native-7")
+
+  for (const id of [10, 11]) {
+    const call = await send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "docs_search", arguments: {} } })
+    assert.equal(call.statusCode, 200, call.body)
+  }
+  assert.equal(upstream.filter(request => request.method === "tools/call").length, 2, "tool execution is never cached")
+
+  now += 30_001
+  const expired = await send({ jsonrpc: "2.0", id: 12, method: "tools/list" })
+  assert.equal(expired.statusCode, 200, expired.body)
+  assert.deepEqual(expired.json(), { jsonrpc: "2.0", id: 12, result: { tools } })
+  assert.equal(listed(), 3, "an expired discovery entry must be refreshed upstream")
+})
+
 it("streams native Gemini only for the active Antigravity run and forces the run model", async t => {
   const server = await createServer({ config })
   t.after(() => server.close())
