@@ -45,12 +45,15 @@ test("connect consults authoritative state and rejects a Failed sandbox despite 
   const address = server.address()
   assert.ok(address && typeof address === "object")
   host = `127.0.0.1:${address.port}`
-  const provider = new OpenSandboxProvider(loadConfig({
-    OPENSANDBOX_DOMAIN: host,
-    OPENSANDBOX_PROTOCOL: "http",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-    MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "2",
-  }))
+  const provider = new OpenSandboxProvider({
+    ...loadConfig({
+      OPENSANDBOX_DOMAIN: host,
+      OPENSANDBOX_PROTOCOL: "http",
+    }),
+    openSandboxWarmPoolMin: 0,
+    openSandboxWarmPoolMax: 0,
+    openSandboxReadyTimeoutSeconds: 2,
+  })
   t.after(() => provider.close())
   assert.equal((await provider.connect("sb-live")).endpoint, `http://${host}`)
   await assert.rejects(provider.connect("sb-failed"), /Failed/)
@@ -68,15 +71,18 @@ interface PodRunner {
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 async function incidentFixture(t: TestContext, durable = false, warmEndpoints = false) {
-  const config = loadConfig({
-    OPENSANDBOX_DOMAIN: warmEndpoints ? undefined : "opensandbox.example.internal",
-    MOYAI_SANDBOX_ENDPOINTS: warmEndpoints ? "http://pod-1.test" : undefined,
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-    MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_TEMPORAL_ENABLED: String(durable),
-    DATABASE_URL: durable ? databaseUrl : undefined,
-    MOYAI_SESSION_SECRET: randomUUID(),
-  })
+  const config = {
+    ...loadConfig({
+      OPENSANDBOX_DOMAIN: warmEndpoints ? undefined : "opensandbox.example.internal",
+      MOYAI_SANDBOX_ENDPOINTS: warmEndpoints ? "http://pod-1.test" : undefined,
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: String(durable),
+      DATABASE_URL: durable ? databaseUrl : undefined,
+      MOYAI_SESSION_SECRET: randomUUID(),
+    }),
+    openSandboxWarmPoolMin: 0,
+    openSandboxWarmPoolMax: 0,
+  }
   const store = durable ? new PostgresStore(databaseUrl!) : new MemoryStore()
   await store.init()
   const slots = store instanceof PostgresStore ? store.warmSlots(config.internalUrl) : new LocalWarmSlots()

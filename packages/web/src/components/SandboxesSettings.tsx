@@ -1,8 +1,8 @@
 import React from "react"
 import { Box, GitBranch, Play, Plus, RefreshCw, Shield, Trash2 } from "lucide-react"
-import type { SandboxPlugin } from "@moyai/shared"
+import type { SandboxPlugin, SandboxPool, SandboxPoolsConfig, SandboxPoolsView } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { ApiError, api } from "../v2-api"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
 
 function privilegeLabel(plugin: SandboxPlugin): string {
@@ -15,8 +15,15 @@ function cleanupLabel(plugin: SandboxPlugin): string {
   return plugin.lifecycle.cleanupMode === "after_turn" ? "Cleanup after turn" : "Idle timeout"
 }
 
+type BlueprintView = SandboxPoolsView["blueprints"][number]
+type SettingsEditor = { pool: SandboxPool | null } | { blueprint: BlueprintView } | { remove: SandboxPool }
+
 export function SandboxesSettings() {
   const [sandboxes, setSandboxes] = React.useState<SandboxPlugin[]>([])
+  const [settings, setSettings] = React.useState<SandboxPoolsView>()
+  const [editor, setEditor] = React.useState<{ target: SettingsEditor; settings: SandboxPoolsView }>()
+  const [saving, setSaving] = React.useState(false)
+  const [saveError, setSaveError] = React.useState("")
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [notice, setNotice] = React.useState("")
@@ -28,8 +35,9 @@ export function SandboxesSettings() {
     setLoading(true)
     setError("")
     try {
-      const { sandboxes: list } = await api.listSandboxes()
+      const [{ sandboxes: list }, pools] = await Promise.all([api.listSandboxes(), api.getSandboxPools()])
       setSandboxes(list)
+      setSettings(pools)
     } catch (err) {
       setError(errorMessage(err))
     } finally {
@@ -44,6 +52,7 @@ export function SandboxesSettings() {
     try {
       const { sandbox } = await api.syncGitSandbox(plugin.id)
       setSandboxes(prev => prev.map(p => (p.id === sandbox.id ? sandbox : p)))
+      setSettings(await api.getSandboxPools())
       setNotice(`Synced ${sandbox.name} (${sandbox.commitSha?.slice(0, 7) ?? "latest"}).`)
     } catch (err) {
       setError(errorMessage(err))
@@ -52,7 +61,7 @@ export function SandboxesSettings() {
     }
   }
 
-  async function testPlugin(plugin: SandboxPlugin) {
+  async function testPlugin(plugin: { id: string; name: string }) {
     setBusyId(plugin.id); setError(""); setNotice("")
     try {
       const result = await api.testSandbox(plugin.id)
@@ -69,6 +78,7 @@ export function SandboxesSettings() {
     try {
       await api.deleteSandbox(plugin.id)
       setSandboxes(prev => prev.filter(p => p.id !== plugin.id))
+      setSettings(await api.getSandboxPools())
       setNotice(`Deleted sandbox plugin "${plugin.name}".`)
     } catch (err) {
       setError(errorMessage(err))
@@ -79,6 +89,45 @@ export function SandboxesSettings() {
 
   const builtins = sandboxes.filter(p => p.source === "builtin")
   const custom = sandboxes.filter(p => p.source !== "builtin")
+  const blueprints = new Map(settings?.blueprints.map(blueprint => [blueprint.id, blueprint]))
+  const catalogBlueprints = settings?.blueprints.filter(blueprint => !sandboxes.some(plugin => plugin.id === blueprint.id)) ?? []
+
+  function openEditor(next: SettingsEditor) {
+    if (!settings) return
+    setSaveError("")
+    setEditor({ target: next, settings })
+  }
+
+  async function saveSettings(next: SandboxPoolsConfig) {
+    if (!editor) return
+    setSaving(true)
+    setSaveError("")
+    setNotice("")
+    try {
+      setSettings(await api.updateSandboxPools({ ...next, revision: editor.settings.revision }))
+      setEditor(undefined)
+      setNotice("Sandbox settings saved.")
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setEditor(undefined)
+        await refresh()
+        setNotice("Sandbox settings changed while you were editing. Reopen the editor to apply your changes.")
+      } else {
+        setSaveError(errorMessage(err))
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  function blueprintRow(blueprint: BlueprintView, plugin?: SandboxPlugin) {
+    const pool = settings?.pools.find(pool => pool.id === settings.blueprintOverrides[blueprint.id]?.poolId)
+    return <SandboxRow key={blueprint.id} blueprint={blueprint} plugin={plugin} pool={pool}
+      busy={busyId === blueprint.id} onConfigure={() => openEditor({ blueprint })}
+      onSync={plugin?.repoUrl ? () => void syncPlugin(plugin) : undefined}
+      onTest={() => void testPlugin(blueprint)}
+      onDelete={plugin?.source === "custom" ? () => void removePlugin(plugin) : undefined} />
+  }
 
   return <section className="settings-section">
     <PanelHeader title="Sandbox plugins" description="Maintained sandbox templates and custom Git-repo plugins assignable per bot.">
@@ -89,11 +138,32 @@ export function SandboxesSettings() {
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {notice && <p className="settings-note" role="status">{notice}</p>}
 
-    {loading ? <p className="management-muted" role="status">Loading sandbox plugins…</p> : <>
+    {loading ? <p className="management-muted" role="status">Loading sandbox settings…</p> : settings && <>
+      <PanelHeader title="Sandbox pools" description="A blueprint defines what image runs. Its assigned pool defines which nodes run it. Multiple blueprints can share a pool.">
+        <Button variant="outline" onClick={() => openEditor({ pool: null })}><Plus />Add pool</Button>
+      </PanelHeader>
+      {settings.pools.length === 0 ? <EmptyState icon={Box} title="No sandbox pools yet"
+        description="Add an existing node pool to assign blueprints to it." /> : <div className="settings-list">
+        {settings.pools.map(pool => <article className="management-row" key={pool.id}>
+          <div className="management-row-copy">
+            <strong>{pool.name}</strong>{" "}<code className="settings-tag">{pool.id}</code>
+            <p>Node pool: <code>{pool.nodePool}</code>{pool.runtimeClassName && <> · Runtime class: <code>{pool.runtimeClassName}</code></>}</p>
+          </div>
+          <div className="management-actions">
+            <Button variant="outline" size="sm" onClick={() => openEditor({ pool })}>Edit</Button>
+            <Button variant="ghost" size="sm" onClick={() => openEditor({ remove: pool })}><Trash2 size={14} />Delete</Button>
+          </div>
+        </article>)}
+      </div>}
+
+      <h3 className="settings-subhead">Built-in blueprints ({catalogBlueprints.length})</h3>
+      <div className="settings-list">{catalogBlueprints.map(blueprint => blueprintRow(blueprint))}</div>
       <h3 className="settings-subhead">Maintained templates ({builtins.length})</h3>
       <div className="settings-list">
-        {builtins.map(plugin => <SandboxRow key={plugin.id} plugin={plugin} busy={busyId === plugin.id}
-          onTest={() => void testPlugin(plugin)} />)}
+        {builtins.map(plugin => {
+          const blueprint = blueprints.get(plugin.id)
+          return blueprint && blueprintRow(blueprint, plugin)
+        })}
       </div>
 
       <h3 className="settings-subhead" style={{ marginTop: 24 }}>Custom plugins ({custom.length})</h3>
@@ -102,31 +172,36 @@ export function SandboxesSettings() {
           description="Install a Git repository containing sandbox.yaml or create a custom plugin from a maintained template." />
       ) : (
         <div className="settings-list">
-          {custom.map(plugin => <SandboxRow key={plugin.id} plugin={plugin} busy={busyId === plugin.id}
-            onSync={plugin.repoUrl ? () => void syncPlugin(plugin) : undefined}
-            onTest={() => void testPlugin(plugin)}
-            onDelete={() => void removePlugin(plugin)} />)}
+          {custom.map(plugin => {
+            const blueprint = blueprints.get(plugin.id)
+            return blueprint && blueprintRow(blueprint, plugin)
+          })}
         </div>
       )}
     </>}
 
     <InstallGitSandboxDialog open={installOpen} onClose={() => setInstallOpen(false)}
       onInstalled={sandbox => {
-        setSandboxes(prev => [...prev.filter(p => p.id !== sandbox.id), sandbox])
+        void refresh()
         setNotice(`Installed "${sandbox.name}" from ${sandbox.repoUrl} (${sandbox.commitSha?.slice(0, 7) ?? "HEAD"}).`)
       }} />
 
     <CreateSandboxDialog open={createOpen} templates={builtins} onClose={() => setCreateOpen(false)}
       onCreated={sandbox => {
-        setSandboxes(prev => [...prev.filter(p => p.id !== sandbox.id), sandbox])
+        void refresh()
         setNotice(`Created sandbox plugin "${sandbox.name}".`)
       }} />
+    {editor && <SandboxSettingsDialog editor={editor.target} settings={editor.settings} busy={saving} error={saveError}
+      onClose={() => { if (!saving) setEditor(undefined) }} onSave={next => void saveSettings(next)} />}
   </section>
 }
 
-function SandboxRow({ plugin, busy, onSync, onTest, onDelete }: {
-  plugin: SandboxPlugin
+function SandboxRow({ blueprint, plugin, pool, busy, onConfigure, onSync, onTest, onDelete }: {
+  blueprint: BlueprintView
+  plugin?: SandboxPlugin
+  pool?: SandboxPool
   busy: boolean
+  onConfigure: () => void
   onSync?: () => void
   onTest: () => void
   onDelete?: () => void
@@ -134,27 +209,110 @@ function SandboxRow({ plugin, busy, onSync, onTest, onDelete }: {
   return <article className="management-row">
     <div className="management-row-copy">
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <strong>{plugin.name}</strong>
-        <code className="settings-tag">{plugin.id}</code>
-        <span className="settings-tag">{plugin.source === "builtin" ? "Built-in" : plugin.repoUrl ? "Git plugin" : "Custom"}</span>
-        <span className="settings-tag"><Shield size={12} style={{ display: "inline", marginRight: 4 }} />{privilegeLabel(plugin)}</span>
-        <span className="settings-tag">{cleanupLabel(plugin)}</span>
-        {plugin.placement.runtimeClassName && <span className="settings-tag">{plugin.placement.runtimeClassName}</span>}
-        {plugin.placement.nodePool && <span className="settings-tag">pool: {plugin.placement.nodePool}</span>}
+        <strong>{blueprint.name}</strong>
+        <code className="settings-tag">{blueprint.id}</code>
+        <span className="settings-tag">{!plugin || plugin.source === "builtin" ? "Built-in" : plugin.repoUrl ? "Git plugin" : "Custom"}</span>
+        {plugin && <><span className="settings-tag"><Shield size={12} style={{ display: "inline", marginRight: 4 }} />{privilegeLabel(plugin)}</span>
+          <span className="settings-tag">{cleanupLabel(plugin)}</span></>}
+        {(pool?.runtimeClassName ?? plugin?.placement.runtimeClassName) &&
+          <span className="settings-tag">{pool?.runtimeClassName ?? plugin?.placement.runtimeClassName}</span>}
       </div>
-      {plugin.description && <p>{plugin.description}</p>}
+      {plugin?.description && <p>{plugin.description}</p>}
       <p className="management-muted" style={{ fontSize: 12 }}>
-        Image: <code>{plugin.imageRef}</code>
-        {" · "}CPU {plugin.resources.cpuLimit} / RAM {plugin.resources.memoryLimit}
-        {plugin.repoUrl && <>{" · "}Repo: <code>{plugin.repoUrl}</code>{plugin.commitSha ? ` @ ${plugin.commitSha.slice(0, 7)}` : ""}</>}
+        Image: <code>{blueprint.imageRef}</code> · Pool: {pool?.name ?? "No assignment"}
+        {!pool && blueprint.nodePool && <> (uses <code>{blueprint.nodePool}</code>)</>}
+        {plugin && <>{" · "}CPU {plugin.resources.cpuLimit} / RAM {plugin.resources.memoryLimit}</>}
+        {plugin?.repoUrl && <>{" · "}Repo: <code>{plugin.repoUrl}</code>{plugin.commitSha ? ` @ ${plugin.commitSha.slice(0, 7)}` : ""}</>}
       </p>
     </div>
     <div className="management-actions">
+      <Button variant="outline" size="sm" disabled={busy} onClick={onConfigure}>Configure</Button>
       {onSync && <Button variant="outline" size="sm" disabled={busy} onClick={onSync}><RefreshCw size={14} />Sync</Button>}
       <Button variant="outline" size="sm" disabled={busy} onClick={onTest}><Play size={14} />Test</Button>
       {onDelete && <Button variant="ghost" size="sm" disabled={busy} onClick={onDelete}><Trash2 size={14} />Delete</Button>}
     </div>
   </article>
+}
+
+function SandboxSettingsDialog({ editor, settings, busy, error, onClose, onSave }: {
+  editor: SettingsEditor
+  settings: SandboxPoolsView
+  busy: boolean
+  error: string
+  onClose: () => void
+  onSave: (next: SandboxPoolsConfig) => void
+}) {
+  const pool = "pool" in editor ? editor.pool : undefined
+  const blueprint = "blueprint" in editor ? editor.blueprint : undefined
+  const removed = "remove" in editor ? editor.remove : undefined
+  const override = blueprint && settings.blueprintOverrides[blueprint.id]
+  const [id, setId] = React.useState(pool?.id ?? "")
+  const [name, setName] = React.useState(pool?.name ?? "")
+  const [nodePool, setNodePool] = React.useState(pool?.nodePool ?? "")
+  const [runtimeClassName, setRuntimeClassName] = React.useState(pool?.runtimeClassName ?? "")
+  const [imageRef, setImageRef] = React.useState(override?.imageRef ?? "")
+  const [poolId, setPoolId] = React.useState(override?.poolId ?? "")
+  const [validationError, setValidationError] = React.useState("")
+
+  function submit(event: React.FormEvent) {
+    event.preventDefault()
+    if (busy) return
+    setValidationError("")
+    const blueprintOverrides = { ...settings.blueprintOverrides }
+    if (removed) {
+      for (const [key, assignment] of Object.entries(blueprintOverrides)) {
+        if (assignment.poolId !== removed.id) continue
+        if (assignment.imageRef) blueprintOverrides[key] = { imageRef: assignment.imageRef }
+        else delete blueprintOverrides[key]
+      }
+      onSave({ pools: settings.pools.filter(item => item.id !== removed.id), blueprintOverrides })
+    } else if (blueprint) {
+      if (imageRef.trim() || poolId) {
+        blueprintOverrides[blueprint.id] = { imageRef: imageRef.trim() || undefined, poolId: poolId || undefined }
+      } else delete blueprintOverrides[blueprint.id]
+      onSave({ pools: settings.pools, blueprintOverrides })
+    } else {
+      if (!pool && settings.pools.some(item => item.id === id)) {
+        setValidationError("A sandbox pool with this ID already exists.")
+        return
+      }
+      const updated = { ...pool, id, name: name.trim(), nodePool: nodePool.trim(), runtimeClassName: runtimeClassName.trim() || undefined }
+      onSave({ pools: pool ? settings.pools.map(item => item.id === pool.id ? updated : item) : [...settings.pools, updated], blueprintOverrides })
+    }
+  }
+
+  return <ManagementDialog open onOpenChange={open => { if (!open) onClose() }}
+    title={removed ? `Delete ${removed.name}?` : blueprint ? `Configure ${blueprint.name}` : pool ? `Edit ${pool.name}` : "Add sandbox pool"}
+    footer={<Button type="submit" form="sandbox-settings" disabled={busy}
+      variant={removed ? "destructive" : "default"}>{removed ? "Delete pool" : "Save"}</Button>}>
+    <form id="sandbox-settings" className="management-form" onSubmit={submit}>
+      {removed ? <p>Blueprints assigned to this pool will use their default placement. Their image overrides will stay in place.</p> :
+        blueprint ? <>
+          <Field label="Runner image override" hint="Leave blank to use the default image.">
+            <input value={imageRef} placeholder={blueprint.defaultImageRef} onChange={event => setImageRef(event.target.value)} />
+          </Field>
+          <Field label="Sandbox pool">
+            <select value={poolId} onChange={event => setPoolId(event.target.value)}>
+              <option value="">Use default placement</option>
+              {settings.pools.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </Field>
+        </> : <>
+          <Field label="Pool ID" hint="Use lowercase letters, numbers, and hyphens.">
+            <input required disabled={Boolean(pool)} maxLength={63} pattern={"[a-z0-9](?:[a-z0-9\\-]*[a-z0-9])?"}
+              value={id} onChange={event => setId(event.target.value)} />
+          </Field>
+          <Field label="Name"><input required value={name} onChange={event => setName(event.target.value)} /></Field>
+          <Field label="Node pool" hint="Enter the name of an existing Kubernetes node pool.">
+            <input required value={nodePool} onChange={event => setNodePool(event.target.value)} />
+          </Field>
+          <Field label="Runtime class (optional)">
+            <input value={runtimeClassName} onChange={event => setRuntimeClassName(event.target.value)} />
+          </Field>
+        </>}
+      {(error || validationError) && <ErrorNotice>{validationError || error}</ErrorNotice>}
+    </form>
+  </ManagementDialog>
 }
 
 function InstallGitSandboxDialog({ open, onClose, onInstalled }: {

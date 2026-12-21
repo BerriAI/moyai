@@ -65,7 +65,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ["gateway", "AI Gateway", Server],
     ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
-    ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
+    ["session-defaults", "Session defaults", SlidersHorizontal],
     ["sandboxes", "Sandboxes", Box],
     ["runtime", "Runtime", Cpu],
     ["memory", "Memory", Brain],

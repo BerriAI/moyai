@@ -33,16 +33,19 @@ it("serves a checkpoint uploaded through one server replica from another replica
 
   // Remote OpenSandbox relay mode: no S3, shared signing secret, distinct pod-local disks.
   const signingSecret = randomBytes(32).toString("hex")
-  const configFor = (localCheckpointDir: string) => loadConfig({
-    DATABASE_URL: scoped.toString(),
-    MOYAI_AUTH_MODE: "proxy",
-    MOYAI_AUTH_PROXY_SECRET: signingSecret,
-    MOYAI_PUBLIC_URL: "http://moyai.test",
-    MOYAI_INTERNAL_URL: "http://moyai.test",
-    MOYAI_TEMPORAL_ENABLED: "false",
-    OPENSANDBOX_DOMAIN: "opensandbox.invalid",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-    MOYAI_LOCAL_CHECKPOINT_DIR: localCheckpointDir,
+  const configFor = (localCheckpointDir: string) => ({
+    ...loadConfig({
+      DATABASE_URL: scoped.toString(),
+      MOYAI_AUTH_MODE: "proxy",
+      MOYAI_AUTH_PROXY_SECRET: signingSecret,
+      MOYAI_PUBLIC_URL: "http://moyai.test",
+      MOYAI_INTERNAL_URL: "http://moyai.test",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      OPENSANDBOX_DOMAIN: "opensandbox.invalid",
+      MOYAI_LOCAL_CHECKPOINT_DIR: localCheckpointDir,
+    }),
+    openSandboxWarmPoolMin: 0,
+    openSandboxWarmPoolMax: 0,
   })
   const configA = configFor(dirA)
   assert.equal(configA.s3Bucket, undefined)

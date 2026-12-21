@@ -407,7 +407,12 @@ export class LiteLLMGateway {
     }
   }
 
-  async listModels(userId?: string, revision?: string, scope?: "sender", { includeAutoRouterLabels = true } = {}): Promise<ModelEntry[]> {
+  async listModels(
+    userId?: string,
+    revision?: string,
+    scope?: "sender",
+    { includeAutoRouterLabels = true, fallbackDefaultModel }: { includeAutoRouterLabels?: boolean; fallbackDefaultModel?: string } = {},
+  ): Promise<ModelEntry[]> {
     const connection = await this.settings?.current()
     if (this.settings && !connection) return []
     return withSpan(
@@ -427,7 +432,7 @@ export class LiteLLMGateway {
             if (!requestRevision.endsWith(":" + personal.revision)) throw new SignInRequired()
           }
           const key = JSON.stringify([account?.user.id ?? userId, account?.user.teamId, requestRevision,
-            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels])
+            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels, fallbackDefaultModel])
           const models = await this.cachedModelCatalog(key, async preventCaching => {
             const res = await this.catalog(userId, "/v1/models", requestRevision, () => { upstream = true })
             upstream = true
@@ -465,7 +470,7 @@ export class LiteLLMGateway {
                 if (!models.some((m) => m.id === extra.id)) models.unshift(extra)
               }
             }
-            if (!models.length) return this.fallbackModels()
+            if (!models.length) return this.fallbackModels(fallbackDefaultModel)
             const metadata = await this.modelMetadata()
             if (!metadata) preventCaching()
             return models.filter(({ id }) => metadata?.get(id)?.chat !== false)
@@ -490,7 +495,7 @@ export class LiteLLMGateway {
             console.warn("LiteLLM model discovery failed", { source, type, status })
             throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
           }
-          return this.fallbackModels()
+          return this.fallbackModels(fallbackDefaultModel)
         }
       },
       { kind: SpanKind.CLIENT },
@@ -789,15 +794,16 @@ export class LiteLLMGateway {
     return null
   }
 
-  private fallbackModels(): ModelEntry[] {
+  private fallbackModels(fallbackDefaultModel?: string): ModelEntry[] {
     const defaults: ModelEntry[] = [
       { id: "anthropic/claude-fable-5", provider: "anthropic" },
       { id: "claude-opus-4-6", provider: "anthropic" },
       { id: "gpt-6.2-sol", provider: "openai" },
       { id: "gpt-6.3-astra", provider: "openai" },
     ]
-    if (!defaults.some((m) => m.id === this.config.defaultModel)) {
-      defaults.splice(1, 0, { id: this.config.defaultModel, provider: "litellm" })
+    const defaultModel = fallbackDefaultModel || this.config.defaultModel
+    if (!defaults.some((m) => m.id === defaultModel)) {
+      defaults.splice(1, 0, { id: defaultModel, provider: "litellm" })
     }
     return defaults
   }
