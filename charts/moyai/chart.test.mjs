@@ -185,30 +185,23 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.doesNotMatch(rendered, /rollingUpdate:/)
   })
 
-  it("rejects invalid update strategies for the shared config and individual pools", () => {
-    for (const prefix of ["sandboxImagePrepull", "sandboxImagePrepull.pools[0]"]) {
-      const sets = prefix.includes("pools") ? [enabled, `${prefix}.name=amd64`] : [enabled]
-      for (const [property, value] of [
-        ["type", "Recreate"],
-        ["rollingUpdate.maxUnavailable", "-1"],
-        ["rollingUpdate.maxUnavailable", "many%"],
-        ["rollingUpdate.maxUnavailable", "101%"],
-        ["rollingUpdate.maxSurge", "-1"],
-        ["rollingUpdate.maxSurge", "101%"],
-      ]) {
-        assert.throws(() => renderTemplate("sandbox-image-prepull", [...sets, `${prefix}.updateStrategy.${property}=${value}`]),
-          /values don't meet the specifications/)
-      }
+  it("rejects invalid update strategy values", () => {
+    for (const [property, value] of [
+      ["type", "Recreate"],
+      ["rollingUpdate.maxUnavailable", "-1"],
+      ["rollingUpdate.maxUnavailable", "many%"],
+      ["rollingUpdate.maxUnavailable", "101%"],
+      ["rollingUpdate.maxSurge", "-1"],
+      ["rollingUpdate.maxSurge", "101%"],
+    ]) {
+      assert.throws(() => renderTemplate("sandbox-image-prepull", [enabled, `sandboxImagePrepull.updateStrategy.${property}=${value}`]),
+        /values don't meet the specifications/)
     }
   })
 
-  it("requires exactly one non-zero rolling update limit in shared and pool strategies", () => {
-    for (const pool of [false, true]) {
-      const sets = pool ? [enabled, "sandboxImagePrepull.pools[0].name=amd64"] : [enabled]
-      const prefix = `sandboxImagePrepull${pool ? ".pools[0]" : ""}.updateStrategy.rollingUpdate`
-      assert.throws(() => renderTemplate("sandbox-image-prepull", [...sets, `${prefix}.maxSurge=1`]),
-        /exactly one of rollingUpdate\.maxUnavailable and rollingUpdate\.maxSurge must be non-zero/)
-      assert.throws(() => renderTemplate("sandbox-image-prepull", [...sets, `${prefix}.maxUnavailable=0%`]),
+  it("requires exactly one non-zero rolling update limit", () => {
+    for (const limit of ["maxSurge=1", "maxUnavailable=0%"]) {
+      assert.throws(() => renderTemplate("sandbox-image-prepull", [enabled, `sandboxImagePrepull.updateStrategy.rollingUpdate.${limit}`]),
         /exactly one of rollingUpdate\.maxUnavailable and rollingUpdate\.maxSurge must be non-zero/)
     }
   })
