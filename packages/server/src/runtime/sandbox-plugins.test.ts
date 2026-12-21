@@ -368,10 +368,17 @@ security:
         allowedTeamIds: ["team-secret"],
       }, "admin-1")
 
+      const disabledRes = await server.app.inject({
+        method: "POST",
+        url: "/api/bots",
+        payload: { name: "Root Bot", blueprintId: "ubuntu-dev" },
+      })
+      assert.equal(disabledRes.statusCode, 400)
+
       const botRes = await server.app.inject({
         method: "POST",
         url: "/api/bots",
-        payload: { name: "Helper Bot", blueprintId: "ubuntu-dev" },
+        payload: { name: "Helper Bot", blueprintId: "ubuntu-restricted" },
       })
       assert.equal(botRes.statusCode, 201)
       const bot = (botRes.json() as { bot: { id: string } }).bot
@@ -382,7 +389,7 @@ security:
         botId: bot.id,
         harnessId: "claude-code",
         modelId: "claude-sonnet-4-6",
-        blueprintId: "ubuntu-dev",
+        blueprintId: "ubuntu-restricted",
       })
 
       await assert.rejects(
