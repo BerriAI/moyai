@@ -325,7 +325,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(status).send({ error: message })
   })
 
-  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
+  const profiles = new ProfileStore(store, new SecretBox(config.sessionSecret))
+  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store, profiles })
   registerSessionDefaultsRoutes(app, config, store)
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
@@ -343,7 +344,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
-  registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
+  registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
     gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)
   }
