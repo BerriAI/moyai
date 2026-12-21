@@ -48,6 +48,8 @@ async function fixture(
   const controls = {
     authors: [] as Array<{ username?: string; icon_url?: string } | undefined>,
     ephemeralAuthors: [] as Array<{ username?: string; icon_url?: string } | undefined>,
+    nativeReplies: [] as Array<{ target: Parameters<typeof deliverSlackReply>[1]; text: string }>,
+    ephemeralReplies: [] as Array<{ target: Parameters<typeof deliverSlackReply>[1]; text: string }>,
     manifests: [] as unknown[],
     updatedApps: [] as unknown[],
     permissionsUpdated: false,
@@ -97,11 +99,15 @@ async function fixture(
     async () => ({ botToken: "example-bot" }), undefined,
     async (token, target, text, link, blocks, author) => {
       notices.push(text)
+      controls.nativeReplies.push({ target, text })
       controls.authors.push(author)
       if (token === "example-managed") return deliverSlackReply(token, target, text, link, blocks, author)
       return "1800.100"
     },
-    async (_token, _target, _text, _link, _blocks, author) => { controls.ephemeralAuthors.push(author) }, async () => {},
+    async (_token, target, text, _link, _blocks, author) => {
+      controls.ephemeralReplies.push({ target, text })
+      controls.ephemeralAuthors.push(author)
+    }, async () => {},
   )
   const tools: SlackTools = new SlackTools(store, config.sessionSecret, workspace)
   const app = Fastify()
@@ -244,20 +250,23 @@ async function fixture(
       default: throw new Error("Unexpected method")
     }
   })
+  async function receive(event: Record<string, unknown>, eventId = "E1") {
+    const payload = JSON.stringify({ type: "event_callback", event_id: eventId, team_id: "T1", event })
+    const timestamp = String(Math.floor(Date.now() / 1000))
+    const sig = createHmac("sha256", appCredentials.signingSecret).update(`v0:${timestamp}:${payload}`).digest("hex")
+    const response = await app.inject({ method: "POST", url: "/hooks/slack/events", payload, headers: {
+      "content-type": "application/json", "x-slack-request-timestamp": timestamp, "x-slack-signature": "v0=" + sig,
+    } })
+    assert.equal(response.statusCode, 200)
+  }
   async function start(fromSlack = true, interactive = true) {
     if (fromSlack) {
-      const payload = JSON.stringify({ type: "event_callback", event_id: "E1", team_id: "T1", event: {
+      await receive({
         ...(origin === "dm" ? { type: "message", channel_type: "im", channel: "D1" }
           : { type: "app_mention", channel_type: "channel", channel: "C1" }),
         user: "U2", ts: "1700.123",
         ...(attachment ? { subtype: "file_share", files: [attachment] } : { text: "<@U1> " + controls.question }),
-      } })
-      const timestamp = String(Math.floor(Date.now() / 1000))
-      const sig = createHmac("sha256", appCredentials.signingSecret).update(`v0:${timestamp}:${payload}`).digest("hex")
-      const response = await app.inject({ method: "POST", url: "/hooks/slack/events", payload, headers: {
-        "content-type": "application/json", "x-slack-request-timestamp": timestamp, "x-slack-signature": "v0=" + sig,
-      } })
-      assert.equal(response.statusCode, 200)
+      })
     } else {
       const session = await sessions.createSession({ ...actor, title: "Slack · imitation" })
       await sessions.startTurn({ ...actor, sessionId: session.id, interactive, operationKey: "C1:1700.123", prompt: "web",
@@ -277,14 +286,13 @@ async function fixture(
     assert.equal(response.statusCode, 200)
     return response.json().result as { isError?: boolean; content: { text: string }[] }
   }
-  async function complete() {
+  async function complete({ runId, sessionId } = turns[0]) {
     finish()
-    const { runId, sessionId } = turns[0]
     for (let i = 0; i < 100 && !(await store.getRun(runId))?.finishedAt; i++) await delay(2)
     assert.equal((await store.getRun(runId))?.status, "completed")
     return store.listEvents(sessionId)
   }
-  return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files, tools, turns }
+  return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files, tools, turns, receive }
 }
 
 test("signed Slack callbacks emit private-safe decision spans and matching logs", async t => {
@@ -404,6 +412,25 @@ test("file-only history retains visible names even when Slack omits a file ID", 
   const linked = threadMessage({ ts: "1.2", files: [{ ...file, id: "F1" }] }, "U1")
   assert.equal(linked?.text, "")
   assert.deepEqual(linked?.files, [{ id: "F1", name: file.name }])
+})
+
+test("a shared message keeps its permalink and quoted text as a share ref", () => {
+  const attachments = [
+    { from_url: "https://example.slack.com/archives/C1/p123", author_name: "ana", text: "the original message", ts: "123.456" },
+    { title_link: "http://insecure.example.com", text: "" }, // no https link and no text: dropped
+    { fallback: "x".repeat(600) },
+  ]
+  const message = threadMessage({ ts: "1.2", text: "can we address this gap?", attachments }, "U1")
+  assert.equal(message?.text, "can we address this gap?")
+  assert.deepEqual(message?.shares?.[0], {
+    url: "https://example.slack.com/archives/C1/p123", author: "ana", text: "the original message",
+  })
+  assert.equal(message?.shares?.length, 2)
+  assert.equal(message?.shares?.[1].text?.length, 501)
+  // A forward with no typed comment is still a visible message.
+  const bare = threadMessage({ ts: "1.3", attachments: [attachments[0]] }, "U1")
+  assert.equal(bare?.text, "")
+  assert.equal(bare?.shares?.length, 1)
 })
 
 test("older runners replay only the opening and result after a worker restart", async t => {
@@ -1174,6 +1201,79 @@ for (const failure of ["append", "release"] as const) {
   })
 }
 
+for (const outcome of ["reply", "blank", "org access revoked", "channel membership revoked", "thread asleep", "thread resumed"] as const) {
+  test(`anonymous Slack follow-up: ${outcome}`, async t => {
+    const { start, complete, workspace, controls, store, receive, turns } = await fixture(t, undefined, "channel", {
+      hasActiveGrant: async id => id === actor.userId,
+      account: async id => ({
+        user: { id, teamId: actor.teamId, email: "", name: "Owner", role: "member" }, revision: "test-sign-in",
+      }),
+    }, true)
+    const first = await start()
+    assert.ok(first.slackToken)
+    await complete()
+    controls.nativeReplies.length = 0
+    const { installation } = (await workspace.current())!
+    controls.teammate = true
+    let response!: ReadableStreamDefaultController<Uint8Array>
+    controls.body = new ReadableStream({ start(controller) { response = controller } })
+    let closed = false
+    const finish = (text: string) => {
+      if (closed) return
+      closed = true
+      response.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text }) + "\n"))
+      response.close()
+    }
+    t.after(() => finish(""))
+
+    await receive({
+      type: "message", channel_type: "channel", channel: "C1", user: "U3",
+      thread_ts: "1700.123", ts: "1700.124", text: "What should we check next?",
+    }, "E2")
+    for (let i = 0; i < 100 && (turns.length < 2 || !controls.ephemeralReplies.length); i++) await delay(5)
+    assert.equal(turns.length, 2)
+    const turn = turns[1]
+    assert.equal(turn.sessionId, first.sessionId)
+    assert.equal((await store.getRun(turn.runId))?.initiatorUserId, null)
+    assert.equal(turn.slackToken, undefined)
+    assert.equal(turn.sessionLookup, undefined)
+    assert.equal(controls.ephemeralReplies.length, 1)
+    assert.deepEqual(controls.ephemeralReplies[0].target, { channel: "C1", threadTs: "1700.123", senderId: "U3" })
+    assert.match(controls.ephemeralReplies[0].text, /Sign in if prompted and confirm the link/)
+
+    if (outcome === "org access revoked") {
+      await workspace.messages.setPreferences(installation, { id: actor.userId, teamId: actor.teamId }, { allowOrganization: false })
+    }
+    if (outcome === "channel membership revoked") controls.teammate = false
+    if (outcome === "thread asleep" || outcome === "thread resumed") {
+      const control = (text: string, eventId: string, ts: string) => receive({
+        type: "app_mention", channel_type: "channel", channel: "C1", user: "U2",
+        thread_ts: "1700.123", ts, text: `<@U1> ${text}`,
+      }, eventId)
+      const asleep = () => workspace.steering.asleep(installation, "C1", "1700.123")
+      await control("sleep", "E3", "1700.125")
+      for (let i = 0; i < 100 && !await asleep(); i++) await delay(5)
+      assert.equal(await asleep(), true)
+      if (outcome === "thread resumed") {
+        await control("!help", "E4", "1700.126")
+        for (let i = 0; i < 100 && await asleep(); i++) await delay(5)
+        assert.equal(await asleep(), false)
+      }
+    }
+    finish(outcome === "blank" ? " " : "Check the logs.")
+    await complete(turn)
+    await workspace.recover()
+
+    assert.deepEqual(controls.nativeReplies, outcome === "reply" || outcome === "thread resumed" ? [{
+      target: { channel: "C1", threadTs: "1700.123", senderId: "U2" }, text: "Check the logs.",
+    }] : [])
+    const refusals = (await store.listEvents(turn.sessionId))
+      .filter(event => event.runId === turn.runId && event.kind === "status" && event.payload.code === "reply_refused")
+    assert.deepEqual(refusals.map(event => event.payload.reason),
+      outcome.endsWith("revoked") ? ["participant_unauthorized"] : [])
+  })
+}
+
 test("a reply after the requester relinks is withheld with its reason recorded", async t => {
   const { start, complete, workspace, controls, store, link, notices, sends } = await fixture(t)
   controls.stream = [{ type: "complete", text: "Result" }]
@@ -1484,6 +1584,33 @@ test("Slack uploads wait for the thread share without publishing again", async t
   assert.equal(response.statusCode, 200)
   assert.deepEqual(response.json(), { channel: "C1", fileId: "F2" })
   assert.equal(files.shareChecks, 3)
+  assert.equal(transfer.mock.callCount(), 1)
+  assert.equal(files.posts.length, 1)
+})
+
+test("Slack uploads wait past 2s for large-file shares to appear without publishing again", async t => {
+  const { app, start, files } = await fixture(t)
+  const turn = await start()
+  const metadata = Buffer.from(JSON.stringify({ requestId: 1, filename: "large.png" }))
+  const payload = Buffer.concat([metadata, Buffer.from("large-png")])
+  files.pendingShareChecks = 4
+  const transfer = t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    assert.equal(url.hostname, "files.slack.com")
+    assert.equal(await new Request(url, init).text(), "large-png")
+    return new Response("ok")
+  })
+
+  const response = await app.inject({
+    method: "POST", url: "/api/internal/slack/upload", payload,
+    headers: {
+      authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.moyai.slack-file",
+      "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+    },
+  })
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), { channel: "C1", fileId: "F2" })
+  assert.equal(files.shareChecks, 5)
   assert.equal(transfer.mock.callCount(), 1)
   assert.equal(files.posts.length, 1)
 })

@@ -71,7 +71,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   api.post("/avatar", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
     calls.push(request.body)
-    if (status === 404) return reply.code(404).send("private details")
+    if (status !== 200) return reply.code(status).send("private details")
     return reply.header("x-moyai-extension", ".jpg").type("image/jpeg").send(bytes)
   })
   api.post("/upload", async (request, reply) => {
@@ -123,6 +123,17 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.equal(missing.isError, true)
   assert.match(JSON.stringify(missing), /No Slack user/)
   assert.doesNotMatch(JSON.stringify(missing), /private details/)
+  for (const [code, reason] of [
+    [400, "invalid_arguments"], [403, "access_denied"], [404, "user_not_found"], [424, "missing_scope"],
+    [429, "rate_limited"], [502, "transfer_failed"], [204, "interrupted"],
+  ] as const) {
+    status = code
+    const picture = await call("download_profile_picture", { user: "U2" })
+    assert.equal(picture.isError, true)
+    const message = (picture.content as { text: string }[])[0].text
+    assert.equal(message.split("\n")[0], "Moyai tool error: slack.avatar_" + reason)
+    assert.doesNotMatch(message, /private details/)
+  }
   status = 200
   const send = () => call("send_file", { path, text: "Report", channel: "C1", threadTs: "1700.123" })
   const result = await send()
@@ -133,10 +144,15 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
     requestId: (calls.at(-1) as { requestId: number }).requestId })
   assert.ok(JSON.stringify([result, download]).length < 1024)
   assert.doesNotMatch(JSON.stringify([result, download]), /example-turn|https?:/)
+  const missingUpload = await call("send_file", { path: "missing-report.png" })
+  assert.equal(missingUpload.isError, true)
+  assert.match((missingUpload.content as { text: string }[])[0].text,
+    /^Moyai tool error: slack.file_unreadable\nChoose a regular, non-secret workspace file/)
   status = 424
   const denied = await send()
   assert.equal(denied.isError, true)
   assert.match(JSON.stringify(denied), /files:write/)
+  assert.match((denied.content as { text: string }[])[0].text, /^Moyai tool error: slack.file_missing_scope\n/)
   assert.doesNotMatch(JSON.stringify(denied), /private details/)
   status = 504
   uploadError = "transfer_timeout"
