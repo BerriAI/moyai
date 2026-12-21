@@ -389,7 +389,7 @@ describe("control plane orchestration MCP", () => {
     assert.equal(escapedRead.result?.isError, true)
   })
 
-  it("withholds personal capabilities and rejects steering for an agent-started child", async (t) => {
+  it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {
     const turns: RunnerTurnRequest[] = []
     const steeredTexts: string[] = []
     let releaseChildTurn: (() => void) | undefined
@@ -449,20 +449,96 @@ describe("control plane orchestration MCP", () => {
     }
     assert.equal(turns.length, 1)
 
+    // The child works with the parent turn's permissions: it keeps the owner
+    // principal and can orchestrate its own children.
     const childTurn = turns[0]!
-    assert.equal(childTurn.initiatorUserId, null)
-    assert.equal(childTurn.orchestration, undefined)
-    assert.equal(childTurn.sessionLookup, undefined)
-    assert.equal(childTurn.acpPeerToken, undefined)
+    assert.equal(childTurn.initiatorUserId, "alex")
+    assert.ok(childTurn.orchestration)
+    assert.ok(childTurn.sessionLookup)
+    assert.ok(childTurn.acpPeerToken)
+    const marked = await store.turnStart(childId, created.run.id as string)
+    assert.equal((marked?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
 
-    const steerResult = (await call("run-parent", undefined, "send_message", {
+    const steerResult = parseJson((await call("run-parent", undefined, "send_message", {
       sessionId: childId,
       prompt: "Actually prioritize edge cases first",
-    })).result
-    assert.equal(steerResult?.isError, true)
-    assert.deepEqual(steeredTexts, [])
+    })).result)
+    assert.equal(steerResult.delivery, "steered")
+    assert.deepEqual(steeredTexts, ["Actually prioritize edge cases first"])
 
     releaseChildTurn?.()
+  })
+
+  it("withholds delegation from a background turn that never held the owner's grant", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+
+    const parent = await orchestrator.createSession({ userId: "alex", title: "Background Parent" })
+    await activeRun(store, parent.id, "run-bg-parent")
+    await store.appendEvent(parent.id, "run-bg-parent", "user_message", { text: "work", background: true })
+
+    const created = parseJson((await call("run-bg-parent", undefined, "create_session", {
+      title: "Background Child",
+      prompt: "Do part of the work",
+    })).result)
+    const childRun = (await store.getRun(created.run.id))!
+    assert.equal(childRun.initiatorUserId, null)
+    const start = await store.turnStart(created.session.id, childRun.id)
+    assert.equal(start?.taskOrigin, undefined)
+  })
+
+  it("passes the owner's grant from an interactive wake and an automation task turn to spawned children", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+
+    // An owner-authorized interactive wake records interactive: true on its
+    // queued message while still being marked background.
+    const wake = await orchestrator.createSession({ userId: "alex", title: "Wake Orchestrator" })
+    await activeRun(store, wake.id, "run-wake")
+    await store.appendEvent(wake.id, "run-wake", "user_message", { text: "scheduled check", background: true, interactive: true })
+    const wakeChild = parseJson((await call("run-wake", undefined, "create_session", {
+      title: "Wake Worker", prompt: "Collect the data",
+    })).result)
+    const wakeChildRun = (await store.getRun(wakeChild.run.id))!
+    assert.equal(wakeChildRun.initiatorUserId, "alex")
+    const wakeStart = await store.turnStart(wakeChild.session.id, wakeChildRun.id)
+    assert.equal((wakeStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
+
+    // The admitted automation task turn passes its grant on the same way.
+    const auto = await orchestrator.createSession({ userId: "alex", title: "Automation Task" })
+    await store.updateSession(auto.id, { taskKey: "op-run-auto", sandboxId: `sbx-${auto.id}`, writerEpoch: 1 })
+    await store.createRun({
+      id: "run-auto", sessionId: auto.id, operationKey: "op-run-auto", status: "running",
+      prompt: "orchestrate", harnessId: "claude-code", modelId: "example",
+      sandboxId: `sbx-${auto.id}`, writerEpoch: 1,
+      initiatorUserId: "alex", initiatorSource: "automation",
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    await store.appendEvent(auto.id, "run-auto", "user_message", { text: "run the drop", background: true })
+    const autoChild = parseJson((await call("run-auto", undefined, "create_session", {
+      title: "Automation Worker", prompt: "Render the films",
+    })).result)
+    const autoChildRun = (await store.getRun(autoChild.run.id))!
+    assert.equal(autoChildRun.initiatorUserId, "alex")
+    const autoStart = await store.turnStart(autoChild.session.id, autoChildRun.id)
+    assert.equal((autoStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
+
+    // The inherited mark is what lets a grandchild spawn keep the grant too.
+    // Wait out the (sandbox-less) child turn before staging it as active.
+    for (let i = 0; i < 100 && !(await store.getRun(autoChildRun.id))!.finishedAt; i++) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    await store.updateSession(autoChild.session.id, { sandboxId: "sbx-grand", writerEpoch: autoChildRun.writerEpoch })
+    await store.updateRun(autoChildRun.id, { sandboxId: "sbx-grand", status: "running", finishedAt: null, error: null })
+    const grandchild = parseJson((await call(autoChildRun.id, undefined, "create_session", {
+      title: "Grandchild Worker", prompt: "Publish the result",
+    })).result)
+    const grandchildRun = (await store.getRun(grandchild.run.id))!
+    assert.equal(grandchildRun.initiatorUserId, "alex")
+    const grandchildStart = await store.turnStart(grandchild.session.id, grandchildRun.id)
+    assert.equal((grandchildStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
   })
 
   it("deduplicates create_session retries with operationKey and recovers from transient turn start failures", async (t) => {
