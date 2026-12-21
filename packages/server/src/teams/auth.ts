@@ -63,7 +63,8 @@ export class TeamsTokenVerifier {
     if (header?.alg !== "RS256" || typeof header.kid !== "string" || !payload) return false
     const key = await this.key(header.kid)
     if (!key) return false
-    if (key.endorsements?.length && typeof activity.channelId === "string" && !key.endorsements.includes(activity.channelId)) {
+    // An endorsed key is only valid for its channels, so an activity must name one.
+    if (key.endorsements?.length && (typeof activity.channelId !== "string" || !key.endorsements.includes(activity.channelId))) {
       return false
     }
     const signed = verifySignature("RSA-SHA256", Buffer.from(`${rawHeader}.${rawPayload}`), key.key, Buffer.from(rawSignature, "base64url"))

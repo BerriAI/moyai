@@ -14,7 +14,8 @@ import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { workspaceReply } from "../workspace/reply.js"
-import { SecretBox, type WorkspaceSessions } from "../workspace/messages.js"
+import { SecretBox, WorkspaceAccessRevoked, type WorkspaceSessions } from "../workspace/messages.js"
+import { SlackCredentials } from "../credentials/slack.js"
 import { deliverOnce, DeliveryError, type AgentChatDeliveryPolicy } from "../agentchat/delivery.js"
 import {
   connectorConversation, parseActivity, renderTeamsCard, teamsActivity, teamsText, trustedServiceUrl, type TeamsActivity,
@@ -103,6 +104,7 @@ test("Teams tokens: accepts Microsoft-signed tokens for this bot and rejects the
   assert.equal(await verifier.verify(bf.token({ exp: Math.floor(Date.now() / 1000) - 3600 }), ok), false)
   assert.equal(await verifier.verify(bf.token(), { serviceUrl: "https://attacker.example/", channelId: "msteams" }), false)
   assert.equal(await verifier.verify(bf.token(), { serviceUrl, channelId: "webchat" }), false, "key is not endorsed for this channel")
+  assert.equal(await verifier.verify(bf.token(), { serviceUrl }), false, "an endorsed key needs the activity's channel")
   const other = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey
   assert.equal(await verifier.verify(bf.token({}, other), ok), false, "signature from another key")
   assert.equal(await verifier.verify(bf.token({}, undefined, "unknown-kid"), ok), false)
@@ -169,6 +171,17 @@ test("Teams delivery policy: 4xx releases the key, timeouts and 5xx hold it", as
   assert.deepEqual(await deliverOnce(teamsDeliveryPolicy, store, box, "a", {}, async () => ({ ok: true })), { ok: true })
   await assert.rejects(deliverOnce(teamsDeliveryPolicy, store, box, "b", {}, async () => { throw new TeamsApiError(502, "send") }),
     (error: unknown) => error instanceof DeliveryError && error.statusCode === 409 && /Check Microsoft Teams/.test(error.message))
+})
+
+test("Teams turns run without Slack tools instead of failing as revoked", async () => {
+  const revoked = new SlackCredentials(async () => { throw new WorkspaceAccessRevoked() })
+  const run = { initiatorSource: "teams", operationKey: "op" } as never
+  const session = {} as never
+  const actor = { userId: "u", teamId: null, interactive: false }
+  assert.equal(await revoked.forTurn(session, run, actor, { kind: "teams", senderId: senderAad, channel: "a:1" }), undefined)
+  // Slack-sourced turns keep their revocation check.
+  await assert.rejects(Promise.resolve(revoked.forTurn(session, { initiatorSource: "slack", operationKey: "op" } as never, actor,
+    { kind: "slack", senderId: "U1", channel: "D1", linkId: "l" })), WorkspaceAccessRevoked)
 })
 
 test("Teams reply instructions use Teams rules, not Slack's", () => {
