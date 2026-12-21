@@ -48,8 +48,17 @@ describe("usage heartbeat", () => {
     await new Promise(resolve => setImmediate(resolve))
     assert.equal((await store.getSetting(USAGE_KEYS.mcp))?.value.at, new Date(t0).toISOString(), "throttled")
     assert.equal(await store.getSetting(USAGE_KEYS.skills), null, "products are tracked separately")
-    const failing = { putSetting: async () => { throw new Error("db down") } }
+    const failing = { withDirectoryLock: async () => { throw new Error("db down") } }
     assert.doesNotThrow(() => recordGatewayUse(failing, "skills", t0))
+  })
+
+  it("never replaces a newer use saved by another replica", async () => {
+    const store = new MemoryStore()
+    const newer = "2026-12-21T12:05:00.000Z"
+    await store.putSetting(USAGE_KEYS.mcp, { at: newer })
+    recordGatewayUse(store, "mcp", Date.parse("2026-12-21T12:00:00Z"))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((await store.getSetting(USAGE_KEYS.mcp))?.value.at, newer)
   })
 
   it("writes the latest throttled use when the interval ends, so the daily window sees it", async t => {
@@ -95,7 +104,7 @@ describe("usage heartbeat", () => {
       )
       const turns = result.gateways.turns
       result = await collectHeartbeat(pool as never, "dep", "2.0.0", since)
-      assert.equal(result.gateways.turns, turns, "a turn that never started is not counted")
+      assert.equal(result.gateways.turns, turns + 1, "a turn counts in the window it was submitted, even if still queued")
 
       await store.putSetting(USAGE_KEYS.mcp, { at: new Date().toISOString() })
       await store.putSetting(USAGE_KEYS.skills, { at: new Date().toISOString() })

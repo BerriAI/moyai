@@ -18,13 +18,21 @@ const WRITE_INTERVAL_MS = 15 * 60_000
 interface Pending { writtenAt: number; latest: number; timer?: ReturnType<typeof setTimeout> }
 const state = new WeakMap<object, Map<GatewayProduct, Pending>>()
 
-function write(store: Pick<Store, "putSetting">, product: GatewayProduct, entry: Pending, at: number): void {
+type UsageStore = Pick<Store, "withDirectoryLock">
+
+// Replicas share one timestamp, so it only ever moves forward: read and write under the
+// store's lock and keep the later value.
+function write(store: UsageStore, product: GatewayProduct, entry: Pending, at: number): void {
   entry.writtenAt = at
-  store.putSetting(USAGE_KEYS[product], { at: new Date(at).toISOString() }).catch(() => { entry.writtenAt = -Infinity })
+  const key = USAGE_KEYS[product]
+  store.withDirectoryLock(async tx => {
+    const saved = Date.parse(String((await tx.getSetting(key))?.value.at ?? ""))
+    if (!(saved >= at)) await tx.putSetting(key, { at: new Date(at).toISOString() })
+  }).catch(() => { entry.writtenAt = -Infinity })
 }
 
 /** Notes that this deployment used a LiteLLM product. Never throws and never blocks the request. */
-export function recordGatewayUse(store: Pick<Store, "putSetting">, product: GatewayProduct, now = Date.now()): void {
+export function recordGatewayUse(store: UsageStore, product: GatewayProduct, now = Date.now()): void {
   let products = state.get(store)
   if (!products) state.set(store, products = new Map())
   let entry = products.get(product)

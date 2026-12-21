@@ -7,7 +7,7 @@ export const HEARTBEAT_EVENT = "moyai_heartbeat"
 /** Which LiteLLM products this deployment used in the last 24 hours. */
 export class GatewayUsage {
   constructor(
-    /** Agent turns that started. Their model calls go to the deployment's LiteLLM AI gateway. Daily request volume. */
+    /** Agent turns submitted in the window. Their model calls go to the deployment's LiteLLM AI gateway. Daily request volume. */
     readonly turns: number,
     /** At least one tool call went to an MCP server on the LiteLLM MCP gateway. */
     readonly usesMcpGateway: boolean,
