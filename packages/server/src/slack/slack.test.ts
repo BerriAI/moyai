@@ -5,6 +5,7 @@ import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { ATTACHMENT_PROMPT, BotSchema, RunSchema } from "@moyai/shared"
 import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient, type KnownBlock } from "@slack/web-api"
+import { postWebMessage } from "./sync.js"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -2337,23 +2338,39 @@ test("separate Slack threads get separate sessions while replies in one thread s
   }
 })
 
+test("unthreaded web DM posts carry their session metadata", async t => {
+  const post = t.mock.method(WebClient.prototype, "apiCall", async (method: string) =>
+    method === "users.info" ? { ok: true, user: { real_name: "Owner" } } : { ok: true, ts: "1800.100" })
+  await postWebMessage(new WebClient(), { channel: "D1", senderId: "U2" }, "From the web", "session")
+  const sent = post.mock.calls.find(call => call.arguments[0] === "chat.postMessage")
+  assert.ok(sent)
+  const body = sent.arguments[1] as { username?: string; metadata?: unknown }
+  assert.equal(body.username, "Owner")
+  assert.deepEqual(body.metadata,
+    { event_type: "moyai_session", event_payload: { session_id: "session" } })
+})
+
 test("a reply to a Moyai DM answer reuses its session and replies in the Slack thread", async t => {
   const root = "1800.100"
-  const { send, link, signIn, starts, delivered, workspace } = await setup(
+  const { send, link, signIn, starts, delivered, workspace, store, makeWorkspace } = await setup(
     undefined, undefined, undefined, config, undefined, undefined, root)
-  t.after(() => workspace.close())
+  const replica = makeWorkspace()
+  const app = Fastify()
+  t.after(async () => { await workspace.close(); await replica.close(); await app.close() })
+  registerSlackRoutes(app, config, workspace)
   await signIn("first")
   await link((await send(slackEvent("link")))!.split("`")[1], false)
   const log = t.mock.method(console, "info", (_line: string) => {})
   await send(slackEvent("start", "im", "U2", { ts: "1700.100" }))
   assert.equal(delivered.at(-1)?.text, "answer")
+  let failLookup = true
   const history = t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: { latest: string }) => {
     assert.equal(method, "conversations.history")
     assert.deepEqual(args, { channel: "D1", latest: args.latest, inclusive: true, limit: 1, include_all_metadata: true })
-    if (args.latest === "1800.300") throw new Error("History unavailable")
+    if (args.latest === "1800.300" && failLookup) throw new Error("History unavailable")
     return { ok: true, messages: [{
       ts: args.latest, user: "U1",
-      metadata: { event_type: "moyai_session", event_payload: { session_id: args.latest === root ? starts[0].sessionId : "another-session" } },
+      metadata: { event_type: "moyai_session", event_payload: { session_id: args.latest === "1800.200" ? "another-session" : starts[0].sessionId } },
     }] }
   })
   await send(slackEvent("follow up", "im", "U2", { ts: "1700.200", threadTs: root }))
@@ -2364,14 +2381,23 @@ test("a reply to a Moyai DM answer reuses its session and replies in the Slack t
   assert.equal(delivered.at(-1)?.target.threadTs, root)
   assert.equal(history.mock.callCount(), 1)
   await send(slackEvent("reply to another session", "im", "U2", { ts: "1800.201", threadTs: "1800.200", parentUserId: "U1" }))
-  await send(slackEvent("reply when history fails", "im", "U2", { ts: "1800.301", threadTs: "1800.300", parentUserId: "U1" }))
   assert.notEqual(starts[3].sessionId, starts[0].sessionId)
-  assert.notEqual(starts[4].sessionId, starts[0].sessionId)
+  await signedEvent(app, slackEvent("reply when history fails", "im", "U2", { ts: "1800.301", threadTs: "1800.300", parentUserId: "U1" }))
+  assert.equal(starts.length, 4)
+  assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 1)
+  failLookup = false
+  const afterLease = Date.now() + 61_000
+  t.mock.method(Date, "now", () => afterLease)
+  await signIn("first")
+  await replica.recover()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts[4].sessionId, starts[0].sessionId)
+  assert.equal((await store.listGatewayGrants("slack:incoming:")).length, 0)
   const routes = log.mock.calls.map(call => JSON.parse(call.arguments[0]))
     .filter(line => line.message === "Slack session routing")
   assert.deepEqual(routes.map(line => [line["slack.routing.scope_key"], line["slack.routing.thread_ts_present"], line["slack.routing.session"]]), [
     ["D1", false, "new"], [`D1:${root}`, true, "existing"], [`D1:${root}`, true, "existing"],
-    ["D1:1800.200", true, "new"], ["D1:1800.300", true, "new"],
+    ["D1:1800.200", true, "new"], ["D1:1800.300", true, "existing"],
   ])
 })
 
@@ -3401,7 +3427,7 @@ for (const channelType of ["im", "channel"] as const) {
     for (const deleted of [false, true]) {
       const ts = deleted ? "1700.102" : "1700.101"
       const threadTs = deleted ? "1700.100" : undefined
-      const request = slackEvent("check preview", channelType, "U2", { ts, threadTs })
+      const request = slackEvent("check preview", channelType, "U2", { ts, threadTs, parentUserId: "U2" })
       await send(request)
       const { sessionId, message, userAuthored } = starts.at(-1)!
       await store.appendEvent(sessionId, null, "user_message", { ...message }, { userAuthored })

@@ -262,7 +262,7 @@ export async function shareWebMessages(
       }
       await renew()
       const sent = await deliverOnce(store, box, `slack:turn:${run.id}:web:${seq}`, { target, text },
-        () => postWebMessage(bot, target, text))
+        () => postWebMessage(bot, target, text, session.id))
       if (sent.ts) {
         await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
       }

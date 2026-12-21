@@ -3,6 +3,7 @@ import { slackMessageUrl } from "@moyai/shared"
 import { WorkspaceError } from "../workspace/messages.js"
 import { localRoom, memberRoom } from "./access.js"
 import { slackUserAuthorship, withSlackAuthorship } from "./avatar.js"
+import { dmSessionTag } from "./dm-metadata.js"
 import type { Destination } from "./reply.js"
 import type { SlackTarget } from "./workspace.js"
 
@@ -43,11 +44,12 @@ export async function syncChannels(bot: WebClient, workspaceId: string, senderId
   return channels.sort((a, b) => a.name.localeCompare(b.name))
 }
 
-export async function postSessionThread(bot: WebClient, channel: string, senderId: string, title: string, link?: string) {
+export async function postSessionThread(bot: WebClient, channel: string, senderId: string, title: string, link: string | undefined, sessionId: string) {
   const hint = "Reply in this thread to continue the session."
   const sent = await bot.chat.postMessage({
     // Passing the linked user's ID opens the app DM. Slack returns its actual D… channel ID.
     channel: channel === "dm" ? senderId : channel,
+    ...dmSessionTag(channel, undefined, sessionId),
     text: `Moyai session ${link ?? ""}\n${hint}`,
     blocks: [
       { type: "section", text: { type: "plain_text", text: title } },
@@ -63,7 +65,7 @@ export async function postSessionThread(bot: WebClient, channel: string, senderI
 
 // plain_text keeps what the owner typed as typed: Slack parses no mention, broadcast or link in it.
 // Notifications and thread readers get the fallback text, where escaping &, < and > does the same.
-export async function postWebMessage(bot: WebClient, { channel, threadTs, senderId }: SlackTarget, text: string) {
+export async function postWebMessage(bot: WebClient, { channel, threadTs, senderId }: SlackTarget, text: string, sessionId: string) {
   // A section holds 3,000 characters. Slack does not say how it counts them, so stay under it either way.
   // The u flag cuts between characters, never inside an emoji.
   const parts = text.match(/[\s\S]{1,1500}/gu) ?? []
@@ -71,6 +73,7 @@ export async function postWebMessage(bot: WebClient, { channel, threadTs, sender
   const author = await slackUserAuthorship(bot, senderId)
   const sent = await withSlackAuthorship(author, identity => bot.chat.postMessage({
     channel, thread_ts: threadTs, text: escaped,
+    ...dmSessionTag(channel, threadTs, sessionId),
     blocks: parts.map(part => ({ type: "section" as const, text: { type: "plain_text" as const, text: part } })),
     ...identity,
     unfurl_links: false, unfurl_media: false,

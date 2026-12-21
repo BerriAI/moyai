@@ -5,6 +5,7 @@ import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackI
 import { slackifyMarkdown } from "slackify-markdown"
 import { slackClient } from "./client.js"
 import { definitelyRejected, digestOf, type Receipt } from "./delivery.js"
+import { dmSessionMetadata, dmSessionTag } from "./dm-metadata.js"
 import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps, managedConversation } from "./managed.js"
 import { firstNonEmpty, safeHttpsUrl, withSlackAuthorship, type SlackAuthorship } from "./avatar.js"
@@ -33,7 +34,6 @@ const agentThreadIntentMs = 15 * 60_000
 const statusRefreshMs = 60_000
 const statusLeaseMs = 2 * statusRefreshMs
 const statusUpdateMs = 1500
-const dmSessionMetadata = "moyai_session"
 const progressText: Record<WorkspaceProgress, string> = {
   queued: "is getting ready…",
   starting: "is opening the workspace…",
@@ -210,9 +210,7 @@ export async function deliverSlackReply(
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: withSessionLink(body, link),
     ...(blocks && { blocks }),
-    ...(sessionId && target.channel.startsWith("D") && !target.threadTs && {
-      metadata: { event_type: dmSessionMetadata, event_payload: { session_id: sessionId } },
-    }),
+    ...dmSessionTag(target.channel, target.threadTs, sessionId),
     ...identity,
     unfurl_links: false, unfurl_media: false,
   }))
@@ -474,7 +472,7 @@ export class SlackWorkspace {
     if (input.channel !== "dm" && !await canSyncTo(bot, workspaceId, senderId, input.channel)) {
       throw new WorkspaceError("Choose a channel you and Moyai both belong to.", 403)
     }
-    const { channel, ts } = await postSessionThread(bot, input.channel, senderId, title, this.sessionLink(id))
+    const { channel, ts } = await postSessionThread(bot, input.channel, senderId, title, this.sessionLink(id), id)
     // Register first. A registration counts only once the thread is bound, and a failed one leaves the session unsynced.
     if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId)
     // False when another tab or an agent switch gave this session a thread first.
@@ -1002,18 +1000,14 @@ export class SlackWorkspace {
   private async dmParentSession(settings: SlackSettings, request: SlackRequest, threadTs: string) {
     const app = request.managedBotId ? await this.managed.get(settings.installation, request.managedBotId) : settings
     if (!app?.botUserId || (request.dmParentUserId && request.dmParentUserId !== app.botUserId)) return
-    try {
-      const { token } = await this.replyIdentity(settings.installation, request.managedBotId)
-      const { messages } = await slackClient(token, 2000).conversations.history({
-        channel: request.channel, latest: threadTs, inclusive: true, limit: 1, include_all_metadata: true,
-      })
-      const parent = messages?.[0]
-      if (parent?.ts !== threadTs || parent.user !== app.botUserId || parent.metadata?.event_type !== dmSessionMetadata) return
-      const payload: unknown = parent.metadata.event_payload
-      if (isRecord(payload) && typeof payload.session_id === "string") return payload.session_id
-    } catch {
-      return undefined
-    }
+    const { token } = await this.replyIdentity(settings.installation, request.managedBotId)
+    const { messages } = await slackClient(token, 2000).conversations.history({
+      channel: request.channel, latest: threadTs, inclusive: true, limit: 1, include_all_metadata: true,
+    })
+    const parent = messages?.[0]
+    if (parent?.ts !== threadTs || parent.user !== app.botUserId || parent.metadata?.event_type !== dmSessionMetadata) return
+    const payload: unknown = parent.metadata.event_payload
+    if (isRecord(payload) && typeof payload.session_id === "string") return payload.session_id
   }
 
   async notifyCredentialHandoff(session: Session, original: Run, message: string) {
