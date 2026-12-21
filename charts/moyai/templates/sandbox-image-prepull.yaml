@@ -191,7 +191,7 @@ spec:
         {{- end }}
       containers:
         - name: pause
-          image: {{ include "moyai.imageReference" (dict "root" . "reference" $prepull.pauseImage "defaultReference" "registry.k8s.io/pause:3.10.1") | quote }}
+          image: {{ include "moyai.pauseImage" . | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

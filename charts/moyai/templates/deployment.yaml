@@ -31,6 +31,14 @@
 {{- if and (eq $backend "local") .Values.autoscaling.enabled (gt (int .Values.autoscaling.maxReplicas) 1) }}
 {{- fail "storage.backend=local cannot be used with autoscaling.maxReplicas > 1; use postgres or s3" }}
 {{- end }}
+{{- if eq (toString .Values.auth.mode) "dev" }}
+{{- if .Values.ingress.enabled }}
+{{- fail "auth.mode=dev is for local development only and is not supported with ingress.enabled; set auth.mode to accounts, litellm or proxy" }}
+{{- end }}
+{{- if or (gt (int .Values.replicaCount) 1) .Values.autoscaling.enabled }}
+{{- fail "auth.mode=dev is for local development only and supports a single replica; set auth.mode to accounts, litellm or proxy, or use replicaCount=1 without autoscaling" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

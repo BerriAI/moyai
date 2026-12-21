@@ -37,6 +37,11 @@ image:
   # Optional repository override. Defaults to ghcr.io/berriai/moyai, with global.imageRegistry replacing the host when set.
   repository: ""
   tag: "2.0.0"
+  # Optional image digest (full "sha256:<hex>" string). When set, the server image and the
+  # default sandbox image render as <repository>:<tag>@<digest>, so the runtime pulls exactly
+  # that content even if the tag moves. Release-packaged charts set this; keep it with mirrors
+  # that copy images by digest.
+  digest: ""
   pullPolicy: IfNotPresent
 
 # Existing registry Secrets in the release namespace, as a list of name mappings.
@@ -111,7 +116,8 @@ runnerBind:
 # Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
 sandboxImagePrepull:
   enabled: false
-  # Optional pause image override. Defaults to registry.k8s.io/pause:3.10.1, with global.imageRegistry replacing the host when set.
+  # Optional pause image override. Defaults to registry.k8s.io/pause:3.10.1 pinned by digest,
+  # with global.imageRegistry replacing the host when set (the mirror must keep the same digest).
   pauseImage: ""
   # Set a non-empty list to override the chart-wide imagePullSecrets for the DaemonSet.
   imagePullSecrets: []
@@ -235,6 +241,9 @@ auth:
   # Connect publicUrl in the gateway dashboard.
   # Legacy shared GitHub installation overrides require proxy mode, an organization-restricted access proxy,
   # and publicUrl set to the external browser URL.
+  # dev skips sign-in and is only for local use through
+  # port-forwarding: rendering fails when dev is combined with ingress.enabled, replicaCount > 1
+  # or autoscaling.enabled. Use accounts, litellm or proxy for anything reachable by others.
   mode: dev
   proxy:
     existingSecret: ""
@@ -265,13 +274,40 @@ resources:
     cpu: "1"
     memory: 1Gi
 
+# Production installs should enable these policies. They are off by default so existing
+# installs keep their current network behaviour; the cluster CNI must enforce NetworkPolicy.
 networkPolicy:
   enabled: false
+  server:
+    # Egress rules (NetworkPolicyEgressRule objects) for the Moyai server pods. The default
+    # [{}] allows all egress. Restrict it to what the server needs: DNS, PostgreSQL, Temporal,
+    # the OpenSandbox API, sandbox runners (TCP 8788), the gateway, the identity provider, object
+    # storage, and any GitHub or Slack endpoints in use. An empty list denies all egress.
+    egress:
+      - {}
   sandbox:
-    # Allow sandbox-to-sandbox ACP (TCP 8788) and sandbox-to-control-plane MCP (TCP 8787).
+    # Restrict sandbox runner pods: ingress only from peer sandboxes and the Moyai server on the
+    # ACP port, and egress only to DNS, peer sandbox ACP (TCP 8788), the Moyai server (TCP 8787)
+    # and the rules in extraEgress. Everything else is denied.
     enabled: false
     # Namespace where sandbox pods run (defaults to the chart release namespace when empty).
     namespace: ""
     # Pod selector matching sandbox runner pods.
     podSelector: {}
     acpPort: 8788
+    # Cluster DNS pods that sandboxes may query on UDP/TCP 53. Set to {} to omit the rule, e.g.
+    # when DNS goes through a node-local cache that extraEgress allows instead.
+    dns:
+      namespaceSelector:
+        kubernetes.io/metadata.name: kube-system
+      podSelector:
+        k8s-app: kube-dns
+    # Additional egress rules (NetworkPolicyEgressRule objects) for sandbox pods, e.g. the
+    # gateway, git hosts, package mirrors and object storage. For example:
+    #   - to:
+    #       - ipBlock:
+    #           cidr: 10.0.0.0/16
+    #     ports:
+    #       - protocol: TCP
+    #         port: 443
+    extraEgress: []

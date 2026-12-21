@@ -11,6 +11,8 @@ import { promisify } from "node:util"
 
 const chartDir = fileURLToPath(new URL(".", import.meta.url))
 const gatewayUrl = "https://gateway.example.test"
+const pauseImage = "registry.k8s.io/pause:3.10.1@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c"
+const pauseReference = pauseImage.split("/").slice(1).join("/")
 
 function renderTemplate(template, sets = [], flags = []) {
   return execFileSync(
@@ -97,7 +99,7 @@ describe("Moyai Helm chart node drain protection", () => {
   })
 
   it("allows one evacuation with multiple replicas and spreads replicas across eligible nodes", () => {
-    const sets = ["replicaCount=3", "storage.s3Bucket=moyai-checkpoints"]
+    const sets = ["auth.mode=accounts", "replicaCount=3", "storage.s3Bucket=moyai-checkpoints"]
     const budget = renderTemplate("poddisruptionbudget", sets)
     assert.match(budget, /minAvailable: 2\n/)
     assert.match(budget, serverSelector)
@@ -173,7 +175,7 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.equal(initImage(after), sandboxImage(renderDeployment([...fallback, override])))
     assert.match(after, /kind: DaemonSet/)
     assert.match(after, /imagePullPolicy: IfNotPresent/)
-    assert.match(after, /name: pause\n\s+image: "registry\.k8s\.io\/pause:3\.10\.1"/)
+    assert.equal(images(after).at(-1), pauseImage)
   })
 
   it("pulls the pre-pull pause container from an explicit registry mirror", () => {
@@ -198,7 +200,7 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.deepEqual(images(deployment), ["ghcr.io/berriai/moyai:canary"])
     assert.equal(sandboxImage(deployment), "ghcr.io/berriai/moyai:canary")
     assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets)), [
-      "runner:previous", "ghcr.io/berriai/moyai:canary", "ghcr.io/berriai/moyai:canary", "registry.k8s.io/pause:3.10.1",
+      "runner:previous", "ghcr.io/berriai/moyai:canary", "ghcr.io/berriai/moyai:canary", pauseImage,
     ])
 
     const mirror = "registry.example.test/mirror"
@@ -208,7 +210,7 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.deepEqual(images(mirroredDeployment), [runner])
     assert.equal(sandboxImage(mirroredDeployment), runner)
     assert.deepEqual(images(renderTemplate("sandbox-image-prepull", mirroredSets)), [
-      `${mirror}/runner:previous`, runner, runner, `${mirror}/pause:3.10.1`,
+      `${mirror}/runner:previous`, runner, runner, `${mirror}/${pauseReference}`,
     ])
   })
 
@@ -251,14 +253,14 @@ describe("Moyai Helm chart sandbox image pre-pull", () => {
     assert.deepEqual(images(deployment), [server])
     assert.equal(sandboxImage(deployment), server)
     assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets, ["--is-upgrade"])), [
-      server, `${mirror}/pause:3.10.1`,
+      server, `${mirror}/${pauseReference}`,
     ])
 
     const withLegacyRunner = [...sets, "opensandbox.sandboxImage=ghcr.io/berriai/moyai-runner:2.0.0"]
     const legacyRunner = `${mirror}/berriai/moyai-runner:2.0.0`
     assert.equal(sandboxImage(renderTemplate("deployment", withLegacyRunner, ["--is-upgrade"])), legacyRunner)
     assert.deepEqual(images(renderTemplate("sandbox-image-prepull", withLegacyRunner, ["--is-upgrade"])), [
-      legacyRunner, `${mirror}/pause:3.10.1`,
+      legacyRunner, `${mirror}/${pauseReference}`,
     ])
   })
 
@@ -393,7 +395,7 @@ describe("Moyai Helm chart rolling availability", () => {
 
   it("routes an opt-in IP ALB to the service with a consistent drain budget", () => {
     assert.doesNotMatch(renderTemplate(undefined), /kind: Ingress/)
-    const sets = ["ingress.enabled=true", "ingress.host=moyai.example.test"]
+    const sets = ["auth.mode=accounts", "ingress.enabled=true", "ingress.host=moyai.example.test"]
     const ingress = renderTemplate("ingress", sets)
     assert.match(ingress, /target-type: ip/)
     assert.match(ingress, /healthcheck-path: \/api\/health/)
@@ -412,6 +414,7 @@ describe("Moyai Helm chart rolling availability", () => {
   it("preserves operator target group attributes and enforces the configured deregistration delay", () => {
     const annotation = "ingress.annotations.alb\\.ingress\\.kubernetes\\.io/target-group-attributes"
     const ingress = renderTemplate("ingress", [
+      "auth.mode=accounts",
       "ingress.enabled=true",
       "ingress.host=moyai.example.test",
       "ingress.alb.deregistrationDelaySeconds=20",
@@ -428,7 +431,7 @@ describe("Moyai Helm chart rolling availability", () => {
 describe("Moyai Helm chart autoscaling", () => {
   it("lets the HPA manage replicas and uses its minimum for placement and eviction protection", () => {
     assert.doesNotMatch(renderTemplate(undefined), /kind: HorizontalPodAutoscaler/)
-    const sets = ["autoscaling.enabled=true", "autoscaling.minReplicas=3", "replicaCount=0", "storage.s3Bucket=moyai-checkpoints"]
+    const sets = ["auth.mode=accounts", "autoscaling.enabled=true", "autoscaling.minReplicas=3", "replicaCount=0", "storage.s3Bucket=moyai-checkpoints"]
     const hpa = renderTemplate("hpa", sets)
     assert.match(hpa, /apiVersion: autoscaling\/v2/)
     assert.match(hpa, /minReplicas: 3\s+maxReplicas: 5/)
@@ -442,12 +445,12 @@ describe("Moyai Helm chart autoscaling", () => {
   })
 
   it("renders the configured replica count when it exceeds the HPA minimum and no live Deployment is available", () => {
-    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.minReplicas=2", "replicaCount=4", "storage.s3Bucket=moyai-checkpoints"])
+    const deployment = renderDeployment(["auth.mode=accounts", "autoscaling.enabled=true", "autoscaling.minReplicas=2", "replicaCount=4", "storage.s3Bucket=moyai-checkpoints"])
     assert.match(deployment, /\breplicas: 4\n/)
   })
 
   it("caps replicas at the HPA maximum when no live Deployment is available", () => {
-    const deployment = renderDeployment(["autoscaling.enabled=true", "autoscaling.maxReplicas=5", "replicaCount=7", "storage.s3Bucket=moyai-checkpoints"])
+    const deployment = renderDeployment(["auth.mode=accounts", "autoscaling.enabled=true", "autoscaling.maxReplicas=5", "replicaCount=7", "storage.s3Bucket=moyai-checkpoints"])
     assert.match(deployment, /\breplicas: 5\n/)
   })
 
@@ -488,14 +491,14 @@ describe("Moyai Helm chart autoscaling", () => {
         "template", "moyai", chartDir, "--show-only", "templates/deployment.yaml",
         "--dry-run=server", "--disable-openapi-validation", "--namespace", "default", "--kubeconfig", "/dev/null",
         "--kube-apiserver", `http://127.0.0.1:${server.address().port}`,
-        "--set", "autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=5,storage.s3Bucket=moyai-checkpoints",
+        "--set", "auth.mode=accounts,autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=5,storage.s3Bucket=moyai-checkpoints",
       ])
       assert.match(stdout, new RegExp(`^  replicas: ${expected}$`, "m"), `live replica count: ${live}`)
     }
   })
 
   it("rejects missing resource requests", () => {
-    assert.throws(() => renderTemplate("hpa", ["autoscaling.enabled=true", "storage.s3Bucket=moyai-checkpoints", "resources.requests.cpu=null"]), /requires resources.requests.cpu and resources.requests.memory/)
+    assert.throws(() => renderTemplate("hpa", ["auth.mode=accounts", "autoscaling.enabled=true", "storage.s3Bucket=moyai-checkpoints", "resources.requests.cpu=null"]), /requires resources.requests.cpu and resources.requests.memory/)
   })
 })
 describe("Moyai Helm chart gateway env wiring", () => {
@@ -740,5 +743,113 @@ describe("Moyai Helm chart sandbox test services", () => {
     assert.match(deployment, /name: MOYAI_SANDBOX_TEST_DATABASE_URL\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "moyai-test-services"\n\s+key: "MOYAI_TEST_DATABASE_URL"\n\s+optional: true/)
     assert.match(deployment, /name: MOYAI_SANDBOX_TEST_TEMPORAL_ADDRESS\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "moyai-test-services"\n\s+key: "MOYAI_TEST_TEMPORAL_ADDRESS"\n\s+optional: true/)
     assert.doesNotMatch(deployment, /name: MOYAI_SANDBOX_TEST_DATABASE_URL\n\s+value:/)
+  })
+})
+
+describe("Moyai Helm chart image digest pinning", () => {
+  const digest = `sha256:${"d".repeat(64)}`
+  const sandboxImage = deployment => deployment.match(/name: MOYAI_SANDBOX_IMAGE\n\s+value: "([^"]+)"/)?.[1]
+  const images = manifest => [...manifest.matchAll(/^\s+image: "([^"]+)"$/gm)].map(match => match[1])
+
+  it("keeps tag-only references when no digest is set", () => {
+    const deployment = renderDeployment([])
+    assert.deepEqual(images(deployment), ["ghcr.io/berriai/moyai:2.0.0"])
+    assert.doesNotMatch(deployment, /@sha256:/)
+  })
+
+  it("pins the server image and the default sandbox image by digest", () => {
+    const deployment = renderDeployment([`image.digest=${digest}`])
+    const pinned = `ghcr.io/berriai/moyai:2.0.0@${digest}`
+    assert.deepEqual(images(deployment), [pinned])
+    assert.equal(sandboxImage(deployment), pinned)
+    assert.equal(sandboxImage(renderDeployment([`image.digest=${digest}`, "opensandbox.sandboxImage=registry.example.test/runner:canary"])),
+      "registry.example.test/runner:canary")
+    assert.deepEqual(images(renderDeployment([`image.digest=${digest}`, "image.tag="])), [`ghcr.io/berriai/moyai@${digest}`])
+  })
+
+  it("keeps the digest through a global registry mirror and the pre-pull DaemonSet", () => {
+    const mirror = "registry.example.test/mirror"
+    const sets = ["sandboxImagePrepull.enabled=true", `global.imageRegistry=${mirror}`, `image.digest=${digest}`]
+    const pinned = `${mirror}/berriai/moyai:2.0.0@${digest}`
+    const deployment = renderDeployment(sets)
+    assert.deepEqual(images(deployment), [pinned])
+    assert.equal(sandboxImage(deployment), pinned)
+    assert.deepEqual(images(renderTemplate("sandbox-image-prepull", sets)), [pinned, `${mirror}/${pauseReference}`])
+  })
+
+  it("pins the default pre-pull pause image by digest", () => {
+    const rendered = renderTemplate("sandbox-image-prepull", ["sandboxImagePrepull.enabled=true"])
+    assert.equal(images(rendered).at(-1), pauseImage)
+  })
+
+  it("rejects a malformed digest", () => {
+    assert.throws(() => renderDeployment(["image.digest=abc123"]), /image\.digest/)
+  })
+})
+
+describe("Moyai Helm chart network policies", () => {
+  const enabled = ["networkPolicy.enabled=true", "networkPolicy.sandbox.enabled=true", "networkPolicy.sandbox.podSelector.app=runner"]
+  const policies = sets => renderTemplate("networkpolicy", sets).split(/^---$/m).filter(doc => /kind: NetworkPolicy/.test(doc))
+  const egress = doc => doc.slice(doc.indexOf("\n  egress:"))
+
+  it("renders no policies by default", () => {
+    assert.doesNotMatch(renderTemplate(undefined), /kind: NetworkPolicy/)
+  })
+
+  it("denies sandbox egress except DNS, peer ACP, the server and configured extra rules", () => {
+    const [, sandbox] = policies(enabled)
+    assert.match(sandbox, /name: moyai-sandbox-acp/)
+    assert.doesNotMatch(sandbox, /^\s*- \{\}\s*$/m)
+    assert.match(egress(sandbox), /- to:\n\s+- podSelector:\n\s+matchLabels:\n\s+app: runner\n\s+ports:\n\s+- protocol: TCP\n\s+port: 8788/)
+    assert.match(egress(sandbox), /component: server\n\s+ports:\n\s+- protocol: TCP\n\s+port: 8787/)
+    assert.match(egress(sandbox), /namespaceSelector:\n\s+matchLabels:\n\s+kubernetes\.io\/metadata\.name: kube-system\n\s+podSelector:\n\s+matchLabels:\n\s+k8s-app: kube-dns\n\s+ports:\n\s+- protocol: UDP\n\s+port: 53\n\s+- protocol: TCP\n\s+port: 53/)
+    assert.doesNotMatch(egress(sandbox), /ipBlock/)
+
+    const [, extended] = policies([
+      ...enabled,
+      "networkPolicy.sandbox.dns.namespaceSelector.kubernetes\\.io/metadata\\.name=dns-system",
+      "networkPolicy.sandbox.extraEgress[0].to[0].ipBlock.cidr=10.0.0.0/16",
+      "networkPolicy.sandbox.extraEgress[0].ports[0].protocol=TCP",
+      "networkPolicy.sandbox.extraEgress[0].ports[0].port=443",
+    ])
+    assert.doesNotMatch(extended, /^\s*- \{\}\s*$/m)
+    assert.match(egress(extended), /kubernetes\.io\/metadata\.name: dns-system\n\s+podSelector:\n\s+matchLabels:\n\s+k8s-app: kube-dns/)
+    assert.match(egress(extended), /- ports:\n\s+- port: 443\n\s+protocol: TCP\n\s+to:\n\s+- ipBlock:\n\s+cidr: 10\.0\.0\.0\/16/)
+  })
+
+  it("preserves open server egress by default and applies an override", () => {
+    const [server] = policies(enabled)
+    assert.match(egress(server), /^\n {2}egress:\n {4}- \{\}\n/)
+    const [restricted] = policies([
+      ...enabled,
+      "networkPolicy.server.egress[0].to[0].ipBlock.cidr=10.1.0.0/16",
+      "networkPolicy.server.egress[0].ports[0].port=5432",
+    ])
+    assert.doesNotMatch(restricted, /- \{\}/)
+    assert.match(egress(restricted), /- ports:\n\s+- port: 5432\n\s+to:\n\s+- ipBlock:\n\s+cidr: 10\.1\.0\.0\/16/)
+    const [reset] = policies(["networkPolicy.enabled=true", "networkPolicy.server.egress=null"])
+    assert.match(egress(reset), /^\n {2}egress:\n {4}- \{\}\n/)
+    const denied = renderTemplate("networkpolicy", ["networkPolicy.enabled=true"], ["--set-json", "networkPolicy.server.egress=[]"])
+    assert.match(egress(denied), /^\n {2}egress:\n {4}\[\]\n/)
+  })
+})
+
+describe("Moyai Helm chart dev auth guard", () => {
+  const ingress = ["ingress.enabled=true", "ingress.host=moyai.example.test"]
+
+  it("renders dev mode for a single local replica", () => {
+    assert.match(renderTemplate(undefined), /name: MOYAI_AUTH_MODE\n\s+value: "dev"/)
+  })
+
+  it("rejects dev mode behind an ingress or with several replicas", () => {
+    assert.throws(() => renderTemplate(undefined, ingress), /auth\.mode=dev .* ingress\.enabled/)
+    assert.throws(() => renderTemplate(undefined, ["replicaCount=2", "storage.s3Bucket=moyai-checkpoints"]), /auth\.mode=dev .* single replica/)
+    assert.throws(() => renderTemplate(undefined, ["autoscaling.enabled=true", "storage.s3Bucket=moyai-checkpoints"]), /auth\.mode=dev .* single replica/)
+  })
+
+  it("renders authenticated modes behind an ingress", () => {
+    for (const mode of [["auth.mode=accounts"], ["auth.mode=proxy"]]) {
+      assert.match(renderTemplate(undefined, [...mode, ...ingress, "replicaCount=2", "storage.s3Bucket=moyai-checkpoints"]), /kind: Ingress/)
+    }
   })
 })
