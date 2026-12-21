@@ -80,7 +80,7 @@ export function registerSessionRoutes(
   // Goals still in flight ride the session list and its live stream so the
   // sidebar can show them; finished goals stay on the session page only.
   async function attachGoals(sessions: Session[]): Promise<Session[]> {
-    const goals = await store.listGoals(["active", "paused", "blocked"])
+    const goals = await store.listGoals(["active", "verifying", "paused", "blocked"])
     if (!goals.length) return sessions
     const bySession = new Map(goals.map(goal => [goal.sessionId, goal]))
     return sessions.map(session => {
@@ -391,7 +391,7 @@ export function registerSessionRoutes(
     const { force } = request.query as { force?: string }
     if (force !== "true") {
       const goal = await store.sessionGoal(id)
-      if (goal && (goal.state === "active" || goal.state === "paused" || goal.state === "blocked")) {
+      if (goal && (goal.state === "active" || goal.state === "verifying" || goal.state === "paused" || goal.state === "blocked")) {
         return reply.status(409).send({ error: `This session has a ${goal.state} goal. Cancel it first, or delete with ?force=true.` })
       }
     }

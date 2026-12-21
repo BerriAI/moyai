@@ -5,19 +5,20 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 
 const stateLabel: Record<Goal["state"], string> = {
-  active: "Active",
+  active: "Working",
+  verifying: "Verifying",
   paused: "Paused",
-  blocked: "Blocked",
+  blocked: "Needs attention",
   done: "Done",
   cancelled: "Cancelled",
-  expired: "Expired",
+  expired: "Budget reached",
 }
 
 type GoalOp = "pause" | "resume" | "cancel"
 
 /** Owner controls mirroring the Slack !goal commands; the live session stream refreshes the card. */
 function controls(state: Goal["state"]): GoalOp[] {
-  if (state === "active") return ["pause", "cancel"]
+  if (state === "active" || state === "verifying") return ["pause", "cancel"]
   if (state === "paused" || state === "blocked") return ["resume", "cancel"]
   return []
 }
@@ -41,6 +42,9 @@ export function SessionGoal({ goal, sessionId }: { goal: Goal; sessionId?: strin
           <Target size={14} className="goal-icon" aria-hidden />
           <span className="goal-objective" title={goal.objective}>{goal.objective}</span>
           <span className="goal-state"><span className="goal-dot" aria-hidden />{stateLabel[goal.state]}</span>
+          <span className="goal-progress" title="Criteria verified with evidence">
+            {goal.criteria.filter(criterion => criterion.status === "passed").length}/{goal.criteria.length} verified
+          </span>
           <span className="goal-budget">{goal.maxTicks === null ? `${goal.ticks} turns` : `${goal.ticks}/${goal.maxTicks} turns`}</span>
           <ChevronRight size={14} className="goal-chevron" aria-hidden />
         </summary>

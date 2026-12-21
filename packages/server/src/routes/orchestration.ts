@@ -297,7 +297,7 @@ export function registerOrchestration(
     }, async (params) => scheduled(() => goals.create(caller, run, params)))
 
     registerTool("goal_update", {
-      description: "Report this session's goal state and let the server schedule the next check. Call it before ending every turn that worked the goal: status \"continue\" with a progress note, \"blocked\" with exactly what you need from the owner, or \"done\" with verification evidence. Finish your turn after calling it.",
+      description: "Report this session's goal state and let the server schedule the next check. Call it before ending every turn that worked the goal: status \"continue\" with a progress note, \"blocked\" with exactly what you need from the owner, or \"done\" once every criterion is passed with evidence. A done claim from a working turn schedules a separate verification turn that re-checks every criterion from scratch; the goal closes only when that turn also reports done. Finish your turn after calling it.",
       inputSchema: {
         status: z.enum(["continue", "blocked", "done"]),
         note: z.string().trim().min(1).max(4000)

@@ -53,7 +53,7 @@ export type SessionGoalCriterion = z.infer<typeof SessionGoalCriterionSchema>
 export const SessionGoalSchema = z.object({
   objective: z.string(),
   criteria: z.array(SessionGoalCriterionSchema),
-  state: z.enum(["active", "paused", "blocked", "done", "cancelled", "expired"]),
+  state: z.enum(["active", "verifying", "paused", "blocked", "done", "cancelled", "expired"]),
   note: z.string(),
   ticks: z.number().int().min(0),
   maxTicks: z.number().int().min(1).nullable(),

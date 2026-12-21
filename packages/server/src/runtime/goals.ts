@@ -2,7 +2,7 @@ import type { Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SessionWake } from "./session-wakes.js"
 
-export type GoalState = "active" | "paused" | "blocked" | "done" | "cancelled" | "expired"
+export type GoalState = "active" | "verifying" | "paused" | "blocked" | "done" | "cancelled" | "expired"
 
 export type GoalCriterionStatus = "pending" | "passed" | "failed"
 
@@ -51,7 +51,7 @@ export type GoalUpdate = {
   criteria?: GoalCriterionUpdate[]
 }
 
-const LIVE_STATES: GoalState[] = ["active", "paused", "blocked"]
+const LIVE_STATES: GoalState[] = ["active", "verifying", "paused", "blocked"]
 const DEFAULT_INTERVAL_SECONDS = 900
 const MIN_INTERVAL_SECONDS = 60
 const MAX_INTERVAL_SECONDS = 24 * 60 * 60
@@ -101,6 +101,17 @@ export function goalTickPrompt(goal: Goal): string {
       ? "This goal is blocked. Re-check whether the blocker cleared (an owner reply, a merged PR, finished CI). If it cleared, continue the work; if not, call goal_update with status \"blocked\" again without repeating the escalation."
       : "First re-verify every acceptance criterion against external evidence (files, tests, PR state), never against your own notes. Record each verification through goal_update's criteria field ({index, status, evidence}). The server accepts status \"done\" only once every criterion is passed with evidence.",
     "Otherwise do the single next most useful unit of work. Before ending your turn, call goal_update with status \"continue\" (or \"blocked\" and what you need from the owner) and a fresh note. goal_update schedules the next check; do not use schedule_task for this goal.",
+  ].filter(Boolean).join("\n\n")
+}
+
+/** The done claim is never taken at its word: a separate turn re-verifies with fresh eyes. */
+function verificationPrompt(goal: Goal): string {
+  return [
+    "Independent verification of this session's persistent goal. A previous turn claimed the goal is done; your job is to try to falsify that claim, not to confirm it.",
+    `Objective: ${goal.objective}`,
+    `Claimed criteria:\n${goal.criteria.map(formatCriterion).join("\n")}`,
+    goal.note ? `Completion note: ${goal.note}` : "",
+    "Re-verify every criterion from scratch against external evidence (run the tests, read the PR state, open the files); do not trust the recorded evidence or your own memory of the work. If everything genuinely holds, call goal_update with status \"done\" and the fresh evidence per criterion. If anything does not hold, record the failing criteria through the criteria field and call goal_update with status \"continue\" (or \"blocked\" and what you need from the owner) so the work resumes.",
   ].filter(Boolean).join("\n\n")
 }
 
@@ -230,9 +241,22 @@ export class GoalManager {
         if (unmet.length) {
           throw new Error(`The goal is not done; these criteria lack a passed status with evidence: ${unmet.join("; ")}. Record each through the criteria field ({index, status, evidence}), or keep working with status "continue".`)
         }
-        await tx.removeWake(current.id, goalWakeId(current.id))
-        await tx.saveGoal({ ...base, state: "done" })
-        return { ...summary({ ...base, state: "done" }), reminder: "Goal completed. Report the evidence to the owner in your reply." }
+        if (goal.state === "paused") {
+          // A pause always wins: the claim is recorded, verification waits for the owner.
+          await tx.saveGoal(base)
+          return { ...summary(base), reminder: "Completion claim recorded, but the goal is paused by the owner; it is verified after !goal resume." }
+        }
+        if (goal.state === "verifying" || goal.state === "expired") {
+          // Confirmed by the independent verification turn (or a final wrap-up report).
+          await tx.removeWake(current.id, goalWakeId(current.id))
+          await tx.saveGoal({ ...base, state: "done" })
+          return { ...summary({ ...base, state: "done" }), reminder: "Goal completed. Report the evidence to the owner in your reply." }
+        }
+        // The working turn's claim starts an independent verification turn with fresh eyes.
+        const verifying: Goal = { ...base, state: "verifying" }
+        await tx.saveGoal(verifying)
+        await this.arm(tx, verifying, now)
+        return { ...summary(verifying), reminder: "Completion claim recorded. A separate verification turn now re-checks every criterion independently; finish your turn." }
       }
       if (goal.state === "expired") {
         // The wrap-up note still lands so status surfaces show the final state.
@@ -278,7 +302,7 @@ export class GoalManager {
 
   async pause(session: Session) {
     return this.transition(session, goal => {
-      if (goal.state !== "active" && goal.state !== "blocked") return `This goal is ${goal.state}; only an active or blocked goal can be paused.`
+      if (goal.state !== "active" && goal.state !== "verifying" && goal.state !== "blocked") return `This goal is ${goal.state}; only an active, verifying or blocked goal can be paused.`
       return { ...goal, state: "paused" as const }
     }, { removeWake: true })
   }
@@ -322,7 +346,8 @@ export class GoalManager {
     const wake: SessionWake = {
       id: goalWakeId(goal.sessionId), sessionId: goal.sessionId, userId: goal.userId, teamId: goal.teamId,
       originRunId: goal.originRunId, slack: goal.slack, goalId: goal.sessionId,
-      prompt: goalTickPrompt(goal), dueAt: dueAt.toISOString(),
+      prompt: goal.state === "verifying" ? verificationPrompt(goal) : goalTickPrompt(goal),
+      dueAt: dueAt.toISOString(),
     }
     await tx.saveWake(wake)
   }
@@ -333,11 +358,11 @@ export class GoalManager {
    * period; a goal past its budget gets one wrap-up turn and expires.
    */
   async sweep(now = this.now()) {
-    for (const goal of await this.store.listGoals(["active", "blocked"])) {
+    for (const goal of await this.store.listGoals(["active", "verifying", "blocked"])) {
       try {
         const expiredGoal = await this.store.withSession(goal.sessionId, async (tx, current) => {
           const live = await tx.sessionGoal(current.id)
-          if (!live || (live.state !== "active" && live.state !== "blocked") || current.status === "archived") return
+          if (!live || (live.state !== "active" && live.state !== "verifying" && live.state !== "blocked") || current.status === "archived") return
           // A time-boxed goal the owner never unblocks ages out; an unbudgeted one runs until stopped.
           if (live.expiresAt !== null && now.toISOString() >= live.expiresAt) {
             const expired: Goal = { ...live, state: "expired", updatedAt: now.toISOString() }

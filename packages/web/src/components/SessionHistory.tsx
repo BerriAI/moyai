@@ -13,7 +13,7 @@ function displayTitle(title: string, slack: boolean, preview: string) {
   return clean.trim() || preview || title
 }
 
-export const goalStateLabel = { active: "Active", paused: "Paused", blocked: "Blocked" } as const
+export const goalStateLabel = { active: "Working", verifying: "Verifying", paused: "Paused", blocked: "Needs attention" } as const
 
 /** Sessions still working toward a goal, surfaced like a task list above the history. */
 export function goalSessions(sessions: Session[]) {

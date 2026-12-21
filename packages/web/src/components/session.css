@@ -280,8 +280,11 @@
 .goal-state { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--ui-muted); font-size: 12px; }
 .goal-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ui-muted); }
 .session-goal[data-state=active] .goal-dot { background: var(--ui-success); }
+.session-goal[data-state=verifying] .goal-dot { background: var(--ui-accent); animation: goal-verifying 1.2s ease-in-out infinite; }
 .session-goal[data-state=done] .goal-dot { background: var(--ui-accent); }
 .session-goal[data-state=blocked] .goal-dot { background: var(--ui-danger); }
+@keyframes goal-verifying { 50% { opacity: 0.35; } }
+.goal-progress { flex: none; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .goal-budget { flex: none; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .session-goal .goal-chevron { flex: none; color: var(--ui-muted); transition: transform 120ms; }
 .session-goal[open] .goal-chevron { transform: rotate(90deg); }

@@ -120,7 +120,15 @@ update = await goals.update(session, run, {
   ],
 })
 await finishRun(run)
-say("server", `goal_update(done) → state=${update.state}; pending wakes: ${(await store.sessionWakes({ sessionId: session.id })).length}`)
+say("server", `goal_update(done) → state=${update.state}; an independent verification turn is scheduled`)
+
+// ── Verification turn: fresh eyes re-check every criterion before the goal closes.
+await tickScheduler("verification turn")
+run = await startRun("goal verification")
+say("agent", "verification turn: re-ran CI check and re-read PR #41 approval from scratch — both hold")
+update = await goals.update(session, run, { status: "done", note: "independently re-verified: CI run 1832 green; PR #41 approved" })
+await finishRun(run)
+say("server", `goal_update(done) from verification → state=${update.state}; pending wakes: ${(await store.sessionWakes({ sessionId: session.id })).length}`)
 
 const final = await store.sessionGoal(session.id)
 console.log(`\n=== goal finished: state=${final?.state}, ${final?.ticks} working turns, evidence: "${final?.note}" ===`)
