@@ -4,7 +4,7 @@ import type { HarnessEntry } from "@moyai/shared"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
 import { createServer } from "./index.js"
-import { DISABLED_HARNESSES_KEY, readDisabledHarnesses } from "./harness-policy.js"
+import { DISABLED_HARNESSES_KEY, readDisabledHarnesses, readHarnessPolicy } from "./harness-policy.js"
 import { resolveSessionDefaults } from "./session-defaults.js"
 
 const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
@@ -27,6 +27,35 @@ describe("disabled harness policy", () => {
     await store.putSetting("session_defaults", { harnessId: "codex", modelId: "openai/gpt-5.4" })
     await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: ["claude-code", "codex"] })
     assert.deepEqual(await resolveSessionDefaults(store, config), { harnessId: "hermes", modelId: "openai/gpt-5.4" })
+  })
+
+  it("uses the directory role but retains the team bound to a grant", async () => {
+    const store = new MemoryStore()
+    await store.createUser({
+      id: "person", email: "person@example.test", name: "Person", teamId: "team-beta", role: "admin",
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: ["grant-alpha", "grant-beta"],
+      createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    await store.putSetting(DISABLED_HARNESSES_KEY, {
+      disabledHarnessIds: [],
+      roleRules: [
+        { teamId: "team-alpha", role: "admin", disabledHarnessIds: ["codex"] },
+        { teamId: "team-alpha", role: "member", disabledHarnessIds: ["hermes"] },
+        { teamId: "team-beta", role: "admin", disabledHarnessIds: ["claude-code"] },
+      ],
+    })
+    const alpha = await readHarnessPolicy(store, { userId: "grant-alpha", teamId: "team-alpha" })
+    const beta = await readHarnessPolicy(store, { userId: "grant-beta", teamId: "team-beta" })
+    assert.deepEqual([...alpha.disabled], ["codex"])
+    assert.deepEqual([...beta.disabled], ["claude-code"])
+    assert.deepEqual([...(await readHarnessPolicy(store, {
+      userId: "grant-alpha", teamId: "team-alpha", isAdmin: false,
+    })).disabled], ["codex"])
+    assert.deepEqual([...(await readHarnessPolicy(store, { userId: "person", teamId: null })).disabled], ["claude-code"])
+    assert.deepEqual([...(await readHarnessPolicy(store, { userId: "grant-alpha" })).disabled], ["claude-code"])
+    assert.deepEqual([...(await readHarnessPolicy(store, {
+      userId: "grant-alpha", teamId: "team-alpha", automationId: "auto-1",
+    })).disabled], ["claude-code"])
   })
 
   it("omits disabled harnesses from the catalog and rejects creating, switching and running turns on them", async t => {

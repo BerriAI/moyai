@@ -514,7 +514,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await Promise.all([gateway.listModels(user.id), gateway.listModels(user.id)])
     assert.equal(idpRefreshCount, 1)
     assert.equal(listings()[1]?.auth, `Bearer ${accessJwt2}`)
-    assert.equal(listings()[2]?.auth, `Bearer ${accessJwt2}`)
+    assert.equal(listings().length, 2)
     assert.deepEqual(metadataRequests, [`Bearer ${accessJwt1}`, `Bearer ${accessJwt2}`])
 
     // Advance again -> changed team claim in refreshed ID token invalidates the grant.

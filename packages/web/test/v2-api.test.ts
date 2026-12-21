@@ -7,6 +7,24 @@ const draft = {
   mentions: [{ kind: "connector" as const, name: "docs", start: 7 }],
 }
 
+test("harness settings keep global updates separate from team role updates", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => Response.json({}))
+  const scope = { teamId: "engineering & design", role: "member" as const }
+  await api.harnessSettings()
+  await api.harnessSettings(scope)
+  await api.saveHarnessSettings(["codex"], scope)
+  const path = "/api/admin/settings/harnesses"
+  const scopedPath = `${path}?teamId=engineering+%26+design&role=member`
+  assert.deepEqual(fetch.mock.calls.map(call => {
+    const [url, init] = call.arguments
+    return [url, init?.method, init?.body]
+  }), [
+    [path, undefined, undefined],
+    [scopedPath, undefined, undefined],
+    [scopedPath, "PUT", JSON.stringify({ disabledHarnessIds: ["codex"] })],
+  ])
+})
+
 test("starting a backlog task sends a model only when specified", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async (_path: string, _init?: RequestInit) => Response.json({}))
   await startBacklogTask("task", draft, "selected-model")

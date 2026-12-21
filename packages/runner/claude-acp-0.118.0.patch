@@ -5,7 +5,98 @@
 +import { attachPreparedMcp } from "./moyai-prepared-mcp.mjs";
  import { getSessionMessages, listSessions, query, } from "@anthropic-ai/claude-agent-sdk";
  import { GOAL_ACTIONS, GOAL_CONTROL_METHOD, GOAL_EXTENSION_VERSION, goalUpdateFromPrompt, parseGoalRequest, toGoalSnapshot, } from "./goal-extension.js";
-@@ -9508,7 +9509,14 @@
+@@ -2255,6 +2256,9 @@
+         // Stop reason accumulated for the active turn (result subtype, refusal,
+         // max_tokens, …). Reset per turn; read when the turn settles at idle.
+         let stopReason = "end_turn";
++        let sdkFrame = 0;
++        let lastAssistantMessageId;
++        let lastAssistantMessageText = "";
+         /** The consumer's single send chokepoint: every `sessionUpdate` in this
+          *  loop goes through here (never `this.client.sessionUpdate` directly) so
+          *  answer-delivery tracking is a property of sending, not something each
+@@ -2343,6 +2347,13 @@
+                 }
+                 if (!claudeMeta?.parentToolUseId) {
+                     session.emittedAssistantText = true;
++                    if (update.content.type === "text") {
++                        if (update.messageId !== lastAssistantMessageId) {
++                            lastAssistantMessageId = update.messageId;
++                            lastAssistantMessageText = "";
++                        }
++                        lastAssistantMessageText += update.content.text;
++                    }
+                     session.titles.onAssistantText(update.content);
+                 }
+             }
+@@ -3467,6 +3478,20 @@
+                     this.closeQueryStream(session);
+                     return;
+                 }
++                ++sdkFrame;
++                const heldTurn = session.activeTurn;
++                if (isHeldOpen(heldTurn)) {
++                    if (turnAwaitingSubagents(heldTurn)) {
++                        heldTurn.subagentsDrainedAt = undefined;
++                    }
++                    else {
++                        heldTurn.subagentsDrainedAt ??= sdkFrame - 1;
++                    }
++                    // Use the first non-result frame as a conservative cycle boundary.
++                    if (message.type !== "result") {
++                        heldTurn.firstFollowupFrame ??= sdkFrame;
++                    }
++                }
+                 if (session.emitRawSDKMessages &&
+                     shouldEmitRawMessage(session.emitRawSDKMessages, message)) {
+                     await this.client.extNotification("_claude/sdkMessage", {
+@@ -4446,6 +4471,15 @@
+                         const answersPrompt = answersPendingPrompt(message);
+                         const startedByClaudeCode = asyncTasks.startedByClaudeCode(message, answersPrompt);
+                         const isAutonomousResult = startedByClaudeCode && !answersPrompt;
++                        const streamedAnswer = lastAssistantMessageText.trim();
++                        const firstFollowupFrame = heldTurn?.firstFollowupFrame;
++                        if (!isAutonomousResult || message.num_turns > 0 || message.is_error) {
++                            if (isHeldOpen(heldTurn)) {
++                                heldTurn.firstFollowupFrame = undefined;
++                            }
++                            lastAssistantMessageId = undefined;
++                            lastAssistantMessageText = "";
++                        }
+                         // A result with no turn to claim it also ends the cycle that
+                         // Claude Code started on its own, whatever its origin says. A
+                         // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
+@@ -4735,7 +4769,28 @@
+                                 // it; the real followup result (num_turns ≥ 1) or the drain
+                                 // idle settles the turn.
+                                 if (message.num_turns > 0) {
+-                                    await settleDeferredIfDrained();
++                                    if (!deliveredCompactionOutput &&
++                                        message.subtype === "success" &&
++                                        !message.is_error &&
++                                        !isAbortedResult(message)) {
++                                        const resultText = message.result?.trim();
++                                        if (resultText && resultText !== streamedAnswer) {
++                                            for (const notification of toAcpNotifications(message.result, "assistant", params.sessionId, session.toolUseCache, routedNotificationClient, this.logger, { messageId: messageIdForGrouping(message) })) {
++                                                await sendUpdate(notification);
++                                            }
++                                            session.emittedAssistantText = deliveredAssistantText;
++                                            lastAssistantMessageId = undefined;
++                                            lastAssistantMessageText = "";
++                                        }
++                                    }
++                                    // Settle at the result only with a known post-drain boundary.
++                                    // Otherwise the CLI's idle settles after all queued follow-ups.
++                                    if (isHeldOpen(heldTurn) &&
++                                        heldTurn.subagentsDrainedAt !== undefined &&
++                                        firstFollowupFrame !== undefined &&
++                                        firstFollowupFrame > heldTurn.subagentsDrainedAt) {
++                                        await settleDeferredIfDrained();
++                                    }
+                                 }
+                                 // With no turn in flight OR QUEUED (also after the settle
+                                 // above), the stretch holds only autonomous prose — close
+@@ -9508,7 +9563,14 @@
          onAgent(agent);
      })
          .onNotification(methods.agent.mcp.message, mcp.handleNotification)
