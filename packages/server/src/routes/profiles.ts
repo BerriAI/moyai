@@ -1,6 +1,7 @@
 import { profileNamePattern, SessionProfileSchema, type HarnessEntry } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
+import { directoryId } from "../auth/accounts.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { ProfileStore } from "../profiles.js"
@@ -15,7 +16,7 @@ export function registerProfileRoutes(
   app.get("/api/profiles", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
-    return { profiles: await profiles.all(user.id) }
+    return { profiles: await profiles.all(directoryId(user)) }
   })
 
   app.put("/api/profiles/:name", async (request, reply) => {
@@ -28,7 +29,7 @@ export function registerProfileRoutes(
     if (!listHarnesses().some(harness => harness.id === profile.data.harnessId)) {
       return reply.code(400).send({ error: "Choose a known agent." })
     }
-    const saved = await profiles.save(user.id, name.data.name, profile.data)
+    const saved = await profiles.save(directoryId(user), name.data.name, profile.data)
     return { profiles: saved }
   })
 
@@ -37,7 +38,7 @@ export function registerProfileRoutes(
     if (!user) return reply.code(401).send({ error: "Not authenticated" })
     const name = profileParams.safeParse(request.params)
     if (!name.success) return reply.code(400).send({ error: name.error.issues[0].message })
-    const saved = await profiles.remove(user.id, name.data.name)
+    const saved = await profiles.remove(directoryId(user), name.data.name)
     if (!saved) return reply.code(404).send({ error: "Profile not found." })
     return { profiles: saved }
   })

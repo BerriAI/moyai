@@ -10,6 +10,7 @@ import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewaySettings } from "../gateway/settings.js"
+import { ProfileStore } from "../profiles.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 
@@ -1182,6 +1183,38 @@ describe("accounts, roles and settings", () => {
     const stringImpostor = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
     assert.equal((await call("GET", "/api/me", stringImpostor)).json().user.role, "member")
     assert.equal((await call("GET", "/api/admin/users", admin)).json().users.length, 4)
+  })
+
+  it("shares a profile default and existing profiles across password and SSO sign-ins", async t => {
+    const idp = identityProvider(t)
+    const { call, cookieFrom, store } = await moyai(t)
+    const password = cookieFrom(await call("POST", "/api/auth/setup", {}, {
+      name: "Alice", email: idp.email, password: adminPassword,
+    }), "__Host-moyai_account")
+    const { directoryId: accountId } = (await call("GET", "/api/me", password)).json()
+    const profile = { harnessId: "codex", modelId: "openai/gpt-5" }
+    const choice = { kind: "profile", id: "review" }
+    assert.equal((await call("PUT", "/api/profiles/review", password, profile)).statusCode, 200)
+    assert.equal((await call("PUT", "/api/me/session-preference", password, { accountId, choice })).statusCode, 200)
+    await call("PUT", "/api/admin/sso", password, { issuer: idpIssuer, clientId: "moyai-web", clientSecret: "idp-client-value" })
+    const sso = cookieFrom(await signInWithSso(call, cookieFrom, idp), "__Host-moyai_session")
+    const me = (await call("GET", "/api/me", sso)).json()
+    assert.notEqual(me.user.id, accountId)
+    assert.equal(me.directoryId, accountId)
+    assert.deepEqual(me.sessionPreference, choice)
+
+    const oldKey = `user:profiles:${me.user.id}`
+    const other = { harnessId: "claude-code", modelId: "anthropic/claude" }
+    const box = new SecretBox(config.sessionSecret)
+    await store.updateGatewayGrant(oldKey, async () => box.seal(oldKey, { review: other, imported: other }))
+    assert.deepEqual((await call("GET", "/api/profiles", sso)).json().profiles, { review: profile, imported: other })
+    const next = { kind: "profile", id: "imported" }
+    assert.equal((await call("PUT", "/api/me/session-preference", sso, { accountId, choice: next })).statusCode, 200)
+    assert.deepEqual((await call("GET", "/api/me", password)).json().sessionPreference, next)
+    assert.equal((await call("DELETE", "/api/profiles/imported", password)).statusCode, 200)
+    assert.deepEqual((await call("GET", "/api/profiles", sso)).json().profiles, { review: profile })
+    const profiles = new ProfileStore(store, box)
+    assert.deepEqual(await profiles.get(me.user.id, "review"), profile)
   })
 
   it("rejects an SSO sign-in for a disabled password account and revokes grants without adding a user", async (t) => {
