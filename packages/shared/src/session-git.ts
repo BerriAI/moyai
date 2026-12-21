@@ -32,6 +32,13 @@ export const SESSION_GIT_TIMEOUTS = {
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
   .refine(name => !name.endsWith("/.") && !name.endsWith("/.."), "Invalid GitHub repository name")
+
+export const githubChecksErrorClasses = [
+  "github.checks_repo_outside_grant", "github.checks_access_denied", "github.checks_not_found",
+  "github.checks_rate_limited", "github.checks_request_rejected", "github.checks_unavailable",
+] as const
+export type GitHubChecksErrorClass = typeof githubChecksErrorClasses[number]
+
 const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 const selection = z.object({
   path: z.string().min(1),

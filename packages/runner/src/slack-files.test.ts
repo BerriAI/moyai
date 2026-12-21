@@ -57,7 +57,11 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const workspace = await mkdtemp(join(tmpdir(), "moyai-slack-files-"))
   const api = Fastify()
   const runner = Fastify()
-  const files = registerSlackFiles(runner, workspace)
+  const shared: [string, string, string | undefined][] = []
+  const files = registerSlackFiles(runner, workspace, undefined, async (path, requestKey, text) => {
+    shared.push([path, requestKey, text])
+    return { ok: true, kind: "image" }
+  })
   const bytes = Buffer.alloc(2 * 1024 * 1024, 19)
   const calls: unknown[] = []
   let status = 200
@@ -142,12 +146,20 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.equal(typeof (calls.at(-1) as { requestId: number }).requestId, "number")
   assert.deepEqual(calls.at(-1), { filename: path.split("/").at(-1), text: "Report", channel: "C1", threadTs: "1700.123",
     requestId: (calls.at(-1) as { requestId: number }).requestId })
+  // Slack delivery also shows the file in the web chat, under the same request so a retry shows it once.
+  assert.match(JSON.stringify(result), /shownInMoyai/)
+  assert.deepEqual(shared.at(-1), [path, "file:" + (calls.at(-1) as { requestId: number }).requestId, "Report"])
   assert.ok(JSON.stringify([result, download]).length < 1024)
   assert.doesNotMatch(JSON.stringify([result, download]), /example-turn|https?:/)
+  const missingUpload = await call("send_file", { path: "missing-report.png" })
+  assert.equal(missingUpload.isError, true)
+  assert.match((missingUpload.content as { text: string }[])[0].text,
+    /^Moyai tool error: slack.file_unreadable\nChoose a regular, non-secret workspace file/)
   status = 424
   const denied = await send()
   assert.equal(denied.isError, true)
   assert.match(JSON.stringify(denied), /files:write/)
+  assert.match((denied.content as { text: string }[])[0].text, /^Moyai tool error: slack.file_missing_scope\n/)
   assert.doesNotMatch(JSON.stringify(denied), /private details/)
   status = 504
   uploadError = "transfer_timeout"

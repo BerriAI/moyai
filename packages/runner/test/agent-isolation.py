@@ -6,9 +6,9 @@ import tempfile
 import time
 
 
-def run_as_runner(*args, **kwargs):
+def run_as_runner(*args, timeout=10, **kwargs):
     return subprocess.run(
-        args, user=1000, group=1000, extra_groups=[], timeout=10, check=True, **kwargs
+        args, user=1000, group=1000, extra_groups=[], timeout=timeout, check=True, **kwargs
     )
 
 
@@ -49,6 +49,7 @@ print("UID teardown killed the setsid double-fork child and wiped its private ho
 run_as_runner("node", "--input-type=module", "-e", """
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
+import { once } from "node:events"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 import { Display } from "/app/packages/runner/dist/computer/display.js"
@@ -56,11 +57,23 @@ const exec = promisify(execFile)
 Display.prototype.page = async () => {}
 const desktop = await Display.start()
 try {
-  await desktop.launchAgentApp("mousepad", ["--disable-server"])
+  const mousepad = await desktop.launchAgentApp("mousepad", ["--disable-server"], "inherit")
+  const search = new AbortController()
+  const exited = (code, signal) => new Error(`Mousepad exited before opening a window (${signal ?? `exit ${code}`})`)
   let window
-  for (let i = 0; i < 50 && !window; i++) {
-    window = (await desktop.run("xdotool", "search", "--onlyvisible", "--class", "mousepad").catch(() => "")).trim().split("\\n")[0]
-    if (!window) await new Promise(resolve => setTimeout(resolve, 50))
+  try {
+    if (mousepad.exitCode !== null || mousepad.signalCode) throw exited(mousepad.exitCode, mousepad.signalCode)
+    const { stdout } = await Promise.race([
+      once(mousepad, "exit", { signal: search.signal }).then(([code, signal]) => { throw exited(code, signal) }),
+      exec("xdotool", ["search", "--sync", "--limit", "1", "--onlyvisible", "--class", "mousepad"], {
+        env: desktop.env, timeout: 30_000, signal: search.signal,
+      }).catch(error => {
+        throw new Error(error.killed ? "Mousepad did not open a window within 30 seconds" : "Could not look up the Mousepad window", { cause: error })
+      }),
+    ])
+    window = stdout.trim()
+  } finally {
+    search.abort()
   }
   assert.ok(window, "the isolated editor must open on the shared display")
   const { stdout } = await exec("xprop", ["-id", window, "_NET_WM_PID"], { env: desktop.env })
@@ -72,7 +85,7 @@ try {
 } finally {
   await desktop.close()
 }
-""")
+""", timeout=55)
 print("Agent-controlled Mousepad opens on the shared desktop and runs as UID 1001")
 
 with tempfile.TemporaryDirectory(dir="/workspace") as workspace, tempfile.TemporaryDirectory(dir="/workspace") as restored:

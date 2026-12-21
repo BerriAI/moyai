@@ -423,6 +423,45 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(view.reviewThreads[0].id, "PRRT_1")
   })
 
+  it("returns safe classes for pull request checks failures", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/pulls/404")) return json({ message: "Not Found" }, 404)
+      if (path.includes("/check-runs")) return json({ message: "Forbidden" }, 403)
+    })
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 10, wait: "all" },
+      /^Moyai tool error: github.checks_access_denied\n.*403.*Forbidden/)
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository: "Example/other", prNumber: 10 },
+      /^Moyai tool error: github.checks_repo_outside_grant\n.*outside the run's GitHub grant/)
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 404 },
+      /^Moyai tool error: github.checks_not_found\n.*404.*Not Found/)
+  })
+
+  it("distinguishes GitHub primary and secondary rate limits from denied access", async t => {
+    const responses = [
+      { message: "Forbidden", headers: { "x-ratelimit-remaining": "0" } },
+      { message: "Forbidden", headers: { "retry-after": "30" } },
+      { message: "You have exceeded a secondary rate limit.", headers: {} },
+      { message: "Abuse detection triggered.", headers: {} },
+    ]
+    let failure = responses[0]!
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (!path.includes("/check-runs")) return
+      const response = json({ message: failure.message }, 403)
+      for (const [name, value] of Object.entries(failure.headers)) {
+        if (value !== undefined) response.headers.set(name, value)
+      }
+      return response
+    })
+    t.after(() => app.close())
+    for (const response of responses) {
+      failure = response
+      await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository: "Example/repo-1", prNumber: 10 },
+        /^Moyai tool error: github.checks_rate_limited\nGitHub API error \(403\)/)
+    }
+  })
+
   it("counts the PR lookup toward the 240-second cap without rejecting longer timeouts", async t => {
     t.mock.timers.enable({ apis: ["Date"] })
     const pending = json({ check_runs: [{ status: "in_progress" }] })
@@ -451,6 +490,36 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     })
     assert.equal(result.pending, true)
     assert.equal(result.timedOut, true)
+    assert.equal(polls, 1)
+  })
+
+  it("does not start a new commit poll when the deadline timer wakes early", async t => {
+    let markFirstPoll!: () => void
+    const firstPoll = new Promise<void>(resolve => { markFirstPoll = resolve })
+    let polls = 0
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/check-runs") && ++polls === 1) {
+        markFirstPoll()
+        return json({ check_runs: [{ status: "in_progress" }] })
+      }
+    })
+    t.after(() => app.close())
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const startedAt = Date.now()
+    const now = t.mock.method(Date, "now", () => startedAt)
+    const result = callMcpTool(app, run.id, mcpToken, "github_commit_checks", {
+      repository: "Example/repo-1", ref: "main", wait: "all", timeoutSeconds: 1,
+    })
+    await firstPoll
+    await new Promise<void>(resolve => setImmediate(resolve))
+    now.mock.mockImplementation(() => startedAt + 999)
+    t.mock.timers.tick(1000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    now.mock.mockImplementation(() => startedAt + 1000)
+    t.mock.timers.tick(1)
+    const snapshot = await result
+    assert.equal(snapshot.pending, true)
+    assert.equal(snapshot.timedOut, true)
     assert.equal(polls, 1)
   })
 
@@ -483,7 +552,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     t.after(() => app.close())
     await callMcpTool(app, run.id, mcpToken, "github_pr_checks", {
       repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds: 60, pollIntervalSeconds: 2,
-    }, /^GitHub request timed out$/)
+    }, /^Moyai tool error: github.checks_unavailable\nGitHub request timed out$/)
     assert.equal(polls, 2)
   })
 

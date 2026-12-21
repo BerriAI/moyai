@@ -46,8 +46,9 @@ import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
 import { registerSlackFiles, slackInputs } from "./slack-files.js"
+import { harnessSettingsWrites } from "./harness-settings.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
-import { AcpBridge } from "./acp-bridge.js"
+import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
 import { startMemoryMonitor } from "./memory-monitor.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
@@ -236,13 +237,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
-  const publications = registerPublications(app, workspaceDir)
   const onePassword = registerOnePassword(app)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
     : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
-  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
+  const publications = registerPublications(app, workspaceDir, computer?.readCapture)
+  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia)
   let turn: TurnStream | undefined
   let previousPrincipal: string | null | undefined
   let nativeStateKey: string | undefined
@@ -1001,10 +1002,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           }
           delete parsed.nativeStateKey
           controller.signal.throwIfAborted()
-          if (files.length > 0) {
+          const writeWorkspaceFiles = async (entries: [string, string][]) => {
             await withRunnerSpan(
               "moyai.runner.workspace_files",
-              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": files.length },
+              { "moyai.session_id": parsed.sessionId, "moyai.workspace.file_count": entries.length },
               async () => {
                 if (agentIsolation) {
                   const writer = isolatedHarness(process.execPath, ["-e", `
@@ -1020,10 +1021,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
                       cwd: wsRoot, env: {}, signal: controller.signal,
                     }, error => error ? reject(new Error("Could not write workspace files")) : resolve())
                     child.stdin?.on("error", reject)
-                    child.stdin?.end(JSON.stringify(files))
+                    child.stdin?.end(JSON.stringify(entries))
                   })
                 } else {
-                  for (const [relPath, content] of files) {
+                  for (const [relPath, content] of entries) {
                     const fullPath = resolve(wsRoot, relPath)
                     await mkdir(dirname(fullPath), { recursive: true })
                     await writeFile(fullPath, content, "utf8")
@@ -1032,9 +1033,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               },
             )
           }
+          if (files.length > 0) await writeWorkspaceFiles(files)
           controller.signal.throwIfAborted()
           const preparationNotice = await prepareWorkspace(parsed, wsRoot, controller.signal, emit, options.preparationTimeoutMs)
           if (preparationNotice) parsed.prompt = `${preparationNotice}\n\nCurrent request:\n${parsed.prompt}`
+          controller.signal.throwIfAborted()
+          // After preparation so the settings land in the directory the
+          // harness will actually start in (a lone repository checkout once
+          // cloned, otherwise the workspace root). Runs even without a
+          // document so a cleared one gets unapplied from this workspace.
+          const settingsWrites = await harnessSettingsWrites(
+            wsRoot, await repositoryCwd(wsRoot), parsed.harness.id, parsed.harness.settingsFile, parsed.harnessSettings)
+          if (settingsWrites.length > 0) await writeWorkspaceFiles(settingsWrites)
           controller.signal.throwIfAborted()
           const preparingResume = resumePreparation && !workspaceLost
             ? bridge.prepareRestoredResume(parsed, workspaceDir, Boolean((computer && parsed.computerKey) || parsed.gatewayImageToken),
@@ -1075,7 +1085,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
-          const publicationServer = publications.begin(parsed, controller.signal)
+          const publicationServer = publications.begin(parsed, controller.signal, { slackFiles: Boolean(additionalServers.slack_files) })
           if (publicationServer) additionalServers.publications = publicationServer
           preview.bind(parsed.sessionId, parsed.writerEpoch, parsed.publication?.previewKey)
           delete parsed.publication
@@ -1112,7 +1122,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         const nativeId = stream.nativeSessionId()
         if (nativeId === null) {
           await discardNativeState().catch(() => {
-            terminal = { type: "error", message: "Could not clear the private agent session." }
+            terminal = { type: "error", message: "Could not clear the private harness session." }
           })
         } else if (allowedNativeSessionId !== undefined && nativeId !== undefined) {
           allowedNativeSessionId = nativeId

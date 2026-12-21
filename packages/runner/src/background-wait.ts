@@ -7,6 +7,10 @@ import { z } from "zod"
 import { openAttachment } from "./attachments.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 
+const WAIT_SCOPE_INSTRUCTIONS =
+  "Background shell jobs and wait_for_task are turn-local, not durable across turn end or sandbox restart. " +
+  "Use schedule_task or a matching watch when monitoring must outlive the turn. For external review bots, use schedule_task."
+
 const WAIT_RESUME_INSTRUCTIONS =
   'If the tool returns outcome "pending", neither the exit status nor the pattern was observed. ' +
   "To continue waiting, call again with the same paths and pattern, using remainingSeconds as timeout_seconds " +
@@ -17,7 +21,8 @@ export const BACKGROUND_WAIT_INSTRUCTIONS =
   "Use the shell's background mode with fresh workspace paths for the log and atomic exit-status file, for example: " +
   "(cmd) > task.log 2>&1; printf '%s' $? > task.status.tmp && mv task.status.tmp task.status. " +
   "Then call wait_for_task with the absolute workspace paths of the status and log files, " +
-  "to pause until the command exits, the pattern appears, or the bounded timeout lapses. " + WAIT_RESUME_INSTRUCTIONS
+  "to pause until the command exits, the pattern appears, or the bounded timeout lapses. " +
+  WAIT_RESUME_INSTRUCTIONS + " " + WAIT_SCOPE_INSTRUCTIONS
 
 // Observed on Codex: jobs detached with a bare '&' or under setsid did not
 // survive their exec call's shell and were gone before writing the status
@@ -44,7 +49,7 @@ export const CODEX_BACKGROUND_WAIT_INSTRUCTIONS =
   "only once the launching call is confirmed to have exited without leaving the status file — and even then check " +
   "the log and the job's own effects first: the job may have run with only the status write lost, so never " +
   "automatically rerun a command whose outcome you have not verified, and never blindly retry the wait. " +
-  WAIT_RESUME_INSTRUCTIONS
+  WAIT_RESUME_INSTRUCTIONS + " " + WAIT_SCOPE_INSTRUCTIONS
 
 function waitFileLocation(workspace: string) {
   return `Create the log and status files inside the Moyai workspace (${workspace}), not in /tmp or a hidden directory.`
@@ -253,7 +258,7 @@ function waitMcp(workspace: string, waitForTask: ReturnType<typeof watchSession>
       "printf '%s' $? > task.status.tmp && mv task.status.tmp task.status. Pass absolute workspace paths. " +
       "Returns when the status file appears, " +
       "a literal pattern shows up in the log, or the bounded timeout lapses. Regular files only. " +
-      waitFileLocation(workspace) + " " + WAIT_RESUME_INSTRUCTIONS,
+      waitFileLocation(workspace) + " " + WAIT_RESUME_INSTRUCTIONS + " " + WAIT_SCOPE_INSTRUCTIONS,
     inputSchema: WaitInput,
     // Approval routers (Codex MCP Auto mode) treat an absent hint as writable
     // and hold the call for review, which defeats an unattended wait. The tool

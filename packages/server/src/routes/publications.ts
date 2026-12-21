@@ -1,7 +1,10 @@
 import { createHmac, randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
 import type { FastifyInstance } from "fastify"
-import { ArtifactPath, ArtifactPublication, MAX_ARTIFACT_BYTES, PreviewName, PreviewPort, PreviewPorts, PreviewPublication, TEXT_EXTENSIONS } from "@moyai/shared"
+import {
+  ArtifactPath, ArtifactPublication, MAX_ARTIFACT_BYTES, MAX_SHARED_FILE_PREFIX_BYTES, MAX_SHARED_VIDEO_BYTES, MEDIA_SNIFF_BYTES, PreviewName, PreviewPort,
+  PreviewPorts, PreviewPublication, SharedFile, SharedFileUpload, TEXT_EXTENSIONS, sharedMediaInfo, sharedMediaType,
+} from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -34,18 +37,57 @@ export async function publishedPreview(store: Store, sessionId: string, id: stri
   if (parsed.success) return parsed.data
 }
 
+// Read exactly the JSON prefix, and leave the file bytes in the stream.
+async function readPrefix(stream: Readable, length: number) {
+  const prefix = Buffer.alloc(length)
+  let offset = 0
+  for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
+    const count = chunk.copy(prefix, offset)
+    offset += count
+    if (offset !== length) continue
+    if (count < chunk.length) stream.unshift(chunk.subarray(count))
+    return prefix
+  }
+}
+
+// Read up to the sniffing window without consuming it.
+async function peek(stream: Readable, size: number) {
+  const want = Math.min(size, MEDIA_SNIFF_BYTES)
+  const parts: Buffer[] = []
+  let length = 0
+  if (want) for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
+    parts.push(chunk)
+    if ((length += chunk.length) >= want) break
+  }
+  const head = Buffer.concat(parts, length)
+  if (length) stream.unshift(head)
+  return head
+}
+
 export function registerPublications(app: FastifyInstance, config: AppConfig, store: Store, orchestrator: SessionOrchestrator) {
+  // The run must still be the session's live writer in its current sandbox.
+  async function liveRun(runId: string, writerEpoch: number, authorization: string | undefined) {
+    if (!validPublicationAccess(config, runId, writerEpoch, authorization)) return 401
+    const run = await store.getRun(runId)
+    if (!run || run.finishedAt || run.status !== "running") return 403
+    const session = await store.getSession(run.sessionId)
+    if (!session?.sandboxId || session.writerEpoch !== writerEpoch ||
+        run.sandboxId !== session.sandboxId || run.writerEpoch !== writerEpoch) return 409
+    return { run, session }
+  }
+  const stillLive = async (session: { id: string; sandboxId: string | null; writerEpoch: number }) => {
+    const current = await store.getSession(session.id)
+    return current?.sandboxId === session.sandboxId && current.writerEpoch === session.writerEpoch
+  }
+
   app.post<{ Params: { runId: string } }>("/api/internal/publications/:runId", {
     bodyLimit: maxEncodedBytes + 2048,
   }, async (request, reply) => {
     const { runId } = request.params
     const data = publication.parse(request.body)
-    if (!validPublicationAccess(config, runId, data.writerEpoch, request.headers.authorization)) return reply.code(401).send()
-    const run = await store.getRun(runId)
-    if (!run || run.finishedAt || run.status !== "running") return reply.code(403).send()
-    const session = await store.getSession(run.sessionId)
-    if (!session?.sandboxId || session.writerEpoch !== data.writerEpoch ||
-        run.sandboxId !== session.sandboxId || run.writerEpoch !== data.writerEpoch) return reply.code(409).send()
+    const live = await liveRun(runId, data.writerEpoch, request.headers.authorization)
+    if (typeof live === "number") return reply.code(live).send()
+    const { run, session } = live
     if (data.kind === "preview") {
       if (!config.previewDomain) return reply.code(404).send()
       const ports = data.ports ?? (data.port === undefined ? undefined : [data.port])
@@ -67,10 +109,47 @@ export function registerPublications(app: FastifyInstance, config: AppConfig, st
       async read() { return Readable.from([bytes]) },
     })
     file.body.destroy()
-    const current = await store.getSession(session.id)
-    if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) return reply.code(409).send()
+    if (!await stillLive(session)) return reply.code(409).send()
     await orchestrator.publishWorkspaceItem(run, "artifact_published", artifact)
     return reply.code(201).send({ id })
+  })
+
+  // send_file streams a JSON prefix, then the raw file bytes: no base64, and nothing buffered whole.
+  void app.register(async routes => {
+    routes.addContentTypeParser("application/vnd.moyai.media", (_, stream, done) => done(null, stream))
+    routes.post<{ Params: { runId: string } }>("/api/internal/publications/:runId/media", async (request, reply) => {
+      const length = Number(request.headers["x-moyai-upload-length"])
+      const size = Number(request.headers["content-length"]) - length
+      const body = request.body
+      if (!(body instanceof Readable) || !Number.isSafeInteger(length) || length < 1 || length > MAX_SHARED_FILE_PREFIX_BYTES ||
+          !Number.isSafeInteger(size) || size < 1) return reply.code(400).send()
+      const prefix = await readPrefix(body, length)
+      const metadata = SharedFileUpload.safeParse(prefix && (() => { try { return JSON.parse(prefix.toString()) } catch { return undefined } })())
+      if (!metadata.success) return reply.code(400).send()
+      const { writerEpoch, requestKey, filename, text } = metadata.data
+      const live = await liveRun(request.params.runId, writerEpoch, request.headers.authorization)
+      if (typeof live === "number") return reply.code(live).send()
+      const { run, session } = live
+      if (size > MAX_SHARED_VIDEO_BYTES) return reply.code(413).send()
+      const mimeType = sharedMediaType(await peek(body, size))
+      if (!mimeType) return reply.code(415).send()
+      const { kind, extension, maxBytes } = sharedMediaInfo(mimeType)
+      if (size > maxBytes) return reply.code(413).send()
+      const abort = new AbortController()
+      reply.raw.once("close", () => abort.abort())
+      const { media, created, published } = await store.media.save({
+        sessionId: session.id, requestKey: `${run.id}:${requestKey}`, name: `${randomUUID()}.${extension}`,
+        mimeType, size, signal: abort.signal, read: async () => body,
+      })
+      // A retry also finishes a request whose earlier attempt saved the file but never showed it. The web chat shows
+      // each file once, so the rare race of two retries writing the event is harmless.
+      if (!published) {
+        if (!await stillLive(session)) return reply.code(409).send()
+        await orchestrator.publishWorkspaceItem(run, "shared_file", SharedFile.parse({ ...media, kind, filename, text }))
+        await store.media.markPublished(session.id, media.name)
+      }
+      return reply.code(created ? 201 : 200).send({ name: media.name, kind })
+    })
   })
 
   app.get<{ Params: { id: string; artifactId: string }; Querystring: { download?: string } }>(

@@ -20,11 +20,11 @@ export class GitHubApiError extends GitHubAccessError {
 
 export function githubHttpFailureStatus(response: Response, detail: string) {
   return response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" ||
-    response.headers.has("retry-after") || /\brate limit\b/i.test(detail)) ? 429 : response.status
+    response.headers.has("retry-after") || /rate limit|abuse detection/i.test(detail)) ? 429 : response.status
 }
 
 class GitHubPageHttpError extends GitHubAccessError {
-  constructor(message: string, readonly httpStatus: number) { super(message) }
+  constructor(message: string, readonly httpStatus: number, readonly rateLimited = false) { super(message) }
 }
 
 function jobLogErrorDetail(error: unknown, downloadUrl?: URL): string {
@@ -363,6 +363,50 @@ export class GitHubAccess {
   async repositoryCatalog(userId?: string) {
     const { repositories, scopeLabel } = await this.repositoryAccess(userId)
     return { organization: scopeLabel, repositories }
+  }
+
+  async issueRepositoryAccess(repository: string, repositoryId: number, installationId: number) {
+    const [owner, name] = repository.split("/")
+    if (!owner || !name || name === "." || name === ".." || !this.matchesOrganization(owner)) return null
+    const settings = await this.connections.settings()
+    const app = this.connections.app(settings)
+    if (!app || (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installationId))) return null
+    const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
+    const response = await this.request(`${repoPath}/installation`, this.appJwt(app))
+    if (response.status === 404) return null
+    if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
+    const { data } = InstallationSchema.safeParse(await this.readJson(response))
+    if (!data || data.id !== installationId || String(data.app_id) !== app.id ||
+      data.account.login.toLowerCase() !== owner.toLowerCase() || data.suspended_at ||
+      permission(data.permissions.issues) === "none") return null
+
+    const client = this.connections.client(settings)
+    const matches = (repo: GitHubRepository) =>
+      repo.id === String(repositoryId) && repo.fullName.toLowerCase() === repository && !repo.archived
+    let sharedAccess: Promise<boolean> | undefined
+    const checkSharedAccess = async () => {
+      const token = await this.createInstallationToken(app, installationId, {
+        repository_ids: [repositoryId], permissions: { issues: "read" },
+      })
+      const result = await this.request(repoPath, token)
+      if (result.status === 404) return false
+      if (!result.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
+      const repo = UserRepoSchema.parse(await this.readJson(result))
+      return repo.id === repositoryId && `${repo.owner.login}/${repo.name}`.toLowerCase() === repository && !repo.archived
+    }
+    return async (userId: string) => {
+      const link = await this.connections.token(userId, client)
+      if (!link) return sharedAccess ??= checkSharedAccess()
+      if (!settings || this.connections.legacyClient) {
+        return (await this.repositoriesForUserToken(link.token)).some(matches)
+      }
+      try {
+        return (await this.repositoriesForToken(link.token, `/user/installations/${installationId}/repositories`, owner)).some(matches)
+      } catch (error) {
+        if (error instanceof GitHubPageHttpError && !error.rateLimited && [401, 403, 404].includes(error.httpStatus)) return false
+        throw error
+      }
+    }
   }
 
   async isRegisteredGitHubLogin(login: string): Promise<boolean> {
@@ -1245,7 +1289,13 @@ export class GitHubAccess {
         span.setAttribute("moyai.github.repository_count", cached.repositories.length)
         return { repositories: cached.repositories, link: cached.link }
       }
-      if (!response.ok) throw new GitHubPageHttpError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`, response.status)
+      if (!response.ok) {
+        const detail = response.status === 403 ? await response.text() : ""
+        throw new GitHubPageHttpError(
+          `Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`,
+          response.status, githubHttpFailureStatus(response, detail) === 429,
+        )
+      }
       const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
       if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
       const link = response.headers.get("link")

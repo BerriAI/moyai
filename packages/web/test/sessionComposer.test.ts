@@ -35,6 +35,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
+  const { SandboxesSettings } = await server.ssrLoadModule("/components/SandboxesSettings.tsx") as typeof import("../src/components/SandboxesSettings")
   const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
   const { createRoot } = await import("react-dom/client")
@@ -71,7 +72,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
     }),
   ))
   const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
-  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, submit, startBacklog, createSessionTimeline }
+  const renderSandboxes = () => act(() => root.render(React.createElement(SandboxesSettings)))
+  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderSandboxes, submit, startBacklog, createSessionTimeline }
 }
 
 test("an attachment chip opens rendered Markdown and switches to the source", async t => {
@@ -133,7 +135,7 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   assert.ok(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"))
 })
 
-test("Profiles settings show empty, limit, and deletion feedback", async t => {
+test("Profiles settings show empty and deletion feedback and allow creating more than ten profiles", async t => {
   const fetchProfile = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Profile not found." }, { status: 404 }))
   const { renderProfiles, container } = await sessionView(t)
   const button = (name: string, scope: ParentNode = container) => Array.from(scope.querySelectorAll("button"))
@@ -142,15 +144,55 @@ test("Profiles settings show empty, limit, and deletion feedback", async t => {
   assert.match(container.textContent!, /No profiles yet/)
   assert.equal(button("New profile").disabled, false)
   const item = { harnessId: "codex", modelId: "provider/model" }
-  const profiles = Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`saved-${index}`, item]))
+  await renderProfiles({ profiles: { "saved-0": item } })
+  assert.equal(container.querySelector("p.management-muted")?.textContent, "1 profile")
+  const profiles = Object.fromEntries(Array.from({ length: 11 }, (_, index) => [`saved-${index}`, item]))
   await renderProfiles({ profiles })
-  assert.match(container.textContent!, /10 of 10 profiles/)
+  assert.match(container.textContent!, /11 profiles/)
   assert.match(container.textContent!, /provider\/model/)
-  assert.equal(button("New profile").disabled, true)
+  assert.equal(button("New profile").disabled, false)
   await act(() => button("Delete saved-0").click())
   await act(async () => button("Delete profile", document).click())
   assert.match(document.body.textContent!, /Profile not found/)
   assert.equal(fetchProfile.mock.callCount(), 1)
+})
+
+test("Sandbox settings refresh and close a stale editor rather than retrying the save", async t => {
+  const initialRevision = crypto.randomUUID()
+  const newRevision = crypto.randomUUID()
+  const submissions: Array<{ revision: string }> = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sandboxes") return Response.json({ sandboxes: [] })
+    assert.equal(path, "/api/admin/sandboxes/pools")
+    const updated = submissions.length > 0
+    if (init?.method === "PUT") {
+      submissions.push(JSON.parse(String(init.body)))
+      if (!updated) return Response.json({ error: "Settings changed" }, { status: 409 })
+    }
+    return Response.json({
+      revision: updated ? newRevision : initialRevision,
+      pools: [{ id: "gpu", name: updated ? "Updated pool" : "Original pool", nodePool: "gpu-workers" }],
+      blueprintOverrides: {},
+      blueprints: [],
+    })
+  })
+  const { renderSandboxes } = await sessionView(t)
+  const click = async (name: string) => {
+    const button = Array.from(document.querySelectorAll("button")).find(button => button.textContent?.trim() === name)
+    assert.ok(button, `Missing button: ${name}`)
+    await act(async () => button.click())
+  }
+  await renderSandboxes()
+  await click("Edit")
+  assert.match(document.body.textContent!, /Edit Original pool/)
+  await click("Save")
+  assert.equal(document.querySelector("[role=dialog]"), null)
+  assert.match(document.body.textContent!, /Sandbox settings changed while you were editing/)
+  assert.match(document.body.textContent!, /Updated pool/)
+  assert.equal(submissions.length, 1)
+  await click("Edit")
+  await click("Save")
+  assert.deepEqual(submissions.map(submission => submission.revision), [initialRevision, newRevision])
 })
 
 test("generates and rotates a webhook secret without displaying it after dismissal", async t => {
@@ -252,6 +294,21 @@ test("files stay local until Send and a retry uploads only the failed file", asy
   assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
 })
 
+test("reopening the composer reloads effort levels for the same model after a gateway change", async t => {
+  let efforts = ["low", "max"]
+  t.mock.method(globalThis, "fetch", async (path: string) =>
+    Response.json(path.includes("/models/efforts") ? { efforts } : { bots: [] }))
+  const { render, renderProfiles, container } = await sessionView(t)
+  const open = () => render(false, null, [], undefined, [], { selectedEffort: "max", onChangeEffort: () => {} })
+  const label = () => container.querySelector(".effort-trigger")?.getAttribute("aria-label")
+  await open()
+  assert.equal(label(), "Reasoning effort, Max")
+  await renderProfiles()
+  efforts = ["low", "high"]
+  await open()
+  assert.equal(label(), "Reasoning effort, model default")
+})
+
 test("the composer distinguishes auto routers in model options and the selected value", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
   const { window, form, render } = await sessionView(t)
@@ -303,6 +360,36 @@ test("the new-session composer holds a typed draft until models finish loading",
   assert.equal(submit.mock.callCount(), 1)
   assert.equal(submit.mock.calls[0].arguments[0], "Keep this draft")
   assert.equal(input.value, "")
+})
+
+test("the composer displays the applied profile name only while its choices match", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const { render, form } = await sessionView(t)
+  const profile = { harnessId: "claude-code", modelId: "test-model" }
+  const onApplyProfile = t.mock.fn(async () => {})
+  const choices = {
+    profiles: { fast: profile, "quick-review": profile },
+    onApplyProfile, selectedHarness: profile.harnessId, selectedModel: profile.modelId,
+  }
+  const show = (overrides = {}) => render(false, null, [], undefined, [], { ...choices, ...overrides })
+  const picker = () => form().querySelector<HTMLButtonElement>('button[aria-label^="Profile"]')!
+  const text = () => picker().querySelector(".select-value")?.textContent
+
+  await show()
+  assert.equal(text(), "Profile")
+  await act(() => picker().click())
+  const options = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+  await act(async () => options.find(option => option.textContent === "quick-review")!.click())
+  assert.deepEqual(onApplyProfile.mock.calls.map(call => call.arguments), [["quick-review", profile]])
+
+  await show({ appliedProfileName: "quick-review" })
+  assert.equal(text(), "quick-review")
+  assert.equal(picker().title, "quick-review")
+  assert.equal(picker().getAttribute("aria-label"), "Profile, quick-review")
+  await show({ appliedProfileName: "quick-review", selectedModel: "other-model" })
+  assert.equal(text(), "Profile")
+  await show({ appliedProfileName: "quick-review", profiles: { fast: profile } })
+  assert.equal(text(), "Profile")
 })
 
 test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {
@@ -360,6 +447,7 @@ test("!model and !agent follow the dropdowns' rules in bot chats and running ses
     await act(() => picker().click())
     await act(async () => document.querySelector<HTMLButtonElement>("[role='option']")!.click())
     assert.match(notice(), /model is unavailable/)
+    assert.equal(picker().querySelector(".select-value")?.textContent, "Profile")
   }
   assert.equal(onApplyProfile.mock.callCount(), 2)
   await show(false, session({ status: "running" }), [claude], false, [], choices)
@@ -444,6 +532,25 @@ function clickButton(container: ParentNode, text: string) {
   assert.ok(button, `Expected a button labeled "${text}"`)
   return act(async () => button.click())
 }
+
+test("reopening bot settings shows instructions saved during chat", async t => {
+  const { bot, chat } = botChat()
+  let systemPrompt = "Original instructions"
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [{ ...bot, systemPrompt }] })
+    if (path.includes("/activity")) return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+    return Response.json({ repositories: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat(bot.ownerId))
+  const instructions = () => window.document.querySelector(".bot-instructions-preview")?.textContent
+  await clickButton(container, "Settings")
+  assert.equal(instructions(), "Original instructions")
+  await clickButton(window.document, "Back to bot")
+  systemPrompt = "Instructions saved in chat"
+  await clickButton(container, "Settings")
+  assert.equal(instructions(), "Instructions saved in chat")
+})
 
 test("refreshing loaded bot work keeps older tasks and updates their status", async t => {
   const { bot, chat } = botChat()
@@ -817,4 +924,15 @@ test("hiding details preserves the repository, PR draft and newly opened PR", as
   await toggle()
   assert.equal(container.querySelector(".details-repo")?.textContent, "example/second")
   assert.equal(container.querySelector(".session-details a")?.getAttribute("href"), url)
+})
+
+test("Profiles settings label the runtime as a harness", async t => {
+  const { renderProfiles, container } = await sessionView(t)
+  await renderProfiles()
+  assert.match(container.textContent!, /Save a harness and model together/)
+  assert.match(container.textContent!, /reuse your favorite harness and model/)
+  await renderProfiles({ profiles: { fast: { harnessId: "codex", modelId: "provider/model" } } })
+  assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
+  await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
+  assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
 })
