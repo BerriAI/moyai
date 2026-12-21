@@ -1,4 +1,5 @@
 import { AgentChatSurface, type AgentChatConfig, type AgentChatDeps } from "../agentchat/surface.js"
+import { UnpublishedDeliveryError } from "../agentchat/delivery.js"
 import type { AgentChatReceipt, AgentChatReply, ConversationRef, InboundEvent, RawRequest } from "../agentchat/types.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -107,9 +108,13 @@ export class TeamsChat extends AgentChatSurface {
     if (!base) throw new TeamsApiError(404, action)
     const conversation = encodeURIComponent(connectorConversation(ref))
     const path = `/v3/conversations/${conversation}/activities${activityId ? `/${encodeURIComponent(activityId)}` : ""}`
+    // Nothing reached Teams if the bot token can't be fetched, so the send is safe to retry.
+    const token = await this.tokens.token().catch(error => {
+      throw new UnpublishedDeliveryError(error instanceof Error ? error.message : "Microsoft sign-in failed for the Teams bot.", 503)
+    })
     const response = await this.fetcher(base + path, {
       method,
-      headers: { authorization: `Bearer ${await this.tokens.token()}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(15_000),
     })

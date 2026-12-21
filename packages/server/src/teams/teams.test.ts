@@ -134,7 +134,10 @@ test("Teams activities: parse mentions, reply chains and DMs into neutral messag
   const elsewhere = parseActivity(activity("deploy the fix", {
     id: "1700000000000", mention: true, conversation: { id: "19:other@thread.tacv2", conversationType: "channel", tenantId: tenant },
   }), appId)[0]
-  assert.equal(event.message.id, "19:channel@thread.tacv2:1700000000000")
+  assert.equal(event.message.id, "19:channel@thread.tacv2;messageid=1700000000000:1700000000000")
+  // A reply with the same activity ID in another thread of the channel is a different message.
+  const otherThread = parseActivity({ ...post, conversation: { ...post.conversation!, id: "19:channel@thread.tacv2;messageid=1600000000000" } }, appId)[0]
+  assert.ok(otherThread.type === "message" && otherThread.message.id !== event.message.id)
   assert.ok(elsewhere.type === "message" && elsewhere.message.id !== event.message.id)
 
   const [dm] = parseActivity(activity("hello"), appId)
@@ -177,6 +180,28 @@ test("Teams delivery policy: 4xx releases the key, timeouts and 5xx hold it", as
   assert.deepEqual(await deliverOnce(teamsDeliveryPolicy, store, box, "a", {}, async () => ({ ok: true })), { ok: true })
   await assert.rejects(deliverOnce(teamsDeliveryPolicy, store, box, "b", {}, async () => { throw new TeamsApiError(502, "send") }),
     (error: unknown) => error instanceof DeliveryError && error.statusCode === 409 && /Check Microsoft Teams/.test(error.message))
+})
+
+test("Teams: a failed bot-token fetch leaves the reply safe to retry", async () => {
+  const bf = botFramework()
+  let signInDown = true
+  const fetcher: typeof fetch = async (input, init) =>
+    signInDown && String(input).startsWith("https://login.microsoftonline.com/") ? new Response("", { status: 503 }) : bf.fetcher(input, init)
+  const store = new MemoryStore()
+  const teams = new TeamsChat(config.teams!, store, config, {} as WorkspaceSessions, {}, fetcher)
+  const ref = { surface: "teams" as const, installation: appId, conversation: "a:personal-chat", direct: true }
+  const internals = teams as unknown as {
+    retryDelaysMs: number[]
+    rememberConversation(ref: unknown, data: object): Promise<void>
+    deliverReply(key: string, ref: unknown, text: string): Promise<unknown>
+  }
+  internals.retryDelaysMs = []
+  await internals.rememberConversation(ref, { serviceUrl })
+  await assert.rejects(internals.deliverReply("k", ref, "hello"), /Microsoft sign-in returned 503/)
+  signInDown = false
+  await internals.deliverReply("k", ref, "hello")
+  assert.equal(bf.sent.length, 1)
+  await teams.close()
 })
 
 test("Teams turns run without Slack tools instead of failing as revoked", async () => {

@@ -90,8 +90,9 @@ export function parseActivity(activity: TeamsActivity, installation: string, now
   const mentioned = (activity.entities ?? []).some(entity => entity.type === "mention" && entity.mentioned?.id === botId)
   const parsed = Date.parse(activity.timestamp ?? "")
   const message: AgentChatMessage = {
-    // Activity IDs are only unique within a conversation; the shared loop keys dedupe and replies by message ID.
-    id: `${ref.conversation}:${activity.id}`,
+    // Activity IDs are only unique within a conversation (including a channel's reply
+    // chain); the shared loop keys dedupe and replies by message ID.
+    id: `${activity.conversation?.id ?? ref.conversation}:${activity.id}`,
     ref,
     sender: { id: senderId, displayName: activity.from?.name, tenant: activityTenant(activity) },
     text: teamsText(activity, botId),
