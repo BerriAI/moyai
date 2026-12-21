@@ -73,7 +73,7 @@ OPENSANDBOX_NAMESPACE="${OPENSANDBOX_NAMESPACE:-opensandbox-system}"
 SANDBOX_NAMESPACE="${SANDBOX_NAMESPACE:-opensandbox}"
 OPENSANDBOX_VERSION="${OPENSANDBOX_VERSION:-1.3.1}"
 OPENSANDBOX_CHART="${OPENSANDBOX_CHART:-}"
-OPENSANDBOX_IMAGE_REGISTRY="${OPENSANDBOX_IMAGE_REGISTRY:-sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com}"
+OPENSANDBOX_IMAGE_REGISTRY="${OPENSANDBOX_IMAGE_REGISTRY:-docker.io}"
 OPENSANDBOX_SCOPED_RBAC="${OPENSANDBOX_SCOPED_RBAC:-false}"
 OPENSANDBOX_DOMAIN="${OPENSANDBOX_DOMAIN:-}"
 OPENSANDBOX_PROTOCOL="${OPENSANDBOX_PROTOCOL:-http}"
@@ -728,6 +728,7 @@ prepare_opensandbox_chart() {
       else
         info "downloading OpenSandbox $OSB_PINNED_VERSION, commit $OSB_PINNED_COMMIT"
         local archive="$TMP_DIR/opensandbox-src.tar.gz"
+        # supply-chain-allow: pinned commit archive, verified against OSB_SOURCE_SHA256 by sha256_of (sha256sum or shasum -a 256) below
         curl -fsSL -o "$archive" "https://github.com/opensandbox-group/OpenSandbox/archive/$OSB_PINNED_COMMIT.tar.gz"
         [ "$(sha256_of "$archive")" = "$OSB_SOURCE_SHA256" ] ||
           die "the OpenSandbox source archive does not match its pinned checksum"

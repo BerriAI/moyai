@@ -67,13 +67,13 @@ The script pulls these images and charts. Mirror them, then point the script at 
 | What | Default | Override |
 | --- | --- | --- |
 | OpenSandbox chart | `charts/vendor/opensandbox` in this repository | `--opensandbox-chart DIR`, `.tgz`, or `oci://...` (`OPENSANDBOX_CHART`) |
-| OpenSandbox images: `opensandbox/server`, `controller`, `execd`, `egress`, `image-committer`, tag `release-1.3.1` | `sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com` | `--opensandbox-image-registry HOST[/PATH]` (`OPENSANDBOX_IMAGE_REGISTRY`) |
+| OpenSandbox images: `opensandbox/server`, `controller`, `execd`, `egress`, `image-committer`, tag `release-1.3.1` | `docker.io` | `--opensandbox-image-registry HOST[/PATH]` (`OPENSANDBOX_IMAGE_REGISTRY`) |
 | Temporal chart | `temporal` from `https://temporalio.github.io/helm-charts` | `--temporal-chart PATH` or `oci://...` (`TEMPORAL_CHART`) |
 | Moyai chart | `oci://ghcr.io/berriai/charts/moyai` | `--chart` (`MOYAI_CHART`) |
 | Moyai and runner images | `ghcr.io` | `--set global.imageRegistry=...`, see below |
 | PostgreSQL (`--with-postgres` only) | `postgres:17` | `--postgres-image` |
 
-With `--opensandbox-image-registry mirror.example.com/proxy`, the server image becomes `mirror.example.com/proxy/opensandbox/server:release-1.3.1@sha256:...`. The digests stay pinned, so copy each image's full multi-architecture index unchanged, for example with `crane copy` or `skopeo copy --all`. The same images, with the same digests, are on Docker Hub as `docker.io/opensandbox/*`; pass `--opensandbox-image-registry docker.io` to pull them from there. Temporal's own images come from its chart; set them with `--temporal-values`.
+With `--opensandbox-image-registry mirror.example.com/proxy`, the server image becomes `mirror.example.com/proxy/opensandbox/server:release-1.3.1@sha256:...`. The digests stay pinned, so copy each image's full multi-architecture index unchanged, for example with `crane copy` or `skopeo copy --all`. The upstream chart's default registry, `sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com`, serves the same digests; the installer defaults to Docker Hub. Temporal's own images come from its chart; set them with `--temporal-values`.
 
 If you set `configToml` in an `--opensandbox-values` file, it replaces the script's copy: set `[runtime].execd_image`, `[egress].image`, and `[kubernetes].namespace` in it yourself.
 
@@ -183,7 +183,7 @@ opensandbox-controller:
     image:
       tag: release-1.3.1@sha256:fd5d485a4c3e409f72971812f4c3634a8b266acc4c26ce6537baa39bc3cc9b18
     snapshot:
-      imageCommitterImage: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.1@sha256:35df1271820ecc4afced80165107e2f19c583e2420c2db2c5e4ece0fb790e649
+      imageCommitterImage: docker.io/opensandbox/image-committer:release-1.3.1@sha256:35df1271820ecc4afced80165107e2f19c583e2420c2db2c5e4ece0fb790e649
 opensandbox-server:
   server:
     image:
@@ -206,7 +206,7 @@ opensandbox-server:
 
     [runtime]
     type = "kubernetes"
-    execd_image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/execd:release-1.3.1@sha256:773e18fdef801f446f084bda3ed38271731e79549abf27e505a3e8cc8915cda8"
+    execd_image = "docker.io/opensandbox/execd:release-1.3.1@sha256:773e18fdef801f446f084bda3ed38271731e79549abf27e505a3e8cc8915cda8"
 
     [kubernetes]
     kubeconfig_path = ""
@@ -217,7 +217,7 @@ opensandbox-server:
     batchsandbox_template_file = "/etc/opensandbox/example.batchsandbox-template.yaml"
 
     [egress]
-    image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:release-1.3.1@sha256:848590c0e39639f6054337834b200bbc610e3cb3a0769bad5faf978b2956c9dd"
+    image = "docker.io/opensandbox/egress:release-1.3.1@sha256:848590c0e39639f6054337834b200bbc610e3cb3a0769bad5faf978b2956c9dd"
     mode = "dns+nft"
 EOF
 ```
