@@ -60,6 +60,9 @@
 .management-dialog-header h2 { font-size: 22px; font-weight: 580; letter-spacing: -.032em; }
 .management-dialog-header p { margin-top: 6px; color: var(--ui-muted); }
 .management-dialog-header > button { margin: -4px -6px 0 0; color: var(--ui-muted); }
+.management-dialog-heading { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.management-dialog-heading > button { flex: none; color: var(--ui-muted); }
+.management-dialog-heading > button:hover { color: var(--ui-foreground); }
 .management-dialog-body { padding: 4px var(--inset) var(--inset); min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .management-dialog-footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 8px var(--inset) var(--inset); }
 .management-dialog-header, .management-dialog-footer { flex: none; }
@@ -74,13 +77,7 @@
 }
 .management-field textarea { resize: vertical; }
 .management-select { position: relative; display: block; min-width: 0; }
-.management-select select {
-  appearance: none; display: block; width: 100%; min-height: var(--ui-control-height);
-  padding: 9px 38px 9px 12px; border-radius: var(--ui-radius);
-  background: var(--ui-secondary); color: var(--ui-foreground);
-  font-size: 14px; line-height: 1.5; font-weight: 420; cursor: pointer;
-  transition: background-color 140ms;
-}
+.management-select select { appearance: none; padding-right: 38px; cursor: pointer; transition: background-color 140ms; }
 .management-select select:enabled:hover { background: var(--ui-hover); }
 .management-select select:disabled { color: var(--ui-muted); cursor: default; }
 .management-select > svg {

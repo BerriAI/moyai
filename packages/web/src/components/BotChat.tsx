@@ -175,11 +175,8 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
     } finally { setBusy(false) }
   }
   return <>
-    <ManagementDialog open wide title={bot
-      ? <span className="bot-settings-title"><BotAvatar bot={bot} />{bot.name}
-        {owner && <Button variant="ghost" size="icon" aria-label="Edit bot name" onClick={() => setEdit(true)}><Pencil size={16} /></Button>}
-      </span>
-      : session.title}
+    <ManagementDialog open wide title={bot?.name ?? session.title} icon={bot && <BotAvatar bot={bot} />}
+      titleAction={owner && <Button variant="ghost" size="icon" aria-label="Edit bot" title="Edit bot" onClick={() => setEdit(true)}><Pencil size={16} /></Button>}
       onOpenChange={open => { if (!open) select(null) }} footer={<>
         <Button variant="outline" onClick={() => select(null)}>Back to bot</Button>
         {activeTab === "Tools" && <Button disabled={busy || toolDraft === undefined}
