@@ -1,5 +1,9 @@
 export const SESSION_TITLE_MAX_CHARS = 64
 
+// A title needs only the start of a prompt; this bounds the cleanup work on very long input.
+const MAX_SOURCE_CHARS = 2000
+const trailing = new Set([")", ".", ",", ";", ":", "!", "?", "'", "\"", "]"])
+
 const entities: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&#39;": "'" }
 
 function words(slug: string) {
@@ -32,15 +36,16 @@ export function shortLink(raw: string): string {
  * raw URLs become plain words, and long text is cut at a word boundary.
  */
 export function readableTitle(text: string, max = SESSION_TITLE_MAX_CHARS): string {
-  const clean = text
+  const clean = text.slice(0, MAX_SOURCE_CHARS).replace(/[\ud800-\udbff]$/, "")
     .replace(/&(amp|lt|gt|quot|#39);/g, entity => entities[entity])
     .replace(/<([^<>|\s]+)\|([^<>]+)>/g, (_, target: string, label: string) => target.startsWith("@") ? "" : target.startsWith("#") ? `#${label}` : label)
     .replace(/<[@!][^<>]*>/g, "")
     // Older titles were cut mid-link, so the closing bracket may be missing.
     .replace(/<?(https?:\/\/[^\s<>|]+)>?/g, (_, url: string) => {
       // Punctuation after a link, such as the ")" closing a Markdown link, is not part of it.
-      const [, link, tail] = /^(.*?)([).,;:!?'"\]]*)$/.exec(url)!
-      return shortLink(link) + tail
+      let end = url.length
+      while (end > 0 && trailing.has(url[end - 1])) end--
+      return shortLink(url.slice(0, end)) + url.slice(end)
     })
     .replace(/(^|\s):[a-z0-9][a-z0-9_+-]*:(?=\s|$)/gi, "$1")
     .replace(/[*`]/g, "")

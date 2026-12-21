@@ -11,7 +11,7 @@ function displayTitle(title: string, slack: boolean, preview: string) {
   const stripped = slack ? title.replace(/^Slack · /, "").replace(/^\*[^*]+\*\s*\[\d{1,2}:\d{2}\s*[AP]M\]\s*/i, "") : title
   // Older automatic titles still hold raw Slack markup and URLs.
   const clean = readableTitle(stripped, 200)
-  const message = preview && readableTitle(preview)
+  const message = preview && readableTitle(preview, 200)
   if (message && /^(hi|hey|hello|can (we|you) fix this|why did that fail)[?!. ]*$/i.test(clean)) return message
   return clean || message || title
 }
@@ -34,7 +34,8 @@ export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
     const text = message?.text ?? ""
     const title = session.titleEdited ? session.title : displayTitle(session.title, isSlack, text)
     // An automatic title is usually just the beginning of the first message.
-    const preview = text.startsWith(title.replace(/\s+/g, " ").trim()) ? "" : text
+    const shown = title.replace(/…$/, "").replace(/\s+/g, " ").trim()
+    const preview = text.startsWith(shown) || readableTitle(text, 200).startsWith(shown) ? "" : text
     return { session, isSlack, title, preview, sent, day: date.format(sent), clock: time.format(sent) }
   }).sort((a, b) => b.sent.getTime() - a.sent.getTime() || a.session.id.localeCompare(b.session.id))
 }

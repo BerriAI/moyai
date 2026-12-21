@@ -24,6 +24,12 @@ describe("readableTitle", () => {
       "see [PR](BerriAI/moyai#12). Also BerriAI/moyai#3, ok")
   })
 
+  it("stays fast on long adversarial input", () => {
+    const started = performance.now()
+    readableTitle(`https://github.com/o/r/${")".repeat(200_000)}x ${"<a|".repeat(50_000)}`)
+    assert.ok(performance.now() - started < 200)
+  })
+
   it("cuts long text at a word boundary", () => {
     const title = readableTitle("AI is a problem. When I use it and it generates images or videos the session gets slow and stuck")
     assert.equal(title, "AI is a problem. When I use it and it generates images or…")

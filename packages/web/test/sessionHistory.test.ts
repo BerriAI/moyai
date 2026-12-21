@@ -31,7 +31,9 @@ test("existing automatic titles drop Slack markup and raw links; renamed titles 
   const titles = Object.fromEntries(historyRows([slack, linear, renamed], new Set(["slack"])).map(r => [r.session.id, r.title]))
   assert.deepEqual(titles, { slack: "moyai.internal.litellm.ai", linear: "LIT-12169 unify auth", renamed: ":thread: kept &amp; as typed" })
   const greeting = { ...first, id: "greeting", title: "Slack · <@U1> hi", lastUserMessage: { at: original, text: "<@U1> look at &lt;https://github.com/BerriAI/moyai/pull/9&gt;" } }
-  assert.equal(historyRows([greeting], new Set(["greeting"]))[0].title, "look at BerriAI/moyai#9")
+  const [row] = historyRows([greeting], new Set(["greeting"]))
+  assert.equal(row.title, "look at BerriAI/moyai#9")
+  assert.equal(row.preview, "")
 })
 
 test("nests child sessions under their parent; orphans stay top-level", () => {
