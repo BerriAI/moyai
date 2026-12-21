@@ -52,7 +52,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
     managedDir: process.env.HERMES_MANAGED_DIR, openCodeConfig: process.env.OPENCODE_CONFIG_CONTENT,
     piAgentDir: process.env.PI_CODING_AGENT_DIR,
-    piConfig: process.env.PI_CODING_AGENT_DIR && method === "session/new" ? Object.fromEntries(["models.json", "settings.json"]
+    piConfig: process.env.PI_CODING_AGENT_DIR && method === "session/new" ? Object.fromEntries(["models.json", "settings.json", "mcp.json"]
       .map(name => [name, JSON.parse(fs.readFileSync(join(process.env.PI_CODING_AGENT_DIR, name), "utf8"))])) : undefined,
     piKey: process.env.MOYAI_PI_API_KEY, piOffline: process.env.PI_OFFLINE,
     providerKeys: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "CODEX_API_KEY"].filter(name => process.env[name] !== undefined),
@@ -758,9 +758,14 @@ describe("ACP process reuse", () => {
     t.after(() => rm(executable))
     const log = join(root, "pi.log")
     const req = request()
-    await turn(bridge, { ...req, harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log } })
+    await bridge.runTurn({ ...req, harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log },
+      additionalServers: { deploys: { url: "http://127.0.0.1:9/mcp", token: "deploy-token" } } }, root, new AbortController().signal, () => {})
     const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
     const setup = lines.find(line => line.method === "session/new")
+    // pi-acp does not forward ACP mcpServers, so they reach Pi through its own mcp.json.
+    assert.equal(setup.piConfig["mcp.json"].mcpServers.deploys.url, "http://127.0.0.1:9/mcp")
+    assert.equal(setup.piConfig["mcp.json"].mcpServers.deploys.headers.Authorization, "Bearer deploy-token")
+    assert.equal(setup.piConfig["mcp.json"].mcpServers.deploys.timeout, 900)
     assert.deepEqual(setup.providerKeys, [])
     assert.equal(setup.piKey, req.gatewayApiKey)
     assert.equal(setup.piOffline, "1")

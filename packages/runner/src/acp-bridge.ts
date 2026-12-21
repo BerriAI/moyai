@@ -659,6 +659,15 @@ function piAgentDirectory(model: string, gateway: string) {
   }
 }
 
+// pi-acp accepts ACP mcpServers without passing them to Pi, but Pi reads its own
+// mcp.json when the adapter starts it for session/new or session/load.
+function writePiMcpServers(directory: string, servers: McpServer[]) {
+  const mcpServers = Object.fromEntries(servers.flatMap(server => "type" in server && server.type === "http" ? [[server.name, {
+    url: server.url, headers: Object.fromEntries(server.headers.map(header => [header.name, header.value])), timeout: 900,
+  }]] : []))
+  writeFileSync(join(directory, "mcp.json"), JSON.stringify({ mcpServers }), { mode: agentFileMode })
+}
+
 function generatedPiAgentDirectory(env: NodeJS.ProcessEnv) {
   const directory = env.PI_CODING_AGENT_DIR
   return directory && dirname(directory) === tmpdir() && basename(directory).startsWith(PI_AGENT_DIRECTORY_PREFIX)
@@ -2127,6 +2136,7 @@ export class AcpBridge {
                   }
                 }
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
+                if (entry.piAgentDirectory) writePiMcpServers(entry.piAgentDirectory, entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp)
                 const setup = {
                   cwd, mcpServers,
                   ...productSystemPromptField(caps),
