@@ -3598,7 +3598,7 @@ describe("ACP process reuse", () => {
       await assert.rejects(readFile(join(workspaceDir, "background")), { code: "ENOENT" })
     }
   })
-  it("initializes after checkpoint extraction while skills load, then resumes on that adapter", async t => {
+  it("initializes after checkpoint extraction with harness settings while skills load, then resumes on that adapter", async t => {
     const source = await mkdtemp(join(root, "checkpoint-"))
     const workspaceDir = await mkdtemp(join(root, "restore-"))
     await mkdir(join(source, "repositories", "example", "project"), { recursive: true })
@@ -3636,13 +3636,17 @@ describe("ACP process reuse", () => {
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
     const nativeSessionId = "restored-native"
+    const harnessSettings = { model: "sonnet" }
     const response = await app.inject({ method: "POST", url: "/turns", payload: {
       ...request(), nativeSessionId, restoreUrl: `file://${snapshot}`,
+      harnessSettings,
       gatewayBaseUrl: server + "/api/internal/gateway/v1",
       skills: { token: "<SKILL_TOKEN>", selected: [{ name: "handoff", id: "one", version: "1", updatedAt: null }] },
     } })
     assert.match(response.body, /"type":"complete"/)
     assert.equal(await readFile(join(workspaceDir, "checkpoint.txt"), "utf8"), "restored")
+    assert.deepEqual(JSON.parse(await readFile(join(workspaceDir, "repositories", "example", "project", ".claude", "settings.json"), "utf8")),
+      harnessSettings)
     assert.ok(initializedDuringSkills, "initialize must overlap skills loading")
     const setup = (await messages()).slice(offset).filter(line => line.method === "session/resume" || line.method === "session/new")
     assert.deepEqual(setup.map(line => [line.pid, line.method, line.nativeId, line.processCwd]), [
