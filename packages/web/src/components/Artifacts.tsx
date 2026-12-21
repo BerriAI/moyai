@@ -25,6 +25,64 @@ export function ArtifactLibrary({ id, query, open, search }: {
     </div></div>
 }
 
+const previewCache = new Map<string, Promise<Page>>()
+function loadPreview(item: Item) {
+  const key = item.artifact_id + "@" + item.updated_at
+  let pending = previewCache.get(key)
+  if (!pending) {
+    pending = api.artifact<Page>("/" + encodeURIComponent(item.artifact_id))
+    pending.catch(() => previewCache.delete(key))
+    previewCache.set(key, pending)
+  }
+  return pending
+}
+
+function hasStaticMarkup(html: string) {
+  const template = document.createElement("template")
+  template.innerHTML = html
+  template.content.querySelectorAll("script, style, title, template, noscript").forEach(node => node.remove())
+  return !!template.content.textContent?.trim() ||
+    !!template.content.querySelector("svg, img, video[poster], input, table, [style]")
+}
+
+function HtmlCover({ page, width }: { page: Page; width: number }) {
+  const showable = React.useMemo(() => hasStaticMarkup(page.source.content), [page])
+  if (!showable) return <div className="artifact-cover-title">{page.title}</div>
+  return <iframe title={page.title} sandbox="" referrerPolicy="no-referrer" tabIndex={-1}
+    srcDoc={policy + page.source.content} style={{ transform: `scale(${width / 960})` }} />
+}
+
+function ArtifactCover({ item }: { item: Item }) {
+  const cover = React.useRef<HTMLDivElement>(null)
+  const [visible, setVisible] = React.useState(false)
+  const [width, setWidth] = React.useState(0)
+  // undefined: not loaded yet; null: preview unavailable
+  const [page, setPage] = React.useState<Page | null>()
+  React.useEffect(() => {
+    const element = cover.current
+    if (!element) return
+    const size = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
+    const viewport = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting))
+    size.observe(element)
+    viewport.observe(element)
+    return () => { size.disconnect(); viewport.disconnect() }
+  }, [])
+  React.useEffect(() => {
+    if (!visible || page !== undefined) return
+    let stale = false
+    loadPreview(item).then(result => { if (!stale) setPage(result) }, () => { if (!stale) setPage(null) })
+    return () => { stale = true }
+  }, [visible, page, item])
+  return <div className="artifact-cover" ref={cover} aria-hidden="true" inert>
+    {page === null ? <div className="artifact-cover-placeholder"><FileText size={24} /></div> :
+      !page ? null :
+      page.source.format === "html" ? <HtmlCover page={page} width={width} /> :
+      <div className="artifact-cover-paper"><article className="artifact-cover-sheet">
+        <Markdown text={page.source.content.slice(0, 2400)} urlTransform={artifactUrl} />
+      </article></div>}
+  </div>
+}
+
 function LibraryResults({ query, open }: { query: string; open: (id: string) => void }) {
   const [rows, setRows] = React.useState<Item[]>([])
   const [next, setNext] = React.useState<number | null>(null)
@@ -48,11 +106,14 @@ function LibraryResults({ query, open }: { query: string; open: (id: string) => 
     return () => { clearTimeout(timer); ctl.abort() }
   }, [query, offset, attempt])
   return <section aria-label="Saved artifacts">
-    {rows.map(item => <button key={item.artifact_id} className="management-row integration-link" onClick={() => open(item.artifact_id)}>
-      <FileText size={18} /><span className="management-row-copy"><strong>{item.title}</strong>
-        <small>{item.visibility} {item.updated_at && " · " + new Date(item.updated_at).toLocaleDateString()}</small>
-      </span><ChevronRight size={16} />
-    </button>)}
+    <div className="artifact-grid">
+      {rows.map(item => <button key={item.artifact_id} className="artifact-card" onClick={() => open(item.artifact_id)}>
+        <ArtifactCover item={item} />
+        <span className="artifact-card-caption"><strong>{item.title}</strong>
+          <small>{item.visibility}{item.updated_at && " · " + new Date(item.updated_at).toLocaleDateString()}</small>
+        </span>
+      </button>)}
+    </div>
     {loading ? <p role="status">Loading artifacts…</p> : error ? <ErrorNotice>{error} <Button variant="ghost" onClick={retry}>Retry</Button></ErrorNotice> :
       next !== null ? <Button variant="outline" onClick={() => setOffset(next)}>Load more</Button> :
       !rows.length && <p className="management-muted">{query ? "No matching artifacts." : "Pages you publish or have access to will appear here."}</p>}
