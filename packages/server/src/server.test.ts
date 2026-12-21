@@ -1948,7 +1948,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
-  it("truncates automatic session titles to 64 UTF-16 units without splitting surrogate pairs", async t => {
+  it("shortens automatic session titles to 64 characters without splitting surrogate pairs", async t => {
     const server = await createServer({
       config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
@@ -1978,7 +1978,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
     const splitPrompt = `${"a".repeat(63)}\u{1F600} tail`
     const split = await create({ prompt: splitPrompt })
-    assert.equal(split.session.title, "a".repeat(63))
+    assert.equal(split.session.title, `${"a".repeat(63)}…`)
     assert.equal(split.run?.prompt, splitPrompt)
     assert.equal(split.event?.kind, "user_message")
     assert.equal(split.event?.runId, split.run?.id)
@@ -1987,7 +1987,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     const fitPrompt = `${"a".repeat(62)}\u{1F600} tail`
     const fit = await create({ prompt: fitPrompt })
-    assert.equal(fit.session.title, `${"a".repeat(62)}\u{1F600}`)
+    assert.equal(fit.session.title, `${"a".repeat(62)}\u{1F600}…`)
     assert.equal(fit.run?.prompt, fitPrompt)
 
     const explicitTitle = `${"b".repeat(80)}\u{1F600}`

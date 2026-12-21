@@ -511,6 +511,9 @@ export function registerOrchestration(
       const current = await store.getSession(caller.id)
       if (!current) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       if (current.titleEdited) return textResult({ updated: false, title: current.title, reason: "The user named this session." })
+      // A task or child keeps the title it was created with: create_session retries match on it,
+      // and a bot chat takes the bot's name back each time it reopens.
+      if (current.parentSessionId || current.taskKey || current.isBotChat) return textResult({ updated: false, title: current.title, reason: "This session's title is set by whoever started it." })
       await store.updateSession(caller.id, { title })
       return textResult({ updated: true, title })
     })
