@@ -150,8 +150,8 @@ function slackChanged<T>(result: T) {
   return result
 }
 
-export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>, modelId?: string) {
-  return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`)
+export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>, modelId?: string, reasoningEffort?: ReasoningEffort) {
+  return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`, reasoningEffort)
 }
 
 export const api = {
@@ -320,10 +320,10 @@ export const api = {
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ reasoningEffort }) }),
   modelEfforts: (modelId: string, signal?: AbortSignal) =>
     req<{ efforts: ReasoningEffort[] }>(`/api/models/efforts?${new URLSearchParams({ model: modelId })}`, { signal }),
-  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`) =>
+  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`, reasoningEffort?: ReasoningEffort) =>
     req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, modelId, mentions, operationKey, ...uploads }),
+      body: JSON.stringify({ content, modelId, reasoningEffort, mentions, operationKey, ...uploads }),
     }),
   sendSessionFeedback: (sessionId: string, expectations: string) =>
     req<{ feedback: SessionFeedbackSummary }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {

@@ -121,6 +121,8 @@ export const RunSchema = z.object({
   prompt: z.string(),
   harnessId: z.string(),
   modelId: z.string(),
+  // Snapshot at admission so queued and recovered turns keep their original settings.
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   sandboxId: z.string().nullable().default(null),
   writerEpoch: z.number().int().min(0),
   traceId: z.string().nullable().default(null),
@@ -206,6 +208,7 @@ export const SendMessageInputSchema = z.object({
   content: z.string().min(1),
   mentions: Mentions.optional(),
   modelId: z.string().optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
   operationKey: z.string().optional(),
   uploadIds: UploadIds,
 })

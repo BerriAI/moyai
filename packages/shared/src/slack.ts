@@ -251,7 +251,7 @@ export const SLACK_COMMANDS_SUMMARY =
   "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
   "`!harness <harness> [model-id]` (switch harnesses in a linked session), " +
   "`!effort` (show this session’s reasoning effort, with a dropdown plus Save button when the model supports levels), " +
-  "`!effort <level>` (set the reasoning effort for model requests from now on; `!effort default` returns to the model’s default), " +
+  "`!effort <level>` (set the reasoning effort from the next turn; `!effort default` returns to the model’s default), " +
   "`!profile` (saved harness × model profiles, applied with a dropdown plus Save button; alias `!profiles`), " +
   "`!profile save <name>`, `!profile <name>`, and `!profile delete <name>` (save, apply, or delete a profile), " +
   "`!allow @teammate` and `!revoke @teammate` (change who can steer), " +

@@ -423,6 +423,8 @@ describe("gateway-relay tracing", () => {
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
     const access = await gateway.runnerAccess(user.id, run.id, "effort-trace")
+    // A setting saved after admission must not change later calls in this run.
+    await store.updateSession(session.id, { reasoningEffort: "max" })
     const invalidEffort = "not-an-effort"
     const cases = [
       { path: "messages", input: {}, output: { output_config: { effort: "medium" } }, effort: "medium", source: "policy_default" },

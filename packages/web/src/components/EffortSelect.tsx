@@ -9,20 +9,6 @@ export function effortLabel(effort: ReasoningEffort) {
   return effort === "xhigh" ? "Extra high" : effort[0].toUpperCase() + effort.slice(1)
 }
 
-// Short-lived per-model cache: an admin can point the deployment at another
-// gateway without a reload, so levels expire instead of living for the page.
-const effortCache = new Map<string, { until: number; promise: Promise<ReasoningEffort[]> }>()
-const effortCacheTtl = 5 * 60_000
-
-function loadEfforts(modelId: string) {
-  const cached = effortCache.get(modelId)
-  if (cached && cached.until > Date.now()) return cached.promise
-  const promise = api.modelEfforts(modelId).then(result => result.efforts)
-  effortCache.set(modelId, { until: Date.now() + effortCacheTtl, promise })
-  promise.catch(() => effortCache.delete(modelId))
-  return promise
-}
-
 interface EffortSelectProps {
   modelId: string
   value: ReasoningEffort | null
@@ -41,31 +27,33 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
   const group = React.useId()
 
   React.useEffect(() => {
-    let active = true
     setEfforts(undefined)
     if (!modelId) return
-    loadEfforts(modelId).then(
-      list => { if (active) setEfforts(list) },
-      () => { if (active) setEfforts([]) },
+    // The server caches metadata by gateway and account revision. Reopening the
+    // composer after changing settings must consult that cache again.
+    const controller = new AbortController()
+    api.modelEfforts(modelId, controller.signal).then(
+      result => { if (!controller.signal.aborted) setEfforts(result.efforts) },
+      () => { if (!controller.signal.aborted) setEfforts([]) },
     )
-    return () => { active = false }
+    return () => controller.abort()
   }, [modelId])
 
   if (!efforts?.length) return null
   const selectedIndex = value ? efforts.indexOf(value) : -1
-  const triggerLabel = value && selectedIndex >= 0 ? effortLabel(value) : "Effort"
+  const label = value && selectedIndex >= 0 ? effortLabel(value) : null
 
   return <Popover.Root open={open} onOpenChange={setOpen}>
     <Popover.Trigger type="button" className="search-select compact effort-trigger" disabled={disabled}
-      aria-label={`Reasoning effort, ${value ? effortLabel(value) : "model default"}`}
-      title={`Reasoning effort: ${value ? effortLabel(value) : "model default"}`}>
+      aria-label={`Reasoning effort, ${label ?? "model default"}`}
+      title={`Reasoning effort: ${label ?? "model default"}`}>
       <Gauge size={14} aria-hidden />
-      <span className="select-value">{triggerLabel}</span>
+      <span className="select-value">{label ?? "Effort"}</span>
     </Popover.Trigger>
     <Popover.Portal>
       <Popover.Content className="menu effort-menu" aria-label="Reasoning effort" sideOffset={5} align="end" collisionPadding={10}>
         <div className="effort-head">
-          <span className="effort-current">{value && selectedIndex >= 0 ? effortLabel(value) : "Default"}</span>
+          <span className="effort-current">{label ?? "Default"}</span>
           <button type="button" className="effort-reset" aria-label="Use the model’s default effort"
             title="Use the model’s default effort" disabled={value === null} onClick={() => void onChange(null)}>
             <RotateCcw size={14} aria-hidden />

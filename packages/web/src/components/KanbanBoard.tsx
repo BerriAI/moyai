@@ -422,10 +422,10 @@ function NewTaskDialog({
   }
 
   function selectModel(next: string) {
-    if (next !== selectedModel) setDraftEffort(null)
     setDraftChoice(current => ({ ...current, modelId: next }))
   }
   const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
+  React.useEffect(() => setDraftEffort(null), [selectedModel])
 
   const folderOptions = React.useMemo(() => {
     if (!pendingFolder || folders.some(folder => folder.id === pendingFolder.id)) return folders

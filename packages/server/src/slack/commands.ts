@@ -32,7 +32,7 @@ export const slackCommandHelp = [
   "• `!harness` — pick a harness from a dropdown and tap Save to switch",
   "• `!harness <harness> [model-id]` — switch harnesses; the thread continues in a linked session",
   "• `!effort` — show this session’s reasoning effort, with a dropdown and a Save button when the model supports levels",
-  "• `!effort <level>` — set the reasoning effort for model requests from now on; `!effort default` returns to the model’s default",
+  "• `!effort <level>` — set the reasoning effort from the next turn; `!effort default` returns to the model’s default",
   "• `!profile` — your saved harness × model profiles, with a dropdown and a Save button to apply one",
   "• `!profile save <name>`, `!profile <name>`, `!profile delete <name>` — save, apply, or delete a profile",
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
@@ -625,19 +625,20 @@ export class SlackSessionCommands {
       if (!session.reasoningEffort) return "Already using the model’s default reasoning effort."
       const updated = await this.store.updateSession(session.id, { reasoningEffort: null })
       if (!updated) return "Start a session in this thread first."
-      return "Back to the model’s default reasoning effort for model requests from now on."
+      return "Back to the model’s default reasoning effort from the next turn."
     }
     const parsed = ReasoningEffortSchema.safeParse(raw)
     const efforts = await this.modelEfforts(session, sender)
     const offered = (efforts?.length ? efforts : ReasoningEffortSchema.options).map(level => `\`${level}\``).join(", ")
     if (!parsed.success) return `I don’t know the effort \`${raw}\`. Use ${offered}, or \`default\`.`
-    if (efforts && !efforts.includes(parsed.data)) {
+    if (!efforts) return "I couldn’t confirm which effort levels this model supports. Try `!effort` to check."
+    if (!efforts.includes(parsed.data)) {
       return `\`${session.modelId}\` takes ${offered}. Pick one of those, or \`default\`.`
     }
     if (parsed.data === session.reasoningEffort) return `Already using *${effortLabel(parsed.data)}* reasoning effort.`
     const updated = await this.store.updateSession(session.id, { reasoningEffort: parsed.data })
     if (!updated) return "Start a session in this thread first."
-    return `Using *${effortLabel(parsed.data)}* reasoning effort for model requests from now on, including the current turn. Send \`!effort default\` to undo.`
+    return `Using *${effortLabel(parsed.data)}* reasoning effort from the next turn. Send \`!effort default\` to undo.`
   }
 
   /** A model the owner picks by name is also their default for new sessions, like the web picker. */

@@ -250,8 +250,6 @@ function App({ account, onAccountChange }: {
       return
     }
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
-    // A level picked for the previous model may not exist on this one.
-    if (!activeSessionId && modelId !== selectedModel) setDraftEffort(null)
     // The pick is also this person's starting model for new web and Slack sessions.
     setDraftChoice(current => ({ ...current, modelId }))
     if (!account) return
@@ -260,9 +258,13 @@ function App({ account, onAccountChange }: {
       .catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
   }
   const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
-  const selectedEffort = activeSessionId ? activeSession?.reasoningEffort ?? null : draftEffort
+  // A new model isn't persisted until send. Keep its pick off the previous model.
+  const switchingModel = activeSessionId && activeSession?.modelId !== selectedModel
+  const pendingEffort = switchingModel ? draftEffort ?? undefined : undefined
+  const selectedEffort = activeSessionId && !switchingModel ? activeSession?.reasoningEffort ?? null : draftEffort
+  React.useEffect(() => setDraftEffort(null), [activeSessionId, selectedModel, gatewayRevision])
   const setSelectedEffort = async (reasoningEffort: ReasoningEffort | null) => {
-    if (!activeSessionId) {
+    if (!activeSessionId || switchingModel) {
       setDraftEffort(reasoningEffort)
       return
     }
@@ -816,7 +818,7 @@ function App({ account, onAccountChange }: {
     } else {
       const sessionId = activeSessionId
       await submitSessionMessage(sessionId, () =>
-        api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads))
+        api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort))
     }
   }
 
@@ -974,7 +976,7 @@ function App({ account, onAccountChange }: {
             hasRuns={runs.some(run => run.sessionId === activeSessionId)}
             onStartBacklog={async draft => {
               if (activeSessionId) await submitSessionMessage(activeSessionId, () =>
-                startBacklogTask(activeSessionId, draft, activeSession?.isBotChat ? undefined : selectedModel))
+                startBacklogTask(activeSessionId, draft, activeSession?.isBotChat ? undefined : selectedModel, pendingEffort))
             }}
             onInterrupt={async () => {
               const sessionId = activeSessionId

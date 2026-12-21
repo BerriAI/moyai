@@ -158,6 +158,12 @@ describe("gateway model metadata", () => {
     // Adaptive-only models keep a policy so a pinned session effort has a vehicle.
     assert.deepEqual(await gateway.modelPolicy("adaptive"),
       { reasoningEffort: undefined, adaptiveThinking: true, maxOutputTokens: undefined })
+    const adaptive = { maxOutputTokens: undefined, adaptiveThinking: true, reasoningEffort: "max", reasoningEffortPinned: true }
+    assert.deepEqual(await gateway.modelPolicy("adaptive", undefined, undefined, "max"), adaptive)
+    assert.deepEqual((await gateway.directModelMetadata("adaptive", "max"))?.policy, adaptive)
+    assert.equal((await gateway.directModelMetadata("declared", "max"))?.policy?.reasoningEffortPinned, undefined)
+    assert.equal((await gateway.modelPolicy("split", undefined, undefined, "low"))?.reasoningEffortPinned, undefined)
+    assert.equal((await gateway.modelPolicy("declared"))?.reasoningEffort, undefined)
     assert.equal(await gateway.supportedEfforts("plain"), undefined)
     // Only levels every deployment of a group accepts can be offered.
     assert.deepEqual(await gateway.supportedEfforts("split"), ["medium"])

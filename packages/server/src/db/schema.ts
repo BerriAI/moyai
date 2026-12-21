@@ -57,6 +57,7 @@ export const runsTable = pgTable(
     prompt: text("prompt").notNull(),
     harnessId: text("harness_id").notNull(),
     modelId: text("model_id").notNull(),
+    reasoningEffort: text("reasoning_effort").$type<Run["reasoningEffort"]>(),
     sandboxId: text("sandbox_id"),
     writerEpoch: integer("writer_epoch").notNull(),
     traceId: text("trace_id"),
@@ -398,6 +399,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
   finished_at TIMESTAMPTZ,
   UNIQUE(session_id, operation_key)
 )`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,

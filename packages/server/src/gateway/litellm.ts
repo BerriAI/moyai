@@ -118,7 +118,8 @@ function modelCapabilities(body: unknown) {
     const limits = eligible.flatMap(entry => entry.maxOutputTokens ?? [])
     models.set(id, {
       chat: eligible.some(entry => entry.chat) ? true : eligible.length ? undefined : false,
-      reasoningEffort: eligible.length && eligible.every(entry => entry.reasoningEffort) ? "medium" : undefined,
+      reasoningEffort: eligible.length && eligible.every(entry => entry.reasoningEffort && entry.supportedEfforts?.includes("medium"))
+        ? "medium" : undefined,
       ...(eligible.length > 0 && eligible.every(entry => entry.adaptiveThinking) && { adaptiveThinking: true }),
       maxOutputTokens: limits.length ? Math.min(...limits) : undefined,
       supportedEfforts: sharedEfforts(eligible),
@@ -168,12 +169,13 @@ function userConnectionState(rec: Record<string, unknown>, id: string, connected
 // display names, these selectors do not match ordinary aliases such as "Lens".
 const nativeServerIds = ["a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c", "5ff0a778-1048-57e6-94bc-2ae2e0f2979d"]
 
-function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
-  // Adaptive-only models carry no default effort or output cap, but their
-  // policy must survive so a pinned session effort has a vehicle to requests.
-  if (!model || model.chat === false || (!model.maxOutputTokens && !model.reasoningEffort && !model.adaptiveThinking)) return
-  const { chat: _, supportedEfforts: _efforts, ...policy } = model
-  return policy
+function policyFor(model?: ModelCapabilities, effort?: ReasoningEffort | null): ModelPolicy | undefined {
+  if (!model || model.chat === false) return
+  const { chat: _, supportedEfforts, ...policy } = model
+  if (effort && supportedEfforts?.includes(effort)) {
+    return { ...policy, reasoningEffort: effort, reasoningEffortPinned: true }
+  }
+  if (policy.maxOutputTokens || policy.reasoningEffort || policy.adaptiveThinking) return policy
 }
 
 export class LiteLLMGateway {
@@ -335,8 +337,8 @@ export class LiteLLMGateway {
     return result
   }
 
-  async modelPolicy(modelId: string, userId?: string | null, revision?: string): Promise<ModelPolicy | undefined> {
-    return policyFor((await this.modelMetadata(userId, revision))?.get(modelId))
+  async modelPolicy(modelId: string, userId?: string | null, revision?: string, effort?: ReasoningEffort | null): Promise<ModelPolicy | undefined> {
+    return policyFor((await this.modelMetadata(userId, revision))?.get(modelId), effort)
   }
 
   /** Effort levels a model accepts, for pickers. Undefined when unknown or unsupported. */
@@ -346,12 +348,12 @@ export class LiteLLMGateway {
     return model?.chat === false ? undefined : model?.supportedEfforts
   }
 
-  async directModelMetadata(modelId: string) {
+  async directModelMetadata(modelId: string, effort?: ReasoningEffort | null) {
     if (this.login) return
     const models = await this.modelMetadata()
     if (!models) return
     const nonChat = [...models].filter(([, model]) => model.chat === false).map(([id]) => id)
-    const policy = policyFor(models.get(modelId))
+    const policy = policyFor(models.get(modelId), effort)
     if (nonChat.length || policy) return { nonChat, policy }
   }
 
