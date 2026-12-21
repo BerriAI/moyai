@@ -412,6 +412,69 @@ describe("GatewaySpendClient", () => {
     }
   })
 
+  it("reads spend from LiteLLM daily tag rollups and attributes it per session", async () => {
+    const paths: string[] = []
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      paths.push(url.pathname)
+      if (url.pathname !== "/tag/daily/activity/aggregated") {
+        res.writeHead(404).end()
+        return
+      }
+      const tags = (url.searchParams.get("tags") ?? "").split(",")
+      res.writeHead(200, { "content-type": "application/json" })
+      if (tags.includes("moyai")) {
+        res.end(JSON.stringify({
+          results: [{
+            date: "2026-04-14",
+            metrics: { spend: 10 },
+            breakdown: {
+              entities: { moyai: { metrics: { spend: 10 } } },
+              model_groups: {
+                "anthropic/claude-opus-5-5": { metrics: { spend: 8, prompt_tokens: 800, completion_tokens: 200 } },
+                "openai/gpt-5.4": { metrics: { spend: 2, prompt_tokens: 150, completion_tokens: 50 } },
+              },
+            },
+          }],
+        }))
+        return
+      }
+      res.end(JSON.stringify({
+        results: [{
+          date: "2026-04-14",
+          metrics: { spend: 6 },
+          breakdown: {
+            entities: {
+              "moyai-session:sess-a": { metrics: { spend: 4, prompt_tokens: 300, completion_tokens: 100 } },
+              "moyai-session:sess-b": { metrics: { spend: 2, prompt_tokens: 100, completion_tokens: 50 } },
+            },
+          },
+        }],
+      }))
+    })
+
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const client = new GatewaySpendClient(loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` }))
+      const result = await client.fetchSpendLogs({ startDate: "2026-04-09", endDate: "2026-04-15", sessionIds: ["sess-a", "sess-b"] })
+
+      assert.equal(result.source, "litellm")
+      assert.equal(result.via, "daily-rollup")
+      assert.ok(!paths.some(path => path.startsWith("/spend/logs")), "raw spend logs must not be read when rollups exist")
+      const bySession = new Map(result.entries.filter(entry => entry.sessionId).map(entry => [entry.sessionId, entry]))
+      assert.equal(bySession.get("sess-a")?.spendUsd, 4)
+      assert.equal(bySession.get("sess-a")?.totalTokens, 400)
+      assert.equal(bySession.get("sess-b")?.spendUsd, 2)
+      const unattributed = result.entries.filter(entry => !entry.sessionId)
+      assert.ok(Math.abs(unattributed.reduce((sum, entry) => sum + entry.spendUsd, 0) - 4) < 1e-9)
+      assert.ok(Math.abs(result.entries.reduce((sum, entry) => sum + entry.spendUsd, 0) - 10) < 1e-9)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
   it("requests max-size spend pages concurrently once the page count is known", async () => {
     const requested: { page: number; pageSize: number }[] = []
     let active = 0

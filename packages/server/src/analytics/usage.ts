@@ -150,16 +150,10 @@ export class UsageAnalyticsService {
     const effectiveScope: UsageAnalyticsScope = canViewAll && query.scope === "all" ? "all" : "mine"
     const window = buildDateWindow(query.days, this.now())
 
-    const [allScopedSessions, directoryUsers, teamAliases, spendResult] = await Promise.all([
+    const [allScopedSessions, directoryUsers, teamAliases] = await Promise.all([
       this.store.listSessions(effectiveScope === "mine" ? user.id : undefined),
       canViewAll ? this.store.listUsers() : Promise.resolve<DirectoryUser[]>([]),
       readTeamAliases(this.store),
-      this.spendClient.fetchSpendLogs({
-        startDate: window.previousStartDate,
-        endDate: window.endDate,
-        userId: user.id,
-        refresh: query.refresh,
-      }),
     ])
 
     const filters = this.collectFilters(allScopedSessions, teamAliases)
@@ -168,6 +162,18 @@ export class UsageAnalyticsService {
       if (query.teamId && session.teamId !== query.teamId) return false
       if (query.harnessId && session.harnessId !== query.harnessId) return false
       return true
+    })
+
+    // Only sessions that could have spent in either window need a per-session rollup lookup.
+    const spendSessionIds = filteredSessions
+      .filter(session => Date.parse(session.lastActiveAt || session.createdAt) >= window.previousStartMs)
+      .map(session => session.id)
+    const spendResult = await this.spendClient.fetchSpendLogs({
+      startDate: window.previousStartDate,
+      endDate: window.endDate,
+      sessionIds: spendSessionIds,
+      userId: user.id,
+      refresh: query.refresh,
     })
 
     const currentSessions = filteredSessions.filter(session => {
