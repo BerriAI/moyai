@@ -253,7 +253,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
 
   private syncRegistration(raw?: string): void {
     if (!raw) {
-      this.setIssuer(this.defaultIssuer)
+      this.setIssuer(this.root)
       return
     }
     try {
@@ -317,6 +317,7 @@ export class GatewayLogin implements DelegatedGatewayLogin {
         this.setIssuer(issuer)
         return registration
       }
+      this.setIssuer(this.root)
     } else if (this.configured) {
       return this.configured
     }
@@ -490,7 +491,14 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   }
 
   async accountForSubject(subject: string) {
-    const userId = await this.subjects.resolve(subject)
+    let userId = await this.subjects.resolve(subject)
+    if (!userId && this.options) {
+      const effective = await this.options.load().catch(() => null)
+      if (effective) {
+        this.syncRegistration(effective.gatewayLoginRegistration)
+        userId = await this.subjects.resolve(subject)
+      }
+    }
     if (!userId) return
     const saved = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
     if (!saved || saved.user.subject !== subject || saved.awaitingSignIn) return
