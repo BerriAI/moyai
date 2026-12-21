@@ -10,8 +10,8 @@ import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
 import {
-  DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HARNESS_SETTINGS_KEY, HarnessSettingsInput,
-  readDisabledHarnesses, readHarnessSettings,
+  DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HARNESS_SETTINGS_KEY, HarnessRoleScope, HarnessSettingsInput,
+  readHarnessConfigs, readHarnessSettings, sameHarnessRole,
 } from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
@@ -28,6 +28,7 @@ const UserChange = z.object({
 }).strict()
 const Profile = z.object({ name: DisplayName })
 const PasswordChange = z.object({ currentPassword: z.string().max(256), password: Password })
+const HarnessScopeQuery = z.object({}).strict().transform(() => null).or(HarnessRoleScope)
 
 export function registerSettingsRoutes(
   app: FastifyInstance, config: AppConfig, accounts: Accounts, store: Store, sso?: SsoConfiguration,
@@ -57,20 +58,46 @@ export function registerSettingsRoutes(
     })
 
     const harnessesPath = "/api/admin/settings/harnesses"
-    const harnessesView = (disabled: ReadonlySet<string>, settings: Record<string, Record<string, unknown>>) => ({
-      harnesses: DEFAULT_HARNESSES.map(({ id, name, description, settingsFile }) =>
-        ({ id, name, description, disabled: disabled.has(id), settings: settings[id] ?? null, settingsFile: settingsFile ?? null })),
-      disabledHarnessIds: DEFAULT_HARNESSES.filter(({ id }) => disabled.has(id)).map(({ id }) => id),
+    const harnessesView = (
+      global: ReadonlySet<string>,
+      configs: Record<string, Record<string, unknown>>,
+      roleDisabled?: ReadonlySet<string>,
+    ) => ({
+      harnesses: DEFAULT_HARNESSES.map(({ id, name, description, settingsFile }) => ({
+        id, name, description, disabled: global.has(id) || roleDisabled?.has(id) === true,
+        ...(roleDisabled && { inherited: global.has(id) }),
+        settings: configs[id] ?? null, settingsFile: settingsFile ?? null,
+      })),
+      disabledHarnessIds: DEFAULT_HARNESSES.filter(({ id }) => (roleDisabled ?? global).has(id)).map(({ id }) => id),
     })
-    routes.get(harnessesPath, async () => harnessesView(await readDisabledHarnesses(store), await readHarnessSettings(store)))
+    routes.get(harnessesPath, async request => {
+      const scope = HarnessScopeQuery.parse(request.query)
+      const [{ global, roleRules }, configs] = await Promise.all([readHarnessSettings(store), readHarnessConfigs(store)])
+      return harnessesView(global, configs, scope
+        ? new Set(roleRules.filter(rule => sameHarnessRole(rule, scope)).flatMap(rule => rule.disabledHarnessIds))
+        : undefined)
+    })
     routes.put(harnessesPath, async (request, reply) => {
+      const scope = HarnessScopeQuery.parse(request.query)
       const input = DisabledHarnessesInput.parse(request.body)
       const disabled = new Set(input.disabledHarnessIds)
-      if (disabled.size >= DEFAULT_HARNESSES.length) {
-        return reply.code(400).send({ error: "At least one harness must stay enabled." })
+      const saved = await store.withDirectoryLock(async tx => {
+        const current = await readHarnessSettings(tx)
+        const global = scope ? current.global : disabled
+        const roleRules = scope ? current.roleRules.filter(rule => !sameHarnessRole(rule, scope)) : current.roleRules
+        if (scope && disabled.size) roleRules.push({ ...scope, disabledHarnessIds: [...disabled] })
+        if (global.size >= DEFAULT_HARNESSES.length || roleRules.some(rule =>
+          new Set([...global, ...rule.disabledHarnessIds]).size >= DEFAULT_HARNESSES.length
+        )) return null
+        await tx.putSetting(DISABLED_HARNESSES_KEY, global.size || roleRules.length
+          ? { disabledHarnessIds: [...global], ...(roleRules.length && { roleRules }) }
+          : null)
+        return harnessesView(global, await readHarnessConfigs(tx), scope ? disabled : undefined)
+      })
+      if (!saved) {
+        return reply.code(400).send({ error: "At least one harness must stay enabled. Check the global and team role settings." })
       }
-      await store.putSetting(DISABLED_HARNESSES_KEY, disabled.size ? { disabledHarnessIds: [...disabled] } : null)
-      return harnessesView(disabled, await readHarnessSettings(store))
+      return saved
     })
     routes.put(`${harnessesPath}/:harnessId/settings`, async (request, reply) => {
       const { harnessId } = request.params as { harnessId: string }
@@ -85,23 +112,25 @@ export function registerSettingsRoutes(
         return reply.code(400).send({ error: `The ${harness.name} harness does not apply settings yet.` })
       }
       const documents = await store.withDirectoryLock(async tx => {
-        const current = Object.fromEntries(Object.entries(await readHarnessSettings(tx))
+        const current = Object.fromEntries(Object.entries(await readHarnessConfigs(tx))
           .map(([id, settings]) => [id, { settings }]))
         if (input.settings && Object.keys(input.settings).length > 0) current[harnessId] = { settings: input.settings }
         else delete current[harnessId]
         await tx.putSetting(HARNESS_SETTINGS_KEY, Object.keys(current).length ? current : null)
-        return readHarnessSettings(tx)
+        return readHarnessConfigs(tx)
       })
-      return harnessesView(await readDisabledHarnesses(store), documents)
+      return harnessesView((await readHarnessSettings(store)).global, documents)
     })
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))
 
     routes.get("/api/admin/teams", async () => {
-      const [users, aliases] = await Promise.all([accounts.listUsers(), readTeamAliases(store)])
+      const [users, aliases, { roleRules }] = await Promise.all([
+        accounts.listUsers(), readTeamAliases(store), readHarnessSettings(store),
+      ])
       const counts = new Map<string, number>()
       for (const user of users) if (user.teamId) counts.set(user.teamId, (counts.get(user.teamId) ?? 0) + 1)
-      const ids = [...new Set([...counts.keys(), ...aliases.keys()])].sort()
+      const ids = [...new Set([...counts.keys(), ...aliases.keys(), ...roleRules.map(rule => rule.teamId)])].sort()
       return { teams: ids.map(id => ({ id, alias: aliases.get(id) ?? null, memberCount: counts.get(id) ?? 0 })) }
     })
 
@@ -148,6 +177,27 @@ export function registerSettingsRoutes(
       routes.delete("/api/admin/sso", async () => sso.clear())
     }
     if (gateway && gatewayLogin) {
+      const personalPath = "/api/settings/gateway-key"
+      routes.get(personalPath, async (request, reply) => {
+        reply.header("cache-control", "private, no-store")
+        const user = getRequestUser(request, config)!
+        const connection = await gateway.current({ fresh: true })
+        if (user.subject || connection?.method !== "personal-key") return { enabled: false }
+        const saved = await gateway.personal(user.id, connection)
+        return { enabled: true, url: connection.url, revision: saved?.revision ?? connection.revision, connected: !!saved }
+      })
+      routes.put(personalPath, async (request, reply) => {
+        const user = getRequestUser(request, config)!
+        if (user.subject) return reply.code(403).send({ error: "Use your password account to manage a virtual key." })
+        const body = z.discriminatedUnion("action", [
+          z.object({ action: z.literal("save"), accountId: z.string().min(1), revision: z.string().uuid(), token: GatewayInput.shape.token.unwrap() }).strict(),
+          z.object({ action: z.literal("remove"), accountId: z.string().min(1), revision: z.string().uuid() }).strict(),
+        ]).safeParse(request.body)
+        if (!body.success) return reply.code(400).send({ error: "Check the virtual key and try again." })
+        if (body.data.accountId !== user.id) return reply.code(409).send({ error: "Account changed. Reload this page." })
+        return gateway.savePersonal(user.id, body.data.revision, body.data.action === "save" ? body.data.token : undefined)
+      })
+
       routes.get("/api/admin/integrations/gateway", async () => gateway.view())
       routes.put("/api/admin/integrations/gateway", async request => gateway.save(GatewayInput.parse(request.body)))
       routes.post("/api/admin/integrations/gateway/test", async request => {

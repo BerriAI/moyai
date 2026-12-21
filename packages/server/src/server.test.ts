@@ -1,3 +1,4 @@
+import { workspaceOutput } from "./workspace/output.js"
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
 import Fastify from "fastify"
@@ -204,7 +205,7 @@ for (const phase of ["reserve readiness", "Temporal connection", "Temporal worke
 }
 
 describe("built web delivery", () => {
-  async function fixture(t: TestContext) {
+  async function fixture(t: TestContext, previewDomain?: string) {
     const dir = await mkdtemp(join(tmpdir(), "moyai-static-"))
     const html = "<!doctype html><title>Moyai</title>"
     const script = "console.log('Built Moyai');\n".repeat(100)
@@ -225,6 +226,7 @@ describe("built web delivery", () => {
       const server = await createServer({ config: loadConfig({
         MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
         MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+        MOYAI_PREVIEW_DOMAIN: previewDomain, MOYAI_SESSION_SECRET: crypto.randomUUID(),
       }) })
       t.after(async () => {
         await server.close()
@@ -244,6 +246,7 @@ describe("built web delivery", () => {
       assert.equal(response.statusCode, 200)
       assert.equal(response.body, html)
       assert.equal(response.headers["cache-control"], "no-cache")
+      assert.equal(response.headers["content-security-policy"], "frame-src 'none'")
       assert.equal(response.headers.vary, "Origin, Accept-Encoding")
       assert.equal(response.headers["content-encoding"], undefined)
       const { etag, "last-modified": modified } = response.headers
@@ -264,6 +267,14 @@ describe("built web delivery", () => {
     const appearance = await server.app.inject({ url: "/assets/appearance.js" })
     assert.equal(appearance.statusCode, 200)
     assert.equal(appearance.headers["cache-control"], "public, max-age=0")
+  })
+
+  it("allows frames only from the configured preview subdomains", async t => {
+    const { server } = await fixture(t, "preview.example.test")
+    const response = await server.app.inject({ url: "/sessions/sess-example", headers: { "accept-encoding": "br" } })
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.headers["content-encoding"], "br")
+    assert.equal(response.headers["content-security-policy"], "frame-src https://*.preview.example.test")
   })
 
   it("negotiates precompressed bytes without exposing alternate file URLs", async t => {
@@ -351,12 +362,19 @@ describe("built web delivery", () => {
   it("does not apply static caching or compression to API responses and live event streams", async t => {
     const { server } = await fixture(t)
     const headers = { "accept-encoding": "br, gzip" }
-    for (const [url, status] of [["/api/health", 200], ["/api/missing", 404], ["/api", 404], ["/hooks/missing", 404]] as const) {
+    for (const [url, status] of [
+      ["/api/health", 200], ["/api/auth/config", 200], ["/api/me", 200],
+      ["/api/missing", 404], ["/api", 404], ["/hooks/missing", 404],
+    ] as const) {
       const response = await server.app.inject({ url, headers })
-      assert.equal(response.statusCode, status)
+      assert.equal(response.statusCode, status, url)
       assert.match(String(response.headers["content-type"]), /^application\/json/)
       assert.equal(response.headers["content-encoding"], undefined)
-      assert.doesNotMatch(String(response.headers["cache-control"]), /immutable/)
+      if (url.startsWith("/api")) {
+        assert.equal(response.headers["cache-control"], "no-store", url)
+      } else {
+        assert.doesNotMatch(String(response.headers["cache-control"]), /immutable/)
+      }
       assert.doesNotMatch(String(response.headers.vary), /accept-encoding/i)
     }
 
@@ -933,11 +951,74 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const renewals: [string, number][] = []
     orchestrator.sandboxes.renew = async (sandboxId, seconds) => { renewals.push([sandboxId, seconds]) }
 
+    const warn = t.mock.method(console, "warn", () => {})
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
     assert.equal(checkpoints, 0)
     assert.deepEqual(renewals, [[session.sandboxId, 180], [session.sandboxId, 180]])
     assert.equal((await server.store.getSession(sessionId))?.sandboxId, session.sandboxId)
+    assert.equal(warn.mock.callCount(), 0)
+    assert.ok(!(await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_checkpoint_failed"))
+  })
+
+  it("logs and records only safe metadata when an idle checkpoint fails", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      attempts++
+      throw new Error("Checkpoint upload rejected at https://storage.invalid/upload?signature=private-value")
+    })
+    const sessionId = await createSource("Start work")
+    const session = (await server.store.getSession(sessionId))!
+    const lastActiveAt = new Date(0).toISOString()
+    await server.store.updateSession(sessionId, { lastActiveAt })
+    const warn = t.mock.method(console, "warn", () => {})
+
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 2)
+    const current = await server.store.getSession(sessionId)
+    assert.equal(current?.status, "idle")
+    assert.equal(current?.latestCheckpointKey, null)
+    assert.equal(current?.sandboxId, session.sandboxId)
+    assert.equal(current?.lastActiveAt, lastActiveAt)
+
+    const host = new URL(session.sandboxEndpoint!).host
+    const failures = (await server.store.listEvents(sessionId))
+      .filter(event => event.kind === "sandbox_checkpoint_failed")
+      .map(({ runId, payload }) => ({ runId, payload }))
+    assert.deepEqual({ warnings: warn.mock.calls.map(call => call.arguments), failures }, {
+      warnings: [[`Idle sandbox checkpoint failed: sessionId=${sessionId} sandboxId=${session.sandboxId} host=${host} errorClass=Error`]],
+      failures: [{ runId: null, payload: { sandboxId: session.sandboxId, host, errorClass: "Error" } }],
+    })
+  })
+
+  it("does not abort a concurrent harness switch when sandbox_checkpoint_failed lands", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    const session = (await server.store.getSession(sessionId))!
+    const orchestrator = server.orchestrator as unknown as {
+      sandboxes: { checkActivity: (endpoint: string, headers: Record<string, string>) => Promise<unknown> }
+    }
+    const checkActivity = orchestrator.sandboxes.checkActivity.bind(orchestrator.sandboxes)
+    let injected = false
+    orchestrator.sandboxes.checkActivity = async (endpoint, headers) => {
+      const activity = await checkActivity(endpoint, headers)
+      if (!injected) {
+        injected = true
+        await server.store.appendEvent(sessionId, null, "sandbox_checkpoint_failed", {
+          sandboxId: session.sandboxId, host: new URL(session.sandboxEndpoint!).host, errorClass: "Error",
+        })
+      }
+      return activity
+    }
+
+    const linked = await server.orchestrator.switchHarness({
+      sessionId,
+      userId: session.userId,
+      harnessId: "codex",
+    })
+    assert.equal(linked.linkedFromSessionId, sessionId)
+    assert.equal(injected, true)
   })
 
   it("reaps a zero-idle-timeout sandbox without blocking interrupt delivery", async t => {
@@ -1446,7 +1527,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       // 1. Catalog endpoints
       const harnessesRes = await server.app.inject({ method: "GET", url: "/api/harnesses" })
       assert.equal(harnessesRes.statusCode, 200)
-      assert.equal(harnessesRes.json().harnesses.length, 5)
+      assert.equal(harnessesRes.json().harnesses.length, 6)
 
       // 2. Create session with initial prompt + operationKey
       const createRes = await server.app.inject({
@@ -1871,6 +1952,39 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.doesNotMatch(handoff, /Unrelated decision after the switch/)
   })
 
+  it("hands off bot chat tool and task outcomes after an in-place harness switch", async t => {
+    for (const databaseUrl of [undefined, process.env.MOYAI_TEST_DATABASE_URL].filter((url, i) => i === 0 || url)) {
+      await t.test(databaseUrl ? "Postgres" : "memory", async t => {
+        const { server, send, prompts, workspaceFor } = await harnessSwitchFixture(t, undefined, databaseUrl)
+        const post = (url: string, payload?: object) => server.app.inject({ method: "POST", url, payload })
+        const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "claude-code" })).json()
+        const { session } = (await post(`/api/bots/${bot.id}/chat`)).json()
+        const run = await send(session.id, "Start the conversation")
+        assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
+        await server.store.appendEvent(session.id, run.id, "tool_call", { callId: "read", name: "Read" })
+        await server.store.appendEvent(session.id, run.id, "tool_result", { callId: "read", isError: true })
+        await server.store.appendEvent(session.id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
+        const switched = await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex" })
+        assert.equal(switched.statusCode, 200, switched.body)
+        const first = await send(session.id, "Continue from the switch")
+        const handoff = await readFile(join(await workspaceFor(session.id), ".moyai", "handoff-context.md"), "utf8")
+        assert.match(handoff, /Tool failed: Read[\s\S]+Found a regression/)
+        assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
+        const prompt = await server.store.turnStart(session.id, first.id)
+        assert.ok(prompt)
+        assert.equal(await server.store.pendingBotChatHandoff(session.id, prompt.seq + 1), undefined)
+        await send(session.id, "Continue on the same harness")
+        assert.doesNotMatch(prompts.at(-1)!, /Moyai Harness Handoff/)
+        const blueprintSwitch = await post(`/api/sessions/${session.id}/switch-harness`, {
+          harnessId: "codex", blueprintId: "fast-sandbox-kvm",
+        })
+        assert.equal(blueprintSwitch.statusCode, 200, blueprintSwitch.body)
+        await send(session.id, "Continue on the new blueprint")
+        assert.match(prompts.at(-1)!, /Moyai Harness Handoff/)
+      })
+    }
+  })
+
   it("hands off unfinished streamed replies before subsequent background tasks", async t => {
     const { server, createSource, switchToCodex, send, workspaceFor } = await harnessSwitchFixture(t)
     const sourceId = await createSource("Start the conversation")
@@ -2008,6 +2122,41 @@ describe("@moyai/server end-to-end lifecycle", () => {
         assert.doesNotMatch(handoff, /Earlier transcript content omitted/)
       })
     }
+  })
+
+  it("does not overwrite a bot chat model changed during the switch activity probe", async t => {
+    let checkpointCalls = 0
+    const { server, send } = await harnessSwitchFixture(t, async () => { checkpointCalls++ })
+    const post = (url: string, payload?: object) => server.app.inject({ method: "POST", url, payload })
+    const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "claude-code" })).json()
+    const { session } = (await post(`/api/bots/${bot.id}/chat`)).json()
+    await send(session.id, "Start on Claude Code")
+    const sandboxes = server.orchestrator["sandboxes"]
+    const checkActivity = sandboxes.checkActivity.bind(sandboxes)
+    let reach!: () => void
+    let release!: () => void
+    const reached = new Promise<void>(resolve => { reach = resolve })
+    const proceed = new Promise<void>(resolve => { release = resolve })
+    t.mock.method(sandboxes, "checkActivity", async (...args: Parameters<typeof checkActivity>) => {
+      const activity = await checkActivity(...args)
+      reach()
+      await proceed
+      return activity
+    })
+    const path = `/api/sessions/${session.id}/switch-harness`
+    const switching = post(path, { harnessId: "codex" })
+    try {
+      await Promise.race([reached, switching.then(response => assert.fail(response.body))])
+      const updated = await post(path, { harnessId: "claude-code", modelId: "test/concurrent" })
+      assert.equal(updated.statusCode, 200, updated.body)
+    } finally {
+      release()
+    }
+    const rejected = await switching
+    assert.equal(rejected.statusCode, 409, rejected.body)
+    assert.equal(checkpointCalls, 0)
+    const current = await server.store.getSession(session.id)
+    assert.deepEqual([current?.harnessId, current?.modelId, current?.botChatModelOverride], ["claude-code", "test/concurrent", true])
   })
 
   it("does not checkpoint a memory session changed by a concurrent turn during the activity probe", async t => {
@@ -2366,11 +2515,16 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const runner = createHttpServer((req, res) => {
       assert.equal(req.method, "GET")
       assert.match(req.url ?? "", /^\/turns\/[^/]+\/events\?/)
-      res.end([
+      const replay = req.url?.endsWith("&after=1") ? [
+        { type: "delta", text: " " },
+        { type: "message", text: "Saved answer " },
+        { type: "complete", text: "Saved answer " },
+      ] : [
         { type: "thought_delta", text: "Inspecting" },
         { type: "delta", text: "Replayed answer" },
         { type: "complete", text: "" },
-      ].map(event => JSON.stringify(event) + "\n").join(""))
+      ]
+      res.end(replay.map(event => JSON.stringify(event) + "\n").join(""))
     })
     await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
     t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
@@ -2402,6 +2556,17 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const events = await store.listEvents(sessionId)
     assert.equal(events.find(event => event.kind === "thought_delta")?.payload.text, "Inspecting")
     assert.equal(events.find(event => event.kind === "assistant_delta")?.payload.text, "Replayed answer")
+
+    // A legacy runner replays only the trailing space after the worker saved the visible prefix.
+    const { run: resumed } = await orchestrator.startTurn({
+      sessionId, userId, prompt: "Resume midway", initiator: { source: "web", userId },
+    })
+    await store.markSubmitted(resumed.id, null, false)
+    await store.appendEvent(sessionId, resumed.id, "assistant_delta", { text: "Saved answer" })
+    await store.advanceCursor(resumed.id)
+    await orchestrator.recoverTurn({ id: resumed.id, sessionId, runId: resumed.id, kind: "turn" }, new AbortController().signal)
+    const replayed = (await store.listEvents(sessionId)).filter(event => event.runId === resumed.id)
+    assert.deepEqual(workspaceOutput(replayed, true).filter(message => message.final).map(message => message.text), ["Saved answer "])
   })
 
   it("does not replay a submitted turn on a replacement runner", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
@@ -3098,12 +3263,15 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const appendEvent = server.store.appendEvent.bind(server.store)
     t.mock.method(server.store, "appendEvent", async (...args: Parameters<typeof appendEvent>) => {
       if (args[0] === sessions[0].id && args[2] === "sandbox_released") throw new Error("append failed")
+      if (args[0] === sessions[0].id && args[2] === "sandbox_checkpoint_failed") throw new Error("append failed")
       return appendEvent(...args)
     })
     const warn = t.mock.method(console, "warn", () => {})
     await server.orchestrator.reapIdleSessions()
     for (const session of sessions) assert.equal((await server.store.getSession(session.id))?.sandboxId, null)
-    assert.equal((await server.store.listEvents(sessions[1].id)).at(-1)?.kind, "sandbox_released")
+    assert.deepEqual((await server.store.listEvents(sessions[1].id)).slice(-2).map(event => event.kind), [
+      "sandbox_released", "sandbox_checkpoint_failed",
+    ])
     assert.match(String(warn.mock.calls[0]?.arguments[0]), /Could not publish sandbox release/)
     assert.deepEqual(released, [])
   })

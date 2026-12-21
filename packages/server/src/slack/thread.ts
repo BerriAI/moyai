@@ -1,5 +1,5 @@
-import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
-import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
+import { SlackFileRef, type SlackShareRef, type SlackThreadMessage } from "@moyai/shared"
+import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, UsersInfoResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
 
@@ -118,10 +118,14 @@ export class SlackThreadEvents {
   }
 }
 
+export function isLocalTeammate(user: NonNullable<UsersInfoResponse["user"]>, workspaceId: string) {
+  return user.team_id === workspaceId && user.id !== "USLACKBOT" && !user.deleted && !user.is_stranger
+    && !user.is_restricted && !user.is_ultra_restricted && !user.is_bot && !user.is_app_user
+}
+
 export async function localTeammate(client: WebClient, workspaceId: string, id: string) {
   const { user } = await client.users.info({ user: id })
-  return user?.id === id && user.team_id === workspaceId && !user.deleted && !user.is_stranger
-    && !user.is_restricted && !user.is_ultra_restricted && !user.is_bot && !user.is_app_user
+  return user?.id === id && isLocalTeammate(user, workspaceId)
 }
 
 export async function checkMembership(client: WebClient, channel: string, ...senderIds: [string, ...string[]]) {
@@ -163,18 +167,47 @@ export function slackFiles(value: unknown): SlackFileRef[] {
   return [...files.values()]
 }
 
+// A shared or forwarded message arrives as an attachment, not text. Pass only the
+// permalink and quoted text; the agent reads the linked thread itself when it matters.
+const shareLimit = 5
+const shareTextLimit = 500
+export function slackShares(value: unknown): SlackShareRef[] {
+  if (!Array.isArray(value)) return []
+  const shares: SlackShareRef[] = []
+  for (const item of value) {
+    if (shares.length >= shareLimit) break
+    if (!item || typeof item !== "object") continue
+    const record = item as Record<string, unknown>
+    const url = [record.from_url, record.original_url, record.title_link]
+      .find((link): link is string => typeof link === "string" && /^https:\/\//.test(link))
+    const raw = typeof record.text === "string" && record.text.trim() ? record.text
+      : typeof record.fallback === "string" ? record.fallback : ""
+    const text = raw.trim()
+    const author = typeof record.author_name === "string" && record.author_name
+      ? record.author_name : typeof record.author_subname === "string" ? record.author_subname : ""
+    if (!url && !text) continue
+    shares.push({
+      ...(url && { url }),
+      ...(author && { author }),
+      ...(text && { text: text.length > shareTextLimit ? `${text.slice(0, shareTextLimit)}…` : text }),
+    })
+  }
+  return shares
+}
+
 export function threadMessage(message: SlackMessage, botUserId: string): SlackThreadMessage | undefined {
   if (!message.ts || !/^\d{1,11}(?:\.\d+)?$/.test(message.ts) || ("hidden" in message && message.hidden)) return
   if ("subtype" in message && (message.subtype === "message_deleted" || message.subtype === "tombstone")) return
   const files = slackFiles(message.files)
+  const shares = slackShares(message.attachments)
   // Slack can return a visible filename without a downloadable file ID.
   const text = message.text?.trim() || message.files?.flatMap(file =>
     !file?.id && file?.name ? [file.name] : []).join(", ") || ""
-  if ((!text && !files.length) || /^(?:!aside|\(aside\))/i.test(text)) return
+  if ((!text && !files.length && !shares.length) || /^(?:!aside|\(aside\))/i.test(text)) return
   const senderId = message.user ?? message.bot_id ?? ""
   const username = "username" in message && typeof message.username === "string" ? message.username : undefined
   const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
-  return { ts: message.ts, senderId, author, text, ...(files.length && { files }),
+  return { ts: message.ts, senderId, author, text, ...(files.length && { files }), ...(shares.length && { shares }),
     ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
 }
 
@@ -265,11 +298,12 @@ export async function slackThreadContext(
   if ([...messages.values()].some(adds)) lines.push(`Exception: ${waited} sent the lines marked >+ after the request below. They add to it.`)
   if (partial) lines.push(`Partial history · earliest visible timestamp ${messages.keys().next().value}`)
   for (const message of messages.values()) {
-    const { ts, author, senderId, text, files } = message
+    const { ts, author, senderId, text, files, shares } = message
     const name = await names.get(senderId) ?? author
     const speaker = name === senderId ? senderId : `${JSON.stringify(name)} (${senderId})`
     // Quote every untrusted value so a multiline message cannot introduce another speaker.
-    const content = [text && JSON.stringify(text), files && JSON.stringify(files)].filter(Boolean).join(" ")
+    const content = [text && JSON.stringify(text), files && JSON.stringify(files), shares && JSON.stringify(shares)]
+      .filter(Boolean).join(" ")
     lines.push(`>${adds(message) ? "+" : ""} [${ts}] ${speaker}  ${content}`)
   }
   return lines.join("\n")

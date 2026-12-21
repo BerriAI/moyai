@@ -1,8 +1,8 @@
 import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
-  "profile", "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
-  "cloud-access", "gateway", "harnesses", "session-defaults", "feedback",
+  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
+  "cloud-access", "gateway", "harnesses", "session-defaults", "sandboxes", "feedback",
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
@@ -14,6 +14,7 @@ export type AppRoute =
   | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; agent: string | null }
   | { tab: "bots"; q: string }
   | { tab: "automations"; filter: AutomationFilter; q: string }
+  | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
   | { tab: "integrations"; category: IntegrationCategory; q: string }
   | { tab: "settings"; section: SettingsSection }
@@ -26,6 +27,7 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", agent: null }
     case "bots": return { tab, q: "" }
     case "automations": return { tab, filter: "all", q: "" }
+    case "artifacts": return { tab, artifactId: null, q: "" }
     case "skills": return { tab, skillName: null, q: "" }
     case "integrations": return { tab, category: "connectors", q: "" }
     case "settings": return { tab, section: "profile" }
@@ -57,6 +59,7 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
+    case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
     case "skills": {
       const skillName = decodeSegment(segment)
       return { tab: page, skillName, q: skillName ? "" : q }
@@ -81,7 +84,7 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
   return defaultRoute("sessions")
 }
 
-const returnParams = ["github", "github_error", "slack", "slack_error", "bot_slack_error", "local", "signin"] as const
+const returnParams = ["github", "github_error", "slack", "slack_error", "bot_slack", "bot_slack_error", "local", "signin"] as const
 type ReturnParam = typeof returnParams[number]
 
 export function appRouteUrl(
@@ -94,6 +97,7 @@ export function appRouteUrl(
   switch (route.tab) {
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
     case "settings": if (route.section !== "profile") path += "/" + route.section; break
+    case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
     case "skills": if (route.skillName) path += "/" + encodeURIComponent(route.skillName); break
     case "board":
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)

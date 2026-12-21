@@ -1,6 +1,6 @@
 # Commit
 
-Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
+Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
 **Installing Commit?** [Deploy Commit](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
@@ -119,6 +119,10 @@ For a chart-managed ALB, extra target group attributes in `ingress.annotations` 
 
 The chart uses one Moyai image for the server and for OpenSandbox runners. The Deployment starts `node /app/packages/server/dist/index.js`; OpenSandbox starts `node /app/packages/runner/dist/index.js`. By default, the runner follows the server's `image.repository` and `image.tag`. Set `opensandbox.sandboxImage` only if you need a custom sandbox image. If you manage static runner Pods yourself, use the same image with the runner command and set `HOME=/workspace`.
 
+To use one mirror, set `global.imageRegistry` to a registry host or mirror prefix such as `registry.example.com/mirror` (no URL scheme). This replaces the host on built-in image references and prefixes unqualified overrides. For example, the default server moves to `registry.example.com/mirror/berriai/moyai`, and the pre-pull pause image moves to `registry.example.com/mirror/pause:3.10.1`. The setting also applies to the OpenSandbox runner reference and `sandboxImagePrepull.extraImages`. Fully qualified overrides keep their registry unless they exactly match a chart default, including defaults retained by `helm upgrade --reuse-values`.
+
+For private images, set `imagePullSecrets` to a list of `{name: <secret-name>}` entries for existing registry Secrets in the Helm release namespace. The server Deployment and optional sandbox pre-pull DaemonSet use this list. For runner Pods, [set the same pull secret names in the OpenSandbox workload template](docs/deploy.md#pull-runner-images-from-a-private-registry); OpenSandbox does not accept Kubernetes secret references in sandbox create requests.
+
 To supply the Custom ACP harness, extend the runner image with an ACP v1 stdio executable named `moyai-custom-acp` on `PATH` and point `opensandbox.sandboxImage` at that image. Selecting Custom ACP in the UI does not install a package or configure a command. Moyai launches the executable with no arguments per turn because a custom adapter may rely on turn IDs and trace context in its process environment.
 
 Set `opensandbox.readyReserve` to keep a fixed reserve of ready runners for the default blueprint (17–100). The deployment waits for the new image's reserve before routing traffic to it; budget for two reserves during a rolling upgrade. Turns over reserve capacity queue until a warm runner is available instead of cold-creating. For a 20-runner reserve and a 16-turn burst, budget for 56 sandboxes during an image rollout: 224 GiB of sandbox requests at 4 GiB each, plus existing sessions and cluster headroom. Check CPU quota and schedulable node capacity separately before enabling it.
@@ -127,7 +131,7 @@ To cache the runner image on Kubernetes sandbox nodes before sessions start, set
 
 A plain pre-pull cannot stop the scheduler from placing a runner on a brand-new node before the cache is warm. If your node provisioner can add a NoSchedule startup taint to sandbox nodes (for example `startupTaints` on a Karpenter NodePool), set `sandboxImagePrepull.startupTaintKey` to that taint's key: the DaemonSet then tolerates it, runs its final init step on the runner image itself — so the kubelet must have that exact reference cached before the step can start — waits for the node to report Ready, and only then removes the taint from its own node. Pods that do not tolerate the key, including sandbox runners, stay unschedulable until then, and a failed pull leaves the node gated rather than serving cold sessions. This renders a ServiceAccount plus a ClusterRole/Binding with `get`/`patch` on nodes (node patch cannot be scoped narrower by RBAC; the helper only removes its configured key, and its projected token is mounted into that one init container). The runner image must provide `node` for this step. Use `sandboxImagePrepull.extraImages` to keep additional references cached — typically the outgoing release while a rollover's rollback window is open, so a rollback never pulls on the session path. Keep sandbox Pod tolerations limited to your regular sandbox taint; tolerating the startup taint would bypass the gate.
 
-If the runner registry requires credentials, set `sandboxImagePrepull.imagePullSecrets` to a list of `{name: <secret-name>}` entries for registry Secrets in the Helm release namespace.
+If the pre-pull DaemonSet needs different registry credentials, set `sandboxImagePrepull.imagePullSecrets` to a non-empty list to override the chart-wide list for that DaemonSet. If your cluster cannot reach `registry.k8s.io`, set `sandboxImagePrepull.pauseImage` to the full image reference for your mirror of `registry.k8s.io/pause:3.10.1`.
 
 ### Size OpenSandbox workspaces
 

@@ -50,8 +50,12 @@ const installation = {
   permissions: { contents: "write", pull_requests: "write" },
 }
 
-async function makeRunnerServer(pushError?: { error: string; reason?: string }) {
+async function makeRunnerServer(
+  pushError?: { error: string; reason?: string; attempts?: number },
+  rebaseResult?: { status?: number; body: Record<string, unknown> },
+) {
   const pushBodies: unknown[] = []
+  const rebaseBodies: unknown[] = []
   const server = createServer((req, res) => {
     if (req.url?.startsWith("/git?") && req.method === "GET") {
       const { path, repository, branch, commit } = prInput
@@ -67,9 +71,22 @@ async function makeRunnerServer(pushError?: { error: string; reason?: string }) 
       req.on("data", chunk => { body += chunk })
       req.on("end", () => {
         pushBodies.push(JSON.parse(body))
-        const conflict = pushBodies.length === 1 && pushError
+        const failLimit = pushError?.attempts ?? 1
+        const conflict = pushError && pushBodies.length <= failLimit
+          ? { error: pushError.error, reason: pushError.reason }
+          : false
         res.writeHead(conflict ? 409 : 200, { "content-type": "application/json" })
         res.end(JSON.stringify(conflict || { ok: true }))
+      })
+      return
+    }
+    if (req.url === "/git/rebase" && req.method === "POST" && rebaseResult) {
+      let body = ""
+      req.on("data", chunk => { body += chunk })
+      req.on("end", () => {
+        rebaseBodies.push(JSON.parse(body))
+        res.writeHead(rebaseResult.status ?? 200, { "content-type": "application/json" })
+        res.end(JSON.stringify(rebaseResult.body))
       })
       return
     }
@@ -79,7 +96,7 @@ async function makeRunnerServer(pushError?: { error: string; reason?: string }) 
   server.listen(0)
   await once(server, "listening")
   const port = (server.address() as AddressInfo).port
-  return { server, endpoint: `http://localhost:${port}`, pushBodies }
+  return { server, endpoint: `http://localhost:${port}`, pushBodies, rebaseBodies }
 }
 
 async function setup(options: {
@@ -92,7 +109,8 @@ async function setup(options: {
   matchingPrAfterOtherBase?: boolean
   /** Simulates a concurrent creation race: first pr-list empty, POST returns 422 duplicate, recovery pr-list returns a PR. */
   concurrentRace?: boolean
-  pushError?: { error: string; reason?: string }
+  pushError?: { error: string; reason?: string; attempts?: number }
+  rebaseResult?: { status?: number; body: Record<string, unknown> }
 } = {}) {
   const sandboxId = "sandbox-abc"
   const writerEpoch = 3
@@ -100,9 +118,13 @@ async function setup(options: {
   const githubCalls: string[] = []
   const patchBodies: Array<{ number: number; body: unknown }> = []
 
-  const { server: runnerServer, endpoint: runnerEndpoint, pushBodies } = await makeRunnerServer(options.pushError)
+  const { server: runnerServer, endpoint: runnerEndpoint, pushBodies, rebaseBodies } = await makeRunnerServer(options.pushError, options.rebaseResult)
 
   const store = new MemoryStore()
+  await store.createUser({
+    id: "user-1", email: "member@example.test", name: "Member", role: "member", teamId: null, passwordHash: null,
+    disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
 
   const session: Session = {
     id: "sess-pr-test",
@@ -224,8 +246,77 @@ async function setup(options: {
   const config = loadConfig(baseConfigValues)
   const sessions = new SessionOrchestrator(config, store, {} as never, {} as never, new LiteLLMGateway(config), github)
 
-  return { config, sessions, run, session, store, githubCalls, pushBodies, patchBodies, runnerServer }
+  return { config, sessions, run, session, store, github, githubCalls, pushBodies, rebaseBodies, patchBodies, runnerServer }
 }
+
+it("honors old delegation grants for OAuth PRs only, including at git relay redemption", async t => {
+  const { config, sessions, run, store, github, githubCalls, pushBodies, runnerServer } = await setup()
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions, github)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const binding = { runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch }
+  // Reproduce the pre-upgrade format independently of the current issuer.
+  const legacyContext = "moyai-internal-mcp-v1"
+  const legacy = new SecretBox(config.sessionSecret, legacyContext).seal("delegation", {
+    ...binding, expires: Date.now() + 60_000,
+  })
+  const current = internalMcpAccess(config, "delegation", binding)
+  const call = async (token: string, list = false) => {
+    const response = await app.inject({
+      method: "POST", url: new URL(current.url).pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", ...(list ? { method: "tools/list" } : {
+        method: "tools/call", params: { name: "open_pull_request", arguments: prInput },
+      }) },
+    })
+    assert.equal(response.statusCode, 200)
+    return response.json().result
+  }
+  assert.deepEqual((await call(legacy, true)).tools.map((tool: { name: string }) => tool.name), ["open_pull_request"])
+  assert.match((await call(current.token)).content[0].text, /outside the run's GitHub grant/)
+  const requestOnly = internalMcpAccess(config, "delegation", { ...binding, handoffOnly: true })
+  assert.match((await call(requestOnly.token)).content[0].text, /only request a handoff/)
+  assert.equal(githubCalls.length, 0)
+  assert.match((await call(legacy)).content[0].text, /\/pull\/42$/)
+  assert.equal(pushBodies.length, 1)
+  await github.connections.disconnect(run.initiatorUserId!)
+  assert.match((await call(legacy)).content[0].text, /Connect your GitHub account/)
+  const { relay } = pushBodies[0] as { relay: { capability: string } }
+  t.mock.method(globalThis, "fetch", async () => assert.fail("Unexpected Git transport"))
+  await assert.rejects(sessions.credentials.github.gitWrite(relay.capability, prInput.repository, undefined,
+    new AbortController().signal), /Connect your GitHub account/)
+  assert.equal(githubCalls.includes("installation"), false)
+})
+
+it("checks the requesting and approving scopes before creating, notifying or consuming a handoff", async t => {
+  const { sessions, run, githubCalls, pushBodies, runnerServer } = await setup()
+  t.after(() => { runnerServer.close() })
+  t.mock.method(sessions.credentials.github, "originalRequester", async () => ({ ...run, id: "first", initiatorUserId: "original" }))
+  const request = t.mock.method(sessions.credentials.github, "requestPullRequestHandoff")
+  const consume = t.mock.method(sessions.credentials.github, "consumePullRequest")
+  let notices = 0
+  sessions.notifyCredentialHandoff = async () => { notices++ }
+  const input = { ...prInput, baseBranch: "main", asOriginalRequester: true }
+  const blocked: Array<string[] | "legacy"> = [[], ["Example/other"], "legacy"]
+  for (const scope of blocked) {
+    await assert.rejects(sessions.openPullRequestFromRun(run, input, scope), { statusCode: 403 })
+  }
+  assert.equal(request.mock.callCount(), 0)
+  assert.equal(notices, 0)
+  const pending = await sessions.openPullRequestFromRun(run, input, [prInput.repository.toLowerCase()])
+  assert.ok("actionId" in pending)
+  assert.equal(notices, 1)
+  const approval = { ...prInput, handoffId: pending.actionId }
+  await assert.rejects(sessions.openPullRequestFromRun(run, approval, ["Example/other"]), { statusCode: 403 })
+  await assert.rejects(sessions.openPullRequestFromRun(run, approval, "handoff-only"), { statusCode: 403 })
+  await assert.rejects(sessions.openPullRequestFromRun(run, prInput, "handoff-only"), { statusCode: 403 })
+  assert.equal(consume.mock.callCount(), 0)
+  const requestOnly = await sessions.openPullRequestFromRun(run, input, "handoff-only")
+  assert.deepEqual(requestOnly, pending)
+  assert.equal(githubCalls.length, 0)
+  assert.equal(pushBodies.length, 0)
+})
 
 it("traces MCP pull request failures before push and on push conflict without changing HTTP 200", async t => {
   const exporter = new InMemorySpanExporter()
@@ -242,6 +333,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
   registerDelegation(app, config, store, sessions)
   t.after(async () => { await app.close(); runnerServer.close() })
   const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
     runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
     sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
   })
@@ -255,6 +347,10 @@ it("traces MCP pull request failures before push and on push conflict without ch
     return response.json().result
   }
 
+  const denied = await call({ ...prInput, repository: "Example/other" })
+  assert.equal(denied.isError, true)
+  assert.match(denied.content[0].text, /outside the run's GitHub grant/)
+  assert.equal(githubCalls.length, 0)
   const invalidBranch = await call({ ...prInput, branch: "main" })
   assert.equal(invalidBranch.isError, true)
   assert.match(invalidBranch.content[0].text, /Create a feature branch/)
@@ -272,12 +368,95 @@ it("traces MCP pull request failures before push and on push conflict without ch
 
   const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.open_pull_request")
   assert.deepEqual(spans.map(span => span.status), [
+    { code: SpanStatusCode.ERROR, message: "HTTP 403" },
     { code: SpanStatusCode.ERROR, message: "HTTP 422" },
     { code: SpanStatusCode.ERROR, message: "HTTP 409" },
     { code: SpanStatusCode.OK },
   ])
-  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "push", "publish"])
-  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, reason, undefined])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "prepare", "push", "publish"])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, undefined, reason, undefined])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.failure_reason"]), [
+    "repo_outside_grant",
+    "default_branch_head",
+    reason,
+    undefined,
+  ])
+})
+
+it("records safe failure reasons for invalid arguments, handoff-required, and pre-MCP rejections", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+
+  const { config, sessions, run, store, runnerServer } = await setup()
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const pathname = new URL(url).pathname
+
+  // 1. Invalid arguments (short SHA) previously never created a moyai.open_pull_request span.
+  const secretValue = "not-a-sha-secret-value"
+  const invalid = await app.inject({
+    method: "POST", url: pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: { ...prInput, commit: secretValue } } },
+  })
+  assert.equal(invalid.statusCode, 200)
+  const validateSpan = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request" && s.attributes["moyai.pull_request.stage"] === "validate")
+  assert.ok(validateSpan, "must emit a validate span on invalid MCP arguments")
+  assert.equal(validateSpan.status.code, SpanStatusCode.ERROR)
+  assert.equal(validateSpan.attributes["moyai.pull_request.failure_reason"], "invalid_arguments")
+  assert.equal(validateSpan.attributes["moyai.pull_request.invalid_fields"], "commit")
+  assert.ok(!JSON.stringify(validateSpan.attributes).includes(secretValue), "must not leak argument values into span attributes")
+
+  // 2. Credential handoff required previously left the span status OK/UNSET with no failure reason.
+  t.mock.method(sessions.credentials.github, "originalRequester", async () => ({ ...run, id: "first", initiatorUserId: "original" }))
+  const handoff = await app.inject({
+    method: "POST", url: pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 2, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: { ...prInput, baseBranch: "main", asOriginalRequester: true } } },
+  })
+  assert.equal(handoff.statusCode, 200)
+  assert.equal(handoff.json().result.isError, true)
+  const handoffSpan = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request" && s.attributes["moyai.pull_request.failure_reason"] === "credential_handoff_required")
+  assert.ok(handoffSpan, "must record credential_handoff_required on span")
+  assert.equal(handoffSpan.status.code, SpanStatusCode.ERROR)
+
+  // 3. Pre-MCP auth/grant rejections record safe failure reason on the active span.
+  const tracer = trace.getTracer("test")
+  await tracer.startActiveSpan("http.delegation.invalid_grant", async parentSpan => {
+    const res = await app.inject({
+      method: "POST", url: pathname,
+      headers: { authorization: "Bearer bad-token", accept: "application/json, text/event-stream" },
+      payload: { id: 3, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+    })
+    assert.equal(res.statusCode, 401)
+    parentSpan.end()
+  })
+  const invalidGrantSpan = exporter.getFinishedSpans().find(s => s.name === "http.delegation.invalid_grant")
+  assert.equal(invalidGrantSpan?.attributes["moyai.delegation.failure_reason"], "invalid_grant")
+  assert.equal(invalidGrantSpan?.attributes["moyai.delegation.tool"], "open_pull_request")
+
+  await store.updateRun(run.id, { status: "completed" })
+  await tracer.startActiveSpan("http.delegation.inactive_grant", async parentSpan => {
+    const res = await app.inject({
+      method: "POST", url: pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 4, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+    })
+    assert.equal(res.statusCode, 403)
+    parentSpan.end()
+  })
+  const inactiveGrantSpan = exporter.getFinishedSpans().find(s => s.name === "http.delegation.inactive_grant")
+  assert.equal(inactiveGrantSpan?.attributes["moyai.delegation.failure_reason"], "inactive_grant")
+  assert.equal(inactiveGrantSpan?.attributes["moyai.delegation.tool"], "open_pull_request")
 })
 
 it("records a filtered exception for an unexpected MCP pull request failure", async t => {
@@ -299,6 +478,7 @@ it("records a filtered exception for an unexpected MCP pull request failure", as
     return getSession(id)
   })
   const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
     runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
     sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
   })
@@ -448,4 +628,112 @@ it("does not PATCH via the duplicate-422 recovery path without explicit update_d
   assert.equal(pushBodies.length, 1, "must push exactly once")
   assert.ok(githubCalls.includes("pr-create"), "POST must have been attempted")
   assert.equal(patchBodies.length, 0, "must not PATCH without explicit opt-in")
+})
+
+it("rebases and retries with a fresh relay capability when a push fails with non_fast_forward", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+
+  const rebasedCommit = "c".repeat(40)
+  const { config, sessions, run, store, pushBodies, rebaseBodies, githubCalls, runnerServer } = await setup({
+    pushError: { error: "The remote branch has newer commits.", reason: "non_fast_forward" },
+    rebaseResult: { body: { ok: true, commit: rebasedCommit } },
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+  })
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.json().result.content[0].text, "https://github.com/Example/project/pull/42")
+  assert.equal(rebaseBodies.length, 1)
+  assert.equal(pushBodies.length, 2)
+  const firstPush = pushBodies[0] as { commit: string; relay: { capability: string } }
+  const secondPush = pushBodies[1] as { commit: string; relay: { capability: string } }
+  assert.equal(firstPush.commit, prInput.commit)
+  assert.equal(secondPush.commit, rebasedCommit)
+  assert.notEqual(secondPush.relay.capability, firstPush.relay.capability)
+  assert.ok(githubCalls.includes("pr-create"))
+  const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
+  assert.equal(span?.attributes["moyai.pull_request.rebased"], true)
+  assert.equal(span?.attributes["moyai.pull_request.push_reason"], undefined)
+})
+
+it("surfaces rebase_conflict without retrying push when automatic rebase hits conflicts", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+
+  const { config, sessions, run, store, pushBodies, rebaseBodies, githubCalls, runnerServer } = await setup({
+    pushError: { error: "The remote branch has newer commits.", reason: "non_fast_forward" },
+    rebaseResult: { status: 409, body: { error: "Automatic rebase hit conflicts.", reason: "rebase_conflict" } },
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+  })
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.json().result.isError, true)
+  assert.match(response.json().result.content[0].text, /rebase_conflict/)
+  assert.equal(pushBodies.length, 1)
+  assert.equal(rebaseBodies.length, 1)
+  assert.ok(!githubCalls.includes("pr-create"))
+  const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
+  assert.equal(span?.attributes["moyai.pull_request.push_reason"], "rebase_conflict")
+})
+
+it("caps non_fast_forward rebase retries and also rebases browser PR pushes", async t => {
+  const rebasedCommit = "d".repeat(40)
+  const capped = await setup({
+    pushError: { error: "The remote branch has newer commits.", reason: "non_fast_forward", attempts: 10 },
+    rebaseResult: { body: { ok: true, commit: rebasedCommit } },
+  })
+  t.after(() => capped.runnerServer.close())
+  await assert.rejects(capped.sessions.openPullRequestFromRun(capped.run, prInput), /non_fast_forward/)
+  assert.equal(capped.rebaseBodies.length, 2)
+  assert.equal(capped.pushBodies.length, 3)
+
+  const browser = await setup({
+    pushError: { error: "The remote branch has newer commits.", reason: "non_fast_forward" },
+    rebaseResult: { body: { ok: true, commit: rebasedCommit } },
+  })
+  t.after(() => browser.runnerServer.close())
+  const result = await browser.sessions.openPullRequest(browser.session, prInput)
+  assert.equal(result.url, "https://github.com/Example/project/pull/42")
+  assert.equal(browser.rebaseBodies.length, 1)
+  assert.equal(browser.pushBodies.length, 2)
+
+  // Approved handoffs must never rebase or alter the approved commit SHA.
+  const handoff = await setup({
+    pushError: { error: "The remote branch has newer commits.", reason: "non_fast_forward" },
+    rebaseResult: { body: { ok: true, commit: rebasedCommit } },
+  })
+  t.after(() => handoff.runnerServer.close())
+  t.mock.method(handoff.sessions.credentials.github, "consumePullRequest", async () => prInput)
+  await assert.rejects(
+    handoff.sessions.openPullRequestFromRun(handoff.run, { ...prInput, handoffId: "f".repeat(64) }),
+    /non_fast_forward/,
+  )
+  assert.equal(handoff.rebaseBodies.length, 0)
+  assert.equal(handoff.pushBodies.length, 1)
 })

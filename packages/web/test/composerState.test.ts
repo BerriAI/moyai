@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { acceptsSubmission, activeOrQueuedRunId, composerBlocked, composerControls, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalStands, submissionRefusalVisible } from "../src/components/composerState"
+import { acceptsSubmission, activeOrQueuedRunId, composerBlocked, composerControls, matchSlashCommands, queueRefusalHint, reconcileQueueRefusal, submissionRefusal, submissionRefusalStands, submissionRefusalVisible } from "../src/components/composerState"
 
 const idle = { running: false, busy: false, submitting: false, checkpointing: false, queuesFollowUps: true }
 const noQueue = { ...idle, queuesFollowUps: false }
@@ -203,4 +203,11 @@ test("blocked reflects in-flight work but never the running turn", () => {
   assert.equal(composerBlocked({ ...idle, busy: true }), true)
   assert.equal(composerBlocked({ ...idle, submitting: true }), true)
   assert.equal(composerBlocked({ ...idle, checkpointing: true }), true)
+})
+
+test("slash commands complete by prefix, case-insensitively, as plain text the user keeps typing after", () => {
+  assert.deepEqual(matchSlashCommands("").map(c => c.name), ["goal"])
+  assert.equal(matchSlashCommands("GO")[0]?.insert, "/goal ")
+  assert.deepEqual(matchSlashCommands("goals"), [])
+  assert.deepEqual(matchSlashCommands("oal"), [])
 })

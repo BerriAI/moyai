@@ -69,6 +69,9 @@ spec:
         {{- merge $labels .Values.podLabels | toYaml | nindent 8 }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.rollout.terminationGracePeriodSeconds }}
+      {{- with include "moyai.imagePullSecrets" .Values.imagePullSecrets }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -126,6 +129,10 @@ spec:
           ports:
             - name: http
               containerPort: 8787
+            {{- with .Values.previews.domain }}
+            - name: previews
+              containerPort: 8789
+            {{- end }}
           env:
             - name: NODE_ENV
               value: "production"
@@ -139,6 +146,10 @@ spec:
               {{- end }}
             - name: MOYAI_INTERNAL_URL
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+            {{- with .Values.previews.domain }}
+            - name: MOYAI_PREVIEW_DOMAIN
+              value: {{ . | quote }}
+            {{- end }}
             {{- with (.Values.a2a | default dict).advertisedBaseUrl }}
             - name: MOYAI_A2A_ADVERTISED_BASE_URL
               value: {{ . | quote }}

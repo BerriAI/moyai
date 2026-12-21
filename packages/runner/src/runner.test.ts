@@ -9,7 +9,7 @@ import { delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import {
   CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
-  DEFAULT_HARNESSES, RUNNER_SANDBOX_ID_HEADER, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
+  DEFAULT_HARNESSES, RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
   RunnerTurnRequestSchema, type RunnerStreamEvent,
 } from "@moyai/shared"
 import { AcpBridge, gatewayMcpServers, turnMcpServers } from "./acp-bridge.js"
@@ -22,6 +22,22 @@ const bundleAndExtract = (source: string, target: string, extraPaths: string[] =
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
 describe("@moyai/runner", () => {
+  it("identifies each runner boot and fences a checkpoint using a previous runner's scope", async t => {
+    const first = createRunnerApp()
+    const second = createRunnerApp()
+    t.after(async () => { await first.close(); await second.close() })
+    const { bootId, turnAdmissionScope } = (await first.inject("/activity")).json()
+    assert.match(bootId, /^[\da-f-]{36}$/i)
+    assert.equal((await first.inject("/health")).json().activity.bootId, bootId)
+    assert.notEqual((await second.inject("/activity")).json().bootId, bootId)
+    const response = await second.inject({
+      method: "POST", url: "/checkpoint", headers: { [RUNNER_TURN_SCOPE_HEADER]: turnAdmissionScope },
+      payload: { sessionId: "session", writerEpoch: 1, uploadUrl: "http://127.0.0.1:1/checkpoint" },
+    })
+    assert.equal(response.statusCode, 409)
+    assert.equal(response.json().code, "STALE_WRITER")
+  })
+
   it("rejects workspace requests addressed to a different OpenSandbox before handling them", async t => {
     const sandboxId = randomUUID()
     const previous = { sandboxId: process.env.OPENSANDBOX_ID, fence: process.env.MOYAI_RUNNER_REQUIRE_SANDBOX_ID }
@@ -866,6 +882,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": "run", "x-moyai-harness-id": "claude-code" },
     }
     const first = await app.inject({ method: "POST", url: "/turns", payload })
+    assert.equal(first.headers[RUNNER_BOOT_ID_HEADER], (await app.inject("/activity")).json().bootId)
     assert.equal(first.json().type, "error")
     assert.match(first.json().message, /\[REDACTED\]/)
     assert.ok(!first.body.includes(payload.gatewayMcpToken))
@@ -1301,7 +1318,7 @@ setInterval(() => {}, 1000)
       { role: "assistant", content: "earlier answer" },
       { role: "user", content: "current request" },
     ])
-    assert.deepEqual(events.at(-1), { type: "complete", text: "ok" })
+    assert.deepEqual(events.at(-1), { type: "complete", text: "ok", blankFinal: false })
   })
 
   it("serves health and activity endpoints", async t => {

@@ -10,6 +10,8 @@ const statusConcurrency = 4
 
 /** RFC 7636 section 4.2 requires an S256 challenge over the ASCII verifier. */
 export const pkceChallenge = (verifier: string) => createHash("sha256").update(verifier, "ascii").digest("base64url")
+export const connectorStartPath = (id: string) => `/api/integrations/connectors/${encodeURIComponent(id)}/oauth/start`
+
 const pendingKey = (userId: string, serverId: string) => `connector-oauth:pending:${userId}:${serverId}`
 
 export class ConnectorOAuthError extends Error {
@@ -66,7 +68,7 @@ export class ConnectorOAuth {
   }
 
   startPath(serverId: string): string {
-    return `/api/integrations/connectors/${encodeURIComponent(serverId)}/oauth/start`
+    return connectorStartPath(serverId)
   }
 
   connectUrl(serverId: string): string {

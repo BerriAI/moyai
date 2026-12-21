@@ -10,6 +10,7 @@ import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { AutomationScheduler } from "./automations.js"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
+import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 
 function fixture() {
   return createServer({
@@ -580,6 +581,84 @@ describe("bot customization and delegation", () => {
     assert.match(prompts[2], /Review release notes weekly\. Lead with breaking changes\./)
     // Another user's chat on a chat-only bot gets no delegation server at all.
     assert.equal(listings.length, 1)
+  })
+
+  it("switches a bot chat's agent and model without changing the bot or losing its conversation", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const post = (url: string, payload?: object) => app.inject({ method: "POST", url, payload })
+    const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "codex", modelId: "test/default" })).json()
+    const chatPath = `/api/bots/${bot.id}/chat`
+    const { session } = (await post(chatPath)).json()
+    const path = `/api/sessions/${session.id}`
+    const modelOnly = await post(`${path}/switch-harness`, { harnessId: "codex", modelId: "test/override" })
+    assert.equal(modelOnly.statusCode, 200, modelOnly.body)
+    for (const harnessId of ["claude-code", "codex"]) {
+      const switched = await post(`${path}/switch-harness`, { harnessId, fallbackModelId: "test/fallback" })
+      assert.equal(switched.statusCode, 200, switched.body)
+      assert.equal(switched.json().session.modelId, "test/override")
+      assert.equal((await store.getSession(session.id))?.botChatModelOverride, true)
+    }
+    const turn = await post(`${path}/messages`, { content: "Use my choice for this bot chat" })
+    assert.equal(turn.statusCode, 202, turn.body)
+    assert.deepEqual([turn.json().run.harnessId, turn.json().run.modelId], ["codex", "test/override"])
+
+    const nextBot = (await post("/api/bots", { name: "Editor", harnessId: "codex", modelId: "test/default" })).json().bot
+    const nextChat = `/api/bots/${nextBot.id}/chat`
+    const { session: next } = (await post(nextChat)).json()
+    await store.appendEvent(next.id, null, "status", { message: "Existing transcript" })
+    const nextPath = `/api/sessions/${next.id}`
+    const agentOnly = await post(`${nextPath}/switch-harness`, { harnessId: "claude-code", fallbackModelId: "test/claude" })
+    assert.equal(agentOnly.statusCode, 200, agentOnly.body)
+    assert.equal(agentOnly.json().session.modelId, "test/claude")
+    assert.equal((await store.getSession(next.id))?.botChatModelOverride, false)
+    const returned = await post(`${nextPath}/switch-harness`, { harnessId: "codex", fallbackModelId: "test/codex" })
+    assert.equal(returned.statusCode, 200, returned.body)
+    assert.equal(returned.json().session.modelId, "test/default")
+    assert.equal((await store.getSession(next.id))?.botChatModelOverride, false)
+    const switched = await post(`${nextPath}/switch-harness`, { harnessId: "claude-code", modelId: "test/new" })
+    assert.equal(switched.statusCode, 200, switched.body)
+    const reopened = (await post(nextChat)).json().session
+    assert.deepEqual([reopened.id, reopened.botId, reopened.isBotChat, reopened.harnessId, reopened.modelId],
+      [next.id, nextBot.id, true, "claude-code", "test/new"])
+    assert.equal((await store.listEvents(next.id))[0].payload.message, "Existing transcript")
+    const nextTurn = await post(`${nextPath}/messages`, { content: "Continue the same conversation" })
+    assert.equal(nextTurn.statusCode, 202, nextTurn.body)
+    assert.deepEqual([nextTurn.json().run.harnessId, nextTurn.json().run.modelId], ["claude-code", "test/new"])
+    assert.equal((await store.getBot(nextBot.id))!.modelId, "test/default")
+    await new Promise(resolve => setImmediate(resolve))
+    await app.inject({ method: "PATCH", url: `/api/bots/${nextBot.id}`, payload: { enabled: false } })
+    assert.equal((await post(`${nextPath}/switch-harness`, { harnessId: "codex" })).statusCode, 409)
+  })
+
+  it("reopens a restricted bot chat but does not create or run new work on its harness", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const post = (url: string, payload?: object) => app.inject({ method: "POST", url, payload })
+    const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "codex" })).json()
+    const { bot: newBot } = (await post("/api/bots", { name: "Writer", harnessId: "codex" })).json()
+    const chatPath = `/api/bots/${bot.id}/chat`
+    const first = await post(chatPath)
+    assert.equal(first.statusCode, 200, first.body)
+    const { id } = first.json().session
+    await store.putSetting(DISABLED_HARNESSES_KEY, {
+      disabledHarnessIds: [],
+      roleRules: [{ teamId: "team-default", role: "admin", disabledHarnessIds: ["codex"] }],
+    })
+    assert.equal((await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { name: "New name" } })).statusCode, 200)
+    const reopened = await post(chatPath)
+    assert.equal(reopened.statusCode, 200, reopened.body)
+    assert.deepEqual([reopened.json().session.id, reopened.json().session.title], [id, "New name"])
+    for (const response of [
+      await post(`/api/sessions/${id}/messages`, { content: "Continue" }),
+      await post(`/api/bots/${newBot.id}/chat`),
+      await post(`/api/bots/${newBot.id}/delegate`, { prompt: "Review a PR" }),
+    ]) {
+      assert.equal(response.statusCode, 400, response.body)
+      assert.match(response.json().error, /disabled for your role on this team/)
+    }
+    assert.deepEqual((await store.listSessions()).map(session => session.id), [id])
+    assert.deepEqual(await store.listRuns(id), [])
   })
 
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {

@@ -3,7 +3,7 @@ import { once } from "node:events"
 import { createServer as createHttpServer } from "node:http"
 import { Readable } from "node:stream"
 import { after, before, describe, it } from "node:test"
-import { trace } from "@opentelemetry/api"
+import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
 import { AcpRelay } from "../../../runner/src/acp-relay.js"
@@ -14,6 +14,7 @@ import { Accounts } from "../auth/accounts.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewayLogin } from "../gateway/login.js"
+import { GatewaySettings } from "../gateway/settings.js"
 import type { Store } from "../db/store.js"
 import { observeAnthropicSse } from "./sse-timing.js"
 
@@ -41,6 +42,67 @@ const token = {
 
 const delegated = (login: GatewayLogin, store: Store) =>
   new AccountLogin(config, store, { startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login })
+
+for (const serviceAccount of [true, false]) {
+  it(`stops retrying a rejected configured MCP credential (${serviceAccount ? "service account" : "password fallback"})`, async t => {
+    const options = { ...config, authMode: "accounts" as const, gatewayLoginRegistration: undefined,
+      litellmApiUrl: serviceAccount ? undefined : issuer, litellmSeedBase: issuer }
+    const store = new MemoryStore()
+    const server = await createServer({ config: options, store })
+    t.after(() => server.close())
+    const settings = new GatewaySettings(options, store)
+    const login = new AccountLogin(options, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+    const gateway = new LiteLLMGateway(options, login, settings)
+    const user = await new Accounts(options, store).setup({
+      name: "MCP Tester", email: "tester@example.test", password: "<TEST_PASSWORD>",
+    })
+    const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+    const sandboxId = "credential-sandbox"
+    await store.updateSession(session.id, { sandboxId })
+    const run = await store.createRun({
+      id: "credential-run", sessionId: session.id, operationKey: "credential", status: "running", prompt: "use a tool",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+    assert.ok(access.gatewayMcpToken)
+    const fetchActual = globalThis.fetch
+    let calls = 0
+    t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (String(input) !== issuer + "/mcp") return fetchActual(input, init)
+      assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${options.litellmApiKey}`)
+      if (++calls === 1) return Response.json({ detail: "Unauthorized" }, {
+        status: 401, headers: { "www-authenticate": "Bearer" },
+      })
+      const message = "Authentication Error - Expired Key. Key Expiry time 2025-01-01 and current time 2025-01-02"
+      return Response.json(serviceAccount ? { detail: message } : { error: { type: "expired_key", message } }, { status: 401 })
+    })
+    const serverUrl = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const relay = new AcpRelay()
+    t.after(() => relay.close())
+    const relaySession = relay.open(await relay.listen())
+    const servers = [{ type: "http" as const, name: "litellm", url: serverUrl + "/api/internal/gateway/mcp",
+      headers: [{ name: "x-api-key", value: access.gatewayMcpToken }] }]
+    const [local] = relaySession.localMcp(servers)
+    assert.ok("url" in local)
+    const signal = AbortSignal.timeout(3000)
+    relaySession.begin(undefined, servers, {}, signal)
+    const call = (id: number) => fetch(local.url, { method: "POST", signal, headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "example" } }) })
+    const connector = await call(1)
+    assert.equal(connector.status, 401)
+    assert.deepEqual(await connector.json(), { error: "LiteLLM could not complete this MCP request." })
+    for (const id of [2, 3]) {
+      const response = await call(id)
+      assert.equal(response.status, 200)
+      assert.deepEqual(await response.json(), { jsonrpc: "2.0", id, result: { isError: true, content: [{
+        type: "text", text: "LiteLLM rejected the configured MCP credential. Ask an administrator to update it before retrying.",
+      }] } })
+    }
+    assert.equal(calls, 2)
+  })
+}
 
 it("denies inline MCP for all service turns and applies the service model policy", async t => {
   const { app, store, orchestrator, close } = await createServer({ config })
@@ -313,7 +375,7 @@ it("streams native Gemini only for the active Antigravity run and forces the run
   assert.deepEqual(calls, [`${issuer}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`])
 })
 
-describe("gateway-relay SSE stream timing", () => {
+describe("gateway-relay tracing", () => {
   let exporter: InMemorySpanExporter
   let provider: NodeTracerProvider
 
@@ -326,6 +388,71 @@ describe("gateway-relay SSE stream timing", () => {
   after(async () => {
     await provider.shutdown()
     trace.disable()
+  })
+
+  it("records only the forwarded effort enum and its source on model spans", async t => {
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const { app, store } = server
+    const login = new GatewayLogin(config, store)
+    const gateway = new LiteLLMGateway(config, delegated(login, store))
+    let modelId: string
+    let forwarded: Record<string, unknown> = {}
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) {
+        return Response.json({ data: [{ model_name: modelId, model_info: {
+          mode: "chat", supports_reasoning: true, supports_adaptive_thinking: true,
+        } }] })
+      }
+      assert.ok(url.startsWith(`${issuer}/v1/`))
+      forwarded = JSON.parse(String(init?.body))
+      return Response.json({})
+    })
+    const { url, flow } = await login.begin()
+    const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+    const user = await login.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    modelId = session.modelId
+    const sandboxId = "effort-sandbox"
+    await store.updateSession(session.id, { sandboxId })
+    const run = await store.createRun({
+      id: "effort-run", sessionId: session.id, operationKey: "effort-op", status: "running", prompt: "s",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "effort-trace")
+    const invalidEffort = "not-an-effort"
+    const cases = [
+      { path: "messages", input: {}, output: { output_config: { effort: "medium" } }, effort: "medium", source: "policy_default" },
+      { path: "messages", input: { thinking: { type: "adaptive" }, output_config: {} },
+        output: { output_config: { effort: "medium" } }, effort: "medium", source: "policy_default" },
+      { path: "messages", input: { output_config: { effort: "medium" } },
+        output: { output_config: { effort: "medium" } }, effort: "medium", source: "request" },
+      { path: "messages", input: { thinking: { type: "disabled" } },
+        output: { output_config: undefined }, effort: "none", source: "none" },
+      { path: "messages", input: { output_config: { effort: invalidEffort } },
+        output: { output_config: { effort: invalidEffort } }, effort: "none", source: "none" },
+      { path: "responses", input: {}, output: { reasoning: { effort: "medium" } }, effort: "medium", source: "policy_default" },
+      { path: "chat/completions", input: { reasoning_effort: "none" },
+        output: { reasoning_effort: "none" }, effort: "none", source: "request" },
+    ]
+    for (const { path, input, output, effort, source } of cases) {
+      exporter.reset()
+      const res = await app.inject({
+        method: "POST", url: `/api/internal/gateway/v1/${path}`,
+        headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+        payload: input,
+      })
+      assert.equal(res.statusCode, 200)
+      for (const [field, value] of Object.entries(output)) assert.deepEqual(forwarded[field], value)
+      const span = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.model_request")
+      assert.ok(span)
+      assert.equal(span.attributes["moyai.gateway.thinking_effort"], effort)
+      assert.equal(span.attributes["moyai.gateway.thinking_effort_source"], source)
+      assert.ok(!JSON.stringify(span.attributes).includes(invalidEffort))
+    }
   })
 
   it("relays model requests while a tool approval is pending but refuses a finished run", async t => {
@@ -451,6 +578,14 @@ describe("gateway-relay SSE stream timing", () => {
 
     const firstEvent = relaySpan.events.find(e => e.name === "sse.first_event")
     assert.equal(firstEvent?.attributes?.["sse.event.kind"], "message_start")
+    const firstToken = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+    assert.ok(firstToken)
+    assert.equal(firstToken.parentSpanId, relaySpan.spanContext().spanId)
+    assert.deepEqual(firstToken.attributes, {
+      "moyai.session_id": session.id, "moyai.run_id": run.id, "moyai.harness_id": run.harnessId,
+      "gen_ai.request.model": session.modelId, "url.path": "/v1/messages", "moyai.first_token.kind": "thinking",
+    })
+    assert.deepEqual(firstToken.endTime, relaySpan.events.find(event => event.name === "sse.first_content")?.time)
 
     // No SSE body content, model names, thought text, or auth values must appear in span attributes or events.
     const spanJson = JSON.stringify({ attributes: relaySpan.attributes, events: relaySpan.events })
@@ -503,6 +638,8 @@ describe("gateway-relay SSE stream timing", () => {
     assert.deepEqual(eventNames, ["sse.first_bytes", "sse.first_event", "sse.first_content", "sse.first_text_delta"])
     const firstEvent = relaySpan.events.find(e => e.name === "sse.first_event")
     assert.equal(firstEvent?.attributes?.["sse.event.kind"], "text")
+    assert.equal(exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+      ?.attributes["moyai.first_token.kind"], "text")
   })
 
   it("does not record SSE events for non-event-stream responses and passes bytes unchanged", async (t) => {
@@ -513,9 +650,10 @@ describe("gateway-relay SSE stream timing", () => {
     const gateway = new LiteLLMGateway(config, delegated(login, store))
 
     const jsonBody = '{"type":"message","content":[{"type":"text","text":"hi"}]}'
+    let upstreamResponse = () => new Response(jsonBody, { headers: { "content-type": "application/json" } })
     t.mock.method(globalThis, "fetch", async (url: string) => {
       if (url === `${issuer}/token`) return Response.json(token)
-      return new Response(jsonBody, { headers: { "content-type": "application/json" } })
+      return upstreamResponse()
     })
 
     const { url, flow } = await login.begin()
@@ -545,6 +683,25 @@ describe("gateway-relay SSE stream timing", () => {
     assert.ok(relaySpan)
     const sseEvents = relaySpan.events.filter(e => e.name.startsWith("sse."))
     assert.equal(sseEvents.length, 0, "no SSE events expected for application/json response")
+    assert.equal(exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+      ?.attributes["moyai.first_token.kind"], "chunk")
+
+    for (const [status, body, result] of [
+      [200, 'event: message_start\ndata: {}\n\n', SpanStatusCode.OK],
+      [503, '{"error":{"message":"unavailable"}}', SpanStatusCode.ERROR],
+    ] as const) {
+      upstreamResponse = () => new Response(body, { status, headers: { "content-type": "text/event-stream" } })
+      exporter.reset()
+      const response = await app.inject({
+        method: "POST", url: "/api/internal/gateway/v1/messages",
+        headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+        payload: { messages: [{ role: "user", content: "hi" }] },
+      })
+      assert.equal(response.statusCode, status)
+      const firstToken = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+      assert.equal(firstToken?.status.code, result)
+      assert.equal(firstToken?.attributes["moyai.first_token.kind"], undefined)
+    }
   })
 
   it("does not add SSE events for non-/v1/messages paths even with event-stream content", async (t) => {
@@ -588,6 +745,8 @@ describe("gateway-relay SSE stream timing", () => {
     assert.ok(relaySpan)
     const sseEvents = relaySpan.events.filter(e => e.name.startsWith("sse."))
     assert.equal(sseEvents.length, 0, "SSE timing only activates for /v1/messages")
+    assert.equal(exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
+      ?.attributes["moyai.first_token.kind"], "chunk")
   })
 
   it("skips malformed and oversized frames and recognizes text, tool and thought deltas after comments", async (t) => {
