@@ -1,6 +1,7 @@
 import { wakePrefix } from "../runtime/tasks.js"
 import assert from "node:assert/strict"
 import { createHmac, randomBytes } from "node:crypto"
+import { EventEmitter, once } from "node:events"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
 import type { RunnerTurnRequest } from "@moyai/shared"
@@ -850,41 +851,49 @@ describe("bot child sessions", () => {
       name: "What If", systemPrompt: "Gather customer intel.", harnessId: "codex", maxChildSessions: 3,
     } })).json().bot
     const thread = await orchestrator.createSession({ userId, botId: bot.id })
-    const turns: RunnerTurnRequest[] = []
+    const runner = new EventEmitter()
     const pending = new Map<string, () => void>()
     t.after(() => { for (const finish of pending.values()) finish() })
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
-      turns.push(turn)
-      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      await new Promise<void>(resolve => {
+        pending.set(turn.runId, resolve)
+        runner.emit("turn", turn)
+      })
       return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
     })
-    const wait = async (condition: () => boolean | Promise<boolean>) => {
-      for (let i = 0; i < 250; i++) {
-        if (await condition()) return
-        await new Promise(resolve => setTimeout(resolve, 5))
-      }
-      assert.fail("Expected bot turn did not arrive")
+    const nextTurn = async (): Promise<RunnerTurnRequest> => {
+      const [turn] = await once(runner, "turn", { signal: t.signal })
+      return turn
     }
     const start = async (key: string, interactive: boolean) => (await orchestrator.startTurn({
       userId, sessionId: thread.id, followup: true, interactive, operationKey: wakePrefix + key, prompt: "Scheduled drop",
       ...(interactive && { initiator: { source: "slack" as const, userId } }),
     })).run
     // The owner's own timer: the wake and its worker both act for the owner.
+    const firstTurn = nextTurn()
     const wake = await start("owner:1", true)
-    await wait(() => pending.has(wake.id))
+    assert.equal((await firstTurn).runId, wake.id)
     const invoke = (runId: string) => toolCaller(app, config, store)(runId, undefined, "create_session",
       { prompt: "Collect Linear issues", operationKey: "worker-" + runId })
+    const workerTurn = nextTurn()
     assert.ok(!(await invoke(wake.id)).result?.isError)
-    await wait(() => turns.length === 2)
-    assert.equal((await store.getRun(turns[1].runId))?.initiatorUserId, userId)
+    assert.equal((await store.getRun((await workerTurn).runId))?.initiatorUserId, userId)
     assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
-    pending.get(wake.id)?.()
-    await wait(async () => !!(await store.getRun(wake.id))?.finishedAt)
+    const wakeFinished = new Promise<void>((resolve, reject) => {
+      t.after(orchestrator.watchEvents(thread.id, 0, event => {
+        if (event.runId !== wake.id) return
+        if (event.kind === "assistant_message") resolve()
+        else if (event.kind === "error") reject(new Error(String(event.payload.message)))
+      }, reject))
+    })
+    pending.get(wake.id)!()
+    await wakeFinished
     // An automatic wake without the owner's grant still hands workers nothing.
+    const nextWake = nextTurn()
     const automatic = await start("automatic:1", false)
-    await wait(() => pending.has(automatic.id))
+    assert.equal((await nextWake).runId, automatic.id)
     // It has no principal, so orchestration refuses it outright.
     const refused = await invoke(automatic.id)
     assert.equal(refused.result, undefined)
