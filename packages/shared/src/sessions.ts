@@ -99,6 +99,9 @@ export const SessionSchema = z.object({
   // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint
   // published before this was recorded, or one inherited from another harness.
   checkpointNativeSessionId: z.string().nullable().optional(),
+  // Set while status is "checkpointing": when that checkpoint attempt began. Events refresh
+  // updatedAt and lastActiveAt, so abandonment detection needs its own clock.
+  checkpointingAt: z.string().nullable().optional(),
   latestEventSeq: z.number().int().min(0).default(0),
   // Included only in the owner's session list, including live snapshots.
   lastUserMessage: z.object({ at: z.string(), text: z.string() }).optional(),

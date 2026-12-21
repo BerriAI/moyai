@@ -132,7 +132,8 @@ export interface SessionTextMatch {
   match: string | null
 }
 
-type PreviewOptions = { userAuthored?: boolean }
+/** `activity: false` records a synthetic maintenance event without counting it as session activity. */
+type PreviewOptions = { userAuthored?: boolean; activity?: boolean }
 type SidebarMessage = NonNullable<Session["lastUserMessage"]> & { slackTs?: string }
 
 // Project only the authored event text. Run prompts can include private thread context.
@@ -1130,6 +1131,7 @@ export class PostgresStore implements Store {
   private async insertSession(s: Session): Promise<Session> {
     const insert = this.db.insert(sessionsTable).values({
       ...s,
+      checkpointingAt: s.checkpointingAt ? new Date(s.checkpointingAt) : null,
       lastActiveAt: new Date(s.lastActiveAt),
       createdAt: new Date(s.createdAt),
       updatedAt: new Date(s.updatedAt),
@@ -1281,6 +1283,9 @@ export class PostgresStore implements Store {
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
+    if (patch.checkpointingAt !== undefined) {
+      values.checkpointingAt = patch.checkpointingAt ? new Date(patch.checkpointingAt) : null
+    }
     if (patch.createdAt) delete values.createdAt
     const update = async (db: typeof this.db) => {
       const [row] = await db.update(sessionsTable).set(values).where(eq(sessionsTable.id, id)).returning()
@@ -1457,7 +1462,8 @@ export class PostgresStore implements Store {
     const message = sidebarMessage(kind, payload, options)
     const preview = message
       ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now())` : sql``
-    const activity = kind === "sandbox_checkpoint_failed" ? sql`` : sql`last_active_at = now(),`
+    const activity = kind === "sandbox_checkpoint_failed" || options?.activity === false
+      ? sql`` : sql`last_active_at = now(),`
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
@@ -2648,7 +2654,7 @@ export class MemoryStore implements Store {
     if (!session) throw new Error(`Session ${sessionId} not found`)
     session.latestEventSeq += 1
     const now = new Date().toISOString()
-    if (kind !== "sandbox_checkpoint_failed") session.lastActiveAt = now
+    if (kind !== "sandbox_checkpoint_failed" && options?.activity !== false) session.lastActiveAt = now
     session.updatedAt = now
     const evt: SessionEvent = {
       id: `evt-${randomUUID()}`,
@@ -3149,6 +3155,7 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
     ...r,
     runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
     status: r.status as Session["status"],
+    checkpointingAt: r.checkpointingAt ? toIso(r.checkpointingAt) : null,
     lastActiveAt: toIso(r.lastActiveAt),
     createdAt: toIso(r.createdAt),
     updatedAt: toIso(r.updatedAt),

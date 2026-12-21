@@ -879,7 +879,7 @@ test("the idle reaper releases a checkpoint abandoned by a dead server so the se
   const first = await f.turn("Before the crash")
   assert.equal(first.status, "completed", first.error ?? undefined)
   // The server flipped the session to "checkpointing" and then died before the runner answered.
-  await f.store.updateSession(f.session.id, { status: "checkpointing" })
+  await f.store.updateSession(f.session.id, { status: "checkpointing", checkpointingAt: new Date().toISOString() })
 
   // A checkpoint still inside its runner deadline belongs to a live request and is left alone.
   await f.sessions.reapIdleSessions()
@@ -897,4 +897,29 @@ test("the idle reaper releases a checkpoint abandoned by a dead server so the se
   assert.ok(events.some(evt => evt.kind === "status" && evt.payload.code === "checkpoint_abandoned"))
   const resumed = await f.turn("After the crash")
   assert.equal(resumed.status, "completed", resumed.error ?? undefined)
+})
+
+test("events appended while a checkpoint is stuck do not postpone or restart its recovery", async t => {
+  const f = await incidentFixture(t)
+  f.pods.set("http://pod-1.test", f.healthy("sandbox-1"))
+  const first = await f.turn("Before the crash")
+  assert.equal(first.status, "completed", first.error ?? undefined)
+  await f.store.updateSession(f.session.id, {
+    status: "checkpointing",
+    checkpointingAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+  })
+  // Durable turns and child task results keep landing while the session is stuck; each
+  // refreshes updatedAt and lastActiveAt.
+  await f.store.appendEvent(f.session.id, null, "user_message", { text: "Queued while stuck" })
+  const stuck = await f.store.getSession(f.session.id)
+
+  await f.sessions.reapIdleSessions()
+
+  const session = await f.store.getSession(f.session.id)
+  assert.equal(session?.status, "idle")
+  assert.equal(session?.checkpointingAt, null)
+  const events = await f.store.listEvents(f.session.id, 0)
+  assert.ok(events.some(evt => evt.kind === "status" && evt.payload.code === "checkpoint_abandoned"))
+  assert.equal(session?.lastActiveAt, stuck?.lastActiveAt,
+    "the synthetic recovery notice is not activity, so the reaper can retry the checkpoint promptly")
 })

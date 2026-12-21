@@ -817,8 +817,9 @@ export class SessionOrchestrator {
     runId: string | null,
     kind: SessionEventKind,
     payload: Record<string, unknown>,
+    options?: { activity?: boolean },
   ): Promise<SessionEvent> {
-    const evt = await this.store.appendEvent(sessionId, runId, kind, payload)
+    const evt = await this.store.appendEvent(sessionId, runId, kind, payload, options)
     this.bus.emit(`session:${sessionId}`, evt)
     return evt
   }
@@ -1294,7 +1295,8 @@ export class SessionOrchestrator {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
       // The abandonment clock covers both lease renewal and the storage-derived runner deadline.
-      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)) {
+      if (session.status === "checkpointing" &&
+          Date.now() - Date.parse(session.checkpointingAt ?? session.updatedAt) < checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)) {
         throw new Error("Checkpoint in progress")
       }
       const state = await tx.claimTurn(run.id, workerId, this.gateway.login ? Date.now() + RUN_CREDENTIAL_TTL_MS : undefined)
@@ -3151,7 +3153,7 @@ export class SessionOrchestrator {
         if ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId)) {
           throw new SessionHasUnfinishedRun()
         }
-        await tx.updateSession(sessionId, { status: "checkpointing" })
+        await tx.updateSession(sessionId, { status: "checkpointing", checkpointingAt: new Date().toISOString() })
         return current.status
       })
       let followup: QueuedFollowup | undefined
@@ -3326,6 +3328,7 @@ export class SessionOrchestrator {
       // The archive holds this harness's native state as of now; record which session that is
       // in the same write that publishes the key.
       const updated = await store.updateSession(session.id, {
+        checkpointingAt: null,
         ...patch,
         ...(patch.latestCheckpointKey && patch.checkpointNativeSessionId === undefined ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
       }, this.storage.requiresArchive)
@@ -3733,21 +3736,24 @@ export class SessionOrchestrator {
    */
   private async recoverAbandonedCheckpoint(s: Session, now: number): Promise<void> {
     const abandonedAfterMs = checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)
+    // updatedAt only bounds the start from above (every event refreshes it), so it is the
+    // fallback for rows written before checkpointingAt existed: never recover too early.
     const abandoned = (current: Session) => current.status === "checkpointing" &&
       current.writerEpoch === s.writerEpoch && current.sandboxId === s.sandboxId &&
-      now - Date.parse(current.updatedAt) >= abandonedAfterMs
+      now - Date.parse(current.checkpointingAt ?? current.updatedAt) >= abandonedAfterMs
     if (!abandoned(s)) return
     try {
       const followup = await this.store.withSession(s.id, async (tx, current) => {
         if (!abandoned(current)) return null
-        const updated = await tx.updateSession(s.id, { status: "idle" })
+        const updated = await tx.updateSession(s.id, { status: "idle", checkpointingAt: null })
         return updated ? (await this.enqueueTaskFollowup(tx, updated)) ?? undefined : null
       })
       if (followup === null) return
       console.warn(`Recovered abandoned checkpoint: sessionId=${s.id} sandboxId=${s.sandboxId}`)
+      // Not activity: the next reaper pass may retry the checkpoint, or forget a lost sandbox, right away.
       await this.emitEvent(s.id, null, "status", {
         code: "checkpoint_abandoned", message: "A workspace checkpoint was interrupted. The session is ready again.",
-      })
+      }, { activity: false })
       this.dispatchTaskFollowup(followup)
     } catch {
       console.warn(`Could not recover abandoned checkpoint for session ${s.id}.`)
