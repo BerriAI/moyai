@@ -78,6 +78,8 @@ export class PostgresMedia implements MediaStore {
         `DELETE FROM session_media WHERE storage_id = $1 AND chunks IS NULL AND created_at < now() - interval '${abandoned}'`,
         [current.storage_id])
       if (attempt || (current && !removed?.rowCount)) busy()
+      // The crashed save may have left its object behind. No other row can share an unfinished blob.
+      if (current && this.bucket) await this.bucket.remove(bucketKey(current.blob_id)).catch(() => {})
     }
     try {
       let chunks = 0

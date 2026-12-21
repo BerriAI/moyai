@@ -198,3 +198,38 @@ test("PostgreSQL media reads only the chunks a range overlaps, survives forks, a
   assert.deepEqual(await read(fork.id, 0, 9), bytes.subarray(0, 10))
   await store.deleteSession(fork.id)
 })
+
+test("PostgreSQL recovery of an abandoned save removes the object the crashed save left in the bucket", async t => {
+  const database = process.env.MOYAI_TEST_DATABASE_URL
+  if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+  const pool = new pg.Pool({ connectionString: database })
+  const store = new PostgresStore(pool)
+  t.after(() => store.close())
+  await store.init()
+  const objects = new Map<string, Buffer>()
+  store.media.bucket = {
+    async put(id: string, _size: number, body: AsyncIterable<Buffer>) {
+      const parts: Buffer[] = []
+      for await (const part of body) parts.push(part)
+      objects.set(id, Buffer.concat(parts))
+    },
+    async remove(id: string) { objects.delete(id) },
+  } as never
+  const now = new Date().toISOString()
+  const session = await store.createSession(SessionSchema.parse({
+    id: randomUUID(), userId: "media-owner", title: "Abandoned", harnessId: "codex", modelId: "test", blueprintId: "test",
+    writerEpoch: 1, status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+  }))
+  const stale = randomUUID()
+  objects.set(`media-${stale}`, Buffer.from("partial"))
+  await pool.query(`INSERT INTO session_media (blob_id, session_id, name, request_key, mime_type, size, created_at)
+    VALUES ($1, $2, $3, 'run:1', 'image/png', 7, now() - interval '10 minutes')`, [stale, session.id, `${randomUUID()}.png`])
+  const saved = await store.media.save({
+    sessionId: session.id, requestKey: "run:1", name: `${randomUUID()}.png`, mimeType: "image/png", size: 3,
+    signal: new AbortController().signal, read: async () => Readable.from([Buffer.from("png")]),
+  })
+  assert.equal(saved.created, true)
+  assert.equal(objects.has(`media-${stale}`), false)
+  assert.deepEqual([...objects.values()], [Buffer.from("png")])
+  await store.deleteSession(session.id)
+})

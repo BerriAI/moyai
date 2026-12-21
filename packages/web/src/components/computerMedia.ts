@@ -12,7 +12,12 @@ export function mediaName(item: ComputerMedia) {
 // A markdown image may point at a workspace file. Serve it through the session's
 // workspace image route, which sniffs the bytes and only returns small images.
 function workspaceImage(sessionId: string, url: string) {
-  const path = url.replace(/^sandbox:/, "").replace(/^\/workspace\//, "").replace(/^\/+/, "")
+  let path: string
+  try {
+    path = decodeURIComponent(url.replace(/^sandbox:/, "").replace(/^\/workspace\//, "").replace(/^\/+/, ""))
+  } catch {
+    return undefined
+  }
   if (!path || path.split("/").some(part => !part || part === "." || part === "..")) return undefined
   return `/api/sessions/${encodeURIComponent(sessionId)}/workspace/image?${new URLSearchParams({ file: path })}`
 }
