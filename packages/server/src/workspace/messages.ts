@@ -386,7 +386,7 @@ export class WorkspaceMessages {
     return { text: notice(), blocks: signInBlocks(nonce, link, notice(true), "Sign in to Moyai") }
   }
 
-  async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
+  async storedLinkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
     const prefix = `${this.channel.id}:sender:${installation}:`
     const rows = senderId
       ? [{ key: prefix + senderId, encrypted: await this.store.getGatewayGrant(prefix + senderId) }]
@@ -404,6 +404,11 @@ export class WorkspaceMessages {
         allowOrganization: link.allowOrganization !== false,
       }
     }
+    return match
+  }
+
+  async linkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
+    const match = await this.storedLinkedSender(installation, owner, senderId)
     let linkedRevision: string | undefined
     if (match && this.login) {
       const { user, revision, senderRevision } = await this.login.account(owner.userId, match.loginRevision, "sender")

@@ -65,6 +65,7 @@ import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-id
 import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
+import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
@@ -363,6 +364,7 @@ export class SessionOrchestrator {
   readonly pullRequestEvents: PullRequestEvents
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
+  readonly goals: GoalManager
 
   constructor(
     private readonly config: AppConfig,
@@ -383,6 +385,7 @@ export class SessionOrchestrator {
     this.box = new SecretBox(config.sessionSecret)
     this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
+    this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
     this.pullRequestEvents = new PullRequestEvents(store, this.github, {
       notify: event => this.wakes.notify(event),
     })
@@ -560,8 +563,12 @@ export class SessionOrchestrator {
         state.dirty = false
         const sessions = (await this.store.listSessions(state.userId, { sidebar: true })).map(s => ({ ...s, sandboxEndpoint: null }))
         if (state.closed || !state.viewers.size) return
-        // The web client refreshes the sidebar on a frame, including folder-only edits.
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId)])
+        // The web client refreshes the sidebar on a frame, including folder-only edits
+        // and goal-only changes (the SSE route re-attaches live goals per delivery).
+        const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
+          .filter(goal => goal.userId === state.userId)
+          .map(goal => [goal.sessionId, goal.updatedAt])
+        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)
@@ -1998,6 +2005,8 @@ export class SessionOrchestrator {
       }) : undefined
     if (delegationPayload) secrets.push(delegationPayload.token)
     const sessionLookup = allowTools && toolBinding && (!policy || policy.canSearchSessions) ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
+    const onePasswordGrant = allowTools ? await this.credentials.onePassword.forTurn(session, run) : undefined
+    if (onePasswordGrant) secrets.push(onePasswordGrant)
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
     if (sessionLookup) secrets.push(sessionLookup.token)
@@ -2031,7 +2040,7 @@ export class SessionOrchestrator {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
       workspacePreparation,
-      delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
+      delegation: delegationPayload, sessionLookup, onePasswordGrant, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [
@@ -2927,11 +2936,12 @@ export class SessionOrchestrator {
                 current.sandboxId !== run.sandboxId || current.writerEpoch !== run.writerEpoch) {
               throw new Error("Runner binding changed during interrupt")
             }
+            if ((nativeSessionId === null || (completion && typeof nativeSessionId === "string")) &&
+                nativeSessionId !== current.nativeSessionId) {
+              await tx.updateSession(session.id, { nativeSessionId })
+            }
             if (ok) return
             if (completion) {
-              if (typeof nativeSessionId === "string" && nativeSessionId !== current.nativeSessionId) {
-                await tx.updateSession(session.id, { nativeSessionId })
-              }
               await finish(active, "completed", completion.text, completion)
             } else await finish(active, "interrupted", "Run interrupted by user")
             return true
@@ -3144,6 +3154,7 @@ export class SessionOrchestrator {
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
       prompt, ...(continuation && { message: continuation.message, onQueued: continuation.onQueued }),
     })
+    if (wake.goalId && !queued.deduplicated) await this.goals.bindVerificationRun(tx, queued.run)
     return () => this.dispatchTaskFollowup(queued)
   }
 
