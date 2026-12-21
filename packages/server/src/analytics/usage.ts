@@ -19,7 +19,7 @@ import {
 } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { DirectoryUser, SessionPullRequest, Store } from "../db/store.js"
-import type { GatewaySpendFetcher, GatewaySpendLogEntry } from "../gateway/spend.js"
+import type { GatewaySpendFetcher, GatewaySpendEntry } from "../gateway/spend.js"
 import { readTeamAliases } from "../team-aliases.js"
 
 const MS_PER_DAY = 86_400_000
@@ -168,7 +168,7 @@ export class UsageAnalyticsService {
     const spendSessionIds = filteredSessions
       .filter(session => Date.parse(session.lastActiveAt || session.createdAt) >= window.previousStartMs)
       .map(session => session.id)
-    const spendResult = await this.spendClient.fetchSpendLogs({
+    const spendResult = await this.spendClient.fetchSpend({
       startDate: window.previousStartDate,
       endDate: window.endDate,
       sessionIds: spendSessionIds,
@@ -517,7 +517,6 @@ export class UsageAnalyticsService {
       gateway: {
         source: spendResult.source,
         ...(spendResult.message ? { message: spendResult.message } : {}),
-        ...(spendResult.truncated ? { truncated: true } : {}),
       },
       summary: {
         totalSpendUsd,
@@ -554,7 +553,7 @@ export class UsageAnalyticsService {
     }
   }
 
-  private isMoyaiLog(entry: GatewaySpendLogEntry): boolean {
+  private isMoyaiLog(entry: GatewaySpendEntry): boolean {
     return entry.tags.some(tag => tag.toLowerCase() === "moyai" || tag.toLowerCase().startsWith("moyai:"))
   }
 

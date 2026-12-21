@@ -592,19 +592,11 @@ export default function UsageAnalyticsPanel({
             <AlertTriangle size={15} />
             <span>
               <strong>Gateway spend unavailable:</strong>{" "}
-              {data.gateway.message || "Configure a LiteLLM Gateway to pull live spend logs."} Session and PR counts are still shown below.
+              {data.gateway.message || "Configure a LiteLLM Gateway to pull live spend."} Session and PR counts are still shown below.
             </span>
           </div>
         )}
 
-        {data?.gateway.truncated && (
-          <div className="an-banner" role="status">
-            <AlertTriangle size={15} />
-            <span>
-              Gateway returned more spend log pages than the per-request cap; narrow the date range or filter for complete totals.
-            </span>
-          </div>
-        )}
 
         {loading && !data ? (
           <div className="an-loading">Loading usage analytics...</div>

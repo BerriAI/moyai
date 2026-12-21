@@ -5,40 +5,10 @@ import type { AccountLogin } from "../auth/account-login.js"
 import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
 
 const SPEND_REQUEST_TIMEOUT_MS = 20_000
-// LiteLLM caps /spend/logs/v2 page_size at 1000.
-const SPEND_PAGE_SIZE = 1000
-const SPEND_MAX_PAGES = 50
-const SPEND_PAGE_CONCURRENCY = 6
+const ROLLUP_CONCURRENCY = 6
 // Serve cached spend instantly for this long, then refresh in the background.
 const SPEND_CACHE_FRESH_MS = 60_000
 const SPEND_CACHE_STALE_MS = 15 * 60_000
-
-const SpendLogRowSchema = z.object({
-  request_id: z.string().optional(),
-  spend: z.coerce.number().optional(),
-  total_tokens: z.coerce.number().optional(),
-  prompt_tokens: z.coerce.number().optional(),
-  completion_tokens: z.coerce.number().optional(),
-  startTime: z.union([z.string(), z.number()]).optional(),
-  endTime: z.union([z.string(), z.number()]).optional(),
-  model: z.string().nullable().optional(),
-  model_group: z.string().nullable().optional(),
-  custom_llm_provider: z.string().nullable().optional(),
-  session_id: z.string().nullable().optional(),
-  user: z.string().nullable().optional(),
-  end_user: z.string().nullable().optional(),
-  team_id: z.string().nullable().optional(),
-  request_tags: z.array(z.string()).nullable().optional(),
-  metadata: z.record(z.string(), z.unknown()).nullable().optional(),
-}).passthrough()
-
-const SpendLogsV2ResponseSchema = z.object({
-  data: z.array(SpendLogRowSchema).default([]),
-  total: z.coerce.number().optional(),
-  page: z.coerce.number().optional(),
-  page_size: z.coerce.number().optional(),
-  total_pages: z.coerce.number().optional(),
-})
 
 const RollupMetricsSchema = z.object({
   spend: z.coerce.number().optional(),
@@ -61,7 +31,7 @@ const TagRollupResponseSchema = z.object({
 }).passthrough()
 
 type RollupMetrics = z.infer<typeof RollupMetricsSchema>
-type RollupChunk = { rollup: z.infer<typeof TagRollupResponseSchema> } | { failure: GatewaySpendResult } | "fallback"
+type RollupChunk = { rollup: z.infer<typeof TagRollupResponseSchema> } | { failure: GatewaySpendResult } | "unsupported"
 
 /** Gateway request tag carrying the Moyai session, used to read per-session spend from LiteLLM's daily tag rollups. */
 export function sessionSpendTag(sessionId: string) {
@@ -71,7 +41,7 @@ export function sessionSpendTag(sessionId: string) {
 const MOYAI_TAG = "moyai"
 const ROLLUP_TAGS_PER_REQUEST = 100
 
-export interface GatewaySpendLogEntry {
+export interface GatewaySpendEntry {
   sessionId: string | null
   userId: string | null
   teamId: string | null
@@ -87,11 +57,8 @@ export interface GatewaySpendLogEntry {
 
 export interface GatewaySpendResult {
   source: "litellm" | "unavailable"
-  /** Which LiteLLM surface the entries came from. */
-  via?: "daily-rollup" | "spend-logs"
   message?: string
-  truncated: boolean
-  entries: GatewaySpendLogEntry[]
+  entries: GatewaySpendEntry[]
 }
 
 export interface GatewaySpendParams {
@@ -104,7 +71,7 @@ export interface GatewaySpendParams {
 }
 
 export interface GatewaySpendFetcher {
-  fetchSpendLogs(params: GatewaySpendParams & { refresh?: boolean }): Promise<GatewaySpendResult>
+  fetchSpend(params: GatewaySpendParams & { refresh?: boolean }): Promise<GatewaySpendResult>
 }
 
 interface CacheEntry {
@@ -112,26 +79,8 @@ interface CacheEntry {
   result: GatewaySpendResult
 }
 
-type SpendPage =
-  | { kind: "ok"; rows: z.infer<typeof SpendLogRowSchema>[]; totalPages: number | undefined }
-  | { kind: "fallback" }
-  | { kind: "bad-payload" }
-  | { kind: "failure"; result: GatewaySpendResult }
-
 function safeNonNegative(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0
-}
-
-function readHeaderValue(metadata: Record<string, unknown> | null | undefined, header: string): string | null {
-  if (!metadata) return null
-  const containers = [metadata.headers, metadata.requester_metadata]
-  for (const container of containers) {
-    if (!container || typeof container !== "object" || Array.isArray(container)) continue
-    for (const [key, value] of Object.entries(container as Record<string, unknown>)) {
-      if (key.toLowerCase() === header && typeof value === "string" && value.trim()) return value.trim()
-    }
-  }
-  return null
 }
 
 function inferProvider(model: string): string {
@@ -158,46 +107,6 @@ function parseDateKey(raw: string | number | undefined): string {
   return new Date().toISOString().slice(0, 10)
 }
 
-function normalizeSpendRow(row: z.infer<typeof SpendLogRowSchema>): GatewaySpendLogEntry {
-  const metadata = row.metadata ?? undefined
-  const metaSession = typeof metadata?.session_id === "string" && metadata.session_id.trim()
-    ? metadata.session_id.trim() : null
-  const sessionId =
-    readHeaderValue(metadata, "x-moyai-session-id")
-    ?? (row.session_id?.trim() || null)
-    ?? readHeaderValue(metadata, "x-litellm-session-id")
-    ?? metaSession
-  const userId =
-    readHeaderValue(metadata, "x-moyai-user-id")
-    ?? (row.end_user?.trim() || null)
-    ?? (row.user?.trim() || null)
-  const teamId =
-    readHeaderValue(metadata, "x-moyai-team-id")
-    ?? (row.team_id?.trim() || null)
-  const model = (row.model_group?.trim() || row.model?.trim() || "unknown")
-  const provider = (row.custom_llm_provider?.trim() || inferProvider(model))
-  const promptTokens = safeNonNegative(row.prompt_tokens)
-  const completionTokens = safeNonNegative(row.completion_tokens)
-  const totalTokens = safeNonNegative(row.total_tokens) || (promptTokens + completionTokens)
-  const metaTags = Array.isArray(metadata?.tags)
-    ? metadata.tags.filter((tag): tag is string => typeof tag === "string")
-    : []
-  const tags = Array.from(new Set([...(row.request_tags ?? []), ...metaTags]))
-  return {
-    sessionId,
-    userId,
-    teamId,
-    model,
-    provider,
-    spendUsd: safeNonNegative(row.spend),
-    totalTokens,
-    promptTokens,
-    completionTokens,
-    date: parseDateKey(row.startTime ?? row.endTime),
-    tags,
-  }
-}
-
 function rollupEntry(
   metrics: RollupMetrics,
   date: string,
@@ -205,7 +114,7 @@ function rollupEntry(
   model: string,
   tags: string[],
   share = 1,
-): GatewaySpendLogEntry {
+): GatewaySpendEntry {
   const promptTokens = safeNonNegative(metrics.prompt_tokens) * share
   const completionTokens = safeNonNegative(metrics.completion_tokens) * share
   const totalTokens = (safeNonNegative(metrics.total_tokens) * share) || (promptTokens + completionTokens)
@@ -234,7 +143,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     private readonly login?: Pick<AccountLogin, "request">,
   ) {}
 
-  async fetchSpendLogs(params: GatewaySpendParams & { refresh?: boolean }): Promise<GatewaySpendResult> {
+  async fetchSpend(params: GatewaySpendParams & { refresh?: boolean }): Promise<GatewaySpendResult> {
     const sessionIds = [...new Set(params.sessionIds ?? [])].sort()
     const cacheKey = JSON.stringify([params.startDate, params.endDate, params.userId ?? "", params.revision ?? "", sessionIds])
     const cached = this.cache.get(cacheKey)
@@ -249,7 +158,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
   private load(cacheKey: string, params: GatewaySpendParams) {
     const pending = this.inflight.get(cacheKey)
     if (pending) return pending
-    const promise = this.loadSpendLogs(params).then(result => {
+    const promise = this.loadSpend(params).then(result => {
       if (result.source === "litellm") {
         this.cache.delete(cacheKey)
         if (this.cache.size >= 64) {
@@ -264,18 +173,17 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     return promise
   }
 
-  private async loadSpendLogs(params: GatewaySpendParams): Promise<GatewaySpendResult> {
+  private async loadSpend(params: GatewaySpendParams): Promise<GatewaySpendResult> {
     const availability = await this.checkAvailability()
     if (availability) return availability
 
     const rollup = await this.fetchTagRollup(params)
-    if (rollup !== "fallback") return rollup
-
-    // Gateways older than the daily activity rollup API only expose raw spend logs.
-    const v2 = await this.fetchV2Logs(params)
-    if (v2 !== "fallback") return { ...v2, via: "spend-logs" }
-
-    return { ...(await this.fetchLegacyLogs(params)), via: "spend-logs" }
+    if (rollup !== "unsupported") return rollup
+    return {
+      source: "unavailable",
+      message: "This LiteLLM Gateway does not expose daily tag activity (/tag/daily/activity/aggregated). Upgrade LiteLLM to see spend.",
+      entries: [],
+    }
   }
 
   /**
@@ -283,7 +191,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
    * `moyai-session:<id>` tag per session. Spend tagged `moyai` but not attributed to a requested session
    * comes back as entries without a session id.
    */
-  private async fetchTagRollup(params: GatewaySpendParams): Promise<GatewaySpendResult | "fallback"> {
+  private async fetchTagRollup(params: GatewaySpendParams): Promise<GatewaySpendResult | "unsupported"> {
     const sessionTags = [...new Set(params.sessionIds ?? [])].map(sessionSpendTag)
     const chunks: string[][] = [[MOYAI_TAG]]
     for (let i = 0; i < sessionTags.length; i += ROLLUP_TAGS_PER_REQUEST) {
@@ -292,7 +200,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
 
     const responses = new Array<RollupChunk>(chunks.length)
     let next = 0
-    await Promise.all(Array.from({ length: Math.min(SPEND_PAGE_CONCURRENCY, chunks.length) }, async () => {
+    await Promise.all(Array.from({ length: Math.min(ROLLUP_CONCURRENCY, chunks.length) }, async () => {
       while (next < chunks.length) {
         const index = next++
         responses[index] = await this.fetchTagRollupChunk(params, chunks[index])
@@ -301,12 +209,12 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
 
     const parsed: z.infer<typeof TagRollupResponseSchema>[] = []
     for (const response of responses) {
-      if (response === "fallback") return "fallback"
+      if (response === "unsupported") return "unsupported"
       if ("failure" in response) return response.failure
       parsed.push(response.rollup)
     }
 
-    const entries: GatewaySpendLogEntry[] = []
+    const entries: GatewaySpendEntry[] = []
     const attributedByDate = new Map<string, number>()
     for (const response of parsed.slice(1)) {
       for (const day of response.results) {
@@ -335,7 +243,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
       }
     }
 
-    return { source: "litellm", via: "daily-rollup", truncated: false, entries }
+    return { source: "litellm", entries }
   }
 
   private async fetchTagRollupChunk(params: GatewaySpendParams, tags: string[]): Promise<RollupChunk> {
@@ -351,21 +259,27 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
       const failure: GatewaySpendResult = {
         source: "unavailable",
         message: error instanceof Error ? error.message : "Could not reach the LiteLLM Gateway for spend.",
-        truncated: false,
         entries: [],
       }
       return { failure }
     }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
       await response.body?.cancel()
-      return "fallback"
+      return "unsupported"
     }
     if (!response.ok) {
       await response.body?.cancel()
       return { failure: this.httpFailure(response.status) }
     }
     const parsed = TagRollupResponseSchema.safeParse(await response.json().catch(() => null))
-    return parsed.success ? { rollup: parsed.data } : "fallback"
+    if (parsed.success) return { rollup: parsed.data }
+    return {
+      failure: {
+        source: "unavailable",
+        message: "LiteLLM Gateway returned an unrecognized daily activity payload.",
+        entries: [],
+      },
+    }
   }
 
   private async checkAvailability(): Promise<GatewaySpendResult | null> {
@@ -375,15 +289,13 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
         return {
           source: "unavailable",
           message: "No AI gateway is configured. Configure a LiteLLM Gateway in Settings to pull spend.",
-          truncated: false,
           entries: [],
         }
       }
       if (isDirectProvider(connection.url)) {
         return {
           source: "unavailable",
-          message: "Spend tracking requires a LiteLLM Gateway. Direct provider URLs do not expose spend logs.",
-          truncated: false,
+          message: "Spend tracking requires a LiteLLM Gateway. Direct provider URLs do not expose spend data.",
           entries: [],
         }
       }
@@ -394,162 +306,30 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
       return {
         source: "unavailable",
         message: "LITELLM_API_BASE is not configured.",
-        truncated: false,
         entries: [],
       }
     }
     if (isDirectProvider(base)) {
       return {
         source: "unavailable",
-        message: "Spend tracking requires a LiteLLM Gateway. Direct provider URLs do not expose spend logs.",
-        truncated: false,
+        message: "Spend tracking requires a LiteLLM Gateway. Direct provider URLs do not expose spend data.",
         entries: [],
       }
     }
     return null
   }
 
-  private async fetchV2Page(
-    params: GatewaySpendParams,
-    page: number,
-  ): Promise<SpendPage> {
-    const query = new URLSearchParams({
-      start_date: params.startDate,
-      end_date: params.endDate,
-      page: String(page),
-      page_size: String(SPEND_PAGE_SIZE),
-    })
-    let response: Response
-    try {
-      response = await this.requestGateway(`/spend/logs/v2?${query.toString()}`, params.userId, params.revision)
-    } catch (error) {
-      return {
-        kind: "failure",
-        result: {
-          source: "unavailable",
-          message: error instanceof Error ? error.message : "Could not reach the LiteLLM Gateway for spend logs.",
-          truncated: false,
-          entries: [],
-        },
-      }
-    }
-    if (page === 1 && (response.status === 404 || response.status === 405 || response.status === 501)) {
-      await response.body?.cancel()
-      return { kind: "fallback" }
-    }
-    if (!response.ok) {
-      await response.body?.cancel()
-      return { kind: "failure", result: this.httpFailure(response.status) }
-    }
-    const parsed = SpendLogsV2ResponseSchema.safeParse(await response.json().catch(() => null))
-    if (!parsed.success) return { kind: "bad-payload" }
-    return { kind: "ok", rows: parsed.data.data, totalPages: parsed.data.total_pages }
-  }
-
-  private async fetchV2Logs(params: GatewaySpendParams): Promise<GatewaySpendResult | "fallback"> {
-    const first = await this.fetchV2Page(params, 1)
-    if (first.kind === "fallback" || first.kind === "bad-payload") return "fallback"
-    if (first.kind === "failure") return first.result
-
-    const entries = first.rows.map(normalizeSpendRow)
-    let truncated = false
-
-    if (first.totalPages !== undefined) {
-      // Known page count: fetch the remaining pages concurrently instead of one by one.
-      const lastPage = Math.min(first.totalPages, SPEND_MAX_PAGES)
-      truncated = first.totalPages > SPEND_MAX_PAGES
-      const pages: number[] = []
-      for (let page = 2; page <= lastPage; page++) pages.push(page)
-      const results = new Array<SpendPage>(pages.length)
-      let next = 0
-      await Promise.all(Array.from({ length: Math.min(SPEND_PAGE_CONCURRENCY, pages.length) }, async () => {
-        while (next < pages.length) {
-          const index = next++
-          results[index] = await this.fetchV2Page(params, pages[index])
-        }
-      }))
-      for (const result of results) {
-        if (result.kind === "ok") {
-          for (const row of result.rows) entries.push(normalizeSpendRow(row))
-        } else {
-          truncated = true
-        }
-      }
-      return { source: "litellm", truncated, entries }
-    }
-
-    // Gateway did not report a page count: walk pages until a short one.
-    let rowsOnPage = first.rows.length
-    for (let page = 2; rowsOnPage >= SPEND_PAGE_SIZE; page++) {
-      if (page > SPEND_MAX_PAGES) {
-        truncated = true
-        break
-      }
-      const result = await this.fetchV2Page(params, page)
-      if (result.kind !== "ok") {
-        truncated = true
-        break
-      }
-      for (const row of result.rows) entries.push(normalizeSpendRow(row))
-      rowsOnPage = result.rows.length
-    }
-    return { source: "litellm", truncated, entries }
-  }
-
-  private async fetchLegacyLogs(params: GatewaySpendParams): Promise<GatewaySpendResult> {
-    const query = new URLSearchParams({
-      start_date: params.startDate,
-      end_date: params.endDate,
-      summarize: "false",
-    })
-    let response: Response
-    try {
-      response = await this.requestGateway(`/spend/logs?${query.toString()}`, params.userId, params.revision)
-    } catch (error) {
-      return {
-        source: "unavailable",
-        message: error instanceof Error ? error.message : "Could not reach the LiteLLM Gateway for spend logs.",
-        truncated: false,
-        entries: [],
-      }
-    }
-    if (!response.ok) {
-      await response.body?.cancel()
-      return this.httpFailure(response.status)
-    }
-    const raw = await response.json().catch(() => null)
-    const rows = Array.isArray(raw)
-      ? z.array(SpendLogRowSchema).safeParse(raw)
-      : SpendLogsV2ResponseSchema.safeParse(raw)
-    if (!rows.success) {
-      return {
-        source: "unavailable",
-        message: "LiteLLM Gateway returned an unrecognized spend logs payload.",
-        truncated: false,
-        entries: [],
-      }
-    }
-    const list = Array.isArray(rows.data) ? rows.data : rows.data.data
-    return {
-      source: "litellm",
-      truncated: false,
-      entries: list.map(normalizeSpendRow),
-    }
-  }
-
   private httpFailure(status: number): GatewaySpendResult {
     if (status === 401 || status === 403) {
       return {
         source: "unavailable",
-        message: "Gateway credential does not have permission to read LiteLLM spend logs.",
-        truncated: false,
+        message: "Gateway credential does not have permission to read LiteLLM daily activity.",
         entries: [],
       }
     }
     return {
       source: "unavailable",
       message: `LiteLLM Gateway spend endpoint returned HTTP ${status}.`,
-      truncated: false,
       entries: [],
     }
   }

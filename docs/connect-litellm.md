@@ -14,6 +14,6 @@ To set the gateway at install time instead, set `gateway.apiBase` (`--gateway-ur
 
 ## Identify Moyai requests in LiteLLM
 
-Moyai sends `x-litellm-tags: moyai` to LiteLLM and adds a harness tag such as `moyai-harness:claude-code` on session requests. It sets the gateway-facing User-Agent to `Moyai`. In the LiteLLM dashboard, open **Logs** and look for `moyai` in the **Tags** column (`request_tags` in the spend log).
+Moyai sends `x-litellm-tags: moyai` to LiteLLM and adds a harness tag such as `moyai-harness:claude-code` and a session tag `moyai-session:<session id>` on session requests. Usage analytics reads per-session spend for these tags from LiteLLM's daily tag activity (`/tag/daily/activity/aggregated`). It sets the gateway-facing User-Agent to `Moyai`. In the LiteLLM dashboard, open **Logs** and look for `moyai` in the **Tags** column (`request_tags` in the spend log).
 
 Use `gateway.extraRequestTags` in Helm to add a list of deployment tags, such as `["env:product-dev"]`. For deployments without Helm, set `MOYAI_GATEWAY_EXTRA_REQUEST_TAGS` to a comma-separated list. Set `gateway.requestTagsEnabled` to `false` (or `MOYAI_GATEWAY_REQUEST_TAGS_ENABLED=false`) to turn off both the Moyai tags and User-Agent override. Keep tags low-cardinality. Moyai sends the session ID separately as `x-moyai-session-id` so it does not create a spend tag for each session.
