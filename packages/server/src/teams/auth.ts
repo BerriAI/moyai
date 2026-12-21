@@ -83,6 +83,8 @@ export class TeamsTokenVerifier {
   private async key(kid: string) {
     // A failed refresh keeps the cached keys and waits before trying again, so an
     // outage at Microsoft doesn't put a metadata fetch in front of every webhook.
+    // A request that arrives during a load waits for it rather than reading the old cache.
+    if (this.loading) await this.loading.catch(() => {})
     const sinceAttempt = this.now() - this.attemptedAt
     const stale = this.now() - this.loadedAt > keyRefreshMs && sinceAttempt > unknownKeyRetryMs
     const unknownRetry = !this.keys.has(kid) && sinceAttempt > unknownKeyRetryMs

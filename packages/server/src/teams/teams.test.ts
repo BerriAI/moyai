@@ -138,6 +138,24 @@ test("Teams tokens: a failed key refresh keeps the cached keys and backs off", a
   assert.equal(metadataFetches, 3)
 })
 
+test("Teams tokens: requests that arrive while keys load wait for them", async () => {
+  const bf = botFramework()
+  let metadataFetches = 0
+  const fetcher: typeof fetch = async (input, init) => {
+    if (String(input).endsWith("openidconfiguration")) {
+      metadataFetches++
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    return bf.fetcher(input, init)
+  }
+  const verifier = new TeamsTokenVerifier(appId, { fetch: fetcher })
+  const ok = { serviceUrl, channelId: "msteams" }
+  // After a restart, several webhooks can arrive before the first key load finishes.
+  const results = await Promise.all([1, 2, 3].map(() => verifier.verify(bf.token(), ok)))
+  assert.deepEqual(results, [true, true, true])
+  assert.equal(metadataFetches, 1)
+})
+
 test("Teams tokens: the outbound app token is cached", async () => {
   const bf = botFramework()
   const client = new TeamsTokenClient({ appId, appPassword: "secret", tenantId: tenant }, { fetch: bf.fetcher })
@@ -175,6 +193,12 @@ test("Teams activities: parse mentions, reply chains and DMs into neutral messag
   assert.deepEqual(parseActivity(own, appId), [{ type: "ignored", reason: "own_message" }])
   assert.equal(parseActivity({ ...activity("x"), type: "conversationUpdate", membersAdded: [{ id: `28:${appId}` }] }, appId)[0].type, "install")
   assert.equal(teamsText({ text: "<p>Hi&nbsp;<b>there</b> &amp; you</p>" }, undefined), "Hi there & you")
+  // Plain text reaches the agent as sent: comparisons, entities and code indentation are kept.
+  assert.equal(teamsText({ text: "compare a < b && c > d" }, undefined), "compare a < b && c > d")
+  assert.equal(teamsText({ text: "def f():\n    return 1  # &amp;" }, undefined), "def f():\n    return 1  # &amp;")
+  const mentioned = { text: "<at>Moyai</at> ask <at>Dana</at>:\n  x <  y", entities: [{ type: "mention", text: "<at>Moyai</at>", mentioned: { id: "bot" } }] }
+  assert.equal(teamsText(mentioned, "bot"), "ask Dana:\n  x <  y")
+  assert.equal(teamsText({ text: "<pre>if x:\n    y()</pre>", textFormat: "xml" }, undefined), "if x:\n    y()")
 })
 
 test("Teams cards and replies render as Adaptive Cards and markdown", () => {
@@ -228,6 +252,32 @@ test("Teams: a failed bot-token fetch leaves the reply safe to retry", async () 
   await assert.rejects(internals.deliverReply("k", ref, "hello"), /Microsoft sign-in returned 503/)
   signInDown = false
   await internals.deliverReply("k", ref, "hello")
+  assert.equal(bf.sent.length, 1)
+  await teams.close()
+})
+
+test("Teams: a throttled reply waits for Retry-After before trying again", async () => {
+  const bf = botFramework()
+  const attempts: number[] = []
+  const fetcher: typeof fetch = async (input, init) => {
+    if (String(input).includes("/v3/conversations/") && init?.method === "POST") {
+      attempts.push(Date.now())
+      if (attempts.length === 1) return new Response("", { status: 429, headers: { "retry-after": "1" } })
+    }
+    return bf.fetcher(input, init)
+  }
+  const teams = new TeamsChat(config.teams!, new MemoryStore(), config, {} as WorkspaceSessions, {}, fetcher)
+  const ref = { surface: "teams" as const, installation: appId, conversation: "a:personal-chat", direct: true }
+  const internals = teams as unknown as {
+    retryDelaysMs: number[]
+    rememberConversation(ref: unknown, data: object): Promise<void>
+    deliverReply(key: string, ref: unknown, text: string): Promise<unknown>
+  }
+  internals.retryDelaysMs = [0]
+  await internals.rememberConversation(ref, { serviceUrl })
+  await internals.deliverReply("k", ref, "hello")
+  assert.equal(attempts.length, 2)
+  assert.ok(attempts[1] - attempts[0] >= 950, `retried after ${attempts[1] - attempts[0]}ms`)
   assert.equal(bf.sent.length, 1)
   await teams.close()
 })

@@ -140,7 +140,10 @@ export function registerOrchestration(
     // the grant delegate nothing, and bot turns delegate only for the bot's
     // owner.
     const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean } | undefined
-    const inheritMcp = !shared
+    // A live turn from another chat surface doesn't record whether the owner
+    // allowed personal tools there, so it passes no grant to its children.
+    const unrecordedTools = !background && !!source && isChatSurfaceId(source.kind) && source.kind !== "slack"
+    const inheritMcp = !shared && !unrecordedTools
       && (!background
         || turn?.interactive === true
         || (run.initiatorSource === "automation" && caller.taskKey === run.operationKey)

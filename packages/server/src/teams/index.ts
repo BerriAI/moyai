@@ -12,9 +12,17 @@ import { teamsDefinition } from "./definition.js"
 
 /** A Bot Connector response. `status` decides whether a failed send is safe to retry. */
 export class TeamsApiError extends Error {
-  constructor(readonly status: number, action: string) {
+  constructor(readonly status: number, action: string, readonly retryAfterMs?: number) {
     super(`Microsoft Teams returned ${status} while trying to ${action}.`)
   }
+}
+
+/** Retry-After is either seconds or an HTTP date. */
+function retryAfter(header: string | null, now = Date.now()) {
+  if (!header) return undefined
+  const seconds = Number(header)
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - now
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined
 }
 
 /** Per conversation: the regional connector URL that delivered its last activity. */
@@ -96,6 +104,11 @@ export class TeamsChat extends AgentChatSurface {
     return error instanceof TeamsApiError && error.status >= 400 && error.status < 500 && error.status !== 408
   }
 
+  /** Teams sends Retry-After with a 429; the next attempt waits at least that long. */
+  override retryAfterMs(error: unknown) {
+    return error instanceof TeamsApiError ? error.retryAfterMs : undefined
+  }
+
   override rejectionMessage(error: unknown) {
     return error instanceof TeamsApiError && error.status !== 429
       ? "Microsoft Teams rejected the message. Check that the bot is still in this conversation."
@@ -118,7 +131,7 @@ export class TeamsChat extends AgentChatSurface {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(15_000),
     })
-    if (!response.ok) throw new TeamsApiError(response.status, action)
+    if (!response.ok) throw new TeamsApiError(response.status, action, retryAfter(response.headers.get("retry-after")))
     return response
   }
 }

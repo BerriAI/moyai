@@ -11,6 +11,7 @@ export interface TeamsActivity {
   serviceUrl?: string
   channelId?: string
   text?: string
+  textFormat?: string
   replyToId?: string
   from?: { id?: string; name?: string; aadObjectId?: string }
   recipient?: { id?: string; name?: string }
@@ -37,21 +38,28 @@ export function activityTenant(activity: TeamsActivity) {
 }
 
 const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " " }
+const htmlTag = /<\/?(?:p|div|br|b|i|u|s|strong|em|span|pre|code|ul|ol|li|a|blockquote|h[1-6])\b[^>]*>/i
 
-/** Teams sends HTML-ish text: drop the bot's `<at>` mention and simple tags. */
+/**
+ * The prompt text of a Teams message. The bot's `<at>` mention is removed and
+ * other mentions keep the person's name. Plain text is otherwise unchanged, so
+ * `a < b` and code indentation survive. Only HTML-formatted text has its tags
+ * and entities converted.
+ */
 export function teamsText(activity: TeamsActivity, botId: string | undefined) {
   let text = activity.text ?? ""
   for (const entity of activity.entities ?? []) {
-    if (entity.type === "mention" && entity.mentioned?.id === botId && entity.text) text = text.split(entity.text).join(" ")
+    if (entity.type === "mention" && entity.mentioned?.id === botId && entity.text) text = text.split(entity.text).join("")
   }
-  return text
-    .replace(/<at>[^<]*<\/at>/g, match => match.slice(4, -5))
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>\s*<p>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&(amp|lt|gt|quot|apos|nbsp);/g, (_, name: string) => entities[name])
-    .replace(/[ \t]+/g, " ")
-    .trim()
+  text = text.replace(/<at>([^<]*)<\/at>/g, "$1")
+  if (activity.textFormat === "xml" || htmlTag.test(text)) {
+    text = text
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/(?:p|div|li|h[1-6]|pre|blockquote)>/gi, "\n")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&(amp|lt|gt|quot|apos|nbsp);/g, (_, name: string) => entities[name])
+  }
+  return text.trim()
 }
 
 /**

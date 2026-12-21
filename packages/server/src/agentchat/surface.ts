@@ -29,6 +29,8 @@ export interface AgentChatDeps {
 
 const typingEveryMs = 3_000
 const typingForMs = 10 * 60_000
+/** The longest platform-requested wait honored before retrying a rejected send. */
+const maxRetryAfterMs = 60_000
 
 const turnNotices: Partial<Record<Exclude<TurnNotice, object>, string>> = {
   failed: "Moyai hit an error on that request. Open the session in Moyai for details.",
@@ -100,6 +102,9 @@ export abstract class AgentChatSurface {
 
   /** Optional. A friendlier message for a rejected send; undefined rethrows the original error. */
   rejectionMessage?(error: unknown): string | undefined
+
+  /** Optional. How long the platform asked to wait before retrying a rejected send, such as a 429's Retry-After. */
+  retryAfterMs?(error: unknown): number | undefined
 
   /** Optional. Replaces a message the bot posted earlier. */
   editReply?(receipt: AgentChatReceipt, reply: AgentChatReply): Promise<void>
@@ -303,7 +308,8 @@ export abstract class AgentChatSurface {
         const wait = this.retryDelaysMs[attempt]
         if (!released || wait === undefined || this.abort.signal.aborted) throw error
         // Waits outside the claim: if the process stops here, the next attempt can still send.
-        await delay(wait, undefined, { signal: this.abort.signal }).catch(() => { throw error })
+        const asked = Math.min(this.retryAfterMs?.(error) ?? 0, maxRetryAfterMs)
+        await delay(Math.max(wait, asked), undefined, { signal: this.abort.signal }).catch(() => { throw error })
       }
     }
   }

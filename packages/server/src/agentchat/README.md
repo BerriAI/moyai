@@ -114,7 +114,7 @@ hooks. Members fall into four groups:
 | --- | --- | --- |
 | **Required hooks** (`abstract`) | `sendReply`, `isRejected` | Every surface |
 | **Webhook hooks** | `installation`, `verifyRequest`, `parseRequest` | Surfaces that receive webhooks through the shared routes |
-| **Optional hooks** | `editReply`, `showTyping`, `rejectionMessage`, `ack`, `welcome`, `recover`, `start`, `close` | Override only when the default is wrong for the platform |
+| **Optional hooks** | `editReply`, `showTyping`, `rejectionMessage`, `retryAfterMs`, `ack`, `welcome`, `recover`, `start`, `close` | Override only when the default is wrong for the platform |
 | **Shared loop** | `receive`, `handleMessage`, `notifyTurn` | The base class. Do not override unless the platform truly differs |
 | **Protected helpers** | `deliverReply`, `deliverOnce`, `rememberConversation`, `recallConversation`, `messages`, `store`, `box`, `abort`, `publicUrl` | The base class, for subclasses to call |
 
@@ -130,6 +130,7 @@ What each hook must do:
 | `editReply(receipt, reply)` | Replace a message the bot posted. |
 | `showTyping(ref)` | Show a typing indicator. Called on a timer while a turn runs when `capabilities.threadStatus` is `"typing"`. |
 | `rejectionMessage(error)` | Friendlier text for a rejected send, or undefined to rethrow the original error. |
+| `retryAfterMs(error)` | How long the platform asked to wait before retrying a rejected send (for example a 429's `Retry-After`). The base class waits at least that long, up to a minute. |
 | `ack(events)` | The HTTP response to the webhook. Defaults to `200 {}`. |
 | `welcome()` | Text sent when the bot is added to a direct conversation. Return undefined to stay quiet. |
 | `recover()` | Resume work a previous process left unfinished. Defaults to nothing. |
