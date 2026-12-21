@@ -587,6 +587,7 @@ test("a completed question reaches the thread with a session link and no progres
   const link = `<${new URL(config.publicUrl).origin}/sessions/${sessionId}|[↗︎]>`
   assert.deepEqual(sends, ["Checking.", "Which branch should I use?"].map(text => ({
     channel: "C1", thread_ts: "1700.123", text: `${text} ${link}`, unfurl_links: false, unfurl_media: false,
+    blocks: [{ type: "markdown", text }, { type: "context", elements: [{ type: "mrkdwn", text: link }] }],
   })))
   assert.equal(events.find(e => e.kind === "assistant_message")?.payload.text, "Checking. Running tests. Which branch should I use?")
 })

@@ -15,7 +15,7 @@ import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type Slac
 import { ProfileStore } from "../profiles.js"
 import { SlackSteering } from "./steering.js"
 import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
-import { SlackMrkdwnRenderer } from "./mrkdwn.js"
+import { SlackMarkdownMessage } from "./markdown.js"
 import { checkMembership, replyPage, slackFiles, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -193,12 +193,7 @@ export interface SlackTarget {
 }
 
 export function formatSlackReply(text: string, link?: string) {
-  const formatted = SlackMrkdwnRenderer.default.render(text)
-  if (!link) return formatted
-  const body = formatted.trimEnd()
-  // Slack strips zero-width characters on chat.postMessage, so an
-  // invisible-only body would deliver as a bare link. Send just the link.
-  return hasVisibleText(body) ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
+  return new SlackMarkdownMessage(text, link).text
 }
 
 async function withSlackAuthorship<T>(author: SlackAuthorship | undefined, send: (author?: SlackAuthorship) => Promise<T>) {
@@ -993,7 +988,11 @@ export class SlackWorkspace {
 
   async prepareReply(installation: string, sessionId: string, managedBotId?: string) {
     const { token, author } = await this.replyIdentity(installation, managedBotId)
-    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId), undefined, author)
+    return (target: SlackTarget, text: string) => {
+      // Agent answers are Markdown, so Slack renders them natively in a markdown block.
+      const link = this.sessionLink(sessionId)
+      return this.deliver(token, target, text, link, new SlackMarkdownMessage(text, link).blocks, author)
+    }
   }
 
   async notifyCredentialHandoff(session: Session, original: Run, message: string) {
