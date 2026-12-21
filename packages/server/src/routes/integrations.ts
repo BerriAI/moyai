@@ -1,4 +1,4 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
+import { createHmac, randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { ConnectionSchema, IntegrationProviderSchema, McpServerId, type Automation, type IntegrationProvider } from "@moyai/shared"
@@ -11,16 +11,13 @@ import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
+import { equalSecret } from "../git-providers/secret.js"
 
 export function hookVerificationRequired(config: AppConfig): boolean {
   return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey, config.gitlabClientId, config.gitlabBotToken].some(Boolean)
 }
 
-export function equalSecret(actual: string, expected: string): boolean {
-  const actualBytes = Buffer.from(actual)
-  const expectedBytes = Buffer.from(expected)
-  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
-}
+export { equalSecret }
 
 export function captureWebhookBodies(hooks: FastifyInstance) {
   const rawBodies = new WeakMap<FastifyRequest, Buffer>()

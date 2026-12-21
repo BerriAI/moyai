@@ -16,7 +16,7 @@ const callbackQuery = z.object({
   error: z.string().optional(),
 })
 
-const errorLocation = (error: unknown) => `/?gitlab_error=${encodeURIComponent(error instanceof GitHubAccessError
+const errorLocation = (error: unknown) => `/settings/gitlab?gitlab_error=${encodeURIComponent(error instanceof GitHubAccessError
   ? error.message : "GitLab connection failed. Please try again.")}`
 
 /** GitLab user linking. Registered whether or not GitLab is configured so the UI can show its status. */
@@ -52,7 +52,7 @@ export function registerGitLabRoutes(app: FastifyInstance, config: AppConfig, gi
       const query = callbackQuery.parse(request.query)
       if (query.error || !query.code) throw new GitHubAccessError("GitLab authorization was not completed.", 400)
       await gitlab.completeOAuth(query.code, query.state, user, requestOrigin(request, config))
-      return reply.redirect("/?gitlab=connected")
+      return reply.redirect("/settings/gitlab?gitlab=connected")
     } catch (error) {
       return reply.redirect(errorLocation(error))
     }

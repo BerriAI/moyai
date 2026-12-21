@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, BookOpenText, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Blocks, BookOpenText, Box, Check, Cloud, Download, Github, Gitlab, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -13,6 +13,7 @@ import { KnowledgeSettings } from "./KnowledgeSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
+import { GitLabAccess } from "./GitLabAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SlackAccess } from "./SlackAccount"
 import { SandboxesSettings } from "./SandboxesSettings"
@@ -66,19 +67,21 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
     ["github", "GitHub", Github],
+    ["gitlab", "GitLab", Gitlab],
     ["cloud-access", "Cloud access", Cloud],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: [
       ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
       ["knowledge", "Knowledge", BookOpenText],
-      ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github]] as Array<[SettingsSection, string, LucideIcon]> : []),
+      ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github], ["gitlab", "GitLab", Gitlab]] as Array<[SettingsSection, string, LucideIcon]> : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
   const active = resolveSettingsSection(section, visible)
+  const gitlabReturn = React.useMemo(() => new URLSearchParams(window.location.search), [active])
   React.useLayoutEffect(() => {
     if (active !== section) onReplaceSection(active)
   }, [active, onReplaceSection, section])
@@ -133,6 +136,10 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "github" && <section className="settings-section">
           <PanelHeader title="GitHub" />
           <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
+        </section>}
+        {active === "gitlab" && <section className="settings-section">
+          <PanelHeader title="GitLab" />
+          <GitLabAccess admin={admin} result={gitlabReturn.get("gitlab")} returnError={gitlabReturn.get("gitlab_error")} />
         </section>}
       </div>
     </div>

@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto"
 import { z } from "zod"
 import type { GitHubAccess } from "../github.js"
-import { equalSecret } from "../routes/integrations.js"
+import { equalSecret } from "./secret.js"
 import type {
   ChangeFacet, ChangeRef, CredentialFacet, GitEvent, GitProvider, RepoRef, RepositoryFacet, WebhookFacet, WebhookHeaders,
 } from "./types.js"

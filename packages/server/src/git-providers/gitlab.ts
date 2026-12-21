@@ -3,9 +3,10 @@ import type { OpenSessionPullRequest } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { GitHubAccessError as GitAccessError, githubDeploymentSecret, needsTokenRefresh } from "../github-connections.js"
-import { withMoyaiPrAttribution } from "../github.js"
-import { equalSecret } from "../routes/integrations.js"
+// Load github.ts before github-connections.ts: that is the order the server uses, and the reverse hits an existing cycle.
+import { GitHubAccessError as GitAccessError, withMoyaiPrAttribution } from "../github.js"
+import { githubDeploymentSecret, needsTokenRefresh } from "../github-connections.js"
+import { equalSecret } from "./secret.js"
 import { SecretBox } from "../workspace/messages.js"
 import { repoKey } from "./registry.js"
 import type {

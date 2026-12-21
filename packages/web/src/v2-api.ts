@@ -64,6 +64,9 @@ import type {
 } from "@moyai/shared"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
+export type GitLabStatus = { configured: false } | {
+  configured: true; host: string; url: string; oauth: boolean; bot: boolean; webhook: boolean; connected: boolean; username: string | null
+}
 
 export interface ModelItem {
   id: string
@@ -238,6 +241,9 @@ export const api = {
     method: "PUT", body: JSON.stringify({ secret }),
   }),
   disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
+  gitlabStatus: () => req<GitLabStatus>("/api/gitlab/status"),
+  gitlabRepositories: () => req<{ repositories: GitHubRepository[]; organization: string | null }>("/api/gitlab/repositories"),
+  disconnectGitLab: () => req<{ ok: true }>("/api/gitlab/disconnect", { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean }>("/api/harnesses"),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
