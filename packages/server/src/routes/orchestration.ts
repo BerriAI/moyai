@@ -126,9 +126,13 @@ export function registerOrchestration(
     // A bot owner's own live turn may hand its principal to the tasks it starts
     // (see BotPolicy.canDelegateOwnerAccess). Background, participant-steered
     // and task turns never pass it on.
+    // An owner-authorized timer wake is background but still acts for the
+    // owner (BotPolicy.keepsOwnerAccessOnScheduledWake), so its workers may
+    // inherit that access too.
+    const ownerWake = background && turn?.interactive === true
     const ownerTask = async () => {
       const source = run.initiatorSource
-      if (background || shared || turn?.taskOrigin || !caller.botId || (source !== "web" && source !== "slack")) return {}
+      if ((background && !ownerWake) || shared || turn?.taskOrigin || !caller.botId || (source !== "web" && source !== "slack")) return {}
       if (!(await BotPolicy.load(store, caller))?.canDelegateOwnerAccess(principal)) return {}
       return { delegateMcp: true, initiator: { source, userId: principal } }
     }

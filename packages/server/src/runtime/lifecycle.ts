@@ -1040,8 +1040,12 @@ export class SessionOrchestrator {
         },
         () => store.createSession(sessionDraft),
       )
-      const background = input.background || !!automation || !!(input.parentSessionId && input.parentRunId &&
-        (await store.turnStart(input.parentSessionId, input.parentRunId))?.background)
+      const parentTurn = input.parentSessionId && input.parentRunId
+        ? await store.turnStart(input.parentSessionId, input.parentRunId) : undefined
+      // A worker started from the owner's authorized timer wake keeps the
+      // owner's access when orchestration already cleared delegation.
+      const ownerWake = input.delegateMcp === true && parentTurn?.interactive === true
+      const background = input.background || !!automation || (!!parentTurn?.background && !ownerWake)
       const initiator = !background ? input.initiator : undefined
       const interactive = !!initiator && (await BotPolicy.load(store, session))?.isPrivateChat === true
       const delegateMcp = !!initiator && input.delegateMcp === true && !interactive && !!bot && !!input.parentSessionId
