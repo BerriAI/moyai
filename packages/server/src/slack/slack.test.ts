@@ -5,6 +5,7 @@ import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
 import { ATTACHMENT_PROMPT, BotSchema, RunSchema } from "@moyai/shared"
 import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient, type KnownBlock } from "@slack/web-api"
+import { SlackNotices } from "./notices.js"
 import { postWebMessage } from "./sync.js"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
@@ -3349,6 +3350,54 @@ test("Slack follow-ups share one waiting notice per pending approval", async t =
   } finally {
     await workspace.close()
     await Promise.all([first, second])
+  }
+})
+
+test("Slack approval follow-up notices use the web watch and honor Slack retry delays", async t => {
+  const { workspace, store, turns, starts, send, link, signIn } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await send(slackEvent("start"))
+  const session = (await store.getSession(starts[0].sessionId))!
+  const [run] = await store.listRuns(session.id)
+  const { installation } = (await workspace.current())!
+  const sender = (await workspace.messages.linkedSender(installation, session, "U2"))!
+  await store.updateRun(run.id, { status: "running", finishedAt: null })
+  const approval = await store.createApproval({
+    id: randomUUID(), sessionId: session.id, runId: run.id, toolName: "exec",
+    input: {}, summary: "execute", status: "pending",
+    createdAt: new Date().toISOString(), decidedAt: null, decidedBy: null,
+  })
+  const sends: { sender: string; text: string }[] = []
+  let limited = true
+  const notices = new SlackNotices(store, new SecretBox(config.sessionSecret), workspace, async (_, target, text) => {
+    sends.push({ sender: target.senderId, text: typeof text === "string" ? text : text.text })
+    if (limited) throw new WebAPIRateLimitedError(5)
+  }, turns)
+  const now = Date.now()
+  const clock = t.mock.method(Date, "now", () => now)
+  for (const webMessages of [undefined, []]) {
+    clock.mock.mockImplementation(() => now)
+    const target = { channel: "C1", senderId: "U2", threadTs: "1700.200" }
+    const box = new SecretBox(config.sessionSecret)
+    const key = `slack:turn:${run.id}:watch`
+    await store.updateGatewayGrant(key, async () => box.seal(key, {
+      installation, target, cursor: 0, linkId: sender.linkId, webMessages,
+    }))
+    sends.length = 0
+    limited = true
+    const notice = { approvalId: approval.id, followUpSenderId: webMessages ? "U2" : "U3" }
+    await notices.notify(run.id, notice)
+    limited = false
+    await notices.notify(run.id, notice)
+    assert.equal(sends.length, 1)
+    clock.mock.mockImplementation(() => now + 6000)
+    await notices.notify(run.id, notice)
+    await notices.notify(run.id, notice)
+    assert.deepEqual(sends.map(({ sender }) => sender), [notice.followUpSenderId, notice.followUpSenderId])
+    assert.match(sends[1].text, /after the pending approval/)
+    if (webMessages) assert.match(sends[1].text, /Review the pending approval in Moyai/)
   }
 })
 

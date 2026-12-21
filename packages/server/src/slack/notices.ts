@@ -67,14 +67,15 @@ export class SlackNotices {
     if (notice === "timeout") return // Recovery continues watching for approvals and the result.
     const key = `slack:turn:${runId}:watch`
     const id = randomUUID()
-    const kind = typeof notice === "string" ? notice : `${notice.followUpSenderId ? "approval-followup" : "approval"}:${notice.approvalId}`
+    const followUpSenderId = typeof notice === "object" ? notice.followUpSenderId : undefined
+    const kind = typeof notice === "string" ? notice : `${followUpSenderId ? "approval-followup" : "approval"}:${notice.approvalId}`
     let watch: Watch | null = null
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.box.open<Watch>(key, raw)
       if (!current || (notice === "completed" && !current.nativeReply)) return null
-      if (typeof notice === "object" && notice.followUpSenderId && current.target.senderId !== notice.followUpSenderId) return raw
+      if (followUpSenderId && current.target.channel.startsWith("D") && current.target.senderId !== followUpSenderId) return raw
       // Every notice delivers a web turn's messages, so every notice waits out Slack's retry delay for one.
-      if ((notice === "completed" || notice === "message" || current.webMessages) && (current.retryAt ?? 0) > Date.now()) return raw
+      if ((followUpSenderId || notice === "completed" || notice === "message" || current.webMessages) && (current.retryAt ?? 0) > Date.now()) return raw
       if (current.sent?.includes(kind) || (current.lease && current.lease.until > Date.now())) return raw
       watch = current
       return this.box.seal(key, { ...current, lease: { id, until: Date.now() + leaseMs } })
@@ -103,7 +104,7 @@ export class SlackNotices {
         const current = this.box.open<Watch>(key, raw)
         if (current?.lease?.id !== id) return raw
         // A web follow-up can commit during Slack I/O. The notice is not done until a later pass has seen it.
-        if ((current.webMessages?.length ?? 0) > (claimed.webMessages?.length ?? 0)) sent = false
+        if (!followUpSenderId && (current.webMessages?.length ?? 0) > (claimed.webMessages?.length ?? 0)) sent = false
         if (sent && typeof notice === "string" && notice !== "message") return null
         if (sent && notice !== "message") current.sent = [...current.sent ?? [], kind]
         current.through = claimed.through
@@ -126,8 +127,9 @@ export class SlackNotices {
     if (!run || (await this.workspace.current())?.installation !== watch.installation) return
     const session = await this.store.getSession(run.sessionId)
     if (!session || session.status === "archived") return
-    // Whatever the notice, a web message turn shares only the owner's messages. A final notice sends any still waiting.
-    if (watch.webMessages) return shareWebMessages(this.store, this.box, this.workspace, session, run, watch, renew)
+    const followUpSenderId = typeof notice === "object" ? notice.followUpSenderId : undefined
+    // A web turn mirrors only the owner's messages. Follow-up acknowledgments are independent of mirroring.
+    if (watch.webMessages && !followUpSenderId) return shareWebMessages(this.store, this.box, this.workspace, session, run, watch, renew)
     const sender = await this.workspace.messages.linkedSender(watch.installation, session, watch.target.senderId)
     if (sender?.linkId !== watch.linkId) {
       if (watch.nativeReply && (notice === "completed" || notice === "message")) {
@@ -150,12 +152,16 @@ export class SlackNotices {
     } else if (typeof notice === "object") {
       const approval = await this.store.getApproval(notice.approvalId)
       if (run.finishedAt || approval?.runId !== runId || approval.status !== "pending") return
-      const followUp = notice.followUpSenderId ? "I’ll pick up your messages after the pending approval. " : ""
-      // ACP supplies toolName from the tool call title, which can include private arguments.
-      if (watch.managedBotId || !this.sessions.decideApproval || !sender || approval.sessionId !== session.id) {
-        return notify(followUp + "Review the pending approval in Moyai.")
+      const followUp = "I’ll pick up your messages after the pending approval."
+      if (followUpSenderId && followUpSenderId !== watch.target.senderId) {
+        return this.deliver(watch.installation, { ...watch.target, senderId: followUpSenderId }, followUp, session.id, watch.managedBotId)
       }
-      const prompt = `${followUp}${approvalReference(approval.id)} needs your approval.`
+      const preface = followUpSenderId ? followUp + " " : ""
+      // ACP supplies toolName from the tool call title, which can include private arguments.
+      if (watch.webMessages || watch.managedBotId || !this.sessions.decideApproval || approval.sessionId !== session.id) {
+        return notify(preface + "Review the pending approval in Moyai.")
+      }
+      const prompt = `${preface}${approvalReference(approval.id)} needs your approval.`
       const link = this.workspace.sessionLink(session.id)
       return notify({
         text: `${prompt} Approve once or deny in Slack.`,
