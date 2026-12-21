@@ -16,20 +16,28 @@ import type {
   ComputerAction,
   ComputerState,
   GatewayMcpServer,
+  GatewayOptionsInput,
+  GatewayOptionsView,
   GatewaySettingsInput,
   GatewaySettingsView,
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
   KnowledgeResult,
+  HindsightEntryInput,
+  HindsightSettingsView,
   LiveSessionWake,
   ManualBoardStage,
   ReasoningEffort,
   Run,
   SandboxPlugin,
+  SandboxPoolsUpdate,
+  SandboxPoolsView,
   CreateSandboxPluginInput,
   InstallGitSandboxPluginInput,
   UpdateSandboxPluginInput,
+  RuntimeSettingsInput,
+  RuntimeSettingsView,
   Session,
   SessionGoal,
   SessionProfile,
@@ -88,7 +96,11 @@ export interface SessionDefaultsView {
 }
 
 export interface HarnessSettingsView {
-  harnesses: Array<{ id: string; name: string; description: string; disabled: boolean; inherited?: boolean }>
+  harnesses: Array<{
+    id: string; name: string; description: string; disabled: boolean; inherited?: boolean
+    settings: Record<string, unknown> | null
+    settingsFile: string | null
+  }>
   disabledHarnessIds: string[]
 }
 
@@ -215,9 +227,25 @@ export const api = {
   harnessSettings: (scope?: HarnessRoleScope) => req<HarnessSettingsView>(harnessSettingsPath(scope)),
   saveHarnessSettings: (disabledHarnessIds: string[], scope?: HarnessRoleScope) =>
     req<HarnessSettingsView>(harnessSettingsPath(scope), { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
+  saveHarnessConfig: (harnessId: string, settings: Record<string, unknown> | null) =>
+    req<HarnessSettingsView>(`/api/admin/settings/harnesses/${encodeURIComponent(harnessId)}/settings`,
+      { method: "PUT", body: JSON.stringify({ settings }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
+  runtimeSettings: () => req<RuntimeSettingsView>("/api/admin/settings/runtime"),
+  saveRuntimeSettings: (body: RuntimeSettingsInput) =>
+    req<RuntimeSettingsView>("/api/admin/settings/runtime", { method: "PUT", body: JSON.stringify(body) }),
+  resetRuntimeSettings: () => req<RuntimeSettingsView>("/api/admin/settings/runtime", { method: "DELETE" }),
+  gatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options"),
+  saveGatewayOptions: (body: GatewayOptionsInput) =>
+    req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "PUT", body: JSON.stringify(body) }),
+  resetGatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "DELETE" }),
+  hindsightSettings: () => req<HindsightSettingsView>("/api/admin/settings/hindsight"),
+  saveHindsightEntry: (body: HindsightEntryInput) =>
+    req<HindsightSettingsView>("/api/admin/settings/hindsight", { method: "PUT", body: JSON.stringify(body) }),
+  deleteHindsightEntry: (userId: string, botId: string) =>
+    req<HindsightSettingsView>(`/api/admin/settings/hindsight/${encodeURIComponent(userId)}/${encodeURIComponent(botId)}`, { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {
@@ -364,6 +392,9 @@ export const api = {
     }),
 
   listSandboxes: () => req<{ sandboxes: SandboxPlugin[] }>("/api/sandboxes"),
+  getSandboxPools: () => req<SandboxPoolsView>("/api/admin/sandboxes/pools"),
+  updateSandboxPools: (body: SandboxPoolsUpdate) =>
+    req<SandboxPoolsView>("/api/admin/sandboxes/pools", { method: "PUT", body: JSON.stringify(body) }),
   getSandbox: (id: string) => req<{ sandbox: SandboxPlugin }>(`/api/sandboxes/${encodeURIComponent(id)}`),
   createSandbox: (body: CreateSandboxPluginInput) =>
     req<{ sandbox: SandboxPlugin }>("/api/admin/sandboxes", { method: "POST", body: JSON.stringify(body) }),

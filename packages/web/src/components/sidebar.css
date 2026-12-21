@@ -57,10 +57,10 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .sidebar-search input::placeholder { color: inherit; }
 .sidebar-search:focus-within { background: var(--ui-canvas); color: var(--ui-foreground); outline: 2px solid var(--ui-accent); outline-offset: -2px; }
 /* Sessions still working toward a goal, listed like tasks above the history. */
-.sidebar-goals { display: grid; gap: 2px; margin-top: 10px; flex-shrink: 0; }
+.sidebar-goals { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin-top: 10px; flex-shrink: 0; }
 .sidebar-goals h3 { padding: 0 10px 4px; color: var(--ui-muted); font-size: 12px; font-weight: 520; }
 .sidebar-goal {
-  display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 10px;
+  display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 34px; padding: 0 10px;
   border-radius: var(--ui-radius); text-align: left; font-size: 13px; color: var(--ui-muted);
 }
 .sidebar-goal:hover { background: var(--ui-hover); color: var(--ui-foreground); }
