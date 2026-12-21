@@ -1,5 +1,6 @@
 import type { Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import type { AuthoredMessage } from "../runtime/lifecycle.js"
 import type { SecretBox } from "../workspace/messages.js"
 import type { SlackSettings } from "./workspace.js"
 import type { Destination } from "./reply.js"
@@ -54,9 +55,10 @@ export async function slackContinuation(store: Store, box: SecretBox, parent: Se
     && author.linkId === linkId && author.channel === channel && author.threadTs === threadTs
   const ownerText = sameOwner && request?.text ? request.text : "Scheduled Slack task."
   if (sameOwner && author.ts) source.ts = author.ts
+  const message: AuthoredMessage = { text: scheduled ?? "Continue after the delegated task result.", source }
   return {
     ownerTools, ownerText,
-    message: { text: scheduled ?? "Continue after the delegated task result.", source },
+    message,
     onQueued: (tx: Store, runId: string, cursor: number) => watchTurn(tx, box, runId, {
       installation: settings.installation, target: { channel, threadTs, senderId },
       linkId, cursor, managedBotId: managedBotId ?? undefined, nativeReply: true,
