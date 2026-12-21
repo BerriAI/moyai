@@ -34,7 +34,7 @@ import { GatewaySpendClient } from "./gateway/spend.js"
 import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
-import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
 import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
 import { registerAppSettingsRoutes } from "./routes/app-settings.js"
 import { RuntimeSettings } from "./runtime/runtime-settings.js"
@@ -301,6 +301,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
+  registerSessionDefaultsRoutes(app, config, store)
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
   registerAppSettingsRoutes(app, config, gatewayOptions, hindsightSettings)
