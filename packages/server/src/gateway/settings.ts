@@ -7,6 +7,7 @@ import { AccountError, personalKey } from "../auth/accounts.js"
 import { SecretBox } from "../workspace/messages.js"
 import { gatewayRoot } from "./url.js"
 import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
+import type { GatewayAppOptions } from "./app-options.js"
 
 const key = "ai_gateway"
 const seedKey = "ai_gateway_seed"
@@ -39,7 +40,11 @@ export class GatewaySettings {
   private readonly seedBox: SecretBox
   private cached?: { result: Promise<Connection | null>; until: number }
 
-  constructor(private readonly config: AppConfig, private readonly store: Store) {
+  constructor(
+    private readonly config: AppConfig,
+    private readonly store: Store,
+    private readonly options?: GatewayAppOptions,
+  ) {
     this.box = new SecretBox(config.sessionSecret, "moyai-ai-gateway-v1")
     this.seedBox = new SecretBox(config.sessionSecret, "moyai-ai-gateway-seed-v1")
   }
@@ -179,7 +184,7 @@ export class GatewaySettings {
     if (!connection) throw new AccountError("Save the gateway settings before testing this connection.", 400)
     try {
       const init = {
-        headers: isDirectProvider(connection.url) ? {} : gatewayIdentityHeaders(this.config),
+        headers: isDirectProvider(connection.url) ? {} : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config),
         signal: AbortSignal.timeout(4000),
       }
       const response = connection.method === "service-account"

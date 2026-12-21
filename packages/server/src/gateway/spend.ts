@@ -3,6 +3,7 @@ import type { AppConfig } from "../config.js"
 import type { GatewaySettings } from "./settings.js"
 import type { AccountLogin } from "../auth/account-login.js"
 import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
+import type { GatewayAppOptions } from "./app-options.js"
 
 const SPEND_REQUEST_TIMEOUT_MS = 10_000
 const SPEND_PAGE_SIZE = 100
@@ -159,6 +160,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     private readonly config: AppConfig,
     private readonly settings?: GatewaySettings,
     private readonly login?: Pick<AccountLogin, "request">,
+    private readonly options?: GatewayAppOptions,
   ) {}
 
   async fetchSpendLogs(params: {
@@ -359,7 +361,7 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
 
   private async requestGateway(path: string, userId?: string, revision?: string): Promise<Response> {
     const signal = AbortSignal.timeout(SPEND_REQUEST_TIMEOUT_MS)
-    const headers = new Headers(gatewayIdentityHeaders(this.config))
+    const headers = new Headers(gatewayIdentityHeaders((await this.options?.current().catch(() => this.options?.snapshot())) ?? this.config))
     if (this.login && userId) {
       return this.login.request(userId, path, { headers, signal }, revision)
     }

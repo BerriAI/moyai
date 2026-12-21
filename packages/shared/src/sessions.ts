@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
 import { RuntimeProfileSchema } from "./catalog.js"
+import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
 
 export const SessionStatusSchema = z.enum([
@@ -84,6 +85,8 @@ export const SessionSchema = z.object({
   harnessId: z.string(),
   blueprintId: z.string(),
   modelId: z.string(),
+  // Null or absent means the model's default; set only for models that support it.
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   status: SessionStatusSchema.default("idle"),
   boardStage: BoardStageSchema.nullable().optional(),
@@ -95,6 +98,7 @@ export const SessionSchema = z.object({
   sandboxBootId: z.string().uuid().nullable().optional(),
   workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
+  checkpointStartedAt: z.string().nullable().optional(),
   latestCheckpointKey: z.string().nullable().default(null),
   // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint
   // published before this was recorded, or one inherited from another harness.
@@ -118,6 +122,8 @@ export const RunSchema = z.object({
   prompt: z.string(),
   harnessId: z.string(),
   modelId: z.string(),
+  // Snapshot at admission so queued and recovered turns keep their original settings.
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   sandboxId: z.string().nullable().default(null),
   writerEpoch: z.number().int().min(0),
   traceId: z.string().nullable().default(null),
@@ -194,6 +200,7 @@ export const CreateSessionInputSchema = z.object({
   harnessId: z.string().optional(),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
   folderId: z.string().nullable().optional(),
   boardStage: z.literal("backlog").optional(),
   parentSessionId: z.string().nullable().optional(),
@@ -207,6 +214,7 @@ export const SendMessageInputSchema = z.object({
   content: z.string().min(1),
   mentions: Mentions.optional(),
   modelId: z.string().optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
   operationKey: z.string().optional(),
   uploadIds: UploadIds,
 })

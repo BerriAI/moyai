@@ -1,16 +1,20 @@
 import type { Button, ContextBlock, ExternalSelect, KnownBlock, PlainTextOption, SectionBlock, StaticSelect } from "@slack/web-api"
-import { profileHarnessPattern, profileModelPattern, profileNamePattern, type SessionProfile } from "@moyai/shared"
+import { profileHarnessPattern, profileModelPattern, profileNamePattern, ReasoningEffortSchema, type ReasoningEffort, type SessionProfile } from "@moyai/shared"
 import { signInBlock, type WorkspaceReply } from "../workspace/messages.js"
 
 export const profileActionBlock = "moyai_profile"
 export const pickAgentBlock = "moyai_pick"
 export const pickModelBlock = "moyai_pick_model"
+export const pickEffortBlock = "moyai_pick_effort"
+/** The picker's "back to the model default" choice; never a real effort level. */
+export const effortDefault = "default"
 export const slackInteractionBodyLimit = 1_048_576
 const slackTs = /^\d+\.\d+$/
 // Slack caps each suggestion response at 100 options and option values at 150 characters.
 const selectOptionLimit = 100
 const selectValueMax = 150
 const selectTextMax = 75
+const messageBlockLimit = 50
 
 export function profileLine(name: string, profile: SessionProfile, harnessName: (id: string) => string) {
   return `${harnessName(profile.harnessId)} · \`${profile.modelId}\`` +
@@ -42,7 +46,7 @@ function picker(
   const { select, kind } = pickers[block]
   const common = {
     action_id: select,
-    placeholder: plainText(`Search ${kind === "agent" ? "harnesses" : `${kind}s`}…`),
+    placeholder: plainText(kind === "effort" ? "Pick an effort…" : `Search ${kind === "agent" ? "harnesses" : `${kind}s`}…`),
     ...(active && { initial_option: active }),
   }
   const menu: ExternalSelect | StaticSelect = choices
@@ -148,12 +152,16 @@ export function profileListReply(
 ): WorkspaceReply {
   const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b, "en"))
   const summary = `Now running ${profileLine("", current, harnessName)}.`
+  const useSearch = names.length > messageBlockLimit - 4 // Status, picker actions, hint, and optional session-start notice.
+  const lines = useSearch ? [] : names.map(name => profileLine(name, profiles[name], harnessName))
   const hint = names.length
-    ? "Choose a profile, then tap Save to apply both settings on the next turn."
+    ? useSearch
+      ? `Search your ${names.length} profiles, then tap Save to apply both settings on the next turn.`
+      : "Choose a profile, then tap Save to apply both settings on the next turn."
     : "Save the current setup with `!profile save <name>`, then bring it back from this list."
   const text = [
     summary,
-    ...names.map(name => `• ${profileLine(name, profiles[name], harnessName)}`),
+    ...lines.map(line => `• ${line}`),
     hint,
   ].join("\n")
   if (!names.length) {
@@ -166,13 +174,14 @@ export function profileListReply(
     profiles[name].harnessId === current.harnessId && profiles[name].modelId === current.modelId)
   const blocks = [
     nowRunning(current, harnessName),
-    ...names.map((name): ContextBlock => ({
+    ...lines.map((line): ContextBlock => ({
       type: "context",
       elements: [
-        { type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) },
+        { type: "mrkdwn", text: line },
       ],
     })),
-    ...picker(profileActionBlock, threadTs, active ? option(active) : undefined, hint, { options: names.map(name => option(name)) }),
+    ...picker(profileActionBlock, threadTs, active ? option(active) : undefined, hint,
+      useSearch ? undefined : { options: names.map(name => option(name)) }),
   ]
   return { text, blocks }
 }
@@ -191,6 +200,26 @@ export function agentPickerReply(
   return { text, blocks: [
     nowRunning(current, harnessName),
     ...picker(pickAgentBlock, threadTs, active && option(active.id, active.name), hint, { options: agentOptions(harnesses, "").options }),
+  ] }
+}
+
+export function effortLabel(effort: ReasoningEffort | typeof effortDefault) {
+  return effort === "xhigh" ? "Extra high" : effort[0].toUpperCase() + effort.slice(1)
+}
+
+/** The effort control: the levels this session's model accepts; Save applies from the next turn. */
+export function effortPickerReply(
+  text: string,
+  threadTs: string,
+  current: ReasoningEffort | null,
+  efforts: ReasoningEffort[],
+): WorkspaceReply {
+  const choices = [option(effortDefault, "Model default"), ...efforts.map(effort => option(effort, effortLabel(effort)))]
+  const active = current && efforts.includes(current) ? option(current, effortLabel(current)) : option(effortDefault, "Model default")
+  const hint = "Pick a reasoning effort, then tap Save to apply it from the next turn."
+  return { text, blocks: [
+    { type: "section", text: { type: "mrkdwn", text } },
+    ...picker(pickEffortBlock, threadTs, active, hint, { options: choices }),
   ] }
 }
 
@@ -237,6 +266,7 @@ export type SlackClick = ClickBase & (
   | { kind: "profile"; name?: string }
   | { kind: "agent"; harnessId?: string }
   | { kind: "model"; modelId?: string }
+  | { kind: "effort"; effort?: ReasoningEffort | typeof effortDefault }
 )
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -247,6 +277,7 @@ const pickers = {
   [profileActionBlock]: { kind: "profile", select: "pick_profile" },
   [pickAgentBlock]: { kind: "agent", select: "pick_agent" },
   [pickModelBlock]: { kind: "model", select: "pick_model" },
+  [pickEffortBlock]: { kind: "effort", select: "pick_effort" },
 } as const
 
 function legacyPick(payload: Record<string, unknown>, action: Record<string, unknown>, kind: SlackClick["kind"]) {
@@ -277,7 +308,7 @@ function actionContext(payload: Record<string, unknown>, blockId: unknown) {
     || typeof channel !== "string" || !/^[CGD][A-Z0-9]{1,24}$/.test(channel)) return
   const [block, threadTs, extra] = typeof blockId === "string" ? blockId.split(":") : []
   if (extra !== undefined || !slackTs.test(threadTs ?? "")) return
-  const control = block === profileActionBlock || block === pickAgentBlock || block === pickModelBlock
+  const control = block === profileActionBlock || block === pickAgentBlock || block === pickModelBlock || block === pickEffortBlock
     ? pickers[block]
     : undefined
   return { teamId, userId, channel, threadTs, block, control }
@@ -355,6 +386,12 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (control.kind === "agent") {
     if (picked === undefined) return { ...base, kind: "agent" }
     return profileHarnessPattern.test(picked) ? { ...base, kind: "agent", harnessId: picked } : undefined
+  }
+  if (control.kind === "effort") {
+    if (picked === undefined) return { ...base, kind: "effort" }
+    if (picked === effortDefault) return { ...base, kind: "effort", effort: effortDefault }
+    const effort = ReasoningEffortSchema.safeParse(picked)
+    return effort.success ? { ...base, kind: "effort", effort: effort.data } : undefined
   }
   if (picked === undefined) return { ...base, kind: "model" }
   return profileModelPattern.test(picked) ? { ...base, kind: "model", modelId: picked } : undefined

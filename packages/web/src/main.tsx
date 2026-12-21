@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -257,6 +257,21 @@ function App({ account, onAccountChange }: {
     onAccountChange({ preferredModelId: modelId })
     api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId)
       .catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
+  }
+  const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
+  // A new model isn't persisted until send. Keep its pick off the previous model.
+  const switchingModel = activeSessionId && activeSession?.modelId !== selectedModel
+  const pendingEffort = switchingModel ? draftEffort ?? undefined : undefined
+  const selectedEffort = activeSessionId && !switchingModel ? activeSession?.reasoningEffort ?? null : draftEffort
+  React.useEffect(() => setDraftEffort(null), [activeSessionId, selectedModel, gatewayRevision])
+  const setSelectedEffort = async (reasoningEffort: ReasoningEffort | null) => {
+    if (!activeSessionId || switchingModel) {
+      setDraftEffort(reasoningEffort)
+      return
+    }
+    const { session } = await api.setSessionEffort(activeSessionId, reasoningEffort)
+    setActiveSession(current => current && current.id === session.id
+      ? { ...current, reasoningEffort: session.reasoningEffort } : current)
   }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
@@ -667,7 +682,7 @@ function App({ account, onAccountChange }: {
   }
 
   const applyProfile = async (profile: SessionProfile) => {
-    if (!harnesses.some(harness => harness.id === profile.harnessId)) throw new Error("This profile’s agent is unavailable.")
+    if (!harnesses.some(harness => harness.id === profile.harnessId)) throw new Error("This profile’s harness is unavailable.")
     if (!models.some(model => model.id === profile.modelId)) throw new Error("This profile’s model is unavailable.")
     if (!activeSessionId) setDraftChoice(profile)
     else if (activeSession?.isBotChat || profile.harnessId !== selectedHarness) {
@@ -783,6 +798,7 @@ function App({ account, onAccountChange }: {
       await openCreatedSession(() => api.createSession({
         prompt, mentions,
         ...options,
+        ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,
         operationKey: `op-${crypto.randomUUID()}`,
       }, uploads), () => activeSessionIdRef.current, (detail) => {
@@ -803,7 +819,7 @@ function App({ account, onAccountChange }: {
     } else {
       const sessionId = activeSessionId
       await submitSessionMessage(sessionId, () =>
-        api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads))
+        api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort))
     }
   }
 
@@ -952,6 +968,8 @@ function App({ account, onAccountChange }: {
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
+            selectedEffort={selectedEffort}
+            onChangeEffort={setSelectedEffort}
             homeFolders={folders}
             homeFolderId={homeFolderId ?? null}
             onChangeHomeFolder={setHomeProject}
@@ -959,7 +977,7 @@ function App({ account, onAccountChange }: {
             hasRuns={runs.some(run => run.sessionId === activeSessionId)}
             onStartBacklog={async draft => {
               if (activeSessionId) await submitSessionMessage(activeSessionId, () =>
-                startBacklogTask(activeSessionId, draft, activeSession?.isBotChat ? undefined : selectedModel))
+                startBacklogTask(activeSessionId, draft, activeSession?.isBotChat ? undefined : selectedModel, pendingEffort))
             }}
             onInterrupt={async () => {
               const sessionId = activeSessionId

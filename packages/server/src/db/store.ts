@@ -139,6 +139,10 @@ export interface SessionTextMatch {
 type PreviewOptions = { userAuthored?: boolean }
 type SidebarMessage = NonNullable<Session["lastUserMessage"]> & { slackTs?: string }
 
+function eventUpdatesActivity(kind: SessionEventKind, payload: Record<string, unknown>) {
+  return kind !== "sandbox_checkpoint_failed" && !(kind === "status" && payload.code === "checkpoint_abandoned")
+}
+
 // Project only the authored event text. Run prompts can include private thread context.
 function sidebarMessage(kind: SessionEventKind, payload: Record<string, unknown>, options?: PreviewOptions) {
   if (kind !== "user_message" || !options?.userAuthored || typeof payload.text !== "string") return
@@ -348,6 +352,7 @@ export interface Store {
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
   /** Inserts only when the key is absent and returns the stored winner, so concurrent replicas converge on one value. */
   initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting>
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T>
   /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
   withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
 
@@ -1177,6 +1182,7 @@ export class PostgresStore implements Store {
   private async insertSession(s: Session): Promise<Session> {
     const insert = this.db.insert(sessionsTable).values({
       ...s,
+      checkpointStartedAt: s.checkpointStartedAt ? new Date(s.checkpointStartedAt) : null,
       lastActiveAt: new Date(s.lastActiveAt),
       createdAt: new Date(s.createdAt),
       updatedAt: new Date(s.updatedAt),
@@ -1328,6 +1334,7 @@ export class PostgresStore implements Store {
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
+    if (patch.checkpointStartedAt) values.checkpointStartedAt = new Date(patch.checkpointStartedAt)
     if (patch.createdAt) delete values.createdAt
     const update = async (db: typeof this.db) => {
       const [row] = await db.update(sessionsTable).set(values).where(eq(sessionsTable.id, id)).returning()
@@ -1504,7 +1511,7 @@ export class PostgresStore implements Store {
     const message = sidebarMessage(kind, payload, options)
     const preview = message
       ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now())` : sql``
-    const activity = kind === "sandbox_checkpoint_failed" ? sql`` : sql`last_active_at = now(),`
+    const activity = eventUpdatesActivity(kind, payload) ? sql`last_active_at = now(),` : sql``
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
@@ -2286,6 +2293,13 @@ export class PostgresStore implements Store {
     return stored
   }
 
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T> {
+    return this.db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`moyai-setting:${key}`}, 0))`)
+      return fn(new PostgresStore(this.pool, tx))
+    })
+  }
+
   async listSandboxPlugins(): Promise<SandboxPlugin[]> {
     const rows = await this.db.select().from(sandboxPluginsTable).orderBy(asc(sandboxPluginsTable.id))
     const plugins: SandboxPlugin[] = []
@@ -2756,7 +2770,7 @@ export class MemoryStore implements Store {
     if (!session) throw new Error(`Session ${sessionId} not found`)
     session.latestEventSeq += 1
     const now = new Date().toISOString()
-    if (kind !== "sandbox_checkpoint_failed") session.lastActiveAt = now
+    if (eventUpdatesActivity(kind, payload)) session.lastActiveAt = now
     session.updatedAt = now
     const evt: SessionEvent = {
       id: `evt-${randomUUID()}`,
@@ -3267,6 +3281,18 @@ export class MemoryStore implements Store {
     return (await this.getSetting(key))!
   }
 
+  private settingUpdates = new Map<string, Promise<void>>()
+
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T> {
+    const result = (this.settingUpdates.get(key) ?? Promise.resolve()).then(() => fn(this))
+    const tail = result.then(() => {}, () => {})
+    this.settingUpdates.set(key, tail)
+    void tail.then(() => {
+      if (this.settingUpdates.get(key) === tail) this.settingUpdates.delete(key)
+    })
+    return result
+  }
+
   async listSandboxPlugins(): Promise<SandboxPlugin[]> {
     return [...this.sandboxPlugins.values()]
       .sort((a, b) => a.id.localeCompare(b.id))
@@ -3304,6 +3330,7 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
     ...r,
     runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
     status: r.status as Session["status"],
+    checkpointStartedAt: r.checkpointStartedAt ? toIso(r.checkpointStartedAt) : null,
     lastActiveAt: toIso(r.lastActiveAt),
     createdAt: toIso(r.createdAt),
     updatedAt: toIso(r.updatedAt),
