@@ -65,6 +65,8 @@ export abstract class AgentChatSurface {
    */
   protected retryDelaysMs: readonly number[] = [1_000, 5_000]
   private readonly typing = new Map<string, ReturnType<typeof setInterval>>()
+  /** The owner's account link when each watched turn was queued, so output stops if they unlink. */
+  protected readonly owners = new Map<string, { senderId: string; linkId: string }>()
 
   constructor(
     readonly definition: AgentChatDefinition,
@@ -183,6 +185,7 @@ export abstract class AgentChatSurface {
       conversation: { id: ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation },
       signal: this.abort.signal,
       followUpOnly: message.intent === "reply",
+      onQueued: async (_tx, runId, _cursor, senderId, linkId) => { this.owners.set(runId, { senderId, linkId }) },
       notifyTurn: (runId, notice) => this.notifyTurn(ref, runId, notice),
     }, ref.direct)
     if (result) await this.deliverReply(`${this.id}:reply:${ref.installation}:${message.id}`, ref, result)
@@ -195,15 +198,35 @@ export abstract class AgentChatSurface {
       const run = await this.store.getRun(runId)
       const url = run ? `${this.publicUrl}/sessions/${encodeURIComponent(run.sessionId)}` : this.publicUrl
       const text = "An action needs the session owner's approval in Moyai."
-      await this.deliverReply(`${this.id}:turn:${runId}:approval:${notice.approvalId}`, ref,
+      await this.deliverTurnReply(`${this.id}:turn:${runId}:approval:${notice.approvalId}`, ref, runId,
         { text, card: { kind: "link", url, text, label: "Review in Moyai" } })
       return
     }
     if (notice === "message") return this.postOutput(ref, runId, false)
     this.stopTyping(runId)
-    if (notice === "completed") return this.postOutput(ref, runId, true)
-    const text = turnNotices[notice]
-    if (text) await this.deliverReply(`${this.id}:turn:${runId}:${notice}`, ref, text)
+    try {
+      if (notice === "completed") return await this.postOutput(ref, runId, true)
+      const text = turnNotices[notice]
+      if (text) await this.deliverTurnReply(`${this.id}:turn:${runId}:${notice}`, ref, runId, text)
+    } finally {
+      this.owners.delete(runId)
+    }
+  }
+
+  /**
+   * Sends a turn's output only while the owner who queued it is still linked
+   * with the same account link. Checked before every attempt, including retries,
+   * so `unlink` stops the rest of a running turn's replies.
+   */
+  private deliverTurnReply(key: string, ref: ConversationRef, runId: string, reply: string | AgentChatReply) {
+    return this.deliverReply(key, ref, reply, async () => {
+      const owner = this.owners.get(runId)
+      const run = owner && await this.store.getRun(runId)
+      const session = run && await this.store.getSession(run.sessionId)
+      const sender = session && await this.messages.linkedSender(ref.installation,
+        { userId: session.userId, teamId: session.teamId }, owner.senderId)
+      if (!owner || sender?.linkId !== owner.linkId) throw new OwnerUnlinked()
+    })
   }
 
   /**
@@ -229,7 +252,7 @@ export abstract class AgentChatSurface {
     let failure: unknown
     for (const message of messages) {
       if (message !== opening && replies.get(message.seq) !== "answered" && !(completed && message.final)) continue
-      await this.deliverReply(`${this.id}:turn:${runId}:message:${message.seq}:${message.index ?? 0}`, ref, message.text)
+      await this.deliverTurnReply(`${this.id}:turn:${runId}:message:${message.seq}:${message.index ?? 0}`, ref, runId, message.text)
         .catch(error => { failure ??= error })
     }
     if (failure) throw failure
@@ -265,7 +288,8 @@ export abstract class AgentChatSurface {
   }
 
   /** Sends a reply through `sendReply`, at most once for this key. */
-  protected async deliverReply(key: string, ref: ConversationRef, reply: string | AgentChatReply): Promise<AgentChatReceipt> {
+  protected async deliverReply(key: string, ref: ConversationRef, reply: string | AgentChatReply,
+    beforeSend?: () => Promise<void>): Promise<AgentChatReceipt> {
     const value = typeof reply === "string" ? { text: reply } : reply
     for (let attempt = 0; ; attempt++) {
       let released = false
@@ -274,7 +298,7 @@ export abstract class AgentChatSurface {
           // deliverOnce releases the claim for these, so a retry cannot post twice.
           released = error instanceof UnpublishedDeliveryError || this.isRejected(error)
           throw error
-        }))
+        }), beforeSend)
       } catch (error) {
         const wait = this.retryDelaysMs[attempt]
         if (!released || wait === undefined || this.abort.signal.aborted) throw error
@@ -300,4 +324,9 @@ export abstract class AgentChatSurface {
     const key = this.conversationKey(ref)
     return this.box.open<T>(key, await this.store.getGatewayGrant(key)) ?? undefined
   }
+}
+
+/** The turn's owner unlinked or relinked after it was queued, so its output stays in Moyai. */
+class OwnerUnlinked extends Error {
+  constructor() { super("The turn's owner is no longer linked.") }
 }

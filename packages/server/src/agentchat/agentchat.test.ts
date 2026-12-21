@@ -126,6 +126,15 @@ class EchoSurface extends AgentChatSurface {
   retryDelaysMs: readonly number[] = []
 
   remember(ref: ConversationRef, data: object) { return this.rememberConversation(ref, data) }
+  /** Records a turn's owner the way the engine's onQueued callback does. */
+  owned(runId: string, senderId: string, linkId: string) { this.owners.set(runId, { senderId, linkId }) }
+  /** Stands in for a linked owner, for tests that are not about linking. */
+  linkedOwner() {
+    this.messages.linkedSender = async () => ({ linkId: "link-1" }) as never
+  }
+  notify(ref: ConversationRef, runId: string, notice: unknown) {
+    return (this as unknown as { notifyTurn(...args: unknown[]): Promise<void> }).notifyTurn(ref, runId, notice)
+  }
   recall(ref: ConversationRef) { return this.recallConversation(ref) }
 
   async sendReply(ref: ConversationRef, reply: AgentChatReply) {
@@ -173,6 +182,19 @@ test("a surface that fills in the hooks gets the shared webhook, linking and rep
   const linked = await app.inject({ method: "POST", url: "/api/integrations/echo/link", payload: { code, allowTools: false } })
   assert.equal(linked.statusCode, 200, linked.body)
   assert.deepEqual((await app.inject({ method: "GET", url: "/api/integrations/echo" })).json(), { available: true, linked: true })
+
+  // A running turn's output posts while its owner stays linked, and stops once they unlink.
+  const { run } = await echoTurn(store, "user-dev", "team-default")
+  const ref: ConversationRef = { surface: echo.id, installation: "echo-bot", conversation: "dm-u1", direct: true }
+  echo.owned(run.id, "u1", (await echo.messages.profileId("echo-bot", "u1"))!)
+  await echo.notify(ref, run.id, { approvalId: "a1" })
+  assert.equal(echo.sent.at(-1)?.reply.text, "An action needs the session owner's approval in Moyai.")
+  assert.equal((await post("Bearer echo", "unlink", "3")).statusCode, 200)
+  for (let i = 0; i < 100 && !/unlinked/.test(echo.sent.at(-1)!.reply.text); i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(echo.sent.at(-1)?.reply.text, "Your Echo account is unlinked.")
+  const before = echo.sent.length
+  await assert.rejects(echo.notify(ref, run.id, "failed"), /no longer linked/)
+  assert.equal(echo.sent.length, before)
 })
 
 test("reply instructions add surface rules only for that surface", () => {
@@ -201,13 +223,11 @@ test("the registry keeps one surface per ID and closes them all", async () => {
   assert.equal(isChatSurfaceId("web"), false)
 })
 
-test("the shared loop posts the opening, answers to steered directions and the final answer", async () => {
-  const store = new MemoryStore()
-  const echo = new EchoSurface(store)
+async function echoTurn(store: MemoryStore, userId = "u1", teamId?: string) {
   const sessionId = "sess-echo"
   const now = new Date().toISOString()
   await store.createSession(SessionSchema.parse({
-    id: sessionId, userId: "u1", title: "Echo", harnessId: "test", modelId: "test", blueprintId: "test",
+    id: sessionId, userId, ...(teamId && { teamId }), title: "Echo", harnessId: "test", modelId: "test", blueprintId: "test",
     lastActiveAt: now, createdAt: now, updatedAt: now,
   }))
   const run = RunSchema.parse({
@@ -215,10 +235,18 @@ test("the shared loop posts the opening, answers to steered directions and the f
     writerEpoch: 1, startedAt: new Date().toISOString(),
   })
   await store.createRun(run)
+  return { sessionId, run }
+}
+
+test("the shared loop posts the opening, answers to steered directions and the final answer", async () => {
+  const store = new MemoryStore()
+  const echo = new EchoSurface(store)
+  const { sessionId, run } = await echoTurn(store)
+  echo.linkedOwner()
+  echo.owned(run.id, "u1", "link-1")
   const event = (kind: string, payload: Record<string, unknown>) => store.appendEvent(sessionId, run.id, kind as never, payload)
   const ref: ConversationRef = { surface: echo.id, installation: "echo-bot", conversation: "c1", direct: true }
-  const notify = (notice: "message" | "completed") =>
-    (echo as unknown as { notifyTurn(...args: unknown[]): Promise<void> }).notifyTurn(ref, run.id, notice)
+  const notify = (notice: "message" | "completed") => echo.notify(ref, run.id, notice)
   const texts = () => echo.sent.map(item => item.reply.text)
 
   // A tool lookup before the opening line does not suppress it.
@@ -247,6 +275,8 @@ test("the shared loop posts the opening, answers to steered directions and the f
   echo.reject = 1
   await assert.rejects(notify("completed"), /rejected/)
   assert.deepEqual(texts(), ["On it.", "Checked X too.", "Done: here is the answer."])
+  // Completion forgets the turn's owner; a test-only second completion records it again.
+  echo.owned(run.id, "u1", "link-1")
   await notify("completed")
   assert.deepEqual(texts(), ["On it.", "Checked X too.", "Done: here is the answer.", "Y is fine."])
   await echo.close()
@@ -256,9 +286,13 @@ test("the shared loop retries a rejected final answer within its claim", async (
   const store = new MemoryStore()
   const echo = new EchoSurface(store)
   echo.retryDelaysMs = [0, 0]
+  const { run } = await echoTurn(store)
+  echo.linkedOwner()
   const ref: ConversationRef = { surface: echo.id, installation: "echo-bot", conversation: "c1", direct: true }
-  const notify = (notice: string) =>
-    (echo as unknown as { notifyTurn(...args: unknown[]): Promise<void> }).notifyTurn(ref, "run-x", notice)
+  const notify = (notice: string) => {
+    echo.owned(run.id, "u1", "link-1")
+    return echo.notify(ref, run.id, notice)
+  }
   // A terminal notice gets no later notice, so it must retry by itself.
   echo.reject = 2
   await notify("failed")
