@@ -1,6 +1,5 @@
 import React from "react"
-import { useLocation, useNavigate } from "react-router"
-import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Slack } from "lucide-react"
+import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search } from "lucide-react"
 import type { Bot, SandboxPlugin, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -8,7 +7,6 @@ import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import "./bots.css"
 
 const templates = [
@@ -135,9 +133,11 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening, retry }
 }
 
-export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, toolsEnabled }: {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, toolsEnabled, openError }: {
   accountId: string | undefined
   toolsEnabled?: boolean
+  // Why the bots rail icon landed here instead of in a bot chat.
+  openError?: string
   search: string
   onSearchChange: (search: string) => void
   onOpenSession: (id: string) => void
@@ -196,6 +196,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
       </div>
       <SearchField value={search} onChange={onSearchChange} placeholder="Search bots" />
     </div>
+    {openError && !chat.error && <ErrorNotice>Couldn’t open a bot chat: {openError} Pick a bot below to try again.</ErrorNotice>}
     {error && <ErrorNotice>{error}<Button variant="outline" onClick={() => void load()}>Retry</Button></ErrorNotice>}
     {restoreError && <ErrorNotice>{restoreError}</ErrorNotice>}
     {chat.error && <ErrorNotice>{chat.error}{chat.retry && <Button variant="ghost" onClick={() => void chat.open(chat.retry!)}>Retry opening chat</Button>}</ErrorNotice>}
@@ -257,9 +258,10 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
   </section>
 }
 
-export function BotSidebar({ current, sessions, onOpenSession, onManage, collapse, toolsEnabled }: {
+export function BotSidebar({ current, sessions, accountId, onOpenSession, onManage, collapse, toolsEnabled }: {
   collapse?: React.ReactNode
   toolsEnabled?: boolean
+  accountId?: string
   current: Session; sessions: Session[]; onOpenSession: (id: string) => void; onManage: () => void
 }) {
   const [bots, setBots] = React.useState<Bot[]>([])
@@ -268,12 +270,19 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
   const chat = useBotChat(onOpenSession)
   React.useEffect(() => {
     let active = true
-    void api.listBots("mine").then(({ bots }) => {
+    void api.listBots().then(({ bots }) => {
       if (active) setBots(bots.filter(bot => bot.enabled))
     }).catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
   }, [current.botId])
   const tasks = sessions.filter(s => s.taskKey && (s.botId === current.botId || s.parentSessionId === current.id))
+  const mine = bots.filter(bot => !accountId || bot.ownerId === accountId)
+  const shared = bots.filter(bot => accountId && bot.ownerId !== accountId)
+  const row = (bot: Bot) => <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}
+    aria-current={current.isBotChat && current.botId === bot.id ? "page" : undefined}
+    onClick={() => void chat.open(bot)}>
+    <BotAvatar bot={bot} /><span className="session-title">{bot.name}</span>
+  </button>
   return <>
     <header>
       <h2>All Bots</h2>
@@ -282,11 +291,11 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
     </header>
     {(error || chat.error) && <ErrorNotice>{error || chat.error}</ErrorNotice>}
     <div className="bot-sidebar-list">
-      {bots.map(bot => <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}
-        aria-current={current.isBotChat && current.botId === bot.id ? "page" : undefined}
-        onClick={() => void chat.open(bot)}>
-        <BotAvatar bot={bot} /><span className="session-title">{bot.name}</span>
-      </button>)}
+      {mine.map(row)}
+      {shared.length > 0 && <>
+        <h3>Shared with me</h3>
+        {shared.map(row)}
+      </>}
       {tasks.length > 0 && <>
         <h3>Sessions</h3>
         {tasks.map(task => <button key={task.id} className="sidebar-link" onClick={() => onOpenSession(task.id)}
@@ -302,71 +311,4 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
       void chat.open(saved)
     }} />}
   </>
-}
-
-export function BotSlack({ bot, sessionId, owner }: { bot: Bot; sessionId: string; owner: boolean }) {
-  const botId = bot.id
-  const routerLocation = useLocation()
-  const routerNavigate = useNavigate()
-  const queryClient = useQueryClient()
-  const query = useQuery({ queryKey: ["bot-slack", botId], queryFn: () => api.botSlack(botId) })
-  const status = query.data
-  const setStatus = React.useCallback((value: NonNullable<typeof query.data>) =>
-    queryClient.setQueryData(["bot-slack", botId], value), [queryClient, botId])
-  const [urlError, setUrlError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
-  const addMutation = useMutation({
-    mutationFn: async () => {
-      if (!status?.available) throw new Error("Ask an admin to connect Slack to Commit first.")
-      return api.addBotToSlack(botId, sessionId)
-    },
-    onSuccess: result => {
-      if ("url" in result) {
-        const popup = window.open(result.url, "_blank")
-        if (popup) popup.opener = null
-        else window.location.assign(result.url)
-      } else if (status) setStatus({ ...status, ...result, reauthorize: false, migrating: false })
-    },
-  })
-  const busy = addMutation.isPending
-  const asyncError = addMutation.error ?? query.error
-  const error = urlError || (asyncError ? errorMessage(asyncError) : "")
-  React.useEffect(() => {
-    const params = new URLSearchParams(routerLocation.search)
-    if (params.has("bot_slack_error") || params.has("bot_slack")) {
-      params.delete("bot_slack_error")
-      params.delete("bot_slack")
-      const next = params.toString()
-      routerNavigate(
-        { pathname: routerLocation.pathname, search: next ? `?${next}` : "", hash: routerLocation.hash },
-        { replace: true },
-      )
-    }
-  }, [routerLocation.hash, routerLocation.pathname, routerLocation.search, routerNavigate])
-  React.useEffect(() => {
-    // Authorization happens in another tab; pick up the result when the user comes back.
-    if (!status?.available || (status.name && !status.reauthorize && !status.migrating)) return
-    let active = true
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const refresh = () => void api.botSlack(botId, true).then(result => { if (active) setStatus(result) }).catch(() => {
-      if (active && status.migrating) timer = setTimeout(refresh, 1000)
-    })
-    if (status.migrating) timer = setTimeout(refresh, 1000)
-    else window.addEventListener("focus", refresh)
-    return () => { active = false; clearTimeout(timer); window.removeEventListener("focus", refresh) }
-  }, [botId, status])
-  return <div className="bot-general">
-    {status?.migrating && <p className="management-muted" role="status">Updating Slack app…</p>}
-    {error && <ErrorNotice>Couldn’t connect Slack. {error} <Button variant="ghost" size="sm" onClick={() => { setUrlError(""); addMutation.reset(); void query.refetch() }}>Try again</Button></ErrorNotice>}
-    {!status && !error ? <p className="management-muted loading-hint" role="status">Checking Slack connection…</p>
-      : status && (status.name ? <><strong className="bot-slack-name"><Slack size={16} /> Connected as @{status.name}</strong>
-        <p>Invite @{status.name} to a channel, then mention it with your request. Replies stay in that Slack thread.</p>
-        {owner && status.reauthorize && <Button variant="outline" disabled={busy || status.migrating} onClick={() => addMutation.mutate()}>
-          <Slack />{busy ? "Connecting…" : "Reauthorize in Slack"}
-        </Button>}</>
-        : <><strong>Not connected</strong>
-          {!status.available ? <p>Ask a Moyai admin to connect Slack.</p>
-            : owner && status.owner !== false ? <div><Button variant="outline" disabled={busy || status.migrating} onClick={() => addMutation.mutate()}>
-              <Slack />{busy ? "Connecting…" : status.reauthorize ? "Reauthorize in Slack" : "Connect Slack"}</Button></div>
-              : <p>Only the owner can connect this bot to Slack.</p>}</>)}
-  </div>
 }
