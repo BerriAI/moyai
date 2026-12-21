@@ -1569,6 +1569,33 @@ test("Slack uploads wait for the thread share without publishing again", async t
   assert.equal(files.posts.length, 1)
 })
 
+test("Slack uploads wait past 2s for large-file shares to appear without publishing again", async t => {
+  const { app, start, files } = await fixture(t)
+  const turn = await start()
+  const metadata = Buffer.from(JSON.stringify({ requestId: 1, filename: "large.png" }))
+  const payload = Buffer.concat([metadata, Buffer.from("large-png")])
+  files.pendingShareChecks = 4
+  const transfer = t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    assert.equal(url.hostname, "files.slack.com")
+    assert.equal(await new Request(url, init).text(), "large-png")
+    return new Response("ok")
+  })
+
+  const response = await app.inject({
+    method: "POST", url: "/api/internal/slack/upload", payload,
+    headers: {
+      authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.moyai.slack-file",
+      "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+    },
+  })
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), { channel: "C1", fileId: "F2" })
+  assert.equal(files.shareChecks, 5)
+  assert.equal(transfer.mock.callCount(), 1)
+  assert.equal(files.posts.length, 1)
+})
+
 test("Slack uploads cancel a stalled share check at the verification deadline", { timeout: 5_000 }, async t => {
   const { app, start, files } = await fixture(t)
   const turn = await start()
