@@ -1059,7 +1059,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             if (local) additionalServers.onepassword = local
             delete parsed.onePasswordGrant
           }
-          const prepared = await skills.begin(parsed, controller.signal)
+          const prepared = await skills.begin(parsed, controller.signal,
+            message => stream.emit({ type: "status", message }, secrets))
           if (slack) {
             additionalServers.slack = slack
             if (parsed.slackScope !== "wake") {
