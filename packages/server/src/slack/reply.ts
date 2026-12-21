@@ -78,11 +78,12 @@ async function postRefusal(
     return
   }
   const thread = await workspace.threadFor(session)
-  const conversation = source.delivery === "dm"
-    ? await workspace.conversationScope(installation, target, session.userId, session.teamId)
-    : slackConversationId(target.channel, target.threadTs)
+  const conversation = slackConversationId(target.channel, target.threadTs)
   if (!thread || thread.installation !== installation || thread.senderId !== target.senderId ||
-    thread.channel !== target.channel || slackConversationId(thread.channel, thread.threadTs) !== conversation) return "thread_changed"
+    thread.channel !== target.channel) return "thread_changed"
+  if (slackConversationId(thread.channel, thread.threadTs) !== conversation &&
+    (source.delivery !== "dm" || source.threadTs !== target.threadTs ||
+      !await workspace.messages.ownsConversation(installation, target.senderId, conversation, session))) return "thread_changed"
   if (source.delivery !== "dm") {
     const anonymous = source.anonymousRoute === "true"
     if (anonymous) {
@@ -199,14 +200,11 @@ export async function replyInPlace(
       const sent = await deliverOnce(store, box, key, { target, text }, async () => {
         // Consume muted output so recovery cannot replay it after a later mention.
         if (asleep) return { channel: target.channel }
-        return workspace.postToDM(installation, target, session.id, watch.managedBotId, async () => {
-          const ts = await post(target, text)
-          return { channel: target.channel, ts: ts || undefined }
-        })
+        const ts = await post(target, text)
+        return { channel: target.channel, ts: ts || undefined }
       }, async () => {
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
       })
-      if (sent.ts) await workspace.rememberDMPost(installation, target, session.id, sent.ts, watch.managedBotId)
       if (sent.ts && !status) watch.replyPosted = true
       if (sent.ts && target.threadTs) {
         await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
@@ -264,9 +262,8 @@ export async function shareWebMessages(
       }
       await renew()
       const sent = await deliverOnce(store, box, `slack:turn:${run.id}:web:${seq}`, { target, text },
-        () => workspace.postToDM(installation, target, session.id, undefined, () => postWebMessage(bot, target, text)))
+        () => postWebMessage(bot, target, text))
       if (sent.ts) {
-        await workspace.rememberDMPost(installation, target, session.id, sent.ts)
         await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
       }
     } catch (error) {

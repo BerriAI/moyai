@@ -130,8 +130,7 @@ export class ManagedApps {
     if (!bot?.enabled || !await this.admit(settings, app, bot.ownerId, session.userId, source.senderId)) return
     const sender = await this.workspace.messages.linkedSender(installation, session, source.senderId)
     if (!sender || sender.linkId !== source.linkId || !await this.workspace.messages.ownsConversation(
-      installation, source.senderId, await this.workspace.conversationScope(installation,
-        { channel: source.channel, threadTs: source.threadTs, senderId: source.senderId }, session.userId, session.teamId, id), session,
+      installation, source.senderId, managedConversation(id, source.channel, source.threadTs), session,
     )) return
     return { bot, sender, client: slackClient(app.botToken), installation }
   }

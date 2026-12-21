@@ -36,7 +36,7 @@ function slackEvent(
   text: string,
   channelType: "im" | "channel" | "group" = "im",
   sender = "U2",
-  opts?: { ts?: string; threadTs?: string; teamId?: string; type?: string; subtype?: string; botId?: string },
+  opts?: { ts?: string; threadTs?: string; teamId?: string; type?: string; subtype?: string; botId?: string; parentUserId?: string },
 ) {
   const ts = opts?.ts ?? `${Date.now()}.${randomUUID().slice(0, 6)}`
   const channel = channelType === "im" ? "D1" : "C1"
@@ -52,6 +52,7 @@ function slackEvent(
       text: channelType !== "im" && opts?.type !== "message" ? `<@U1> ${text}` : text,
       ts,
       ...(opts?.threadTs ? { thread_ts: opts.threadTs } : {}),
+      ...(opts?.parentUserId ? { parent_user_id: opts.parentUserId } : {}),
       ...(opts?.subtype ? { subtype: opts.subtype } : {}),
       ...(opts?.botId ? { bot_id: opts.botId } : {}),
     },
@@ -2325,10 +2326,12 @@ test("separate Slack threads get separate sessions while replies in one thread s
     assert.equal(await send(slackEvent("unthreaded dm 1", "im", "U2", { ts: "1700.300" })), undefined)
     assert.equal(await send(slackEvent("unthreaded dm 2", "im", "U2", { ts: "1700.301" })), undefined)
     assert.equal(await send(slackEvent("threaded dm", "im", "U2", { ts: "1700.302", threadTs: "1700.300" })), undefined)
+    assert.equal(await send(slackEvent("existing explicit thread", "im", "U2", { ts: "1700.303", threadTs: "1700.300", parentUserId: "U1" })), undefined)
     assert.equal(starts[0].sessionId, starts[1].sessionId)
     assert.notEqual(starts[0].sessionId, starts[2].sessionId)
     assert.equal(starts[3].sessionId, starts[4].sessionId)
     assert.notEqual(starts[3].sessionId, starts[5].sessionId)
+    assert.equal(starts[5].sessionId, starts[6].sessionId)
   } finally {
     await workspace.close()
   }
@@ -2344,57 +2347,20 @@ test("a reply to a Moyai DM answer reuses its session and replies in the Slack t
   const log = t.mock.method(console, "info", (_line: string) => {})
   await send(slackEvent("start", "im", "U2", { ts: "1700.100" }))
   assert.equal(delivered.at(-1)?.text, "answer")
-  await send(slackEvent("follow up", "im", "U2", { ts: "1700.200", threadTs: root }))
+  await send(slackEvent("follow up", "im", "U2", { ts: "1700.200", threadTs: root, parentUserId: "U1" }))
   assert.equal(starts[1].sessionId, starts[0].sessionId)
+  assert.equal(delivered.at(-1)?.target.threadTs, root)
+  await send(slackEvent("another reply without parent metadata", "im", "U2", { ts: "1700.201", threadTs: root }))
+  assert.equal(starts[2].sessionId, starts[0].sessionId)
   assert.equal(delivered.at(-1)?.target.threadTs, root)
   const routes = log.mock.calls.map(call => JSON.parse(call.arguments[0]))
     .filter(line => line.message === "Slack session routing")
   assert.deepEqual(routes.map(line => [line["slack.routing.scope_key"], line["slack.routing.thread_ts_present"], line["slack.routing.session"]]), [
-    ["D1", false, "new"], ["D1", true, "existing"],
+    ["D1", false, "new"], [`D1:${root}`, true, "existing"], [`D1:${root}`, true, "existing"],
   ])
 })
 
-test("a DM thread opened during delivery waits for the receipt and expired receipts are removed", async t => {
-  const root = "1800.100"
-  const { send, link, signIn, starts, store, workspace, makeWorkspace } = await setup()
-  const replica = makeWorkspace()
-  t.after(async () => { await workspace.close(); await replica.close() })
-  await signIn("first")
-  await link((await send(slackEvent("link")))!.split("`")[1], false)
-  await send(slackEvent("start", "im", "U2", { ts: "1700.100" }))
-  const session = (await store.getSession(starts[0].sessionId))!
-  const { installation } = (await workspace.current())!
-  const target = { channel: "D1", senderId: "U2" }
-  let acknowledge!: (receipt: { channel: string; ts: string }) => void
-  const receipt = new Promise<{ channel: string; ts: string }>(resolve => { acknowledge = resolve })
-  let posting!: () => void
-  const started = new Promise<void>(resolve => { posting = resolve })
-  const post = workspace.postToDM(installation, target, session.id, undefined, () => {
-    posting()
-    return receipt
-  })
-  await started
-  let checked!: () => void
-  const lookup = new Promise<void>(resolve => { checked = resolve })
-  const list = store.listGatewayGrants.bind(store)
-  t.mock.method(store, "listGatewayGrants", async (prefix: string, suffix?: string) => {
-    const rows = await list(prefix, suffix)
-    if (prefix.startsWith("slack:dm-post-pending:")) checked()
-    return rows
-  })
-  const resolve = () => replica.conversationScope(installation, { ...target, threadTs: root }, session.userId, session.teamId)
-  const scope = resolve()
-  await lookup
-  acknowledge({ channel: target.channel, ts: root })
-  await post
-  assert.equal(await scope, "D1")
-  const receiptExpires = Date.now() + 31 * 24 * 60 * 60_000
-  t.mock.method(Date, "now", () => receiptExpires)
-  assert.equal(await resolve(), `D1:${root}`)
-  assert.equal((await list("slack:dm-post:")).length, 1)
-  await replica.recover()
-  assert.equal((await list("slack:dm-post:")).length, 0)
-})
+
 
 test("a bare Slack mention opens a session and another tag resumes it", async () => {
   const { send, link, starts, signIn, workspace, store } = await setup()

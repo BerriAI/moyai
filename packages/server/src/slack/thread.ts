@@ -81,8 +81,7 @@ export class SlackThreadEvents {
     return first
   }
 
-  async record(installation: string, event: Record<string, unknown>, eventId: string,
-    dmScope: (channel: string, senderId: string, userId: string, teamId: string | null, threadTs?: string) => Promise<string>) {
+  async record(installation: string, event: Record<string, unknown>, eventId: string) {
     if (event.type !== "message" || typeof event.channel !== "string") return
     const deleted = event.subtype === "message_deleted"
     const message = deleted ? event.previous_message : event.subtype === "message_changed" ? event.message : event
@@ -96,8 +95,7 @@ export class SlackThreadEvents {
       if (!invalidate || !("user" in message) || typeof message.user !== "string") return
       const sender = await this.messages.profile(installation, message.user)
       if (!sender) return
-      const conversation = await dmScope(event.channel, message.user, sender.account.userId, sender.account.teamId,
-        threadTs === ts ? undefined : threadTs)
+      const conversation = threadTs === ts ? event.channel : `${event.channel}:${threadTs}`
       const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
       if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
       return
