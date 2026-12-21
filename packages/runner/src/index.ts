@@ -726,6 +726,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       throw new StaleWriterError("Workspace restore did not complete")
     }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    const controller = new AbortController()
+    const abortCheckpoint = () => {
+      if (!reply.raw.writableFinished) controller.abort(new Error("Checkpoint client disconnected"))
+    }
+    // The request body has already been read; observe the lifetime of the response.
+    reply.raw.once("close", abortCheckpoint)
+    if (reply.raw.destroyed) abortCheckpoint()
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -740,14 +747,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             await withRunnerSpan(
               "moyai.runner.bundle_upload",
               { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
-              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins),
+              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
             )
             return bundle.bytes
-          }, archiveDeadline, nativeStateKey)
+          }, archiveDeadline, nativeStateKey, controller.signal)
         },
       )
       return reply.send({ ok: true, bytes })
     } finally {
+      reply.raw.off("close", abortCheckpoint)
       resetting = false
     }
   })

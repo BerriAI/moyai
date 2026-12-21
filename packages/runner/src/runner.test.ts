@@ -6,6 +6,7 @@ import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, 
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
 import {
   CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
@@ -497,6 +498,26 @@ createInterface({ input: process.stdin }).on("line", line => {
     return { result, attempts: Number((await readFile(join(bin, "attempts"), "utf8")).trim()) }
   }
 
+  const slowTar = (started: string) => [
+    "#!/bin/sh",
+    'echo 1 > "$(dirname "$0")/attempts"',
+    `echo "$$" > "${started}"`,
+    "exec sleep 3",
+  ].join("\n")
+
+  it("stops an in-flight workspace archive when the archive deadline expires", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-deadline-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const started = join(root, "started")
+    const { attempts } = await withStubTar(t, slowTar(started), () => assert.rejects(
+      createWorkspaceBundle(root, [], async () => assert.fail("unexpected archive"), performance.now() + 500),
+      { name: "TimeoutError" },
+    ))
+    assert.equal(attempts, 1)
+    const pid = Number(await readFile(started, "utf8"))
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+  })
+
   it("retries the checkpoint archive when tar reports a file changed as we read it", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-tar-changed-"))
     t.after(() => rm(root, { recursive: true, force: true }))
@@ -542,18 +563,14 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(attempts, 1)
   })
 
-  it("still archives on the first attempt when the retry budget is exhausted", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-expired-retry-budget-"))
+  it("does not start an archive when its deadline has already passed", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-expired-budget-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
-    const restored = join(root, "restored")
-    await mkdir(src)
-    await writeFile(join(src, "example"), "checkpoint contents")
     t.mock.method(performance, "now", () => 2_000)
-    const { attempts } = await withStubTar(t, changedWhileReadTar(0), () =>
-      createWorkspaceBundle(src, [], bundle => extractWorkspaceBundle(restored, bundle), 1_000))
-    assert.equal(attempts, 1)
-    assert.equal(await readFile(join(restored, "example"), "utf8"), "checkpoint contents")
+    await assert.rejects(createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), 1_000),
+      { name: "TimeoutError" })
+    await assert.rejects(access(src), { code: "ENOENT" })
   })
 
   it("retries successfully when the archive deadline allows another attempt", async t => {
@@ -575,20 +592,14 @@ createInterface({ input: process.stdin }).on("line", line => {
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     await mkdir(src)
-    let now = 1_000
-    t.mock.method(performance, "now", () => now)
-    const realSetTimeout = setTimeout
-    const backoff = t.mock.method(globalThis, "setTimeout", (callback: () => void, delay: number) =>
-      realSetTimeout(() => {
-        now += 1_001
-        callback()
-      }, delay))
+    let calls = 0
+    const now = t.mock.method(performance, "now", () => ++calls <= 3 ? 1_000 : 2_001)
     const { attempts } = await withStubTar(t, changedWhileReadTar(1), () =>
       assert.rejects(
         createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), 2_000),
         { code: 1, message: /file changed as we read it/ },
       ))
-    assert.equal(backoff.mock.callCount(), 1)
+    assert.equal(now.mock.callCount(), 4)
     assert.equal(attempts, 1)
   })
 
@@ -761,6 +772,28 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.ok(sym, "undici agent options are inspectable")
     assert.equal(opts[sym].headersTimeout, 0)
     assert.equal(opts[sym].bodyTimeout, 0)
+  })
+
+  it("cancels a checkpoint upload while waiting for the relay to respond", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-upload-cancel-"))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const path = join(dir, "bundle.tgz")
+    await writeFile(path, "archive")
+    const controller = new AbortController()
+    const reason = new Error("Checkpoint client disconnected")
+    const relay = createServer((req, res) => {
+      req.on("end", () => {
+        controller.abort(reason)
+        const fallback = setTimeout(() => res.writeHead(500).end(), 1_000)
+        res.once("close", () => clearTimeout(fallback))
+      })
+      req.resume()
+    })
+    await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+    t.after(() => { relay.closeAllConnections(); relay.close() })
+    const origin = `http://127.0.0.1:${(relay.address() as { port: number }).port}`
+    await assert.rejects(uploadBundle(`${origin}/checkpoint`, { path, bytes: 7 }, checkpointOrigins([origin]), controller.signal),
+      error => error === reason)
   })
 
   it("rejects cloud metadata and link-local checkpoint URLs", async () => {
@@ -1041,6 +1074,64 @@ createInterface({ input: process.stdin }).on("line", line => {
     attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session",
       "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
   })
+
+  for (const cancellation of ["budget expiry", "client disconnect"] as const) {
+    it(`releases the checkpoint gate after ${cancellation} and admits the next turn`, async t => {
+      const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-cancel-"))
+      t.after(() => rm(root, { recursive: true, force: true }))
+      const workspaceDir = join(root, "workspace")
+      const uploadPath = join(root, "checkpoint.tar.gz")
+      const uploadUrl = pathToFileURL(uploadPath).href
+      const started = join(root, "started")
+      const app = createRunnerApp({ workspaceDir })
+      t.after(() => app.close())
+      t.mock.method(AcpBridge.prototype, "runTurn", async (...[, , , emit]: Parameters<AcpBridge["runTurn"]>) => {
+        emit({ type: "complete", text: "admitted", blankFinal: false })
+      })
+      const { turnAdmissionScope } = (await app.inject("/activity")).json()
+      const headers = { [RUNNER_TURN_SCOPE_HEADER]: turnAdmissionScope }
+      const payload = { sessionId: "session", writerEpoch: 1, uploadUrl }
+      const nextTurn = () => app.inject({
+        method: "POST", url: "/turns", headers,
+        payload: { ...restoreTurnPayload("after-checkpoint", uploadUrl), restoreUrl: undefined },
+      })
+      await withStubTar(t, slowTar(started), async () => {
+        if (cancellation === "budget expiry") {
+          const result = await app.inject({
+            method: "POST", url: "/checkpoint", headers, payload: { ...payload, archiveBudgetMs: 500 },
+          })
+          assert.equal(result.statusCode, 500)
+          assert.match(result.json().error, /timeout|timed out/i)
+        } else {
+          const address = await app.listen({ port: 0, host: "127.0.0.1" })
+          const controller = new AbortController()
+          const disconnected = assert.rejects(fetch(address + "/checkpoint", {
+            method: "POST", headers: { ...headers, "content-type": "application/json" },
+            body: JSON.stringify(payload), signal: controller.signal,
+          }), { name: "AbortError" })
+          try {
+            const deadline = performance.now() + 1_000
+            while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
+            await access(started)
+          } finally {
+            controller.abort()
+            await disconnected
+          }
+        }
+        const deadline = performance.now() + 1_000
+        let turn = await nextTurn()
+        while (cancellation === "client disconnect" && turn.statusCode === 409 && performance.now() < deadline) {
+          await delay(10)
+          turn = await nextTurn()
+        }
+        assert.equal(turn.statusCode, 200, turn.body)
+        assert.match(turn.body, /"type":"complete"/)
+        const pid = Number(await readFile(started, "utf8"))
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+        await assert.rejects(access(uploadPath), { code: "ENOENT" })
+      })
+    })
+  }
 
   const lateWriteEnotempty = (dir: string) => Object.assign(
     new Error(`ENOTEMPTY: directory not empty, rmdir '${dir}'`),

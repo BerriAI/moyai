@@ -12,7 +12,7 @@ import { Agent } from "undici"
 import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 import { workspacePreparationState } from "./workspace-preparation.js"
-import { agentIsolation, isolatedHarness, workspaceGitExecutable } from "./agent-isolation.js"
+import { agentIsolation, isolatedHarness, signalIsolatedHarness, workspaceGitExecutable } from "./agent-isolation.js"
 
 const execFileAsync = promisify(execFile)
 const agentHome = "/home/moyai-agent"
@@ -148,9 +148,11 @@ const TAR_FILE_CHANGED_MESSAGE = ": file changed as we read it"
 const BUNDLE_TAR_ATTEMPTS = 3
 const BUNDLE_TAR_RETRY_DELAY_MS = 150
 
-async function archiveAsAgent(args: string[], manifest: Buffer, path: string) {
+async function archiveAsAgent(args: string[], manifest: Buffer, path: string, signal?: AbortSignal) {
+  signal?.throwIfAborted()
   const tar = isolatedHarness("tar", args)
   const child = spawn(tar.executable, tar.args, {
+    detached: true,
     env: { PATH: process.env.PATH, LC_ALL: "C" },
     stdio: ["pipe", "pipe", "pipe"],
   })
@@ -162,12 +164,21 @@ async function archiveAsAgent(args: string[], manifest: Buffer, path: string) {
     child.once("error", reject)
     child.once("close", code => code === 0 ? resolve() : reject(Object.assign(new Error("Could not archive the workspace"), { code, stderr })))
   })
+  const stop = () => {
+    if (!child.pid) return
+    signalIsolatedHarness(child.pid, "SIGKILL")
+    try { process.kill(child.pid, "SIGKILL") } catch { /* Already exited or running as the agent UID. */ }
+  }
+  signal?.addEventListener("abort", stop, { once: true })
   try {
-    await Promise.all([exit, pipeline(child.stdout, createWriteStream(path, { mode: 0o600 }))])
+    await Promise.all([exit, pipeline(child.stdout, createWriteStream(path, { mode: 0o600 }), { signal })])
   } catch (error) {
-    child.kill()
+    if (!signal?.aborted) stop()
     await exit.catch(() => {})
+    signal?.throwIfAborted()
     throw error
+  } finally {
+    signal?.removeEventListener("abort", stop)
   }
 }
 
@@ -178,7 +189,7 @@ function changedWhileArchiving(error: unknown): boolean {
 
 type WorkspaceBundle = { path: string; bytes: number }
 
-async function sealNativeState(scratch: string, extraPaths: string[], key: string) {
+async function sealNativeState(scratch: string, extraPaths: string[], key: string, signal?: AbortSignal) {
   const targets = [...new Set(extraPaths.flatMap(path => nativeHomePaths[path] ?? []))]
   if (!targets.length) return false
   const nonce = randomBytes(12)
@@ -188,10 +199,10 @@ async function sealNativeState(scratch: string, extraPaths: string[], key: strin
     "-czf", "-", "--ignore-failed-read",
     ...hardExcludes.concat(ambiguousNames, ".env.*", "auth.json", "*.lock").flatMap(p => ["--exclude", p]),
     "-C", agentHome, ...targets,
-  ], Buffer.alloc(0), archive)
+  ], Buffer.alloc(0), archive, signal)
   const sealed = join(scratch, nativeStateEntry)
   await writeFile(sealed, nonce, { mode: 0o640 })
-  await pipeline(createReadStream(archive), cipher, createWriteStream(sealed, { flags: "a" }))
+  await pipeline(createReadStream(archive), cipher, createWriteStream(sealed, { flags: "a" }), { signal })
   const file = await open(sealed, "a")
   try { await file.write(cipher.getAuthTag()) }
   finally { await file.close() }
@@ -206,7 +217,16 @@ export async function createWorkspaceBundle<T>(
   use: (bundle: WorkspaceBundle) => Promise<T>,
   archiveDeadline?: number,
   nativeStateKey?: string,
+  signal?: AbortSignal,
 ): Promise<T> {
+  let archiveSignal = signal
+  if (archiveDeadline !== undefined) {
+    const remainingMs = Math.ceil(archiveDeadline - performance.now())
+    if (remainingMs <= 0) throw new DOMException("Workspace archive timed out", "TimeoutError")
+    const timeout = AbortSignal.timeout(Math.min(remainingMs, 2 ** 31 - 1))
+    archiveSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+  }
+  archiveSignal?.throwIfAborted()
   await mkdir(workspaceDir, { recursive: true })
   const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
   const outPath = join(scratch, "workspace.tar.gz")
@@ -214,7 +234,7 @@ export async function createWorkspaceBundle<T>(
   const excludeArgs = hardExcludes.flatMap((p) => ["--exclude", p])
   const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
   try {
-    const hasNativeState = agentIsolation && nativeStateKey && await sealNativeState(scratch, extraPaths, nativeStateKey)
+    const hasNativeState = agentIsolation && nativeStateKey && await sealNativeState(scratch, extraPaths, nativeStateKey, archiveSignal)
     const tracked = await trackedWorkspacePaths(workspaceDir)
     const manifest = join(scratch, "tracked")
     if (!agentIsolation) await writeFile(manifest, tracked)
@@ -235,21 +255,28 @@ export async function createWorkspaceBundle<T>(
     for (let attempt = 1; ; attempt++) {
       const startedAt = performance.now()
       try {
-        if (agentIsolation) await archiveAsAgent(tarArgs, tracked, outPath)
-        else await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" } })
+        archiveSignal?.throwIfAborted()
+        if (agentIsolation) await archiveAsAgent(tarArgs, tracked, outPath, archiveSignal)
+        else await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" }, signal: archiveSignal })
         break
       } catch (error) {
+        archiveSignal?.throwIfAborted()
         // A concurrent write during the snapshot is transient: retry the whole archive
         // rather than uploading the unfaithful one. Any other failure stays fatal.
         if (!changedWhileArchiving(error) || attempt >= BUNDLE_TAR_ATTEMPTS) throw error
         const finishedAt = performance.now()
         const durationMs = finishedAt - startedAt
         if (archiveDeadline !== undefined && archiveDeadline - finishedAt < BUNDLE_TAR_RETRY_DELAY_MS + durationMs) throw error
-        await new Promise(resolve => setTimeout(resolve, BUNDLE_TAR_RETRY_DELAY_MS))
+        await delay(BUNDLE_TAR_RETRY_DELAY_MS, undefined, { signal: archiveSignal }).catch(error => {
+          archiveSignal?.throwIfAborted()
+          throw error
+        })
         if (archiveDeadline !== undefined && archiveDeadline - performance.now() < durationMs) throw error
       }
     }
-    return await use({ path: outPath, bytes: (await stat(outPath)).size })
+    const { size: bytes } = await stat(outPath)
+    archiveSignal?.throwIfAborted()
+    return await use({ path: outPath, bytes })
   } finally {
     await rm(scratch, { recursive: true, force: true })
   }
@@ -400,20 +427,23 @@ function trustedCheckpointUrl(parsed: URL, allowed: ReadonlySet<string>): URL {
  */
 export const checkpointUploadDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
 
-export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed: ReadonlySet<string>): Promise<void> {
+export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed: ReadonlySet<string>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
   const parsed = new URL(url)
   assertBundleUrl(parsed)
   if (parsed.protocol === "file:") {
     const filePath = fileURLToPath(parsed)
     await mkdir(join(filePath, ".."), { recursive: true })
+    signal?.throwIfAborted()
     await copyFile(bundle.path, filePath)
     return
   }
   const target = trustedCheckpointUrl(parsed, allowed)
   const body = createReadStream(bundle.path)
+  const timeout = AbortSignal.timeout(CHECKPOINT_UPLOAD_TIMEOUT_MS)
   const options = {
     method: "PUT", redirect: "error" as const, duplex: "half" as const,
-    signal: AbortSignal.timeout(CHECKPOINT_UPLOAD_TIMEOUT_MS),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     dispatcher: checkpointUploadDispatcher,
     headers: injectRunnerTraceHeaders({ "content-type": "application/gzip", "content-length": String(bundle.bytes) }),
     body,
