@@ -20,7 +20,7 @@ export class GitHubApiError extends GitHubAccessError {
 
 export function githubHttpFailureStatus(response: Response, detail: string) {
   return response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" ||
-    response.headers.has("retry-after") || /\brate limit\b/i.test(detail)) ? 429 : response.status
+    response.headers.has("retry-after") || /rate limit|abuse detection/i.test(detail)) ? 429 : response.status
 }
 
 class GitHubPageHttpError extends GitHubAccessError {
