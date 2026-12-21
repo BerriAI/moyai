@@ -82,6 +82,7 @@ interface NewSession extends HarnessSubject {
   harnessId?: string
   blueprintId?: string
   modelId?: string
+  reasoningEffort?: Session["reasoningEffort"]
   folderId?: string | null
   boardStage?: Session["boardStage"]
   backlogDraft?: Session["backlogDraft"]
@@ -116,6 +117,7 @@ interface TurnInput {
   sessionId: string
   prompt: string
   modelId?: string
+  reasoningEffort?: Session["reasoningEffort"]
   operationKey?: string
   userId: string
   teamId?: string | null
@@ -926,6 +928,7 @@ export class SessionOrchestrator {
       harnessId: harness.id,
       blueprintId: blueprint.id,
       modelId: params.modelId,
+      reasoningEffort: params.reasoningEffort ?? null,
       runtimeProfile: blueprint.runtimeProfile,
       status: "idle",
       nativeSessionId: null,
@@ -1065,6 +1068,7 @@ export class SessionOrchestrator {
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
         modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
+        reasoningEffort: input.prepared ? input.reasoningEffort : undefined,
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
         initiator,
         mentions: input.mentions,
@@ -1143,10 +1147,14 @@ export class SessionOrchestrator {
       modelId = !session.botChatModelOverride && bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
+    // A web model switch and its new effort arrive together on the first message.
+    const reasoningEffort = modelId === session.modelId ? session.reasoningEffort ?? null
+      : modelId === params.modelId ? params.reasoningEffort ?? null : null
     const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
     if (modelId !== session.modelId || clearStage || session.backlogDraft) {
       await store.updateSession(session.id, {
         modelId,
+        ...(modelId !== session.modelId && { reasoningEffort }),
         ...(clearStage && { boardStage: null }),
         ...(session.backlogDraft && { backlogDraft: null }),
       })
@@ -1161,7 +1169,7 @@ export class SessionOrchestrator {
     const initiator = (!params.background || delegatedChild) && (!params.followup || timer) && params.initiator
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
-      prompt: params.prompt, harnessId: session.harnessId, modelId,
+      prompt: params.prompt, harnessId: session.harnessId, modelId, reasoningEffort,
       initiatorUserId: automationCreatorId ?? (initiator ? initiator.userId : null),
       initiatorSource: automationCreatorId ? "automation" : initiator ? initiator.source : "system",
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
@@ -1988,7 +1996,7 @@ export class SessionOrchestrator {
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
     await repositories.revalidate?.()
-    const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
+    const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId, run.reasoningEffort)
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,
@@ -3431,12 +3439,15 @@ export class SessionOrchestrator {
     const harness = this.getHarness(params.harnessId)
     const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
     const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
-    const patchFor = (bot: { harnessId: string; modelId: string }) => ({
-      harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
-      modelId: params.modelId ?? (source.botChatModelOverride ? source.modelId
+    const patchFor = (bot: { harnessId: string; modelId: string }) => {
+      const modelId = params.modelId ?? (source.botChatModelOverride ? source.modelId
         : bot.harnessId === harness.id ? bot.modelId
-        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId),
-    })
+        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId)
+      return {
+        harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
+        modelId, ...(modelId !== source.modelId && { reasoningEffort: null }),
+      }
+    }
     const authorize = async (store: Store, current: Session) => {
       const bot = await store.getBot(botId)
       if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {

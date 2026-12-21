@@ -47,6 +47,17 @@ export function registerCatalogRoutes(
     models: await gateway.listModels(getRequestUser(request, config)?.id),
   }))
 
+  // Lazy lookup for effort pickers: levels the named model accepts, empty when
+  // it takes none (or the gateway does not say).
+  app.get("/api/models/efforts", async (request, reply) => {
+    const query = z.object({ model: z.string().min(1).max(512) }).safeParse(request.query)
+    if (!query.success) return reply.code(400).send({ error: "Name a model to look up." })
+    reply.header("cache-control", "private, no-store")
+    return {
+      efforts: await gateway.supportedEfforts(query.data.model, getRequestUser(request, config)?.id) ?? [],
+    }
+  })
+
   // Browser and agent actions use the same schemas, role checks and gateway routes.
   app.post("/api/management", { bodyLimit: GATEWAY_REQUEST_BYTES }, async (request, reply) => {
     const user = getRequestUser(request, config)

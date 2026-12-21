@@ -18,7 +18,7 @@ import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
 import { SlackInbox } from "./inbox.js"
-import { slackCommandHelp, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
+import { slackCommandHelp, type SlackEffortCatalog, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents } from "./thread.js"
@@ -87,6 +87,7 @@ async function setup(
   setStatus = async (_token: string, _channel: string, _threadTs: string, _status: string) => {},
   workspaceConfig = config,
   listModels?: SlackModelCatalog,
+  listEfforts?: SlackEffortCatalog,
 ) {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
@@ -168,6 +169,7 @@ async function setup(
     async (url, text, replace) => {
       responses.push({ url, text, replace })
     },
+    listEfforts,
   )
   const workspace = makeWorkspace()
   await workspace.saveApp(null, appCreds)
@@ -3499,8 +3501,8 @@ test("a turn without a reply tool sends one private notice and keeps its final t
   assert.match((await send(slackEvent("fallback")))!, /Open the session in Moyai/)
 })
 
-async function sharedThread(t: import("node:test").TestContext, listModels?: SlackModelCatalog) {
-  const ctx = await setup(undefined, undefined, undefined, config, listModels)
+async function sharedThread(t: import("node:test").TestContext, listModels?: SlackModelCatalog, listEfforts?: SlackEffortCatalog) {
+  const ctx = await setup(undefined, undefined, undefined, config, listModels, listEfforts)
   const { store, workspace, signIn, login, send } = ctx
   t.after(() => workspace.close())
   await signIn("first")
@@ -4071,6 +4073,21 @@ test("a withdrawn steering mention is not a permission denial", { timeout: 5000 
   assert.ok(!logs.mock.calls.some(call => String(call.arguments[0]).includes('"slack.reason":"not_allowed_to_steer"')))
 })
 
+test("!effort distinguishes a model without levels from an unavailable catalog", async t => {
+  let levels: Awaited<ReturnType<SlackEffortCatalog>> = []
+  const { starts, send, reply, store } = await sharedThread(t, undefined, async () => levels)
+  const command = (ts: string, text: string) => send(reply(ts, text, "U2"))
+  assert.match((await command("1700.101", "!effort high"))!, /doesn’t declare effort levels/)
+  assert.match((await command("1700.102", "!effort"))!, /doesn’t declare effort levels/)
+  levels = undefined
+  assert.match((await command("1700.103", "!effort high"))!, /couldn’t confirm/)
+  assert.match((await command("1700.104", "!effort"))!, /couldn’t confirm/)
+  assert.equal((await store.getSession(starts[0].sessionId))?.reasoningEffort, null)
+  levels = ["low", "high"]
+  assert.match((await command("1700.105", "!effort high"))!, /High.*from the next turn/)
+  assert.equal((await store.getSession(starts[0].sessionId))?.reasoningEffort, "high")
+})
+
 test("session commands show and change the model for the thread owner only", async t => {
   const { starts, send, reply, store } = await sharedThread(t)
   const sessionId = starts[0].sessionId
@@ -4078,7 +4095,9 @@ test("session commands show and change the model for the thread owner only", asy
   assert.equal(await send(reply("1700.102", "!help")), slackCommandHelp)
   assert.match((await send(reply("1700.103", "!model", "U2")))!, /model `anthropic\/claude-fable-5`/)
   assert.match((await send(reply("1700.104", "!model test/model-x")))!, /Only the session owner can change the harness or model/)
+  await store.updateSession(sessionId, { reasoningEffort: "max" })
   assert.match((await send(reply("1700.105", "!model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
+  assert.equal((await store.getSession(sessionId))!.reasoningEffort, null)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   assert.equal(await preferredModel(store, user.subject), "test/model-x")
   assert.match((await send(reply("1700.106", "!model test/model-x", "U2")))!, /Already using/)

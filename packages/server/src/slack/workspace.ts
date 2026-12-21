@@ -11,7 +11,7 @@ import type { SlackAuthorship } from "./avatar.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackMessageId, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
-import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
+import { parseSlackCommand, SlackSessionCommands, type SlackEffortCatalog, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
 import { ProfileStore } from "../profiles.js"
 import { SlackSteering } from "./steering.js"
@@ -379,6 +379,7 @@ export class SlackWorkspace {
     isActive?: (directoryId: string) => Promise<boolean>,
     listModels?: SlackModelCatalog,
     private readonly respondInteraction = respondToInteraction,
+    listEfforts?: SlackEffortCatalog,
   ) {
     this.sessionSecret = config.sessionSecret
     this.providedApp = config.slackApp
@@ -394,7 +395,7 @@ export class SlackWorkspace {
     this.profiles = new ProfileStore(store, this.box)
     const commands = new SlackSessionCommands(
       store, this.messages, this.threads, sessions, id => this.sessionLink(id),
-      listModels, this.profiles, config)
+      listModels, this.profiles, config, listEfforts)
     this.commands = commands
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
       installation => this.botClient(installation), commands)
@@ -1104,6 +1105,10 @@ export class SlackWorkspace {
     if (click.kind === "agent") {
       if (!click.harnessId) return respond("Pick a harness from the dropdown first, then tap Save.")
       return respond(await this.commands.applyPick(request, sender, session, { harnessId: click.harnessId }))
+    }
+    if (click.kind === "effort") {
+      if (!click.effort) return respond("Pick an effort from the dropdown first, then tap Save.")
+      return respond(await this.commands.applyPick(request, sender, session, { effort: click.effort }))
     }
     if (!click.modelId) return respond("Pick a model from the dropdown first, then tap Save.")
     return respond(await this.commands.applyPick(request, sender, session, { modelId: click.modelId }))
