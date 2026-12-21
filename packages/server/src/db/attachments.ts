@@ -22,6 +22,7 @@ export interface AttachmentStore {
   discard(owner: Owner, id: string): Promise<void>
   claim(session: Session, ids: string[]): Promise<Upload[]>
   read(sessionId: string, id: string): Promise<File | undefined>
+  readImport(sessionId: string, reference: string): Promise<File | undefined>
 }
 
 // A closed tab cannot remove its drafts. Each person keeps their newest drafts for a day: a new file is never
@@ -144,6 +145,13 @@ export class PostgresAttachments implements AttachmentStore {
       "SELECT storage_id, chunks FROM web_uploads WHERE session_id = $1 AND id = $2", [sessionId, id])
     if (row?.chunks) return this.file(row.storage_id, row.chunks, "SELECT data FROM web_upload_chunks WHERE storage_id = $1 AND seq = $2")
     if (row) return this.bucket?.get(id)
+  }
+
+  async readImport(sessionId: string, reference: string) {
+    const { rows: [row] } = await this.pool.query<{ id: string; chunks: number }>(
+      "SELECT id, chunks FROM session_attachments WHERE session_id = $1 AND reference = $2 AND chunks IS NOT NULL",
+      [sessionId, reference])
+    if (row) return this.file(row.id, row.chunks)
   }
 
   async open(source: Source) {
@@ -269,6 +277,11 @@ export class MemoryAttachments implements AttachmentStore {
   async read(sessionId: string, id: string) {
     const held = this.uploads.get(id)
     if (held?.parts && held.chats.has(sessionId)) return { head: held.parts[0], body: Readable.from(held.parts, { objectMode: false }) }
+  }
+
+  async readImport(sessionId: string, reference: string) {
+    const parts = await this.sessions.get(sessionId)?.get(reference)
+    if (parts) return { head: parts[0] ?? Buffer.alloc(0), body: Readable.from(parts, { objectMode: false }) }
   }
 
   async open(source: Source): Promise<File> {

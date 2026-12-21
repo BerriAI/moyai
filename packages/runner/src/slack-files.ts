@@ -6,6 +6,7 @@ import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
 import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload } from "@moyai/shared"
 import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
+import { failedTool } from "./tool-errors.js"
 
 const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
 
@@ -32,6 +33,18 @@ async function failure(response: Response, upload = false) {
     case 424: return result("Ask a workspace admin to add files:read and files:write and reinstall the Slack app.", true)
     case 429: return result("Slack is rate limiting file requests. Try again later.", true)
     default: return result("Slack could not complete the file transfer.", true)
+  }
+}
+
+async function avatarFailure(response: Response) {
+  await response.body?.cancel().catch(() => {})
+  switch (response.status) {
+    case 400: return failedTool("slack.avatar_invalid_arguments", "Use a Slack user ID from the conversation.")
+    case 403: return failedTool("slack.avatar_access_denied", "Check Slack access, the file’s conversation and your channel membership.")
+    case 404: return failedTool("slack.avatar_user_not_found", "No Slack user with that ID is visible in this workspace.")
+    case 424: return failedTool("slack.avatar_missing_scope", "Ask a workspace admin to add users:read and reinstall the Slack app.")
+    case 429: return failedTool("slack.avatar_rate_limited", "Slack is rate limiting file requests. Try again later.")
+    default: return failedTool("slack.avatar_transfer_failed", "Slack could not complete the file transfer.")
   }
 }
 
@@ -83,10 +96,10 @@ function fileMcp(
         method: "POST", redirect: "error", headers: { authorization, "content-type": "application/json" },
         body: JSON.stringify(input), signal: active,
       })
-      if (!response.ok) return failure(response)
+      if (!response.ok) return avatarFailure(response)
       return result("Saved " + await saveAttachment(workspace, response, active))
     } catch {
-      return result("Slack profile picture download interrupted. No file was saved.", true)
+      return failedTool("slack.avatar_interrupted", "Slack profile picture download interrupted. No file was saved.")
     }
   })
 

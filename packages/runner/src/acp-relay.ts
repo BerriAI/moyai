@@ -11,6 +11,8 @@ import { artifactHttpErrorClass, isArtifactTool } from "./artifact-tool-errors.j
 import { failedTool } from "./tool-errors.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
+const relayPorts = new Set<number>()
+export const isAcpRelayPort = (port: number) => relayPorts.has(port)
 type Endpoint = { url: string; headers: Record<string, string> }
 type Gateway = Endpoint & {
   scriptToken?: string
@@ -567,6 +569,8 @@ export class AcpRelay {
       this.server.listen(0, "127.0.0.1", () => {
         const address = this.server.address()
         if (!address || typeof address === "string") return reject(new Error("ACP relay did not bind"))
+        relayPorts.add(address.port)
+        this.server.once("close", () => relayPorts.delete(address.port))
         this.server.unref()
         resolve(`http://127.0.0.1:${address.port}`)
       })
