@@ -96,8 +96,10 @@ export class HindsightSettings {
         }
       }
       for (const entry of this.parseStored(row?.value)) {
+        const key = this.entryKey(entry.userId, entry.botId)
         const token = this.openToken(entry)
-        if (token) map.set(this.entryKey(entry.userId, entry.botId), { url: entry.url, token })
+        if (token) map.set(key, { url: entry.url, token })
+        else map.delete(key)
       }
       return map
     })

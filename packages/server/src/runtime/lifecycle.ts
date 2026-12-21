@@ -2111,7 +2111,9 @@ export class SessionOrchestrator {
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
     const hindsight = userId === session.userId && policy?.hasMemory
-      ? (await this.hindsightSettings?.lookup(userId, policy.bot.id) ?? this.config.hindsightMcp?.[userId]?.[policy.bot.id])
+      ? (this.hindsightSettings
+          ? await this.hindsightSettings.lookup(userId, policy.bot.id)
+          : this.config.hindsightMcp?.[userId]?.[policy.bot.id])
       : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.hasMemory ? policy.bot : null, userId) : undefined

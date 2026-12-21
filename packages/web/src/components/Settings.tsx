@@ -124,8 +124,10 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
             ? <GatewaySettings accountId={account.id} onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />
             : <section className="settings-section">
                 <PanelHeader title="AI Gateway"
-                  description="Configure LiteLLM request tags and static OAuth login registration for this deployment." />
-                <GatewayOptionsCard />
+                  description={account?.mode === "litellm"
+                    ? "Configure LiteLLM request tags and static OAuth login registration for this deployment."
+                    : "Configure LiteLLM request tags for this deployment."} />
+                <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
               </section>
         )}
         {active === "harnesses" && admin && <HarnessSettings onChanged={onCatalogChange} />}
@@ -837,7 +839,7 @@ function GatewaySettings({ accountId, onSave, signedInWithSso }: {
     {settings?.method === "personal-key" && !signedInWithSso && <PersonalGateway accountId={accountId} key={settings.updatedAt} />}
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
-    <GatewayOptionsCard />
+    <GatewayOptionsCard showLoginRegistration={false} />
   </section>
 }
 

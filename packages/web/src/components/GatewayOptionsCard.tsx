@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage, useLoad } from "./ManagementUI"
 
-export function GatewayOptionsCard() {
+export function GatewayOptionsCard({ showLoginRegistration = true }: { showLoginRegistration?: boolean } = {}) {
   const { data: options, setData, error } = useLoad<GatewayOptionsView>(api.gatewayOptions)
   const [saved, setSaved] = React.useState("")
   if (error) return <ErrorNotice>{error}</ErrorNotice>
@@ -12,14 +12,16 @@ export function GatewayOptionsCard() {
   return <GatewayOptionsForm
     key={options.updatedAt ?? "defaults"}
     options={options}
+    showLoginRegistration={showLoginRegistration}
     saved={saved}
     onEdit={() => setSaved("")}
     onChange={(next, message) => { setData(next); setSaved(message) }}
   />
 }
 
-function GatewayOptionsForm({ options, saved, onEdit, onChange }: {
+function GatewayOptionsForm({ options, showLoginRegistration, saved, onEdit, onChange }: {
   options: GatewayOptionsView
+  showLoginRegistration: boolean
   saved: string
   onEdit: () => void
   onChange: (next: GatewayOptionsView, message: string) => void
@@ -43,11 +45,13 @@ function GatewayOptionsForm({ options, saved, onEdit, onChange }: {
       const input: GatewayOptionsInput = {
         requestTagsEnabled,
         extraRequestTags,
-        ...(clearRegistration
-          ? { loginRegistration: null }
-          : loginRegistration.trim()
-            ? { loginRegistration: loginRegistration.trim() }
-            : {}),
+        ...(showLoginRegistration
+          ? (clearRegistration
+              ? { loginRegistration: null }
+              : loginRegistration.trim()
+                ? { loginRegistration: loginRegistration.trim() }
+                : {})
+          : {}),
       }
       const next = await api.saveGatewayOptions(input)
       setLoginRegistration("")
@@ -79,7 +83,7 @@ function GatewayOptionsForm({ options, saved, onEdit, onChange }: {
     {formError && <ErrorNotice>{formError}</ErrorNotice>}
     <div className="settings-card">
       <div className="settings-card-body">
-        <h3 className="settings-card-title">Request tags &amp; login registration</h3>
+        <h3 className="settings-card-title">{showLoginRegistration ? "Request tags & login registration" : "Request tags"}</h3>
         <label className="management-check">
           <input type="checkbox" checked={requestTagsEnabled}
             onChange={e => { onEdit(); setRequestTagsEnabled(e.target.checked) }} />
@@ -89,25 +93,29 @@ function GatewayOptionsForm({ options, saved, onEdit, onChange }: {
           <input className="management-input" value={extraTagsText} placeholder="team:platform, env:prod"
             onChange={e => { onEdit(); setExtraTagsText(e.target.value) }} />
         </Field>
-        <Field label="Static LiteLLM login registration JSON (optional, encrypted at rest)">
-          {options.hasLoginRegistration && !clearRegistration && (
-            <p className="management-muted">
-              Saved registration
-              {options.loginRegistrationSummary
-                ? `: issuer ${options.loginRegistrationSummary.issuer} (client ${options.loginRegistrationSummary.clientId})`
-                : " is active."}
-            </p>
-          )}
-          <textarea className="management-input" rows={4} value={loginRegistration}
-            placeholder={options.hasLoginRegistration ? "Leave blank to keep saved registration, or paste new JSON to replace…" : '{"gateway":"...","issuer":"...","authorize":"...","client_id":"...","callback":"..."}'}
-            onChange={e => { onEdit(); setClearRegistration(false); setLoginRegistration(e.target.value) }} />
-        </Field>
-        {options.hasLoginRegistration && (
-          <label className="management-check">
-            <input type="checkbox" checked={clearRegistration}
-              onChange={e => { onEdit(); setClearRegistration(e.target.checked) }} />
-            Clear saved static login registration (fall back to dynamic discovery)
-          </label>
+        {showLoginRegistration && (
+          <>
+            <Field label="Static LiteLLM login registration JSON (optional, encrypted at rest)">
+              {options.hasLoginRegistration && !clearRegistration && (
+                <p className="management-muted">
+                  Saved registration
+                  {options.loginRegistrationSummary
+                    ? `: issuer ${options.loginRegistrationSummary.issuer} (client ${options.loginRegistrationSummary.clientId})`
+                    : " is active."}
+                </p>
+              )}
+              <textarea className="management-input" rows={4} value={loginRegistration}
+                placeholder={options.hasLoginRegistration ? "Leave blank to keep saved registration, or paste new JSON to replace…" : '{"gateway":"...","issuer":"...","authorize":"...","client_id":"...","callback":"..."}'}
+                onChange={e => { onEdit(); setClearRegistration(false); setLoginRegistration(e.target.value) }} />
+            </Field>
+            {options.hasLoginRegistration && (
+              <label className="management-check">
+                <input type="checkbox" checked={clearRegistration}
+                  onChange={e => { onEdit(); setClearRegistration(e.target.checked) }} />
+                Clear saved static login registration (fall back to dynamic discovery)
+              </label>
+            )}
+          </>
         )}
       </div>
     </div>

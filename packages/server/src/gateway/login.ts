@@ -305,18 +305,21 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   get gatewayUiRoot() { return this.issuer }
 
   private async registration(): Promise<Registration> {
-    const saved = await this.options?.loginRegistration()
-    if (saved) {
-      const registration = Registration.parse(JSON.parse(saved))
-      const issuer = signInEndpoint(registration.issuer, "LiteLLM issuer")
-      if (registration.gateway !== this.root || registration.callback !== this.callback
-        || registration.authorize !== `${issuer}/authorize`) {
-        throw new Error("The LiteLLM registration must match this gateway and Moyai callback.")
+    if (this.options) {
+      const saved = await this.options.loginRegistration()
+      if (saved) {
+        const registration = Registration.parse(JSON.parse(saved))
+        const issuer = signInEndpoint(registration.issuer, "LiteLLM issuer")
+        if (registration.gateway !== this.root || registration.callback !== this.callback
+          || registration.authorize !== `${issuer}/authorize`) {
+          throw new Error("The LiteLLM registration must match this gateway and Moyai callback.")
+        }
+        this.setIssuer(issuer)
+        return registration
       }
-      this.setIssuer(issuer)
-      return registration
+    } else if (this.configured) {
+      return this.configured
     }
-    if (this.configured) return this.configured
     if (this.cached && this.cached.until > Date.now()) return this.cached.registration
     const discovery = await fetch(`${this.root}/.well-known/litellm-cli-auth`, {
       redirect: "error", signal: AbortSignal.timeout(10000),
