@@ -279,6 +279,19 @@ test("Slack delivery logs the formatted body shape without logging the reply or 
   ])
 })
 
+test("Slack delivery logs the resolved DM channel when posting to a user ID", async t => {
+  const post = t.mock.method(WebClient.prototype, "apiCall", async (_method: string, _args: unknown) => ({
+    ok: true, channel: "D1", ts: "1700.101",
+  }))
+  const log = t.mock.method(console, "info", (_line: string) => {})
+  await deliverSlackReply(randomUUID(), { channel: "U2", senderId: "U2" }, "Hello")
+  assert.equal(post.mock.callCount(), 1)
+  assert.equal(post.mock.calls[0].arguments[0], "chat.postMessage")
+  assert.equal((post.mock.calls[0].arguments[1] as { channel: string }).channel, "U2")
+  assert.equal(log.mock.callCount(), 1)
+  assert.equal(JSON.parse(log.mock.calls[0].arguments[0])["slack.channel.id"], "D1")
+})
+
 async function webChat(t: import("node:test").TestContext) {
   const ctx = await setup()
   const { workspace, sessions, login, store, signIn, send, link } = ctx

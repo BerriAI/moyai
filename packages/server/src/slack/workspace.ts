@@ -239,7 +239,7 @@ export async function deliverSlackReply(
     ...identity,
     unfurl_links: false, unfurl_media: false,
   }))
-  slackPostDelivered(target.channel, sent.ts, body, Boolean(link), Boolean(blocks?.length))
+  slackPostDelivered(sent.channel ?? target.channel, sent.ts, body, Boolean(link), Boolean(blocks?.length))
   return sent.ts
 }
 
