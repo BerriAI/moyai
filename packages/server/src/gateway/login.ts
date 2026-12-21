@@ -208,7 +208,6 @@ export class GatewayLogin implements DelegatedGatewayLogin {
   readonly startPath = "/api/auth/litellm/start"
   readonly callbackPath = "/auth/litellm/callback"
   private readonly callback: string
-  private readonly defaultIssuer: string
   private readonly sessionSecret: string
   private issuer: string
   private key: Buffer
@@ -233,7 +232,6 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       }
       this.configured = registration
     }
-    this.defaultIssuer = issuer
     this.issuer = issuer
     this.key = this.deriveKey(issuer)
     this.subjects = new SubjectIndex(store, this)
