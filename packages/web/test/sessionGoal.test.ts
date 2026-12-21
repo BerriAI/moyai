@@ -78,4 +78,23 @@ test("the goal card shows the objective and state, and expands to criteria and t
 
   await render({ ...goal, state: "cancelled" })
   assert.equal(container.querySelector("details.session-goal"), null)
+
+  // Clicking a goal control passes the updated goal back to the caller so buttons refresh immediately.
+  const pausedGoal: SessionGoal = { ...goal, state: "paused", updatedAt: "2026-12-17T10:25:00.000Z" }
+  const originalFetch = globalThis.fetch
+  cleanup.push(() => { globalThis.fetch = originalFetch })
+  globalThis.fetch = (async () => new Response(JSON.stringify({ ok: true, goal: pausedGoal }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  })) as typeof fetch
+  let received: SessionGoal | null | undefined
+  await act(() => root.render(React.createElement(Card, {
+    goal,
+    sessionId: "s1",
+    onChange: next => { received = next },
+  })))
+  const pauseBtn = [...container.querySelectorAll<HTMLButtonElement>(".goal-actions button")]
+    .find(button => button.textContent === "Pause")!
+  await act(async () => { pauseBtn.click(); await Promise.resolve() })
+  assert.deepEqual(received, pausedGoal)
 })
