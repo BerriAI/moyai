@@ -4,10 +4,14 @@ import type { GatewaySettings } from "./settings.js"
 import type { AccountLogin } from "../auth/account-login.js"
 import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
 
-const SPEND_REQUEST_TIMEOUT_MS = 10_000
-const SPEND_PAGE_SIZE = 100
-const SPEND_MAX_PAGES = 20
-const SPEND_CACHE_TTL_MS = 30_000
+const SPEND_REQUEST_TIMEOUT_MS = 20_000
+// LiteLLM caps /spend/logs/v2 page_size at 1000.
+const SPEND_PAGE_SIZE = 1000
+const SPEND_MAX_PAGES = 50
+const SPEND_PAGE_CONCURRENCY = 6
+// Serve cached spend instantly for this long, then refresh in the background.
+const SPEND_CACHE_FRESH_MS = 60_000
+const SPEND_CACHE_STALE_MS = 15 * 60_000
 
 const SpendLogRowSchema = z.object({
   request_id: z.string().optional(),
@@ -68,9 +72,15 @@ export interface GatewaySpendFetcher {
 }
 
 interface CacheEntry {
-  expiresAt: number
+  fetchedAt: number
   result: GatewaySpendResult
 }
+
+type SpendPage =
+  | { kind: "ok"; rows: z.infer<typeof SpendLogRowSchema>[]; totalPages: number | undefined }
+  | { kind: "fallback" }
+  | { kind: "bad-payload" }
+  | { kind: "failure"; result: GatewaySpendResult }
 
 function safeNonNegative(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0
@@ -154,6 +164,7 @@ function normalizeSpendRow(row: z.infer<typeof SpendLogRowSchema>): GatewaySpend
 
 export class GatewaySpendClient implements GatewaySpendFetcher {
   private readonly cache = new Map<string, CacheEntry>()
+  private readonly inflight = new Map<string, Promise<GatewaySpendResult>>()
 
   constructor(
     private readonly config: AppConfig,
@@ -169,19 +180,31 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     refresh?: boolean
   }): Promise<GatewaySpendResult> {
     const cacheKey = JSON.stringify([params.startDate, params.endDate, params.userId ?? "", params.revision ?? ""])
-    const now = Date.now()
-    if (!params.refresh) {
-      const cached = this.cache.get(cacheKey)
-      if (cached && cached.expiresAt > now) return cached.result
+    const cached = this.cache.get(cacheKey)
+    const age = cached ? Date.now() - cached.fetchedAt : Infinity
+    if (!params.refresh && cached && age < SPEND_CACHE_STALE_MS) {
+      if (age >= SPEND_CACHE_FRESH_MS) void this.load(cacheKey, params).catch(() => undefined)
+      return cached.result
     }
+    return this.load(cacheKey, params)
+  }
 
-    const result = await this.loadSpendLogs(params)
-    if (this.cache.size >= 64) {
-      const oldest = this.cache.keys().next().value
-      if (oldest) this.cache.delete(oldest)
-    }
-    this.cache.set(cacheKey, { expiresAt: now + SPEND_CACHE_TTL_MS, result })
-    return result
+  private load(cacheKey: string, params: { startDate: string; endDate: string; userId?: string; revision?: string }) {
+    const pending = this.inflight.get(cacheKey)
+    if (pending) return pending
+    const promise = this.loadSpendLogs(params).then(result => {
+      if (result.source === "litellm") {
+        this.cache.delete(cacheKey)
+        if (this.cache.size >= 64) {
+          const oldest = this.cache.keys().next().value
+          if (oldest) this.cache.delete(oldest)
+        }
+        this.cache.set(cacheKey, { fetchedAt: Date.now(), result })
+      }
+      return result
+    }).finally(() => this.inflight.delete(cacheKey))
+    this.inflight.set(cacheKey, promise)
+    return promise
   }
 
   private async loadSpendLogs(params: {
@@ -240,57 +263,95 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     return null
   }
 
+  private async fetchV2Page(
+    params: { startDate: string; endDate: string; userId?: string; revision?: string },
+    page: number,
+  ): Promise<SpendPage> {
+    const query = new URLSearchParams({
+      start_date: params.startDate,
+      end_date: params.endDate,
+      page: String(page),
+      page_size: String(SPEND_PAGE_SIZE),
+    })
+    let response: Response
+    try {
+      response = await this.requestGateway(`/spend/logs/v2?${query.toString()}`, params.userId, params.revision)
+    } catch (error) {
+      return {
+        kind: "failure",
+        result: {
+          source: "unavailable",
+          message: error instanceof Error ? error.message : "Could not reach the LiteLLM Gateway for spend logs.",
+          truncated: false,
+          entries: [],
+        },
+      }
+    }
+    if (page === 1 && (response.status === 404 || response.status === 405 || response.status === 501)) {
+      await response.body?.cancel()
+      return { kind: "fallback" }
+    }
+    if (!response.ok) {
+      await response.body?.cancel()
+      return { kind: "failure", result: this.httpFailure(response.status) }
+    }
+    const parsed = SpendLogsV2ResponseSchema.safeParse(await response.json().catch(() => null))
+    if (!parsed.success) return { kind: "bad-payload" }
+    return { kind: "ok", rows: parsed.data.data, totalPages: parsed.data.total_pages }
+  }
+
   private async fetchV2Logs(params: {
     startDate: string
     endDate: string
     userId?: string
     revision?: string
   }): Promise<GatewaySpendResult | "fallback"> {
-    const entries: GatewaySpendLogEntry[] = []
+    const first = await this.fetchV2Page(params, 1)
+    if (first.kind === "fallback" || first.kind === "bad-payload") return "fallback"
+    if (first.kind === "failure") return first.result
+
+    const entries = first.rows.map(normalizeSpendRow)
     let truncated = false
 
-    for (let page = 1; page <= SPEND_MAX_PAGES; page++) {
-      const query = new URLSearchParams({
-        start_date: params.startDate,
-        end_date: params.endDate,
-        page: String(page),
-        page_size: String(SPEND_PAGE_SIZE),
-      })
-      let response: Response
-      try {
-        response = await this.requestGateway(`/spend/logs/v2?${query.toString()}`, params.userId, params.revision)
-      } catch (error) {
-        return {
-          source: "unavailable",
-          message: error instanceof Error ? error.message : "Could not reach the LiteLLM Gateway for spend logs.",
-          truncated: false,
-          entries: [],
+    if (first.totalPages !== undefined) {
+      // Known page count: fetch the remaining pages concurrently instead of one by one.
+      const lastPage = Math.min(first.totalPages, SPEND_MAX_PAGES)
+      truncated = first.totalPages > SPEND_MAX_PAGES
+      const pages: number[] = []
+      for (let page = 2; page <= lastPage; page++) pages.push(page)
+      const results = new Array<SpendPage>(pages.length)
+      let next = 0
+      await Promise.all(Array.from({ length: Math.min(SPEND_PAGE_CONCURRENCY, pages.length) }, async () => {
+        while (next < pages.length) {
+          const index = next++
+          results[index] = await this.fetchV2Page(params, pages[index])
+        }
+      }))
+      for (const result of results) {
+        if (result.kind === "ok") {
+          for (const row of result.rows) entries.push(normalizeSpendRow(row))
+        } else {
+          truncated = true
         }
       }
+      return { source: "litellm", truncated, entries }
+    }
 
-      if (page === 1 && (response.status === 404 || response.status === 405 || response.status === 501)) {
-        await response.body?.cancel()
-        return "fallback"
-      }
-      if (!response.ok) {
-        await response.body?.cancel()
-        return this.httpFailure(response.status)
-      }
-
-      const raw = await response.json().catch(() => null)
-      const parsed = SpendLogsV2ResponseSchema.safeParse(raw)
-      if (!parsed.success) {
-        if (page === 1) return "fallback"
+    // Gateway did not report a page count: walk pages until a short one.
+    let rowsOnPage = first.rows.length
+    for (let page = 2; rowsOnPage >= SPEND_PAGE_SIZE; page++) {
+      if (page > SPEND_MAX_PAGES) {
         truncated = true
         break
       }
-
-      for (const row of parsed.data.data) entries.push(normalizeSpendRow(row))
-      const totalPages = parsed.data.total_pages ?? (parsed.data.data.length < SPEND_PAGE_SIZE ? page : page + 1)
-      if (page >= totalPages || parsed.data.data.length === 0) break
-      if (page === SPEND_MAX_PAGES && totalPages > SPEND_MAX_PAGES) truncated = true
+      const result = await this.fetchV2Page(params, page)
+      if (result.kind !== "ok") {
+        truncated = true
+        break
+      }
+      for (const row of result.rows) entries.push(normalizeSpendRow(row))
+      rowsOnPage = result.rows.length
     }
-
     return { source: "litellm", truncated, entries }
   }
 

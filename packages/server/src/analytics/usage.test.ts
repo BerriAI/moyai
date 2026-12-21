@@ -412,6 +412,52 @@ describe("GatewaySpendClient", () => {
     }
   })
 
+  it("requests max-size spend pages concurrently once the page count is known", async () => {
+    const requested: { page: number; pageSize: number }[] = []
+    let active = 0
+    let peak = 0
+    const server = createHttpServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      if (url.pathname !== "/spend/logs/v2") {
+        res.writeHead(404).end()
+        return
+      }
+      const page = Number(url.searchParams.get("page"))
+      requested.push({ page, pageSize: Number(url.searchParams.get("page_size")) })
+      active++
+      peak = Math.max(peak, active)
+      await new Promise(resolve => setTimeout(resolve, 30))
+      active--
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({
+        page,
+        total_pages: 4,
+        data: [{ spend: page, startTime: "2026-04-14T10:00:00Z", model: "gpt-5.4", session_id: `sess-${page}` }],
+      }))
+    })
+
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const client = new GatewaySpendClient(loadConfig({ LITELLM_API_BASE: `http://127.0.0.1:${port}/v1` }))
+      const result = await client.fetchSpendLogs({ startDate: "2026-04-09", endDate: "2026-04-15" })
+
+      assert.equal(result.source, "litellm")
+      assert.equal(result.truncated, false)
+      assert.deepEqual(result.entries.map(entry => entry.sessionId).sort(), ["sess-1", "sess-2", "sess-3", "sess-4"])
+      assert.deepEqual(requested.map(r => r.page).sort(), [1, 2, 3, 4])
+      assert.ok(requested.every(r => r.pageSize === 1000))
+      assert.ok(peak > 1, "remaining pages should be fetched in parallel")
+
+      requested.length = 0
+      await client.fetchSpendLogs({ startDate: "2026-04-09", endDate: "2026-04-15" })
+      assert.equal(requested.length, 0, "a repeat load should be served from cache")
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
   it("falls back to /spend/logs when /spend/logs/v2 is not supported", async () => {
     const server = createHttpServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1")
