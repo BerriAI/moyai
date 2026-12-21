@@ -370,33 +370,35 @@ export function registerIntegrationRoutes(
       // A newline cannot appear in an HTTP delivery header, so a shared
       // webhook ID can never occupy a scoped delivery's receipt.
       const deliveryKey = `hook:automation:${auto.id}\n${rawDelivery}`
-      const isNew = await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
-      if (!isNew) {
-        return reply.status(200).send({ ok: true, deduplicated: true, deliveryId: rawDelivery })
-      }
-      if (!matchesAutomationTrigger(auto, "webhook", body)) {
-        return { ok: true, deduplicated: false, deliveryId: rawDelivery, ignored: true, triggeredSessions: [] }
+      const claim = `pending:\n${deliveryKey}`
+      const owner = randomUUID()
+      if (!await store.claimWebhookStart(claim, owner)) {
+        if (await store.hasWebhookDelivery(deliveryKey)) {
+          return { ok: true, deduplicated: true, deliveryId: rawDelivery }
+        }
+        return reply.status(503).send({ ok: false, deliveryId: rawDelivery, pending: true })
       }
       try {
-        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), undefined, false, true)
-        if (!sessionId) {
-          await store.deleteWebhookDelivery(deliveryKey)
-          return reply.status(503).send({
-            ok: false,
-            deduplicated: false,
-            deliveryId: rawDelivery,
-            triggeredSessions: [],
-          })
+        if (await store.hasWebhookDelivery(deliveryKey)) {
+          return { ok: true, deduplicated: true, deliveryId: rawDelivery }
+        }
+        if (!matchesAutomationTrigger(auto, "webhook", body)) {
+          await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
+          return { ok: true, deduplicated: false, deliveryId: rawDelivery, ignored: true, triggeredSessions: [] }
+        }
+        // Admission serializes identical operation keys across replicas. Only
+        // acknowledge a duplicate after the original task has committed.
+        const receipt: NonNullable<Parameters<AutomationScheduler["trigger"]>[6]> = { key: deliveryKey }
+        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, undefined, receipt)
+        if (!sessionId && !receipt.result) {
+          return reply.status(503).send({ ok: false, deduplicated: false, deliveryId: rawDelivery, triggeredSessions: [] })
         }
         return {
-          ok: true,
-          deduplicated: false,
-          deliveryId: rawDelivery,
-          triggeredSessions: [sessionId],
+          ok: true, deduplicated: receipt.result === "duplicate", deliveryId: rawDelivery,
+          triggeredSessions: sessionId ? [sessionId] : [],
         }
-      } catch (error) {
-        await store.deleteWebhookDelivery(deliveryKey)
-        throw error
+      } finally {
+        await store.releaseWebhookStart(claim, owner)
       }
     })
   })

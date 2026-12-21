@@ -43,6 +43,25 @@ export type SessionPullRequestSummary = z.infer<typeof SessionPullRequestSummary
 
 export type SessionFolder = { id: string; name: string; isDefault?: boolean }
 
+export const SessionGoalCriterionSchema = z.object({
+  text: z.string(),
+  status: z.enum(["pending", "passed", "failed"]),
+  evidence: z.string().optional(),
+})
+export type SessionGoalCriterion = z.infer<typeof SessionGoalCriterionSchema>
+
+export const SessionGoalSchema = z.object({
+  objective: z.string(),
+  criteria: z.array(SessionGoalCriterionSchema),
+  state: z.enum(["active", "verifying", "paused", "blocked", "done", "cancelled", "expired"]),
+  note: z.string(),
+  ticks: z.number().int().min(0),
+  maxTicks: z.number().int().min(1).nullable(),
+  expiresAt: z.string().nullable(),
+  updatedAt: z.string(),
+})
+export type SessionGoal = z.infer<typeof SessionGoalSchema>
+
 export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -58,6 +77,8 @@ export const SessionSchema = z.object({
   botChatModelOverride: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
+  // Computed on authenticated session detail and list responses. Never accepted as input.
+  goal: SessionGoalSchema.nullable().optional(),
   automationId: z.string().nullable().optional(),
   taskKey: z.string().nullable().optional(),
   harnessId: z.string(),
@@ -119,6 +140,7 @@ export const SessionEventKindSchema = z.enum([
   "tool_call",
   "tool_result",
   "generated_image",
+  "gateway_artifact",
   "approval_request",
   "approval_decision",
   "approval_expired",

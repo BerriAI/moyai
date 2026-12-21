@@ -1,8 +1,9 @@
-import { deliverOnce, digestOf, type Receipt } from "./delivery.js"
+import { definitelyRejected, deliverOnce, digestOf, type Receipt } from "./delivery.js"
 import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import { z } from "zod"
-import { botContext, wakePrefix } from "../runtime/tasks.js"
+import { wakePrefix } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
 import { steeringPending } from "../runtime/steering.js"
@@ -71,9 +72,19 @@ export async function memberRoom(bot: WebClient, channel: string, senders: [stri
   return room
 }
 
-async function personalChat(store: Store, session: Session) {
-  if (session.botId) return (await botContext(store, session))?.personal === true
-  return !session.botId && !session.isBotChat && !session.taskKey && !session.automationId && !session.parentSessionId
+// Match a standalone name with optional quotes and sentence punctuation.
+// A name embedded in a URL, path, email or mention is not a destination.
+function namedIn(text: string, room: Room) {
+  const name = room.name?.toLowerCase()
+  if (!name) return false
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`(?:^|\\s)[("'“‘\`*~]*#?${escaped}[.,!?:;)"'”’\`*~]*(?=\\s|$)`, "i").test(text)
+}
+
+// Slack tools act as the person, so only their own conversation qualifies.
+async function slackToolsAllowed(store: Store, session: Session, principal: string | null | undefined) {
+  if (session.botId) return (await BotPolicy.load(store, session))?.canUseSlackTools(principal) === true
+  return !session.isBotChat && !session.taskKey && !session.automationId && !session.parentSessionId
 }
 
 export class SlackTools {
@@ -86,14 +97,15 @@ export class SlackTools {
   // An authenticated web request or a verified workspace event is required.
   // The prompt, user-chosen session title and operation key are never authority.
   private async authorize(...[session, run, actor, source]: Parameters<WorkspaceTools>): Promise<Grant | undefined> {
-    if (!run.initiatorUserId || !await personalChat(this.store, session) || !session.sandboxId
+    if (!run.initiatorUserId || !await slackToolsAllowed(this.store, session, run.initiatorUserId) || !session.sandboxId
       || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id) return
     const sender = sourceSchema.safeParse(source)
     if (source !== undefined ? !sender.success : !actor.interactive) return
     const settings = await this.workspace.current()
     if (!settings?.botToken || !settings.workspaceId || !settings.botUserId) return
     const { installation, workspaceId, botUserId } = settings
-    const origin = await this.workspace.threadFor(session)
+    // A managed bot's own Slack thread first, then a chat synced to Slack.
+    const origin = (session.botId ? await this.workspace.managedThreadFor(session) : null) ?? await this.workspace.threadFor(session)
     if (origin && origin.installation !== installation) return
     const owner = await this.workspace.messages.linkedSender(installation, session, origin?.senderId)
     if (!owner) return
@@ -112,6 +124,8 @@ export class SlackTools {
       || (!participant && run.initiatorUserId !== session.userId)) return
     if (participant && !profile.allowChannelTools) return
     if (sender.success && actor.interactive && !origin?.channel.startsWith("D") && !profile.allowChannelTools) return
+    if (sender.success && actor.interactive && run.operationKey.startsWith(wakePrefix)
+      && origin?.channel.startsWith("D") && !owner.allowTools) return
     const binding = { ...profile, installation, workspaceId, botUserId, userId: run.initiatorUserId,
       teamId: linkedParticipant ? linkedParticipant.account.teamId : session.teamId }
     return {
@@ -129,19 +143,29 @@ export class SlackTools {
       const managed = parsed.success && await this.workspace.managed.authorize(session, parsed.data).catch(() => undefined)
       if (!managed || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id
         || (actor.loginRevision && managed.sender.loginRevision !== actor.loginRevision)) throw new WorkspaceAccessRevoked()
-      // The app owns delivery only. Do not give the runner workspace read tools or private bot memory.
-      return { instructions: managed.bot.systemPrompt }
+      // The bot's app delivers replies. Only the owner's own turn also gets the
+      // owner's Slack tools (BotPolicy.canUseSlackTools); others get none.
+      const grant = await this.authorize(session, run, actor, source).catch(() => undefined)
+      if (!grant) return { instructions: managed.bot.systemPrompt }
+      const tools = this.toolsFor(grant, run, actor)
+      return { ...tools, instructions: [managed.bot.systemPrompt, tools.instructions].filter(Boolean).join("\n\n") }
     }
     const grant = await this.authorize(session, run, actor, source).catch(() => undefined)
     if (!grant) {
       if (source !== undefined) throw new WorkspaceAccessRevoked()
       return
     }
+    return this.toolsFor(grant, run, actor)
+  }
+
+  private toolsFor(
+    grant: Grant, run: Parameters<WorkspaceTools>[1], actor: Parameters<WorkspaceTools>[2],
+  ): NonNullable<Awaited<ReturnType<WorkspaceTools>>> {
     const inChannel = grant.fromSlack && grant.origin?.threadTs && !grant.origin.channel.startsWith("D")
     // Scheduled wakes keep destination validation and, in channel threads,
     // origin-scoped Slack tools (read the originating thread and post top-level
     // messages to the originating channel) without broader channel/DM tools.
-    if (run.operationKey.startsWith(wakePrefix)) {
+    if (run.operationKey.startsWith(wakePrefix) && !actor.interactive) {
       if (!inChannel) return { instructions: "Reply only in the originating Slack conversation." }
       const wakeGrant: Grant = { ...grant, wake: true }
       const instructions = [
@@ -156,8 +180,8 @@ export class SlackTools {
         ? "For the message above or recent channel context, call read_channel_history with no arguments. It and search_messages default to this channel."
         : "Use list_channels to find shared channels.",
       !grant.fromSlack && "This is a private Moyai chat. Post only if the task calls for sending to an authorized Slack destination. Otherwise answer in Moyai.",
-      grant.nativeReply && inChannel && "When asked to post in this or the main channel, use send_message with the current channel ID. No tag or extra confirmation needed.",
-      grant.nativeReply && "For other destinations use send_message with a channel tagged in the request, or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
+      grant.nativeReply && inChannel && "When asked to post in this or the main channel, use send_message with the current channel ID. After any live follow-up, recheck the destination and include the latest message ts as requestTs when posting here.",
+      grant.nativeReply && "For other destinations use send_message with a channel tagged or named in the request (for example “post in team-eng”; post without asking, but ask if the name is ambiguous), or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
       grant.nativeReply && "For a requested @here alert, start a top-level post with <!here>. Thread replies do not notify the channel. Never broadcast in an acknowledgement or claim everyone was notified.",
       grant.nativeReply && "For polls, verify the options, number them and ask for numbered thread replies. Use the returned ts as threadTs with read_thread to tally actual votes. Don’t promise later results unless you arrange a follow-up.",
       "When you have a screenshot, recording, or artifact that proves a UI change or PR, upload it with send_file instead of only describing it.",
@@ -192,6 +216,7 @@ export class SlackToolAccess {
   get fromSlack() { return this.grant.fromSlack }
   get nativeReply() { return this.grant.nativeReply === true }
   get wake() { return this.grant.wake === true }
+  get steered() { return this.grant.participant !== undefined }
   get requesterIds(): [string, ...string[]] { return [this.binding.senderId, ...this.participants] }
 
   async validate({ refreshAudience = false } = {}) {
@@ -202,7 +227,7 @@ export class SlackToolAccess {
       this.workspace.current(),
     ])
     const session = live?.session
-    if (!session || !await personalChat(this.store, session)
+    if (!session || !await slackToolsAllowed(this.store, session, userId)
       || session.teamId !== (this.grant.sessionTeamId === undefined ? teamId : this.grant.sessionTeamId)
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
@@ -316,7 +341,10 @@ export class SlackToolAccess {
 
   // Only the latest authenticated input can select a destination. The run
   // prompt may also contain other people's messages and attachment metadata.
-  private async requireDestination(channel: string, requestTs?: string) {
+  // An untagged channel may still be named in the request ("post in team-eng").
+  // Before Slack I/O there is no room name yet, so that first pass defers; the
+  // pass after membership checks must find the name.
+  private async requireDestination(channel: string, requestTs?: string, room?: Room) {
     if (this.wake && channel !== this.origin?.channel) throw originOnly()
     const { sessionId, runId } = this.grant
     if (await steeringPending(this.store, this.box, sessionId, runId)) {
@@ -326,24 +354,32 @@ export class SlackToolAccess {
     const author = sourceSchema.safeParse(latest?.source)
     if (!latest?.text || !author.success || author.data.linkId !== (this.grant.conversationLinkId ?? this.binding.linkId)
       || author.data.channel !== this.origin?.channel || !this.requesterIds.includes(author.data.senderId)) throw denied()
+    // An agent-authored opening message (start_thread) is not a person's
+    // request, so it selects no destination and cannot chain new threads.
+    if (author.data.agentAuthored) {
+      throw new WorkspaceError("The latest request was agent-authored. Wait for a person's message in this thread before posting.", 403)
+    }
     if (requestTs && requestTs !== author.data.ts) throw new WorkspaceError("A newer Slack request superseded this post.", 403)
     const mentions = [...latest.text.matchAll(/<#([CG][A-Z0-9]+)(?:\|[^<>|]*)?>/g)]
     const tagged = mentions.some(match => match[1] === channel)
     if (channel === this.origin.channel) {
-      // A channel tag may be context. After a redirect, distinguish a fresh
-      // local post from one planned before the new request arrived.
-      if (!mentions.length || tagged || requestTs || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
+      // A channel tag or name may be context. A correction can also redirect
+      // by naming a channel without a tag, so after any mid-turn correction,
+      // distinguish a fresh local post from one planned before it arrived.
+      if (tagged || requestTs || (await this.store.turnStart(sessionId, runId))?.seq === latest.seq) return
+      if (!mentions.length && (!room || namedIn(latest.text, room))) return
       throw new WorkspaceError("Check the latest correction. If it asks to post here, include its message ts as requestTs.", 403)
     }
     if (/^[UW]/.test(channel)) {
-      // DMs stay owner-selected. Channel cross-posts only need an authorized
-      // requester's tag: membership in the target is still required for all.
+      // DMs stay owner-selected. Channel cross-posts require membership for all.
       if (author.data.senderId !== this.binding.senderId || this.participants.size) throw denied()
       const users = latest.text.matchAll(/<@([UW][A-Z0-9]+)(?:\|[^<>|]*)?>/g)
       if (channel === this.binding.senderId || [...users].some(match => match[1] === channel)) return
       throw new WorkspaceError("Choose the owner or a teammate tagged in their request.", 403)
     }
-    if (!tagged) throw new WorkspaceError("Choose this channel or a channel tagged in the request.", 403)
+    if (tagged) return
+    if (!mentions.length && (room ? namedIn(latest.text, room) : true)) return
+    throw new WorkspaceError("Choose this channel or a channel tagged or named in the request.", 403)
   }
 
   async postTarget(target: Partial<Target>) {
@@ -365,14 +401,15 @@ export class SlackToolAccess {
     await this.requireDestination(channel, requestTs)
     const source = await this.sourceRoom(bot, channel)
     if (source && !localRoom(source, this.binding.workspaceId)) throw denied()
+    let room: Room | undefined
     if (/^[UW]/.test(channel)) {
       if (channel === this.binding.botUserId || !await localTeammate(bot, this.binding.workspaceId, channel)) throw denied()
     } else {
-      const room = await this.memberRoom(bot, channel)
+      room = await this.memberRoom(bot, channel)
       if (!localRoom(room, this.binding.workspaceId)) throw denied()
     }
     await this.validate()
-    await this.requireDestination(channel, requestTs)
+    await this.requireDestination(channel, requestTs, room)
   }
 
   // Files and explicit replies on older turns stay in the original Slack conversation.
@@ -393,12 +430,53 @@ export class SlackToolAccess {
     }
   }
 
+  // Post a top-level message and start a Moyai session in its thread, owned by
+  // the requester. The bot's own post never dispatches a Slack event (the
+  // bot_author guard), so the session is started directly; the dispatch
+  // deduplicates on the posted message, so a replay cannot start a second one.
+  async startThread(requestId: string | number, channel: string, text: string, requestTs?: string) {
+    if (this.wake) throw originOnly()
+    if (!this.fromSlack || !this.nativeReply || this.steered) throw denied()
+    const { bot } = await this.clients()
+    // The intent outlives a crash between the Slack post and the inbox ticket:
+    // recovery settles a confirmed receipt of this exact payload into a session.
+    // The kind keeps the digest distinct from send_message's, so only a
+    // start_thread delivery can ever settle into a session.
+    const payload = { kind: "start_thread", channel, text }
+    const digest = digestOf(payload)
+    const intent = await this.workspace.saveAgentThreadIntent(this.binding, this.deliveryKey(requestId), payload)
+    let receipt: Receipt
+    try {
+      receipt = await this.once(requestId, payload, async () => {
+        const sent = await bot.chat.postMessage({ channel, text, unfurl_links: false, unfurl_media: false })
+        if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+        return { channel, ts: sent.ts }
+      }, () => this.checkPost(bot, channel, requestTs))
+    } catch (error) {
+      // A definitively rejected post leaves nothing to recover: no receipt for
+      // this payload committed. An ambiguous failure keeps the intent so
+      // recovery can settle a receipt that did commit.
+      if (definitelyRejected(error)) await this.workspace.clearAgentThreadIntent(intent, digest)
+      throw error
+    }
+    // A committed post keeps its intent through any later failure: recovery
+    // finishes the session start instead of stranding the posted thread.
+    if (!receipt.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+    await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text)
+    await this.workspace.clearAgentThreadIntent(intent, digest)
+    return { channel: receipt.channel, ts: receipt.ts }
+  }
+
+  private deliveryKey(requestId: string | number) {
+    return `slack:turn:${this.runId}:delivery:${digestOf(requestId)}`
+  }
+
   // Commit the attempt before crossing the network. If Slack accepts a post
   // but the worker loses the response, a replay must not post a second copy.
   async once<T extends Target>(
     requestId: string | number, payload: T, send: () => Promise<Receipt>, checkTarget?: () => Promise<void>,
   ): Promise<Receipt> {
-    const key = `slack:turn:${this.runId}:delivery:${digestOf(requestId)}`
+    const key = this.deliveryKey(requestId)
     return deliverOnce(this.store, this.box, key, payload, send, async () => {
       await this.validate()
       await checkTarget?.()

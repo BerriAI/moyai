@@ -37,7 +37,7 @@ export function SessionMediaPanel({ media, session, expanded, onExpand, onClose 
   const [selected, setSelected] = React.useState<ComputerMedia>()
   const url = selected && mediaUrl(session.id, selected)
   const pullRequests = session.pullRequests ?? []
-  const title = media.length ? "Session media" : "Pull requests"
+  const title = media.length || !pullRequests.length ? "Session media" : "Pull requests"
   return (
     <aside className="workspace-panel session-media-panel" aria-label={title}>
       <div className="workspace-toolbar session-media-toolbar">
@@ -47,6 +47,7 @@ export function SessionMediaPanel({ media, session, expanded, onExpand, onClose 
         <Button size="icon" variant="ghost" aria-label={`Close ${title.toLowerCase()}`} title={`Close ${title.toLowerCase()}`} onClick={onClose}><X /></Button>
       </div>
       <div className="workspace-body session-media-body">
+        {!media.length && !pullRequests.length && <p role="status">Loading session media…</p>}
         {pullRequests.length > 0 && <section aria-label="Pull requests">
           {media.length > 0 && <h2>Pull requests</h2>}
           <ul className="session-media-prs">
@@ -65,6 +66,7 @@ export function SessionMediaPanel({ media, session, expanded, onExpand, onClose 
         </section>}
         {media.length > 0 && <section aria-label="Screenshots and recordings">
           <h2>Screenshots and recordings</h2>
+          <p className="management-muted">Download anything you want to keep before pausing this session.</p>
           <ul className="session-media-list">
             {media.slice().reverse().map(item => {
               const src = mediaUrl(session.id, item)

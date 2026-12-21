@@ -1,15 +1,55 @@
 import { Readable } from "node:stream"
+import { OnePasswordRequest } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { CredentialBroker } from "../credentials/broker.js"
 import { GitHubAccessError } from "../github.js"
+import { WorkspaceError } from "../workspace/messages.js"
 
 const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
 const GitRepository = z.string().regex(/^[a-z\d-]+\/[\w.-]+\.git$/i)
 
 export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig, broker: CredentialBroker) {
+  if (usesDirectory(config)) {
+    void app.register(async routes => {
+      routes.addHook("onRequest", async (request, reply) => {
+        reply.header("cache-control", "no-store")
+        if (getRequestUser(request, config)?.role !== "admin") return reply.code(403).send()
+      })
+      const connection = "/api/admin/onepassword"
+      routes.get(connection, () => broker.onePassword.status())
+      routes.put(connection, { bodyLimit: 16_384 }, async (request, reply) => {
+        const body = z.object({ token: z.string().trim().startsWith("ops_").max(12_000).nullable() }).strict().safeParse(request.body)
+        if (!body.success) return reply.code(400).send({ error: "Enter a 1Password service account token." })
+        try {
+          const status = await broker.onePassword.change(body.data.token)
+          if (!status) return reply.code(400).send({ error: "Give the service account read access to at least one vault." })
+          return status
+        } catch (error) {
+          if (error instanceof WorkspaceError) return reply.code(error.statusCode).send({ error: error.message })
+          return reply.code(502).send({ error: "Could not update 1Password. Check the service account token and vault access." })
+        }
+      })
+    })
+    app.post("/api/internal/onepassword", { bodyLimit: 8192 }, async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      const auth = request.headers.authorization
+      if (!auth?.startsWith("Bearer ")) return reply.code(401).send()
+      const parsed = OnePasswordRequest.safeParse(request.body)
+      if (!parsed.success) return reply.code(400).send()
+      try {
+        const result = await broker.onePassword.request(auth.slice(7), parsed.data)
+        if (!result) return reply.code(403).send()
+        if ("missing" in result) return reply.code(404).send()
+        return result
+      } catch {
+        return reply.code(502).send()
+      }
+    })
+  }
+
   const path = "/api/settings/secrets"
   app.get(path, async (request, reply) => {
     const user = getRequestUser(request, config)
@@ -64,6 +104,59 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
             return reply.send(Readable.fromWeb(response.body))
           } catch (error) {
             return reply.code(error instanceof GitHubAccessError ? error.statusCode : 502).send()
+          }
+        },
+      })
+    }
+  })
+
+  void app.register(async routes => {
+    routes.removeAllContentTypeParsers()
+    routes.addContentTypeParser("*", { parseAs: "buffer" }, (_request, payload, done) => done(null, payload))
+    for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"] as const) {
+      routes.route<{ Params: { "*": string }; Body: Buffer }>({
+        method,
+        url: "/api/internal/github/api/*",
+        bodyLimit: 10 * 1024 * 1024,
+        async handler(request, reply) {
+          const auth = request.headers.authorization
+          const token = auth?.startsWith("Bearer ") ? auth.slice(7) : auth?.startsWith("token ") ? auth.slice(6) : undefined
+          if (!token) return reply.code(401).send()
+          const rawUrl = request.raw.url ?? ""
+          const prefix = "/api/internal/github/api"
+          const headerPath = typeof request.headers["x-moyai-github-path"] === "string"
+            ? request.headers["x-moyai-github-path"].trim()
+            : ""
+          const apiPath = headerPath.startsWith("/")
+            ? headerPath
+            : rawUrl.startsWith(prefix) ? rawUrl.slice(prefix.length) || "/" : `/${request.params["*"]}`
+          const headers: Record<string, string> = {}
+          for (const key of ["accept", "content-type", "if-none-match", "if-modified-since", "x-github-api-version"]) {
+            const value = request.headers[key]
+            if (typeof value === "string") headers[key] = value
+          }
+          try {
+            const response = await broker.github.githubApi(token, apiPath, {
+              method: request.method,
+              headers,
+              body: request.method !== "GET" && request.method !== "HEAD" && Buffer.isBuffer(request.body) && request.body.length > 0
+                ? new Uint8Array(request.body) : undefined,
+              signal: AbortSignal.timeout(60_000),
+            })
+            if (!response) return reply.code(403).send({ message: "Forbidden" })
+            reply.code(response.status).header("cache-control", "no-store")
+            for (const key of ["content-type", "link", "etag", "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "x-ratelimit-used", "x-oauth-scopes"]) {
+              const value = response.headers.get(key)
+              if (value) reply.header(key, value)
+            }
+            if (!response.body || request.method === "HEAD") {
+              await response.body?.cancel()
+              return reply.send()
+            }
+            return reply.send(Readable.fromWeb(response.body))
+          } catch (error) {
+            return reply.code(error instanceof GitHubAccessError ? error.statusCode : 502)
+              .send({ message: error instanceof GitHubAccessError ? error.message : "GitHub API relay request failed." })
           }
         },
       })

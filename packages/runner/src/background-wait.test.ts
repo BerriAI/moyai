@@ -20,6 +20,43 @@ import {
   registerBackgroundWait,
 } from "./background-wait.js"
 
+it("reports a wait before polling, but not when the status is already present", { timeout: 5000 }, async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-start-"))
+  const runner = Fastify()
+  const wait = registerBackgroundWait(runner, workspace)
+  const client = new Client({ name: "wait-start-test", version: "1" })
+  t.after(async () => {
+    wait.end()
+    await client.close()
+    await runner.close()
+    await rm(workspace, { recursive: true, force: true })
+  })
+  await runner.listen({ port: 0, host: "localhost" })
+  let reportWait!: () => void
+  const waiting = new Promise<void>(resolve => { reportWait = resolve })
+  let reports = 0
+  const server = wait.begin(new AbortController().signal, () => {
+    reports++
+    reportWait()
+  })!
+  await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+    requestInit: { headers: { authorization: "Bearer " + server.token } },
+  }))
+  const call = () => client.callTool({ name: "wait_for_task", arguments: { status_file: "task.status" } })
+  const statusFile = join(workspace, "task.status")
+  await writeFile(statusFile, "0")
+  assert.notEqual((await call()).isError, true)
+  assert.equal(reports, 0)
+  await rm(statusFile)
+  let completed = false
+  const pending = call().then(result => { completed = true; return result })
+  await waiting
+  assert.equal(completed, false)
+  await writeFile(statusFile, "0")
+  assert.notEqual((await pending).isError, true)
+  assert.equal(reports, 1)
+})
+
 it("returns a resumable result before a relayed wait hits the client's HTTP deadline", { timeout: 12_000 }, async t => {
   const workspace = await mkdtemp(join(tmpdir(), "moyai-wait-budget-"))
   const runner = Fastify()

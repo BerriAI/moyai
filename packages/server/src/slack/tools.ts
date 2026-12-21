@@ -90,7 +90,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   const text = z.string().trim().min(1)
   const message = z.object({ ...target, text })
   const requestTs = z.string().regex(/^\d+\.\d+$/).optional().describe(
-    "Message ts of the latest Slack request. Include it when posting here after a live follow-up mentions another channel for context.",
+    "Message ts of the latest Slack request. Include it when posting in the current channel after any live follow-up.",
   )
   const input = message.extend({ requestTs })
   const send: ToolCallback<typeof input> = ({ text, requestTs, ...target }, extra) => result(async () => {
@@ -113,7 +113,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   })
   if (access.nativeReply) {
     const channel = z.string().regex(/^[CGUW][A-Z0-9]+$/).describe(
-      access.wake ? "Originating channel ID" : "Current channel ID, tagged channel ID, or requested DM recipient’s user ID",
+      access.wake ? "Originating channel ID" : "Current channel ID, a channel ID tagged or named in the request (find named ones with list_channels), or requested DM recipient’s user ID",
     )
     server.registerTool("send_message", {
       description: access.wake
@@ -123,6 +123,19 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
     }, send)
   } else if (!access.wake) {
     server.registerTool("send_message", { description: "Send a Slack message as Moyai to an authorized destination when the task calls for Slack delivery.", inputSchema: message }, send)
+  }
+  if (!access.wake && access.nativeReply && access.fromSlack && !access.steered) {
+    server.registerTool("start_thread", {
+      description: "Post a top-level message in a channel tagged or named in the request and start a new Moyai session in that thread, owned by the requester. Replies in the new thread steer that session, not this one. Use only when the request asks for a new thread with its own session; for a plain top-level post, use send_message.",
+      inputSchema: z.object({
+        channel: z.string().regex(/^[CG][A-Z0-9]+$/).describe("Channel ID tagged or named in the request"),
+        text: text.describe("The thread's opening message. It is also the new session's opening request."),
+        requestTs,
+      }).strict(),
+    }, ({ channel, text, requestTs }, extra) => result(async () => {
+      const receipt = await access.startThread(extra.requestId, channel, formatSlackReply(text), requestTs)
+      return { ...receipt, note: "Thread posted and a session is starting there for the requester. Do not start it again." }
+    }))
   }
   if (!access.wake && connectors && access.fromSlack && access.origin && access.requesterIds.length === 1) {
     server.registerTool("request_connector_auth", {

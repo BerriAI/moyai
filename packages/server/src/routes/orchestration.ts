@@ -9,7 +9,8 @@ import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
-import { botContext, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
@@ -29,6 +30,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested short-lived follow-up in this session. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
+  "When the user asks you to pursue an objective persistently until completion (for example a !goal message), or to keep working for a stated amount of time (\"work on this for 3 hours\"), call goal_create once with the objective and externally checkable acceptance criteria — pass maxHours when they gave a time box — then end every working turn with goal_update; the server re-wakes this session until the goal is done, blocked on the owner, cancelled, or past an explicitly requested budget. The owner controls it with !goal status, pause, resume and cancel.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
@@ -122,6 +124,45 @@ export function registerOrchestration(
     // root session into exercising the owner's account permissions.
     const delegated = Boolean(caller.parentSessionId || turn?.taskOrigin || shared)
     const restricted = background || !!caller.botId || delegated
+    // A child session works with the same permissions as the turn that spawned
+    // it. A calling turn that holds the owner's gateway MCP grant — the
+    // owner's live turn anywhere in the tree, an owner-authorized interactive
+    // wake, the admitted automation or delegated task turn, or a child turn
+    // that inherited the grant — passes it to the turns it starts in its
+    // children. Shared or participant-steered turns and turns that never held
+    // the grant delegate nothing, and bot turns delegate only for the bot's
+    // owner.
+    const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean } | undefined
+    const inheritMcp = !shared
+      && (!background
+        || turn?.interactive === true
+        || (run.initiatorSource === "automation" && caller.taskKey === run.operationKey)
+        || callerOrigin?.delegateMcp === true)
+      && (!caller.botId || (await BotPolicy.load(store, caller))?.isOwnedBy(principal) === true)
+    // A caller whose turn holds the full interactive grant (a live turn or an
+    // owner-authorized wake) passes that same level down; an automation task
+    // turn or an already task-scoped child passes down the task-scoped grant.
+    const inheritInteractive = inheritMcp && (!background || turn?.interactive === true)
+    const childGrant = (targetIsBot: boolean) => inheritMcp && !targetIsBot
+      ? {
+          taskOrigin: { parentRunId: run.id, delegateMcp: true },
+          initiator: { source: "web" as const, userId: principal },
+          ...(inheritInteractive ? { interactive: true, background: false } : {}),
+        }
+      : {}
+    // A bot owner's own live turn may hand its principal to the tasks it starts
+    // (see BotPolicy.canDelegateOwnerAccess). Background, participant-steered
+    // and task turns never pass it on.
+    // An owner-authorized timer wake is background but still acts for the
+    // owner (BotPolicy.keepsOwnerAccessOnScheduledWake), so its workers may
+    // inherit that access too.
+    const ownerWake = background && turn?.interactive === true
+    const ownerTask = async () => {
+      const source = run.initiatorSource
+      if ((background && !ownerWake) || shared || turn?.taskOrigin || !caller.botId || (source !== "web" && source !== "slack")) return {}
+      if (!(await BotPolicy.load(store, caller))?.canDelegateOwnerAccess(principal)) return {}
+      return { delegateMcp: true, initiator: { source, userId: principal } }
+    }
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
     const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(connections))
     const server = new McpServer(
@@ -213,7 +254,7 @@ export function registerOrchestration(
         },
       }, async ({ id, ...patch }) => scheduled(async () => {
         const automation = await automations.update(caller.userId, id, patch)
-        return { automation }
+        return { automation, webhookUrl: automation.webhookToken ? automations.webhookUrl(automation) : null }
       }))
 
       registerTool("delete_automation", {
@@ -245,7 +286,7 @@ export function registerOrchestration(
     }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
 
     registerTool("watch", {
-      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery. A watch replaces this session's default automatic response to a matching event.",
+      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery.",
       inputSchema: {
         repository: GitHubRepoName,
         prNumber: z.number().int().positive(),
@@ -268,6 +309,45 @@ export function registerOrchestration(
       description: "Cancel a pending timer, recurring task or watch in this session. Already started work continues.",
       inputSchema: { id: z.string().uuid() },
     }, async ({ id }) => scheduled(() => wakes.cancel(caller, run, id)))
+
+    const goals = orchestrator.goals
+    registerTool("goal_create", {
+      description: "Create this session's persistent goal: the user's objective plus acceptance criteria you can verify against external evidence (tests, PR state, files). The goal runs until it is met unless the user asked for a budget. Keep working it this turn, and end this and every later working turn with goal_update. One goal per session.",
+      inputSchema: {
+        objective: z.string().trim().min(1).max(2000).describe("The outcome the user asked for, in one or two sentences."),
+        criteria: z.array(z.string().trim().min(1).max(500)).min(1).max(10)
+          .describe("Externally checkable completion conditions. The goal is done only when every one verifiably passes."),
+        intervalSeconds: z.number().int().positive().optional()
+          .describe("Default seconds between checks (60..86400). Default 900."),
+        maxTicks: z.number().int().positive().optional()
+          .describe("Optional budget: maximum working turns. Only set it when the user asked for a cap; otherwise the goal runs until met."),
+        maxHours: z.number().positive().optional()
+          .describe("Optional budget: hours before the goal expires. Set it when the user asked to work for a stated amount of time (\"work on this for 3 hours\"); otherwise the goal runs until met."),
+      },
+    }, async (params) => scheduled(() => goals.create(caller, run, params)))
+
+    registerTool("goal_update", {
+      description: "Report this session's goal state and let the server schedule the next check. Call it before ending every turn that worked the goal: status \"continue\" with a progress note, \"blocked\" with exactly what you need from the owner, or \"done\" once every criterion is passed with evidence. A done claim from a working turn schedules a separate verification turn that re-checks every criterion from scratch; the goal closes only when that turn also reports done. Finish your turn after calling it.",
+      inputSchema: {
+        status: z.enum(["continue", "blocked", "done"]),
+        note: z.string().trim().min(1).max(4000)
+          .describe("Progress made, the blocker, or the evidence each acceptance criterion passes."),
+        nextCheckSeconds: z.number().int().positive().optional()
+          .describe("Seconds until the next check when continuing (60..86400). Pick what the work actually needs."),
+        criteria: z.array(z.object({
+          index: z.number().int().min(1).describe("1-based criterion number from goal_status or the tick prompt."),
+          status: z.enum(["pending", "passed", "failed"]),
+          evidence: z.string().trim().min(1).max(1000).optional()
+            .describe("The external check that proves the status (test run, PR state, file). Required to mark a criterion passed."),
+        })).max(30).optional()
+          .describe("Verification results for individual criteria. The server accepts status \"done\" only once every criterion is passed with evidence."),
+      },
+    }, async (params) => scheduled(() => goals.update(caller, run, params)))
+
+    registerTool("goal_status", {
+      description: "Read this session's persistent goal, if any.",
+      inputSchema: {},
+    }, async () => scheduled(async () => await goals.status(caller.id) ?? { goal: null }))
 
     registerTool("create_session", {
       title: "Create child session",
@@ -300,7 +380,7 @@ export function registerOrchestration(
           }
           const started = await orchestrator.startTask({
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
-            bot, child: settings, prompt, operationKey,
+            bot, child: settings, prompt, operationKey, ...await ownerTask(),
           })
           if (!started) return textResult({ error: "This bot has reached its background task limit." }, true)
           return textResult({
@@ -342,6 +422,7 @@ export function registerOrchestration(
             userId: caller.userId,
             teamId: caller.teamId,
             interactive: !restricted, background,
+            ...childGrant(!!child.botId),
           })
           if (started) {
             if (operationKey && started.deduplicated && started.run.prompt !== prompt) {
@@ -450,7 +531,7 @@ export function registerOrchestration(
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
-        const interactive = !background && (!target.botId || (!!caller.botId && (await botContext(store, target))?.personal === true))
+        const interactive = !background && (!target.botId || (!!caller.botId && (await BotPolicy.load(store, target))?.isPrivateChat === true))
         if (steerIfRunning && interactive) {
           const steered = await orchestrator.steerWebTurn({
             sessionId: target.id,
@@ -477,6 +558,10 @@ export function registerOrchestration(
           userId: caller.userId,
           teamId: caller.teamId,
           interactive, background,
+          // Only sessions in the caller's own subtree inherit its grant.
+          ...(collectDescendantIds(caller.id, owned).has(target.id) ? childGrant(!!target.botId) : {}),
+          // A worker the owner's thread prepared starts with the same grant as one started immediately.
+          ...(target.parentSessionId === caller.id && !!target.taskKey && { ownerDelegation: await ownerTask() }),
         })
         if (!started) {
           return textResult({ error: "Could not start a turn on the target session." }, true)
@@ -615,6 +700,7 @@ export function registerOrchestration(
           parentSessionId: caller.id, parentRunId: run.id,
           prompt,
           operationKey: operationKey ?? `orch-bot-${randomUUID()}`,
+          ...await ownerTask(),
         })
         if (!started) {
           return textResult({ error: "Could not delegate task to bot." }, true)

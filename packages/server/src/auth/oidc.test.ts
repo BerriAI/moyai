@@ -515,7 +515,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await Promise.all([gateway.listModels(user.id), gateway.listModels(user.id)])
     assert.equal(idpRefreshCount, 1)
     assert.equal(listings()[1]?.auth, `Bearer ${accessJwt2}`)
-    assert.equal(listings()[2]?.auth, `Bearer ${accessJwt2}`)
+    assert.equal(listings().length, 2)
     assert.deepEqual(metadataRequests, [`Bearer ${accessJwt1}`, `Bearer ${accessJwt2}`])
 
     // Advance again -> changed team claim in refreshed ID token invalidates the grant.
@@ -529,6 +529,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     let bearer = ""
     let role = "internal_user"
     let connected: boolean | undefined = false
+    const artifact = { artifact_id: crypto.randomUUID(), title: "Release", visibility: "private", updated_at: null, can_edit: false }
     const selectors: string[] = []
     const writes: string[] = []
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
@@ -541,6 +542,11 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       assert.ok(bearer && new Headers(init?.headers).get("authorization") === "Bearer " + bearer)
       if (url === gatewayUrl + "/user/info?admin_mcp=true") {
         return Response.json({ user_info: { user_role: role, user_id: "alice" }, keys: ["not-for-models"] })
+      }
+      if (url.startsWith(gatewayUrl + "/artifact/list?")) return Response.json({ artifacts: [artifact], next_offset: null })
+      if (url === gatewayUrl + "/artifact/" + artifact.artifact_id) {
+        if (init?.method === "PATCH") return Response.json({ detail: "not-for-models" }, { status: 403 })
+        return Response.json({ ...artifact, source: { format: "html", content: "<h1>Release</h1>" } })
       }
       if (url === gatewayUrl + "/v1/mcp/server" && !init?.method) {
         return Response.json([
@@ -614,6 +620,18 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
       method: "POST", url: "/api/management", payload, cookies: { [login.sessionCookie]: cookie },
     })
     assert.equal((await app.inject({ method: "POST", url: "/api/management", payload: discovery })).statusCode, 401)
+    const library = "/api/artifacts"
+    const cookies = { [login.sessionCookie]: cookie }
+    assert.equal((await app.inject({ method: "GET", url: library })).statusCode, 401)
+    const listing = await app.inject({ method: "GET", url: library, cookies })
+    assert.deepEqual(listing.json().artifacts, [artifact])
+    const url = library + "/" + artifact.artifact_id
+    const opened = await app.inject({ method: "GET", url, cookies })
+    assert.equal(opened.json().source.content, "<h1>Release</h1>")
+    assert.match(String(opened.headers["cache-control"]), /no-store/)
+    const denied = await app.inject({ method: "PATCH", url, cookies, payload: { visibility: "team", expected_updated_at: new Date().toISOString() } })
+    assert.equal(denied.statusCode, 403)
+    assert.doesNotMatch(denied.body, /not-for-models/)
     const member = await call(discovery)
     assert.deepEqual((await browser(discovery)).json(), member.json())
     assert.equal(member.statusCode, 200)
