@@ -70,7 +70,7 @@ import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, 
 import { canUseBot } from "./bot-access.js"
 import { knowledgeAccess } from "../routes/knowledge.js"
 import { BotPolicy } from "./bot-policy.js"
-import { acpPeerToken, internalMcpAccess, uploadToken } from "./delegation-access.js"
+import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
 import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
@@ -822,6 +822,10 @@ export class SessionOrchestrator {
     return evt
   }
 
+  async publishWorkspaceItem(run: Run, kind: "artifact_published" | "preview_published", payload: Record<string, unknown>) {
+    return this.emitEvent(run.sessionId, run.id, kind, payload)
+  }
+
   async createSession(params: NewSession): Promise<Session> {
     const { conversation } = params
     await this.sandboxRegistry.refreshIfStale()
@@ -1464,6 +1468,21 @@ export class SessionOrchestrator {
     return { endpoint, headers: { ...headers, "x-moyai-computer": key } }
   }
 
+  private previewKey(session: Session) {
+    const secret = this.config.authProxySecret ?? this.config.sessionSecret
+    if (!this.config.previewDomain || secret.length < 32 || !session.sandboxId) return
+    return createHmac("sha256", secret).update(JSON.stringify([
+      "preview-runner", session.id, session.sandboxId, session.writerEpoch,
+    ])).digest("base64url")
+  }
+
+  async previewTarget(session: Session) {
+    const key = this.previewKey(session)
+    if (!key || !session.sandboxEndpoint || ["archived", "checkpointing"].includes(session.status)) return
+    const { endpoint, headers } = await this.runner(session)
+    return { endpoint, headers: { ...headers, "x-moyai-preview-key": key } }
+  }
+
   private steeringKey(session: Session, runId: string) {
     const secret = this.config.sessionSecret
     if (!secret || secret.length < 32) return
@@ -2048,6 +2067,11 @@ export class SessionOrchestrator {
       history, priorContext: handoff.priorContext,
       harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       steeringKey, uploadToken: fileToken,
+      publication: {
+        token: publicationToken(this.config, run.id, session.writerEpoch),
+        previewsEnabled: Boolean(this.config.previewDomain),
+        previewKey: this.previewKey(session),
+      },
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
       workloadIdentity,

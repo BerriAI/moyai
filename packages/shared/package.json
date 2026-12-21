@@ -6,6 +6,10 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
+    "./preview-http": {
+      "types": "./dist/preview-http.d.ts",
+      "import": "./dist/preview-http.js"
+    },
     "./mcp-http": {
       "types": "./dist/mcp-http.d.ts",
       "import": "./dist/mcp-http.js"
