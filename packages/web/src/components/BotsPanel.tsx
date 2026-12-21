@@ -20,6 +20,7 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
   open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
 }) {
   const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
+  const name = React.useRef<HTMLInputElement>(null)
   const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "ubuntu-dev")
   const [sandboxes, setSandboxes] = React.useState<SandboxPlugin[]>([])
   const [busy, setBusy] = React.useState(false)
@@ -39,6 +40,7 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
     title={bot ? "Edit bot" : draft ? "New bot" : "Choose a template"} wide={!draft}
+    onOpenAutoFocus={event => { if (name.current) { event.preventDefault(); name.current.focus() } }}
     footer={draft ? <>
       {!bot && <Button variant="ghost" disabled={busy} onClick={() => setDraft(null)}>Templates</Button>}
       <Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
@@ -56,7 +58,7 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
       {error && <ErrorNotice>{error}</ErrorNotice>}
       <div className="bot-identity">
         <BotAvatar bot={draft} />
-        <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
+        <Field label="Name"><input ref={name} autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
       </div>
       <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
       {toolsEnabled && <BotTools compact value={draft.mcpAccess ?? "all"} disabled={busy}

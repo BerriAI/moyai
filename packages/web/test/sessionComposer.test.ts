@@ -736,7 +736,9 @@ test("bot Settings is named after the bot alone and keeps first focus off the he
   assert.equal(title.childElementCount, 0)
   assert.equal(document.activeElement?.getAttribute("aria-label"), "Close dialog")
   await act(async () => edit()!.click())
-  assert.equal(document.querySelector<HTMLInputElement>("#bot-editor input")?.value, bot.name)
+  const name = document.querySelector<HTMLInputElement>("#bot-editor input")!
+  assert.equal(name.value, bot.name)
+  assert.ok(document.activeElement === name, "the editor opens on the name field")
 })
 
 test("hiding details preserves the repository, PR draft and newly opened PR", async t => {
