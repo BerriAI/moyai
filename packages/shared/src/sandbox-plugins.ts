@@ -57,7 +57,9 @@ export const SandboxPoolsConfigSchema = z.object({
   }
 })
 export type SandboxPoolsConfig = z.infer<typeof SandboxPoolsConfigSchema>
-export type SandboxPoolsView = SandboxPoolsConfig & {
+export const SandboxPoolsUpdateSchema = SandboxPoolsConfigSchema.and(z.object({ revision: z.string().uuid().nullable() }))
+export type SandboxPoolsUpdate = z.infer<typeof SandboxPoolsUpdateSchema>
+export type SandboxPoolsView = SandboxPoolsUpdate & {
   blueprints: Array<{ id: string; name: string; defaultImageRef: string; imageRef: string; nodePool?: string }>
 }
 

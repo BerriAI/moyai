@@ -23,7 +23,7 @@ import type {
   ManualBoardStage,
   Run,
   SandboxPlugin,
-  SandboxPoolsConfig,
+  SandboxPoolsUpdate,
   SandboxPoolsView,
   CreateSandboxPluginInput,
   InstallGitSandboxPluginInput,
@@ -358,7 +358,7 @@ export const api = {
 
   listSandboxes: () => req<{ sandboxes: SandboxPlugin[] }>("/api/sandboxes"),
   getSandboxPools: () => req<SandboxPoolsView>("/api/admin/sandboxes/pools"),
-  updateSandboxPools: (body: SandboxPoolsConfig) =>
+  updateSandboxPools: (body: SandboxPoolsUpdate) =>
     req<SandboxPoolsView>("/api/admin/sandboxes/pools", { method: "PUT", body: JSON.stringify(body) }),
   getSandbox: (id: string) => req<{ sandbox: SandboxPlugin }>(`/api/sandboxes/${encodeURIComponent(id)}`),
   createSandbox: (body: CreateSandboxPluginInput) =>

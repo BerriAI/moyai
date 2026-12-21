@@ -2,7 +2,7 @@ import React from "react"
 import { Box, GitBranch, Play, Plus, RefreshCw, Shield, Trash2 } from "lucide-react"
 import type { SandboxPlugin, SandboxPool, SandboxPoolsConfig, SandboxPoolsView } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { ApiError, api } from "../v2-api"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
 
 function privilegeLabel(plugin: SandboxPlugin): string {
@@ -21,7 +21,7 @@ type SettingsEditor = { pool: SandboxPool | null } | { blueprint: BlueprintView 
 export function SandboxesSettings() {
   const [sandboxes, setSandboxes] = React.useState<SandboxPlugin[]>([])
   const [settings, setSettings] = React.useState<SandboxPoolsView>()
-  const [editor, setEditor] = React.useState<SettingsEditor>()
+  const [editor, setEditor] = React.useState<{ target: SettingsEditor; settings: SandboxPoolsView }>()
   const [saving, setSaving] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
   const [loading, setLoading] = React.useState(true)
@@ -93,20 +93,28 @@ export function SandboxesSettings() {
   const catalogBlueprints = settings?.blueprints.filter(blueprint => !sandboxes.some(plugin => plugin.id === blueprint.id)) ?? []
 
   function openEditor(next: SettingsEditor) {
+    if (!settings) return
     setSaveError("")
-    setEditor(next)
+    setEditor({ target: next, settings })
   }
 
   async function saveSettings(next: SandboxPoolsConfig) {
+    if (!editor) return
     setSaving(true)
     setSaveError("")
     setNotice("")
     try {
-      setSettings(await api.updateSandboxPools(next))
+      setSettings(await api.updateSandboxPools({ ...next, revision: editor.settings.revision }))
       setEditor(undefined)
       setNotice("Sandbox settings saved.")
     } catch (err) {
-      setSaveError(errorMessage(err))
+      if (err instanceof ApiError && err.status === 409) {
+        setEditor(undefined)
+        await refresh()
+        setNotice("Sandbox settings changed while you were editing. Reopen the editor to apply your changes.")
+      } else {
+        setSaveError(errorMessage(err))
+      }
     } finally {
       setSaving(false)
     }
@@ -183,7 +191,7 @@ export function SandboxesSettings() {
         void refresh()
         setNotice(`Created sandbox plugin "${sandbox.name}".`)
       }} />
-    {editor && settings && <SandboxSettingsDialog editor={editor} settings={settings} busy={saving} error={saveError}
+    {editor && <SandboxSettingsDialog editor={editor.target} settings={editor.settings} busy={saving} error={saveError}
       onClose={() => { if (!saving) setEditor(undefined) }} onSave={next => void saveSettings(next)} />}
   </section>
 }

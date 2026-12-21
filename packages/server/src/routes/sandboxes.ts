@@ -4,10 +4,10 @@ import {
   CreateSandboxPluginInputSchema,
   DEFAULT_BLUEPRINTS,
   InstallGitSandboxPluginInputSchema,
-  SandboxPoolsConfigSchema,
+  SandboxPoolsUpdateSchema,
   UpdateSandboxPluginInputSchema,
   sandboxPluginToBlueprint,
-  type SandboxPoolsConfig,
+  type SandboxPoolsUpdate,
   type SandboxPoolsView,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
@@ -30,7 +30,7 @@ export function registerSandboxRoutes(
   sandboxes: SandboxProvider,
   store: Store,
 ): void {
-  async function poolsView(settings: SandboxPoolsConfig): Promise<SandboxPoolsView> {
+  async function poolsView(settings: SandboxPoolsUpdate): Promise<SandboxPoolsView> {
     await registry.refreshIfStale()
     const blueprints = new Map(DEFAULT_BLUEPRINTS.map(blueprint => [blueprint.id, blueprint]))
     for (const blueprint of registry.listBlueprints({ includeDisabled: true })) blueprints.set(blueprint.id, blueprint)
@@ -46,15 +46,24 @@ export function registerSandboxRoutes(
   app.get("/api/admin/sandboxes/pools", async (request, reply) => {
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
-    return poolsView(await readSandboxPoolsConfig(store))
+    return reply.type("application/json").header("x-content-type-options", "nosniff")
+      .send(await poolsView(await readSandboxPoolsConfig(store)))
   })
 
   app.put("/api/admin/sandboxes/pools", async (request, reply) => {
     const auth = requireAdmin(getRequestUser(request, config))
     if (!auth.ok) return reply.status(auth.status).send({ error: auth.error })
-    const settings = SandboxPoolsConfigSchema.parse(request.body)
-    await store.putSetting(SANDBOX_POOLS_CONFIG_KEY, settings)
-    return poolsView(settings)
+    const requestSettings = SandboxPoolsUpdateSchema.parse(request.body)
+    const settings = await store.withSettingLock(SANDBOX_POOLS_CONFIG_KEY, async tx => {
+      const current = await readSandboxPoolsConfig(tx)
+      if (requestSettings.revision !== current.revision) return
+      const next = { ...requestSettings, revision: randomUUID() }
+      await tx.putSetting(SANDBOX_POOLS_CONFIG_KEY, next)
+      return next
+    })
+    if (!settings) return reply.status(409).send({ error: "Sandbox settings changed. Reload and try again." })
+    return reply.type("application/json").header("x-content-type-options", "nosniff")
+      .send(await poolsView(settings))
   })
 
   app.get("/api/sandboxes", async (request, reply) => {

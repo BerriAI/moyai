@@ -1,13 +1,15 @@
-import { SandboxPoolsConfigSchema, type Blueprint, type SandboxPoolsConfig } from "@moyai/shared"
+import { SandboxPoolsUpdateSchema, type Blueprint, type SandboxPoolsConfig, type SandboxPoolsUpdate } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 
 export const SANDBOX_POOLS_CONFIG_KEY = "sandbox_pools_config"
 export const emptySandboxPoolsConfig: SandboxPoolsConfig = { pools: [], blueprintOverrides: {} }
 
-export async function readSandboxPoolsConfig(store: Store): Promise<SandboxPoolsConfig> {
+export async function readSandboxPoolsConfig(store: Store): Promise<SandboxPoolsUpdate> {
   const setting = await store.getSetting(SANDBOX_POOLS_CONFIG_KEY)
-  return setting ? SandboxPoolsConfigSchema.parse(setting.value) : emptySandboxPoolsConfig
+  return setting
+    ? SandboxPoolsUpdateSchema.parse({ revision: null, ...setting.value })
+    : { ...emptySandboxPoolsConfig, revision: null }
 }
 
 export function resolveSandboxBlueprint(config: Pick<AppConfig, "sandboxImage">, blueprint: Blueprint, settings: SandboxPoolsConfig) {
