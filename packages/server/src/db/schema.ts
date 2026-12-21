@@ -627,4 +627,28 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
 `ALTER TABLE session_pull_requests ADD COLUMN IF NOT EXISTS close_check_at TIMESTAMPTZ`,
 `CREATE INDEX IF NOT EXISTS session_pull_requests_close_check ON session_pull_requests (close_check_at, repository, pr_number)
   WHERE close_check_at IS NOT NULL`,
+`CREATE TABLE IF NOT EXISTS outcomes (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  statement TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'active',
+  automation_id TEXT,
+  cron_expression TEXT NOT NULL,
+  timezone TEXT NOT NULL DEFAULT 'UTC',
+  data JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE INDEX IF NOT EXISTS outcomes_owner ON outcomes (owner_id)`,
+`CREATE TABLE IF NOT EXISTS outcome_posts (
+  id TEXT PRIMARY KEY,
+  outcome_id TEXT NOT NULL REFERENCES outcomes(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  metric_id TEXT,
+  session_id TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE INDEX IF NOT EXISTS outcome_posts_outcome ON outcome_posts (outcome_id, created_at DESC, id DESC)`,
 ]

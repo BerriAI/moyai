@@ -13,6 +13,7 @@ export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
   | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; agent: string | null }
   | { tab: "bots"; q: string }
+  | { tab: "outcomes"; outcomeId: string | null }
   | { tab: "automations"; filter: AutomationFilter; q: string }
   | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
@@ -26,6 +27,7 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "sessions": return { tab, sessionId: null }
     case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", agent: null }
     case "bots": return { tab, q: "" }
+    case "outcomes": return { tab, outcomeId: null }
     case "automations": return { tab, filter: "all", q: "" }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "skills": return { tab, skillName: null, q: "" }
@@ -60,6 +62,7 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       return { tab: page, section }
     }
     case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
+    case "outcomes": return { tab: page, outcomeId: decodeSegment(segment) }
     case "skills": {
       const skillName = decodeSegment(segment)
       return { tab: page, skillName, q: skillName ? "" : q }
@@ -98,6 +101,7 @@ export function appRouteUrl(
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
     case "settings": if (route.section !== "profile") path += "/" + route.section; break
     case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
+    case "outcomes": if (route.outcomeId) path += "/" + encodeURIComponent(route.outcomeId); break
     case "skills": if (route.skillName) path += "/" + encodeURIComponent(route.skillName); break
     case "board":
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)

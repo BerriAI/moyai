@@ -49,6 +49,8 @@ import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
+import { registerOutcomeRoutes } from "./routes/outcomes.js"
+import { OutcomeService } from "./runtime/outcomes.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerA2ARoutes } from "./routes/a2a.js"
 import { AutomationService } from "./runtime/automation-service.js"
@@ -292,7 +294,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerBotRoutes(app, config, store, orchestrator, gateway.skills)
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)
-  registerOrchestration(app, config, store, orchestrator, github.connections, automationService)
+  const outcomeService = new OutcomeService(store, automationService)
+  registerOrchestration(app, config, store, orchestrator, github.connections, automationService, outcomeService)
+  registerOutcomeRoutes(app, config, outcomeService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, github.connections)

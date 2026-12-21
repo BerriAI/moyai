@@ -2,6 +2,7 @@ import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
   PanelsTopLeft, Bot, BookOpen, Clock3, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
+  Target,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -23,6 +24,7 @@ const destinations = [
   ["sessions", "Home", House],
   ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
+  ["outcomes", "Outcomes", Target],
   ["automations", "Automations", Clock3],
   ["skills", "Skills", BookOpen],
   ["artifacts", "Artifacts", PanelsTopLeft],
