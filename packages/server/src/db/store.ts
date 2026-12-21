@@ -1283,8 +1283,12 @@ export class PostgresStore implements Store {
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
+    // checkpointingAt only means anything while the status is "checkpointing": any other status
+    // write clears it, so a later checkpoint attempt can never be judged by a stale clock.
     if (patch.checkpointingAt !== undefined) {
       values.checkpointingAt = patch.checkpointingAt ? new Date(patch.checkpointingAt) : null
+    } else if (patch.status && patch.status !== "checkpointing") {
+      values.checkpointingAt = null
     }
     if (patch.createdAt) delete values.createdAt
     const update = async (db: typeof this.db) => {
@@ -2526,6 +2530,9 @@ export class MemoryStore implements Store {
     const existing = this.sessions.get(id)
     if (!existing) return null
     const next: Session = { ...existing, ...patch, updatedAt: new Date().toISOString() }
+    if (patch.checkpointingAt === undefined && patch.status && patch.status !== "checkpointing") {
+      next.checkpointingAt = null
+    }
     this.sessions.set(id, next)
     this.notifyUserSessions(next.userId)
     return { ...next }

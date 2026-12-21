@@ -3328,7 +3328,6 @@ export class SessionOrchestrator {
       // The archive holds this harness's native state as of now; record which session that is
       // in the same write that publishes the key.
       const updated = await store.updateSession(session.id, {
-        checkpointingAt: null,
         ...patch,
         ...(patch.latestCheckpointKey && patch.checkpointNativeSessionId === undefined ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
       }, this.storage.requiresArchive)
@@ -3745,7 +3744,7 @@ export class SessionOrchestrator {
     try {
       const followup = await this.store.withSession(s.id, async (tx, current) => {
         if (!abandoned(current)) return null
-        const updated = await tx.updateSession(s.id, { status: "idle", checkpointingAt: null })
+        const updated = await tx.updateSession(s.id, { status: "idle" })
         return updated ? (await this.enqueueTaskFollowup(tx, updated)) ?? undefined : null
       })
       if (followup === null) return
