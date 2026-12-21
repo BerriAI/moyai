@@ -29,9 +29,9 @@
                      session.titles.onAssistantText(update.content);
                  }
              }
-@@ -3594,6 +3605,21 @@
-                     await this.publishRuntimeGoal(params.sessionId, toGoalSnapshot(activeGoal));
-                     continue;
+@@ -3467,6 +3478,20 @@
+                     this.closeQueryStream(session);
+                     return;
                  }
 +                ++sdkFrame;
 +                const heldTurn = session.activeTurn;
@@ -40,26 +40,25 @@
 +                        heldTurn.subagentsDrainedAt = undefined;
 +                    }
 +                    else {
-+                        heldTurn.subagentsDrainedAt ??= sdkFrame;
++                        heldTurn.subagentsDrainedAt ??= sdkFrame - 1;
 +                    }
-+                    const rootModelOutput = (message.type === "assistant" || message.type === "stream_event") &&
-+                        message.parent_tool_use_id === null;
-+                    if (rootModelOutput || (message.type === "system" && message.subtype === "status" && message.status === "requesting")) {
-+                        heldTurn.followupStartedAt ??= sdkFrame;
++                    // Use the first non-result frame as a conservative cycle boundary.
++                    if (message.type !== "result") {
++                        heldTurn.firstFollowupFrame ??= sdkFrame;
 +                    }
 +                }
-                 this.startAutonomousCycle(params.sessionId, session, message);
-                 // From CLI 2.1.270 the state stays `running` while background agents
-                 // run, so a turn that their notification starts has no `running`
-@@ -4446,6 +4472,15 @@
+                 if (session.emitRawSDKMessages &&
+                     shouldEmitRawMessage(session.emitRawSDKMessages, message)) {
+                     await this.client.extNotification("_claude/sdkMessage", {
+@@ -4446,6 +4471,15 @@
                          const answersPrompt = answersPendingPrompt(message);
                          const startedByClaudeCode = asyncTasks.startedByClaudeCode(message, answersPrompt);
                          const isAutonomousResult = startedByClaudeCode && !answersPrompt;
 +                        const streamedAnswer = lastAssistantMessageText.trim();
-+                        const followupStartedAt = heldTurn?.followupStartedAt;
++                        const firstFollowupFrame = heldTurn?.firstFollowupFrame;
 +                        if (!isAutonomousResult || message.num_turns > 0 || message.is_error) {
 +                            if (isHeldOpen(heldTurn)) {
-+                                heldTurn.followupStartedAt = undefined;
++                                heldTurn.firstFollowupFrame = undefined;
 +                            }
 +                            lastAssistantMessageId = undefined;
 +                            lastAssistantMessageText = "";
@@ -67,7 +66,7 @@
                          // A result with no turn to claim it also ends the cycle that
                          // Claude Code started on its own, whatever its origin says. A
                          // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
-@@ -4735,7 +4770,27 @@
+@@ -4735,7 +4769,28 @@
                                  // it; the real followup result (num_turns ≥ 1) or the drain
                                  // idle settles the turn.
                                  if (message.num_turns > 0) {
@@ -86,11 +85,12 @@
 +                                            lastAssistantMessageText = "";
 +                                        }
 +                                    }
-+                                    // Only a cycle started after the drain can settle at its result.
-+                                    // Otherwise wait: the CLI's idle comes after all queued follow-ups.
++                                    // Settle at the result only with a known post-drain boundary.
++                                    // Otherwise the CLI's idle settles after all queued follow-ups.
 +                                    if (isHeldOpen(heldTurn) &&
 +                                        heldTurn.subagentsDrainedAt !== undefined &&
-+                                        (followupStartedAt ?? sdkFrame) >= heldTurn.subagentsDrainedAt) {
++                                        firstFollowupFrame !== undefined &&
++                                        firstFollowupFrame > heldTurn.subagentsDrainedAt) {
 +                                        await settleDeferredIfDrained();
 +                                    }
                                  }

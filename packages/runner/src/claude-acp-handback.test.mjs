@@ -58,7 +58,7 @@ const outcome = (autonomous = false, result = "") => frame({
   ...(autonomous && { origin: { kind: "task-notification" } }),
 })
 
-async function replay({ overlap, resultOnly, missingRequestMarker, withPreamble, drainIdle, singleIdle }) {
+async function replay({ overlap, resultOnly, missingRequestMarker, markerlessInterim, withPreamble, drainIdle, singleIdle }) {
   const chunks = []
   const drained = Promise.withResolvers()
   const endStream = Promise.withResolvers()
@@ -79,12 +79,12 @@ async function replay({ overlap, resultOnly, missingRequestMarker, withPreamble,
     yield outcome()
     yield done("a")
     yield done("b")
-    yield system("status", { status: "requesting" })
+    if (!markerlessInterim) yield system("status", { status: "requesting" })
     if (overlap) {
       yield done("c")
       yield done("d")
     }
-    yield text(interim)
+    if (markerlessInterim !== "result-only") yield text(interim)
     yield outcome(true, interim)
     if (!overlap && !singleIdle) yield system("session_state_changed", { state: "idle" })
     if (!overlap) {
@@ -138,7 +138,9 @@ for (const [name, options] of [
   ["control: delivers a streamed follow-up answer once", {}],
   ["overlap: waits for the next follow-up if the tasks drain during an earlier request", { overlap: true }],
   ["resultOnly: delivers an answer carried only by the final follow-up result", { resultOnly: true }],
-  ["settles on a post-drain result without a request marker", { overlap: true, missingRequestMarker: true }],
+  ["settles after a post-drain follow-up without a request marker", { overlap: true, missingRequestMarker: true }],
+  ["waits through a markerless interim cycle whose first assistant output arrives after the drain", { overlap: true, markerlessInterim: "streamed" }],
+  ["waits through a markerless interim cycle whose result is its first output after the drain", { overlap: true, markerlessInterim: "result-only" }],
   ["settles on drain idle when no follow-up starts after the drain", { drainIdle: true }],
   ["delivers the follow-up when the tasks drain after an interim result and before the only idle", { singleIdle: true }],
   ["settles on the only drain idle after an interim result", { drainIdle: true, singleIdle: true }],
