@@ -19,7 +19,7 @@ import { gatewayRoot } from "../gateway/url.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
-import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
+import { extractTraceContext, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
@@ -486,8 +486,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               }
               relaySpan.setAttribute("gen_ai.request.model", modelId)
             }
+            const runReasoningEffort = !script && modelId === run.modelId ? run.reasoningEffort : undefined
             const policy = path === "/v1/messages/count_tokens" ? undefined
-              : await gateway.modelPolicy(modelId, access.service ? null : access.userId, access.service ? undefined : revision)
+              : await withSpan("moyai.gateway.model_policy", {
+                  "moyai.session_id": session.id,
+                  "moyai.run_id": run.id,
+                  "gen_ai.request.model": modelId,
+                }, () => gateway.modelPolicy(
+                  modelId, access.service ? null : access.userId, access.service ? undefined : revision,
+                  runReasoningEffort, { waitForMetadata: Boolean(runReasoningEffort) },
+                ))
             if (script) {
               await checkOwner() // Discovery can outlast the turn.
               await checkScriptTeam()
