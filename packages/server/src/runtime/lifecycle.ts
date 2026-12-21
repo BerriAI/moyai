@@ -16,6 +16,7 @@ import {
   redactRunnerEvent,
   RunnerStreamEventSchema,
   RunnerGitPushConflictReason,
+  RunnerGitRebaseResult,
   type Blueprint,
   type Bot,
   type HarnessEntry,
@@ -1539,7 +1540,10 @@ export class SessionOrchestrator {
         ...init,
         headers: injectTraceHeaders({ ...headers, ...(init?.body ? { "content-type": "application/json" } : {}) }),
         redirect: "error",
-        signal: AbortSignal.timeout(init?.body ? SESSION_GIT_TIMEOUTS.pushRequestMs : SESSION_GIT_TIMEOUTS.statusRequestMs),
+        signal: AbortSignal.timeout(
+          path === "/git/rebase" ? SESSION_GIT_TIMEOUTS.rebaseRequestMs
+            : init?.body ? SESSION_GIT_TIMEOUTS.pushRequestMs : SESSION_GIT_TIMEOUTS.statusRequestMs,
+        ),
       })
     } catch {
       throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
@@ -1547,14 +1551,85 @@ export class SessionOrchestrator {
     const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown } | null
     if (response.ok) return body
     const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
-    if (onPushConflict && path === "/git/push" && response.status === 409) {
+    if (onPushConflict && (path === "/git/push" || path === "/git/rebase") && response.status === 409) {
       const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
       if (reason.success) {
         onPushConflict(reason.data)
-        throw new GitHubAccessError(`${message} (${reason.data})`, 409)
+        throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
     throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
+  }
+
+  private async pushSessionBranch(
+    session: Session,
+    input: OpenSessionPullRequest,
+    options: { run?: Run; mode?: "linked-user" | "user-or-app"; allowRebase?: boolean; assertActive?: () => Promise<void>; span?: ReturnType<typeof trace.getActiveSpan> } = {},
+  ): Promise<string> {
+    const maxRebaseRetries = options.allowRebase === false ? 0 : 2
+    let commit = input.commit
+    for (let attempt = 0; attempt <= maxRebaseRetries; attempt++) {
+      await options.assertActive?.()
+      const current = await this.store.getSession(session.id)
+      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
+        if (!options.run) throw new SessionBusy()
+        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409, "workspace_changed_before_push")
+      }
+      if (!options.run && !canUseSessionGit(current.status)) throw new SessionBusy()
+      let conflictReason: RunnerGitPushConflictReason | undefined
+      let pushError: unknown
+      try {
+        await this.gitRequest(session, "/git/push", {
+          method: "POST",
+          body: JSON.stringify({
+            sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
+            repository: input.repository, branch: input.branch, commit,
+            relay: this.credentials.github.gitPushRelay(session, { ...input, commit }, options.run, options.mode),
+            ...(options.run ? { runId: options.run.id } : {}),
+          }),
+        }, reason => { conflictReason = reason })
+        return commit
+      } catch (error) {
+        if (conflictReason !== "non_fast_forward" || attempt >= maxRebaseRetries) {
+          if (conflictReason) options.span?.setAttribute("moyai.pull_request.push_reason", conflictReason)
+          throw error
+        }
+        pushError = error
+      }
+      await options.assertActive?.()
+      const beforeRebase = await this.store.getSession(session.id)
+      if (!beforeRebase || beforeRebase.sandboxId !== session.sandboxId || beforeRebase.writerEpoch !== session.writerEpoch) {
+        if (!options.run) throw new SessionBusy()
+        throw new GitHubAccessError("Session workspace changed before rebase. Try again.", 409, "workspace_changed_before_push")
+      }
+      if (!options.run && !canUseSessionGit(beforeRebase.status)) throw new SessionBusy()
+      let rebased: unknown
+      try {
+        rebased = await this.gitRequest(session, "/git/rebase", {
+          method: "POST",
+          body: JSON.stringify({
+            sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
+            repository: input.repository, branch: input.branch, commit,
+            relay: this.credentials.github.gitReadRelay(session, input.repository, options.run),
+            ...(options.run ? { runId: options.run.id } : {}),
+          }),
+        }, reason => { options.span?.setAttribute("moyai.pull_request.push_reason", reason) })
+      } catch (rebaseError) {
+        // Older runners without /git/rebase return 404 with no repository error; preserve the original non-fast-forward conflict.
+        if (rebaseError instanceof GitHubAccessError && rebaseError.statusCode === 404 && !rebaseError.message.includes("repository")) {
+          options.span?.setAttribute("moyai.pull_request.push_reason", "non_fast_forward")
+          throw pushError
+        }
+        throw rebaseError
+      }
+      const parsed = RunnerGitRebaseResult.safeParse(rebased)
+      if (!parsed.success) {
+        throw new GitHubAccessError("The session workspace returned an invalid rebase response.")
+      }
+      commit = parsed.data.commit
+      options.span?.setAttribute("moyai.pull_request.rebased", true)
+    }
+    return commit
   }
 
   async gitStatus(session: Session, path?: string): Promise<SessionGitStatus> {
@@ -1624,21 +1699,11 @@ export class SessionOrchestrator {
     if (!repo || repo.repository !== input.repository || repo.branch !== input.branch || repo.lastCommit?.id !== input.commit) {
       throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)
     }
+    let pushedCommit = input.commit
     const opened = await this.github.openSessionPullRequest(session.userId, input, async () => {
-      const current = await this.store.getSession(session.id)
-      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch ||
-          !canUseSessionGit(current.status)) {
-        throw new SessionBusy()
-      }
-      await this.gitRequest(session, "/git/push", {
-        method: "POST",
-        body: JSON.stringify({
-          sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input),
-        }),
-      })
+      pushedCommit = await this.pushSessionBranch(session, input)
     })
-    await this.pullRequestEvents.trackPullRequest(session, input, opened.url).catch(() => {})
+    await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
     return opened
   }
 
@@ -1654,30 +1719,30 @@ export class SessionOrchestrator {
     span?.setAttribute("moyai.pull_request.stage", "prepare")
     const session = await this.store.getSession(run.sessionId)
     if (!session || !session.sandboxId || !session.sandboxEndpoint) {
-      throw new GitHubAccessError("Session workspace is not active.", 409)
+      throw new GitHubAccessError("Session workspace is not active.", 409, "workspace_inactive")
     }
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
-      throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409)
+      throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409, "workspace_changed")
     }
-    if (!run.initiatorUserId || run.initiatorSource === "automation") throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403)
+    if (!run.initiatorUserId || run.initiatorSource === "automation") throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
     const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
       writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS }
     const assertActive = async () => {
-      if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403)
+      if (!await activeCredentialGrant(this.store, binding)) throw new GitHubAccessError("This turn is no longer active.", 403, "turn_inactive")
     }
     await assertActive()
     if (Array.isArray(scope) && !scope.some(repo => repo.toLowerCase() === input.repository.toLowerCase())) {
-      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403)
+      throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403, "repo_outside_grant")
     }
-    if (scope === "legacy" && input.handoffId) throw new GitHubAccessError("Start a fresh turn to approve a repository-scoped handoff.", 403)
+    if (scope === "legacy" && input.handoffId) throw new GitHubAccessError("Start a fresh turn to approve a repository-scoped handoff.", 403, "legacy_handoff_grant")
     if (input.asOriginalRequester && !input.handoffId) {
       const original = await this.credentials.github.originalRequester(session.id)
-      if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403)
+      if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403, "original_requester_unverified")
       if (original.initiatorUserId !== run.initiatorUserId) {
-        if (scope === "legacy") throw new GitHubAccessError("Start a fresh turn to request a repository-scoped handoff.", 403)
-        if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422)
+        if (scope === "legacy") throw new GitHubAccessError("Start a fresh turn to request a repository-scoped handoff.", 403, "legacy_handoff_grant")
+        if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422, "handoff_missing_base_branch")
         const action = await this.credentials.github.requestPullRequestHandoff(run, original, input)
-        if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403)
+        if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403, "handoff_invalid")
         const message = `To approve opening the pull request for ${input.repository} (${input.branch} → ${input.baseBranch}, ${input.commit}), the original requester must send a fresh message: approve pr ${action.id}`
         if (action.created) {
           await this.emitEvent(session.id, run.id, "status", { code: "credential_handoff_required", message })
@@ -1686,31 +1751,22 @@ export class SessionOrchestrator {
         return { code: "credential_handoff_required" as const, actionId: action.id }
       }
     }
-    if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403)
+    if (scope === "handoff-only") throw new GitHubAccessError("This turn can only request a handoff to the original requester.", 403, "handoff_only_turn")
+    const approvedHandoff = Boolean(input.handoffId)
     if (input.handoffId) {
       const consumed = await this.credentials.github.consumePullRequest(run, input.handoffId, input)
-      if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403)
+      if (!consumed) throw new GitHubAccessError("This handoff is invalid, expired, or already used.", 403, "handoff_invalid")
       input = consumed
     }
     const mode = scope === "legacy" ? "linked-user" : "user-or-app"
+    let pushedCommit = input.commit
     const opened = await this.credentials.github.openPullRequest(run, { ...input, updateExisting: true }, async () => {
       await assertActive()
       span?.setAttribute("moyai.pull_request.stage", "push")
-      const current = await this.store.getSession(session.id)
-      if (!current || current.sandboxId !== session.sandboxId || current.writerEpoch !== session.writerEpoch) {
-        throw new GitHubAccessError("Session workspace changed before push. Try again.", 409)
-      }
-      await this.gitRequest(session, "/git/push", {
-        method: "POST",
-        body: JSON.stringify({
-          sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
-          repository: input.repository, branch: input.branch, commit: input.commit, relay: this.credentials.github.gitPushRelay(session, input, run, mode),
-          runId: run.id,
-        }),
-      }, reason => { span?.setAttribute("moyai.pull_request.push_reason", reason) })
+      pushedCommit = await this.pushSessionBranch(session, input, { run, mode, allowRebase: !approvedHandoff, assertActive, span })
       span?.setAttribute("moyai.pull_request.stage", "publish")
     }, assertActive, mode)
-    if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, input, opened.url).catch(() => {})
+    if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
     return opened
   }
 
@@ -2182,13 +2238,25 @@ export class SessionOrchestrator {
     const parentContext = recovery?.traceparent
       ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
       : undefined
+    let handoff: { error: unknown } | undefined
+    const withHandoff = (fn: (span: Span, traceparent: string) => Promise<void>) =>
+      async (span: Span, traceparent: string) => {
+        try {
+          await fn(span, traceparent)
+        } catch (error) {
+          if (!recovery?.signal.aborted) throw error
+          span.setAttribute("moyai.run.handoff", true)
+          span.setStatus({ code: SpanStatusCode.OK })
+          handoff = { error }
+        }
+      }
     await withSpan("moyai.session.run", {
       "moyai.session_id": sessionId, "moyai.run_id": run.id,
       "moyai.harness_id": run.harnessId, "moyai.model_id": run.modelId,
       "moyai.user_id": actor.userId,
       "moyai.run.stream_mode": "fresh",
       ...(actor.teamId ? { "moyai.team_id": actor.teamId } : {}),
-    }, async (span, traceparent) => {
+    }, withHandoff(async (span, traceparent) => {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
@@ -2213,7 +2281,10 @@ export class SessionOrchestrator {
       }
       let response: Response | undefined
       let cancelPreparedMcp: (() => Promise<boolean>) | undefined
-      const cancelOnAbort = () => { void cancelPreparedMcp?.() }
+      const workerShuttingDown = () => recovery?.signal.reason?.message === "WORKER_SHUTDOWN"
+      const cancelOnAbort = () => {
+        if (!workerShuttingDown()) void cancelPreparedMcp?.()
+      }
       let followup: QueuedFollowup | undefined
       let reapAfterTurn = false
       const finish = async (
@@ -2442,7 +2513,7 @@ export class SessionOrchestrator {
             "moyai.sandbox.id": sandboxId,
             "http.request.method": recovery?.submitted ? "GET" : "POST",
           },
-          async (turnSpan) => {
+          withHandoff(async (turnSpan) => {
             let resumedStream = false
             const postTurn = (body: string | undefined) => fetch(`${endpoint}/turns`, {
               method: "POST",
@@ -2497,7 +2568,7 @@ export class SessionOrchestrator {
             const streamMode = resumedStream ? "resumed" : "fresh"
             span.setAttribute("moyai.run.stream_mode", streamMode)
             turnSpan.setAttribute("http.response.status_code", response.status)
-            if (cancelPreparedMcp) signal?.throwIfAborted()
+            signal?.throwIfAborted()
             if (response.status === 409 && response.headers.get(RUNNER_TURN_INTERRUPTED_HEADER) === "true") {
               if (cancelPreparedMcp && !await cancelPreparedMcp()) throw new Error("Could not discard prepared MCP session.")
               await finish("interrupted", "Run interrupted by user")
@@ -2541,8 +2612,8 @@ export class SessionOrchestrator {
             const seenToolCalls = new Set<string>()
             let currentSegment = ""
             for await (const event of runnerEvents(response.body, secrets)) {
+              signal?.throwIfAborted()
               if (event.type === "prepared_mcp_prompt") {
-                signal?.throwIfAborted()
                 cancelPreparedMcp = undefined
                 if (recovery) await this.writeRun(run, recovery, async store => {
                   if (store instanceof PostgresStore) await store.advanceCursor(run.id)
@@ -2659,10 +2730,21 @@ export class SessionOrchestrator {
               })
             }
             throw new Error("Runner stream ended without a terminal result")
-          },
+          }),
           { kind: SpanKind.CLIENT },
         )
+        if (handoff) throw handoff.error
       } catch (error) {
+        if (error instanceof SandboxAllocationFailed && !workerShuttingDown()) {
+          await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
+            if (!(cause instanceof LostOwnership)) throw cause
+          })
+          return
+        }
+        if (recovery?.signal.aborted) {
+          if (!workerShuttingDown()) await cancelPreparedMcp?.()
+          throw error
+        }
         if (cancelPreparedMcp) {
           const finishOom = async () => {
             if (!submitted || recovery?.signal.aborted || error instanceof LostOwnership) return false
@@ -2678,7 +2760,7 @@ export class SessionOrchestrator {
           if (!disposed) {
             if (await finishOom()) return
             await finish("failed", error instanceof HarnessDisabledError ? error.message : "Could not discard prepared MCP session.",
-              undefined, boundSession, true)
+              undefined, boundSession)
             return
           }
           if (submitted && !recovery?.signal.aborted && !(error instanceof LostOwnership)) {
@@ -2701,12 +2783,6 @@ export class SessionOrchestrator {
           return
         }
         if (error instanceof WarmCapacityWait) throw error
-        if (error instanceof SandboxAllocationFailed) {
-          await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
-            if (!(cause instanceof LostOwnership)) throw cause
-          })
-          return
-        }
         if (recovery?.signal.aborted) throw error
         if (!submitted && error instanceof SandboxNotReady) {
           await finish("failed", admissionUnavailable, undefined, unrestoredBinding())
@@ -2749,7 +2825,8 @@ export class SessionOrchestrator {
         this.dispatchTaskFollowup(followup)
         if (reapAfterTurn) void this.reapAfterTurn(sessionId)
       }
-    }, { parentContext })
+    }), { parentContext })
+    if (handoff) throw handoff.error
   }
 
   private async turnContext(run: Run) {

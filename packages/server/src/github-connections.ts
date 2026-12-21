@@ -52,7 +52,7 @@ export function needsTokenRefresh(expires: number | undefined, now: number): boo
 }
 
 export class GitHubAccessError extends Error {
-  constructor(message: string, readonly statusCode = 502) {
+  constructor(message: string, readonly statusCode = 502, readonly reason?: string) {
     super(message)
   }
 }
@@ -298,7 +298,7 @@ export class GitHubConnections {
         throw error
       }
     })
-    if (expired) throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 403)
+    if (expired) throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 403, "github_auth_expired")
     return result
   }
 
@@ -398,7 +398,7 @@ export class GitHubConnections {
       throw new GitHubAccessError("GitHub could not be reached or returned an unreadable response. Try again shortly.")
     }
     if (refresh && z.object({ error: z.enum(["bad_refresh_token", "expired_token", "invalid_grant"]) }).safeParse(raw).success) {
-      throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 401)
+      throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 401, "github_auth_expired")
     }
     const parsed = schema.safeParse(raw)
     if (!response.ok || !parsed.success) throw new GitHubAccessError("GitHub could not complete authorization. Please try connecting again.")

@@ -1,13 +1,22 @@
-import { githubActionFailures, imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
   "workspace_copy_failed", "cancelled",
 ] as const
+
 type ImageErrorClass = `image.${keyof typeof imageFailureReasons | typeof imageLocalReasons[number]}`
+const slackFileErrorClasses = [
+  "slack.file_invalid_metadata", "slack.file_unreadable", "slack.file_access_denied", "slack.file_destination_not_found",
+  "slack.file_missing_scope", "slack.file_rate_limited", "slack.file_delivery_unconfirmed", "slack.file_transfer_timeout",
+  "slack.file_transfer_failed", "slack.file_permission_check_failed",
+] as const
+export type SlackFileErrorClass = typeof slackFileErrorClasses[number]
 const imageClasses = new Set<string>([
   ...Object.keys(imageFailureReasons), ...imageLocalReasons,
 ].map(reason => "image." + reason))
+const slackFileClasses = new Set<string>(slackFileErrorClasses)
+const githubChecksClasses = new Set<string>(githubChecksErrorClasses)
 
 const slackAvatarErrorClasses = [
   "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
@@ -27,13 +36,18 @@ const computerErrorClasses = [
 export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
-type ToolErrorClass = ImageErrorClass | ComputerErrorClass | typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
+type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ComputerErrorClass |
+  typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
 const browserClasses = new Set<string>([...browserNavigationErrorClasses, ...computerErrorClasses])
 const toolClasses = new Map([
   ["mcp__images__generate_image", imageClasses],
   ["images: generate_image", imageClasses],
+  ["mcp__slack_files__send_file", slackFileClasses],
+  ["slack_files: send_file", slackFileClasses],
+  ["mcp__moyai__github_pr_checks", githubChecksClasses],
+  ["moyai: github_pr_checks", githubChecksClasses],
   ["mcp__slack_files__download_profile_picture", slackAvatarClasses],
   ["slack_files: download_profile_picture", slackAvatarClasses],
   ["mcp__computer__browser", browserClasses],
