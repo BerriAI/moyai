@@ -132,6 +132,25 @@ it("rejects scheduling a PR review-bot check from a participant-steered Slack tu
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
 })
 
+it("rejects scheduling after a participant steers an owner-started Slack turn", async () => {
+  const store = new MemoryStore()
+  const { sessions, session, run } = await setup(store)
+  const source = { kind: "slack", senderId: "U1", linkId: randomUUID(), delivery: "thread", channel: "C1", threadTs: "1.1" }
+  const ownerRun = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID(),
+    initiatorUserId: session.userId, initiatorSource: "slack" })
+  await store.appendEvent(session.id, ownerRun.id, "user_message", { text: "Review the PR", source })
+  await store.appendEvent(session.id, ownerRun.id, "user_message", {
+    text: "Check the review bots later",
+    source: { ...source, ownerId: source.senderId, senderId: "U2", ts: "1.2" },
+  })
+  await store.updateGatewayGrant(`slack:turn:${ownerRun.id}:participant:1.2`, async () => "test-marker")
+  await assert.rejects(
+    sessions.wakes.schedule(session, ownerRun, "Check review-bot results.", { delaySeconds: 60 }),
+    { message: "Only the originating account can manage scheduled tasks." },
+  )
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+})
+
 it("lets the owner manage Slack tasks on web without exposing private tasks to Slack", async () => {
   const store = new MemoryStore()
   const { sessions, session, run } = await setup(store)

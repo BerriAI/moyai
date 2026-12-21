@@ -9,7 +9,7 @@ import { registerTurnMcp } from "./turn-mcp.js"
 
 const WAIT_SCOPE_INSTRUCTIONS =
   "Background shell jobs and wait_for_task are turn-local, not durable across turn end or sandbox restart. " +
-  "Use schedule_task or watch when monitoring must outlive the turn."
+  "Use schedule_task or a matching watch when monitoring must outlive the turn. For external review bots, use schedule_task."
 
 const WAIT_RESUME_INSTRUCTIONS =
   'If the tool returns outcome "pending", neither the exit status nor the pattern was observed. ' +
