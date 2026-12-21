@@ -66,7 +66,7 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
     if (skills.length) {
       const operation: z.ZodTypeAny = z.discriminatedUnion("action", [skills[0], ...skills.slice(1)])
       server.registerTool("manage_skills", {
-        description: "Manage LiteLLM Skills Hub as the signed-in user. Upload a complete SKILL.md with supporting files or import from a repository. Check for pending review before reporting success. Use the latest revision for edits and reviews. Publish makes a skill public.",
+        description: "Manage LiteLLM Skills Hub as the signed-in user. To save a skill, upload a complete SKILL.md with supporting files or import from a repository directly without a draft scan. Check for pending review before reporting success. Use the latest revision for edits and reviews. Publish makes a skill public.",
         inputSchema: { operation },
       }, ({ operation }) => execute(send, { group: "skills", operation }, save))
     }
