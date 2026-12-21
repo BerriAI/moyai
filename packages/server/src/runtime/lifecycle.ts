@@ -360,6 +360,7 @@ export class SessionOrchestrator {
   private readonly blueprints = new Map<string, Blueprint>()
   readonly sandboxRegistry: SandboxRegistry
   private readonly sessionWatches = new Map<string, SessionListWatchState>()
+  private readonly startedAt = Date.now()
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
@@ -1288,8 +1289,9 @@ export class SessionOrchestrator {
   }
 
   private checkpointInProgress(session: Session, now = Date.now()): boolean {
-    // Sessions left checkpointing before this timestamp was recorded still need to recover.
-    return now - Date.parse(session.checkpointStartedAt ?? session.updatedAt) <
+    // Give pre-upgrade workers one checkpoint window to finish during a rolling deployment.
+    const startedAt = session.checkpointStartedAt ? Date.parse(session.checkpointStartedAt) : this.startedAt
+    return now - startedAt <
       checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)
   }
 
@@ -3686,12 +3688,17 @@ export class SessionOrchestrator {
     if (s.status === "checkpointing") {
       if (!this.checkpointInProgress(s, now)) {
         try {
-          const followup = await this.store.withSession(s.id, async (tx, current) => {
+          const recovery = await this.store.withSession(s.id, async (tx, current) => {
             if (current.status !== "checkpointing" || this.checkpointInProgress(current)) return
             const updated = await tx.updateSession(s.id, { status: "idle", checkpointStartedAt: null })
-            if (updated) return this.enqueueTaskFollowup(tx, updated)
+            if (!updated) return
+            const event = await tx.appendEvent(s.id, null, "status", { status: "idle", code: "checkpoint_abandoned" })
+            return { event, followup: await this.enqueueTaskFollowup(tx, updated) }
           })
-          this.dispatchTaskFollowup(followup)
+          if (recovery) {
+            this.bus.emit(`session:${s.id}`, recovery.event)
+            this.dispatchTaskFollowup(recovery.followup)
+          }
         } catch (error) {
           if (!(error instanceof SessionNotFound)) console.warn(`Could not recover abandoned checkpoint for session ${s.id}.`)
         }

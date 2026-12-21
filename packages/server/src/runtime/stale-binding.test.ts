@@ -722,11 +722,11 @@ test("informs the next durable turn when a restart invalidates a submitted turn"
   assert.match(replacement.turns[0], /changes since the last checkpoint were lost.*\n\nResume checkpoint$/)
 })
 
-test("resumes a durable session left checkpointing after the checkpoint owner disappears", { skip: !databaseUrl }, async t => {
+test("resumes a durable session left checkpointing after the checkpoint owner disappears", { skip: !databaseUrl, timeout: 5000 }, async t => {
   const f = await incidentFixture(t, true)
   const oldSandbox = "expired-sandbox"
   const checkpointKey = "checkpoints/durable/epoch-1.tar.gz"
-  t.mock.timers.enable({ apis: ["Date"] })
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
   await f.store.updateSession(f.session.id, {
     status: "checkpointing", sandboxId: oldSandbox, sandboxEndpoint: "http://old-pod.test",
     writerEpoch: 1, latestCheckpointKey: checkpointKey, checkpointNativeSessionId: "saved-conversation",
@@ -735,11 +735,23 @@ test("resumes a durable session left checkpointing after the checkpoint owner di
   await f.sessions.reapIdleSessions()
   assert.equal((await f.store.getSession(f.session.id))?.status, "checkpointing", "a live checkpoint must not be disturbed")
 
+  const beforeRecovery = (await f.store.getSession(f.session.id))!
+  assert.equal(beforeRecovery.checkpointStartedAt, null)
+  const recoveryEvent = new Promise<unknown>((resolve, reject) => {
+    t.after(f.sessions.watchEvents(f.session.id, beforeRecovery.latestEventSeq, event => {
+      resolve({ kind: event.kind, runId: event.runId, payload: event.payload })
+    }, reject))
+  })
   t.mock.timers.tick(24 * 60 * 60_000)
+  await f.store.updateSession(f.session.id, { title: "Edited a legacy checkpoint" })
   await f.sessions.reapIdleSessions()
   const recovered = await f.store.getSession(f.session.id)
   assert.equal(recovered?.status, "idle")
   assert.equal(recovered.latestCheckpointKey, checkpointKey)
+  assert.equal(recovered.lastActiveAt, beforeRecovery.lastActiveAt)
+  assert.deepEqual(await recoveryEvent, {
+    kind: "status", runId: null, payload: { status: "idle", code: "checkpoint_abandoned" },
+  })
   assert.equal(f.kill.mock.callCount(), 0)
 
   const replacement = f.healthy("sandbox-1")
