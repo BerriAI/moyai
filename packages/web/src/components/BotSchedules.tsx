@@ -9,8 +9,7 @@ import { SearchSelect } from "./SearchSelect"
 import type { AutomationFilter } from "../appRoute"
 import "./automations.css"
 
-type AutomationList = Awaited<ReturnType<typeof api.listAutomations>>
-const automationsKey = ["automations"] as const
+const automationsKey = ["automations"]
 
 type Trigger = "schedule" | "slack" | "webhook"
 type Frequency = "daily" | "weekdays" | "weekly" | "custom"
@@ -102,50 +101,43 @@ export function BotSchedules({
     return () => clearTimeout(timer)
   }, [notice])
 
-  const load = React.useCallback(
-    () => queryClient.invalidateQueries({ queryKey: automationsKey }), [queryClient])
-  const loading = !automations.data
+  // Every write ends here, so a list response that started before the write never lands after it.
+  const refresh = React.useCallback(async () => {
+    await queryClient.cancelQueries({ queryKey: automationsKey })
+    await queryClient.invalidateQueries({ queryKey: automationsKey })
+  }, [queryClient])
+  const loading = automations.isPending
   const items = React.useMemo(
     () => (automations.data?.automations ?? []).filter(item => !scopedBot || item.botId === scopedBot.id && item.triggerType === "cron"),
     [automations.data, scopedBot?.id],
   )
-  const setItems = React.useCallback((mutate: (previous: Automation[]) => Automation[]) =>
-    queryClient.setQueryData<AutomationList>(automationsKey, previous =>
-      previous && { ...previous, automations: mutate(previous.automations) }), [queryClient])
   const timezone = automations.data?.schedulerTimezone ?? ""
   const nextRuns = automations.data?.nextRuns ?? {}
 
-  const toggleMutation = useMutation({
-    mutationFn: (item: Automation) => api.updateAutomation(item.id, { enabled: !item.enabled }),
-    onMutate: () => setNotice(""),
-    onSuccess: ({ automation }, item) => {
-      setItems(previous => previous.map(value => value.id === item.id ? automation : value))
+  const rowAction = useMutation({
+    mutationFn: async ({ item, action }: { item: Automation; action: "run" | "toggle" }) => {
+      if (action === "run") {
+        const { sessionId } = await api.runAutomation(item.id)
+        if (!sessionId) throw new Error("Task limit reached. Try again when a session finishes.")
+        return onOpenSession(sessionId)
+      }
+      const { automation } = await api.updateAutomation(item.id, { enabled: !item.enabled })
+      await refresh()
       setNotice(`${item.name} ${automation.enabled ? "resumed" : "paused"}.`)
-      void load()
-    },
-  })
-  const runMutation = useMutation({
-    mutationFn: async (item: Automation) => {
-      const { sessionId } = await api.runAutomation(item.id)
-      if (!sessionId) throw new Error("Task limit reached. Try again when a session finishes.")
-      return sessionId
     },
     onMutate: () => setNotice(""),
-    onSuccess: id => onOpenSession(id),
   })
-  const busy = toggleMutation.isPending ? { id: toggleMutation.variables.id, action: "toggle" as const }
-    : runMutation.isPending ? { id: runMutation.variables.id, action: "run" as const } : undefined
-  const actionError = toggleMutation.error ?? runMutation.error ?? automations.error
-  const error = actionError ? errorMessage(actionError) : ""
+  const busy = rowAction.isPending ? rowAction.variables : undefined
+  const failure = rowAction.error ?? automations.error
+  const error = failure ? errorMessage(failure) : ""
   const saveMutation = useMutation({
     mutationFn: (body: Partial<Automation>) =>
       editing ? api.updateAutomation(editing.id, body) : api.createAutomation(body),
-    onSuccess: result => {
-      setItems(previous => editing ? previous.map(item => item.id === result.automation.id ? result.automation : item) : [result.automation, ...previous])
+    onSuccess: async ({ automation }) => {
+      await refresh()
       setOpen(false)
-      setNotice(`${result.automation.name} ${editing ? "updated" : "created"}.`)
+      setNotice(`${automation.name} ${editing ? "updated" : "created"}.`)
       clearFilters()
-      void load()
     },
   })
   const saving = saveMutation.isPending
@@ -153,8 +145,8 @@ export function BotSchedules({
   const formIssue = formError || (saveMutation.error ? errorMessage(saveMutation.error) : "")
   const removeMutation = useMutation({
     mutationFn: (item: Automation) => api.deleteAutomation(item.id),
-    onSuccess: (_result, item) => {
-      setItems(previous => previous.filter(value => value.id !== item.id))
+    onSuccess: async () => {
+      await refresh()
       setRemoving(undefined)
     },
   })
@@ -226,7 +218,7 @@ export function BotSchedules({
     <div className="panel-content">
       {scopedBot ? <div className="bot-work-heading"><h2>Schedules</h2><Button size="sm" disabled={!scopedBot.enabled} onClick={() => openEditor()}><Plus />New schedule</Button></div>
         : <PanelHeader title="Automations"><Button onClick={() => openEditor()}><Plus />New automation</Button></PanelHeader>}
-      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => { toggleMutation.reset(); runMutation.reset(); void load() }}>Refresh</Button></ErrorNotice>}
+      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => { rowAction.reset(); void refresh() }}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
       {items.length > 0 && <div className="management-toolbar">
         <SearchField value={search} onChange={setSearch} placeholder="Search automations" />
@@ -247,7 +239,7 @@ export function BotSchedules({
         : <div>{shown.map(item => {
           const Icon = item.triggerType === "cron" ? CalendarClock : item.webhookProvider === "slack" ? Slack : Webhook
           const bot = bots.find(bot => bot.id === item.botId)
-          const action = busy?.id === item.id ? busy.action : undefined
+          const action = busy?.item.id === item.id ? busy.action : undefined
           const toggleLabel = item.enabled ? "Pause" : "Resume"
           return <article className="management-row automation-row" key={item.id}>
             <Icon size={20} aria-hidden />
@@ -263,11 +255,11 @@ export function BotSchedules({
               </details>
             </div>
             <div className="management-actions">
-              <Button variant="ghost" size="sm" disabled={Boolean(busy) || scopedBot?.enabled === false} onClick={() => runMutation.mutate(item)}>
+              <Button variant="ghost" size="sm" disabled={Boolean(busy) || scopedBot?.enabled === false} onClick={() => rowAction.mutate({ item, action: "run" })}>
                 {action === "run" ? <Loader2 className="spinning" /> : <Play />}Run now
               </Button>
               <Button size="icon" variant="ghost" disabled={Boolean(busy)} title={toggleLabel}
-                aria-label={`${toggleLabel} ${item.name}`} onClick={() => toggleMutation.mutate(item)}>
+                aria-label={`${toggleLabel} ${item.name}`} onClick={() => rowAction.mutate({ item, action: "toggle" })}>
                 {action === "toggle" ? <Loader2 className="spinning" /> : item.enabled ? <Pause /> : <Play />}
               </Button>
               <Button size="icon" variant="ghost" title="Edit automation" aria-label={`Edit ${item.name}`}

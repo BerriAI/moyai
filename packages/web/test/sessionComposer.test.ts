@@ -2,14 +2,19 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { createServer } from "vite"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
+}
+
+// A cached query is dropped by a five-minute timer, which must not keep a finished test file running.
+const queryTimers = {
+  setTimeout: (run: () => void, delay?: number) => setTimeout(run, delay).unref(), clearTimeout: (id?: NodeJS.Timeout) => clearTimeout(id),
+  setInterval: (run: () => void, delay?: number) => setInterval(run, delay), clearInterval: (id?: NodeJS.Timeout) => clearInterval(id),
 }
 
 async function sessionView(t: TestContext, initialPath = "/") {
@@ -37,6 +42,11 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
   const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
+  const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
+  const { notifyManager, timeoutManager } = await import("@tanstack/react-query")
+  timeoutManager.setTimeoutProvider(queryTimers)
+  // Query results land in a microtask, where React's act waits for them like any other fetch.
+  notifyManager.setScheduler(queueMicrotask)
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
   const { createRoot } = await import("react-dom/client")
   const container = document.querySelector("#root")!
@@ -48,11 +58,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const submit = t.mock.fn<React.ComponentProps<typeof SessionView>["onSubmitPrompt"]>(async () => {})
   const startBacklog = t.mock.fn(async (_draft: NonNullable<Session["backlogDraft"]>) => {})
   const noop = () => {}
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } })
-  const mount = (element: React.ReactElement) => act(() => root.render(
-    React.createElement(QueryClientProvider, { client: queryClient }, element)))
   const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
-    overrides?: Partial<React.ComponentProps<typeof SessionView>>) => mount(
+    overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(React.createElement(AccountQueries, null,
     React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(SessionView, {
       key: session?.id,
       session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
@@ -65,10 +72,10 @@ async function sessionView(t: TestContext, initialPath = "/") {
       onDecideApproval: async () => {},
       ...overrides,
     })),
-  )
+  )))
   const form = () => container.querySelector("form.composer")!
-  const renderCatalog = () => mount(React.createElement(MemoryRouter, null,
-    React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop })))
+  const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
+    React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop }))))
   const renderProfiles = (props: Partial<React.ComponentProps<typeof ProfilesSettings>> = {}) => act(() => root.render(
     React.createElement(ProfilesSettings, {
       profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,
@@ -597,6 +604,88 @@ test("the visible Weekly account brief starter fills a new bot schedule", async 
   assert.equal(modal.querySelector("input")?.value, "Weekly account brief")
   assert.match(modal.textContent, /Every Monday/)
   assert.match(modal.querySelector("textarea")?.value ?? "", /upcoming customer conversations/)
+})
+
+test("bot schedules stay in step with each write, show only the latest failure and start empty for the next sign-in", async t => {
+  const { bot, chat } = botChat()
+  const schedule = AutomationSchema.parse({ id: "digest", name: "Daily digest", ownerId: bot.ownerId, botId: bot.id,
+    triggerType: "cron", cronExpression: "0 9 * * *", prompt: "Summarize", createdAt: bot.createdAt, updatedAt: bot.updatedAt })
+  let saved: typeof schedule[] = []
+  let deliverOld!: (response: Response) => void
+  const hold = () => new Promise<Response>(resolve => { deliverOld = resolve })
+  const current = async () => Response.json({ automations: saved })
+  let list = hold
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/automations" && !init?.method) return list()
+    if (path === "/api/automations") return Response.json({ automation: (saved = [schedule])[0] })
+    if (init?.method === "DELETE") saved = []
+    if (init?.method === "PATCH" || init?.method === "POST") {
+      return Response.json({ error: init.method === "PATCH" ? "Pause failed" : "Run failed" }, { status: 500 })
+    }
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+  })
+  const { container, render, renderProfiles } = await sessionView(t)
+  const page = () => document.body.textContent!
+  const click = (name: string) => clickButton(document.body, name)
+  const openSchedules = async () => {
+    await render(false, chat(bot.ownerId))
+    await clickButton(container, "Settings")
+    await click("Automations")
+  }
+  const deliverOldList = (automations: typeof saved) => act(async () => deliverOld(Response.json({ automations })))
+
+  await openSchedules()
+  await click("New schedule")
+  await click("Weekly account brief")
+  list = current
+  await click("Create schedule")
+  await deliverOldList([])
+  assert.match(page(), /Daily digest/)
+
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Pause Daily digest"]')!.click())
+  assert.match(page(), /Pause failed/)
+  await click("Run now")
+  assert.match(page(), /Run failed/)
+  assert.doesNotMatch(page(), /Pause failed/)
+
+  await renderProfiles()
+  list = async () => Response.json({ error: "List unavailable" }, { status: 500 })
+  await openSchedules()
+  assert.match(page(), /List unavailable/)
+  assert.doesNotMatch(page(), /Loading schedules|Daily digest/)
+  list = current
+  await click("Refresh")
+
+  list = hold
+  await click("General")
+  await click("Automations")
+  list = current
+  await click("Remove")
+  await click("Remove schedule")
+  assert.match(page(), /No schedules yet/)
+  await deliverOldList([schedule])
+  assert.doesNotMatch(page(), /Daily digest/)
+})
+
+test("the bot Slack tab keeps checking a running app update until it finishes", async t => {
+  const { bot, chat } = botChat()
+  const fetches: string[] = []
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (!path.includes("/slack")) return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+    if (fetches.push(path) === 3) return Response.json({ error: "Check failed" }, { status: 500 })
+    return Response.json({ available: true, linked: true, authorized: true, name: "Scout", migrating: fetches.length < 4 })
+  })
+  const { render } = await sessionView(t, "/sessions/alex?bot_slack=connected")
+  await render(false, chat(bot.ownerId))
+  for (const _check of [2, 3]) await act(async () => t.mock.timers.tick(1000))
+  assert.match(document.body.textContent!, /Updating…/)
+  assert.doesNotMatch(document.body.textContent!, /Check failed/)
+  await act(async () => t.mock.timers.tick(1000))
+  assert.doesNotMatch(document.body.textContent!, /Updating…/)
+  assert.deepEqual(fetches.map(path => path.endsWith("?checkOnly=true")), [false, true, true, true])
 })
 
 test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {
