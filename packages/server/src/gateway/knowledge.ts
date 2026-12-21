@@ -1,0 +1,164 @@
+import { z } from "zod"
+import { KnowledgeEntry, KnowledgePage, type KnowledgeResult, type KnowledgeSpace } from "@moyai/shared"
+import { AccountError } from "../auth/accounts.js"
+import { canUseBot } from "../runtime/bot-access.js"
+import type { Store } from "../db/store.js"
+import type { LiteLLMGateway } from "./litellm.js"
+
+type Request = (path: string, init: RequestInit) => Promise<Response>
+type Scope = KnowledgeSpace["scope"]
+type Filters = { scope?: Scope; scope_id?: string; query?: string; page?: number; page_size?: number }
+const forbidden = () => new AccountError("This knowledge is unavailable or read-only.", 403)
+const legacy = z.object({ memories: z.array(z.unknown()), spaces: z.never().optional() })
+const problem = z.object({ detail: z.string().optional(), error: z.object({ message: z.string() }).optional() })
+const setup = z.object({ setup: z.enum(["upgrade", "enable"]) })
+const memory = "/v1/memory"
+
+async function send(request: Request, path: string, method = "GET", input?: object) {
+  const response = await request(path, {
+    method, signal: AbortSignal.timeout(10000), headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+  })
+  const data = await response.json().catch(() => null)
+  if (path.startsWith(memory + "?")) {
+    if (response.status === 404 || (response.ok && legacy.safeParse(data).success)) return { setup: "upgrade" }
+    const error = problem.safeParse(data).data
+    if (response.status === 403 && [error?.detail, error?.error?.message].includes(
+      "Content search requires a gateway user or an authenticated agent.",
+    )) return { setup: "enable" }
+  }
+  if ([401, 403, 404].includes(response.status)) throw forbidden()
+  if (!response.ok) throw new AccountError("Couldn’t reach LiteLLM memory. Try again.", 502)
+  return data
+}
+
+export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId: string, botId?: string, revision?: string) {
+  const login = gateway.login
+  if (!login?.connectorRequest) throw forbidden()
+  const account = await login.account(userId, revision, revision ? "task" : undefined)
+  const user: Request = (path, init) => login.connectorRequest!(userId, path, init, account.revision)
+  if (!botId) return new Knowledge(user)
+  const bot = await store.getBot(botId)
+  if (!bot?.enabled || !await canUseBot(store, bot, userId, account.user.teamId) || !gateway.botKnowledge) throw forbidden()
+  const agent = await gateway.botKnowledge.forBot(bot.id)
+  return new Knowledge(user, { ...agent, name: bot.name })
+}
+
+export class Knowledge {
+  constructor(private user: Request, private bot?: { id: string; name: string; request: Request }) {}
+
+  get defaultScope(): "agent" | "personal" { return this.bot ? "agent" : "personal" }
+
+  private target(scope: Scope, id?: string) {
+    if (scope === "agent") {
+      if (!this.bot || (id && id !== this.bot.id)) throw forbidden()
+      return { request: this.bot.request, scope, scope_id: this.bot.id }
+    }
+    if (this.bot && scope === "personal") throw forbidden()
+    return { request: this.user, scope, scope_id: id }
+  }
+
+  async search(filters: Filters): Promise<KnowledgeResult> {
+    const { scope, scope_id, query = "", page = 1, page_size = 50 } = filters
+    if (scope_id && !scope) throw new AccountError("Choose a scope when specifying scope_id.", 400)
+    if (this.bot && !scope) return this.searchSpaces(filters)
+    const target = scope ? this.target(scope, scope_id) : { request: this.user, scope_id }
+    const params = new URLSearchParams({ query, page: String(page), page_size: String(page_size) })
+    if (scope) params.set("scope", scope)
+    if (target.scope_id) params.set("scope_id", target.scope_id)
+    const data = await send(target.request, memory + "?" + params)
+    const required = setup.safeParse(data)
+    if (required.success) return required.data
+    const result = KnowledgePage.parse(data)
+    if (scope === "agent") {
+      if (!result.spaces.some(s => s.scope === "agent" && s.scope_id === this.bot!.id)) throw forbidden()
+      result.spaces = [{ scope, scope_id: this.bot!.id, name: this.bot!.name }]
+    } else {
+      // Normally an unscoped query excludes agents. If a gateway mixes them
+      // in, ask for each allowed scope before paging so no user notes get lost.
+      if (!scope && (result.spaces.some(s => s.scope === "agent") || result.memories.some(m => m.scope === "agent"))) {
+        return this.searchSpaces(filters)
+      }
+      result.spaces = result.spaces.filter(s => s.scope !== "agent" && (!scope || s.scope === scope))
+    }
+    if (result.memories.some(m => !result.spaces.some(s => s.scope === m.scope && s.scope_id === m.scope_id))) throw forbidden()
+    return result
+  }
+
+  private async searchSpaces(filters: Filters): Promise<KnowledgeResult> {
+    const { page = 1, page_size = 50 } = filters
+    const scopes = [this.defaultScope, "team", "org"] as const
+    const pages: KnowledgePage[] = []
+    const results = await Promise.all(scopes.map(part => this.search({ ...filters, scope: part, page: 1 })))
+    for (const result of results) {
+      if ("setup" in result) return result
+      pages.push(result)
+    }
+    return combinedPage(pages, page, page_size, async (index, number) => {
+      const next = await this.search({ ...filters, scope: scopes[index], page: number })
+      if ("setup" in next) throw forbidden()
+      return next
+    })
+  }
+
+  async save(content: string, scope?: Scope, id?: string) {
+    if (id && !scope) throw new AccountError("Choose a scope when specifying scope_id.", 400)
+    const { request, ...destination } = this.target(scope ?? this.defaultScope, id)
+    const row = await send(request, memory, "POST", { content, ...destination })
+    return z.object({ memory_id: z.string().uuid() }).parse(row)
+  }
+
+  async change(id: string, content?: string) {
+    const path = memory + "/fact/" + id
+    // Look up the authoritative scope before modifying by ID. A bot credential
+    // can see other registered agents, and a user can also see personal notes.
+    let request = this.user
+    let entry
+    if (this.bot) {
+      try {
+        entry = KnowledgeEntry.parse(await send(this.bot.request, path))
+        request = this.bot.request
+      } catch (error) {
+        if (!(error instanceof AccountError && error.statusCode === 403)) throw error
+      }
+    }
+    entry ??= KnowledgeEntry.parse(await send(request, path))
+    if (!entry.can_edit || this.target(entry.scope, entry.scope_id).request !== request) throw forbidden()
+    await send(request, path, content === undefined ? "DELETE" : "PUT", content === undefined ? undefined : { content })
+    return { ok: true }
+  }
+}
+
+// Interleave equally ranked matches so a long bot history cannot hide the
+// first team or organization match. Each source retains its gateway ordering.
+async function combinedPage(pages: KnowledgePage[], page: number, size: number,
+  fetchPage: (index: number, page: number) => Promise<KnowledgePage>): Promise<KnowledgePage> {
+  const total = pages.reduce((sum, p) => sum + p.total, 0)
+  const spaces = pages.flatMap(p => p.spaces)
+  const start = (page - 1) * size
+  if (start >= total) return { spaces, total, memories: [] }
+
+  // Find the first rank on this page without loading every preceding page.
+  const before = (rank: number) => pages.reduce((sum, p) => sum + Math.min(rank, p.total), 0)
+  let rank = 0
+  let end = start + 1
+  while (rank + 1 < end) {
+    const mid = Math.floor((rank + end) / 2)
+    if (before(mid) <= start) rank = mid
+    else end = mid
+  }
+  const rows: Promise<KnowledgeEntry | undefined>[] = []
+  const sources = pages.map(p => new Map([[1, Promise.resolve(p)]]))
+  let offset = before(rank)
+  for (; offset < Math.min(total, start + size); rank++) {
+    for (const [i, source] of pages.entries()) {
+      if (rank >= source.total || offset++ < start) continue
+      const number = Math.floor(rank / size) + 1
+      const current = sources[i].get(number) ?? fetchPage(i, number)
+      sources[i].set(number, current)
+      const index = rank % size
+      rows.push(current.then(p => p.memories[index]))
+      if (rows.length === size) break
+    }
+  }
+  return { spaces, total, memories: (await Promise.all(rows)).filter((m): m is KnowledgeEntry => !!m) }
+}
