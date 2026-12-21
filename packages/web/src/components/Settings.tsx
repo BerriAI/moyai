@@ -130,7 +130,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
               </section>
         )}
         {active === "harnesses" && admin && <HarnessSettings directory={directory} onChanged={onCatalogChange}
-          defaults={<SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />} />}
+          harnesses={harnesses} models={models} modelsError={modelsError} />}
         {active === "sandboxes" && admin && <SandboxesSettings />}
         {active === "runtime" && admin && <RuntimeSettings />}
         {active === "memory" && admin && <HindsightSettings />}
@@ -535,12 +535,30 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
   </ManagementDialog>
 }
 
-function HarnessSettings({ directory, defaults, onChanged }: { directory: boolean; defaults: React.ReactNode; onChanged: () => Promise<void> }) {
+function HarnessSettings({ directory, onChanged, harnesses, models, modelsError }: {
+  directory: boolean
+  onChanged: () => Promise<void>
+  harnesses: HarnessEntry[]
+  models: ModelItem[]
+  modelsError: string
+}) {
+  // Session defaults apply deployment-wide, so offer the globally enabled harnesses rather than
+  // the signed-in admin's own catalog, which also hides harnesses restricted for their team or role.
+  const [version, setVersion] = React.useState(0)
+  const loadGlobal = React.useCallback(() => directory ? api.harnessSettings() : Promise.resolve(null), [directory, version])
+  const { data: global, error: globalError } = useLoad(loadGlobal)
+  const available = directory && !globalError
+    ? global?.harnesses.filter(harness => !harness.disabled)
+    : harnesses
+  const changed = React.useCallback(async () => {
+    setVersion(value => value + 1)
+    await onChanged()
+  }, [onChanged])
   return <section className="settings-section">
     <PanelHeader title="Coding harnesses"
       description="Choose what new sessions start with, which harnesses people can use, and how each one is configured." />
-    {defaults}
-    {directory && <HarnessAvailability onChanged={onChanged} />}
+    <SessionDefaultsSettings harnesses={available} models={models} modelsError={modelsError} onSave={onChanged} />
+    {directory && <HarnessAvailability onChanged={changed} />}
   </section>
 }
 
@@ -742,7 +760,8 @@ function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: P
 }
 
 function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
-  harnesses: HarnessEntry[]
+  /** Harnesses enabled deployment-wide; undefined while loading. */
+  harnesses: Array<Pick<HarnessEntry, "id" | "name">> | undefined
   models: ModelItem[]
   modelsError: string
   onSave: () => Promise<void>
@@ -771,17 +790,17 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
-  // Disabling a harness below drops it from the catalog; don't let a pending pick for it be saved.
+  // Disabling a harness globally below removes it here; don't let a pending pick for it be saved.
   const pendingHarness = draft.harnessId
   React.useEffect(() => {
-    if (pendingHarness && !harnesses.some(harness => harness.id === pendingHarness)) {
+    if (harnesses && pendingHarness && !harnesses.some(harness => harness.id === pendingHarness)) {
       setDraft(({ harnessId: _dropped, ...rest }) => rest)
     }
   }, [harnesses, pendingHarness])
 
   const harnessOptions = [{ value: "", label: "Automatic (based on model)" },
-    ...harnesses.map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]
-  if (data?.harnessId && !harnesses.some(harness => harness.id === data.harnessId)) {
+    ...(harnesses ?? []).map(harness => ({ value: harness.id, label: harness.name, icon: <HarnessLogo harnessId={harness.id} size={15} /> }))]
+  if (harnesses && data?.harnessId && !harnesses.some(harness => harness.id === data.harnessId)) {
     harnessOptions.push({ value: data.harnessId, label: data.harnessId + " (disabled)", icon: <HarnessLogo harnessId={data.harnessId} size={15} /> })
   }
 
