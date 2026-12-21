@@ -20,6 +20,8 @@ export type Goal = {
   teamId: string | null
   /** The run that created the goal; its Slack thread binding carries every later tick. */
   originRunId: string
+  /** Only the run queued for the current verification wake can confirm the claim. */
+  verificationRunId?: string
   slack: SessionWake["slack"]
   /** The creating turn carried the owner's authority, so scheduled ticks may keep the conversation's access. */
   authorized?: boolean
@@ -53,7 +55,7 @@ export type GoalUpdate = {
   criteria?: GoalCriterionUpdate[]
 }
 
-const LIVE_STATES: GoalState[] = ["active", "verifying", "paused", "blocked"]
+export const LIVE_GOAL_STATES: GoalState[] = ["active", "verifying", "paused", "blocked"]
 const DEFAULT_INTERVAL_SECONDS = 900
 const MIN_INTERVAL_SECONDS = 60
 const MAX_INTERVAL_SECONDS = 24 * 60 * 60
@@ -201,7 +203,7 @@ export class GoalManager {
   }) {
     const created = await this.store.withSession(caller.id, async (tx, current) => {
       const existing = await tx.sessionGoal(current.id)
-      if (existing && LIVE_STATES.includes(existing.state)) {
+      if (existing && LIVE_GOAL_STATES.includes(existing.state)) {
         throw new Error(`This session already has a ${existing.state} goal. The owner can close it with !goal cancel.`)
       }
       const { slack, authorized } = await goalCaller(tx, current, run)
@@ -232,6 +234,12 @@ export class GoalManager {
     return created
   }
 
+  /** Bind the verifier in the same transaction that queues the wake and consumes it. */
+  async bindVerificationRun(tx: Store, run: Run) {
+    const goal = await tx.sessionGoal(run.sessionId)
+    if (goal?.state === "verifying") await tx.saveGoal({ ...goal, verificationRunId: run.id })
+  }
+
   /** The end-of-turn contract: the working session reports and the server schedules. */
   async update(caller: Session, run: Run, params: GoalUpdate) {
     const updated = await this.store.withSession(caller.id, async (tx, current) => {
@@ -241,10 +249,17 @@ export class GoalManager {
         throw new Error(`This goal is already ${goal.state}.`)
       }
       await goalCaller(tx, current, run)
+      if (goal.state === "verifying" && goal.verificationRunId !== run.id) {
+        throw new Error("Only the scheduled verification turn can update this claim. Finish your turn and wait for verification.")
+      }
       const now = this.now()
       const note = params.note.trim().slice(0, 4000)
-      const criteria = applyCriterionUpdates(goal.criteria, params.criteria)
-      const base: Goal = { ...goal, criteria, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+      // A verifier must supply its own result and evidence for every criterion.
+      const prior = goal.state === "verifying" && params.status === "done"
+        ? goal.criteria.map(({ text }) => ({ text, status: "pending" as const }))
+        : goal.criteria
+      const criteria = applyCriterionUpdates(prior, params.criteria)
+      const base: Goal = { ...goal, verificationRunId: undefined, criteria, note, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
       if (params.status === "done") {
         const unmet = criteria.map(formatCriterion)
           .filter((_, index) => criteria[index].status !== "passed" || !criteria[index].evidence)
@@ -279,10 +294,10 @@ export class GoalManager {
           await tx.saveGoal(base)
           return { ...summary(base), reminder: "Blocker recorded; the goal stays paused by the owner." }
         }
-        // A resume always wins too: a pending wake during a turn means the owner re-armed the
-        // goal after this turn started, so the stale blocker never parks it again.
-        if (goal.state === "active"
-          && (await tx.sessionWakes({ sessionId: current.id })).some(wake => wake.goalId === current.id)) {
+        // Only a resume during this turn supersedes its blocker. An ordinary pending
+        // check must still be replaced by a daily recheck or expire at the budget.
+        if (goal.state === "active" && (await tx.sessionWakes({ sessionId: current.id }))
+          .some(wake => wake.goalId === current.id && wake.resumedDuringRunIds?.includes(run.id))) {
           await tx.saveGoal(base)
           return { ...summary(base), reminder: "Blocker recorded, but the owner resumed this goal after your turn started; the already-scheduled check stands." }
         }
@@ -343,7 +358,7 @@ export class GoalManager {
 
   async cancel(session: Session) {
     return this.transition(session, goal => {
-      if (!LIVE_STATES.includes(goal.state)) return `This goal is already ${goal.state}.`
+      if (!LIVE_GOAL_STATES.includes(goal.state)) return `This goal is already ${goal.state}.`
       return { ...goal, state: "cancelled" as const }
     }, { removeWake: true })
   }
@@ -362,19 +377,22 @@ export class GoalManager {
       const saved = { ...next, updatedAt: now.toISOString() }
       await tx.saveGoal(saved)
       if (effect.removeWake) await tx.removeWake(current.id, goalWakeId(current.id))
-      if (effect.armNow) await this.arm(tx, saved, now)
+      if (effect.armNow) {
+        const unfinished = await tx.listRuns(current.id, { unfinishedOnly: true })
+        await this.arm(tx, saved, now, unfinished.map(run => run.id))
+      }
       return saved
     })
     if (result && typeof result === "object") this.changed(result.userId)
     return result
   }
 
-  private async arm(tx: Store, goal: Goal, dueAt: Date) {
+  private async arm(tx: Store, goal: Goal, dueAt: Date, resumedDuringRunIds?: string[]) {
     const wake: SessionWake = {
       id: goalWakeId(goal.sessionId), sessionId: goal.sessionId, userId: goal.userId, teamId: goal.teamId,
       originRunId: goal.originRunId, slack: goal.slack, goalId: goal.sessionId,
       prompt: goal.state === "verifying" ? verificationPrompt(goal) : goalTickPrompt(goal),
-      dueAt: dueAt.toISOString(),
+      dueAt: dueAt.toISOString(), resumedDuringRunIds,
       ...(goal.authorized && { authorized: true }),
     }
     await tx.saveWake(wake)
@@ -426,7 +444,7 @@ export class GoalManager {
           }
           // Restart the grace clock so a turn that keeps dying before goal_update
           // costs one re-arm per grace period, not one per sweep.
-          const next: Goal = { ...live, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
+          const next: Goal = { ...live, verificationRunId: undefined, ticks: live.ticks + 1, lastTickAt: now.toISOString(), updatedAt: now.toISOString() }
           await tx.saveGoal(next)
           await this.arm(tx, next, now)
         })

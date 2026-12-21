@@ -17,7 +17,7 @@ import {
   type SessionGoal,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
-import type { Goal } from "../runtime/goals.js"
+import { LIVE_GOAL_STATES, type Goal } from "../runtime/goals.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
@@ -80,7 +80,7 @@ export function registerSessionRoutes(
   // Goals still in flight ride the session list and its live stream so the
   // sidebar can show them; finished goals stay on the session page only.
   async function attachGoals(sessions: Session[]): Promise<Session[]> {
-    const goals = await store.listGoals(["active", "verifying", "paused", "blocked"])
+    const goals = await store.listGoals(LIVE_GOAL_STATES)
     if (!goals.length) return sessions
     const bySession = new Map(goals.map(goal => [goal.sessionId, goal]))
     return sessions.map(session => {
@@ -391,7 +391,7 @@ export function registerSessionRoutes(
     const { force } = request.query as { force?: string }
     if (force !== "true") {
       const goal = await store.sessionGoal(id)
-      if (goal && (goal.state === "active" || goal.state === "verifying" || goal.state === "paused" || goal.state === "blocked")) {
+      if (goal && LIVE_GOAL_STATES.includes(goal.state)) {
         return reply.status(409).send({ error: `This session has a ${goal.state} goal. Cancel it first, or delete with ?force=true.` })
       }
     }

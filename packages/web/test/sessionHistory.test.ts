@@ -134,7 +134,8 @@ test("the goals list keeps only sessions still working toward a goal, latest pro
   }
   const active = { ...first, id: "active", goal }
   const blocked = { ...first, id: "blocked", goal: { ...goal, state: "blocked" as const, updatedAt: "2026-12-17T11:00:00Z" } }
+  const verifying = { ...first, id: "verifying", goal: { ...goal, state: "verifying" as const, updatedAt: "2026-12-17T12:00:00Z" } }
   const done = { ...first, id: "done", goal: { ...goal, state: "done" as const } }
   const none = { ...first, id: "none" }
-  assert.deepEqual(goalSessions([active, done, none, blocked]).map(s => s.id), ["blocked", "active"])
+  assert.deepEqual(goalSessions([active, done, none, blocked, verifying]).map(s => s.id), ["verifying", "blocked", "active"])
 })

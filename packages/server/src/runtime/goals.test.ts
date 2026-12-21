@@ -26,6 +26,17 @@ async function setup(store: Store) {
   return { session, run }
 }
 
+async function deliverVerification(store: Store, sessionId: string, now: Date) {
+  const sessions = fixture(store)
+  // Exercise the real queue transaction without starting a sandbox.
+  Object.assign(sessions, { dispatchTaskFollowup() {} })
+  await sessions.wakes.tick(now)
+  const verifier = (await store.listRuns(sessionId)).find(run => run.status === "queued")
+  assert.ok(verifier)
+  assert.match(verifier.prompt, /Independent verification/)
+  return verifier
+}
+
 function clockFrom(start: string) {
   let now = new Date(start)
   return {
@@ -104,10 +115,28 @@ it("schedules the next check on continue and stops scheduling on done", async ()
   assert.equal(verification.dueAt, clock.now().toISOString())
   assert.match(verification.prompt, /Independent verification/)
   assert.match(verification.prompt, /falsify/)
-  const done = await goals.update(session, run, { status: "done", note: "re-verified from scratch" })
+  const confirm = { status: "done" as const, note: "re-verified from scratch" }
+  await assert.rejects(goals.update(session, run, confirm), /scheduled verification turn/)
+  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  const other = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+  await assert.rejects(goals.update(session, other, confirm), /scheduled verification turn/)
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [verification])
+  await store.updateRun(other.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  const verifier = await deliverVerification(store, session.id, clock.now())
+  await assert.rejects(goals.update(session, other, confirm), /scheduled verification turn/)
+  await assert.rejects(goals.update(session, verifier, confirm), /not done/)
+  const fresh = [
+    { index: 1, status: "passed" as const, evidence: "CI run 43 green" },
+    { index: 2, status: "passed" as const, evidence: "rechecked the issue tracker" },
+  ]
+  await assert.rejects(goals.update(session, verifier, { ...confirm, criteria: fresh.slice(0, 1) }), /not done/)
+  await assert.rejects(goals.update(session, verifier, {
+    ...confirm, criteria: [fresh[0], { index: 2, status: "passed" }],
+  }), /without evidence/)
+  const done = await goals.update(session, verifier, { ...confirm, criteria: fresh })
   assert.equal(done.state, "done")
   assert.deepEqual(done.criteria.map(criterion => criterion.status), ["passed", "passed"])
-  assert.equal(done.criteria[0].evidence, "CI run 42 green")
+  assert.equal(done.criteria[0].evidence, "CI run 43 green")
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
   assert.equal((await store.sessionGoal(session.id))?.note, "re-verified from scratch")
   await assert.rejects(goals.update(session, run, { status: "continue", note: "more" }), /already done/)
@@ -350,7 +379,9 @@ it("verification can reject a done claim, and a pause defers verification to the
   const claimed = await goals.update(session, run, { status: "done", note: "all verified", criteria: evidence })
   assert.equal(claimed.state, "verifying")
   // The verification turn disagrees: the goal goes back to work with the failure recorded.
-  const rejected = await goals.update(session, run, {
+  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  const verifier = await deliverVerification(store, session.id, clock.now())
+  const rejected = await goals.update(session, verifier, {
     status: "continue", note: "CI run 42 was on a stale commit", criteria: [{ index: 1, status: "failed" }],
   })
   assert.equal(rejected.state, "active")
@@ -358,18 +389,38 @@ it("verification can reject a done claim, and a pause defers verification to the
   const [wake] = await store.sessionWakes({ sessionId: session.id })
   assert.match(wake.prompt, /Persistent goal check/)
   // A crashed verification turn is re-armed by the watchdog with the verification prompt.
+  await store.updateRun(verifier.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  clock.advance(15 * 60_000)
   await goals.update(session, run, { status: "done", note: "fixed and verified", criteria: evidence })
-  await store.removeWake(session.id, goalWakeId(session.id))
-  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  const crashed = await deliverVerification(store, session.id, clock.now())
+  await store.updateRun(crashed.id, { finishedAt: clock.now().toISOString(), status: "failed" })
   clock.advance(31 * 60_000)
   await goals.sweep()
   const [rearmed] = await store.sessionWakes({ sessionId: session.id })
   assert.match(rearmed.prompt, /Independent verification/)
+  await assert.rejects(goals.update(session, crashed, { status: "done", note: "late retry" }), /scheduled verification turn/)
   // A pause always wins: a done claim while paused records the evidence but never schedules.
   await goals.pause(session)
   const deferred = await goals.update(session, run, { status: "done", note: "claimed while paused", criteria: evidence })
   assert.equal(deferred.state, "paused")
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+})
+
+it("a pending check cannot hide a new blocker or bypass the tick budget", async () => {
+  for (const maxTicks of [2, 3]) {
+    const store = new MemoryStore()
+    const { session, run } = await setup(store)
+    const clock = clockFrom("2026-01-01T00:00:00Z")
+    const goals = new GoalManager(store, clock)
+    await goals.create(session, run, { ...params, maxTicks })
+    await goals.update(session, run, { status: "continue", note: "working" })
+    await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+    const followup = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+    const result = await goals.update(session, followup, { status: "blocked", note: "need approval" })
+    assert.equal(result.state, maxTicks === 2 ? "expired" : "blocked")
+    const pending = await store.sessionWakes({ sessionId: session.id })
+    assert.deepEqual(pending.map(wake => wake.dueAt), maxTicks === 2 ? [] : ["2026-01-02T00:00:00.000Z"])
+  }
 })
 
 it("a resume always wins: a stale blocked report never re-parks a resumed goal", async () => {
@@ -389,6 +440,10 @@ it("a resume always wins: a stale blocked report never re-parks a resumed goal",
   const [kept] = await store.sessionWakes({ sessionId: session.id })
   assert.equal(kept.dueAt, immediate.dueAt, "the owner's immediate check stands")
   assert.equal((await store.sessionGoal(session.id))?.note, "still waiting (stale)")
+  await store.updateRun(run.id, { finishedAt: clock.now().toISOString(), status: "completed" })
+  const later = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID() })
+  const blocked = await goals.update(session, later, { status: "blocked", note: "new blocker" })
+  assert.equal(blocked.state, "blocked")
 })
 
 it("expires an aged-out goal from the sweep with one wrap-up turn", async () => {

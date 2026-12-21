@@ -34,6 +34,8 @@ export type SessionWake = {
   pending?: Pick<WatchEvent, "head" | "detail" | "deliveryId">[]
   /** Set on ticks the GoalManager owns; schedule_task never writes it. */
   goalId?: string
+  /** Turns already in progress when the owner explicitly resumed a goal. */
+  resumedDuringRunIds?: string[]
   /** The scheduling turn carried the owner's authority, so the timer may keep the conversation's access. */
   authorized?: boolean
 }

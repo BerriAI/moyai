@@ -125,8 +125,15 @@ say("server", `goal_update(done) → state=${update.state}; an independent verif
 // ── Verification turn: fresh eyes re-check every criterion before the goal closes.
 await tickScheduler("verification turn")
 run = await startRun("goal verification")
+await goals.bindVerificationRun(store, run)
 say("agent", "verification turn: re-ran CI check and re-read PR #41 approval from scratch — both hold")
-update = await goals.update(session, run, { status: "done", note: "independently re-verified: CI run 1832 green; PR #41 approved" })
+update = await goals.update(session, run, {
+  status: "done", note: "independently re-verified: CI run 1832 green; PR #41 approved",
+  criteria: [
+    { index: 1, status: "passed", evidence: "Rechecked CI run 1832 on main" },
+    { index: 2, status: "passed", evidence: "Re-read the approval on PR #41" },
+  ],
+})
 await finishRun(run)
 say("server", `goal_update(done) from verification → state=${update.state}; pending wakes: ${(await store.sessionWakes({ sessionId: session.id })).length}`)
 

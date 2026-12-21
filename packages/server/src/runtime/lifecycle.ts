@@ -64,7 +64,7 @@ import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-id
 import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
-import { GoalManager } from "./goals.js"
+import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
@@ -564,7 +564,7 @@ export class SessionOrchestrator {
         if (state.closed || !state.viewers.size) return
         // The web client refreshes the sidebar on a frame, including folder-only edits
         // and goal-only changes (the SSE route re-attaches live goals per delivery).
-        const goals = (await this.store.listGoals(["active", "paused", "blocked"]))
+        const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
           .filter(goal => goal.userId === state.userId)
           .map(goal => [goal.sessionId, goal.updatedAt])
         const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals])
@@ -3113,6 +3113,7 @@ export class SessionOrchestrator {
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
       prompt, ...(continuation && { message: continuation.message, onQueued: continuation.onQueued }),
     })
+    if (wake.goalId && !queued.deduplicated) await this.goals.bindVerificationRun(tx, queued.run)
     return () => this.dispatchTaskFollowup(queued)
   }
 
