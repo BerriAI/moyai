@@ -109,7 +109,7 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
     const body = request.body as { group: string }
     if (body.group === "discover") return { skills: allowed, mcp }
     calls.push(body)
-    if (allowed.includes("scan_archive")) return reply.code(503).send({ detail: "Security scanning is not configured" })
+    if (allowed.includes("scan_submission")) return reply.code(503).send({ detail: "Security scanning is not configured" })
     if (allowed.includes("download")) return reply.type("application/zip").send(archive)
     return reply.send({ status: "pending_review" })
   })
@@ -129,7 +129,8 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   t.after(() => client.close())
   const headers = { authorization: "Bearer " + endpoint.token }
   await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), { requestInit: { headers } }))
-  const schema = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_skills")?.inputSchema
+  const skillTool = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_skills")
+  const schema = async () => (await skillTool())?.inputSchema
   const mcpSchema = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_mcp")?.inputSchema
   const member = JSON.stringify(await mcpSchema())
   assert.match(member, /"request"/)
@@ -148,7 +149,8 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.equal(await mcpSchema(), undefined)
   const visible = JSON.stringify(await schema())
   assert.match(visible, /"upload"/)
-  assert.doesNotMatch(visible, /"approve"|"delete"|test-management/)
+  assert.doesNotMatch(visible, /"approve"|"delete"|"scan_archive"|"scan_source"|test-management/)
+  assert.match((await skillTool())!.description!, /upload.*import.*without a draft scan/i)
   const operation = { action: "upload", archive: { markdown: "Sample" } }
   const invoke = () => client.callTool({ name: "manage_skills", arguments: { operation } })
   assert.match(JSON.stringify((await invoke()).content), /pending_review/)
@@ -156,8 +158,8 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.doesNotMatch(JSON.stringify(await schema()), /"upload"/)
   assert.ok((await invoke()).isError)
   assert.deepEqual(calls, [{ group: "skills", operation }])
-  allowed = ["scan_archive"]
-  const scan = await client.callTool({ name: "manage_skills", arguments: { operation: { ...operation, action: "scan_archive" } } })
+  allowed = ["scan_submission"]
+  const scan = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "scan_submission", submission_id: "pending" } } })
   assert.equal(scan.isError, true)
   assert.deepEqual(scan.content, [{ type: "text", text: "HTTP 503: Security scanning is not configured" }])
   allowed = ["download"]

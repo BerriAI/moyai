@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
-import type { AuthOptions } from "@moyai/shared"
+import { DEFAULT_HARNESSES, SessionPreferenceSchema, type AuthOptions } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
@@ -8,7 +8,8 @@ import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accoun
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
-import { ModelPreferenceInput, preferredModel, rememberModel } from "../session-defaults.js"
+import { ModelPreferenceInput, preferredModel, readSessionPreference, rememberModel, writeSessionPreference } from "../session-defaults.js"
+import type { ProfileStore } from "../profiles.js"
 import { teamAlias } from "../team-aliases.js"
 
 export const Password = z.string().min(MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters.`).max(256)
@@ -17,6 +18,7 @@ export const DisplayName = z.string().trim().min(1).max(160)
 
 const Setup = z.object({ name: DisplayName, email: Email, password: Password })
 const SignIn = z.object({ email: z.string().max(254), password: z.string().max(256) })
+const SessionPreferenceInput = z.object({ accountId: z.string().min(1), choice: SessionPreferenceSchema.nullable() }).strict()
 
 export interface AuthRouteOptions {
   login?: SessionLogin
@@ -25,9 +27,10 @@ export interface AuthRouteOptions {
   skillsEnabled?: boolean
   gatewaySettings?: GatewaySettings
   store?: Store
+  profiles?: ProfileStore
 }
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store }: AuthRouteOptions = {}): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store, profiles }: AuthRouteOptions = {}): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -53,6 +56,7 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       directoryId: account?.id ?? null,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
       preferredModelId: store && await preferredModel(store, directoryId(user)),
+      sessionPreference: store && await readSessionPreference(store, account?.id ?? directoryId(user)),
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),
@@ -73,6 +77,22 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your model." })
     await rememberModel(store, owner, modelId)
     return { ok: true }
+  })
+
+  if (store && profiles) app.put("/api/me/session-preference", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { accountId, choice } = SessionPreferenceInput.parse(request.body)
+    const owner = (await accounts?.me(user))?.id ?? directoryId(user)
+    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your default." })
+    if (choice?.kind === "harness" && !DEFAULT_HARNESSES.some(harness => harness.id === choice.id)) {
+      return reply.status(400).send({ error: "Choose a known harness." })
+    }
+    if (choice?.kind === "profile" && !await profiles.get(user.id, choice.id)) {
+      return reply.status(400).send({ error: "Choose one of your saved profiles." })
+    }
+    await writeSessionPreference(store, owner, choice)
+    return { sessionPreference: choice }
   })
 
   app.post("/api/auth/login", async (request, reply) => {

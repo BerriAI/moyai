@@ -128,7 +128,7 @@ test("PostgreSQL sends a bucket the last piece of a file only once it has passed
       for await (const piece of source) sent.push(String(piece))
       await pool.query("DELETE FROM web_uploads WHERE id = $1", [id])
     },
-    get: async () => assert.fail(), remove: async id => { removed.push(id) },
+    get: async () => assert.fail(), range: async () => assert.fail(), remove: async id => { removed.push(id) },
   }
   const draft = (id: string, pieces: () => AsyncGenerator<Buffer>) => store.attachments.draft({ id: randomUUID(), teamId: null }, { id, name: "a.md", size: 2 }, {
     size: 2, signal: new AbortController().signal, read: async () => Readable.from(pieces()),

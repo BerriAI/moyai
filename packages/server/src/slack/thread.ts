@@ -208,8 +208,8 @@ export function threadMessage(message: SlackMessage, botUserId: string): SlackTh
     !file?.id && file?.name ? [file.name] : []).join(", ") || ""
   if ((!text && !files.length && !shares.length) || /^(?:!aside|\(aside\))/i.test(text)) return
   const senderId = message.user ?? message.bot_id ?? ""
-  const username = "username" in message && typeof message.username === "string" ? message.username : undefined
-  const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
+  const username = "username" in message && typeof message.username === "string" ? message.username.trim() || undefined : undefined
+  const author = username ?? message.bot_profile?.name ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
   return { ts: message.ts, senderId, author, text, ...(files.length && { files }), ...(shares.length && { shares }),
     ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
 }

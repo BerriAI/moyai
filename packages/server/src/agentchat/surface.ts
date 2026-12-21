@@ -303,7 +303,11 @@ export abstract class AgentChatSurface {
           // deliverOnce releases the claim for these, so a retry cannot post twice.
           released = error instanceof UnpublishedDeliveryError || this.isRejected(error)
           throw error
-        }), beforeSend)
+        }), beforeSend && (() => beforeSend().catch(error => {
+          // Nothing was sent. A transient check failure is retried; a definite unlink is not.
+          released = !(error instanceof OwnerUnlinked)
+          throw error
+        })))
       } catch (error) {
         const wait = this.retryDelaysMs[attempt]
         if (!released || wait === undefined || this.abort.signal.aborted) throw error
