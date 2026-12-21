@@ -289,6 +289,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     litellmApiBase,
     litellmApiUrl,
     litellmSeedBase,
+    gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
     anthropicApiKey: env.ANTHROPIC_API_KEY,
     githubOrganization: env.GITHUB_ORGANIZATION,

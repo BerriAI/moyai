@@ -8,7 +8,6 @@ it("ignores removed app-level env vars because the admin UI owns them", () => {
     MOYAI_DEFAULT_MODEL: "openai/gpt-5.4",
     MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false",
     MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: "team:a,env:prod",
-    MOYAI_GATEWAY_LOGIN_REGISTRATION: '{"gateway":"https://gw.example.com"}',
     MOYAI_HINDSIGHT_MCP: '{"u1":{"b1":{"url":"https://h.example.com/mcp/b","token":"t"}}}',
     MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "42",
     MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
@@ -24,6 +23,12 @@ it("ignores removed app-level env vars because the admin UI owns them", () => {
     MOYAI_CHECKPOINT_MAX_BYTES: "4096",
   })
   assert.deepEqual(withAppEnvs, defaults)
+  // Static LiteLLM login registration remains available as an optional bootstrap fallback
+  // for gateways that disable dynamic client registration before the first admin signs in.
+  assert.equal(
+    loadConfig({ MOYAI_GATEWAY_LOGIN_REGISTRATION: '{"gateway":"https://gw.example.com"}' }).gatewayLoginRegistration,
+    '{"gateway":"https://gw.example.com"}',
+  )
 })
 
 it("requires explicit blueprint and QA bot opt-ins and a dedicated database for sandbox test services", () => {

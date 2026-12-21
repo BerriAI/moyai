@@ -10,7 +10,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { Store } from "../db/store.js"
-import { resolveSessionDefaults } from "../session-defaults.js"
+import { readSessionDefaults, resolveSessionDefaults } from "../session-defaults.js"
 import { readHarnessPolicy } from "../harness-policy.js"
 
 export function registerCatalogRoutes(
@@ -43,9 +43,16 @@ export function registerCatalogRoutes(
     }
   })
 
-  app.get("/api/models", async (request) => ({
-    models: await gateway.listModels(getRequestUser(request, config)?.id),
-  }))
+  app.get("/api/models", async (request) => {
+    const models = await gateway.listModels(getRequestUser(request, config)?.id)
+    if (!gateway.login) {
+      const defaults = await readSessionDefaults(store)
+      if (defaults.modelId && !models.some((m) => m.id === defaults.modelId)) {
+        models.splice(Math.min(1, models.length), 0, { id: defaults.modelId, provider: "litellm" })
+      }
+    }
+    return { models }
+  })
 
   // Lazy lookup for effort pickers: levels the named model accepts, empty when
   // it takes none (or the gateway does not say).
