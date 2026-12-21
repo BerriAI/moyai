@@ -9,7 +9,7 @@ function count(row: Record<string, unknown> | undefined, key: string): number {
 }
 
 /** Reads exact values for the window [since, until) from the deployment's own Postgres. */
-export async function collectHeartbeat(client: Query, deploymentId: string, version: string, since: Date, until = new Date()): Promise<HeartbeatPayload> {
+export async function collectHeartbeat(client: Query, deploymentId: string, version: string, since: Date, until: Date): Promise<HeartbeatPayload> {
   // One pooled client cannot run queries in parallel, so these run in order.
   const activity = (await client.query(
     `SELECT count(*) AS turns, count(DISTINCT session_id) AS sessions,

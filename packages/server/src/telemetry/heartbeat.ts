@@ -15,6 +15,9 @@ const STATE_KEY = "telemetry.heartbeat"
 const LOCK_ID = 0x6d6f7961
 const DAY_MS = 86_400_000
 const MAX_WINDOW_MS = 2 * DAY_MS
+// A window ends this long before the send, so turns whose transaction commits a moment
+// after their started_at timestamp are already visible when their window is counted.
+export const SETTLE_MS = 10 * 60_000
 
 export interface HeartbeatOptions {
   version: string
@@ -69,12 +72,13 @@ async function post(payload: HeartbeatPayload, options: HeartbeatOptions, now: D
  * the claim is released so the next hourly check retries.
  */
 export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Promise<HeartbeatPayload | undefined> {
-  const now = options.now?.() ?? new Date()
-  const day = now.toISOString().slice(0, 10)
-  let claimed: { payload: HeartbeatPayload; previous: HeartbeatState } | undefined
+  let claimed: { payload: HeartbeatPayload; previous: HeartbeatState; day: string; until: Date; now: Date } | undefined
   const client = await pool.connect()
   try {
     await client.query("BEGIN")
+    // Windows use the database clock, the same clock that stamps runs.started_at.
+    const now = options.now?.() ?? new Date((await client.query("SELECT now() AS now")).rows[0].now)
+    const day = now.toISOString().slice(0, 10)
     const locked = await client.query("SELECT pg_try_advisory_xact_lock($1) AS ok", [LOCK_ID])
     if (!locked.rows[0]?.ok) {
       await client.query("ROLLBACK")
@@ -98,17 +102,14 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
       await client.query("ROLLBACK")
       return undefined
     }
-    // Each heartbeat covers the time since the previous one, so consecutive events never
-    // overlap or leave a gap however far apart the hourly checks land. After a long
-    // outage (or no earlier send) it falls back to the last 24 hours.
-    const lastSent = Date.parse(state.lastSentAt ?? "")
-    const since = Number.isFinite(lastSent) && lastSent < now.getTime() && now.getTime() - lastSent <= MAX_WINDOW_MS
-      ? new Date(lastSent)
-      : new Date(now.getTime() - DAY_MS)
-    const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, now)
-    await saveState(client, { ...state, lastSentDay: day, lastSentAt: now.toISOString() })
+    const until = new Date(now.getTime() - SETTLE_MS)
+    const since = windowStart(state, until)
+    const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, until)
+    // Claim the day now; lastSentAt only moves once the event is accepted, so an
+    // interrupted send leaves its turns for the next window.
+    await saveState(client, { ...state, lastSentDay: day })
     await client.query("COMMIT")
-    claimed = { payload, previous: state }
+    claimed = { payload, previous: state, day, until, now }
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {})
     throw error
@@ -116,9 +117,9 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
     client.release()
   }
 
+  const { day, until, now } = claimed
   try {
     await post(claimed.payload, options, now)
-    return claimed.payload
   } catch (error) {
     // On shutdown the pool is closing; keep the claim and skip today rather than reconnect.
     if (options.signal?.aborted) throw error
@@ -134,6 +135,42 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
     }
     throw error
   }
+  try {
+    const done = await pool.connect()
+    try {
+      await done.query(
+        `UPDATE app_settings SET value = jsonb_set(value, '{lastSentAt}', to_jsonb($2::text)), updated_at = NOW()
+         WHERE key = $1 AND value->>'lastSentDay' = $3`,
+        [STATE_KEY, until.toISOString(), day],
+      )
+    } finally {
+      done.release()
+    }
+  } catch (error) {
+    // The event went out; the next window just starts earlier and may overlap this one.
+    options.log?.("Usage telemetry sent but its window end was not saved", error)
+  }
+  return claimed.payload
+}
+
+/**
+ * Each heartbeat covers [end of the previous accepted heartbeat, until), so consecutive
+ * events never overlap or leave a gap however far apart the hourly checks land. With no
+ * earlier send, or after more than 48 hours, it covers the 24 hours before `until`.
+ */
+function windowStart(state: HeartbeatState, until: Date): Date {
+  const end = until.getTime()
+  const lastSent = Date.parse(state.lastSentAt ?? "")
+  if (Number.isFinite(lastSent) && lastSent < end && end - lastSent <= MAX_WINDOW_MS) return new Date(lastSent)
+  const fallback = end - DAY_MS
+  // State written before lastSentAt existed: that rolling window ended during lastSentDay,
+  // so starting at the next midnight never counts a turn twice.
+  const legacyDay = Date.parse(`${state.lastSentDay ?? ""}T00:00:00Z`)
+  if (!Number.isFinite(lastSent) && Number.isFinite(legacyDay)) {
+    const after = legacyDay + DAY_MS
+    if (after > fallback && after < end) return new Date(after)
+  }
+  return new Date(fallback)
 }
 
 /** Checks hourly and sends at most one heartbeat per UTC day across all replicas. */

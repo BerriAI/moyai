@@ -89,9 +89,11 @@ describe("usage heartbeat", () => {
         [`${session}-1`, `${session}-2`, session],
       )
       const since = new Date(Date.now() - DAY)
+      // Postgres stamps started_at with its own clock, so leave room for skew with this process.
+      const until = new Date(Date.now() + DAY)
       await store.putSetting(USAGE_KEYS.mcp, { at: new Date(since.getTime() - 1000).toISOString() })
       await store.putSetting(USAGE_KEYS.skills, null)
-      let result = await collectHeartbeat(pool as never, "dep", "2.0.0", since)
+      let result = await collectHeartbeat(pool as never, "dep", "2.0.0", since, until)
       assert.ok(result.gateways.turns >= 2)
       assert.ok(result.activity.harnesses.includes("claude") && result.activity.harnesses.includes("codex"))
       assert.equal(result.gateways.usesMcpGateway, false, "use before the window does not count")
@@ -103,12 +105,12 @@ describe("usage heartbeat", () => {
         [`${session}-3`, session],
       )
       const turns = result.gateways.turns
-      result = await collectHeartbeat(pool as never, "dep", "2.0.0", since)
+      result = await collectHeartbeat(pool as never, "dep", "2.0.0", since, until)
       assert.equal(result.gateways.turns, turns + 1, "a turn counts in the window it was submitted, even if still queued")
 
       await store.putSetting(USAGE_KEYS.mcp, { at: new Date().toISOString() })
       await store.putSetting(USAGE_KEYS.skills, { at: new Date().toISOString() })
-      result = await collectHeartbeat(pool as never, "dep", "2.0.0", since)
+      result = await collectHeartbeat(pool as never, "dep", "2.0.0", since, until)
       assert.equal(result.gateways.usesMcpGateway, true)
       assert.equal(result.gateways.usesSkillsGateway, true)
     } finally {
@@ -172,8 +174,38 @@ describe("usage heartbeat", () => {
       assert.equal(sent[0].body.properties.window_hours, 24, "the first send covers the last 24 hours")
       assert.equal(sent[1].body.properties.turns, 2, "13:00 and 00:10 fall in the second window; 01:00 is after it")
       assert.equal(sent[1].body.properties.window_hours, 12.5)
+
+      // A send interrupted by shutdown skips its day but leaves its turns for the next window.
+      const aborted = new AbortController()
+      const abortingFetch = (async () => { aborted.abort(); throw new Error("aborted") }) as unknown as typeof globalThis.fetch
+      now = at("2025-06-04T00:30:00Z")
+      await assert.rejects(sendHeartbeat(pool, { ...options, fetch: abortingFetch, signal: aborted.signal }))
+      now = at("2025-06-05T00:30:00Z")
+      assert.ok(await sendHeartbeat(pool, options))
+      assert.equal(sent.length, 3)
+      assert.equal(sent[2].body.properties.turns, 1, "01:00 on 06-03 is still reported")
+      assert.equal(sent[2].body.properties.window_hours, 48)
     } finally {
       await pool.query("DELETE FROM runs WHERE session_id = $1", [session])
+      await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
+      await store.close()
+    }
+  })
+
+  it("starts after the last legacy send day, so an upgrade never recounts turns", async t => {
+    const database = process.env.MOYAI_TEST_DATABASE_URL
+    if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
+    const pool = new pg.Pool({ connectionString: database, max: 2 })
+    const store = new PostgresStore(pool)
+    await store.init()
+    try {
+      await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
+      await store.putSetting("telemetry.heartbeat", { deploymentId: "legacy", firstSeenAt: "2025-07-01T00:00:00Z", lastSentDay: "2025-07-02" })
+      const { sent, fetch } = recorder()
+      const options = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://example.test"], fetch, now: () => new Date("2025-07-03T12:00:00Z") }
+      assert.ok(await sendHeartbeat(pool, options))
+      assert.equal(sent[0].body.properties.window_hours, 11.8, "from 07-03 00:00 to 11:50")
+    } finally {
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.close()
     }
