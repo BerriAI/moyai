@@ -304,8 +304,20 @@ describe("internal sandbox callback URL", () => {
     const settings = { current: async () => ({ method: "personal-key" }) } as unknown as GatewaySettings
     const gateway = new LiteLLMGateway(config, sso, settings)
     await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "automation"), SignInRequired)
+    await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "inherited"), SignInRequired)
     await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "task"), { statusCode: 403 })
     await assert.rejects(gateway.runnerAccess("member", "run", "trace", true), { statusCode: 403 })
+  })
+
+  it("mints a task-scoped MCP token for an inherited child-turn grant", async () => {
+    const account = { ...login, seal: (purpose: string, value: unknown) => purpose === "run-mcp" ? JSON.stringify(value) : purpose } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, account)
+    const access = await gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "inherited")
+    const grant = JSON.parse(access.gatewayMcpToken!)
+    assert.equal(grant.task, true)
+    assert.equal(grant.userId, "member")
+    assert.equal(access.skills, undefined)
+    assert.equal(access.gatewayImageToken, undefined)
   })
 
   it("keeps personal-key connector wakes scoped to the requested server", async () => {

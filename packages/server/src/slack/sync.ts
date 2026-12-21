@@ -6,9 +6,12 @@ import type { Destination } from "./reply.js"
 import type { SlackTarget } from "./workspace.js"
 
 // Saved with the bind when a session is synced from the web. A thread that
-// started in Slack has none, so that session's web messages stay private.
+// started in Slack has none and shares web messages through its binding instead.
 export type WebSync = Pick<Destination, "installation" | "linkId" | "target">
 export const webSyncKey = (sessionId: string) => `slack:web-sync:${sessionId}`
+
+// How a session's Slack binding names its conversation: a thread, or a whole DM.
+export const slackConversationId = (channel: string, threadTs?: string) => threadTs ? `${channel}:${threadTs}` : channel
 
 export function slackDestinationUrl(workspaceId: string, channel: string, threadTs?: string) {
   if (threadTs) return slackMessageUrl(channel, threadTs)

@@ -16,6 +16,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     }],
     ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, layout: "board", q: "", agent: null }],
     ["/board?project=folder%2F1&layout=list", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, layout: "list", q: "", agent: null }],
+    ["/settings/knowledge", { tab: "settings", section: "knowledge" }],
     ["/bots", { tab: "bots", q: "" }],
     ["/bots?q=review", { tab: "bots", q: "review" }],
     ["/automations", { tab: "automations", filter: "all", q: "" }],

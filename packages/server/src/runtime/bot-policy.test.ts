@@ -1,0 +1,119 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { describe, it } from "node:test"
+import { BotSchema, type Session } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import { BotPolicy, type BotSessionKind } from "./bot-policy.js"
+import { SessionOrchestrator } from "./lifecycle.js"
+import { WarmEndpointPoolProvider } from "./opensandbox.js"
+import { createCheckpointStorage } from "./storage.js"
+
+const owner = "owner"
+const teammate = "teammate"
+
+async function setup() {
+  const store = new MemoryStore()
+  await store.init()
+  const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" })
+  const sessions = new SessionOrchestrator(config, store, new WarmEndpointPoolProvider([]),
+    createCheckpointStorage(config), new LiteLLMGateway(config))
+  const now = new Date().toISOString()
+  const bot = BotSchema.parse({
+    id: randomUUID(), ownerId: owner, name: "What If", visibility: "organization", createdAt: now, updatedAt: now,
+  })
+  await store.upsertBot(bot)
+  const base = await sessions.createSession({ userId: owner, botId: bot.id })
+  const session = async (overrides: Partial<Session>) =>
+    store.createSession({ ...base, id: `sess-${randomUUID()}`, ...overrides })
+  return { store, bot, base, session }
+}
+
+describe("BotPolicy", () => {
+  it("classifies each kind of bot session", async () => {
+    const { store, base, session } = await setup()
+    const chat = await session({ isBotChat: true })
+    const sharedChat = await session({ isBotChat: true, userId: teammate })
+    const automationTask = await session({ taskKey: "auto", automationId: "automation-1" })
+    const plain = await session({ botId: null })
+    const webParent = await session({ botId: null, isBotChat: false })
+    const cases: [string, Session, BotSessionKind][] = [
+      ["owner's private chat", chat, "private-chat"],
+      ["owner's managed-bot thread", base, "owner-thread"],
+      ["worker under the owner's thread", await session({ taskKey: "t1", parentSessionId: base.id }), "owner-thread"],
+      ["worker under the owner's chat", await session({ taskKey: "t2", parentSessionId: chat.id }), "private-chat"],
+      ["teammate's chat with a shared bot", sharedChat, "shared-chat"],
+      ["automation task", automationTask, "automation"],
+      ["task delegated from a non-bot session", await session({ taskKey: "t3", parentSessionId: webParent.id }), "delegated"],
+    ]
+    for (const [name, value, kind] of cases) {
+      assert.equal((await BotPolicy.load(store, value))?.kind, kind, name)
+    }
+    assert.equal(await BotPolicy.load(store, plain), undefined, "session without a bot")
+  })
+
+  it("refuses bot context it cannot trust", async () => {
+    const { store, bot, base, session } = await setup()
+    const cases: [string, Session][] = [
+      ["bot session nested under another session", await session({ parentSessionId: base.id })],
+      ["bot session tied to an automation without a task", await session({ automationId: "automation-1" })],
+      ["non-chat bot session opened by a teammate", await session({ userId: teammate })],
+    ]
+    for (const [name, value] of cases) assert.equal(await BotPolicy.load(store, value), undefined, name)
+    await store.upsertBot({ ...bot, enabled: false, updatedAt: new Date(Date.now() + 1000).toISOString() })
+    assert.equal(await BotPolicy.load(store, base), undefined, "disabled bot")
+  })
+
+  it("grants each kind only what the table allows", async () => {
+    const { store, base, session } = await setup()
+    const load = async (value: Session) => (await BotPolicy.load(store, value))!
+    const chat = await load(await session({ isBotChat: true }))
+    const thread = await load(base)
+    const shared = await load(await session({ isBotChat: true, userId: teammate }))
+    const automation = await load(await session({ taskKey: "auto", automationId: "automation-1" }))
+    const grants = (policy: BotPolicy, principal: string | null) => ({
+      tools: policy.canUseTools(principal),
+      models: policy.canCallModels(principal),
+      mcp: policy.canUseMcp(principal),
+      taskMcp: policy.canUseMcp(principal, true),
+      delegate: policy.canDelegateOwnerAccess(principal),
+      mode: policy.taskMcpMode(principal),
+      images: policy.canGenerateImages,
+      manage: policy.canManageGateway,
+      lookup: policy.canSearchSessions,
+      slack: policy.canUseSlackTools(principal),
+      memory: policy.hasMemory,
+      wake: policy.keepsOwnerAccessOnScheduledWake,
+    })
+    const none = { tools: false, models: false, mcp: false, taskMcp: false, delegate: false, mode: "task" }
+    assert.deepEqual(grants(chat, owner), {
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: false, mode: "task", images: true, manage: true, lookup: true, slack: true, memory: true, wake: true,
+    })
+    assert.deepEqual(grants(thread, owner), {
+      tools: true, models: true, mcp: true, taskMcp: true, delegate: true, mode: "owner-task", images: false, manage: false, lookup: false, slack: true, memory: false, wake: true,
+    })
+    assert.deepEqual(grants(automation, owner), { ...none, taskMcp: true, images: false, manage: false, lookup: false, slack: false, memory: true, wake: false })
+    assert.deepEqual(grants(shared, teammate), { ...none, images: false, manage: false, lookup: false, slack: false, memory: false, wake: false })
+    // A different or missing principal never gets the owner's grants.
+    for (const policy of [chat, thread]) {
+      for (const principal of [teammate, null]) {
+        const { images, manage, lookup, slack, memory, wake, ...rest } = grants(policy, principal)
+        assert.deepEqual(rest, none)
+        // Slack checks the person separately; only the private chat keeps its pre-policy rule here.
+        assert.equal(slack, policy === chat)
+      }
+    }
+  })
+
+  it("withholds issued credentials that the relay would refuse", async () => {
+    const { store, base, session } = await setup()
+    const access = { gatewayApiKey: "key", gatewayImageToken: "images", skills: { token: "skills", management: "manage" } }
+    const thread = (await BotPolicy.load(store, base))!
+    assert.deepEqual(thread.withholdUnusable(access), {
+      gatewayApiKey: "key", gatewayImageToken: undefined, skills: { token: "skills", management: undefined },
+    })
+    const chat = (await BotPolicy.load(store, await session({ isBotChat: true })))!
+    assert.deepEqual(chat.withholdUnusable(access), access)
+  })
+})

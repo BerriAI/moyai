@@ -9,6 +9,7 @@ export type SlackCommand =
   | { action: "model"; modelId?: string }
   | { action: "agent"; harnessId?: string; modelId?: string }
   | { action: "feedback"; expectations: string }
+  | { action: "goal"; op: "status" | "pause" | "resume" | "cancel" }
   | { action: "profile"; op: "list" } | { action: "profile"; op: "apply" | "save" | "delete"; name: string }
   | { action: "sleep" }
   | { action: "help" }
@@ -23,6 +24,8 @@ export interface SlackRequest {
   direct: boolean
   isMention: boolean
   isChannelReply: boolean
+  /** The agent wrote this opening message via a tool; it grants no destination authority. */
+  agentAuthored?: boolean
   command?: SlackCommand
   message: WorkspaceContext["message"]
   telemetry?: SlackEventTelemetry
