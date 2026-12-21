@@ -459,6 +459,27 @@ test("a web message without a model uses the queued session default rather than 
   assert.equal((await store.getRun(queued!.run.id))?.reasoningEffort, "low")
 })
 
+test("switching back to the active model queues the chosen effort instead of steering", { skip: !databaseUrl }, async t => {
+  const { sessions, store, activeRun, params } = await queuedTurnFixture(t)
+  const explicit = { ...params, operationKey: "explicit", prompt: "change effort", reasoningEffort: "low" as const }
+  assert.equal(await sessions.steerWebTurn(explicit), undefined)
+  assert.equal((await sessions.startWebTurn(explicit))?.run.reasoningEffort, "low")
+  const other = activeRun.modelId === "gpt-5" ? "gpt-5.1" : "gpt-5"
+  await sessions.startWebTurn({ ...params, modelId: other, operationKey: "other", prompt: "switch" })
+  const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+  const input = { ...params, modelId: activeRun.modelId, reasoningEffort: "high" as const,
+    operationKey: "back", prompt: "switch back" }
+  assert.equal(await sessions.steerWebTurn(input), undefined)
+  assert.equal(posts.mock.callCount(), 0)
+  const queued = await sessions.startWebTurn(input)
+  assert.equal(queued?.run.reasoningEffort, "high")
+  assert.equal((await store.getSession(params.sessionId))?.reasoningEffort, "high")
+  assert.equal((await store.getRun(activeRun.id))?.reasoningEffort, null)
+  const followUp = { ...params, operationKey: "follow", prompt: "use saved effort" }
+  assert.equal(await sessions.steerWebTurn(followUp), undefined)
+  assert.equal(posts.mock.callCount(), 0)
+})
+
 test("a web retry queues neither an uncertain nor an accepted steering operation after completion", { skip: !databaseUrl }, async t => {
   const { sessions, store, activeRun, params } = await queuedTurnFixture(t)
   t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
