@@ -5,6 +5,7 @@ import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, sl
 import { slackifyMarkdown } from "slackify-markdown"
 import { slackClient } from "./client.js"
 import { definitelyRejected, digestOf, type Receipt } from "./delivery.js"
+import { slackAccessErrors, SlackInstallationError } from "./errors.js"
 import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps, managedConversation } from "./managed.js"
 import type { SlackAuthorship } from "./avatar.js"
@@ -147,13 +148,6 @@ async function lookupSlackUser(
     ...(avatarUrl ? { avatarUrl } : {}),
   }
 }
-
-const threadAccessErrors = new Set([
-  "access_denied", "account_inactive", "channel_not_found", "ekm_access_denied", "invalid_auth",
-  "missing_scope", "no_permission", "not_allowed_token_type", "not_authed", "not_in_channel",
-  "org_login_required", "restricted_action", "team_access_not_granted", "thread_not_found",
-  "token_expired", "token_revoked",
-])
 
 async function oauthAccess(grant: OAuthV2AccessArguments): Promise<SlackOAuthToken> {
   const response = await slackClient().oauth.v2.access(grant).catch(() => null)
@@ -656,7 +650,7 @@ export class SlackWorkspace {
       if (error instanceof WorkspaceError) throw error
       // Rate limits and transport failures can recover. Explicit access denials
       // must clear any previously displayed shared messages.
-      if (threadAccessErrors.has(error?.data?.error) || [401, 403].includes(error?.statusCode)) {
+      if (slackAccessErrors.has(error?.data?.error) || [401, 403].includes(error?.statusCode)) {
         throw new WorkspaceError("Slack channel access is unavailable.", 403)
       }
       throw new WorkspaceError("Couldn’t load the Slack thread.", 502)
@@ -800,7 +794,7 @@ export class SlackWorkspace {
 
   async botClient(installation: string) {
     const token = await this.activeBotToken(installation)
-    if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
+    if (!token) throw new SlackInstallationError("Slack is disconnected.")
     return slackClient(token)
   }
 
@@ -839,7 +833,7 @@ export class SlackWorkspace {
     await this.store.updateGatewayGrant(settingsKey, async raw => {
       const latest = this.decode(raw)
       if (!latest?.botToken || latest.installation !== expectedInstallation) {
-        throw new WorkspaceError("Slack installation changed.", 409)
+        throw new SlackInstallationError("Slack installation changed.")
       }
       if (!latest.refreshToken || !latest.tokenExpiresAt || Date.now() < latest.tokenExpiresAt - refreshBufferMs) {
         resolved = latest.botToken

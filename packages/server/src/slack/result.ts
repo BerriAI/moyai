@@ -2,23 +2,18 @@ import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
 import { toolErrorContent, type SlackToolErrorClass } from "@moyai/shared"
 import { WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { DeliveryError } from "./delivery.js"
+import { slackAccessErrors, SlackInstallationError } from "./errors.js"
 
 function errorClass(error: unknown): SlackToolErrorClass {
   if (error instanceof DeliveryError) return error.statusCode === 409 ? "slack.delivery_unconfirmed" : "slack.delivery_rejected"
   if (error instanceof WebAPIRateLimitedError) return "slack.rate_limited"
-  if (error instanceof WorkspaceAccessRevoked) return "slack.access_denied"
+  if (error instanceof WorkspaceAccessRevoked || error instanceof SlackInstallationError) return "slack.access_denied"
   if (error instanceof WorkspaceError) {
     return error.statusCode === 403 ? "slack.access_denied" : error.statusCode < 500 ? "slack.request_rejected" : "slack.unavailable"
   }
   if (error instanceof WebAPIPlatformError) {
-    switch (error.data.error) {
-      case "missing_scope": return "slack.missing_scope"
-      case "channel_not_found":
-      case "thread_not_found":
-      case "not_in_channel":
-      case "no_permission":
-      case "restricted_action": return "slack.access_denied"
-    }
+    if (error.data.error === "missing_scope") return "slack.missing_scope"
+    if (slackAccessErrors.has(error.data.error)) return "slack.access_denied"
   }
   return "slack.unavailable"
 }

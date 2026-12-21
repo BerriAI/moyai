@@ -64,7 +64,7 @@ async function fixture(
     history: [] as Record<string, unknown>[],
     historyArgs: [] as Record<string, unknown>[],
     replies: [] as Record<string, unknown>[],
-    user: {} as Record<string, unknown>,
+    user: {} as Record<string, unknown>, directoryError: undefined as string | undefined,
     tooLong: false, reject: false, timeout: false, missingScope: false,
     member: true, unavailable: false, unlinkOnRead: false, leaveOnRead: false,
     stream: [] as RunnerStreamEvent[], question: "check", offlineTools: false,
@@ -181,6 +181,7 @@ async function fixture(
         { id: "C1", name: "dev" }, { id: "C2", name: "private" }, ...controls.channels.values(),
       ] }
       case "users.list":
+        if (controls.directoryError) throw new WebAPIPlatformError({ ok: false, error: controls.directoryError })
         if (args.cursor === "crowd") return { ok: true, members: Array.from({ length: 30 }, (_, i) => (
           { id: `U10${i}`, team_id: "T1", name: `crew-${i}`, real_name: `Crew ${i}` }
         )) }
@@ -294,6 +295,36 @@ async function fixture(
   }
   return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files, tools, turns, receive }
 }
+
+test("Slack tools classify platform access denials without exposing provider codes", async t => {
+  const { start, call, controls } = await fixture(t)
+  await start(false)
+  for (const [i, [error, expected]] of [
+    ["token_revoked", "access_denied"],
+    ["invalid_auth", "access_denied"],
+    ["access_denied", "access_denied"],
+    ["missing_scope", "missing_scope"],
+    ["internal_error", "unavailable"],
+  ].entries()) {
+    controls.directoryError = error
+    const response = await call(i + 1, "find_user", { query: "Moe" })
+    assert.equal(response.isError, true)
+    const [carrier, guidance] = response.content[0].text.split("\n")
+    assert.equal(carrier, "Moyai tool error: slack." + expected, error)
+    assert.ok(!guidance.includes(error))
+  }
+})
+
+test("Slack tools classify installation loss after access validation as access denied", async t => {
+  const { start, call, workspace } = await fixture(t)
+  await start(false)
+  const botClient = workspace.botClient.bind(workspace)
+  t.mock.method(workspace, "botClient", () => botClient("replaced-installation"))
+
+  const response = await call(1, "list_channels", {})
+  assert.equal(response.isError, true)
+  assert.equal(response.content[0].text, "Moyai tool error: slack.access_denied\nSlack is disconnected.")
+})
 
 test("signed Slack callbacks emit private-safe decision spans and matching logs", async t => {
   const { app, complete, turns, workspace, sessions, store } = await fixture(t)
