@@ -1141,7 +1141,11 @@ export class SessionOrchestrator {
     // Only an owner-authorized timer supplies a principal on a follow-up.
     const timer = params.followup && operationKey.startsWith(wakePrefix) && params.interactive
       && params.initiator?.userId === session.userId
-    const initiator = !params.background && (!params.followup || timer) && params.initiator
+    // A non-bot child turn that orchestration delegated keeps the owner
+    // principal even when background, so its inherited MCP grant passes the
+    // relay's run-initiator check. Bot children stay on their bot's policy.
+    const delegatedChild = params.taskOrigin?.delegateMcp === true && !session.botId
+    const initiator = (!params.background || delegatedChild) && (!params.followup || timer) && params.initiator
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
       prompt: params.prompt, harnessId: session.harnessId, modelId,
@@ -1860,6 +1864,12 @@ export class SessionOrchestrator {
     // later session wake must not inherit the automation's authority.
     const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
       && (!session.botId || policy?.isOwnedBy(run.initiatorUserId) === true)
+    // A turn a parent started in a child session keeps the parent turn's owner
+    // MCP grant: orchestration marks those runs with taskOrigin.delegateMcp
+    // only when the calling turn held the grant itself, so children work with
+    // the same connector access as the session that spawned them.
+    const inheritedMcp = !taskMcp && !allowTools && delegateMcp
+      && !session.taskKey && !!session.parentSessionId && !session.botId
     const slackSource = source as { kind?: string; connectorId?: string } | undefined
     const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
       && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
@@ -1877,7 +1887,7 @@ export class SessionOrchestrator {
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
-          connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : undefined,
+          connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : inheritedMcp ? "inherited" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
