@@ -143,8 +143,11 @@ function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
 }
 
 export class LiteLLMGateway {
+  botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
-  private readonly metadata = new Map<string, { until: number; result: Promise<Map<string, ModelCapabilities>> }>()
+  private readonly metadata = new Map<string, { until: number; result: Promise<Map<string, ModelCapabilities> | null> }>()
+  private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
+  private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
 
   constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin, private readonly settings?: GatewaySettings) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
@@ -285,23 +288,27 @@ export class LiteLLMGateway {
     const result = request.then(async response => {
       if (!response.ok) {
         await response.body?.cancel()
-        return new Map<string, ModelCapabilities>()
+        return null
       }
       return modelCapabilities(await response.json())
-    }).catch(() => new Map<string, ModelCapabilities>())
+    }).catch(() => null)
     const entry = { until: now + 5 * 60_000, result }
     this.metadata.set(key, entry)
-    void result.then(models => { if (!models.size) entry.until = now + 30_000 })
+    void result.then(models => {
+      if (!models && this.metadata.get(key) === entry) this.metadata.delete(key)
+      if (models?.size === 0) entry.until = now + 30_000
+    })
     return result
   }
 
   async modelPolicy(modelId: string, userId?: string | null, revision?: string): Promise<ModelPolicy | undefined> {
-    return policyFor((await this.modelMetadata(userId, revision)).get(modelId))
+    return policyFor((await this.modelMetadata(userId, revision))?.get(modelId))
   }
 
   async directModelMetadata(modelId: string) {
     if (this.login) return
     const models = await this.modelMetadata()
+    if (!models) return
     const nonChat = [...models].filter(([, model]) => model.chat === false).map(([id]) => id)
     const policy = policyFor(models.get(modelId))
     if (nonChat.length || policy) return { nonChat, policy }
@@ -329,8 +336,30 @@ export class LiteLLMGateway {
     }
   }
 
-  async listModels(userId?: string, revision?: string, scope?: "sender"): Promise<ModelEntry[]> {
-    if (this.settings && !(await this.settings.current())) return []
+  private async cachedModelCatalog(key: string, load: (preventCaching: () => void) => Promise<ModelEntry[]>): Promise<ModelEntry[]> {
+    const cached = this.modelCatalogs.get(key)
+    if (cached && cached.until > Date.now()) return cached.models
+    this.modelCatalogs.delete(key)
+    const pending = this.modelCatalogLoads.get(key)
+    if (pending) return pending
+    let cacheable = true
+    const result = load(() => { cacheable = false })
+    this.modelCatalogLoads.set(key, result)
+    try {
+      const models = await result
+      if (cacheable) {
+        if (this.modelCatalogs.size >= 256) this.modelCatalogs.delete(this.modelCatalogs.keys().next().value!)
+        this.modelCatalogs.set(key, { until: Date.now() + 30_000, models })
+      }
+      return models
+    } finally {
+      this.modelCatalogLoads.delete(key)
+    }
+  }
+
+  async listModels(userId?: string, revision?: string, scope?: "sender", { includeAutoRouterLabels = true } = {}): Promise<ModelEntry[]> {
+    const connection = await this.settings?.current()
+    if (this.settings && !connection) return []
     return withSpan(
       "moyai.gateway.list_models",
       { ...(userId ? { "moyai.user_id": userId } : {}) },
@@ -338,49 +367,60 @@ export class LiteLLMGateway {
         let upstream = false
         let responseStatus: number | undefined
         try {
-          let requestRevision = revision
-          if (scope === "sender" && this.login) {
-            if (!userId || !revision) throw new SignInRequired()
-            requestRevision = (await this.login.account(userId, revision)).revision
+          if (this.login && (!userId || (scope === "sender" && !revision))) throw new SignInRequired()
+          const account = this.login && userId ? await this.login.account(userId, revision) : undefined
+          const requestRevision = account?.revision ?? revision
+          if (account && connection?.method === "personal-key") {
+            if (!requestRevision?.startsWith("password:")) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
+            const personal = await this.settings?.personal(account.user.id, connection)
+            if (!personal) throw new AccountError("Connect your virtual key in Settings → Profile.", 403)
+            if (!requestRevision.endsWith(":" + personal.revision)) throw new SignInRequired()
           }
-          const res = await this.catalog(userId, "/v1/models", requestRevision, () => { upstream = true })
-          upstream = true
-          responseStatus = res.status
-          if (!res.ok) throw new Error("Unable to load models")
-          const data = (await res.json()) as { data?: Array<{ id: string; owned_by?: string }> }
-          const entries = data.data ?? []
-          const known = entries.length > 0 ? await this.autoRouterModelNames(userId, requestRevision) : null
-          const models: ModelEntry[] = entries.map((m) => ({
-            id: m.id,
-            provider: m.owned_by ?? "litellm",
-            ownedBy: m.owned_by,
-            ...(known?.has(m.id) || looksLikeAutoRouterModel(m.id) ? { isAutoRouter: true } : {}),
-          }))
-          if (this.login) {
-            const visible = models.filter(({ id }) => id && id !== "default" && !id.includes("*"))
-            if (!visible.length) return []
-            const grantRevision = requestRevision ?? (userId ? await this.login.account(userId).then(grant => grant.revision).catch(() => undefined) : undefined)
-            const metadata = await this.modelMetadata(userId, grantRevision)
-            return visible.filter(({ id }) => metadata.get(id)?.chat !== false)
-          }
-          let isOpenAiDirect = false
-          try {
-            isOpenAiDirect = new URL(this.config.litellmApiBase).hostname === "api.openai.com"
-          } catch {
-            isOpenAiDirect = false
-          }
-          if (this.config.anthropicApiKey && isOpenAiDirect) {
-            const extras: ModelEntry[] = [
-              { id: "claude-opus-4-6", provider: "anthropic" },
-              { id: "claude-sonnet-4-6", provider: "anthropic" },
-            ]
-            for (const extra of extras) {
-              if (!models.some((m) => m.id === extra.id)) models.unshift(extra)
+          const key = JSON.stringify([account?.user.id ?? userId, account?.user.teamId, requestRevision,
+            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels])
+          const models = await this.cachedModelCatalog(key, async preventCaching => {
+            const res = await this.catalog(userId, "/v1/models", requestRevision, () => { upstream = true })
+            upstream = true
+            responseStatus = res.status
+            if (!res.ok) throw new Error("Unable to load models")
+            const data = (await res.json()) as { data?: Array<{ id: string; owned_by?: string }> }
+            const entries = data.data ?? []
+            const known = includeAutoRouterLabels && entries.length > 0 ? await this.autoRouterModelNames(userId, requestRevision) : null
+            if (includeAutoRouterLabels && entries.length > 0 && !known) preventCaching()
+            const models: ModelEntry[] = entries.map((m) => ({
+              id: m.id,
+              provider: m.owned_by ?? "litellm",
+              ownedBy: m.owned_by,
+              ...(includeAutoRouterLabels && (known?.has(m.id) || looksLikeAutoRouterModel(m.id)) ? { isAutoRouter: true } : {}),
+            }))
+            if (this.login) {
+              const visible = models.filter(({ id }) => id && id !== "default" && !id.includes("*"))
+              if (!visible.length) return []
+              const metadata = await this.modelMetadata(userId, requestRevision)
+              if (!metadata) preventCaching()
+              return visible.filter(({ id }) => metadata?.get(id)?.chat !== false)
             }
-          }
-          if (!models.length) return this.fallbackModels()
-          const metadata = await this.modelMetadata()
-          return models.filter(({ id }) => metadata.get(id)?.chat !== false)
+            let isOpenAiDirect = false
+            try {
+              isOpenAiDirect = new URL(this.config.litellmApiBase).hostname === "api.openai.com"
+            } catch {
+              isOpenAiDirect = false
+            }
+            if (this.config.anthropicApiKey && isOpenAiDirect) {
+              const extras: ModelEntry[] = [
+                { id: "claude-opus-4-6", provider: "anthropic" },
+                { id: "claude-sonnet-4-6", provider: "anthropic" },
+              ]
+              for (const extra of extras) {
+                if (!models.some((m) => m.id === extra.id)) models.unshift(extra)
+              }
+            }
+            if (!models.length) return this.fallbackModels()
+            const metadata = await this.modelMetadata()
+            if (!metadata) preventCaching()
+            return models.filter(({ id }) => metadata?.get(id)?.chat !== false)
+          })
+          return models.map(model => ({ ...model }))
         } catch (error) {
           if (error instanceof RenewalUnavailable || error instanceof SignInRequired || (error instanceof AccountError && error.statusCode === 403)) throw error
           if (this.login) {

@@ -5,6 +5,18 @@ export function canUseSessionGit(status: SessionStatus) {
   return status === "idle" || status === "failed" || status === "running" || status === "waiting_approval"
 }
 
+const githubActionErrorReasons = [
+  "invalid_arguments", "access_denied", "rate_limited", "not_found",
+  "conflict", "validation_failed", "unavailable", "failed",
+] as const
+export const githubActionFailures = {
+  workflow_runs: githubActionErrorReasons,
+  merge_pr: [...githubActionErrorReasons, "not_mergeable"],
+  close_pr: githubActionErrorReasons,
+} as const
+export type GitHubClassifiedAction = keyof typeof githubActionFailures
+export type GitHubActionErrorReason = typeof githubActionFailures[GitHubClassifiedAction][number]
+
 const gitCommandMs = 5_000
 const scanMs = 7_000
 const pushMs = 45_000
@@ -15,6 +27,7 @@ export const SESSION_GIT_TIMEOUTS = {
   pushMs,
   statusRequestMs: scanMs + requestMarginMs,
   pushRequestMs: scanMs + 2 * gitCommandMs + pushMs + requestMarginMs,
+  rebaseRequestMs: scanMs + 6 * gitCommandMs + 4 * pushMs + requestMarginMs,
 }
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
@@ -65,10 +78,15 @@ export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
   // When present, the push comes from an active run via the open_pull_request MCP tool.
   runId: z.string().optional(),
 })
+export const RunnerGitRebase = RunnerGitPush
+export const RunnerGitRebaseResult = z.object({
+  ok: z.literal(true),
+  commit: commitId,
+})
 
 export const RunnerGitPushConflictReason = z.enum([
   "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",
-  "checkout_changed", "non_fast_forward",
+  "checkout_changed", "non_fast_forward", "rebase_dirty_worktree", "rebase_conflict", "rebase_failed",
 ])
 export type RunnerGitPushConflictReason = z.infer<typeof RunnerGitPushConflictReason>
 
