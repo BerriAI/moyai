@@ -85,6 +85,26 @@ export const SESSION_WORKSPACE_LIMITS = {
   entries: 500,
   changedFiles: 500,
   fileBytes: 256 * 1024,
+  mediaBytes: 25 * 1024 * 1024,
+}
+
+/**
+ * Images and videos the agent saves in its workspace that the web app can show inline.
+ * SVG is left out on purpose: it can carry script.
+ */
+export const WORKSPACE_MEDIA_TYPES: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  mp4: "video/mp4",
+  webm: "video/webm",
+}
+
+export function workspaceMediaType(file: string): string | undefined {
+  const extension = /\.([a-z0-9]+)$/i.exec(file)?.[1]?.toLowerCase()
+  return extension ? WORKSPACE_MEDIA_TYPES[extension] : undefined
 }
 
 export const SessionGitChange = z.object({

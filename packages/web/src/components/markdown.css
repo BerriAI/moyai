@@ -37,3 +37,13 @@
 /* GFM task lists. */
 .markdown li:has(> input[type="checkbox"]), .markdown li:has(> p > input[type="checkbox"]) { list-style: none; }
 .markdown li input[type="checkbox"] { margin: 0 .5em 0 -1.3em; vertical-align: -.1em; }
+
+/* Images and videos the agent saved in its workspace, shown under the path or in place of ![…](…). */
+.markdown .workspace-media { display: block; width: fit-content; max-width: 100%; margin: 8px 0; }
+.markdown .workspace-media-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.workspace-media img, .workspace-media video {
+  display: block; max-width: 100%; height: auto; max-height: min(50vh, 480px);
+  border-radius: 8px; border: 1px solid var(--ui-border); object-fit: contain; background: var(--ui-secondary);
+}
+.workspace-file .workspace-media { display: block; margin-top: 8px; }
+.workspace-file .workspace-media img, .workspace-file .workspace-media video { max-height: none; }
