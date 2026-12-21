@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises"
 import { hasVisibleText } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -56,7 +57,12 @@ export abstract class AgentChatSurface {
   protected readonly box: SecretBox
   protected readonly abort = new AbortController()
   protected readonly publicUrl: string
-  private readonly conversations = new Map<string, unknown>()
+  /**
+   * Waits between retries of a send the platform rejected. Retries happen inside
+   * the deliver-once claim, so the final answer, failure notices and approval
+   * cards (which get no later notice) are not lost to a transient rejection.
+   */
+  protected retryDelaysMs: readonly number[] = [1_000, 5_000]
   private readonly typing = new Map<string, ReturnType<typeof setInterval>>()
 
   constructor(
@@ -260,7 +266,17 @@ export abstract class AgentChatSurface {
   /** Sends a reply through `sendReply`, at most once for this key. */
   protected deliverReply(key: string, ref: ConversationRef, reply: string | AgentChatReply): Promise<AgentChatReceipt> {
     const value = typeof reply === "string" ? { text: reply } : reply
-    return this.deliverOnce(key, { ref, value }, () => this.sendReply(ref, value))
+    return this.deliverOnce(key, { ref, value }, async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await this.sendReply(ref, value)
+        } catch (error) {
+          const wait = this.retryDelaysMs[attempt]
+          if (wait === undefined || !this.isRejected(error) || this.abort.signal.aborted) throw error
+          await delay(wait, undefined, { signal: this.abort.signal }).catch(() => { throw error })
+        }
+      }
+    })
   }
 
   private conversationKey(ref: Pick<ConversationRef, "installation" | "conversation">) {
@@ -271,18 +287,12 @@ export abstract class AgentChatSurface {
   protected async rememberConversation<T extends object>(ref: ConversationRef, data: T) {
     const key = this.conversationKey(ref)
     const same = (value: unknown) => JSON.stringify(value) === JSON.stringify(data)
-    if (same(this.conversations.get(key))) return
     await this.store.updateGatewayGrant(key, async raw => same(this.box.open<T>(key, raw)) ? raw : this.box.seal(key, data))
-    this.conversations.set(key, data)
   }
 
-  /** Reads what `rememberConversation` stored. */
+  /** Reads what `rememberConversation` stored. Always reads the store, so another replica's update is seen. */
   protected async recallConversation<T extends object>(ref: ConversationRef): Promise<T | undefined> {
     const key = this.conversationKey(ref)
-    const cached = this.conversations.get(key) as T | undefined
-    if (cached) return cached
-    const stored = this.box.open<T>(key, await this.store.getGatewayGrant(key)) ?? undefined
-    if (stored) this.conversations.set(key, stored)
-    return stored
+    return this.box.open<T>(key, await this.store.getGatewayGrant(key)) ?? undefined
   }
 }
