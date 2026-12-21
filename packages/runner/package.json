@@ -41,6 +41,7 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.118.0",
     "@agentclientprotocol/codex-acp": "2.16.1",
     "@types/ws": "8.18.2"
   }

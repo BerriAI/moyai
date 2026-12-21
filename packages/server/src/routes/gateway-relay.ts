@@ -6,7 +6,7 @@ import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
-import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
+import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { z } from "zod"
 import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SCRIPT_GATEWAY_PATHS, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
@@ -20,7 +20,7 @@ import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
-import { observeAnthropicSse } from "./sse-timing.js"
+import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 
@@ -483,10 +483,23 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           parentCtx,
         )
         const relayCtx = trace.setSpan(parentCtx, relaySpan)
+        const abort = new AbortController()
+        let firstTokenSpan: Span | undefined
+        const endFirstToken = (status: SpanStatusCode, kind?: string, receivedAt?: number) => {
+          if (!firstTokenSpan) return
+          abort.signal.removeEventListener("abort", abortFirstToken)
+          if (kind) firstTokenSpan.setAttribute("moyai.first_token.kind", kind)
+          firstTokenSpan.setStatus({ code: status })
+          firstTokenSpan.end(receivedAt)
+          firstTokenSpan = undefined
+        }
+        const abortFirstToken = () => endFirstToken(SpanStatusCode.ERROR)
+        const onFirstToken = (kind: string, receivedAt: number) => endFirstToken(SpanStatusCode.OK, kind, receivedAt)
         let spanEnded = false
         const endSpan = (err?: unknown) => {
           if (spanEnded) return
           spanEnded = true
+          endFirstToken(err ? SpanStatusCode.ERROR : SpanStatusCode.OK)
           if (err) {
             relaySpan.recordException(err instanceof Error ? err : new Error(String(err)))
             relaySpan.setStatus({
@@ -497,7 +510,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           relaySpan.end()
         }
 
-        const abort = new AbortController()
         if (!closing) {
           reply.raw.once("close", () => abort.abort())
           if (reply.raw.destroyed) abort.abort()
@@ -635,8 +647,25 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
                 : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: modelId }, policy))
             }
             const init = { method: "POST", headers, body, signal: abort.signal }
-            if (access.service) return gateway.serviceModelRequest(upstream, init)
-            return script ? login.exchange(access.userId, path, init, revision) : login.request(access.userId, upstream, init, revision)
+            firstTokenSpan = getTracer().startSpan("moyai.gateway.first_token", {
+              attributes: {
+                "moyai.session_id": session.id,
+                "moyai.run_id": run.id,
+                "moyai.harness_id": run.harnessId,
+                "gen_ai.request.model": modelId,
+                "url.path": path,
+              },
+            }, relayCtx)
+            abort.signal.addEventListener("abort", abortFirstToken, { once: true })
+            try {
+              const result = await (access.service ? gateway.serviceModelRequest(upstream, init)
+                : script ? login.exchange(access.userId, path, init, revision) : login.request(access.userId, upstream, init, revision))
+              if (!result.ok) endFirstToken(SpanStatusCode.ERROR)
+              return result
+            } catch (error) {
+              endFirstToken(SpanStatusCode.ERROR)
+              throw error
+            }
           })
           let response: Response
           let publishFallback: ArtifactPublishFallback | undefined
@@ -669,6 +698,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
           if (!response.ok || (!mcp && !response.body)) {
+            endFirstToken(SpanStatusCode.ERROR)
             const rawError = response.ok ? "" : await readGatewayErrorText(response.body)
             if (response.ok) await response.body?.cancel()
             const kind = mcp ? "MCP" : "model"
@@ -795,9 +825,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
           const source = passthroughStream ?? Readable.fromWeb(response.body)
-          const stream = path === "/v1/messages" && isEventStream
-            ? observeAnthropicSse(source, relaySpan)
-            : source
+          const stream = mcp ? source
+            : path === "/v1/messages" && isEventStream ? observeAnthropicSse(source, relaySpan, onFirstToken)
+            : observeFirstChunk(source, onFirstToken)
           stream.once("end", () => {
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()
