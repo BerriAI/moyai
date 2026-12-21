@@ -9,7 +9,7 @@ import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
-import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, readDisabledHarnesses } from "../harness-policy.js"
+import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HarnessRoleScope, readHarnessSettings, sameHarnessRole } from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
 
@@ -25,6 +25,7 @@ const UserChange = z.object({
 }).strict()
 const Profile = z.object({ name: DisplayName })
 const PasswordChange = z.object({ currentPassword: z.string().max(256), password: Password })
+const HarnessScopeQuery = z.object({}).strict().transform(() => null).or(HarnessRoleScope)
 
 export function registerSettingsRoutes(
   app: FastifyInstance, config: AppConfig, accounts: Accounts, store: Store, sso?: SsoConfiguration,
@@ -54,28 +55,52 @@ export function registerSettingsRoutes(
     })
 
     const harnessesPath = "/api/admin/settings/harnesses"
-    const harnessesView = (disabled: ReadonlySet<string>) => ({
-      harnesses: DEFAULT_HARNESSES.map(({ id, name, description }) => ({ id, name, description, disabled: disabled.has(id) })),
-      disabledHarnessIds: DEFAULT_HARNESSES.filter(({ id }) => disabled.has(id)).map(({ id }) => id),
+    const harnessesView = (global: ReadonlySet<string>, roleDisabled?: ReadonlySet<string>) => ({
+      harnesses: DEFAULT_HARNESSES.map(({ id, name, description }) => ({
+        id, name, description, disabled: global.has(id) || roleDisabled?.has(id) === true,
+        ...(roleDisabled && { inherited: global.has(id) }),
+      })),
+      disabledHarnessIds: DEFAULT_HARNESSES.filter(({ id }) => (roleDisabled ?? global).has(id)).map(({ id }) => id),
     })
-    routes.get(harnessesPath, async () => harnessesView(await readDisabledHarnesses(store)))
+    routes.get(harnessesPath, async request => {
+      const scope = HarnessScopeQuery.parse(request.query)
+      const { global, roleRules } = await readHarnessSettings(store)
+      return harnessesView(global, scope
+        ? new Set(roleRules.filter(rule => sameHarnessRole(rule, scope)).flatMap(rule => rule.disabledHarnessIds))
+        : undefined)
+    })
     routes.put(harnessesPath, async (request, reply) => {
+      const scope = HarnessScopeQuery.parse(request.query)
       const input = DisabledHarnessesInput.parse(request.body)
       const disabled = new Set(input.disabledHarnessIds)
-      if (disabled.size >= DEFAULT_HARNESSES.length) {
-        return reply.code(400).send({ error: "At least one harness must stay enabled." })
+      const saved = await store.withDirectoryLock(async tx => {
+        const current = await readHarnessSettings(tx)
+        const global = scope ? current.global : disabled
+        const roleRules = scope ? current.roleRules.filter(rule => !sameHarnessRole(rule, scope)) : current.roleRules
+        if (scope && disabled.size) roleRules.push({ ...scope, disabledHarnessIds: [...disabled] })
+        if (global.size >= DEFAULT_HARNESSES.length || roleRules.some(rule =>
+          new Set([...global, ...rule.disabledHarnessIds]).size >= DEFAULT_HARNESSES.length
+        )) return null
+        await tx.putSetting(DISABLED_HARNESSES_KEY, global.size || roleRules.length
+          ? { disabledHarnessIds: [...global], ...(roleRules.length && { roleRules }) }
+          : null)
+        return harnessesView(global, scope ? disabled : undefined)
+      })
+      if (!saved) {
+        return reply.code(400).send({ error: "At least one harness must stay enabled. Check the global and team role settings." })
       }
-      await store.putSetting(DISABLED_HARNESSES_KEY, disabled.size ? { disabledHarnessIds: [...disabled] } : null)
-      return harnessesView(disabled)
+      return saved
     })
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))
 
     routes.get("/api/admin/teams", async () => {
-      const [users, aliases] = await Promise.all([accounts.listUsers(), readTeamAliases(store)])
+      const [users, aliases, { roleRules }] = await Promise.all([
+        accounts.listUsers(), readTeamAliases(store), readHarnessSettings(store),
+      ])
       const counts = new Map<string, number>()
       for (const user of users) if (user.teamId) counts.set(user.teamId, (counts.get(user.teamId) ?? 0) + 1)
-      const ids = [...new Set([...counts.keys(), ...aliases.keys()])].sort()
+      const ids = [...new Set([...counts.keys(), ...aliases.keys(), ...roleRules.map(rule => rule.teamId)])].sort()
       return { teams: ids.map(id => ({ id, alias: aliases.get(id) ?? null, memberCount: counts.get(id) ?? 0 })) }
     })
 

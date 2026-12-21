@@ -4,16 +4,19 @@
   position: relative; display: grid; place-items: center; width: 28px; height: 28px;
   border-radius: var(--ui-radius); color: var(--ui-muted);
 }
-.session-toggles button:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+.session-toggles button:disabled { opacity: .5; }
+.session-toggles button:hover:enabled { background: var(--ui-hover); color: var(--ui-foreground); }
 .session-toggles button[aria-pressed="true"] { background: var(--ui-selection); color: var(--ui-foreground); }
-.toggle-dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--ui-danger); box-shadow: 0 0 0 2px var(--ui-canvas); }
-.toggle-dot[data-tone="warning"] { background: var(--ui-warning); }
+.session-toggles button:has(.toggle-recording) { display: flex; width: auto; gap: 4px; padding-inline: 6px; }
+.toggle-recording { color: var(--ui-danger); font-size: 11px; font-weight: 600; }
+.toggle-dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--ui-warning); box-shadow: 0 0 0 2px var(--ui-canvas); }
+.session-toggles button:has(.toggle-recording) .toggle-dot { left: 17px; right: auto; top: calc(50% - 10px); }
 
 /* Floating card at the top right of the session canvas. */
 .workspace.details-open { position: relative; }
 .session-details {
   position: absolute; z-index: 20; top: 12px; right: 12px; width: var(--ui-details-width);
-  max-height: calc(100% - 24px); overflow: auto; scrollbar-width: thin;
+  max-width: calc(100% - 24px); max-height: calc(100% - 24px); overflow: auto; scrollbar-width: thin;
   border-radius: 14px; background: color-mix(in srgb, var(--ui-background) 92%, transparent);
   border: 1px solid var(--ui-border); backdrop-filter: blur(12px);
   font-size: 13px;
@@ -23,7 +26,6 @@ html[data-theme="light"] .session-details { box-shadow: var(--ui-shadow); border
 .session-details section:not(:empty) ~ section:not(:empty) { border-top: 1px solid var(--ui-border); }
 /* Git status can resolve to nothing (no repository); drop the section and its hairline. */
 .session-details section:empty { display: none; }
-.session-details:not(:has(> section:not(:empty))) { display: none; }
 .session-details h3 {
   display: flex; align-items: center; min-height: 28px; padding: 0 10px;
   font-size: 11px; font-weight: 500; letter-spacing: .01em; color: var(--ui-muted);
@@ -58,13 +60,17 @@ html[data-theme="light"] .session-details { box-shadow: var(--ui-shadow); border
 .details-harness[data-status="idle"]::after { background: var(--ui-success); }
 .details-harness[data-status="failed"]::after { background: var(--ui-danger); }
 
-/* Keep the chat lane clear of the card when there is room; otherwise it floats over the transcript. */
-@media (min-width: 1180px) {
+/* Leave at least 580px for chat beside the 280px card and its 12px inset. */
+@container conversation (width >= 872px) {
   .workspace.details-open .chat { padding-right: calc(var(--ui-details-width) + 12px); }
 }
-@media (max-width: 1179px) {
+@container conversation (width < 872px) {
   .session-details { box-shadow: var(--ui-shadow); }
 }
 @media (max-width: 720px) {
   .session-details { left: 12px; right: 12px; width: auto; }
+}
+@media (pointer: coarse), (max-width: 720px) {
+  .session-toggles button { min-width: var(--ui-control-height); min-height: var(--ui-control-height); }
+  .details-row { min-height: var(--ui-control-height); }
 }
