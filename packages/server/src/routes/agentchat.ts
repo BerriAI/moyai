@@ -11,6 +11,14 @@ const link = z.object({
   code: z.string().trim().max(256).regex(/^[^\s.]+\.[0-9a-f]{32}$/i),
   allowTools: z.boolean(),
 }).strict()
+const isJsonObject = (body: string) => {
+  try {
+    const value: unknown = JSON.parse(body)
+    return !!value && typeof value === "object" && !Array.isArray(value)
+  } catch {
+    return false
+  }
+}
 const signIn = z.object({ token: z.string().max(1024).regex(/^[\w-]+$/) }).strict()
 
 /**
@@ -30,10 +38,12 @@ export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig,
 
     // The platform authenticates with its own credentials, so the webhook skips user auth.
     app.register(async hooks => {
+      // Keep the received bytes: a surface may verify a signature over the raw body.
+      hooks.addContentTypeParser("application/json", { parseAs: "string" }, (_request, body, done) => done(null, body))
       hooks.post(`/hooks/${id}/messages`, { bodyLimit: 262_144 }, async (request, reply) => {
         const body = request.body
-        if (!body || typeof body !== "object") return reply.code(400).send({ error: "Expected a JSON body." })
-        const response = await surface.receive({ headers: request.headers, body: JSON.stringify(body) })
+        if (typeof body !== "string" || !isJsonObject(body)) return reply.code(400).send({ error: "Expected a JSON body." })
+        const response = await surface.receive({ headers: request.headers, body })
         return reply.code(response.status).send(response.body ?? {})
       })
     })

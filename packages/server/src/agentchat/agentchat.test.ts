@@ -112,7 +112,8 @@ class EchoSurface extends AgentChatSurface {
   }
 
   async parseRequest(request: RawRequest): Promise<InboundEvent[]> {
-    const body = JSON.parse(request.body.toString()) as { id: string; from: string; text: string }
+    this.lastBody = request.body.toString()
+    const body = JSON.parse(this.lastBody) as { id: string; from: string; text: string }
     const ref: ConversationRef = { surface: this.id, installation: this.installation, conversation: `dm-${body.from}`, direct: true }
     return [{ type: "message", message: {
       id: body.id, ref, sender: { id: body.from }, text: body.text, mentioned: false, intent: "dm", files: [], receivedAt: Date.now(),
@@ -120,6 +121,12 @@ class EchoSurface extends AgentChatSurface {
   }
 
   reject = 0
+  lastBody: string | undefined
+  // Off by default so tests can see a single rejection; one test turns it on.
+  retryDelaysMs: readonly number[] = []
+
+  remember(ref: ConversationRef, data: object) { return this.rememberConversation(ref, data) }
+  recall(ref: ConversationRef) { return this.recallConversation(ref) }
 
   async sendReply(ref: ConversationRef, reply: AgentChatReply) {
     if (this.reject > 0 && this.reject--) throw new Error("rejected")
@@ -145,7 +152,16 @@ test("a surface that fills in the hooks gets the shared webhook, linking and rep
 
   assert.equal((await post("Bearer nope", "link", "1")).statusCode, 401)
   assert.equal(echo.sent.length, 0)
-  assert.equal((await post("Bearer echo", "link", "2")).statusCode, 200)
+  // The surface gets the bytes the platform sent, so it can check a signature over them.
+  const raw = '{"id":"2",  "from":"u1","text":"link","n":12345678901234567890}'
+  const accepted = await app.inject({
+    method: "POST", url: "/hooks/echo/messages", headers: { authorization: "Bearer echo", "content-type": "application/json" }, payload: raw,
+  })
+  assert.equal(accepted.statusCode, 200)
+  assert.equal(echo.lastBody, raw)
+  assert.equal((await app.inject({
+    method: "POST", url: "/hooks/echo/messages", headers: { authorization: "Bearer echo", "content-type": "application/json" }, payload: "[1]",
+  })).statusCode, 400)
   for (let i = 0; i < 100 && !echo.sent.length; i++) await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(echo.sent.length, 1)
   assert.equal(echo.sent[0].ref.conversation, "dm-u1")
@@ -234,4 +250,34 @@ test("the shared loop posts the opening, answers to steered directions and the f
   await notify("completed")
   assert.deepEqual(texts(), ["On it.", "Checked X too.", "Done: here is the answer.", "Y is fine."])
   await echo.close()
+})
+
+test("the shared loop retries a rejected final answer within its claim", async () => {
+  const store = new MemoryStore()
+  const echo = new EchoSurface(store)
+  echo.retryDelaysMs = [0, 0]
+  const ref: ConversationRef = { surface: echo.id, installation: "echo-bot", conversation: "c1", direct: true }
+  const notify = (notice: string) =>
+    (echo as unknown as { notifyTurn(...args: unknown[]): Promise<void> }).notifyTurn(ref, "run-x", notice)
+  // A terminal notice gets no later notice, so it must retry by itself.
+  echo.reject = 2
+  await notify("failed")
+  assert.equal(echo.sent.length, 1)
+  // It gives up after the configured retries.
+  echo.reject = 3
+  await assert.rejects(notify("interrupted"), /rejected/)
+  await echo.close()
+})
+
+test("conversation data is read from the store, so another replica's update is seen", async () => {
+  const store = new MemoryStore()
+  const one = new EchoSurface(store)
+  const two = new EchoSurface(store)
+  const ref: ConversationRef = { surface: one.id, installation: "echo-bot", conversation: "c1", direct: true }
+  await one.remember(ref, { serviceUrl: "https://a" })
+  assert.deepEqual(await one.recall(ref), { serviceUrl: "https://a" })
+  await two.remember(ref, { serviceUrl: "https://b" })
+  assert.deepEqual(await one.recall(ref), { serviceUrl: "https://b" })
+  await one.close()
+  await two.close()
 })
