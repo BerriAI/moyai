@@ -503,21 +503,21 @@ export function registerOrchestration(
 
     registerTool("set_session_title", {
       title: "Set session title",
-      description: "Set this session's sidebar title to a short summary of the work (2 to 6 words). Call it once, after reading any linked issue or PR. Keeps a title the user chose.",
+      description: "Set this session's sidebar title to a short summary of the work (2 to 6 words). Works once, after reading any linked issue or PR, and never replaces a title the user chose.",
       inputSchema: {
         title: z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f]+$/).describe("Short title, for example \"Fix Slack session titles\"."),
       },
     }, async ({ title }) => {
       const current = await store.getSession(caller.id)
       if (!current) return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
-      if (current.titleEdited) return textResult({ updated: false, title: current.title, reason: "The user named this session." })
+      if (current.titleEdited) return textResult({ updated: false, title: current.title, reason: "This session already has a chosen title." })
       // A task or child keeps the title it was created with: create_session retries match on it,
       // and a bot chat takes the bot's name back each time it reopens.
       if (current.parentSessionId || current.taskKey || current.isBotChat) return textResult({ updated: false, title: current.title, reason: "This session's title is set by whoever started it." })
-      // Store it already cleaned so the sidebar shows exactly this text.
       const clean = readableTitle(title, 80)
       if (!clean) return textResult({ error: "Title has no readable text." }, true)
-      await store.updateSession(caller.id, { title: clean })
+      // A chosen title is shown as stored and is set once; a later rename by the user still wins.
+      await store.updateSession(caller.id, { title: clean, titleEdited: true })
       return textResult({ updated: true, title: clean })
     })
 

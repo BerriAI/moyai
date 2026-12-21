@@ -419,6 +419,9 @@ describe("control plane orchestration MCP", () => {
     const named = parseJson((await call("run-title", undefined, "set_session_title", { title: " Fix `SSO` login " })).result)
     assert.deepEqual(named, { updated: true, title: "Fix SSO login" })
     assert.equal((await store.getSession(session.id))!.title, "Fix SSO login")
+    // It names the session once.
+    assert.equal(parseJson((await call("run-title", undefined, "set_session_title", { title: "Second try" })).result).updated, false)
+    assert.equal((await store.getSession(session.id))!.title, "Fix SSO login")
     assert.equal((await call("run-title", undefined, "set_session_title", { title: "bad\ntitle" })).result?.isError, true)
 
     await store.updateSession(session.id, { title: "My name", titleEdited: true })
