@@ -875,3 +875,14 @@ test("hiding details preserves the repository, PR draft and newly opened PR", as
   assert.equal(container.querySelector(".details-repo")?.textContent, "example/second")
   assert.equal(container.querySelector(".session-details a")?.getAttribute("href"), url)
 })
+
+test("Profiles settings label the runtime as a harness", async t => {
+  const { renderProfiles, container } = await sessionView(t)
+  await renderProfiles()
+  assert.match(container.textContent!, /Save a harness and model together/)
+  assert.match(container.textContent!, /reuse your favorite harness and model/)
+  await renderProfiles({ profiles: { fast: { harnessId: "codex", modelId: "provider/model" } } })
+  assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
+  await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
+  assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
+})
