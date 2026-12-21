@@ -597,26 +597,23 @@ export class SlackSessionCommands {
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
   }
   private async modelEfforts(session: Session, sender: SenderProfile) {
-    try {
-      const efforts = await this.listEfforts?.(session.modelId, sender.account.userId, sender.account.revision)
-      return efforts?.length ? efforts : undefined
-    } catch {
-      return undefined
-    }
+    const efforts = await this.listEfforts?.(session.modelId, sender.account.userId, sender.account.revision)
+      .catch(() => undefined)
+    if (!efforts) return "I couldn’t confirm which effort levels this model supports. Try `!effort` again later."
+    if (!efforts.length) return "This model doesn’t declare effort levels, so there’s nothing to pick."
+    return efforts
   }
 
-  private effortStatus(session: Session) {
-    return session.reasoningEffort
+  private effortStatus(session: Session, efforts: ReasoningEffort[]) {
+    return session.reasoningEffort && efforts.includes(session.reasoningEffort)
       ? `This session runs \`${session.modelId}\` at *${effortLabel(session.reasoningEffort)}* reasoning effort.`
       : `This session runs \`${session.modelId}\` at the model’s default reasoning effort.`
   }
 
   private async effortPicker(threadTs: string, sender: SenderProfile, session: Session): Promise<string | WorkspaceReply> {
     const efforts = await this.modelEfforts(session, sender)
-    if (!efforts?.length) {
-      return `${this.effortStatus(session)} This model doesn’t declare effort levels, so there’s nothing to pick.`
-    }
-    return effortPickerReply(this.effortStatus(session), threadTs, session.reasoningEffort ?? null, efforts)
+    if (typeof efforts === "string") return efforts
+    return effortPickerReply(this.effortStatus(session, efforts), threadTs, session.reasoningEffort ?? null, efforts)
   }
 
   /** Sets or clears this session's reasoning effort; `default` returns to the model's own default. */
@@ -629,9 +626,9 @@ export class SlackSessionCommands {
     }
     const parsed = ReasoningEffortSchema.safeParse(raw)
     const efforts = await this.modelEfforts(session, sender)
-    const offered = (efforts?.length ? efforts : ReasoningEffortSchema.options).map(level => `\`${level}\``).join(", ")
+    if (typeof efforts === "string") return efforts
+    const offered = efforts.map(level => `\`${level}\``).join(", ")
     if (!parsed.success) return `I don’t know the effort \`${raw}\`. Use ${offered}, or \`default\`.`
-    if (!efforts) return "I couldn’t confirm which effort levels this model supports. Try `!effort` to check."
     if (!efforts.includes(parsed.data)) {
       return `\`${session.modelId}\` takes ${offered}. Pick one of those, or \`default\`.`
     }

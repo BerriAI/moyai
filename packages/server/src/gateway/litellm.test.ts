@@ -164,7 +164,8 @@ describe("gateway model metadata", () => {
     assert.equal((await gateway.directModelMetadata("declared", "max"))?.policy?.reasoningEffortPinned, undefined)
     assert.equal((await gateway.modelPolicy("split", undefined, undefined, "low"))?.reasoningEffortPinned, undefined)
     assert.equal((await gateway.modelPolicy("declared"))?.reasoningEffort, undefined)
-    assert.equal(await gateway.supportedEfforts("plain"), undefined)
+    assert.deepEqual(await gateway.supportedEfforts("plain"), [])
+    assert.equal(await gateway.supportedEfforts("unknown"), undefined)
     // Only levels every deployment of a group accepts can be offered.
     assert.deepEqual(await gateway.supportedEfforts("split"), ["medium"])
   })

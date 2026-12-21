@@ -341,11 +341,12 @@ export class LiteLLMGateway {
     return policyFor((await this.modelMetadata(userId, revision))?.get(modelId), effort)
   }
 
-  /** Effort levels a model accepts, for pickers. Undefined when unknown or unsupported. */
+  /** An empty list means a known model has no levels. Undefined means no metadata. */
   async supportedEfforts(modelId: string, userId?: string | null, revision?: string): Promise<ReasoningEffort[] | undefined> {
     const account = this.login && userId ? await this.login.account(userId, revision) : undefined
     const model = (await this.modelMetadata(userId, account?.revision ?? revision))?.get(modelId)
-    return model?.chat === false ? undefined : model?.supportedEfforts
+    if (!model) return undefined
+    return model.chat === false ? [] : model.supportedEfforts ?? []
   }
 
   async directModelMetadata(modelId: string, effort?: ReasoningEffort | null) {
