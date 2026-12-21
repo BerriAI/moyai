@@ -14,6 +14,7 @@ const slackTs = /^\d+\.\d+$/
 const selectOptionLimit = 100
 const selectValueMax = 150
 const selectTextMax = 75
+const messageBlockLimit = 50
 
 export function profileLine(name: string, profile: SessionProfile, harnessName: (id: string) => string) {
   return `${harnessName(profile.harnessId)} · \`${profile.modelId}\`` +
@@ -151,12 +152,16 @@ export function profileListReply(
 ): WorkspaceReply {
   const names = Object.keys(profiles).sort((a, b) => a.localeCompare(b, "en"))
   const summary = `Now running ${profileLine("", current, harnessName)}.`
+  const useSearch = names.length > messageBlockLimit - 4 // Status, picker actions, hint, and optional session-start notice.
+  const lines = useSearch ? [] : names.map(name => profileLine(name, profiles[name], harnessName))
   const hint = names.length
-    ? "Choose a profile, then tap Save to apply both settings on the next turn."
+    ? useSearch
+      ? `Search your ${names.length} profiles, then tap Save to apply both settings on the next turn.`
+      : "Choose a profile, then tap Save to apply both settings on the next turn."
     : "Save the current setup with `!profile save <name>`, then bring it back from this list."
   const text = [
     summary,
-    ...names.map(name => `• ${profileLine(name, profiles[name], harnessName)}`),
+    ...lines.map(line => `• ${line}`),
     hint,
   ].join("\n")
   if (!names.length) {
@@ -169,13 +174,14 @@ export function profileListReply(
     profiles[name].harnessId === current.harnessId && profiles[name].modelId === current.modelId)
   const blocks = [
     nowRunning(current, harnessName),
-    ...names.map((name): ContextBlock => ({
+    ...lines.map((line): ContextBlock => ({
       type: "context",
       elements: [
-        { type: "mrkdwn", text: profileLine(name, profiles[name], harnessName) },
+        { type: "mrkdwn", text: line },
       ],
     })),
-    ...picker(profileActionBlock, threadTs, active ? option(active) : undefined, hint, { options: names.map(name => option(name)) }),
+    ...picker(profileActionBlock, threadTs, active ? option(active) : undefined, hint,
+      useSearch ? undefined : { options: names.map(name => option(name)) }),
   ]
   return { text, blocks }
 }
