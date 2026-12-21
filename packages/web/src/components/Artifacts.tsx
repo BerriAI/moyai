@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowUpRight, Check, ChevronLeft, ChevronRight, FileText, Li
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Markdown } from "./Markdown"
+import { hasStaticMarkup } from "./artifactPreview"
 import "./artifacts.css"
 
 type Item = { artifact_id: string; title: string; updated_at: string | null; visibility: string; can_edit: boolean }
@@ -25,7 +26,62 @@ export function ArtifactLibrary({ id, query, open, search }: {
     </div></div>
 }
 
+function HtmlCover({ page, width }: { page: Page; width: number }) {
+  const showable = React.useMemo(() => hasStaticMarkup(document, page.source.content), [page])
+  if (!showable) return <div className="artifact-cover-title">{page.title}</div>
+  return <iframe title={page.title} sandbox="" referrerPolicy="no-referrer" tabIndex={-1}
+    srcDoc={policy + page.source.content} style={{ transform: `scale(${width / 960})` }} />
+}
+
+type CoverProps = { item: Item; cache: Map<string, Page> }
+
+function ArtifactCover({ item, cache }: CoverProps) {
+  const cover = React.useRef<HTMLDivElement>(null)
+  const [visible, setVisible] = React.useState(false)
+  const [width, setWidth] = React.useState(0)
+  React.useEffect(() => {
+    const element = cover.current
+    if (!element) return
+    const size = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
+    const viewport = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting))
+    size.observe(element)
+    viewport.observe(element)
+    return () => { size.disconnect(); viewport.disconnect() }
+  }, [])
+  return <div className="artifact-cover" ref={cover} aria-hidden="true" inert>
+    {visible && <VisiblePreview key={item.updated_at} item={item} cache={cache} width={width} />}
+  </div>
+}
+
+// Visible cards own their pages. Only offscreen pages count toward the cache limit.
+function VisiblePreview({ item, cache, width }: CoverProps & { width: number }) {
+  const key = item.artifact_id + "@" + item.updated_at
+  const [page, setPage] = React.useState<Page | null | undefined>(() => cache.get(key))
+  React.useEffect(() => {
+    if (page === null) return
+    if (page) {
+      cache.delete(key)
+      return () => {
+        cache.set(key, page)
+        if (cache.size > 24) cache.delete(cache.keys().next().value!)
+      }
+    }
+    const ctl = new AbortController()
+    api.artifact<Page>("/" + encodeURIComponent(item.artifact_id), { signal: ctl.signal }).then(result => {
+      if (!ctl.signal.aborted) setPage(result)
+    }, () => { if (!ctl.signal.aborted) setPage(null) })
+    return () => ctl.abort()
+  }, [cache, key, item.artifact_id, page])
+  if (page === null) return <div className="artifact-cover-placeholder"><FileText size={24} /></div>
+  if (!page) return null
+  if (page.source.format === "html") return <HtmlCover page={page} width={width} />
+  return <div className="artifact-cover-paper"><article className="artifact-cover-sheet">
+    <Markdown text={page.source.content.slice(0, 2400)} urlTransform={artifactUrl} />
+  </article></div>
+}
+
 function LibraryResults({ query, open }: { query: string; open: (id: string) => void }) {
+  const [cache] = React.useState(() => new Map<string, Page>())
   const [rows, setRows] = React.useState<Item[]>([])
   const [next, setNext] = React.useState<number | null>(null)
   const [offset, setOffset] = React.useState(0)
@@ -48,11 +104,14 @@ function LibraryResults({ query, open }: { query: string; open: (id: string) => 
     return () => { clearTimeout(timer); ctl.abort() }
   }, [query, offset, attempt])
   return <section aria-label="Saved artifacts">
-    {rows.map(item => <button key={item.artifact_id} className="management-row integration-link" onClick={() => open(item.artifact_id)}>
-      <FileText size={18} /><span className="management-row-copy"><strong>{item.title}</strong>
-        <small>{item.visibility} {item.updated_at && " · " + new Date(item.updated_at).toLocaleDateString()}</small>
-      </span><ChevronRight size={16} />
-    </button>)}
+    <div className="artifact-grid">
+      {rows.map(item => <button key={item.artifact_id} className="artifact-card" onClick={() => open(item.artifact_id)}>
+        <ArtifactCover item={item} cache={cache} />
+        <span className="artifact-card-caption"><strong>{item.title}</strong>
+          <small>{item.visibility}{item.updated_at && " · " + new Date(item.updated_at).toLocaleDateString()}</small>
+        </span>
+      </button>)}
+    </div>
     {loading ? <p role="status">Loading artifacts…</p> : error ? <ErrorNotice>{error} <Button variant="ghost" onClick={retry}>Retry</Button></ErrorNotice> :
       next !== null ? <Button variant="outline" onClick={() => setOffset(next)}>Load more</Button> :
       !rows.length && <p className="management-muted">{query ? "No matching artifacts." : "Pages you publish or have access to will appear here."}</p>}
