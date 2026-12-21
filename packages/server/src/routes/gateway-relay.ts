@@ -38,6 +38,14 @@ interface RunAccess extends LoginRef {
   expires: number
 }
 
+// Harnesses re-run tools/list discovery on every MCP handshake. A short
+// freshness window serves the already filtered envelope again without another
+// gateway round-trip. Only stateless, cursor-free discovery results are
+// stored — never tool executions, auth failures, or MCP session envelopes —
+// and every request is fully authorized before the cache is consulted.
+const MCP_TOOL_LIST_FRESH_MS = 30_000
+const MCP_TOOL_LIST_CACHE_LIMIT = 256
+
 const imagesPath = "/v1/images/generations"
 const managementPath = "/v1/management"
 const skillsPath = "/v1/skills"
@@ -148,6 +156,19 @@ function registerArtifactUploadRelay(app: FastifyInstance, gateway: LiteLLMGatew
 // Rebuild gateway authentication and attribution for the live run. Neither
 // model adapters nor MCP clients choose the upstream URL or identity.
 export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, store: Store, gateway: LiteLLMGateway) {
+  const toolLists = new Map<string, { until: number; message: { result: unknown } }>()
+  const readToolList = (key: string) => {
+    const entry = toolLists.get(key)
+    if (entry && entry.until > Date.now()) return entry.message
+    if (entry) toolLists.delete(key)
+    return undefined
+  }
+  const storeToolList = (key: string, message: { result: unknown }) => {
+    if (toolLists.size >= MCP_TOOL_LIST_CACHE_LIMIT && !toolLists.has(key)) {
+      toolLists.delete(toolLists.keys().next().value!)
+    }
+    toolLists.set(key, { until: Date.now() + MCP_TOOL_LIST_FRESH_MS, message })
+  }
   // LiteLLM authenticates the multipart upload by its reserved upload ID, not the MCP user's login.
   registerArtifactUploadRelay(app, gateway)
   // Stream replies on the originating POST. A standalone notification stream
@@ -545,6 +566,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
           })
           let response: Response
+          let toolListKey: string | undefined
           if (mcp) {
             if (!closing) {
               abort.signal.throwIfAborted()
@@ -553,18 +575,34 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             // A connector continuation has only the newly authorized server, with the owner's grant.
             if (servers) headers.set("x-mcp-servers", servers)
             else if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
+            const revision = access.runRevision
+              ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
+            if (revision === null) throw new SignInRequired()
+            // Only stateless, cursor-free discovery is cacheable: a request
+            // bound to an MCP session or paging a cursor always goes upstream.
+            // The key carries the credential revision, the effective server
+            // scope, the bot's tool selection and the protocol version, so a
+            // rotation or scope change never serves a stale catalog.
+            toolListKey = !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
+              mcpSession === undefined && rpc.params?.cursor === undefined
+              ? JSON.stringify([access.userId, revision, headers.get("x-mcp-servers"), manual ?? null,
+                request.headers["mcp-protocol-version"] ?? null, Boolean(access.perUser), access.connectorId ?? null])
+              : undefined
+            const fresh = toolListKey ? readToolList(toolListKey) : undefined
+            if (fresh) {
+              relaySpan.setAttribute("http.response.status_code", 200)
+              relaySpan.setStatus({ code: SpanStatusCode.OK })
+              endSpan()
+              return reply.header("cache-control", "no-store").send({ ...fresh, id: rpc!.id })
+            }
             const sendMcp = access.perUser ? login.connectorRequest.bind(login)
               : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
-            response = await context.with(relayCtx, async () => {
-              const revision = access.runRevision
-                ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
-              if (revision === null) throw new SignInRequired()
-              return sendMcp(access.userId, path, {
+            response = await context.with(relayCtx, async () =>
+              sendMcp(access.userId, path, {
                 method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
                 // Give MCP DELETE a bounded chance to finish even after disconnect.
                 signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-              }, revision)
-            })
+              }, revision))
           } else if (access.service) {
             response = await sendModel(access.revision, async () => {})
           } else {
@@ -623,6 +661,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           if (rpc?.method === "tools/list" && (manual || rpc.id !== undefined)) {
             const message = await selectedToolList(response, manual, rpc.id)
+            if (toolListKey && !("error" in message) &&
+              (message.result as { nextCursor?: unknown }).nextCursor === undefined) {
+              storeToolList(toolListKey, message)
+            }
             endSpan()
             return reply.send(message)
           }

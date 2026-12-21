@@ -70,6 +70,8 @@ const RepositoryPageSchema = z.object({
 const maxRepositoryPages = 10_000
 const repositoryPageConcurrency = 8
 const installationTokenCacheLimit = 128
+/** A page this fresh is served without a conditional GET; after that the stored ETag revalidates it. */
+const REPOSITORY_PAGE_FRESH_MS = 60_000
 const runnerGitHubAuthorizationMaxAgeMs = 5_000
 
 function lastRepositoryPage(link: string | null, path: string): number | undefined {
@@ -224,6 +226,7 @@ export class GitHubAccess {
   private readonly installationTokens = new Map<string, { token: string; expires: number }>()
   private readonly repositoryPages = new Map<string, {
     etag: string
+    fetchedAt: number
     repositories: z.infer<typeof RepositoryPageSchema>["repositories"]
     link: string | null
   }>()
@@ -1279,11 +1282,17 @@ export class GitHubAccess {
     return withSpan("moyai.github.repositories.page", { "moyai.github.page": page }, async span => {
       const cacheKey = `${token}\0${path}\0${page}`
       const cached = this.repositoryPages.get(cacheKey)
+      if (cached && this.now() - cached.fetchedAt < REPOSITORY_PAGE_FRESH_MS) {
+        span.setAttribute("moyai.github.cache_hit", true)
+        span.setAttribute("moyai.github.repository_count", cached.repositories.length)
+        return { repositories: cached.repositories, link: cached.link }
+      }
       const response = await this.request(
         `${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict,
         cached ? { "if-none-match": cached.etag } : undefined,
       )
       if (response.status === 304 && cached) {
+        cached.fetchedAt = this.now()
         span.setAttribute("moyai.github.cache_hit", true)
         span.setAttribute("moyai.github.repository_count", cached.repositories.length)
         return { repositories: cached.repositories, link: cached.link }
@@ -1303,7 +1312,7 @@ export class GitHubAccess {
         if (this.repositoryPages.size >= 256 && !this.repositoryPages.has(cacheKey)) {
           this.repositoryPages.delete(this.repositoryPages.keys().next().value!)
         }
-        this.repositoryPages.set(cacheKey, { etag, repositories: parsed.data.repositories, link })
+        this.repositoryPages.set(cacheKey, { etag, fetchedAt: this.now(), repositories: parsed.data.repositories, link })
       }
       span.setAttribute("moyai.github.repository_count", parsed.data.repositories.length)
       return { repositories: parsed.data.repositories, link }
