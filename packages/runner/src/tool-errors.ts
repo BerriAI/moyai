@@ -1,4 +1,4 @@
-import { githubActionFailures, imageFailureReasons, slackToolErrorClasses, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { githubActionFailures, imageFailureReasons, slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
@@ -37,7 +37,7 @@ for (const [action, reasons] of Object.entries(githubActionFailures)) {
 }
 
 const slackClasses = new Set<string>(slackToolErrorClasses)
-for (const name of ["read_thread", "search_messages", "send_message", "list_channels", "find_user", "read_channel_history", "request_connector_auth"]) {
+for (const name of Object.values(slackToolNames)) {
   toolClasses.set("mcp__slack__" + name, slackClasses)
   toolClasses.set("slack: " + name, slackClasses)
 }

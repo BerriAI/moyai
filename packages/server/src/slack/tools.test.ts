@@ -2079,7 +2079,9 @@ test("start_thread posts a root message and starts a session the requester owns"
   controls.question = "Start a thread in <#C5> about the rollout"
   await start()
   // Only a channel tagged or named in the request qualifies.
-  assert.ok((await call(1, "start_thread", { channel: "C6", text: "Rollout kickoff" })).isError)
+  const denied = await call(1, "start_thread", { channel: "C6", text: "Rollout kickoff" })
+  assert.ok(denied.isError)
+  assert.match(denied.content[0].text, /^Moyai tool error: slack\.access_denied\n/)
   const result = await call(2, "start_thread", { channel: "C5", text: "Rollout kickoff" })
   assert.equal(result.isError, undefined)
   const receipt = JSON.parse(result.content[0].text) as { channel: string; ts: string }
