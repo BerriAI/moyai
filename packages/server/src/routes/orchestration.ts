@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { AUTOMATION_MAX_STEPS, GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
+import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -12,7 +12,7 @@ import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import type { AutomationService } from "../runtime/automation-service.js"
+import { automationStepsInput as automationSteps, type AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
 
 const MAX_LIST_LIMIT = 50
@@ -201,13 +201,6 @@ export function registerOrchestration(
     }
 
     if (automations && turn && !restricted) {
-      const automationSteps = z.array(z.object({
-        title: z.string().trim().min(1).max(120).describe("Short step name, e.g. 'Implement fix' or 'Owner approves'."),
-        kind: z.enum(["agent", "review", "approval", "action"])
-          .describe("agent: the run's agent does the work. review: a separate child session tests or reviews it. approval: wait for the owner. action: an outward step such as opening a PR or posting to Slack."),
-        detail: z.string().trim().min(1).max(500).optional(),
-      })).max(AUTOMATION_MAX_STEPS).describe(
-        "Ordered workflow steps derived from what the user asked for. Pass them whenever the request has more than one stage or a human gate, for example implement, test in a separate agent, owner approval, open the PR. Pass an empty list to remove them. Users see them as a workflow graph with each run's progress, and each run tracks them with goal_create.")
       registerTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone) or webhook/Slack automation that spawns a fresh session on each run.",

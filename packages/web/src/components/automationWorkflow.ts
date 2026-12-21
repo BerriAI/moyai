@@ -28,6 +28,7 @@ export function workflowNodeStates(
 
 export function workflowSummary(states: WorkflowNodeState[], progress?: AutomationRunProgress): string | null {
   if (!progress) return null
+  if (progress.steps.length && progress.steps.length !== states.length) return "The latest run started before this workflow changed"
   const done = states.filter((state) => state === "done").length
   if (progress.goalState === "done") return "Last run completed every step"
   if (states.includes("waiting")) return "Waiting for your approval"
@@ -56,26 +57,26 @@ export interface WorkflowGraphEdge {
   label?: string
   labelX?: number
   labelY?: number
+  anchor?: "start" | "middle"
   tone: "idle" | "done" | "active" | "loop"
 }
 
-export const GRAPH = { pad: 8, gap: 44, task: { w: 160, h: 68 }, gate: 52, event: 30, loopDrop: 54 }
+// Top-to-bottom so the graph fits beside the editor. Gate titles sit left of
+// their diamond; the "changes requested" loop runs up the right-hand side.
+export const GRAPH = { pad: 14, gap: 34, cx: 190, task: { w: 236, h: 66 }, gate: 54, event: 30, loopX: 334, width: 460 }
 
 export function workflowGraph(
   auto: Pick<Automation, "steps" | "lastRunStatus">,
   states: WorkflowNodeState[],
   progress?: AutomationRunProgress,
 ): { nodes: WorkflowGraphNode[]; edges: WorkflowGraphEdge[]; width: number; height: number } {
-  const { pad, gap, task, gate, event, loopDrop } = GRAPH
-  // A gate's title sits above its diamond, so leave room for it.
-  const mid = auto.steps.some((step) => step.kind === "approval") ? 82 : task.h / 2 + 2
+  const { pad, gap, cx, task, gate, event, loopX, width } = GRAPH
   const started = Boolean(progress) || auto.lastRunStatus === "running" || states.some((state) => state !== "idle")
   const nodes: WorkflowGraphNode[] = []
-  let x = pad
+  let y = pad
   const place = (node: Omit<WorkflowGraphNode, "x" | "y">) => {
-    nodes.push({ ...node, x, y: mid - node.h / 2 })
-    // The "Approved" label rides the edge out of a gate.
-    x += node.w + (node.shape === "gateway" ? gap + 28 : gap)
+    nodes.push({ ...node, x: cx - node.w / 2, y })
+    y += node.h + gap
   }
   place({ key: "start", shape: "start", w: event, h: event, state: started ? "done" : "idle" })
   auto.steps.forEach((step, index) => {
@@ -84,38 +85,50 @@ export function workflowGraph(
     place({ key: `step-${index}`, shape, step: index, ...size, state: states[index] ?? "idle" })
   })
   place({ key: "end", shape: "end", w: event, h: event, state: progress?.goalState === "done" ? "done" : "idle" })
-  const width = x - gap + pad
+  const height = y - gap + pad
 
   const reached = (node: WorkflowGraphNode) => node.state !== "idle"
   const edges: WorkflowGraphEdge[] = []
   for (let i = 1; i < nodes.length; i++) {
     const from = nodes[i - 1]
     const to = nodes[i]
-    const x1 = from.x + from.w
-    const x2 = to.x - 2
+    const y1 = from.y + from.h
+    const y2 = to.y - 2
     const tone = to.state === "current" || to.state === "waiting" ? "active" : reached(to) ? "done" : "idle"
     edges.push({
       key: `${from.key}-${to.key}`,
-      path: `M ${x1} ${mid} L ${x2} ${mid}`,
+      path: `M ${cx} ${y1} L ${cx} ${y2}`,
       tone,
-      ...(from.shape === "gateway" ? { label: "Approved", labelX: (x1 + x2) / 2, labelY: mid - 10 } : {}),
+      ...(from.shape === "gateway" ? { label: "Approved", labelX: cx + 10, labelY: (y1 + y2) / 2 + 4, anchor: "start" as const } : {}),
     })
     if (to.shape === "gateway" && from.shape === "task") {
       // Rejection returns to the work the gate reviews.
-      const gx = to.x + to.w / 2
-      const fx = from.x + from.w / 2
-      const top = mid + to.h / 2
-      const bottom = mid + loopDrop
+      const gy = to.y + to.h / 2
+      const fy = from.y + from.h / 2
+      const gx = cx + to.w / 2
+      const fx = from.x + from.w + 2
       edges.push({
         key: `${to.key}-loop`,
-        path: `M ${gx} ${top} L ${gx} ${bottom - 8} Q ${gx} ${bottom} ${gx - 8} ${bottom} L ${fx + 8} ${bottom} Q ${fx} ${bottom} ${fx} ${bottom - 8} L ${fx} ${mid + from.h / 2 + 2}`,
+        path: `M ${gx} ${gy} L ${loopX - 8} ${gy} Q ${loopX} ${gy} ${loopX} ${gy - 8} L ${loopX} ${fy + 8} Q ${loopX} ${fy} ${loopX - 8} ${fy} L ${fx} ${fy}`,
         label: "Changes requested",
-        labelX: (gx + fx) / 2,
-        labelY: bottom + 16,
+        labelX: loopX + 8,
+        labelY: (gy + fy) / 2 + 4,
+        anchor: "start",
         tone: "loop",
       })
     }
   }
-  const hasLoop = edges.some((edge) => edge.tone === "loop")
-  return { nodes, edges, width, height: hasLoop ? mid + loopDrop + 28 : mid + task.h / 2 + 34 }
+  return { nodes, edges, width, height }
+}
+
+// What Moyai receives when someone asks it to change this automation. The
+// session's agent edits it through update_automation, so the graph and the
+// run instructions stay the agent's work, not a form we maintain.
+export function automationEditPrompt(auto: Pick<Automation, "id" | "name">, request: string): string {
+  return `Edit my automation "${auto.name}" (id ${auto.id}).
+
+Requested change:
+${request.trim()}
+
+Read it with list_automations, then apply the change with update_automation. Keep the instructions and the workflow steps in sync: pass the full ordered steps list whenever the flow changes, using a "review" step for work a separate agent checks and an "approval" step for each human gate. Summarize what changed when you are done.`
 }

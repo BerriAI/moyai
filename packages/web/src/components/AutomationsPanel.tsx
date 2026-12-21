@@ -179,7 +179,7 @@ export function AutomationsPanel({
           scheduleLabel={automationScheduleLabel(selected)} timezone={selected.timezone || timezone}
           busy={busy?.id === selected.id ? busy.action : undefined}
           onBack={() => onOpenAutomation(null)} onRun={() => void run(selected)} onToggle={() => void toggle(selected)}
-          onOpenSession={onOpenSession} />
+          onOpenSession={onOpenSession} onRefresh={load} />
           : loading ? <p className="management-muted" role="status">Loading automation…</p>
           : <EmptyState icon={Search} title="Automation not found" description="It may have been deleted, or it belongs to someone else.">
             <Button variant="outline" onClick={() => onOpenAutomation(null)}>Back to automations</Button>
@@ -241,6 +241,9 @@ export function AutomationsPanel({
                 </details>
               </div>
               <div className="management-actions">
+                <Button variant="outline" size="sm" onClick={() => onOpenAutomation(item.id)} aria-label={`Open ${item.name}`}>
+                  <Workflow />Open
+                </Button>
                 {item.lastRunSessionId && <Button variant="ghost" size="sm" onClick={() => onOpenSession(item.lastRunSessionId!)}>
                   <ExternalLink />Last run
                 </Button>}

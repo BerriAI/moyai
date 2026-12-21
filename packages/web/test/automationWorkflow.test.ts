@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { AutomationRunProgress, AutomationStep } from "@moyai/shared"
-import { workflowGraph, workflowNodeStates, workflowSummary } from "../src/components/automationWorkflow"
+import { automationEditPrompt, workflowGraph, workflowNodeStates, workflowSummary } from "../src/components/automationWorkflow"
 
 const steps: AutomationStep[] = [
   { title: "Implement", kind: "agent" },
@@ -37,13 +37,14 @@ test("lays out a BPMN-style graph with a gateway and a changes-requested loop", 
   const states = workflowNodeStates({ steps, lastRunStatus: "running" }, progress({ goalState: "blocked", steps: ["passed", "passed", "pending", "pending"] }))
   const graph = workflowGraph({ steps, lastRunStatus: "running" }, states, progress({ goalState: "blocked" }))
   assert.deepEqual(graph.nodes.map((node) => node.shape), ["start", "task", "task", "gateway", "task", "end"])
-  assert.ok(graph.nodes.every((node, index) => index === 0 || node.x > graph.nodes[index - 1].x + graph.nodes[index - 1].w))
+  assert.ok(graph.nodes.every((node, index) => index === 0 || node.y > graph.nodes[index - 1].y + graph.nodes[index - 1].h))
   const loop = graph.edges.find((edge) => edge.tone === "loop")
   assert.equal(loop?.label, "Changes requested")
   assert.equal(graph.edges.find((edge) => edge.label === "Approved")?.key, "step-2-step-3")
   assert.equal(graph.edges.find((edge) => edge.key === "step-1-step-2")?.tone, "active")
   assert.equal(graph.edges.find((edge) => edge.key === "step-0-step-1")?.tone, "done")
-  assert.ok(graph.width >= graph.nodes.at(-1)!.x + graph.nodes.at(-1)!.w)
+  assert.ok(graph.height >= graph.nodes.at(-1)!.y + graph.nodes.at(-1)!.h)
+  assert.equal(workflowSummary(states, progress({ steps: ["passed", "pending"] })), "The latest run started before this workflow changed")
 })
 
 test("draws no loop without a human gate", () => {
@@ -51,4 +52,11 @@ test("draws no loop without a human gate", () => {
   const graph = workflowGraph({ steps: plain, lastRunStatus: null }, workflowNodeStates({ steps: plain, lastRunStatus: null }))
   assert.equal(graph.edges.some((edge) => edge.tone === "loop"), false)
   assert.ok(graph.edges.every((edge) => edge.tone === "idle"))
+})
+
+test("the edit prompt names the automation and the tool that applies the change", () => {
+  const prompt = automationEditPrompt({ id: "auto-1", name: "Ticket to MR" }, "  add a security review  ")
+  assert.match(prompt, /"Ticket to MR" \(id auto-1\)/)
+  assert.match(prompt, /Requested change:\nadd a security review\n/)
+  assert.match(prompt, /update_automation/)
 })

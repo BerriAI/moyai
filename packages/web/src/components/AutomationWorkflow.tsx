@@ -81,7 +81,7 @@ export function AutomationWorkflow({ automation, progress, triggerLabel, onOpenS
           </defs>
           {graph.edges.map((edge) => <g key={edge.key} className="wf-edge" data-tone={edge.tone}>
             <path d={edge.path} markerEnd={`url(#${id}-arrow-${edge.tone})`} />
-            {edge.label && <text x={edge.labelX} y={edge.labelY} textAnchor="middle">{edge.label}</text>}
+            {edge.label && <text x={edge.labelX} y={edge.labelY} textAnchor={edge.anchor ?? "middle"}>{edge.label}</text>}
           </g>)}
         </svg>
         {graph.nodes.map((node) => <GraphNode key={node.key} node={node} automation={automation} triggerLabel={triggerLabel} />)}

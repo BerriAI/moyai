@@ -57,8 +57,7 @@
 .wf-event { border-radius: 50%; border: 1.5px solid var(--wf-edge-idle); background: var(--wf-surface); }
 .wf-event[data-shape=end] { border-width: 3.5px; }
 .wf-event[data-state=done] { border-color: var(--wf-ink); }
-.wf-event-label { position: absolute; top: calc(100% + 8px); left: 0; width: 70px; font: 500 11px/1.3 var(--ui-font); color: var(--wf-muted); }
-.wf-event[data-shape=end] .wf-event-label { left: auto; right: 0; width: auto; text-align: right; }
+.wf-event-label { position: absolute; top: 50%; left: calc(100% + 10px); translate: 0 -50%; width: 200px; font: 500 12px/1.3 var(--ui-font); color: var(--wf-muted); }
 
 .wf-gateway { display: grid; place-items: center; }
 .wf-diamond { display: grid; place-items: center; width: 70.7%; height: 70.7%; transform: rotate(45deg); border: 1.5px solid var(--wf-edge-idle); border-radius: 4px; background: var(--wf-surface); color: var(--wf-muted); }
@@ -66,7 +65,7 @@
 .wf-gateway[data-state=done] .wf-diamond { border-color: var(--wf-ink); color: var(--wf-ink); }
 .wf-gateway:is([data-state=current], [data-state=waiting]) .wf-diamond { border-color: var(--wf-accent); color: var(--wf-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--wf-accent) 16%, transparent); }
 .wf-gateway[data-state=failed] .wf-diamond { border-color: var(--wf-failed); color: var(--wf-failed); }
-.wf-gateway-label { position: absolute; bottom: calc(100% + 8px); left: 50%; translate: -50% 0; width: 150px; display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center; }
+.wf-gateway-label { position: absolute; top: 50%; right: calc(100% + 14px); translate: 0 -50%; width: 140px; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; text-align: right; }
 
 .wf-caption { display: flex; gap: 12px; align-items: center; margin-top: 8px; font-size: 12.5px; color: var(--wf-muted); }
 .wf-link { background: none; border: 0; padding: 0; color: var(--wf-accent); cursor: pointer; font: inherit; font-weight: 500; }
@@ -87,15 +86,29 @@
 .automation-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .automation-detail-head h2 { font-size: 22px; font-weight: 600; letter-spacing: -.02em; color: var(--ui-foreground); overflow-wrap: break-word; min-width: 0; }
 .automation-detail-head p { margin-top: 4px; font-size: 13.5px; color: var(--ui-muted); }
-.automation-detail .wf-canvas { padding: 28px 16px 16px; }
+.automation-detail .wf-canvas { padding: 12px; }
+.automation-detail-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 340px); gap: 24px; align-items: start; }
+.automation-detail-main { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
 .automation-detail-empty { display: flex; gap: 12px; align-items: flex-start; padding: 18px; border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-secondary); color: var(--ui-muted); }
 .automation-detail-empty strong { display: block; font-size: 14px; font-weight: 600; color: var(--ui-foreground); }
 .automation-detail-empty p { margin-top: 3px; font-size: 13px; }
-.automation-edit { display: flex; flex-direction: column; gap: 8px; }
-.automation-edit label { font-size: 14px; font-weight: 600; color: var(--ui-foreground); }
-.automation-edit textarea { width: 100%; resize: vertical; min-height: 76px; padding: 10px 12px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-canvas); color: var(--ui-foreground); font: 14px/1.45 var(--ui-font); }
+.automation-edit { position: sticky; top: 16px; display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-canvas); }
+.automation-edit h3 { display: flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 600; color: var(--ui-foreground); }
+.automation-edit-hint { font-size: 13px; line-height: 1.45; color: var(--ui-muted); }
+.automation-edit form { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
+.automation-edit textarea { width: 100%; resize: vertical; min-height: 112px; padding: 10px 12px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-canvas); color: var(--ui-foreground); font: 14px/1.45 var(--ui-font); }
 .automation-edit textarea::placeholder { color: var(--ui-muted); }
 .automation-edit textarea:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
-.automation-edit-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12.5px; color: var(--ui-muted); }
+.automation-edit-log { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 10px 12px; border-radius: 8px; background: var(--ui-secondary); }
+.automation-edit-request { font-size: 13px; line-height: 1.45; color: var(--ui-foreground); white-space: pre-wrap; overflow-wrap: anywhere; }
+.automation-edit-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ui-muted); }
+.automation-edit-status[data-phase=updated] { color: var(--ui-success); }
+@container management-panel (max-width: 760px) {
+  .automation-detail-body { grid-template-columns: minmax(0, 1fr); }
+  .automation-edit { position: static; }
+}
 .automation-instructions h3 { font-size: 14px; font-weight: 600; color: var(--ui-foreground); }
 .automation-instructions p { margin-top: 6px; font-size: 13.5px; line-height: 1.55; color: var(--ui-muted); white-space: pre-wrap; }
+.automation-edit-log .wf-link { background: none; border: 0; padding: 0; color: var(--ui-accent); font-size: 12.5px; font-weight: 500; cursor: pointer; }
+.automation-edit-log .wf-link:hover { text-decoration: underline; }
+.automation-edit-log .wf-link:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; border-radius: 2px; }

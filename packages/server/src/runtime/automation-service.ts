@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import { AutomationSchema, type Automation, type AutomationRunProgress, type AutomationStep, type LiveSessionWake } from "@moyai/shared"
+import { z } from "zod"
+import { AUTOMATION_MAX_STEPS, AutomationSchema, type Automation, type AutomationRunProgress, type AutomationStep, type LiveSessionWake } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
@@ -42,6 +43,15 @@ export type UpdateAutomationInput = Partial<CreateAutomationInput>
 function serviceError(statusCode: number, message: string): Error & { statusCode: number } {
   return Object.assign(new Error(message), { statusCode })
 }
+
+// The steps argument of create_automation and update_automation.
+export const automationStepsInput = z.array(z.object({
+  title: z.string().trim().min(1).max(120).describe("Short step name, e.g. 'Implement fix' or 'Owner approves'."),
+  kind: z.enum(["agent", "review", "approval", "action"])
+    .describe("agent: the run's agent does the work. review: a separate child session tests or reviews it. approval: wait for the owner. action: an outward step such as opening a PR or posting to Slack."),
+  detail: z.string().trim().min(1).max(500).optional(),
+})).max(AUTOMATION_MAX_STEPS).describe(
+  "Ordered workflow steps derived from what the user asked for. Pass them whenever the request has more than one stage or a human gate, for example implement, test in a separate agent, owner approval, open the PR. Pass an empty list to remove them. Users see them as a workflow graph with each run's progress, and each run tracks them with goal_create.")
 
 // Runs report progress through their session goal so the Automations view can
 // draw where each run is. One criterion per step keeps the mapping positional.
