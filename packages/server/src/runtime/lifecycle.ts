@@ -2121,7 +2121,8 @@ export class SessionOrchestrator {
     // still report on that session's own goal, which is how a stepped
     // automation shows progress. The route exposes nothing else to them.
     const goalReport = session.sandboxId && !orchestrationUserId && !automation && !run.initiatorUserId
-      && session.automationId && !session.botId && await this.store.sessionGoal(sessionId)
+      && session.automationId && (!session.botId || policy?.isOwnedBy(session.userId) === true)
+      && await this.store.sessionGoal(sessionId)
     const orchestration = session.sandboxId && orchestrationUserId && orchestrationUserId === session.userId
       ? internalMcpAccess(this.config, "orchestration", {
         sessionId, runId: run.id, userId: orchestrationUserId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,

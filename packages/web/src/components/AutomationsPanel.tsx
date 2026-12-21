@@ -84,7 +84,7 @@ export function AutomationsPanel({
     return () => clearTimeout(timer)
   }, [notice])
 
-  const load = React.useCallback(async () => {
+  const load = React.useCallback(async (): Promise<boolean> => {
     try {
       const result = await api.listAutomations()
       setItems(result.automations)
@@ -93,7 +93,8 @@ export function AutomationsPanel({
       setNextRuns(result.nextRuns ?? {})
       setRunProgress(result.runProgress ?? {})
       setError("")
-    } catch (cause) { setError(errorMessage(cause)) }
+      return true
+    } catch (cause) { setError(errorMessage(cause)); return false }
     finally { setLoading(false) }
   }, [])
 

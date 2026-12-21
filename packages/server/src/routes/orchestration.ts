@@ -167,7 +167,9 @@ export function registerOrchestration(
       // and report on that session's own goal.
       const live = await activeCredentialGrant(store, { ...grant, userId: null })
       if (!live || live.run.initiatorSource === "automation" || !live.session.automationId
-        || live.session.botId || live.session.userId !== grant.userId) return reply.code(403).send()
+        || live.session.userId !== grant.userId) return reply.code(403).send()
+      // A bot-backed automation reports only when the bot belongs to the owner.
+      if (live.session.botId && (await BotPolicy.load(store, live.session))?.isOwnedBy(grant.userId) !== true) return reply.code(403).send()
       const server = new McpServer({ name: "orchestration", version: "1.0.0" }, {
         instructions: "Report this automation run's progress with goal_status and goal_update. No other platform tools are available on this turn.",
       })

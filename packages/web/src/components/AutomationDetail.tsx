@@ -2,7 +2,7 @@ import React from "react"
 import type { Automation, AutomationRunProgress, Bot } from "@moyai/shared"
 import { ArrowLeft, Check, ExternalLink, Loader2, MessageSquare, Pause, Play, Sparkles, Workflow } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { api, ApiError } from "../v2-api"
 import { AutomationWorkflow } from "./AutomationWorkflow"
 import { automationEditPrompt } from "./automationWorkflow"
 import { errorMessage } from "./ManagementUI"
@@ -10,8 +10,8 @@ import { errorMessage } from "./ManagementUI"
 type EditState =
   | { phase: "idle" }
   | { phase: "sending"; request: string }
-  | { phase: "editing"; request: string; sessionId: string; baseline: string; ended?: boolean }
-  | { phase: "updated" | "unchanged" | "input"; request: string; sessionId: string }
+  | { phase: "editing"; request: string; sessionId: string; baseline: string; waiting?: boolean; ended?: boolean }
+  | { phase: "updated" | "unchanged"; request: string; sessionId: string }
 
 const EDIT_POLL_MS = 4000
 
@@ -19,14 +19,15 @@ const EDIT_STATUS: Record<EditState["phase"], string> = {
   idle: "",
   sending: "Starting Moyai",
   editing: "Moyai is editing the workflow",
-  updated: "Workflow updated",
-  unchanged: "Moyai finished without changing the workflow. Open the session to see what it said.",
-  input: "Moyai is waiting for you in its session",
+  updated: "Automation updated",
+  unchanged: "Moyai finished without changing the automation. Open the session to see what it said.",
 }
 
-// What an edit can change. A pause or another unrelated save leaves it alone.
-function workflowRevision(auto: Pick<Automation, "prompt" | "steps">): string {
-  return JSON.stringify([auto.prompt, auto.steps])
+// Everything an edit can change. Pause and Resume only touch enabled, so they
+// never count as the requested edit.
+function automationRevision(auto: Automation): string {
+  const { name, prompt, steps, triggerType, cronExpression, timezone, botId, webhookProvider } = auto
+  return JSON.stringify([name, prompt, steps, triggerType, cronExpression, timezone, botId, webhookProvider])
 }
 
 export function AutomationDetail({ automation, progress, bot, scheduleLabel, timezone, busy, onBack, onRun, onToggle, onOpenSession, onRefresh }: {
@@ -40,40 +41,46 @@ export function AutomationDetail({ automation, progress, bot, scheduleLabel, tim
   onRun: () => void
   onToggle: () => void
   onOpenSession: (id: string) => void
-  onRefresh: () => Promise<void> | void
+  /** Reloads the automation list; resolves false when the request failed. */
+  onRefresh: () => Promise<boolean>
 }) {
   const [request, setRequest] = React.useState("")
   const [edit, setEdit] = React.useState<EditState>({ phase: "idle" })
   const [error, setError] = React.useState("")
   const hasSteps = automation.steps.length > 0
   const working = edit.phase === "sending" || edit.phase === "editing"
-  const revision = workflowRevision(automation)
+  const revision = automationRevision(automation)
   const editSession = edit.phase === "editing" && !edit.ended ? edit.sessionId : null
 
   // While Moyai works in its own session, refresh the automation so the graph
-  // redraws as it saves, and watch that session until its turn ends.
+  // redraws as it saves, and follow that session until its turn ends. A turn
+  // waiting for approval is paused, not over, so the form stays locked.
   React.useEffect(() => {
     if (!editSession) return
     let cancelled = false
     const poll = async () => {
-      try {
-        const [{ session, runs }] = await Promise.all([api.getSession(editSession, true), onRefresh()])
-        if (cancelled) return
-        if (session.status === "waiting_approval" || runs.some((run) => run.status === "waiting_approval")) {
-          setEdit((current) => current.phase === "editing" && current.sessionId === editSession
-            ? { phase: "input", request: current.request, sessionId: current.sessionId } : current)
-        } else if (!runs.length && session.status !== "running" && session.status !== "allocating") {
-          setEdit((current) => current.phase === "editing" && current.sessionId === editSession ? { ...current, ended: true } : current)
-        }
-      } catch {
-        // A failed poll retries on the next interval.
+      const [lookup, refreshed] = await Promise.allSettled([api.getSession(editSession, true), onRefresh()])
+      if (cancelled) return
+      const loaded = refreshed.status === "fulfilled" && refreshed.value
+      let waiting = false
+      let over = false
+      if (lookup.status === "fulfilled") {
+        const { session, runs } = lookup.value
+        waiting = session.status === "waiting_approval" || runs.some((run) => run.status === "waiting_approval")
+        over = !waiting && !runs.length && session.status !== "running" && session.status !== "allocating"
+      } else {
+        // The session is gone or no longer visible; nothing more will happen there.
+        over = lookup.reason instanceof ApiError && (lookup.reason.status === 404 || lookup.reason.status === 403)
       }
+      // Only judge the result against a list that actually reloaded.
+      setEdit((current) => current.phase === "editing" && current.sessionId === editSession
+        ? { ...current, waiting, ended: over && loaded } : current)
     }
     const timer = setInterval(() => { void poll() }, EDIT_POLL_MS)
     return () => { cancelled = true; clearInterval(timer) }
   }, [editSession, onRefresh])
 
-  // The turn is over: report whether it changed the workflow.
+  // The turn is over: report whether it changed the automation.
   React.useEffect(() => {
     if (edit.phase !== "editing" || !edit.ended) return
     setEdit({ phase: revision !== edit.baseline ? "updated" : "unchanged", request: edit.request, sessionId: edit.sessionId })
@@ -142,9 +149,9 @@ export function AutomationDetail({ automation, progress, bot, scheduleLabel, tim
           <p className="automation-edit-request">{edit.request}</p>
           <p className="automation-edit-status" data-phase={edit.phase}>
             {edit.phase === "updated" ? <Check size={14} aria-hidden />
-              : edit.phase === "unchanged" || edit.phase === "input" ? <MessageSquare size={14} aria-hidden />
+              : edit.phase === "unchanged" || (edit.phase === "editing" && edit.waiting) ? <MessageSquare size={14} aria-hidden />
               : <Loader2 size={14} className="spinning" aria-hidden />}
-            {EDIT_STATUS[edit.phase]}
+            {edit.phase === "editing" && edit.waiting ? "Moyai is waiting for you in its session" : EDIT_STATUS[edit.phase]}
           </p>
           {"sessionId" in edit && <button type="button" className="wf-link" onClick={() => onOpenSession(edit.sessionId)}>Open session</button>}
         </div>}

@@ -970,6 +970,25 @@ describe("automation goal reports", () => {
     assert.equal((await call(turns[0].runId, token, "create_session", { prompt: "x" })).result?.isError, true)
   })
 
+  it("lets a bot automation owned by the session owner report on its goal", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Runner" } })).json().bot
+    const base = await orchestrator.createSession({ userId: bot.ownerId, botId: bot.id })
+    const session = await store.createSession({ ...base, id: "sess-bot-auto", taskKey: "auto-task", automationId: "auto-1" })
+    await activeRun(store, session.id, "bot-admitted")
+    assert.ok(!(await call("bot-admitted", undefined, "goal_create", { objective: "Ship", criteria: ["Implement"] })).result?.isError)
+    await store.updateRun("bot-admitted", { status: "completed", finishedAt: new Date().toISOString() })
+    await activeRun(store, session.id, "bot-tick", true)
+    const live = (await store.getSession(session.id))!
+    const grant = { runId: "bot-tick", sessionId: session.id, sandboxId: live.sandboxId!, writerEpoch: live.writerEpoch, goalsOnly: true }
+    const owned = internalMcpAccess(config, "orchestration", { ...grant, userId: bot.ownerId }).token
+    assert.equal(parseJson((await call("bot-tick", owned, "goal_status")).result).objective, "Ship")
+    const other = internalMcpAccess(config, "orchestration", { ...grant, userId: "someone-else" }).token
+    assert.equal((await call("bot-tick", other, "goal_status")).statusCode, 403)
+  })
+
   it("refuses the goal-only scope outside automation sessions", async t => {
     const { app, config, store, orchestrator, close } = await fixture()
     t.after(close)
