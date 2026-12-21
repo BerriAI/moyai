@@ -54,7 +54,7 @@ function stripObject(
     const applied = level === "marketplaces" && isPlainObject(original) && isPlainObject(prevValue)
       ? mergeSettings(original, prevValue) : prevValue
     const nestedLevel = childLevel(level, key)
-    const marketplaceMap = nestedLevel === "marketplaces" && isPlainObject(base[key]) && isPlainObject(prevValue)
+    const marketplaceMap = nestedLevel === "marketplaces" && isPlainObject(original) && isPlainObject(prevValue)
     if (!marketplaceMap && deepEqual(base[key], applied)) {
       restoreOriginal(base, key, originals)
       continue

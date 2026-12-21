@@ -59,6 +59,20 @@ describe("harness settings", () => {
     })
   })
 
+  it("restores a non-object marketplace value when the replacement is removed", async t => {
+    const { root, apply } = await workspace(t)
+    const file = ".claude/settings.json"
+    const original = { extraKnownMarketplaces: null }
+    const update = async (settings?: Record<string, unknown>) => {
+      await apply(await harnessSettingsWrites(root, root, "claude-code", file, settings))
+      return JSON.parse(await readFile(join(root, file), "utf8"))
+    }
+    const admin = { extraKnownMarketplaces: { internal: marketplace } }
+    await apply([[file, JSON.stringify(original)]])
+    assert.deepEqual(await update(admin), admin)
+    assert.deepEqual(await update(), original)
+  })
+
   it("applies, re-applies, and unapplies the document across turns", async t => {
     const { root, apply } = await workspace(t)
     const settings = { extraKnownMarketplaces: { internal: marketplace }, permissions: { allow: ["Bash(npm:*)"] } }
