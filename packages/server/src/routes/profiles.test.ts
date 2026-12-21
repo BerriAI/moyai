@@ -1,6 +1,5 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { profileLimit } from "@moyai/shared"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
@@ -31,10 +30,10 @@ test("profile routes authenticate, validate, and isolate profile CRUD by user", 
   assert.deepEqual((await request("PUT", "fast", "alice", profile)).json(), { profiles: { fast: profile } })
   assert.deepEqual((await request("GET", "", "bob")).json(), { profiles: {} })
   assert.equal((await request("DELETE", "fast", "bob")).statusCode, 404)
-  for (let i = 1; i < profileLimit; i++) assert.equal((await request("PUT", `p${i}`, "alice", profile)).statusCode, 200)
-  const exceeded = await request("PUT", "overflow", "alice", profile)
-  assert.equal(exceeded.statusCode, 409)
-  assert.match(exceeded.json().error, /10 profiles/)
+  for (let i = 1; i <= 11; i++) assert.equal((await request("PUT", `p${i}`, "alice", profile)).statusCode, 200)
+  const listed = (await request("GET", "", "alice")).json().profiles
+  assert.equal(Object.keys(listed).length, 12)
+  assert.deepEqual(listed.p11, profile)
   const updated = { ...profile, modelId: "provider/two" }
   assert.deepEqual((await request("PUT", "fast", "alice", updated)).json().profiles.fast, updated)
   assert.equal((await request("DELETE", "fast", "alice")).statusCode, 200)
