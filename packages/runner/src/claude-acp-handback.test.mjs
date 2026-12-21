@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { after, before, test } from "node:test"
+import { setImmediate } from "node:timers/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 let ClaudeAcpAgent, SessionBackgroundWork, PromptSuggestions, SessionTitles, Pushable
@@ -33,6 +34,7 @@ before(async () => {
 const sessionId = "test-session"
 const interim = "Still collecting; 1 of 4 batches is back."
 const answer = "The total is 42."
+const preamble = "Checking the totals."
 const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 const frame = fields => ({ uuid: randomUUID(), session_id: sessionId, ...fields })
 const system = (subtype, fields) => frame({ type: "system", subtype, ...fields })
@@ -56,8 +58,10 @@ const outcome = (autonomous = false, result = "") => frame({
   ...(autonomous && { origin: { kind: "task-notification" } }),
 })
 
-async function replay(drainDuringFirstFollowup, resultOnly) {
+async function replay({ overlap, resultOnly, missingRequestMarker, withPreamble, drainIdle }) {
   const chunks = []
+  const drained = Promise.withResolvers()
+  const endStream = Promise.withResolvers()
   const agent = new ClaudeAcpAgent({
     async sessionUpdate({ update }) {
       if (update.sessionUpdate === "agent_message_chunk") chunks.push(update.content.text)
@@ -65,6 +69,7 @@ async function replay(drainDuringFirstFollowup, resultOnly) {
     async extNotification() {},
     async authStatusUpdate() {},
   }, { log() {}, error: console.error })
+  agent.authStatus.probe = async () => undefined
   const input = new Pushable()
   async function* messages() {
     const { value: u } = await input[Symbol.asyncIterator]().next()
@@ -75,21 +80,26 @@ async function replay(drainDuringFirstFollowup, resultOnly) {
     yield done("a")
     yield done("b")
     yield system("status", { status: "requesting" })
-    if (drainDuringFirstFollowup) {
+    if (overlap) {
       yield done("c")
       yield done("d")
     }
     yield text(interim)
     yield outcome(true, interim)
     yield system("session_state_changed", { state: "idle" })
-    if (!drainDuringFirstFollowup) {
+    if (!overlap) {
       yield done("c")
       yield done("d")
     }
-    yield system("status", { status: "requesting" })
-    if (!resultOnly) yield text(answer)
-    yield outcome(true, answer)
+    if (!drainIdle) {
+      if (!missingRequestMarker) yield system("status", { status: "requesting" })
+      if (withPreamble) yield text(preamble)
+      if (!resultOnly) yield text(answer)
+      yield outcome(true, answer)
+    }
     yield system("session_state_changed", { state: "idle" })
+    drained.resolve()
+    await endStream.promise
   }
   const session = {
     query: Object.assign(messages(), { close() {}, async interrupt() {}, async setModel() {} }),
@@ -113,21 +123,28 @@ async function replay(drainDuringFirstFollowup, resultOnly) {
     _meta: { terminal_output: true, terminal_output_delta: true },
   } })
   agent.sessions[sessionId] = session
-  const answerAtPromptResponse = await agent
+  const promptResponse = agent
     .prompt({ sessionId, prompt: [{ type: "text", text: "Calculate the total" }] })
     .then(response => ({ stopReason: response.stopReason, chunks: [...chunks] }))
+  const answerAtPromptResponse = await Promise.race([
+    promptResponse,
+    drained.promise.then(() => setImmediate("prompt still pending after idle")),
+  ]).finally(() => endStream.resolve())
   await session.consumer
   return { answerAtPromptResponse, eventualChunks: chunks }
 }
 
-for (const [name, { overlap = false, resultOnly = false }] of [
+for (const [name, options] of [
   ["control: delivers a streamed follow-up answer once", {}],
   ["overlap: waits for the next follow-up if the tasks drain during an earlier request", { overlap: true }],
   ["resultOnly: delivers an answer carried only by the final follow-up result", { resultOnly: true }],
+  ["settles on a post-drain result without a request marker", { overlap: true, missingRequestMarker: true }],
+  ["settles on drain idle when no follow-up starts after the drain", { drainIdle: true }],
+  ["delivers a distinct result-only answer after a preamble in the same cycle", { resultOnly: true, withPreamble: true }],
 ]) {
   test(name, async () => {
-    const { answerAtPromptResponse, eventualChunks } = await replay(overlap, resultOnly)
-    const chunks = [interim, answer]
+    const { answerAtPromptResponse, eventualChunks } = await replay(options)
+    const chunks = [interim, ...(options.withPreamble ? [preamble] : []), ...(options.drainIdle ? [] : [answer])]
     assert.deepEqual(answerAtPromptResponse, { stopReason: "end_turn", chunks })
     assert.deepEqual(eventualChunks, chunks)
   })

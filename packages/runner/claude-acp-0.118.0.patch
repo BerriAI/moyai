@@ -5,100 +5,116 @@
 +import { attachPreparedMcp } from "./moyai-prepared-mcp.mjs";
  import { getSessionMessages, listSessions, query, } from "@anthropic-ai/claude-agent-sdk";
  import { GOAL_ACTIONS, GOAL_CONTROL_METHOD, GOAL_EXTENSION_VERSION, goalUpdateFromPrompt, parseGoalRequest, toGoalSnapshot, } from "./goal-extension.js";
-@@ -2255,6 +2255,8 @@
+@@ -2255,6 +2256,9 @@
          // Stop reason accumulated for the active turn (result subtype, refusal,
          // max_tokens, …). Reset per turn; read when the turn settles at idle.
          let stopReason = "end_turn";
-+        let followupStartedWithLiveSubagents;
-+        let cycleEmittedAssistantText = false;
++        let sdkFrame = 0;
++        let lastAssistantMessageId;
++        let lastAssistantMessageText = "";
          /** The consumer's single send chokepoint: every `sessionUpdate` in this
           *  loop goes through here (never `this.client.sessionUpdate` directly) so
           *  answer-delivery tracking is a property of sending, not something each
-@@ -2343,6 +2345,9 @@
+@@ -2343,6 +2347,13 @@
                  }
                  if (!claudeMeta?.parentToolUseId) {
                      session.emittedAssistantText = true;
-+                    if (update.content.type === "text" && update.content.text.trim()) {
-+                        cycleEmittedAssistantText = true;
++                    if (update.content.type === "text") {
++                        if (update.messageId !== lastAssistantMessageId) {
++                            lastAssistantMessageId = update.messageId;
++                            lastAssistantMessageText = "";
++                        }
++                        lastAssistantMessageText += update.content.text;
 +                    }
                      session.titles.onAssistantText(update.content);
                  }
              }
-@@ -3700,8 +3705,12 @@
-                                     // The stopped work's tail has drained, as at activation.
-                                     compaction.resume();
-                                 }
--                                if (message.status === "requesting")
-+                                if (message.status === "requesting") {
-                                     session.modelRequestSinceResult = true;
-+                                    if (isHeldOpen(session.activeTurn)) {
-+                                        followupStartedWithLiveSubagents ??= turnAwaitingSubagents(session.activeTurn);
-+                                    }
-+                                }
-                                 if (message.status === "compacting") {
-                                     await compaction.start(message.uuid);
-                                 }
-@@ -3884,7 +3893,9 @@
+@@ -3594,6 +3605,21 @@
+                     await this.publishRuntimeGoal(params.sessionId, toGoalSnapshot(activeGoal));
+                     continue;
+                 }
++                ++sdkFrame;
++                const heldTurn = session.activeTurn;
++                if (isHeldOpen(heldTurn)) {
++                    if (turnAwaitingSubagents(heldTurn)) {
++                        heldTurn.subagentsDrainedAt = undefined;
++                    }
++                    else {
++                        heldTurn.subagentsDrainedAt ??= sdkFrame;
++                    }
++                    const rootModelOutput = (message.type === "assistant" || message.type === "stream_event") &&
++                        message.parent_tool_use_id === null;
++                    if (rootModelOutput || (message.type === "system" && message.subtype === "status" && message.status === "requesting")) {
++                        heldTurn.followupStartedAt ??= sdkFrame;
++                    }
++                }
+                 this.startAutonomousCycle(params.sessionId, session, message);
+                 // From CLI 2.1.270 the state stays `running` while background agents
+                 // run, so a turn that their notification starts has no `running`
+@@ -3884,7 +3910,14 @@
                                          if (session.owedTrailingIdles > 0) {
                                              session.owedTrailingIdles--;
                                          }
 -                                        await settleDeferredIfDrained();
-+                                        if (!session.activeTurn.followupNeedsPostDrainResult && !followupStartedWithLiveSubagents) {
++                                        const { subagentsDrainedAt, followupStartedAt, overlappingResultAt } = session.activeTurn;
++                                        session.activeTurn.overlappingResultAt = undefined;
++                                        // An idle trailing the overlapping result is not the drain idle.
++                                        if (subagentsDrainedAt !== undefined &&
++                                            (followupStartedAt ?? sdkFrame) >= subagentsDrainedAt &&
++                                            (overlappingResultAt === undefined || overlappingResultAt < subagentsDrainedAt)) {
 +                                            await settleDeferredIfDrained();
 +                                        }
                                      }
                                      else if (isSteeredSettleReady(session.activeTurn)) {
                                          // A steered turn whose steered work has produced its result
-@@ -4426,6 +4437,8 @@
-                         }
-                         break;
-                     case "result": {
-+                        const startedWithLiveSubagents = followupStartedWithLiveSubagents;
-+                        const cycleDeliveredAssistantText = cycleEmittedAssistantText;
-                         session.modelRequestSinceResult = false;
-                         // The CLI predicts the next prompt right after this result, so a
-                         // `prompt_suggestion` from here on belongs to the turn just ended.
-@@ -4446,6 +4459,10 @@
+@@ -4446,6 +4479,16 @@
                          const answersPrompt = answersPendingPrompt(message);
                          const startedByClaudeCode = asyncTasks.startedByClaudeCode(message, answersPrompt);
                          const isAutonomousResult = startedByClaudeCode && !answersPrompt;
++                        const streamedAnswer = lastAssistantMessageText.trim();
++                        const followupStartedAt = heldTurn?.followupStartedAt;
 +                        if (!isAutonomousResult || message.num_turns > 0 || message.is_error) {
-+                            followupStartedWithLiveSubagents = undefined;
-+                            cycleEmittedAssistantText = false;
++                            if (isHeldOpen(heldTurn)) {
++                                heldTurn.followupStartedAt = undefined;
++                                heldTurn.overlappingResultAt = undefined;
++                            }
++                            lastAssistantMessageId = undefined;
++                            lastAssistantMessageText = "";
 +                        }
                          // A result with no turn to claim it also ends the cycle that
                          // Claude Code started on its own, whatever its origin says. A
                          // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
-@@ -4735,7 +4752,27 @@
+@@ -4735,7 +4778,28 @@
                                  // it; the real followup result (num_turns ≥ 1) or the drain
                                  // idle settles the turn.
                                  if (message.num_turns > 0) {
 -                                    await settleDeferredIfDrained();
-+                                    if (!cycleDeliveredAssistantText &&
-+                                        !deliveredCompactionOutput &&
++                                    if (!deliveredCompactionOutput &&
 +                                        message.subtype === "success" &&
 +                                        !message.is_error &&
-+                                        !isAbortedResult(message) &&
-+                                        message.result?.trim()) {
-+                                        for (const notification of toAcpNotifications(message.result, "assistant", params.sessionId, session.toolUseCache, routedNotificationClient, this.logger, { messageId: messageIdForGrouping(message) })) {
-+                                            await sendUpdate(notification);
++                                        !isAbortedResult(message)) {
++                                        const resultText = message.result?.trim();
++                                        if (resultText && resultText !== streamedAnswer) {
++                                            for (const notification of toAcpNotifications(message.result, "assistant", params.sessionId, session.toolUseCache, routedNotificationClient, this.logger, { messageId: messageIdForGrouping(message) })) {
++                                                await sendUpdate(notification);
++                                            }
++                                            session.emittedAssistantText = deliveredAssistantText;
++                                            lastAssistantMessageId = undefined;
++                                            lastAssistantMessageText = "";
 +                                        }
-+                                        session.emittedAssistantText = deliveredAssistantText;
-+                                        cycleEmittedAssistantText = false;
 +                                    }
-+                                    const heldTurn = session.activeTurn;
-+                                    if (isHeldOpen(heldTurn)) {
-+                                        if (startedWithLiveSubagents) {
-+                                            heldTurn.followupNeedsPostDrainResult = true;
-+                                        }
-+                                        else if (startedWithLiveSubagents === false || !heldTurn.followupNeedsPostDrainResult) {
++                                    if (isHeldOpen(heldTurn) && heldTurn.subagentsDrainedAt !== undefined) {
++                                        if ((followupStartedAt ?? sdkFrame) >= heldTurn.subagentsDrainedAt) {
 +                                            await settleDeferredIfDrained();
++                                        }
++                                        else {
++                                            heldTurn.overlappingResultAt = sdkFrame;
 +                                        }
 +                                    }
                                  }
                                  // With no turn in flight OR QUEUED (also after the settle
                                  // above), the stretch holds only autonomous prose — close
-@@ -9508,7 +9546,14 @@
+@@ -9508,7 +9572,14 @@
          onAgent(agent);
      })
          .onNotification(methods.agent.mcp.message, mcp.handleNotification)
