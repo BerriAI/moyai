@@ -236,13 +236,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
-  const publications = registerPublications(app, workspaceDir)
   const onePassword = registerOnePassword(app)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
     : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
-  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
+  const publications = registerPublications(app, workspaceDir, computer?.readCapture)
+  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia)
   let turn: TurnStream | undefined
   let previousPrincipal: string | null | undefined
   let nativeStateKey: string | undefined
@@ -726,6 +726,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       throw new StaleWriterError("Workspace restore did not complete")
     }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    const controller = new AbortController()
+    const abortCheckpoint = () => {
+      if (!reply.raw.writableFinished) controller.abort(new Error("Checkpoint client disconnected"))
+    }
+    // The request body has already been read; observe the lifetime of the response.
+    reply.raw.once("close", abortCheckpoint)
+    if (reply.raw.destroyed) abortCheckpoint()
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -740,14 +747,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             await withRunnerSpan(
               "moyai.runner.bundle_upload",
               { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
-              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins),
+              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
             )
             return bundle.bytes
-          }, archiveDeadline, nativeStateKey)
+          }, archiveDeadline, nativeStateKey, controller.signal)
         },
       )
       return reply.send({ ok: true, bytes })
     } finally {
+      reply.raw.off("close", abortCheckpoint)
       resetting = false
     }
   })
@@ -1071,7 +1079,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
-          const publicationServer = publications.begin(parsed, controller.signal)
+          const publicationServer = publications.begin(parsed, controller.signal, { slackFiles: Boolean(additionalServers.slack_files) })
           if (publicationServer) additionalServers.publications = publicationServer
           preview.bind(parsed.sessionId, parsed.writerEpoch, parsed.publication?.previewKey)
           delete parsed.publication
@@ -1108,7 +1116,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         const nativeId = stream.nativeSessionId()
         if (nativeId === null) {
           await discardNativeState().catch(() => {
-            terminal = { type: "error", message: "Could not clear the private agent session." }
+            terminal = { type: "error", message: "Could not clear the private harness session." }
           })
         } else if (allowedNativeSessionId !== undefined && nativeId !== undefined) {
           allowedNativeSessionId = nativeId

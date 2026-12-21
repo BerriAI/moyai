@@ -20,6 +20,7 @@ import { GatewaySettings } from "../gateway/settings.js"
 import type { Store } from "../db/store.js"
 import { registerGatewayRelay } from "./gateway-relay.js"
 import { observeAnthropicSse } from "./sse-timing.js"
+import { USAGE_KEYS } from "../telemetry/usage.js"
 
 const issuer = "https://sse-relay.example.test"
 const publicUrl = "https://moyai-sse.example.test"
@@ -106,6 +107,7 @@ for (const serviceAccount of [true, false]) {
       }] } })
     }
     assert.equal(calls, 2)
+    assert.ok((await store.getSetting(USAGE_KEYS.mcp))?.value.at, "the relay records MCP gateway use for telemetry")
   })
 }
 
@@ -580,7 +582,7 @@ describe("gateway-relay tracing", () => {
     })
 
     assert.equal(res.statusCode, 200, res.body)
-    assert.equal(upstreamHeaders?.get("x-litellm-tags"), `moyai,moyai-harness:${run.harnessId}`)
+    assert.equal(upstreamHeaders?.get("x-litellm-tags"), `moyai,moyai-harness:${run.harnessId},moyai-session:${session.id}`)
     assert.equal(upstreamHeaders?.get("user-agent"), "Moyai")
     assert.equal(upstreamHeaders?.get("x-moyai-session-id"), session.id)
     assert.match(String(res.headers["content-type"]), /text\/event-stream/)

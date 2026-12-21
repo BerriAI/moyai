@@ -206,7 +206,7 @@ function isUnusableSandbox(error: unknown): boolean {
 }
 
 const transcriptKinds: readonly SessionEventKind[] = [
-  "generated_image", "gateway_artifact",
+  "generated_image", "shared_file", "gateway_artifact",
   "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
@@ -851,7 +851,7 @@ export class SessionOrchestrator {
     return evt
   }
 
-  async publishWorkspaceItem(run: Run, kind: "artifact_published" | "preview_published", payload: Record<string, unknown>) {
+  async publishWorkspaceItem(run: Run, kind: "artifact_published" | "preview_published" | "shared_file", payload: Record<string, unknown>) {
     return this.emitEvent(run.sessionId, run.id, kind, payload)
   }
 
@@ -3505,7 +3505,7 @@ export class SessionOrchestrator {
       return bot
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
-      message: `Switched agent from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
+      message: `Switched harness from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
       botChatPreviousHarness: current.harnessId,
     })
     if (changingRuntime && source.sandboxId) {
@@ -3524,7 +3524,7 @@ export class SessionOrchestrator {
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (changingRuntime) {
           if (!current.latestCheckpointKey && current.writerEpoch > 0) {
-            throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+            throw taskError(409, "Cannot switch harnesses: the source workspace is unavailable and has no checkpoint.")
           }
           await publish(store, current)
         }
