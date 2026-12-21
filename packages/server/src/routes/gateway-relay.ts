@@ -3,10 +3,10 @@ import { manageGateway } from "../gateway/management.js"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isActiveRelayRun, withModelRenewal } from "./model-renewal.js"
-import { botContext } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot-mcp.js"
 import type { FastifyInstance, FastifyRequest } from "fastify"
-import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
+import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { z } from "zod"
 import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SCRIPT_GATEWAY_PATHS, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
@@ -20,7 +20,7 @@ import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
 import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
-import { observeAnthropicSse } from "./sse-timing.js"
+import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 
@@ -43,10 +43,18 @@ const skillsPath = "/v1/skills"
 const geminiPath = "/v1beta/models/:modelOperation"
 const artifactUploadPath = "/public/artifact/upload"
 const gatewayRelayPrefix = "/api/internal/gateway"
+const thinkingEffort = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+const thinkingConfig = z.object({ effort: thinkingEffort })
 const skillRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("search"), query: z.string(), offset: z.number().int().nonnegative() }),
   z.object({ action: z.literal("load"), skill: z.union([SkillName, SkillRefSchema]) }),
 ])
+
+function modelThinkingEffort(path: string, body: Record<string, unknown>) {
+  if (path === "messages") return thinkingConfig.safeParse(body.output_config).data?.effort
+  if (path === "responses") return thinkingConfig.safeParse(body.reasoning).data?.effort
+  return thinkingEffort.safeParse(body.reasoning_effort).data
+}
 
 function relayPurpose(path: string) {
   if (path.startsWith("/scripts/")) return "run-scripts"
@@ -215,12 +223,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
 
         // Recheck each MCP request, including gateway-managed tools requested during inference.
         const usesMcp = (mcp && !closing) || (!!session.botId && inlineMcp)
-        const bot = session.botId && (usesMcp || script) ? await botContext(store, session) : undefined
+        const policy = session.botId && (usesMcp || script) ? await BotPolicy.load(store, session) : undefined
         const initiatorTeamIsCurrent = async () => {
           const initiator = await findDirectoryUser(store, access.userId)
           return !!initiator && !initiator.disabled && initiator.teamId === access.teamId
         }
-        if (script && ((session.botId && !bot?.personal) || !await initiatorTeamIsCurrent())) {
+        if (script && ((session.botId && !policy?.canCallModels(principal)) || !await initiatorTeamIsCurrent())) {
           return reply.code(403).send({ error: "This run cannot call additional models." })
         }
         const checkScriptTeam = async () => {
@@ -230,8 +238,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         }
         // Only a run-scoped MCP credential can exercise a bot task's tools.
         // Inline MCP declarations use the model credential and bypass tool filtering.
-        const ownedTask = mcp && access.task && session.taskKey === run.operationKey && bot?.bot.ownerId === principal
-        if (usesMcp && session.botId && !bot?.personal && !ownedTask) return refuseInactive("bot_access")
+        const taskGrant = !!mcp && !!access.task && session.taskKey === run.operationKey
+        if (usesMcp && session.botId && !policy?.canUseMcp(principal, taskGrant)) return refuseInactive("bot_access")
         const requested = script && !catalog ? await scriptInput(path, request.body, request.headers["content-type"]) : undefined
         if (script && !catalog && !requested) {
           return reply.code(400).send({ error: "Supply one model and inference parameters only." })
@@ -239,16 +247,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const modelId = requested?.model ?? run.modelId
 
         if (path === managementPath) {
-          const selection = session.botId ? (await botContext(store, session))?.bot.mcpAccess : undefined
+          const selection = session.botId ? (await BotPolicy.load(store, session))?.mcpSelection : undefined
           const mcpEnabled = !Array.isArray(selection)
           const permitted = async () => {
             const live = await store.getRun(access.runId)
             const owner = await store.getSession(session.id)
-            const current = owner?.botId ? await botContext(store, owner) : undefined
+            const current = owner?.botId ? await BotPolicy.load(store, owner) : undefined
             return !!owner && live?.status === "running" && expires > Date.now() &&
               owner.status !== "archived" && owner.userId === access.userId && owner.teamId === access.teamId &&
               live.writerEpoch === owner.writerEpoch && live.sandboxId === owner.sandboxId &&
-              (!owner.botId || (current?.personal === true && (!mcpEnabled || !Array.isArray(current.bot.mcpAccess))))
+              (!owner.botId || (current?.canManageGateway === true && (!mcpEnabled || !Array.isArray(current.mcpSelection))))
           }
           if (!await permitted()) return refuseInactive("management_access")
           const revision = access.runRevision ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
@@ -289,7 +297,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             ? "moyai.gateway.mcp_request"
             : "moyai.gateway.model_request"
         const rpc = mcp ? mcpRequest.safeParse(request.body).data : undefined
-        const selection = bot?.bot.mcpAccess
+        if (rpc?.method === "tools/call" && (rpc.params?.arguments as { litellm_tool_target?: string } | undefined)?.litellm_tool_target === "litellm_memory") {
+          return reply.code(403).send({ error: "Use the knowledge tools for this session." })
+        }
+        const selection = policy?.mcpSelection
         const manual = usesMcp && Array.isArray(selection) ? selection : undefined
         let servers = manual && botMcpServers(manual, rpc)
         if (manual && !servers) return reply.code(403).send({ error: "This bot cannot use that MCP tool." })
@@ -329,10 +340,23 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           parentCtx,
         )
         const relayCtx = trace.setSpan(parentCtx, relaySpan)
+        const abort = new AbortController()
+        let firstTokenSpan: Span | undefined
+        const endFirstToken = (status: SpanStatusCode, kind?: string, receivedAt?: number) => {
+          if (!firstTokenSpan) return
+          abort.signal.removeEventListener("abort", abortFirstToken)
+          if (kind) firstTokenSpan.setAttribute("moyai.first_token.kind", kind)
+          firstTokenSpan.setStatus({ code: status })
+          firstTokenSpan.end(receivedAt)
+          firstTokenSpan = undefined
+        }
+        const abortFirstToken = () => endFirstToken(SpanStatusCode.ERROR)
+        const onFirstToken = (kind: string, receivedAt: number) => endFirstToken(SpanStatusCode.OK, kind, receivedAt)
         let spanEnded = false
         const endSpan = (err?: unknown) => {
           if (spanEnded) return
           spanEnded = true
+          endFirstToken(err ? SpanStatusCode.ERROR : SpanStatusCode.OK)
           if (err) {
             relaySpan.recordException(err instanceof Error ? err : new Error(String(err)))
             relaySpan.setStatus({
@@ -343,7 +367,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           relaySpan.end()
         }
 
-        const abort = new AbortController()
         if (!closing) {
           reply.raw.once("close", () => abort.abort())
           if (reply.raw.destroyed) abort.abort()
@@ -408,7 +431,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           if (!script && path === imagesPath) {
             reply.header("cache-control", "private, no-store")
-            if (!await initiatorTeamIsCurrent() || (session.botId && !(await botContext(store, session))?.personal)) {
+            if (!await initiatorTeamIsCurrent() || (session.botId && !(await BotPolicy.load(store, session))?.canGenerateImages)) {
               endSpan()
               return reply.code(403).send({ error: "This run cannot generate images." })
             }
@@ -476,13 +499,39 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               body = requested.input
             } else {
               headers.set("content-type", "application/json")
-              body = JSON.stringify(gemini
-                ? applyModelPolicy("gemini/streamGenerateContent", request.body as Record<string, unknown>, policy)
-                : applyModelPolicy(path.slice("/v1/".length), { ...request.body as object, model: modelId }, policy))
+              const endpoint = gemini ? "gemini/streamGenerateContent" : path.slice("/v1/".length)
+              const params = request.body as Record<string, unknown>
+              const forwarded = applyModelPolicy(endpoint, gemini ? params : { ...params, model: modelId }, policy)
+              if (endpoint === "messages" || endpoint === "responses" || endpoint === "chat/completions") {
+                const effort = modelThinkingEffort(endpoint, forwarded)
+                relaySpan.setAttributes({
+                  "moyai.gateway.thinking_effort": effort ?? "none",
+                  "moyai.gateway.thinking_effort_source": effort === undefined ? "none"
+                    : effort === modelThinkingEffort(endpoint, params) ? "request" : "policy_default",
+                })
+              }
+              body = JSON.stringify(forwarded)
             }
             const init = { method: "POST", headers, body, signal: abort.signal }
-            if (access.service) return gateway.serviceModelRequest(upstream, init)
-            return script ? login.exchange(access.userId, path, init, revision) : login.request(access.userId, upstream, init, revision)
+            firstTokenSpan = getTracer().startSpan("moyai.gateway.first_token", {
+              attributes: {
+                "moyai.session_id": session.id,
+                "moyai.run_id": run.id,
+                "moyai.harness_id": run.harnessId,
+                "gen_ai.request.model": modelId,
+                "url.path": path,
+              },
+            }, relayCtx)
+            abort.signal.addEventListener("abort", abortFirstToken, { once: true })
+            try {
+              const result = await (access.service ? gateway.serviceModelRequest(upstream, init)
+                : script ? login.exchange(access.userId, path, init, revision) : login.request(access.userId, upstream, init, revision))
+              if (!result.ok) endFirstToken(SpanStatusCode.ERROR)
+              return result
+            } catch (error) {
+              endFirstToken(SpanStatusCode.ERROR)
+              throw error
+            }
           })
           let response: Response
           if (mcp) {
@@ -512,6 +561,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
           if (!response.ok || (!mcp && !response.body)) {
+            endFirstToken(SpanStatusCode.ERROR)
             const rawError = response.ok ? "" : await readGatewayErrorText(response.body)
             if (response.ok) await response.body?.cancel()
             const kind = mcp ? "MCP" : "model"
@@ -560,7 +610,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             endSpan()
             return reply.send(message)
           }
-          if (manual && rpc?.method === "tools/list") {
+          if (rpc?.method === "tools/list" && (manual || rpc.id !== undefined)) {
             const message = await selectedToolList(response, manual, rpc.id)
             endSpan()
             return reply.send(message)
@@ -568,9 +618,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
           const source = Readable.fromWeb(response.body)
-          const stream = path === "/v1/messages" && isEventStream
-            ? observeAnthropicSse(source, relaySpan)
-            : source
+          const stream = mcp ? source
+            : path === "/v1/messages" && isEventStream ? observeAnthropicSse(source, relaySpan, onFirstToken)
+            : observeFirstChunk(source, onFirstToken)
           stream.once("end", () => {
             relaySpan.setStatus({ code: SpanStatusCode.OK })
             endSpan()

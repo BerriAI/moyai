@@ -62,6 +62,16 @@ export type ConversationMessage = z.infer<typeof ConversationMessageSchema>
 
 export const McpEndpointSchema = z.object({ url: z.string().url(), token: z.string().trim().min(1) })
 
+const OnePasswordName = z.string().min(1).max(512)
+export const OnePasswordList = z.object({
+  vault: OnePasswordName.optional(),
+  item: OnePasswordName.optional(),
+  query: z.string().max(256).optional(),
+  offset: z.number().int().min(0).max(1_000_000).optional(),
+}).strict()
+export const OnePasswordField = z.object({ vault: OnePasswordName, item: OnePasswordName, field: OnePasswordName }).strict()
+export const OnePasswordRequest = z.union([OnePasswordList, OnePasswordField])
+
 // Only these public explanations may cross from the image relay to the agent.
 export const imageFailureReasons = {
   catalog: "LiteLLM could not list the available image models. No image request was sent.",
@@ -114,6 +124,11 @@ export const RunnerTurnRequestSchema = z.object({
   }).optional(),
   inputFiles: InputFiles.optional(),
   uploadToken: z.string().min(1).optional(),
+  publication: z.object({
+    token: z.string().min(1),
+    previewsEnabled: z.boolean(),
+    previewKey: z.string().min(1).optional(),
+  }).optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
   // must not also be given the history.
@@ -139,7 +154,9 @@ export const RunnerTurnRequestSchema = z.object({
   // A workspace request names its reply transport. This never grants access.
   replyServer: z.string().min(1).optional(),
   delegation: McpEndpointSchema.optional(),
+  knowledge: McpEndpointSchema.optional(),
   sessionLookup: McpEndpointSchema.optional(),
+  onePasswordGrant: z.string().min(1).optional(),
   orchestration: McpEndpointSchema.optional(),
   hindsight: McpEndpointSchema.optional(),
   acpPeerToken: z.string().min(1).optional(),
@@ -252,7 +269,8 @@ export type ToolActivityDetails = z.infer<typeof ToolActivityDetailsSchema>
 
 export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("prepared_mcp_prompt") }),
-  z.object({ type: z.literal("native_session"), nativeSessionId: z.string() }),
+  // Null retires the adapter transcript. Continue from Moyai's redacted history.
+  z.object({ type: z.literal("native_session"), nativeSessionId: z.string().nullable() }),
   z.object({ type: z.literal("delta"), text: z.string() }),
   z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
   z.object({ type: z.literal("thought_delta"), text: z.string().max(THOUGHT_STREAM_LIMITS.maxBytes) }),
@@ -263,9 +281,17 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
   z.object({ type: z.literal("approval_expired"), approvalId: z.string() }),
-  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
+  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing", "long_wait"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
-  z.object({ type: z.literal("complete"), text: z.string(), segments: z.array(z.string()).optional(), usage: z.record(z.number()).optional() }),
+  z.object({
+    type: z.literal("complete"),
+    text: z.string(),
+    segments: z.array(z.string()).optional(),
+    usage: z.record(z.number()).optional(),
+    // The turn ended on a dropped invisible-only segment: an intentionally
+    // blank reply. Without it the previous visible segment looks final.
+    blankFinal: z.boolean().optional(),
+  }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ])
 export type RunnerStreamEvent = z.infer<typeof RunnerStreamEventSchema>
@@ -291,6 +317,16 @@ export function redactRunnerEvent(event: RunnerStreamEvent, secrets: readonly st
     key, runnerEventControlFields.has(key) || (event.type === "generated_image" && key === "name")
       ? value : walk(value, key === "input"),
   ])) as RunnerStreamEvent
+}
+
+// Zero-width and other Unicode format characters (U+200B…U+200F, U+2060,
+// U+FEFF, U+00AD, …) survive String.prototype.trim() but render as nothing,
+// and Slack strips them on chat.postMessage. A reply made only of them must
+// count as blank, or it gets delivered as an empty-looking message.
+const invisibleCharacters = /\p{Cf}/gu
+
+export function hasVisibleText(text: string): boolean {
+  return Boolean(text.replace(invisibleCharacters, "").trim())
 }
 
 export function joinTextSegments(segments: readonly string[]): string {

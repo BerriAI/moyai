@@ -18,6 +18,7 @@
   .session-opening :is(.skeleton-row, .skeleton-composer) { border: 1px solid GrayText; }
 }
 .conversation, .chat { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
+.conversation { container: conversation / inline-size; }
 .topbar, .session-heading, .header-controls { display: flex; align-items: center; gap: 12px; }
 .topbar { justify-content: space-between; gap: 6px 14px; min-height: var(--ui-topbar-height); padding: 0 12px 0 20px; }
 .session-heading { min-width: 0; flex: 1 1 180px; }
@@ -251,6 +252,11 @@
   .chat .composer-wrap { width: calc(100% - 24px); padding-bottom: 12px; }
   .user-message { max-width: 95%; }
 }
+@container conversation (max-width: 560px) {
+  .topbar { flex-wrap: wrap; padding-inline: 8px; }
+  .session-heading { flex-basis: 120px; }
+  .header-controls { justify-content: flex-end; margin-left: auto; }
+}
 @media (max-width: 720px) {
   .topbar { padding: 4px 16px; }
   .header-controls:has([aria-expanded]) .pause-label { position: absolute; clip-path: inset(50%); }
@@ -258,4 +264,41 @@
   .composer-tools button, .composer-send, .composer-stop, .copy-response, .session-activity summary { min-height: 44px; min-width: 44px; }
   .prompt-menu button span { display: grid; gap: 2px; }
   .prompt-menu strong { max-width: 100%; }
+}
+
+/* Persistent goal: one quiet line above the transcript, expanding to criteria and the latest note. */
+.session-goal-wrap { padding: 12px var(--ui-gutter) 0; }
+.session-goal {
+  width: 100%; max-width: var(--ui-reading-width); margin-inline: auto;
+  border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-secondary);
+  font-size: 13px; line-height: 1.5;
+}
+.session-goal summary { display: flex; align-items: center; gap: 10px; padding: 9px 14px; cursor: pointer; list-style: none; }
+.session-goal summary::-webkit-details-marker { display: none; }
+.session-goal .goal-icon { flex: none; color: var(--ui-muted); }
+.goal-objective { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 550; letter-spacing: -.012em; }
+.goal-state { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--ui-muted); font-size: 12px; }
+.goal-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ui-muted); }
+.session-goal[data-state=active] .goal-dot { background: var(--ui-success); }
+.session-goal[data-state=verifying] .goal-dot { background: var(--ui-accent); animation: goal-verifying 1.2s ease-in-out infinite; }
+.session-goal[data-state=done] .goal-dot { background: var(--ui-accent); }
+.session-goal[data-state=blocked] .goal-dot { background: var(--ui-danger); }
+@keyframes goal-verifying { 50% { opacity: 0.35; } }
+.goal-progress { flex: none; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.goal-budget { flex: none; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.session-goal .goal-chevron { flex: none; color: var(--ui-muted); transition: transform 120ms; }
+.session-goal[open] .goal-chevron { transform: rotate(90deg); }
+.goal-body { padding: 10px 14px 12px; border-top: 1px solid var(--ui-border); display: grid; gap: 8px; }
+.goal-criteria { display: grid; gap: 5px; list-style: none; }
+.goal-criteria li { display: flex; flex-wrap: wrap; gap: 6px 9px; }
+.goal-criterion-mark { flex: none; width: 14px; text-align: center; color: var(--ui-muted); }
+.goal-criteria li[data-status=passed] .goal-criterion-mark { color: var(--ui-success); }
+.goal-criteria li[data-status=failed] .goal-criterion-mark { color: var(--ui-danger); }
+.goal-criterion-evidence { flex-basis: 100%; margin-left: 23px; color: var(--ui-muted); font-size: 12.5px; }
+.goal-note { color: var(--ui-muted); }
+.goal-actions { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.goal-error { color: var(--ui-danger); font-size: 12.5px; }
+@container chat (max-width: 560px) {
+  .session-goal-wrap { padding-inline: 18px; }
+  .goal-budget { display: none; }
 }

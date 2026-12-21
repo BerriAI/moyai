@@ -18,6 +18,7 @@ import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, t
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
 import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
+import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
 import { Accounts } from "./auth/accounts.js"
@@ -26,6 +27,7 @@ import { SsoConfiguration } from "./auth/sso.js"
 import { extractGatewayRelayTraceparent, registerGatewayRelay, rewriteArtifactUploadUrl } from "./routes/gateway-relay.js"
 import { ConnectorOAuth } from "./gateway/connector-oauth.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
+import { BotKnowledge } from "./gateway/bot-knowledge.js"
 import { GatewaySettings } from "./gateway/settings.js"
 import { stripTrailingSlashes } from "./gateway/url.js"
 import { GatewaySpendClient } from "./gateway/spend.js"
@@ -39,10 +41,13 @@ import { registerProfileRoutes } from "./routes/profiles.js"
 import { SecretBox } from "./workspace/messages.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerUploads } from "./routes/uploads.js"
+import { registerPublications } from "./routes/publications.js"
+import { createPreviewServer, registerPreviewLink } from "./routes/preview.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerFeedbackRoutes } from "./routes/feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
+import { registerSandboxRoutes } from "./routes/sandboxes.js"
 import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
@@ -76,6 +81,7 @@ export interface ServerDeps {
 
 export interface MoyaiServer {
   app: FastifyInstance
+  previews?: FastifyInstance
   config: AppConfig
   store: Store
   sandboxes: SandboxProvider
@@ -136,6 +142,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     ? store.warmSlots(config.internalUrl)
     : undefined
   const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
+  const sandboxRegistry = new SandboxRegistry(store)
+  await sandboxRegistry.load().catch(() => {})
   const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
@@ -144,13 +152,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     config, store, sandboxes, storage, gateway, github,
     async (...args) => tools?.forTurn(...args),
     workloadIdentity,
+    sandboxRegistry,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
       store, config, orchestrator, slackLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
-      (userId, revision) => gateway.listModels(userId, revision, "sender"),
+      (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
     )
     : undefined
   if (slack) {
@@ -277,15 +286,33 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
   registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
+  registerPublications(app, config, store, orchestrator)
+  registerPreviewLink(app, config, store)
+  const previews = await createPreviewServer(config, store, orchestrator)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
   registerAnalyticsRoutes(app, config, analytics)
   registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
+  registerSandboxRoutes(app, config, sandboxRegistry, sandboxes)
   registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
-  registerBotRoutes(app, config, store, orchestrator, gateway.skills)
+  if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
+    gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)
+  }
+  const syncBots = () => {
+    void gateway.botKnowledge?.sync().catch(() => app.log.warn("Bot knowledge registration failed. Will retry."))
+  }
+  if (gateway.botKnowledge) {
+    let timer: NodeJS.Timeout
+    app.addHook("onReady", async () => {
+      syncBots()
+      timer = setInterval(syncBots, 5 * 60_000).unref()
+    })
+    app.addHook("onClose", async () => clearInterval(timer))
+  }
+  registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)
-  registerDelegation(app, config, store, orchestrator)
+  registerDelegation(app, config, store, orchestrator, github)
   registerOrchestration(app, config, store, orchestrator, github.connections, automationService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
@@ -302,12 +329,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
-  registerGitHubHook(app, config, store, orchestrator.pullRequestReviews, github.connections)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections)
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
-  // PR wakes queued behind busy sessions survive restarts; re-arm their delivery watchers.
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()
-    void orchestrator.pullRequestReviews.resumePendingWakes().catch(() => {})
+    orchestrator.goals.start()
   })
 
   // Internal checkpoint blob relay for remote sandbox Pods. Direct S3 needs no relay.
@@ -360,7 +386,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
-    await registerStaticWeb(app, staticDir)
+    await registerStaticWeb(app, staticDir, config.previewDomain)
   }
 
   let closing: Promise<void> | undefined
@@ -371,13 +397,14 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
     await orchestrator.wakes.stop()
+    await orchestrator.goals.stop()
     const timeout = setTimeout(() => {
       app.server.closeAllConnections()
       for (const socket of upgradeSockets) socket.destroy()
     }, config.httpDrainSeconds * 1000)
     timeout.unref()
     try {
-      await app.close()
+      await Promise.all([app.close(), previews?.close()])
     } finally {
       clearTimeout(timeout)
     }
@@ -389,6 +416,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   return {
     app,
+    previews,
     config,
     store,
     sandboxes,
@@ -405,6 +433,7 @@ if (isMain) {
   createServer().then(async (server) => {
     server.orchestrator.startIdleReaper()
     await server.scheduler.syncAll()
+    await server.previews?.listen({ port: 8789, host: server.config.host })
     await server.app.listen({ port: server.config.port, host: server.config.host })
     console.log(
       `[moyai-server] v2 listening on http://${server.config.host}:${server.config.port} (profile=${server.config.runtimeProfile})`,

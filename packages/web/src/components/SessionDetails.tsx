@@ -9,75 +9,93 @@ import "./details.css"
 
 type Computer = ReturnType<typeof useComputer>
 
+// The card, its toggle and the chat layout must agree on whether there are any rows.
+export function sessionDetailRows(session: Session, sessions: Session[], computer: Computer, files: string[]) {
+  const children = session.isBotChat ? [] : sessions.filter(item => item.parentSessionId === session.id)
+    .sort((a, b) => (b.lastUserMessage?.at ?? b.createdAt).localeCompare(a.lastUserMessage?.at ?? a.createdAt))
+  const desktop = computer.supported && computer.state?.available
+  const showWorkspace = !session.isBotChat || session.botPersonalTools === true
+  const workspace = showWorkspace && Boolean(session.sandboxId)
+  const workspaceReady = workspace && canUseSessionGit(session.status)
+  const pause = Boolean(session.sandboxId) && session.status === "idle"
+  const changes = showWorkspace && files.length > 0
+  if (!desktop && !workspace && !pause && !changes && !children.length) return null
+  return { children, desktop, workspace, workspaceReady, pause, changes }
+}
+
+type DetailRows = NonNullable<ReturnType<typeof sessionDetailRows>>
+
 /** Icon toggles at the right of the session top bar. */
-export function SessionToggles({ details, onDetails, workspace, onWorkspace, computer, onComputer }: {
+export function SessionToggles({ rows, details, onDetails, filesOpen, workspaceButton, onWorkspace, computer, onComputer }: {
+  rows: DetailRows
   details: boolean; onDetails: () => void
-  workspace?: boolean; onWorkspace?: () => void
-  computer?: Computer
-  onComputer?: () => void
+  filesOpen: boolean; onWorkspace: React.MouseEventHandler<HTMLButtonElement>
+  computer: Computer
+  onComputer: () => void
+  workspaceButton: React.Ref<HTMLButtonElement>
 }) {
+  const recorded = !rows.workspaceReady && rows.changes
+  const filesDisabled = !rows.workspaceReady && !rows.changes
+  const filesLabel = recorded ? "Changed files" : "Files and diff"
+  const { request, recording, controlled } = computer.state ?? {}
+  const paused = request || controlled
+  const recordingStatus = recording && (paused ? "Recording paused" : "Recording")
+  const computerLabel = ["Computer", request && "action needed", recordingStatus].filter(Boolean).join(", ")
   return <div className="session-toggles" role="group" aria-label="Session panels">
     <button type="button" aria-label="Session details" title="Session details" aria-pressed={details} onClick={onDetails}>
       <SquareMenu size={16} />
     </button>
-    {onWorkspace && <button type="button" aria-label="Files and diff" title="Files and diff" aria-pressed={workspace} onClick={onWorkspace}>
-      <PanelRight size={16} />
+    {(rows.workspace || rows.changes) && <button ref={workspaceButton} type="button" aria-label={filesLabel} title={filesDisabled ? "The workspace is not ready" : filesLabel}
+      disabled={filesDisabled} aria-pressed={filesOpen} onClick={onWorkspace}>
+      {recorded ? <FileDiff size={16} /> : <PanelRight size={16} />}
     </button>}
-    {computer?.supported && computer.state?.available && onComputer && <button type="button" aria-label="Computer" title={computer.state.request ? "Computer: action needed" : "Computer"}
+    {rows.desktop && <button type="button" aria-label={computerLabel} title={computerLabel}
       aria-pressed={computer.open} onClick={onComputer}>
       <Monitor size={16} />
-      {(computer.state.request || computer.state.recording) && <span className="toggle-dot" data-tone={computer.state.request ? "warning" : "danger"} aria-hidden />}
+      {recording && <span className="toggle-recording" aria-hidden>{paused ? "Paused" : "REC"}</span>}
+      {request && <span className="toggle-dot" aria-hidden />}
     </button>}
+    {rows.desktop && <span className="sr-only" role="status">{recordingStatus}</span>}
   </div>
 }
 
-export function SessionDetails({ session, sessions, computer, files, filesTruncated, completedTurn, busy, desktopBusy, showGit,
+export function SessionDetails({ session, rows, computer, files, filesTruncated, completedTurn, busy, desktopBusy,
   onComputer, onWorkspace, onCheckpoint, onSelectSession }: {
   session: Session
-  sessions: Session[]
+  rows: DetailRows
   computer: Computer
   files: string[]
   filesTruncated?: boolean
   completedTurn?: string
   busy: boolean
   desktopBusy: boolean
-  showGit: boolean
   onComputer: () => void
-  onWorkspace: () => void
+  onWorkspace: React.MouseEventHandler<HTMLButtonElement>
   onCheckpoint: () => void
   onSelectSession: (id: string) => void
 }) {
-  const children = sessions
-    .filter(item => item.parentSessionId === session.id)
-    .sort((a, b) => (b.lastUserMessage?.at ?? b.createdAt).localeCompare(a.lastUserMessage?.at ?? a.createdAt))
+  const { children, desktop, workspace, workspaceReady, pause, changes } = rows
   const running = children.filter(child => child.status === "running" || child.status === "waiting_approval").length
-  const workspaceReady = Boolean(session.sandboxId) && canUseSessionGit(session.status)
-  const desktop = computer.supported && computer.state?.available
-  const sandbox = desktop || (showGit && session.sandboxId) || (session.sandboxId && session.status === "idle")
-  const git = showGit && (Boolean(session.sandboxId) || files.length > 0)
-  // Before a sandbox exists there is nothing to show; an empty card would read as a broken box.
-  if (!sandbox && !git && children.length === 0) return null
-
   return <aside className="session-details" aria-label="Session details">
-    {sandbox && <section>
+    {(desktop || workspace || pause) && <section>
       {desktop && <button type="button" className="details-row" aria-pressed={computer.open} onClick={onComputer}>
         <Monitor size={16} aria-hidden /><span>{computer.state?.request ? "Action needed" : "Computer"}</span>
         {computer.state?.recording && <Circle size={10} className="capture-dot" aria-label="Recording" />}
         <ChevronRight size={16} className="details-trail" aria-hidden />
       </button>}
-      {showGit && session.sandboxId && <button type="button" className="details-row" disabled={!workspaceReady} onClick={onWorkspace}
+      {workspace && <button type="button" className="details-row" disabled={!workspaceReady} onClick={onWorkspace}
         title={workspaceReady ? "Browse the workspace files and diff" : "The workspace is not ready"}>
         <FolderGit2 size={16} aria-hidden /><span>Files</span>
         <ChevronRight size={16} className="details-trail" aria-hidden />
       </button>}
-      {session.sandboxId && session.status === "idle" && <button type="button" className="details-row" disabled={desktopBusy || busy}
+      {pause && <button type="button" className="details-row" disabled={desktopBusy || busy}
         title={computer.open ? "Close Computer before pausing" : "Save the workspace and release the sandbox"} onClick={onCheckpoint}>
         <PauseCircle size={16} aria-hidden /><span>Pause sandbox</span>
       </button>}
     </section>}
-    {git && <section>
+    {(workspace || changes) && <section>
       <SessionGit session={session} completedTurn={completedTurn} busy={busy || desktopBusy} />
-      {files.length > 0 && <button type="button" className="details-row" disabled={!workspaceReady} onClick={onWorkspace}>
+      {changes && <button type="button" className="details-row" onClick={onWorkspace}>
         <FileDiff size={16} aria-hidden /><span>Changes</span>
         <span className="details-value">{files.length}{filesTruncated && "+"} {files.length === 1 && !filesTruncated ? "file" : "files"}</span>
       </button>}

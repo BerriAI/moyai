@@ -36,6 +36,7 @@ export const BlueprintSchema = z.object({
   name: z.string(),
   description: z.string().default(""),
   imageRef: z.string(),
+  imagePullSecret: z.string().nullable().optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   cpuLimit: z.string().default("2"),
   // Scheduler CPU reservation; without it the sandbox requests its full cpuLimit.
@@ -47,6 +48,31 @@ export const BlueprintSchema = z.object({
   repoUrl: z.string().nullable().default(null),
   prepareCommands: PrepareCommands.default([]),
   env: z.record(z.string()).default({}),
+  entrypoint: z.array(z.string().min(1)).optional(),
+  security: z.object({
+    runAsRoot: z.boolean().default(false),
+    allowSudo: z.boolean().default(false),
+    allowPrivilegeEscalation: z.boolean().default(false),
+    readOnlyRootFilesystem: z.boolean().default(false),
+  }).optional(),
+  placement: z.object({
+    runtimeClassName: z.string().optional(),
+    nodePool: z.string().optional(),
+    nodeSelector: z.record(z.string()).default({}),
+    tolerations: z.array(z.object({
+      key: z.string(),
+      operator: z.enum(["Exists", "Equal"]).default("Equal"),
+      value: z.string().optional(),
+      effect: z.enum(["NoSchedule", "PreferNoSchedule", "NoExecute"]).optional(),
+    })).default([]),
+  }).optional(),
+  network: z.object({
+    mode: z.enum(["default", "restricted", "airgapped"]).default("default"),
+    egressAllowlist: z.array(z.string()).default([]),
+  }).optional(),
+  cleanupMode: z.enum(["idle_timeout", "after_turn"]).optional(),
+  pluginSource: z.enum(["builtin", "custom"]).optional(),
+  computerUseEnabled: z.boolean().optional(),
 })
 export type Blueprint = z.infer<typeof BlueprintSchema>
 
@@ -134,6 +160,27 @@ export const DEFAULT_HARNESSES: HarnessEntry[] = [
     },
     certified: true,
     description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode",
+  },
+  {
+    id: "opencode",
+    slug: "opencode",
+    name: "OpenCode",
+    version: "2.6.6",
+    adapterType: "acp",
+    command: "opencode",
+    args: ["acp"],
+    nativeStatePaths: [".local/share/opencode"],
+    capabilities: {
+      acpVersion: "1",
+      supportsLoadSession: true,
+      supportsResume: true,
+      supportsInterrupt: true,
+      supportsPermissions: true,
+      supportsStreaming: true,
+      supportsComputerUse: false,
+    },
+    certified: true,
+    description: "OpenCode coding agent via native ACP v1 stdio mode",
   },
   {
     id: "custom",

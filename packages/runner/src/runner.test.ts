@@ -1318,7 +1318,7 @@ setInterval(() => {}, 1000)
       { role: "assistant", content: "earlier answer" },
       { role: "user", content: "current request" },
     ])
-    assert.deepEqual(events.at(-1), { type: "complete", text: "ok" })
+    assert.deepEqual(events.at(-1), { type: "complete", text: "ok", blankFinal: false })
   })
 
   it("serves health and activity endpoints", async t => {

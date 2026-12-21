@@ -1,5 +1,5 @@
-@media (min-width: 1001px) {
-  .workspace:not(.files-expanded):has(.workspace-panel) { grid-template-columns: minmax(360px, 1fr) clamp(380px, 42%, 600px); }
+@container conversation (width >= 740px) {
+  .workspace:not(.files-expanded):has(> .workspace-panel) { grid-template-columns: minmax(360px, 1fr) clamp(380px, 42%, 600px); }
 }
 .workspace.files-expanded .chat { display: none; }
 
@@ -14,7 +14,7 @@
 .workspace.files-expanded .workspace-panel { border-left: 0; }
 
 .workspace-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; min-height: 44px; padding: 6px 8px; }
-.workspace-toolbar [data-slot="button"] { width: 28px; height: 28px; min-height: 0; color: var(--ui-muted); }
+.workspace-toolbar [data-slot="button"] { width: 28px; height: 28px; color: var(--ui-muted); }
 .workspace-tabs {
   display: inline-flex; gap: 2px; margin-right: auto;
 }
@@ -95,7 +95,12 @@
 
 .workspace-file-meta { color: var(--ui-muted); padding: 0 2px 8px; }
 
-@media (max-width: 1000px) {
-  .workspace:has(.workspace-panel) .chat, .workspace-panel .workspace-expand { display: none; }
-  .workspace-panel button { min-height: 40px; }
+@container conversation (width < 740px) {
+  .workspace-panel { border: 0; }
+  .workspace:has(> .workspace-panel, > .artifact-panel-slot:not([hidden])) .chat, .workspace-panel .workspace-expand { display: none; }
+}
+@media (pointer: coarse), (max-width: 720px) {
+  .workspace-toolbar { padding-block: 0; }
+  .workspace-panel button { min-height: var(--ui-control-height); }
+  .workspace-tabs button { min-width: var(--ui-control-height); }
 }

@@ -1,3 +1,4 @@
+import { workspaceOutput } from "./workspace/output.js"
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
 import Fastify from "fastify"
@@ -204,7 +205,7 @@ for (const phase of ["reserve readiness", "Temporal connection", "Temporal worke
 }
 
 describe("built web delivery", () => {
-  async function fixture(t: TestContext) {
+  async function fixture(t: TestContext, previewDomain?: string) {
     const dir = await mkdtemp(join(tmpdir(), "moyai-static-"))
     const html = "<!doctype html><title>Moyai</title>"
     const script = "console.log('Built Moyai');\n".repeat(100)
@@ -225,6 +226,7 @@ describe("built web delivery", () => {
       const server = await createServer({ config: loadConfig({
         MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
         MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+        MOYAI_PREVIEW_DOMAIN: previewDomain, MOYAI_SESSION_SECRET: crypto.randomUUID(),
       }) })
       t.after(async () => {
         await server.close()
@@ -244,6 +246,7 @@ describe("built web delivery", () => {
       assert.equal(response.statusCode, 200)
       assert.equal(response.body, html)
       assert.equal(response.headers["cache-control"], "no-cache")
+      assert.equal(response.headers["content-security-policy"], "frame-src 'none'")
       assert.equal(response.headers.vary, "Origin, Accept-Encoding")
       assert.equal(response.headers["content-encoding"], undefined)
       const { etag, "last-modified": modified } = response.headers
@@ -264,6 +267,14 @@ describe("built web delivery", () => {
     const appearance = await server.app.inject({ url: "/assets/appearance.js" })
     assert.equal(appearance.statusCode, 200)
     assert.equal(appearance.headers["cache-control"], "public, max-age=0")
+  })
+
+  it("allows frames only from the configured preview subdomains", async t => {
+    const { server } = await fixture(t, "preview.example.test")
+    const response = await server.app.inject({ url: "/sessions/sess-example", headers: { "accept-encoding": "br" } })
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.headers["content-encoding"], "br")
+    assert.equal(response.headers["content-security-policy"], "frame-src https://*.preview.example.test")
   })
 
   it("negotiates precompressed bytes without exposing alternate file URLs", async t => {
@@ -1516,7 +1527,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       // 1. Catalog endpoints
       const harnessesRes = await server.app.inject({ method: "GET", url: "/api/harnesses" })
       assert.equal(harnessesRes.statusCode, 200)
-      assert.equal(harnessesRes.json().harnesses.length, 5)
+      assert.equal(harnessesRes.json().harnesses.length, 6)
 
       // 2. Create session with initial prompt + operationKey
       const createRes = await server.app.inject({
@@ -2504,11 +2515,16 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const runner = createHttpServer((req, res) => {
       assert.equal(req.method, "GET")
       assert.match(req.url ?? "", /^\/turns\/[^/]+\/events\?/)
-      res.end([
+      const replay = req.url?.endsWith("&after=1") ? [
+        { type: "delta", text: " " },
+        { type: "message", text: "Saved answer " },
+        { type: "complete", text: "Saved answer " },
+      ] : [
         { type: "thought_delta", text: "Inspecting" },
         { type: "delta", text: "Replayed answer" },
         { type: "complete", text: "" },
-      ].map(event => JSON.stringify(event) + "\n").join(""))
+      ]
+      res.end(replay.map(event => JSON.stringify(event) + "\n").join(""))
     })
     await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
     t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
@@ -2540,6 +2556,17 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const events = await store.listEvents(sessionId)
     assert.equal(events.find(event => event.kind === "thought_delta")?.payload.text, "Inspecting")
     assert.equal(events.find(event => event.kind === "assistant_delta")?.payload.text, "Replayed answer")
+
+    // A legacy runner replays only the trailing space after the worker saved the visible prefix.
+    const { run: resumed } = await orchestrator.startTurn({
+      sessionId, userId, prompt: "Resume midway", initiator: { source: "web", userId },
+    })
+    await store.markSubmitted(resumed.id, null, false)
+    await store.appendEvent(sessionId, resumed.id, "assistant_delta", { text: "Saved answer" })
+    await store.advanceCursor(resumed.id)
+    await orchestrator.recoverTurn({ id: resumed.id, sessionId, runId: resumed.id, kind: "turn" }, new AbortController().signal)
+    const replayed = (await store.listEvents(sessionId)).filter(event => event.runId === resumed.id)
+    assert.deepEqual(workspaceOutput(replayed, true).filter(message => message.final).map(message => message.text), ["Saved answer "])
   })
 
   it("does not replay a submitted turn on a replacement runner", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {

@@ -76,6 +76,19 @@ test("history and harness handoff keep stopped work but exclude directions rejec
   assert.doesNotMatch(handoff, /revoked/)
 })
 
+test("Claude Code turns request a visible status before the first tool call", async t => {
+  const { turns, sessions, userId, session, run } = await historyFixture(t)
+  const next = await sessions.switchHarness({ sessionId: session.id, userId, harnessId: "claude-code" })
+  await run(next.id, "continue", "completed")
+  const turn = turns.at(-1)!
+  assert.equal(turn.harness.id, "claude-code")
+  const instructions = turn.workspaceInstructions ?? ""
+  assert.match(instructions, /Before your first tool call on a turn, write one short sentence of user-visible status text/)
+  assert.match(instructions, /concrete first step, not a generic acknowledgement\. Do this even when calling several tools/)
+  assert.match(instructions, /Make the tool call in the same response without waiting/)
+  assert.match(instructions, /If you answer without tools, skip the status sentence/)
+})
+
 test("history and harness handoff never split a correction from its speaker", async t => {
   const { config, turns, sessions, userId, source, run, store } = await historyFixture(t)
   // Only the authored text is stored in the clear. The accepted prompt can

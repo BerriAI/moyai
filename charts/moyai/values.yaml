@@ -21,6 +21,10 @@ podLabels: {}
 # External browser URL. Empty preserves the internal service URL for local/dev.
 publicUrl: ""
 
+previews:
+  # Dedicated DNS suffix for *.domain, routed to the preview service port.
+  domain: ""
+
 a2a:
   # Optional base URL advertised in agent cards. Empty uses publicUrl.
   advertisedBaseUrl: ""
