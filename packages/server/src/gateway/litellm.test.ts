@@ -289,6 +289,29 @@ describe("gateway model metadata", () => {
 })
 
 describe("gateway model catalog cache", () => {
+  it("does not cache a catalog fallback when its metadata waiter times out", { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    let resolveMetadata!: (response: Response) => void
+    const metadata = new Promise<Response>(resolve => { resolveMetadata = resolve })
+    const request = t.mock.fn(async (_id: string, path: string) => {
+      if (path === "/model/info") return metadata
+      assert.equal(path, "/v1/models")
+      return Response.json({ data: [{ id: "chat" }, { id: "search" }] })
+    })
+    const login = { account: async (id: string) => catalogAccount(id), request } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const list = () => gateway.listModels("user", "current", "sender", { includeAutoRouterLabels: false })
+    assert.equal(await gateway.modelPolicy("chat", "user", "current", { waitForMetadata: false }), undefined)
+    const first = list()
+    await setImmediate()
+    t.mock.timers.tick(1000)
+    assert.deepEqual((await first).map(model => model.id), ["chat", "search"])
+    resolveMetadata(Response.json({ data: [{ model_name: "search", model_info: { mode: "embedding" } }] }))
+    assert.deepEqual((await list()).map(model => model.id), ["chat"])
+    assert.deepEqual((await list()).map(model => model.id), ["chat"])
+    assert.deepEqual(request.mock.calls.map(call => call.arguments[1]), ["/model/info", "/v1/models", "/v1/models"])
+  })
+
   it("deduplicates concurrent loads, skips auto-router enrichment for membership, and filters non-chat models", async t => {
     const paths: string[] = []
     let release!: () => void

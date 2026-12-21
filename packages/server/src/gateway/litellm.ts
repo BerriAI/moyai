@@ -287,8 +287,8 @@ export class LiteLLMGateway {
       if (!cached.pending) return cached.result
       if (!waitForMetadata) return new Map<string, ModelCapabilities>()
       let timer: ReturnType<typeof setTimeout> | undefined
-      const timeout = new Promise<Map<string, ModelCapabilities>>(resolve => {
-        timer = setTimeout(() => resolve(new Map()), timeoutMs)
+      const timeout = new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), timeoutMs)
       })
       return Promise.race([cached.result, timeout]).finally(() => clearTimeout(timer))
     }
