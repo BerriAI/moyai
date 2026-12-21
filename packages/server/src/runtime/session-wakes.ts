@@ -106,7 +106,10 @@ export class SessionWakes {
         !["running", "waiting_approval"].includes(live.status)) throw new Error("This turn has ended.")
       const turn = await tx.turnStart(current.id, run.id)
       const source = turn?.source as Record<string, string> | undefined
-      if (source && (source.kind !== "slack" || source.ownerId || !source.linkId || !source.senderId)) {
+      if (
+        (source && (source.kind !== "slack" || source.ownerId || !source.linkId || !source.senderId))
+        || (await tx.listGatewayGrants(`slack:turn:${run.id}:participant:`)).length > 0
+      ) {
         throw new Error("Only the originating account can manage scheduled tasks.")
       }
       const rows = await tx.sessionWakes({ sessionId: current.id })

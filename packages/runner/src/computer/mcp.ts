@@ -5,6 +5,7 @@ import { SpanStatusCode } from "@opentelemetry/api"
 import { errors } from "playwright-core"
 import { z } from "zod"
 import { getRunnerTracer } from "../telemetry.js"
+import { failedTool } from "../tool-errors.js"
 import type { Computer } from "./computer.js"
 import type { Display } from "./display.js"
 
@@ -112,8 +113,18 @@ function browserFailureReason(error: unknown, signal: AbortSignal, started: bool
   return started ? "Browser operation failed." : "Could not prepare the desktop."
 }
 
-function browserFailureType(error: unknown, signal: AbortSignal) {
+function browserNavigationFailure(error: unknown, operation: string) {
+  if (operation !== "page.goto") return
+  if (error instanceof errors.TimeoutError || error instanceof BrowserDeadlineError) return "computer.browser_navigation_timeout"
+  if (error instanceof Error && /^(?:page\.goto: )?net::ERR_[A-Z0-9_]+\b/.test(error.message)) {
+    return "computer.browser_navigation_network_error"
+  }
+  return "computer.browser_navigation_failed"
+}
+
+function browserFailureType(error: unknown, signal: AbortSignal, navigation?: ReturnType<typeof browserNavigationFailure>) {
   if (signal.aborted && error === signal.reason) return "AbortError"
+  if (navigation) return navigation
   if (error instanceof BrowserDeadlineError) return "BrowserDeadlineError"
   if (error instanceof errors.TimeoutError) return "TimeoutError"
   if (error instanceof BrowserActionError) return "BrowserActionError"
@@ -161,12 +172,14 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
     return result
   } catch (error) {
     const reason = browserFailureReason(error, signal, started, operation)
+    const navigation = signal.aborted && error === signal.reason ? undefined : browserNavigationFailure(error, operation)
     span.setAttributes({
-      "moyai.tool.error.type": browserFailureType(error, signal),
+      "moyai.tool.error.type": browserFailureType(error, signal, navigation),
       "moyai.tool.error.operation": operation,
     })
     span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
     span.recordException({ message: reason })
+    if (navigation) return failedTool(navigation, reason)
     return { ...text(isDesktopControlError(error) ? error.message : reason), isError: true }
   } finally {
     clearTimeout(timer)

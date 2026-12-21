@@ -78,22 +78,35 @@ async function postRefusal(
     return
   }
   const thread = await workspace.threadFor(session)
+  const conversation = slackConversationId(target.channel, target.threadTs)
   if (!thread || thread.installation !== installation || thread.senderId !== target.senderId ||
-    thread.channel !== target.channel || thread.threadTs !== target.threadTs) return "thread_changed"
+    thread.channel !== target.channel) return "thread_changed"
+  if (slackConversationId(thread.channel, thread.threadTs) !== conversation &&
+    (source.delivery !== "dm" || source.threadTs !== target.threadTs ||
+      !await workspace.messages.ownsConversation(installation, target.senderId, conversation, session))) return "thread_changed"
   if (source.delivery !== "dm") {
-    const bot = await workspace.botClient(installation)
-    try {
-      await checkMembership(bot, thread.channel, target.senderId)
-    } catch (error) {
-      // Older installs can post but cannot list members. A signed owner
-      // message already identifies its reply thread. An actual denial, a
-      // failed lookup or a teammate's direction still requires verification.
-      if (!(error instanceof WebAPIPlatformError && error.data.error === "missing_scope"
-        && source.delivery === "thread" && target.threadTs && !source.ownerId)) throw error
+    const anonymous = source.anonymousRoute === "true"
+    if (anonymous) {
+      if (source.delivery !== "thread" || source.threadTs !== thread.threadTs ||
+        run.initiatorSource !== "slack" || run.initiatorUserId != null ||
+        !await workspace.steering.anonymousAuthorized(installation, thread.workspaceId, session, source, "delivery")) {
+        return "participant_unauthorized"
+      }
+    } else {
+      const bot = await workspace.botClient(installation)
+      try {
+        await checkMembership(bot, thread.channel, target.senderId)
+      } catch (error) {
+        // Older installs can post but cannot list members. A signed owner
+        // message already identifies its reply thread. An actual denial, a
+        // failed lookup or a teammate's direction still requires verification.
+        if (!(error instanceof WebAPIPlatformError && error.data.error === "missing_scope"
+          && source.delivery === "thread" && target.threadTs && !source.ownerId)) throw error
+      }
     }
     const speakers = await workspace.steering.participants(run.id)
     const checked = new Set<string>()
-    if (source.ownerId) speakers.push(source)
+    if (source.ownerId && !anonymous) speakers.push(source)
     for (const speaker of speakers) {
       if (!speaker || !await workspace.steering.authorized(installation, thread.workspaceId, session, speaker, checked)) {
         return "participant_unauthorized"
@@ -103,7 +116,6 @@ async function postRefusal(
   const latest = await store.getSession(session.id)
   if (!latest || latest.status === "archived" || latest.userId !== session.userId || latest.teamId !== session.teamId) return "session_changed"
   const current = await workspace.messages.linkedSender(installation, latest, target.senderId)
-  const conversation = target.threadTs ? `${target.channel}:${target.threadTs}` : target.channel
   if (current?.linkId === linkId && await workspace.messages.ownsConversation(installation, target.senderId, conversation, latest)) return
   return "conversation_unlinked"
 }
@@ -250,8 +262,10 @@ export async function shareWebMessages(
       }
       await renew()
       const sent = await deliverOnce(store, box, `slack:turn:${run.id}:web:${seq}`, { target, text },
-        () => postWebMessage(bot, target, text))
-      if (sent.ts) await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
+        () => postWebMessage(bot, target, text, session.id))
+      if (sent.ts) {
+        await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
+      }
     } catch (error) {
       if (!(error instanceof DeliveryError || error instanceof WebAPIPlatformError)) throw error
       return "Slack did not accept or confirm your web message. It may be missing from the Slack thread."

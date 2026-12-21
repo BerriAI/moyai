@@ -12,6 +12,7 @@ import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { createServer as createMoyaiServer } from "./index.js"
 import { loadConfig } from "./config.js"
+import { manageGateway } from "./gateway/management.js"
 import { observePostgresPool, registerHttpTelemetry, withSpan } from "./telemetry.js"
 
 it("observes current PostgreSQL pool utilization and acquire waiters by pool", async t => {
@@ -504,6 +505,30 @@ describe("@moyai/server end-to-end OTel traces", () => {
     } finally {
       await app.close()
     }
+  })
+
+  it("records the public management error detail on the HTTP span", async t => {
+    const app = Fastify()
+    t.after(() => app.close())
+    registerHttpTelemetry(app)
+    const url = "/api/internal/gateway/v1/management"
+    let status = 503
+    app.post(url, (request, reply) => manageGateway(request.body, async path =>
+      path === "/user/info?admin_mcp=true"
+        ? Response.json({ user_info: { user_role: "proxy_admin", user_id: "alice" } })
+        : Response.json({ detail: status === 503 ? "Security scanning is not configured" : "Reload the latest revision" }, { status }),
+    reply, async () => true, { enabled: true, team: false, personalKey: false, tools: async () => [] }))
+    const scan = () => app.inject({
+      method: "POST", url,
+      payload: { group: "skills", operation: { action: "scan_submission", submission_id: "pending" } },
+    })
+    assert.equal((await scan()).statusCode, 503)
+    status = 409
+    assert.equal((await scan()).statusCode, 409)
+    const [span, clientSpan] = exporter.getFinishedSpans().filter(s => s.name === "POST " + url)
+    assert.deepEqual(span?.status, { code: SpanStatusCode.ERROR, message: "HTTP 503: Security scanning is not configured" })
+    assert.deepEqual(clientSpan?.status, { code: SpanStatusCode.OK })
+    assert.equal(clientSpan?.attributes["moyai.gateway.error_detail"], "Reload the latest revision")
   })
 
   it("preserves explicit ERROR status set inside withSpan on normal return", async () => {

@@ -1,6 +1,14 @@
 import { z } from "zod"
 import { SkillName } from "./skills.js"
 
+export function safeManagementErrorDetail(value: unknown): string | undefined {
+  if (typeof value !== "string") return
+  const line = value.trimStart().split(/\r\n|[\r\n\u2028\u2029]/, 1)[0].trimEnd()
+  if (!line || /[\p{C}<>{}\[\]:=@\\]/u.test(line)) return
+  if (/\b(?:Bearer|Basic)\s+\S|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.-]+|\b[A-Za-z0-9_-]{24,}\b/i.test(line)) return
+  return line.length > 300 ? line.slice(0, 299) + "…" : line
+}
+
 // Only these action names cross the discovery boundary. Routes and credentials
 // belong to the server. A fresh LiteLLM identity is checked on each invocation.
 export const resourceId = z.string().regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,254}$/)
@@ -64,8 +72,6 @@ const write = [
   operation("upload", { archive, metadata: upload.optional(), version }),
   operation("import", { source, metadata: upload.optional(), version }),
   operation("register_reference", { metadata: upload, source: z.record(z.string()) }),
-  operation("scan_archive", { archive }),
-  operation("scan_source", { source }),
   operation("update", { ...prior, changes: z.object({ ...metadata, source: z.record(z.string()).optional() }).strict() }),
   operation("replace_archive", { ...named, expected_updated_at: z.string().trim().min(1), archive, version }),
   operation("refresh", { ...prior, ref: z.string().optional(), version }),

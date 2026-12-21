@@ -528,6 +528,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     let bearer = ""
     let role = "internal_user"
     let connected: boolean | undefined = false
+    let scanResponse = () => Response.json({ detail: "Security scanning is not configured", headers: { cookie: "internal-only" } }, { status: 503 })
     const artifact = { artifact_id: crypto.randomUUID(), title: "Release", visibility: "private", updated_at: null, can_edit: false }
     const selectors: string[] = []
     const writes: string[] = []
@@ -564,6 +565,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         selectors.push(selected)
         return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: selected.split(",").map(name => ({ name })) } })
       }
+      if (url === gatewayUrl + "/skill-hub/submissions/pending/scan") return scanResponse()
       writes.push(url.slice(gatewayUrl.length))
       if (url === gatewayUrl + "/v1/mcp/server/mail/user-credential") {
         assert.deepEqual(JSON.parse(String(init?.body)), { credential: "example-value", save: true })
@@ -663,6 +665,18 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
     assert.equal((await browser(remove)).statusCode, 403)
     role = "proxy_admin"
+    const scan = { group: "skills", operation: { action: "scan_submission", submission_id: "pending" } }
+    const unavailable = await call(scan)
+    assert.equal(unavailable.statusCode, 503)
+    assert.deepEqual(unavailable.json(), { error: "Gateway rejected the action.", detail: "Security scanning is not configured" })
+    scanResponse = () => Response.json({ detail: "Cookie: auth=private-value" }, { status: 502 })
+    const unsafe = await call(scan)
+    assert.equal(unsafe.statusCode, 502)
+    assert.deepEqual(unsafe.json(), { error: "Gateway rejected the action." })
+    scanResponse = () => new Response("x".repeat(5000), { status: 504 })
+    const oversized = await call(scan)
+    assert.equal(oversized.statusCode, 504)
+    assert.deepEqual(oversized.json(), { error: "Gateway rejected the action." })
     const admin = (await call(discovery)).json()
     assert.deepEqual((await browser(discovery)).json(), admin)
     assert.ok(admin.skills.includes("delete"))

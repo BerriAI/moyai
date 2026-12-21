@@ -277,5 +277,8 @@ describe("built-in orchestration skill", () => {
     const loadPayload = await loadRes.json() as { result: { content: Array<{ text: string }> } }
     assert.ok(loadPayload.result.content[0].text.includes("create_session"))
     assert.ok(loadPayload.result.content[0].text.includes("send_message"))
+    assert.match(loadPayload.result.content[0].text, /External review bots such as Greptile and Bugbot do not trigger/)
+    assert.match(loadPayload.result.content[0].text, /delegated timers and GitHub event wakes do not inherit the owner's GitHub credentials/)
+    assert.match(loadPayload.result.content[0].text, /Report registration or access blockers/)
   })
 })

@@ -19,7 +19,7 @@ import {
 } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 import type { DirectoryUser, SessionPullRequest, Store } from "../db/store.js"
-import type { GatewaySpendFetcher, GatewaySpendLogEntry } from "../gateway/spend.js"
+import type { GatewaySpendFetcher, GatewaySpendEntry } from "../gateway/spend.js"
 import { readTeamAliases } from "../team-aliases.js"
 
 const MS_PER_DAY = 86_400_000
@@ -150,16 +150,10 @@ export class UsageAnalyticsService {
     const effectiveScope: UsageAnalyticsScope = canViewAll && query.scope === "all" ? "all" : "mine"
     const window = buildDateWindow(query.days, this.now())
 
-    const [allScopedSessions, directoryUsers, teamAliases, spendResult] = await Promise.all([
+    const [allScopedSessions, directoryUsers, teamAliases] = await Promise.all([
       this.store.listSessions(effectiveScope === "mine" ? user.id : undefined),
       canViewAll ? this.store.listUsers() : Promise.resolve<DirectoryUser[]>([]),
       readTeamAliases(this.store),
-      this.spendClient.fetchSpendLogs({
-        startDate: window.previousStartDate,
-        endDate: window.endDate,
-        userId: user.id,
-        refresh: query.refresh,
-      }),
     ])
 
     const filters = this.collectFilters(allScopedSessions, teamAliases)
@@ -168,6 +162,18 @@ export class UsageAnalyticsService {
       if (query.teamId && session.teamId !== query.teamId) return false
       if (query.harnessId && session.harnessId !== query.harnessId) return false
       return true
+    })
+
+    // Only sessions that could have spent in either window need a per-session rollup lookup.
+    const spendSessionIds = filteredSessions
+      .filter(session => Date.parse(session.lastActiveAt || session.createdAt) >= window.previousStartMs)
+      .map(session => session.id)
+    const spendResult = await this.spendClient.fetchSpend({
+      startDate: window.previousStartDate,
+      endDate: window.endDate,
+      sessionIds: spendSessionIds,
+      userId: user.id,
+      refresh: query.refresh,
     })
 
     const currentSessions = filteredSessions.filter(session => {
@@ -199,6 +205,18 @@ export class UsageAnalyticsService {
     const sessionSpend = new Map<string, SessionSpendAccumulator>()
     const dailySpend = new Map<string, { spendUsd: number; totalTokens: number; spendByFeature: Record<UsageAnalyticsFeature, number> }>()
     const modelSpend = new Map<string, { provider: string; spendUsd: number; totalTokens: number; sessions: Set<string>; runs: number }>()
+    const addModelSpend = (model: string, provider: string, spendUsd: number, tokens: number) => {
+      const bucket = modelSpend.get(model) ?? {
+        provider: provider || inferProviderFromModel(model),
+        spendUsd: 0,
+        totalTokens: 0,
+        sessions: new Set<string>(),
+        runs: 0,
+      }
+      bucket.spendUsd += spendUsd
+      bucket.totalTokens += tokens
+      modelSpend.set(model, bucket)
+    }
 
     let totalSpendUsd = 0
     let previousSpendUsd = 0
@@ -251,20 +269,21 @@ export class UsageAnalyticsService {
         acc.promptTokens += entry.promptTokens
         acc.completionTokens += entry.completionTokens
         sessionSpend.set(matchedSession.id, acc)
+        // Rollups don't split a session's spend by model, so count the session under its configured model.
+        if (matchedSession.modelId) {
+          addModelSpend(matchedSession.modelId, "", 0, 0)
+          modelSpend.get(matchedSession.modelId)!.sessions.add(matchedSession.id)
+        }
       }
 
-      const modelKey = entry.model || matchedSession?.modelId || "unknown"
-      const modelBucket = modelSpend.get(modelKey) ?? {
-        provider: entry.provider || inferProviderFromModel(modelKey),
-        spendUsd: 0,
-        totalTokens: 0,
-        sessions: new Set<string>(),
-        runs: 0,
-      }
-      modelBucket.spendUsd += entry.spendUsd
-      modelBucket.totalTokens += entry.totalTokens
-      if (matchedSession) modelBucket.sessions.add(matchedSession.id)
-      modelSpend.set(modelKey, modelBucket)
+      // Session-attributed spend gets its model split from spendResult.sessionModels below.
+      if (!entry.model) continue
+      addModelSpend(entry.model, entry.provider, entry.spendUsd, entry.totalTokens)
+    }
+
+    for (const row of spendResult.sessionModels ?? []) {
+      if (row.date < window.startDate || row.date > window.endDate) continue
+      addModelSpend(row.model, row.provider, row.spendUsd, row.totalTokens)
     }
 
     const sessionRows: UsageAnalyticsSessionRow[] = currentSessions
@@ -511,7 +530,6 @@ export class UsageAnalyticsService {
       gateway: {
         source: spendResult.source,
         ...(spendResult.message ? { message: spendResult.message } : {}),
-        ...(spendResult.truncated ? { truncated: true } : {}),
       },
       summary: {
         totalSpendUsd,
@@ -548,7 +566,7 @@ export class UsageAnalyticsService {
     }
   }
 
-  private isMoyaiLog(entry: GatewaySpendLogEntry): boolean {
+  private isMoyaiLog(entry: GatewaySpendEntry): boolean {
     return entry.tags.some(tag => tag.toLowerCase() === "moyai" || tag.toLowerCase().startsWith("moyai:"))
   }
 
