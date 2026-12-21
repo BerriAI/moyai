@@ -47,10 +47,10 @@ export function slackBotRedirectUrl(redirectUrl: string) {
 }
 const messageScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history"] as const
 const channelScopes = ["channels:read", "groups:read"] as const
+export const slackCustomizeScope = "chat:write.customize"
 export const slackBotScopes = [...messageScopes, "users:read"]
 // Existing installations can still handle mentions without membership or file access.
-export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write"]
-export const slackCustomizeScope = "chat:write.customize"
+export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write", slackCustomizeScope]
 export const slackManagedBotScopes = [...messageScopes, ...channelScopes, "channels:join", slackCustomizeScope] as const
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
 export const slackAppHome = { messages_tab_enabled: true, messages_tab_read_only_enabled: false }

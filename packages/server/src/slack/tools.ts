@@ -6,6 +6,7 @@ import { z } from "zod"
 import type { ConnectorOAuth } from "../gateway/connector-oauth.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
+import { dmSessionTag } from "./dm-metadata.js"
 import { result } from "./result.js"
 import { registerSearch } from "./search.js"
 import { pageInfo, replyPage, threadMessage } from "./thread.js"
@@ -105,6 +106,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
         ? formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
         : formatted
       const sent = await bot.chat.postMessage({
+        ...dmSessionTag(channel, threadTs, access.sessionId),
         channel, ...(threadTs && { thread_ts: threadTs }), text: safeText, unfurl_links: false, unfurl_media: false,
       })
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
@@ -160,6 +162,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       const text = `Connect ${match.name}: authorize once and its tools work in this and future sessions.`
       const receipt = await access.once(extra.requestId, { channel: dest.channel, threadTs: dest.threadTs, text }, async () => {
         const sent = await dest.bot.chat.postMessage({
+          ...dmSessionTag(dest.channel, dest.threadTs, access.sessionId),
           channel: dest.channel, ...(dest.threadTs && { thread_ts: dest.threadTs }),
           text, blocks: connectorAuthBlocks(match.name, connectors.connectUrl(match.id)),
           unfurl_links: false, unfurl_media: false,
