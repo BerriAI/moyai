@@ -132,16 +132,16 @@ function repositoryPermissions(installation: Installation, access: RepositoryAcc
     for (const key of ["contents", "pull_requests", "issues", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
       if (permission(granted[key]) !== "none") requested[key] = "read"
     }
-    if (!Object.keys(requested).length) throw pullRequestError(403)
+    if (!Object.keys(requested).length) throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
   } else if (access === "git-read" || access === "pr-read") {
     const key = access === "git-read" ? "contents" : "pull_requests"
-    if (permission(granted[key]) === "none") throw pullRequestError(403)
+    if (permission(granted[key]) === "none") throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
     requested[key] = "read"
   } else {
     const scope = access === "comment" ? (granted.issues === "write" ? "issues" : "pull_requests") : access
     const keys = scope === "open-pr" || scope === "auto-merge" ? ["contents", "pull_requests"] : [scope]
     for (const key of keys) {
-      if (granted[key] !== "write") throw pullRequestError(403)
+      if (granted[key] !== "write") throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
       requested[key] = "write"
     }
   }
@@ -372,13 +372,13 @@ export class GitHubAccess {
   private async repositoryCredential(userId: string | undefined, repository: string, access: RepositoryAccess, mode: GitHubWriteMode = "user-or-app") {
     const settings = await this.connections.settings()
     const link = userId ? await this.connections.token(userId, this.connections.client(settings)) : null
-    if (mode === "linked-user" && !link?.token) throw new GitHubAccessError("Connect your GitHub account to write to GitHub.", 403)
+    if (mode === "linked-user" && !link?.token) throw new GitHubAccessError("Connect your GitHub account to write to GitHub.", 403, "github_not_connected")
     const app = this.connections.app(settings)
-    if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403)
+    if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403, "github_not_connected")
     const [owner, name] = repository.split("/")
     const repoPath = `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`
     if (!this.matchesOrganization(owner!)) {
-      throw new GitHubAccessError("This repository is outside the configured GitHub organization.", 403)
+      throw new GitHubAccessError("This repository is outside the configured GitHub organization.", 403, "repo_outside_org")
     }
     const installationToken = async () => {
       const installed = await this.request(`${repoPath}/installation`, this.appJwt(app!))
@@ -591,21 +591,24 @@ export class GitHubAccess {
     if (!response.ok) throw pullRequestError(response.status)
     const parsedRepo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })
       .safeParse(await this.readJson(response))
-    if (!parsedRepo.success) throw new GitHubAccessError("GitHub returned invalid repository details.")
+    if (!parsedRepo.success) throw new GitHubAccessError("GitHub returned invalid repository details.", 502, "invalid_github_response")
     const repo = parsedRepo.data
     if (`${repo.owner.login}/${repo.name}`.toLowerCase() !== input.repository.toLowerCase()) throw pullRequestError(404)
-    if ((link && repo.permissions?.push !== true) || repo.archived) {
-      throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403)
+    if (repo.archived) {
+      throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403, "repo_archived")
+    }
+    if (link && repo.permissions?.push !== true) {
+      throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403, "repo_write_denied")
     }
     const base = input.baseBranch ?? repo.default_branch
     if (input.branch === base || input.branch === repo.default_branch) {
-      throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422)
+      throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422, "default_branch_head")
     }
     const prSchema = z.object({ number: z.number().int().positive(), base: z.object({ ref: z.string() }) })
     const body = withMoyaiPrAttribution(input.body)
     const findOpenPullRequest = async (baseFilter?: string) => {
       const existing = prSchema.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter))
-      if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
+      if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.", 502, "invalid_github_response")
       return existing.data[0]
     }
     if (input.updateExisting) {
@@ -615,7 +618,7 @@ export class GitHubAccess {
       if (existing !== undefined) {
         if (input.updateDescription) {
           if (existing.base.ref !== base) {
-            throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+            throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422, "existing_pr_base_mismatch")
           }
           await push(token)
           await assertActive?.()
@@ -628,13 +631,13 @@ export class GitHubAccess {
       }
     }
     if (input.baseBranch !== undefined) {
-      const missingBase = () => new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422)
+      const missingBase = () => new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422, "base_branch_not_found")
       if (base === "." || base === "..") throw missingBase()
       const branch = await this.request(`${repoPath}/branches/${encodeURIComponent(base)}`, token)
       if (branch.status === 404) throw missingBase()
       if (!branch.ok) throw pullRequestError(branch.status)
       const parsedBranch = z.object({ name: z.string() }).safeParse(await this.readJson(branch))
-      if (!parsedBranch.success) throw new GitHubAccessError("GitHub returned invalid branch details.")
+      if (!parsedBranch.success) throw new GitHubAccessError("GitHub returned invalid branch details.", 502, "invalid_github_response")
       if (parsedBranch.data.name !== base) throw missingBase()
     }
     await push(token)
@@ -649,7 +652,7 @@ export class GitHubAccess {
         if (existing !== undefined) {
           if (input.updateDescription) {
             if (existing.base.ref !== base) {
-              throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+              throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422, "existing_pr_base_mismatch")
             }
             await assertActive?.()
             const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
@@ -662,7 +665,7 @@ export class GitHubAccess {
     }
     if (!created.ok) throw pullRequestError(created.status)
     const result = z.object({ number: z.number().int().positive() }).safeParse(await this.readJson(created))
-    if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.")
+    if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.", 502, "invalid_github_response")
     return prUrl(result.data.number)
   }
 
@@ -1337,16 +1340,19 @@ async function pullRequestLookupError(response: Response) {
 
 function pullRequestError(status: number, validation = "") {
   switch (status) {
-    case 401: return new GitHubAccessError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403)
-    case 403: return new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403)
-    case 404: return new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404)
+    case 401: return new GitHubAccessError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403, "github_auth_expired")
+    case 403: return new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "github_access_denied")
+    case 404: return new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404, "repo_not_found")
     case 422: {
-      const message = /no commits between/i.test(validation) ? "There are no commits to open a pull request with. Commit changes on your branch first."
-        : /pull request already exists/i.test(validation) ? "A pull request is already open for this branch on GitHub."
-        : "GitHub could not open the pull request. Check the branch, its commits, and the pull request title."
-      return new GitHubAccessError(message, 422)
+      if (/no commits between/i.test(validation)) {
+        return new GitHubAccessError("There are no commits to open a pull request with. Commit changes on your branch first.", 422, "no_commits")
+      }
+      if (/pull request already exists/i.test(validation)) {
+        return new GitHubAccessError("A pull request is already open for this branch on GitHub.", 422, "pr_already_exists")
+      }
+      return new GitHubAccessError("GitHub could not open the pull request. Check the branch, its commits, and the pull request title.", 422, "github_validation_failed")
     }
-    default: return new GitHubAccessError("GitHub could not complete the pull request request. Try again shortly.")
+    default: return new GitHubAccessError("GitHub could not complete the pull request request. Try again shortly.", 502, "github_api_error")
   }
 }
 
