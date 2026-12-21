@@ -64,6 +64,7 @@ import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-id
 import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
+import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
@@ -362,6 +363,7 @@ export class SessionOrchestrator {
   readonly pullRequestEvents: PullRequestEvents
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
+  readonly goals: GoalManager
 
   constructor(
     private readonly config: AppConfig,
@@ -382,6 +384,7 @@ export class SessionOrchestrator {
     this.box = new SecretBox(config.sessionSecret)
     this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
+    this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
     this.pullRequestEvents = new PullRequestEvents(store, this.github, {
       notify: event => this.wakes.notify(event),
     })
@@ -559,8 +562,12 @@ export class SessionOrchestrator {
         state.dirty = false
         const sessions = (await this.store.listSessions(state.userId, { sidebar: true })).map(s => ({ ...s, sandboxEndpoint: null }))
         if (state.closed || !state.viewers.size) return
-        // The web client refreshes the sidebar on a frame, including folder-only edits.
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId)])
+        // The web client refreshes the sidebar on a frame, including folder-only edits
+        // and goal-only changes (the SSE route re-attaches live goals per delivery).
+        const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
+          .filter(goal => goal.userId === state.userId)
+          .map(goal => [goal.sessionId, goal.updatedAt])
+        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)
@@ -1040,8 +1047,12 @@ export class SessionOrchestrator {
         },
         () => store.createSession(sessionDraft),
       )
-      const background = input.background || !!automation || !!(input.parentSessionId && input.parentRunId &&
-        (await store.turnStart(input.parentSessionId, input.parentRunId))?.background)
+      const parentTurn = input.parentSessionId && input.parentRunId
+        ? await store.turnStart(input.parentSessionId, input.parentRunId) : undefined
+      // A worker started from the owner's authorized timer wake keeps the
+      // owner's access when orchestration already cleared delegation.
+      const ownerWake = input.delegateMcp === true && parentTurn?.interactive === true
+      const background = input.background || !!automation || (!!parentTurn?.background && !ownerWake)
       const initiator = !background ? input.initiator : undefined
       const interactive = !!initiator && (await BotPolicy.load(store, session))?.isPrivateChat === true
       const delegateMcp = !!initiator && input.delegateMcp === true && !interactive && !!bot && !!input.parentSessionId
@@ -1137,7 +1148,11 @@ export class SessionOrchestrator {
     // Only an owner-authorized timer supplies a principal on a follow-up.
     const timer = params.followup && operationKey.startsWith(wakePrefix) && params.interactive
       && params.initiator?.userId === session.userId
-    const initiator = !params.background && (!params.followup || timer) && params.initiator
+    // A non-bot child turn that orchestration delegated keeps the owner
+    // principal even when background, so its inherited MCP grant passes the
+    // relay's run-initiator check. Bot children stay on their bot's policy.
+    const delegatedChild = params.taskOrigin?.delegateMcp === true && !session.botId
+    const initiator = (!params.background || delegatedChild) && (!params.followup || timer) && params.initiator
     const run = await store.createRun({
       id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
       prompt: params.prompt, harnessId: session.harnessId, modelId,
@@ -1856,6 +1871,12 @@ export class SessionOrchestrator {
     // later session wake must not inherit the automation's authority.
     const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
       && (!session.botId || policy?.isOwnedBy(run.initiatorUserId) === true)
+    // A turn a parent started in a child session keeps the parent turn's owner
+    // MCP grant: orchestration marks those runs with taskOrigin.delegateMcp
+    // only when the calling turn held the grant itself, so children work with
+    // the same connector access as the session that spawned them.
+    const inheritedMcp = !taskMcp && !allowTools && delegateMcp
+      && !session.taskKey && !!session.parentSessionId && !session.botId
     const slackSource = source as { kind?: string; connectorId?: string } | undefined
     const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
       && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
@@ -1873,7 +1894,7 @@ export class SessionOrchestrator {
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
-          connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : undefined,
+          connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : inheritedMcp ? "inherited" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
@@ -1953,7 +1974,9 @@ export class SessionOrchestrator {
       ? (await this.credentials.github.originalRequester(sessionId))?.initiatorUserId : null
     const canRequestHandoff = originalRequester && originalRequester !== userId
     const handoffOnly = Boolean(canRequestHandoff && !repositories.repositories?.length)
-    const delegationPayload = toolBinding && ((session.isBotChat && policy?.isPrivateChat && userId === session.userId)
+    // A task-scoped inherited child holds only what its background parent held:
+    // the connector token. GitHub delegation and workload identity stay out.
+    const delegationPayload = toolBinding && !inheritedMcp && ((session.isBotChat && policy?.isPrivateChat && userId === session.userId)
       || repositories.promptPrefix || canRequestHandoff || pending.length)
       ? internalMcpAccess(this.config, "delegation", {
         ...toolBinding, repositories: repositories.repositories ?? [],
@@ -1961,10 +1984,20 @@ export class SessionOrchestrator {
       }) : undefined
     if (delegationPayload) secrets.push(delegationPayload.token)
     const sessionLookup = allowTools && toolBinding && (!policy || policy.canSearchSessions) ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
+    const onePasswordGrant = allowTools ? await this.credentials.onePassword.forTurn(session, run) : undefined
+    if (onePasswordGrant) secrets.push(onePasswordGrant)
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
     if (sessionLookup) secrets.push(sessionLookup.token)
-    const orchestration = toolBinding && userId === session.userId ? internalMcpAccess(this.config, "orchestration", toolBinding) : undefined
+    // The admitted automation task turn may orchestrate children even though
+    // it runs without a human principal; its creator is the session owner
+    // (verified at admission) and the grant check matches run.initiatorUserId.
+    const orchestrationUserId = userId
+      ?? (automation && session.automationId && session.taskKey === run.operationKey ? run.initiatorUserId : null)
+    const orchestration = session.sandboxId && orchestrationUserId && orchestrationUserId === session.userId
+      ? internalMcpAccess(this.config, "orchestration", {
+        sessionId, runId: run.id, userId: orchestrationUserId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      }) : undefined
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
@@ -1973,14 +2006,14 @@ export class SessionOrchestrator {
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.hasMemory ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
     const bundle = await this.credentials.turnBundle(session, run, harness.id, repositories, access, workspace, gatewayMcpToken)
-    const handoffHint = handoffOnly
+    const handoffHint = delegationPayload && handoffOnly
       ? "This turn is handoff-only for GitHub pull requests and cannot push or open a PR directly. To request approval from the original requester, call open_pull_request with asOriginalRequester: true and an explicit baseBranch."
       : undefined
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
     secrets.push(...bundle.redactions)
     let workloadIdentity
     let cloudAccessHint
-    if (userId === session.userId && this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
+    if (userId === session.userId && !inheritedMcp && this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
       const owner = await this.store.getUser(session.userId).catch(() => null)
       // Directory deployments resolve the owner's current team so announced
       // targets match the team claim minted tokens will actually carry.
@@ -1997,7 +2030,7 @@ export class SessionOrchestrator {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
       workspacePreparation,
-      delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
+      delegation: delegationPayload, sessionLookup, onePasswordGrant, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [
@@ -2893,11 +2926,12 @@ export class SessionOrchestrator {
                 current.sandboxId !== run.sandboxId || current.writerEpoch !== run.writerEpoch) {
               throw new Error("Runner binding changed during interrupt")
             }
+            if ((nativeSessionId === null || (completion && typeof nativeSessionId === "string")) &&
+                nativeSessionId !== current.nativeSessionId) {
+              await tx.updateSession(session.id, { nativeSessionId })
+            }
             if (ok) return
             if (completion) {
-              if (typeof nativeSessionId === "string" && nativeSessionId !== current.nativeSessionId) {
-                await tx.updateSession(session.id, { nativeSessionId })
-              }
               await finish(active, "completed", completion.text, completion)
             } else await finish(active, "interrupted", "Run interrupted by user")
             return true
@@ -3110,6 +3144,7 @@ export class SessionOrchestrator {
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
       prompt, ...(continuation && { message: continuation.message, onQueued: continuation.onQueued }),
     })
+    if (wake.goalId && !queued.deduplicated) await this.goals.bindVerificationRun(tx, queued.run)
     return () => this.dispatchTaskFollowup(queued)
   }
 

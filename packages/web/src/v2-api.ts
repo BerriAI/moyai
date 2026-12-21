@@ -21,6 +21,7 @@ import type {
   InstallGitSandboxPluginInput,
   UpdateSandboxPluginInput,
   Session,
+  SessionGoal,
   SessionProfile,
   SessionProfiles,
   SessionFolder,
@@ -149,6 +150,9 @@ export function startBacklogTask(sessionId: string, draft: NonNullable<Session["
 export const api = {
   artifact: <T>(path: string, init?: RequestInit) => req<T>("/api/artifacts" + path, { ...init, cache: "no-store" }),
   secretNames: () => req<{ names: string[] }>("/api/settings/secrets"),
+  onePassword: () => req<{ vaults: string[] }>("/api/admin/onepassword"),
+  changeOnePassword: (token: string | null) =>
+    req<{ vaults: string[] }>("/api/admin/onepassword", { method: "PUT", body: JSON.stringify({ token }) }),
   changeSecret: (name: string, value: string | null) =>
     req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value }) }),
   authConfig: (signal?: AbortSignal) => req<AuthOptions>("/api/auth/config", { signal }),
@@ -245,6 +249,8 @@ export const api = {
     `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
   editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+  controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
+    req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
   listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(

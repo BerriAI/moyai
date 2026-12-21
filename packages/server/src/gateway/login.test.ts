@@ -595,7 +595,9 @@ describe("delegated LiteLLM sign-in", () => {
     const run = await store.getRun(scheduled.runId)
     assert.equal(run?.initiatorUserId, userId)
     assert.equal(run?.initiatorSource, "automation")
-    assert.equal(scheduled.orchestration, undefined)
+    // The admitted automation task turn may orchestrate children, but gets no
+    // GitHub delegation, git relay, or personal secrets.
+    assert.ok(scheduled.orchestration)
     assert.equal(scheduled.delegation, undefined)
     assert.equal(scheduled.env.MOYAI_GIT_READ_RELAY, undefined)
     assert.deepEqual(scheduled.personalSecrets, {})
