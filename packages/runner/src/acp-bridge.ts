@@ -2017,18 +2017,15 @@ export class AcpBridge {
                 expired: false } : undefined
               if (tracked) hermesApprovals.set(callId, tracked)
               pausePromptTimeout()
-              const approvalSpan = getRunnerTracer().startSpan(
-                "moyai.runner.approval",
-                {
-                  attributes: {
-                    "moyai.session_id": req.sessionId,
-                    "moyai.run_id": req.runId,
-                    "moyai.approval_id": approvalId,
-                    "moyai.tool.name": redactRunnerText(toolName),
-                  },
-                },
-                promptContext,
-              )
+              const tracer = getRunnerTracer()
+              const attributes = {
+                "moyai.session_id": req.sessionId,
+                "moyai.run_id": req.runId,
+                "moyai.approval_id": approvalId,
+                "moyai.tool.name": redactRunnerText(toolName),
+              }
+              const approvalSpan = tracer.startSpan("moyai.runner.approval", { attributes }, promptContext)
+              tracer.startSpan("moyai.runner.approval.start", { attributes }, promptContext).end()
               activeApprovalSpans.set(approvalId, approvalSpan)
               try {
                 const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))

@@ -2699,6 +2699,40 @@ describe("ACP process reuse", () => {
     assert.ok(!JSON.stringify(events).includes(secret))
   })
 
+  it("exports an approval start before a decision is made", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const req = request()
+    const secret = randomUUID()
+    let approvalId: string | undefined
+    let inFlight: ReturnType<InMemorySpanExporter["getFinishedSpans"]> | undefined
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...req, prompt: "approve:" + secret }, root, new AbortController().signal, event => {
+        if (event.type !== "approval_request") return
+        approvalId = event.approvalId
+        inFlight = exporter.getFinishedSpans().slice()
+        assert.ok(bridge.resolveApproval(event.approvalId, true))
+      },
+    ))
+
+    const start = inFlight?.find(span => span.name === "moyai.runner.approval.start")
+    assert.ok(start, "approval start should already be visible while the decision is pending")
+    assert.deepEqual(start.attributes, {
+      "moyai.session_id": req.sessionId,
+      "moyai.run_id": req.runId,
+      "moyai.approval_id": approvalId,
+      "moyai.tool.name": "[REDACTED]",
+    })
+    assert.ok(!inFlight?.some(span => span.name === "moyai.runner.approval"))
+    const approval = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.approval")
+    assert.equal(approval?.attributes["moyai.approval.approved"], true)
+    assert.equal(approval?.parentSpanId, start.parentSpanId)
+  })
+
   it("exports a stalled tool's start before the ACP prompt times out", async t => {
     const bridge = new AcpBridge({ promptTimeoutMs: 500 })
     const exporter = new InMemorySpanExporter()
