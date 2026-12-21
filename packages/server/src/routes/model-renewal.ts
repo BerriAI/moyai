@@ -72,14 +72,13 @@ export async function withModelRenewal<T>(
         const interval = next === null ? 2000 : backoff
         const remaining = Math.ceil(remainingWait())
         await delay(Math.min(interval, remaining), undefined, { signal })
-        if (remaining <= interval) throw error
         backoff = Math.min(15_000, backoff * 2)
-        remainingWait()
         next = await login.resolveRunRevision(access.userId, access.runRevision)
+        if (remaining <= interval && (next === null || (error instanceof RenewalUnavailable && next === revision))) throw error
         if (next !== null) break
       }
       await checkOwner()
-      remainingWait()
+      if (error instanceof RenewalUnavailable && next === revision) remainingWait()
       revision = next
     }
   }

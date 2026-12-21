@@ -405,9 +405,10 @@ describe("gateway-relay tracing", () => {
     trace.disable()
   })
 
-  for (const mode of ["sign-in SSE", "sign-in JSON", "renewal outage", "headers stalled", "first chunk stalled", "midstream stall", "empty SSE", "slow JSON"] as const) {
+  for (const mode of ["sign-in SSE", "sign-in JSON", "sign-in during final wait", "renewal outage", "headers stalled", "first chunk stalled", "midstream stall", "empty SSE", "slow JSON"] as const) {
     it(mode === "empty SSE" ? "completes an empty upstream SSE response"
       : mode === "slow JSON" ? "does not time out a slow non-streaming model response"
+      : mode === "sign-in during final wait" ? "resumes a model request when sign-in recovers during the final wait"
       : `bounds a model request when ${mode}`, { timeout: 5000 }, async t => {
       const timeoutNames = ["MOYAI_MODEL_RENEWAL_TIMEOUT_MS", "MOYAI_GATEWAY_IDLE_TIMEOUT_MS"]
       for (const name of timeoutNames) {
@@ -426,6 +427,7 @@ describe("gateway-relay tracing", () => {
       const authError = mode === "renewal outage" ? new RenewalUnavailable() : new SignInRequired()
       const authFailure = mode.startsWith("sign-in") || mode === "renewal outage"
       const firstEvent = 'event: message_start\ndata: {"type":"message_start"}\n\n'
+      let resolutions = 0
       const timers: ReturnType<typeof setTimeout>[] = []
       t.after(() => timers.forEach(timer => clearTimeout(timer)))
       let upstreamSignal: AbortSignal | null | undefined
@@ -433,6 +435,9 @@ describe("gateway-relay tracing", () => {
         if (url === `${issuer}/token`) return Response.json(token)
         if (url === `${issuer}/model/info`) return Response.json({ data: [] })
         assert.equal(url, `${issuer}/v1/messages`)
+        if (mode === "sign-in during final wait" && resolutions === 2) {
+          return new Response(firstEvent, { headers: { "content-type": "text/event-stream" } })
+        }
         if (authFailure) throw authError
         const signal = upstreamSignal = init?.signal
         if (mode === "slow JSON") {
@@ -481,9 +486,9 @@ describe("gateway-relay tracing", () => {
       const capability = accounts.seal("run", {
         userId: user.id, revision, runRevision: "run-revision", runId: run.id, expires: Date.now() + 60_000,
       })
-      let resolutions = 0
       t.mock.method(AccountLogin.prototype, "resolveRunRevision", async () => {
-        if (++resolutions > 1) throw new Error("Renewal exceeded its deadline.")
+        if (++resolutions > 2) throw new Error("Renewal exceeded its deadline.")
+        if (mode === "sign-in during final wait" && resolutions === 2) return revision
         return mode === "renewal outage" ? revision : null
       })
 
@@ -513,6 +518,11 @@ describe("gateway-relay tracing", () => {
       if (mode === "slow JSON") {
         assert.deepEqual(res.json(), { result: "ready" })
         assert.deepEqual(span?.events, [])
+        return
+      }
+      if (mode === "sign-in during final wait") {
+        assert.equal(res.body, ": waiting for sign-in\n\n" + firstEvent)
+        assert.equal(resolutions, 2)
         return
       }
       if (status === 200) {
