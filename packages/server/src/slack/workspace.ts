@@ -15,7 +15,7 @@ import { parseSlackCommand, SlackSessionCommands, type SlackModelCatalog, type S
 import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
 import { ProfileStore } from "../profiles.js"
 import { SlackSteering } from "./steering.js"
-import { slackDecision, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
+import { slackDecision, slackPostDelivered, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
 import { checkMembership, replyPage, slackFiles, slackShares, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -192,18 +192,25 @@ export interface SlackTarget {
   senderId: string
 }
 
-export function formatSlackReply(text: string, link?: string) {
-  let formatted = text
+function formatSlackBody(text: string) {
   try {
-    formatted = slackifyMarkdown(text).trimEnd() || text
+    return slackifyMarkdown(text).trimEnd() || text
   } catch {
     // An unparseable link must not prevent delivery of the reply.
+    return text
   }
-  if (!link) return formatted
-  const body = formatted.trimEnd()
+}
+
+function withSessionLink(body: string, link?: string) {
+  if (!link) return body
+  body = body.trimEnd()
   // Slack strips zero-width characters on chat.postMessage, so an
   // invisible-only body would deliver as a bare link. Send just the link.
   return hasVisibleText(body) ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
+}
+
+export function formatSlackReply(text: string, link?: string) {
+  return withSessionLink(formatSlackBody(text), link)
 }
 
 async function withSlackAuthorship<T>(author: SlackAuthorship | undefined, send: (author?: SlackAuthorship) => Promise<T>) {
@@ -223,14 +230,16 @@ export async function deliverSlackReply(
   // bare session-link message. Skip delivery entirely.
   if (!blocks && !hasVisibleText(text)) return
   const client = slackClient(botToken)
+  const body = formatSlackBody(text)
   const sent = await withSlackAuthorship(author, identity => client.chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text: formatSlackReply(text, link),
+    text: withSessionLink(body, link),
     ...(blocks && { blocks }),
     ...identity,
     unfurl_links: false, unfurl_media: false,
   }))
+  slackPostDelivered(sent.channel ?? target.channel, sent.ts, body, Boolean(link), Boolean(blocks?.length))
   return sent.ts
 }
 
