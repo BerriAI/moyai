@@ -970,7 +970,7 @@ describe("accounts, roles and settings", () => {
       const tagged = url === gatewayUrl
       assert.deepEqual(requests.splice(0), [
         { url: url + "/v1/models", tags: tagged ? "moyai" : null, agent: tagged ? "Moyai" : null },
-        { url: url + "/v1/chat/completions", tags: tagged ? "moyai,moyai-harness:codex" : null, agent: tagged ? "Moyai" : null },
+        { url: url + "/v1/chat/completions", tags: tagged ? "moyai,moyai-harness:codex,moyai-session:session" : null, agent: tagged ? "Moyai" : null },
         { url: url + "/v1/models", tags: tagged ? "moyai" : null, agent: tagged ? "Moyai" : null },
       ])
     }
