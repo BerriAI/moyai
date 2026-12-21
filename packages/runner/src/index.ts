@@ -115,6 +115,7 @@ function collectTurnSecrets(req: {
   slackToken?: string
   delegation?: { token?: string }
   uploadToken?: string
+  knowledge?: { token?: string }
   sessionLookup?: { token?: string }
   onePasswordGrant?: string
   orchestration?: { token?: string }
@@ -145,6 +146,7 @@ function collectTurnSecrets(req: {
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.uploadToken) secrets.push(req.uploadToken)
+  if (req.knowledge?.token) secrets.push(req.knowledge.token)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
