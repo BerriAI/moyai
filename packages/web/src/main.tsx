@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -12,7 +12,7 @@ import { SlackSessions, useSlackSessions, useSlackThread } from "./components/Sl
 import { Sidebar } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
-import type { OrganizationAction } from "./components/SessionHistory"
+import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { ArtifactLibrary } from "./components/Artifacts"
 import { SkillsPanel } from "./components/Skills"
@@ -745,6 +745,25 @@ function App({ account, onAccountChange }: {
   }
 
   const listed = sessions.find(item => item.id === activeSession?.id)
+  const syncedListedRef = React.useRef<Session | undefined>(undefined)
+  React.useEffect(() => {
+    if (!activeSession || !listed || syncedListedRef.current === listed) return
+    syncedListedRef.current = listed
+    const current = activeSession.goal
+    const next = listed.goal
+    if (next && (!current || next.updatedAt > current.updatedAt)) {
+      setActiveSession(session => session && session.id === activeSession.id ? { ...session, goal: next } : session)
+    } else if (!next && current && current.state in goalStateLabel) {
+      void refreshAfterSessionChange(activeSession.id)
+    }
+  }, [activeSession, listed])
+
+  const handleGoalChange = React.useCallback((sessionId: string, goal: SessionGoal | null) => {
+    setActiveSession(current => current && current.id === sessionId ? { ...current, goal } : current)
+    setSessions(current => current.map(item =>
+      item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
+    ))
+  }, [])
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
@@ -911,6 +930,7 @@ function App({ account, onAccountChange }: {
               await api.decideApproval(approvalId, approved)
               dismissApproval(approvalId)
             }}
+            onGoalChange={goal => activeSessionId && handleGoalChange(activeSessionId, goal ?? null)}
             onSendNow={queuesFollowUps ? async (activeRunId, queuedRunId) => {
               if (!activeSessionId) return
               try {

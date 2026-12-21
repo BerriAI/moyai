@@ -2,13 +2,148 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import pg from "pg"
-import { PostgresStore } from "./store.js"
+import { SessionSchema } from "@moyai/shared"
+import { MemoryStore, PostgresStore } from "./store.js"
+import { SessionWakes } from "../runtime/session-wakes.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
 import { loadConfig } from "../config.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
-it("upserts session pull requests, preserving same-head claims and clearing them on a new head", { skip: !databaseUrl }, async t => {
+for (const backend of ["memory", "postgres"]) {
+  it(`persists pending PR close checks and rejects stale results (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const repository = `example/close-${randomUUID()}`
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository])
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const pr = { repository, prNumber: 1, sessionId: "sess-close", branch: "feature", headSha: "a".repeat(40), status: "open" as const }
+    const first = "2026-01-01T00:00:00.000Z"
+    const later = "2026-01-01T00:01:00.123Z"
+    await store.upsertSessionPullRequest(pr)
+    const pending = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: later }, pr)
+    assert.ok(pending)
+    assert.equal((await store.upsertSessionPullRequest(pr)).closeCheckAt, later)
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 2, status: "closed", closeCheckAt: first })
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 3, status: "merged", closeCheckAt: first })
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 4 })
+
+    const reader = pool ? new PostgresStore(pool) : store
+    const due = async (now: string) => (await reader.duePullRequestCloses(now)).filter(row => row.repository === repository)
+    assert.deepEqual((await due(first)).map(row => row.prNumber), [2])
+    assert.deepEqual((await due(later)).map(row => [row.prNumber, row.closeCheckAt]), [[2, first], [1, later]])
+
+    assert.equal(await store.updateSessionPullRequest(repository, 1, { status: "closed" }, pr), null)
+    const rescheduled = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: first }, pending)
+    assert.ok(rescheduled)
+    assert.equal(await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, pending), null)
+    const cleared = await store.updateSessionPullRequest(repository, 1, { closeCheckAt: null }, rescheduled)
+    assert.equal(cleared?.closeCheckAt, null)
+    assert.equal(await store.updateSessionPullRequest(repository, 1, { status: "closed" }, rescheduled), null)
+    // A publish finishing after the close webhook must leave verification queued for the new head.
+    const next = await store.upsertSessionPullRequest({ ...pr, prNumber: 2, headSha: "b".repeat(40) })
+    assert.equal(next.closeCheckAt, first)
+    assert.deepEqual((await due(later)).map(row => [row.prNumber, row.headSha]), [[2, next.headSha]])
+  })
+
+  it(`verifies individual watches after a close races a delayed reopen (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const repository = `example/confirm-${randomUUID()}`
+    const userId = randomUUID()
+    const sessions = [randomUUID(), randomUUID()]
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository])
+        for (const id of sessions) await store.deleteSession(id)
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const now = "2026-01-01T00:00:00.000Z"
+    for (const id of sessions) {
+      await store.createSession(SessionSchema.parse({
+        id, userId, title: "Watch", harnessId: "codex", modelId: "example", blueprintId: "portable",
+        writerEpoch: 1, status: "idle", createdAt: now, updatedAt: now, lastActiveAt: now,
+      }))
+    }
+    const wake = { userId, sessionId: sessions[0], teamId: null, originRunId: randomUUID(), slack: false as const, dueAt: null }
+    const watch = { repository, prNumber: 1, event: "pr_comment" as const }
+    await store.saveWake({ ...wake, id: randomUUID(), prompt: "comment", watch })
+    await store.saveWake({ ...wake, id: randomUUID(), sessionId: sessions[1], prompt: "ci", watch: { ...watch, event: "ci_completed" } })
+    await store.saveWake({ ...wake, id: randomUUID(), prompt: "other PR", watch: { ...watch, prNumber: 2 } })
+    await store.saveWake({ ...wake, id: randomUUID(), prompt: "other repo", watch: { ...watch, repository: repository + "-other" } })
+    const prompts = async () => (await store.sessionWakes({ userId })).map(row => row.prompt).sort()
+    const headSha = "a".repeat(40)
+    await store.upsertSessionPullRequest({
+      repository, prNumber: 1, sessionId: sessions[0], branch: "feature", headSha, status: "open", closeCheckAt: now,
+    })
+    let reopened = false
+    const worker = () => new SessionWakes(store, {
+      async sessionPullRequestDetails() {
+        // The PR reopens and another watch is saved while the original closed response is in flight.
+        if (!reopened) {
+          reopened = true
+          await store.saveWake({ ...wake, id: randomUUID(), prompt: "new", watch })
+          return { state: "closed", headSha, mergeable: false, mergeableState: "dirty" }
+        }
+        return { state: "open", headSha, mergeable: true, mergeableState: "clean" }
+      },
+    }, async () => assert.fail("Verifying a close must not start a turn"))
+    await worker().tick()
+    assert.equal((await store.getSessionPullRequest(repository, 1))?.status, "closed")
+    // A restarted worker must still check the watches, even before the reopened webhook arrives.
+    await worker().tick()
+    const all = ["ci", "comment", "new", "other PR", "other repo"]
+    assert.deepEqual(await prompts(), all)
+    assert.ok((await store.sessionWakes({ userId })).every(row => row.dueAt === null))
+    await store.updateSessionPullRequest(repository, 1, { status: "open" })
+
+    // On a genuine close, only the watches for that PR retire.
+    await store.updateSessionPullRequest(repository, 1, { closeCheckAt: new Date().toISOString() })
+    const closed = new SessionWakes(store, {
+      async sessionPullRequestDetails() {
+        return { state: "closed", headSha, mergeable: false, mergeableState: "dirty" }
+      },
+    }, async () => assert.fail("Unexpected turn"))
+    await closed.tick()
+    await closed.tick()
+    assert.equal((await store.getSessionPullRequest(repository, 1))?.status, "closed")
+    assert.deepEqual(await prompts(), ["other PR", "other repo"])
+  })
+
+  it(`preserves the entire merged PR when a publish finishes late (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const repository = `Example/merged-${randomUUID()}`
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository.toLowerCase()])
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const pr = { repository, prNumber: 19, sessionId: "original", branch: "feature", headSha: "a".repeat(40), status: "open" as const }
+    await store.upsertSessionPullRequest(pr)
+    const merged = await store.updateSessionPullRequest(repository, pr.prNumber, { status: "merged" })
+    assert.ok(merged)
+    for (const headSha of ["b".repeat(40), pr.headSha]) {
+      const stale = { ...pr, headSha, sessionId: "late", branch: "old" }
+      assert.deepEqual(await store.upsertSessionPullRequest(stale), merged)
+      assert.deepEqual(await store.getSessionPullRequest(repository, pr.prNumber), merged)
+    }
+  })
+}
+
+it("upserts session pull requests and updates status on new head commits", { skip: !databaseUrl }, async t => {
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 })
   const store = new PostgresStore(pool)
   const repository = `Example/upsert-${randomUUID()}`
@@ -23,33 +158,20 @@ it("upserts session pull requests, preserving same-head claims and clearing them
   const headSha = "a".repeat(40)
   const base = {
     repository, prNumber: 19, sessionId: "sess-upsert", branch: "feature/docs", headSha,
-    greptileCleanSha: null, bugbotCleanSha: null, greptileTriggeredSha: null, bugbotTriggeredSha: null,
-    pendingPrompt: null, pendingOperationKey: null,
     status: "open" as const,
   }
   const inserted = await store.upsertSessionPullRequest(base)
   assert.equal(inserted.repository, repository.toLowerCase())
   assert.equal(inserted.headSha, headSha)
-  assert.equal(await store.compareAndSetPullRequestTrigger(repository, base.prNumber, headSha, "greptile", null, headSha), true)
-  assert.ok(await store.markPullRequestReviewerClean(repository, base.prNumber, headSha, "greptile"))
-  // A stale re-upsert for the same head keeps the claim and verdict that landed since the read.
+  await store.updateSessionPullRequest(repository, base.prNumber, { status: "closed" })
+  // A stale re-upsert for the same head keeps the status that landed since the read.
   const preserved = await store.upsertSessionPullRequest(base)
-  assert.equal(preserved.greptileTriggeredSha, headSha)
-  assert.equal(preserved.greptileCleanSha, headSha)
-  assert.equal(preserved.status, "open")
-  // A new head commit replaces them.
+  assert.equal(preserved.status, "closed")
+  // A new head commit replaces the head and resets status.
   const nextSha = "b".repeat(40)
   const replaced = await store.upsertSessionPullRequest({ ...base, headSha: nextSha })
   assert.equal(replaced.headSha, nextSha)
-  assert.equal(replaced.greptileTriggeredSha, null)
-  assert.equal(replaced.greptileCleanSha, null)
-  // Queued wakes list for the restart sweep and clear only while still the queued one.
-  await store.updateSessionPullRequest(repository, base.prNumber, { pendingPrompt: "queued wake", pendingOperationKey: "op-newer" })
-  assert.ok((await store.listPendingPullRequestWakes()).some(row => row.repository === repository.toLowerCase()))
-  await store.clearPendingPullRequestWake(repository, base.prNumber, "op-older")
-  assert.equal((await store.getSessionPullRequest(repository, base.prNumber))?.pendingOperationKey, "op-newer")
-  await store.clearPendingPullRequestWake(repository, base.prNumber, "op-newer")
-  assert.equal((await store.getSessionPullRequest(repository, base.prNumber))?.pendingPrompt, null)
+  assert.equal(replaced.status, "open")
 })
 
 it("links an SSO sign-in to the password account with the same email in Postgres", { skip: !databaseUrl }, async t => {

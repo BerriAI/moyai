@@ -273,8 +273,8 @@ async function webChat(t: import("node:test").TestContext) {
   const url = `/api/integrations/slack/threads/${session.id}/sync`
   const preview = async () => (await app.inject({ method: "GET", url, headers })).json()
   const sync = (channel: string) => app.inject({ method: "POST", url, headers, payload: { channel } })
-  const submit = (content: string) => app.inject({
-    method: "POST", url: `/api/sessions/${session.id}/messages`, headers, payload: { content, operationKey: content },
+  const submit = (content: string, id = session.id) => app.inject({
+    method: "POST", url: `/api/sessions/${id}/messages`, headers, payload: { content, operationKey: content },
   })
   assert.deepEqual(await preview(), { state: "link" })
   await link((await send(slackEvent("link")))!.split("`")[1], false)
@@ -316,7 +316,7 @@ async function webChat(t: import("node:test").TestContext) {
   }
   // What the thread shows of each web message after the root post, and what the web chat says about the rest.
   const shared = () => posts.slice(1).map(post => (post.blocks as { text?: { text: string } }[]).slice(1).map(block => block.text!.text).join(""))
-  const kept = async () => (await store.listEvents(session.id)).filter(e => e.payload.code === "web_message_kept").map(e => String(e.payload.message))
+  const kept = async (id = session.id) => (await store.listEvents(id)).filter(e => e.payload.code === "web_message_kept").map(e => String(e.payload.message))
   return {
     ...ctx, installation: (await workspace.current())!.installation, replica, session, preview, sync, submit, queue, posts, shared, kept, controls,
   }
@@ -494,11 +494,108 @@ test("a web message that cannot be shared stays in Moyai and tells the owner, an
   await workspace.messages.rebindConversation(installation, "U2", user.id, "C1:1700.101", session.id, "another")
   await replica.recover()
   assert.equal(await workspace.webMessage(session), undefined)
-  assert.deepEqual(shared(), ["after sync", "lost acknowledgement", "after the mention", "thread moved"])
+  // A session started in Slack shares its web messages in its own DM conversation, not this thread.
+  assert.deepEqual(shared(), ["after sync", "lost acknowledgement", "a session started in Slack", "after the mention", "thread moved"])
   // Every turn here has finished, so none keeps its record, shared or not.
   assert.deepEqual((await store.listGatewayGrants("slack:turn:")).filter(grant => grant.key.endsWith(":watch")), [])
   assert.deepEqual((await kept()).map(note => /did not accept or confirm|no longer share|paused/.exec(note)?.[0]),
     ["did not accept or confirm", "no longer share", "did not accept or confirm", "paused", "paused", "no longer share"])
+})
+
+for (const dm of [false, true]) {
+  test(`web messages in a session started in a Slack ${dm ? "DM" : "channel thread"} are posted there, without answers`, async t => {
+    const { workspace, replica, store, send, starts, submit, posts } = await webChat(t)
+    await send(slackEvent("started in Slack", dm ? "im" : "channel", "U2", { ts: "1700.5" }))
+    const id = starts.at(-1)!.sessionId
+    // The Slack turn has finished, so the web message starts a turn of its own.
+    for (const run of await store.listRuns(id)) await store.updateRun(run.id, { finishedAt: new Date().toISOString() })
+    const before = posts.length
+    for (const text of ["sent from the web <!channel>", "a second web message"]) {
+      const res = await submit(text, id)
+      assert.equal(res.statusCode, 202, res.body)
+    }
+    await new Promise(resolve => setImmediate(resolve))
+    await Promise.all([workspace.recover(), replica.recover()])
+    const author = dm ? "You · Moyai web" : "Session owner · Moyai web"
+    assert.deepEqual(posts.slice(before).map(({ channel, thread_ts, text }) => ({ channel, thread_ts, text })), [
+      { channel: dm ? "D1" : "C1", thread_ts: dm ? undefined : "1700.5", text: `${author}\nsent from the web &lt;!channel&gt;` },
+      { channel: dm ? "D1" : "C1", thread_ts: dm ? undefined : "1700.5", text: `${author}\na second web message` },
+    ])
+    const events = await store.listEvents(id)
+    assert.equal(events.filter(e => e.payload.mirrored).length, 2)
+    assert.deepEqual(events.filter(e => e.payload.code === "web_message_kept"), [])
+    assert.ok(await replica.webMessage({ id, userId: user.id, teamId: user.teamId }))
+    // Once the thread belongs to another session, this one's web messages stay in Moyai.
+    const { installation } = (await workspace.current())!
+    assert.ok(await workspace.messages.rebindConversation(installation, "U2", user.id, dm ? "D1" : "C1:1700.5", id, "another"))
+    assert.equal(await workspace.webMessage({ id, userId: user.id, teamId: user.teamId }), undefined)
+  })
+}
+
+test("a web send to a Slack-started thread completes while Slack's room check is pending", async t => {
+  const { workspace, store, send, starts, submit, posts } = await webChat(t)
+  await send(slackEvent("started in Slack", "channel", "U2", { ts: "1700.6" }))
+  const id = starts.at(-1)!.sessionId
+  for (const run of await store.listRuns(id)) await store.updateRun(run.id, { finishedAt: new Date().toISOString() })
+  const before = posts.length
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const client = workspace.botClient.bind(workspace)
+  const blocked = t.mock.method(workspace, "botClient", async (installation: string) => {
+    await gate
+    return client(installation)
+  })
+  const sender = t.mock.method(workspace.messages, "linkedSender")
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const response = await Promise.race([
+      submit("Slack is slow", id),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Web send waited for Slack")), 2_000)
+      }),
+    ])
+    assert.equal(response.statusCode, 202, response.body)
+    assert.equal(sender.mock.callCount(), 0)
+    assert.ok((await store.listEvents(id)).some(e => e.kind === "user_message" && e.payload.text === "Slack is slow"))
+    await new Promise(done => setImmediate(done))
+    assert.equal(blocked.mock.callCount(), 1)
+    assert.equal(posts.length, before)
+  } finally {
+    clearTimeout(timer)
+    release()
+  }
+  await new Promise(done => setImmediate(done))
+  assert.equal(posts.length, before + 1)
+})
+
+test("a web message to a Slack-started thread stays in Moyai and tells the owner when delivery refuses the room", async t => {
+  const { workspace, store, send, starts, submit, posts, controls, kept } = await webChat(t)
+  await send(slackEvent("started in Slack", "channel", "U2", { ts: "1700.6" }))
+  const id = starts.at(-1)!.sessionId
+  for (const run of await store.listRuns(id)) await store.updateRun(run.id, { finishedAt: new Date().toISOString() })
+  const before = posts.length
+  controls.member = false
+  const res = await submit("Keep this in Moyai", id)
+  assert.equal(res.statusCode, 202, res.body)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(posts.length, before)
+  assert.deepEqual(await kept(id), ["Your web message stayed in Moyai. You and Moyai no longer share this session’s Slack thread."])
+})
+
+test("without a readable Slack binding, web messages still send and stay in Moyai", async t => {
+  const { workspace, store, send, starts, submit, posts } = await webChat(t)
+  await send(slackEvent("started in Slack", "channel", "U2", { ts: "1700.6" }))
+  const id = starts.at(-1)!.sessionId
+  for (const run of await store.listRuns(id)) await store.updateRun(run.id, { finishedAt: new Date().toISOString() })
+  const started = { id, userId: user.id, teamId: user.teamId }
+  assert.ok(await workspace.webMessage(started))
+  t.mock.method(workspace.messages, "conversations", async () => { throw new Error("cannot decrypt") })
+  assert.equal(await workspace.webMessage(started), undefined)
+  const before = posts.length
+  const res = await submit("Slack is unavailable", id)
+  assert.equal(res.statusCode, 202, res.body)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(posts.length, before)
 })
 
 test("only a linked sender's opted-in DM can request interactive Gateway tools", async () => {
@@ -3233,15 +3330,25 @@ test("only a current owner, linked sender and channel member can page through a 
   let member = true
   let unlink = false
   let failure: string | undefined
+  let shared = false
   const calls = t.mock.method(WebClient.prototype, "apiCall", async (method: string, body: Record<string, unknown>) => {
+    // Whether web messages are shared depends on the room: it must belong to this workspace alone.
+    if (method === "conversations.info") {
+      return { ok: true, channel: { id: body.channel, name: "release", is_member: true, is_channel: true, is_archived: false,
+        is_private: false, context_team_id: "T1", is_ext_shared: shared, is_shared: shared } }
+    }
     if (method === "conversations.members") {
       return body.cursor
         ? { ok: true, members: member ? ["U2"] : [] }
         : { ok: true, members: ["U4"], response_metadata: { next_cursor: "members" } }
     }
     if (method === "users.info") {
-      assert.equal(body.user, "U3")
-      return { ok: true, user: { profile: { real_name: "Sam" } } }
+      const profiles: Record<string, unknown> = {
+        U3: { profile: { real_name: "Sam" } },
+        U9: { profile: { real_name: "Riley" } },
+      }
+      const user = profiles[String(body.user)]
+      return user ? { ok: true, user } : { ok: false, error: "user_not_found" }
     }
     assert.equal(method, "conversations.replies")
     assert.equal(body.channel, "C1")
@@ -3252,7 +3359,7 @@ test("only a current owner, linked sender and channel member can page through a 
     return { ok: true, messages: [
       { ts: root, user: "U2", text: "run checks" },
       { ts: "1700.101", user: "U3", text: "new report", edited: { ts: "1700.105" } },
-      { ts: "1700.102", user: "U3", text: "more info" },
+      { ts: "1700.102", user: "U3", text: "more info <@U9> <@U2>" },
       { ts: "1700.104", user: "U3", text: "!aside off the record" },
     ], response_metadata: { next_cursor: "replies" } }
   })
@@ -3265,11 +3372,19 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.equal(first.nextCursor, "replies")
   assert.deepEqual(first.messages.map(m => m.author), ["U2", "Sam", "Sam"])
   assert.equal(first.messages[1].edited, true)
-  assert.equal(calls.mock.callCount(), 4)
+  assert.deepEqual(first.users, { U3: "Sam", U9: "Riley" })
+  assert.equal(first.webMessages, true)
+  // The room check adds conversations.info and both members pages.
+  assert.equal(calls.mock.callCount(), 9)
+  shared = true
+  assert.equal((await workspace.sessionThread(user, id)).webMessages, undefined)
+  assert.ok(await workspace.webMessage((await store.getSession(id))!))
+  shared = false
   assert.ok(await workspace.isActiveThread(installation, "C1", root))
   const next = await workspace.sessionThread(user, id, first.nextCursor)
   assert.equal(next.threadTs, root)
   assert.equal(next.messages[0].author, "CI")
+  assert.equal(next.users, undefined)
   for (failure of ["fatal_error", "invalid_cursor", "invalid_arguments", "ratelimited"]) {
     await assert.rejects(workspace.sessionThread(user, id, first.nextCursor), { statusCode: 502 })
   }
