@@ -419,14 +419,17 @@ test("a shared message keeps its permalink and quoted text as a share ref", () =
     { from_url: "https://example.slack.com/archives/C1/p123", author_name: "ana", text: "the original message", ts: "123.456" },
     { title_link: "http://insecure.example.com", text: "" }, // no https link and no text: dropped
     { fallback: "x".repeat(600) },
+    { from_url: "https://a.example.com/" + "y".repeat(700), author_name: "b".repeat(200), text: "long url dropped" },
   ]
   const message = threadMessage({ ts: "1.2", text: "can we address this gap?", attachments }, "U1")
   assert.equal(message?.text, "can we address this gap?")
   assert.deepEqual(message?.shares?.[0], {
     url: "https://example.slack.com/archives/C1/p123", author: "ana", text: "the original message",
   })
-  assert.equal(message?.shares?.length, 2)
+  assert.equal(message?.shares?.length, 3)
   assert.equal(message?.shares?.[1].text?.length, 501)
+  // Oversized URLs are dropped and authors truncated so shares stay bounded.
+  assert.deepEqual(message?.shares?.[2], { author: "b".repeat(120), text: "long url dropped" })
   // A forward with no typed comment is still a visible message.
   const bare = threadMessage({ ts: "1.3", attachments: [attachments[0]] }, "U1")
   assert.equal(bare?.text, "")
