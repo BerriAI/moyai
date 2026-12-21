@@ -84,7 +84,10 @@ export class SecretBox {
 }
 
 export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
-export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | { approvalId: string }
+export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | {
+  approvalId: string
+  followUpSenderId?: string
+}
 
 function toolProgress({ name, details }: SessionEvent["payload"]) {
   const kind = details && typeof details === "object" && "kind" in details ? details.kind : undefined
@@ -1072,6 +1075,12 @@ export class WorkspaceMessages {
                 configure = undefined
               } finally {
                 if (heartbeat) clearInterval(heartbeat)
+              }
+            }
+            if (session.status === "waiting_approval" && context.notifyTurn) {
+              const approvals = await this.store.listPendingApprovals([session.id])
+              for (const approval of approvals) {
+                await context.notifyTurn(approval.runId, { approvalId: approval.id, followUpSenderId: sender.id }).catch(() => {})
               }
             }
             if (session.status === "archived" || session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
