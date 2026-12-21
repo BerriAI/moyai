@@ -64,6 +64,7 @@ import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
+import { registerGitLabHook, registerGitLabRoutes } from "./routes/gitlab.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
@@ -330,6 +331,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections)
+  registerGitLabRoutes(app, config, orchestrator.git.gitlab)
+  registerGitLabHook(app, config, store, orchestrator.pullRequestEvents, orchestrator.git.gitlab)
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()

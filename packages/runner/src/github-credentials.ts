@@ -142,14 +142,20 @@ class SessionGitDefaults {
   begin(turnEnv: Record<string, string>): void {
     excludeWorkspaceGitConfig(this.workspaceRoot)
     const identity = gitIdentity(turnEnv)
-    const relay = turnEnv[gitRelayKey] && JSON.parse(turnEnv[gitRelayKey]) as { baseUrl: string; token: string }
+    const relay = turnEnv[gitRelayKey] && JSON.parse(turnEnv[gitRelayKey]) as { baseUrl: string; token: string; hosts?: unknown }
     let entries = identity ? gitIdentityConfig(identity) : ""
     if (relay) {
       const url = new URL(relay.baseUrl)
+      const hosts = relay.hosts ?? []
       if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
-        || !url.pathname.endsWith("/api/internal/git/") || !/^[\w-]+$/.test(relay.token)) throw new Error("Invalid Git read relay")
+        || !url.pathname.endsWith("/api/internal/git/") || !/^[\w-]+$/.test(relay.token)
+        || !Array.isArray(hosts) || hosts.some(host => typeof host !== "string" || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?$/.test(host) || host === "github.com")) {
+        throw new Error("Invalid Git read relay")
+      }
       entries += `[url ${configValue(url.href)}]\n\tinsteadOf = https://github.com/\n`
-        + `[http ${configValue(url.href)}]\n\textraHeader = Authorization: Bearer ${relay.token}\n\tfollowRedirects = false\n`
+      // Other providers keep their host in the relay path: https://gitlab.example.com/a/b -> <relay>gitlab.example.com/a/b
+      for (const host of hosts as string[]) entries += `[url ${configValue(`${url.href}${host}/`)}]\n\tinsteadOf = https://${host}/\n`
+      entries += `[http ${configValue(url.href)}]\n\textraHeader = Authorization: Bearer ${relay.token}\n\tfollowRedirects = false\n`
     }
     if (entries) writeFileSync(this.identityConfig, entries, { mode: agentFileMode })
     else this.end()

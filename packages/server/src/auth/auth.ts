@@ -114,6 +114,8 @@ export function registerProxyApiAuthentication(
     if (request.method === "GET" && path === "/api/internal/git/:owner/:repo/info/refs") return
     if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-upload-pack") return
     if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-receive-pack") return
+    // Host-qualified (GitLab) relay paths; the handler rejects anything but the three git services.
+    if ((request.method === "GET" || request.method === "POST") && path === "/api/internal/git/*") return
     // The workload identity token endpoint authenticates its own sealed per-turn capability.
     if (request.method === "POST" && path === "/api/internal/workload-identity/token") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.

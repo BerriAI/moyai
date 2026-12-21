@@ -14,7 +14,7 @@ const webhookPath = "/hooks/github"
 const webhookSettingsPath = "/api/admin/integrations/github/webhook"
 const webhookSettingsSchema = z.object({ secret: z.string().trim().min(1).max(1024).nullable() })
 
-function requestOrigin(request: FastifyRequest, config: AppConfig): string {
+export function requestOrigin(request: FastifyRequest, config: AppConfig): string {
   const origin = applicationOrigin(config)
   if (config.authMode === "dev" && new URL(origin).hostname === "localhost"
       && /^(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(request.host)) {

@@ -1,6 +1,6 @@
 import { Readable } from "node:stream"
 import { OnePasswordRequest } from "@moyai/shared"
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { getRequestUser, usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -9,7 +9,7 @@ import { GitHubAccessError } from "../github.js"
 import { WorkspaceError } from "../workspace/messages.js"
 
 const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
-const GitRepository = z.string().regex(/^[a-z\d-]+\/[\w.-]+\.git$/i)
+const GitRepository = z.string().max(520).regex(/^(?:[a-z\d-]+\/[\w.-]+|[a-z\d-]+(?:\.[a-z\d-]+)+(?::\d{1,5})?(?:\/[\w.-]+){2,21})\.git$/i)
 
 export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig, broker: CredentialBroker) {
   if (usesDirectory(config)) {
@@ -71,40 +71,60 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     for (const service of ["git-upload-pack", "git-receive-pack"]) {
       routes.addContentTypeParser(`application/x-${service}-request`, { parseAs: "buffer" }, (_request, payload, done) => done(null, payload))
     }
+    type Service = "info/refs" | "git-upload-pack" | "git-receive-pack"
+    const uploadLimit = 4_194_304
+    const receiveLimit = 64 * 1024 * 1024
+    const handle = async (request: FastifyRequest<{ Querystring: { service?: string }; Body: Buffer }>, reply: FastifyReply,
+      service: Service, path: string) => {
+      const method = service === "info/refs" ? "GET" : "POST"
+      const token = request.headers.authorization
+      if (!token?.startsWith("Bearer ")) return reply.code(401).send()
+      const repository = GitRepository.safeParse(path)
+      const receive = method === "GET" ? request.query.service === "git-receive-pack" : service === "git-receive-pack"
+      const operation = receive ? "git-receive-pack" : "git-upload-pack"
+      if (!repository.success || (method === "GET" ? request.query.service !== operation
+        : request.headers["content-type"] !== `application/x-${operation}-request` || !Buffer.isBuffer(request.body)
+          || (!receive && request.body.length > uploadLimit))) {
+        return reply.code(400).send()
+      }
+      const headers = new Headers()
+      if (method === "POST") headers.set("content-type", "application/x-git-upload-pack-request")
+      if (request.headers["git-protocol"] === "version=2") headers.set("git-protocol", "version=2")
+      try {
+        const signal = AbortSignal.timeout(120_000)
+        const repo = repository.data.slice(0, -4)
+        const response = receive ? await broker.github.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal)
+          : await broker.github.gitRead(token.slice(7), repo, method === "GET" ? "info/refs" : "git-upload-pack", {
+          method, headers, body: method === "POST" ? new Uint8Array(request.body) : undefined,
+          signal,
+        })
+        if (!response) return reply.code(403).send()
+        if (!response.ok || !response.body) {
+          await response.body?.cancel()
+          return reply.code(response.status >= 400 && response.status < 500 ? response.status : 502).send()
+        }
+        reply.header("cache-control", "no-store").type(`application/x-${operation}-${method === "GET" ? "advertisement" : "result"}`)
+        return reply.send(Readable.fromWeb(response.body))
+      } catch (error) {
+        return reply.code(error instanceof GitHubAccessError ? error.statusCode : 502).send()
+      }
+    }
     for (const [method, service] of [["GET", "info/refs"], ["POST", "git-upload-pack"], ["POST", "git-receive-pack"]] as const) {
       routes.route<{ Params: { owner: string; repo: string }; Querystring: { service?: string }; Body: Buffer }>({
-        method, url: `/api/internal/git/:owner/:repo/${service}`, bodyLimit: service === "git-receive-pack" ? 64 * 1024 * 1024 : 4_194_304,
-        async handler(request, reply) {
-          const token = request.headers.authorization
-          if (!token?.startsWith("Bearer ")) return reply.code(401).send()
-          const repository = GitRepository.safeParse(`${request.params.owner}/${request.params.repo}`)
-          const receive = method === "GET" ? request.query.service === "git-receive-pack" : service === "git-receive-pack"
-          const operation = receive ? "git-receive-pack" : "git-upload-pack"
-          if (!repository.success || (method === "GET" ? request.query.service !== operation
-            : request.headers["content-type"] !== `application/x-${operation}-request` || !Buffer.isBuffer(request.body))) {
-            return reply.code(400).send()
-          }
-          const headers = new Headers()
-          if (method === "POST") headers.set("content-type", "application/x-git-upload-pack-request")
-          if (request.headers["git-protocol"] === "version=2") headers.set("git-protocol", "version=2")
-          try {
-            const signal = AbortSignal.timeout(120_000)
-            const repo = repository.data.slice(0, -4)
-            const response = receive ? await broker.github.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal)
-              : await broker.github.gitRead(token.slice(7), repo, method === "GET" ? "info/refs" : "git-upload-pack", {
-              method, headers, body: method === "POST" ? new Uint8Array(request.body) : undefined,
-              signal,
-            })
-            if (!response) return reply.code(403).send()
-            if (!response.ok || !response.body) {
-              await response.body?.cancel()
-              return reply.code(response.status >= 400 && response.status < 500 ? response.status : 502).send()
-            }
-            reply.header("cache-control", "no-store").type(`application/x-${operation}-${method === "GET" ? "advertisement" : "result"}`)
-            return reply.send(Readable.fromWeb(response.body))
-          } catch (error) {
-            return reply.code(error instanceof GitHubAccessError ? error.statusCode : 502).send()
-          }
+        method, url: `/api/internal/git/:owner/:repo/${service}`, bodyLimit: service === "git-receive-pack" ? receiveLimit : uploadLimit,
+        handler: (request, reply) => handle(request, reply, service, `${request.params.owner}/${request.params.repo}`),
+      })
+    }
+    // Host-qualified repositories (GitLab "host/group/sub/project.git") have more path segments.
+    for (const method of ["GET", "POST"] as const) {
+      routes.route<{ Params: { "*": string }; Querystring: { service?: string }; Body: Buffer }>({
+        method, url: "/api/internal/git/*", bodyLimit: method === "GET" ? uploadLimit : receiveLimit,
+        handler: (request, reply) => {
+          const path = request.params["*"]
+          const service = (method === "GET" ? ["info/refs"] : ["git-upload-pack", "git-receive-pack"] as const)
+            .find(name => path.endsWith(`/${name}`)) as Service | undefined
+          if (!service) return reply.code(404).send()
+          return handle(request, reply, service, path.slice(0, -service.length - 1))
         },
       })
     }

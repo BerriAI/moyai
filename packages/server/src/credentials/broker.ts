@@ -6,6 +6,7 @@ import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
 import { GatewayCredentials } from "./gateway.js"
+import type { GitLabProvider } from "../git-providers/gitlab.js"
 import { GitHubCredentials } from "./github.js"
 import { humanRunPrincipal, inheritedTaskScope } from "./grants.js"
 import { OnePasswordSecrets } from "./onepassword.js"
@@ -22,10 +23,10 @@ export class CredentialBroker {
   readonly onePassword: OnePasswordSecrets
 
   constructor(private readonly config: AppConfig, private readonly store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
-    workspaceTools?: WorkspaceTools) {
+    workspaceTools?: WorkspaceTools, gitlab?: GitLabProvider) {
     const box = new SecretBox(config.sessionSecret)
     const gitBox = new SecretBox(config.sessionSecret.length >= 32 ? config.sessionSecret : fallbackRelaySecret, "moyai-git-relay-v1")
-    this.github = new GitHubCredentials(config, store, github, box, gitBox)
+    this.github = new GitHubCredentials(config, store, github, box, gitBox, gitlab)
     this.gateway = new GatewayCredentials(store, gateway)
     this.slack = new SlackCredentials(workspaceTools)
     this.personalSecrets = new PersonalSecrets(config, store, box)

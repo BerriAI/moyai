@@ -13,7 +13,7 @@ import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
 
 export function hookVerificationRequired(config: AppConfig): boolean {
-  return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey].some(Boolean)
+  return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey, config.gitlabClientId, config.gitlabBotToken].some(Boolean)
 }
 
 export function equalSecret(actual: string, expected: string): boolean {

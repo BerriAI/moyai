@@ -66,6 +66,8 @@ import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/mes
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
+import { GitLabProvider } from "../git-providers/gitlab.js"
+import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
@@ -363,6 +365,8 @@ export class SessionOrchestrator {
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
+  /** Repository-keyed git provider calls (GitHub, plus GitLab when configured). */
+  readonly git: GitRouter
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
   readonly goals: GoalManager
@@ -384,11 +388,13 @@ export class SessionOrchestrator {
       throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
-    this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools)
-    this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
+    this.git = new GitRouter(github, GitLabProvider.fromConfig(config, store))
+    this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools, this.git.gitlab)
+    this.wakes = new SessionWakes(store, this.git, (tx, session, wake) => this.enqueueWake(tx, session, wake))
     this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
     this.pullRequestEvents = new PullRequestEvents(store, this.github, {
       notify: event => this.wakes.notify(event),
+      providers: this.git.registry,
     })
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
@@ -1644,7 +1650,7 @@ export class SessionOrchestrator {
     if (path !== undefined) return parsed.data
     const repositories = await Promise.all(parsed.data.repositories.map(async repo => {
       const status = repo.branch && repo.lastCommit
-        ? await this.github.sessionPullRequestStatus(session.userId, repo.repository, repo.branch).catch(() => undefined)
+        ? await this.git.sessionPullRequestStatus(session.userId, repo.repository, repo.branch).catch(() => undefined)
         : undefined
       return { ...repo, defaultBranch: status?.defaultBranch, openPullRequest: status?.openPullRequest }
     }))
@@ -1700,7 +1706,7 @@ export class SessionOrchestrator {
       throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)
     }
     let pushedCommit = input.commit
-    const opened = await this.github.openSessionPullRequest(session.userId, input, async () => {
+    const opened = await this.git.openSessionPullRequest(session.userId, input, async () => {
       pushedCommit = await this.pushSessionBranch(session, input)
     })
     await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})

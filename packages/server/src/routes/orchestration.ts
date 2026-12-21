@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
+import { GitHubRepoName, GitRepoName, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -286,9 +286,9 @@ export function registerOrchestration(
     }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
 
     registerTool("watch", {
-      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery.",
+      description: "Wake this session on trusted collaborator comments or completed CI on an accessible GitHub PR or GitLab MR (repository \"host/group/project\"). Requires that provider's webhook delivery.",
       inputSchema: {
-        repository: GitHubRepoName,
+        repository: GitRepoName,
         prNumber: z.number().int().positive(),
         event: z.enum(["pr_comment", "ci_completed"]),
         checkName: z.string().trim().min(1).optional().describe("CI only. Watch an exact check run name instead of whole check suites."),
@@ -296,7 +296,10 @@ export function registerOrchestration(
         prompt: wakePrompt,
       },
     }, async ({ prompt, ...watch }) => scheduled(async () => {
-      if (!await connections.webhookSecret()) throw new Error("Configure the GitHub webhook before adding watches.")
+      const gitlab = !GitHubRepoName.safeParse(watch.repository).success
+      if (gitlab ? !await orchestrator.git.webhookConfigured(watch.repository) : !await connections.webhookSecret()) {
+        throw new Error(`Configure the ${gitlab ? "GitLab" : "GitHub"} webhook before adding watches.`)
+      }
       return wakes.watch(caller, run, prompt, watch)
     }))
 

@@ -4,7 +4,7 @@ import { chmod, lstat, mkdtemp, open, opendir, realpath, rm, writeFile } from "n
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
-import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness } from "./agent-isolation.js"
 
@@ -32,10 +32,16 @@ async function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = gitEnv,
   return stdout
 }
 
+/** Repository key for an origin remote: "owner/name" on GitHub, "host/group/project" elsewhere (GitLab). */
 function githubRepo(remote: string): string | undefined {
   const match = /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([^/]+\/[^/]+)$/i.exec(remote.trim())
   const parsed = GitHubRepoName.safeParse(match?.[1]?.replace(/\.git$/i, ""))
   if (parsed.success) return parsed.data
+  const other = /^(?:https:\/\/([a-z0-9.-]+(?::\d{1,5})?)\/|ssh:\/\/git@([a-z0-9.-]+)\/|git@([a-z0-9.-]+):)(.+?)(?:\.git)?\/?$/i.exec(remote.trim())
+  const host = (other?.[1] ?? other?.[2] ?? other?.[3])?.toLowerCase()
+  if (!other || !host || host === "github.com") return
+  const key = GitRepoName.safeParse(`${host}/${other[4]}`)
+  if (key.success && !GitHubRepoName.safeParse(key.data).success) return key.data
 }
 
 export function parseGitStatus(output: string) {
@@ -71,7 +77,7 @@ async function directories(path: string) {
   return { paths: paths.sort((a, b) => a.localeCompare(b)), truncated: seen > 256 }
 }
 
-const CatalogRepository = z.object({ fullName: GitHubRepoName, defaultBranch: z.string().min(1).max(255) })
+const CatalogRepository = z.object({ fullName: GitRepoName, defaultBranch: z.string().min(1).max(255) })
 
 /** The catalog is agent-writable, so its default branches only advise the UI; the server re-checks before opening a pull request. */
 async function catalogDefaultBranches(root: string): Promise<Map<string, string>> {

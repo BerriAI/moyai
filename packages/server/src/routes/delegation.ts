@@ -3,7 +3,7 @@ import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { BotSchema, GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
+import { BotSchema, GitRepoName, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
@@ -20,7 +20,7 @@ const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
 const openPullRequestInputSchema = {
   path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
-  repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
+  repository: GitRepoName.describe("Repository from .moyai/repositories.json: GitHub owner/name, or GitLab host/group/project"),
   branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
   commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
   title: z.string().trim().min(1).max(256).describe("Pull request title"),
