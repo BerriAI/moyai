@@ -722,6 +722,101 @@ test("informs the next durable turn when a restart invalidates a submitted turn"
   assert.match(replacement.turns[0], /changes since the last checkpoint were lost.*\n\nResume checkpoint$/)
 })
 
+test("resumes a durable session left checkpointing after the checkpoint owner disappears", { skip: !databaseUrl }, async t => {
+  const f = await incidentFixture(t, true)
+  const oldSandbox = "expired-sandbox"
+  const checkpointKey = "checkpoints/durable/epoch-1.tar.gz"
+  t.mock.timers.enable({ apis: ["Date"] })
+  await f.store.updateSession(f.session.id, {
+    status: "checkpointing", sandboxId: oldSandbox, sandboxEndpoint: "http://old-pod.test",
+    writerEpoch: 1, latestCheckpointKey: checkpointKey, checkpointNativeSessionId: "saved-conversation",
+  })
+  f.states.set(oldSandbox, "Terminated")
+  await f.sessions.reapIdleSessions()
+  assert.equal((await f.store.getSession(f.session.id))?.status, "checkpointing", "a live checkpoint must not be disturbed")
+
+  t.mock.timers.tick(24 * 60 * 60_000)
+  await f.sessions.reapIdleSessions()
+  const recovered = await f.store.getSession(f.session.id)
+  assert.equal(recovered?.status, "idle")
+  assert.equal(recovered.latestCheckpointKey, checkpointKey)
+  assert.equal(f.kill.mock.callCount(), 0)
+
+  const replacement = f.healthy("sandbox-1")
+  f.pods.set("http://pod-1.test", replacement)
+  const submissions: Array<{ restoreUrl?: string | null; nativeSessionId?: string | null }> = []
+  const fetch = globalThis.fetch
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).endsWith("/turns")) submissions.push(JSON.parse(String(init?.body)))
+    return fetch(input, init)
+  })
+  const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Resume" })
+  await f.sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" }, new AbortController().signal)
+  assert.equal((await f.store.getRun(run.id))?.status, "completed")
+  assert.equal(submissions.length, 1)
+  assert.ok(submissions[0].restoreUrl)
+  assert.equal(submissions[0].nativeSessionId, "saved-conversation")
+})
+
+test("recovers a checkpoint after unrelated updates and rejects its late completion", { skip: !databaseUrl, timeout: 5000 }, async t => {
+  const f = await incidentFixture(t, true)
+  const sandboxId = "checkpointing-sandbox"
+  const endpoint = "http://checkpointing-pod.test"
+  f.podBySandbox.set(sandboxId, endpoint)
+  f.pods.set(endpoint, f.healthy(sandboxId, f.session.id, 1))
+  await f.store.updateSession(f.session.id, { sandboxId, sandboxEndpoint: endpoint, writerEpoch: 1 })
+
+  t.mock.timers.enable({ apis: ["Date"] })
+  function gate<T>() {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>(r => { resolve = r })
+    return { promise, resolve }
+  }
+  const first = gate<Response>()
+  const second = gate<Response>()
+  const firstRequested = gate<void>()
+  const secondRequested = gate<void>()
+  const fetch = globalThis.fetch
+  let calls = 0
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (!String(input).endsWith("/checkpoint")) return fetch(input, init)
+    if (++calls === 1) {
+      firstRequested.resolve()
+      return first.promise
+    }
+    secondRequested.resolve()
+    return second.promise
+  })
+
+  const abandoned = f.sessions.checkpointAndRelease(f.session.id)
+  void abandoned.catch(() => {})
+  await Promise.race([firstRequested.promise, abandoned])
+  await f.sessions.reapIdleSessions()
+  assert.equal((await f.store.getSession(f.session.id))?.status, "checkpointing")
+
+  t.mock.timers.tick(24 * 60 * 60_000)
+  await f.store.updateSession(f.session.id, { title: "Updated while checkpointing" })
+  await f.sessions.reapIdleSessions()
+  const recovered = await f.store.getSession(f.session.id)
+  assert.equal(recovered?.status, "idle")
+  assert.equal(recovered.sandboxId, sandboxId)
+
+  const replacement = f.sessions.checkpointAndRelease(f.session.id)
+  void replacement.catch(() => {})
+  await Promise.race([secondRequested.promise, replacement])
+  first.resolve(new Response(null, { status: 200 }))
+  await assert.rejects(abandoned, (error: Error) => error.constructor.name === "LostOwnership")
+  assert.equal((await f.store.getSession(f.session.id))?.status, "checkpointing")
+  assert.equal(f.kill.mock.callCount(), 0)
+
+  second.resolve(new Response(null, { status: 200 }))
+  const { checkpointKey } = await replacement
+  const checkpointed = await f.store.getSession(f.session.id)
+  assert.equal(checkpointed?.status, "paused")
+  assert.equal(checkpointed.latestCheckpointKey, checkpointKey)
+  assert.equal(checkpointed.checkpointStartedAt, null)
+})
+
 test("ends durable admission retries after four busy probes, not counting checkpoint waits", { skip: !databaseUrl }, async t => {
   const f = await incidentFixture(t, true)
   const pod = f.healthy("sandbox-1")
