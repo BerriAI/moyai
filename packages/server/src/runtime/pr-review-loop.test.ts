@@ -251,6 +251,32 @@ describe("pull request events", () => {
     } finally { await app.close() }
   })
 
+  it("announces a merge once when overlapping deliveries read the same open row", async () => {
+    const { store, session, events, merges } = await fixture()
+    await events.trackPullRequest(session, input, prUrl)
+    // Hold both deliveries after their first read so each starts from the same unmerged row.
+    const read = store.getSessionPullRequest.bind(store)
+    let waiting: (() => void)[] | null = []
+    store.getSessionPullRequest = async (...args) => {
+      const row = await read(...args)
+      const queue = waiting
+      if (!queue) return row
+      await new Promise<void>(resolve => {
+        queue.push(resolve)
+        if (queue.length === 2) { waiting = null; queue.forEach(release => release()) }
+      })
+      return row
+    }
+    const merge = prEvent("closed", nextSha)
+    const payload = { ...merge, pull_request: { ...merge.pull_request, merged: true } }
+    await Promise.all([
+      events.handleWebhook("pull_request", payload, "overlap-1"),
+      events.handleWebhook("pull_request", payload, "overlap-2"),
+    ])
+    assert.deepEqual(merges, [`${storedRepository}#${prNumber}`])
+    assert.equal((await read(repository, prNumber))?.status, "merged")
+  })
+
   it("asks watch owners to verify an untracked close", async () => {
     const { app, notifications } = await fixture()
     try {
