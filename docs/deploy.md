@@ -34,7 +34,7 @@ Each part can be placed or skipped on its own:
 | To | Pass |
 | --- | --- |
 | Choose namespaces | `--namespace`, `--temporal-namespace`, `--opensandbox-namespace`, `--sandbox-namespace` |
-| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-commit` |
+| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-commit` with `--opensandbox-sha256` |
 | Use a Temporal you already run | `--temporal-address HOST:PORT` |
 | Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
 | Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
@@ -130,8 +130,9 @@ Run these commands once from your working directory. They install the [OpenSandb
 
 ```bash
 mkdir ../opensandbox-v1.3.1
-curl -fsSL https://github.com/opensandbox-group/OpenSandbox/archive/0ffc3cf1b75b88027dd208582366944e7bb0dd2d.tar.gz |
-  tar -xz -C ../opensandbox-v1.3.1 --strip-components 1
+curl -fsSL -o ../opensandbox-v1.3.1.tar.gz https://github.com/opensandbox-group/OpenSandbox/archive/0ffc3cf1b75b88027dd208582366944e7bb0dd2d.tar.gz
+echo "7f5597d9ca7cc52f771300e0d95b42afcffae0b4ddf2d6bcea26dc2308358f12  ../opensandbox-v1.3.1.tar.gz" | sha256sum -c -
+tar -xzf ../opensandbox-v1.3.1.tar.gz -C ../opensandbox-v1.3.1 --strip-components 1
 helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
 
 kubectl create namespace opensandbox-system
