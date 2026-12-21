@@ -1,10 +1,11 @@
 import React from "react"
-import type { Automation, Bot, LiveSessionWake } from "@moyai/shared"
-import { CalendarClock, Check, Clock3, ExternalLink, Loader2, MessageSquare, Pause, Play, Search, Slack, Trash2, Webhook } from "lucide-react"
+import type { Automation, AutomationRunProgress, Bot, LiveSessionWake } from "@moyai/shared"
+import { CalendarClock, Check, Clock3, Workflow, ExternalLink, Loader2, MessageSquare, Pause, Play, Search, Slack, Trash2, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import type { AutomationFilter } from "../appRoute"
+import { AutomationDetail } from "./AutomationDetail"
 import "./automations.css"
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
@@ -53,9 +54,11 @@ function wakeTriggerLabel(wake: LiveSessionWake): string {
 }
 
 export function AutomationsPanel({
-  search, filter, onSearchChange, onFilterChange, onClearFilters, onOpenSession, onStartChat,
+  search, filter, automationId, onSearchChange, onFilterChange, onClearFilters, onOpenSession, onOpenAutomation, onStartChat,
 }: {
   search: string
+  automationId: string | null
+  onOpenAutomation: (id: string | null) => void
   filter: AutomationFilter
   onSearchChange: (search: string) => void
   onFilterChange: (filter: AutomationFilter) => void
@@ -68,6 +71,7 @@ export function AutomationsPanel({
   const [bots, setBots] = React.useState<Bot[]>([])
   const [timezone, setTimezone] = React.useState("")
   const [nextRuns, setNextRuns] = React.useState<Record<string, string | null>>({})
+  const [runProgress, setRunProgress] = React.useState<Record<string, AutomationRunProgress>>({})
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [notice, setNotice] = React.useState("")
@@ -87,6 +91,7 @@ export function AutomationsPanel({
       setWakes(result.sessionWakes ?? [])
       setTimezone(result.schedulerTimezone ?? "")
       setNextRuns(result.nextRuns ?? {})
+      setRunProgress(result.runProgress ?? {})
       setError("")
     } catch (cause) { setError(errorMessage(cause)) }
     finally { setLoading(false) }
@@ -162,11 +167,31 @@ export function AutomationsPanel({
   }
 
   const hasAny = items.length > 0 || wakes.length > 0
+  const selected = automationId ? items.find((item) => item.id === automationId) : undefined
+
+  if (automationId) {
+    return <div className="management-panel">
+      <div className="panel-content">
+        {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
+        {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
+        {selected ? <AutomationDetail automation={selected} progress={runProgress[selected.id]}
+          bot={bots.find((candidate) => candidate.id === selected.botId)}
+          scheduleLabel={automationScheduleLabel(selected)} timezone={selected.timezone || timezone}
+          busy={busy?.id === selected.id ? busy.action : undefined}
+          onBack={() => onOpenAutomation(null)} onRun={() => void run(selected)} onToggle={() => void toggle(selected)}
+          onOpenSession={onOpenSession} />
+          : loading ? <p className="management-muted" role="status">Loading automation…</p>
+          : <EmptyState icon={Search} title="Automation not found" description="It may have been deleted, or it belongs to someone else.">
+            <Button variant="outline" onClick={() => onOpenAutomation(null)}>Back to automations</Button>
+          </EmptyState>}
+      </div>
+    </div>
+  }
 
   return <div className="management-panel">
     <div className="panel-content">
       <PanelHeader title="Automations">
-        <span className="management-muted automation-live-hint">Ask Moyai in chat or Slack to create or edit automations</span>
+        <span className="management-muted automation-live-hint">Ask Moyai in chat or Slack to create or edit automations, including multi-step flows with approval gates</span>
       </PanelHeader>
       {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
@@ -199,10 +224,13 @@ export function AutomationsPanel({
             return <article className="management-row automation-row" key={item.id}>
               <Icon size={20} aria-hidden />
               <div className="management-row-copy">
-                <strong className="automation-name">{item.name}</strong>
+                <button type="button" className="automation-name automation-open" onClick={() => onOpenAutomation(item.id)}>{item.name}</button>
                 {!item.enabled && <span className="management-status">Paused</span>}
                 {status && <span className={`management-status automation-status-${status.tone}`}>{status.text}</span>}
                 <p>{[automationScheduleLabel(item), item.triggerType === "cron" && tz, bot?.name].filter(Boolean).join(" · ")}</p>
+                {item.steps.length > 0 && <button type="button" className="automation-steps-link" onClick={() => onOpenAutomation(item.id)}>
+                  <Workflow size={13} aria-hidden />{item.steps.length}-step workflow
+                </button>}
                 {item.lastStartError && <p className="automation-error-note">Later start failed. {item.lastStartError}</p>}
                 {item.lastRunError && <p className="automation-error-note">{item.lastRunError}</p>}
                 <details>

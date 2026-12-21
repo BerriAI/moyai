@@ -1,0 +1,54 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import type { AutomationRunProgress, AutomationStep } from "@moyai/shared"
+import { workflowGraph, workflowNodeStates, workflowSummary } from "../src/components/automationWorkflow"
+
+const steps: AutomationStep[] = [
+  { title: "Implement", kind: "agent" },
+  { title: "Test", kind: "review" },
+  { title: "Approve", kind: "approval" },
+  { title: "Open MR", kind: "action" },
+]
+const progress = (patch: Partial<AutomationRunProgress>): AutomationRunProgress => ({
+  sessionId: "s1", sessionStatus: "idle", goalState: "active", steps: ["pending", "pending", "pending", "pending"], note: "", ...patch,
+})
+
+test("shows a blocked run waiting at its approval gate", () => {
+  const p = progress({ goalState: "blocked", steps: ["passed", "passed", "pending", "pending"] })
+  const states = workflowNodeStates({ steps, lastRunStatus: "running" }, p)
+  assert.deepEqual(states, ["done", "done", "waiting", "idle"])
+  assert.equal(workflowSummary(states, p), "Waiting for your approval")
+})
+
+test("marks the next step current while the run works and failed steps as failed", () => {
+  const running = workflowNodeStates({ steps, lastRunStatus: "running" }, progress({ sessionStatus: "running", steps: ["passed", "pending", "pending", "pending"] }))
+  assert.deepEqual(running, ["done", "current", "idle", "idle"])
+  const failed = workflowNodeStates({ steps, lastRunStatus: "failed" }, progress({ goalState: "expired", steps: ["passed", "failed", "pending", "pending"] }))
+  assert.deepEqual(failed, ["done", "failed", "idle", "idle"])
+})
+
+test("falls back to the run status when the run has not created its goal", () => {
+  assert.deepEqual(workflowNodeStates({ steps, lastRunStatus: "running" }), ["current", "idle", "idle", "idle"])
+  assert.deepEqual(workflowNodeStates({ steps, lastRunStatus: "succeeded" }, progress({ steps: [] })), ["idle", "idle", "idle", "idle"])
+  assert.equal(workflowSummary(["idle"], undefined), null)
+})
+
+test("lays out a BPMN-style graph with a gateway and a changes-requested loop", () => {
+  const states = workflowNodeStates({ steps, lastRunStatus: "running" }, progress({ goalState: "blocked", steps: ["passed", "passed", "pending", "pending"] }))
+  const graph = workflowGraph({ steps, lastRunStatus: "running" }, states, progress({ goalState: "blocked" }))
+  assert.deepEqual(graph.nodes.map((node) => node.shape), ["start", "task", "task", "gateway", "task", "end"])
+  assert.ok(graph.nodes.every((node, index) => index === 0 || node.x > graph.nodes[index - 1].x + graph.nodes[index - 1].w))
+  const loop = graph.edges.find((edge) => edge.tone === "loop")
+  assert.equal(loop?.label, "Changes requested")
+  assert.equal(graph.edges.find((edge) => edge.label === "Approved")?.key, "step-2-step-3")
+  assert.equal(graph.edges.find((edge) => edge.key === "step-1-step-2")?.tone, "active")
+  assert.equal(graph.edges.find((edge) => edge.key === "step-0-step-1")?.tone, "done")
+  assert.ok(graph.width >= graph.nodes.at(-1)!.x + graph.nodes.at(-1)!.w)
+})
+
+test("draws no loop without a human gate", () => {
+  const plain: AutomationStep[] = [{ title: "Upgrade", kind: "agent" }, { title: "Open PR", kind: "action" }]
+  const graph = workflowGraph({ steps: plain, lastRunStatus: null }, workflowNodeStates({ steps: plain, lastRunStatus: null }))
+  assert.equal(graph.edges.some((edge) => edge.tone === "loop"), false)
+  assert.ok(graph.edges.every((edge) => edge.tone === "idle"))
+})

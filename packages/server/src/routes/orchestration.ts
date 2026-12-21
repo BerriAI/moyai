@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
+import { AUTOMATION_MAX_STEPS, GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -201,12 +201,20 @@ export function registerOrchestration(
     }
 
     if (automations && turn && !restricted) {
+      const automationSteps = z.array(z.object({
+        title: z.string().trim().min(1).max(120).describe("Short step name, e.g. 'Implement fix' or 'Owner approves'."),
+        kind: z.enum(["agent", "review", "approval", "action"])
+          .describe("agent: the run's agent does the work. review: a separate child session tests or reviews it. approval: wait for the owner. action: an outward step such as opening a PR or posting to Slack."),
+        detail: z.string().trim().min(1).max(500).optional(),
+      })).max(AUTOMATION_MAX_STEPS).describe(
+        "Ordered workflow steps derived from what the user asked for. Pass them whenever the request has more than one stage or a human gate, for example implement, test in a separate agent, owner approval, open the PR. Pass an empty list to remove them. Users see them as a workflow graph with each run's progress, and each run tracks them with goal_create.")
       registerTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone) or webhook/Slack automation that spawns a fresh session on each run.",
         inputSchema: {
           name: z.string().trim().min(1).max(160).describe("Short descriptive name for the automation."),
           prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger."),
+          steps: automationSteps.optional(),
           triggerType: z.enum(["cron", "webhook"]).optional().describe("Trigger type: 'cron' (default) or 'webhook'."),
           cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
           timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron, e.g. 'America/Los_Angeles' or 'UTC' (default 'UTC')."),
@@ -234,11 +242,12 @@ export function registerOrchestration(
 
       registerTool("update_automation", {
         title: "Update automation",
-        description: "Update a standalone automation's name, instructions, schedule, timezone, bot, or pause/resume it.",
+        description: "Update a standalone automation's name, instructions, workflow steps, schedule, timezone, bot, or pause/resume it.",
         inputSchema: {
           id: z.string().trim().min(1).describe("Automation ID from list_automations or create_automation."),
           name: z.string().trim().min(1).max(160).optional(),
           prompt: z.string().trim().min(1).optional(),
+          steps: automationSteps.optional(),
           triggerType: z.enum(["cron", "webhook"]).optional(),
           cronExpression: z.string().trim().min(1).nullable().optional(),
           timezone: z.string().trim().min(1).optional(),

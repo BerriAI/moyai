@@ -155,6 +155,31 @@ export const AutomationTriggerFilterSchema = z.object({
 })
 export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
 
+// A workflow step the agent derived from the user's request. Moyai does not
+// execute steps; the run's agent works them and reports progress through its
+// session goal, one criterion per step, so the UI can draw where a run is.
+export const AutomationStepKindSchema = z.enum(["agent", "review", "approval", "action"])
+export type AutomationStepKind = z.infer<typeof AutomationStepKindSchema>
+
+export const AutomationStepSchema = z.object({
+  title: z.string().trim().min(1).max(120),
+  kind: AutomationStepKindSchema.default("agent"),
+  detail: z.string().trim().max(500).optional(),
+})
+export type AutomationStep = z.infer<typeof AutomationStepSchema>
+
+export const AUTOMATION_MAX_STEPS = 10
+
+// Where the latest run of a stepped automation is, read from its session goal.
+// steps[i] is the status of automation step i; empty until the run calls goal_create.
+export interface AutomationRunProgress {
+  sessionId: string
+  sessionStatus: string
+  goalState: "active" | "verifying" | "paused" | "blocked" | "done" | "cancelled" | "expired" | null
+  steps: Array<"pending" | "passed" | "failed">
+  note: string
+}
+
 export interface BotActivity {
   work: Array<Pick<Session, "id" | "title" | "automationId" | "updatedAt"> & {
     status: RunStatus | "not_started"
@@ -175,6 +200,7 @@ export const AutomationSchema = z.object({
   triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
   webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
+  steps: z.array(AutomationStepSchema).max(AUTOMATION_MAX_STEPS).default([]),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),

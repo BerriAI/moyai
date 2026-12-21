@@ -1069,6 +1069,8 @@ function App({ account, onAccountChange }: {
           <AutomationsPanel
             search={route.q}
             filter={route.filter}
+            automationId={route.automationId}
+            onOpenAutomation={automationId => navigate({ ...route, automationId })}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onFilterChange={filter => navigate({ ...route, filter })}
             onClearFilters={() => {
