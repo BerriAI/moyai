@@ -37,7 +37,7 @@ export class BotKnowledge {
     const key = registryKey(connection)
     const read = async () => this.login.open<Registry>(key, await this.store.getGatewayGrant(key))
     let registry = await read()
-    if (!registry?.grants.includes(registry.agents[botId]?.id)) {
+    if (!registry?.reader || !registry.grants.includes(registry.agents[botId]?.id)) {
       // A first chat can start before background provisioning has committed.
       await this.sync()
       registry = await read()
@@ -71,17 +71,20 @@ export class BotKnowledge {
     }
     const key = registryKey(connection)
     const bots = await this.store.listBots()
-    if (!bots.length && !await this.store.getGatewayGrant(key)) return
+    if (!bots.some(bot => bot.enabled) && !await this.store.getGatewayGrant(key)) return
     const status = await send("/memory/settings")
     if (!z.object({ enabled: z.literal(true) }).safeParse(status).success) return
     // Persist the intended identity before any remote writes. A retry after a
     // crash can then upsert the same user and recover the same restricted key.
-    if (!await this.store.getGatewayGrant(key)) {
-      await this.store.updateGatewayGrant(key, async previous => previous ?? this.login.seal(key, {
-        agents: {}, grants: [],
+    await this.store.updateGatewayGrant(key, async previous => {
+      const saved = this.login.open<Registry>(key, previous)
+      if (previous && !saved) throw unavailable()
+      if (saved?.reader) return previous
+      return this.login.seal(key, {
+        agents: saved?.agents ?? {}, grants: [],
         reader: { user_id: "moyai-memory-" + randomUUID(), key: "sk-" + randomBytes(32).toString("hex") },
-      } satisfies Registry))
-    }
+      } satisfies Registry)
+    })
     // Serialize provisioning across replicas. Keep the same agent through renames.
     await this.store.updateGatewayGrant(key, async (previous, tx) => {
       const registry = this.login.open<Registry>(key, previous)

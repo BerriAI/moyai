@@ -30,9 +30,14 @@ it("detects legacy and disabled memory without returning legacy contents", async
     detail: "Content search requires a gateway user or an authenticated agent.",
   }, { status: 403 }))
   assert.deepEqual(await disabled.search({}), { setup: "enable" })
-  const mixed = new Knowledge(async () => page([personal, agent], [{ ...fact, ...personal }, { ...fact, ...agent }]))
+  const mixed = new Knowledge(async path => {
+    const scope = new URL(path, "https://example.test").searchParams.get("scope")
+    if (scope) return page([personal, agent], scope === "personal" ? [{ ...fact, ...personal }] : [])
+    return Response.json({ spaces: [personal, agent], total: 51, memories: Array(50).fill({ ...fact, ...agent }) })
+  })
   const all = await mixed.search({})
   assert.ok("spaces" in all)
+  assert.equal(all.total, 1)
   assert.deepEqual(all.spaces, [personal])
   assert.deepEqual(all.memories.map(m => m.scope), ["personal"])
   await assert.rejects(() => legacy.save("test", "agent", agent.scope_id))

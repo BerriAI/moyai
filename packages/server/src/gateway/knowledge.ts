@@ -46,7 +46,7 @@ export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId
 export class Knowledge {
   constructor(private user: Request, private bot?: { id: string; name: string; request: Request }) {}
 
-  get defaultScope() { return this.bot ? "agent" : "personal" }
+  get defaultScope(): "agent" | "personal" { return this.bot ? "agent" : "personal" }
 
   private target(scope: Scope, id?: string) {
     if (scope === "agent") {
@@ -59,21 +59,7 @@ export class Knowledge {
 
   async search(filters: Filters): Promise<KnowledgeResult> {
     const { scope, scope_id, query = "", page = 1, page_size = 50 } = filters
-    if (this.bot && !scope) {
-      // Never mix a user's personal facts into a bot turn.
-      const scopes = ["agent", "team", "org"] as const
-      const pages: KnowledgePage[] = []
-      const results = await Promise.all(scopes.map(part => this.search({ ...filters, scope: part, page: 1 })))
-      for (const result of results) {
-        if ("setup" in result) return result
-        pages.push(result)
-      }
-      return combinedPage(pages, page, page_size, async (index, number) => {
-        const next = await this.search({ ...filters, scope: scopes[index], page: number })
-        if ("setup" in next) throw forbidden()
-        return next
-      })
-    }
+    if (this.bot && !scope) return this.searchSpaces(filters)
     const target = scope ? this.target(scope, scope_id) : { request: this.user, scope_id }
     const params = new URLSearchParams({ query, page: String(page), page_size: String(page_size) })
     if (scope) params.set("scope", scope)
@@ -86,14 +72,31 @@ export class Knowledge {
       if (!result.spaces.some(s => s.scope === "agent" && s.scope_id === this.bot!.id)) throw forbidden()
       result.spaces = [{ scope, scope_id: this.bot!.id, name: this.bot!.name }]
     } else {
-      // Older builds may include unrelated agent rows in an unscoped response.
-      const visible = result.memories.filter(m => m.scope !== "agent")
-      result.total -= result.memories.length - visible.length
-      result.memories = visible
-      result.spaces = result.spaces.filter(s => s.scope !== "agent" && (!this.bot || s.scope === scope))
+      // Normally an unscoped query excludes agents. If a gateway mixes them
+      // in, ask for each allowed scope before paging so no user notes get lost.
+      if (!scope && (result.spaces.some(s => s.scope === "agent") || result.memories.some(m => m.scope === "agent"))) {
+        return this.searchSpaces(filters)
+      }
+      result.spaces = result.spaces.filter(s => s.scope !== "agent" && (!scope || s.scope === scope))
     }
     if (result.memories.some(m => !result.spaces.some(s => s.scope === m.scope && s.scope_id === m.scope_id))) throw forbidden()
     return result
+  }
+
+  private async searchSpaces(filters: Filters): Promise<KnowledgeResult> {
+    const { page = 1, page_size = 50 } = filters
+    const scopes = [this.defaultScope, "team", "org"] as const
+    const pages: KnowledgePage[] = []
+    const results = await Promise.all(scopes.map(part => this.search({ ...filters, scope: part, page: 1 })))
+    for (const result of results) {
+      if ("setup" in result) return result
+      pages.push(result)
+    }
+    return combinedPage(pages, page, page_size, async (index, number) => {
+      const next = await this.search({ ...filters, scope: scopes[index], page: number })
+      if ("setup" in next) throw forbidden()
+      return next
+    })
   }
 
   async save(content: string, scope: Scope = this.defaultScope, id?: string) {
