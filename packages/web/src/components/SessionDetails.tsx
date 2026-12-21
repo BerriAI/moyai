@@ -26,12 +26,13 @@ export function sessionDetailRows(session: Session, sessions: Session[], compute
 type DetailRows = NonNullable<ReturnType<typeof sessionDetailRows>>
 
 /** Icon toggles at the right of the session top bar. */
-export function SessionToggles({ rows, details, onDetails, filesOpen, onWorkspace, computer, onComputer }: {
+export function SessionToggles({ rows, details, onDetails, filesOpen, workspaceButton, onWorkspace, computer, onComputer }: {
   rows: DetailRows
   details: boolean; onDetails: () => void
-  filesOpen: boolean; onWorkspace: () => void
+  filesOpen: boolean; onWorkspace: React.MouseEventHandler<HTMLButtonElement>
   computer: Computer
   onComputer: () => void
+  workspaceButton: React.Ref<HTMLButtonElement>
 }) {
   const recorded = !rows.workspaceReady && rows.changes
   const filesDisabled = !rows.workspaceReady && !rows.changes
@@ -44,7 +45,7 @@ export function SessionToggles({ rows, details, onDetails, filesOpen, onWorkspac
     <button type="button" aria-label="Session details" title="Session details" aria-pressed={details} onClick={onDetails}>
       <SquareMenu size={16} />
     </button>
-    {(rows.workspace || rows.changes) && <button type="button" aria-label={filesLabel} title={filesDisabled ? "The workspace is not ready" : filesLabel}
+    {(rows.workspace || rows.changes) && <button ref={workspaceButton} type="button" aria-label={filesLabel} title={filesDisabled ? "The workspace is not ready" : filesLabel}
       disabled={filesDisabled} aria-pressed={filesOpen} onClick={onWorkspace}>
       {recorded ? <FileDiff size={16} /> : <PanelRight size={16} />}
     </button>}
@@ -69,7 +70,7 @@ export function SessionDetails({ session, rows, computer, files, filesTruncated,
   busy: boolean
   desktopBusy: boolean
   onComputer: () => void
-  onWorkspace: () => void
+  onWorkspace: React.MouseEventHandler<HTMLButtonElement>
   onCheckpoint: () => void
   onSelectSession: (id: string) => void
 }) {

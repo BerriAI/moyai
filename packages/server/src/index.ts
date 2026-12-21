@@ -41,6 +41,8 @@ import { registerProfileRoutes } from "./routes/profiles.js"
 import { SecretBox } from "./workspace/messages.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerUploads } from "./routes/uploads.js"
+import { registerPublications } from "./routes/publications.js"
+import { createPreviewServer, registerPreviewLink } from "./routes/preview.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 import { registerFeedbackRoutes } from "./routes/feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
@@ -50,6 +52,8 @@ import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
+import { registerOutcomeRoutes } from "./routes/outcomes.js"
+import { OutcomeService } from "./runtime/outcomes.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerA2ARoutes } from "./routes/a2a.js"
 import { AutomationService } from "./runtime/automation-service.js"
@@ -81,6 +85,7 @@ export interface ServerDeps {
 
 export interface MoyaiServer {
   app: FastifyInstance
+  previews?: FastifyInstance
   config: AppConfig
   store: Store
   sandboxes: SandboxProvider
@@ -159,6 +164,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
       (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
+      undefined,
+      (modelId, userId, revision) => gateway.supportedEfforts(modelId, userId, revision),
     )
     : undefined
   if (slack) {
@@ -285,6 +292,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
   registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
+  registerPublications(app, config, store, orchestrator)
+  registerPreviewLink(app, config, store)
+  const previews = await createPreviewServer(config, store, orchestrator)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
   registerAnalyticsRoutes(app, config, analytics)
   registerFeedbackRoutes(app, config, store)
@@ -309,7 +319,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)
-  registerOrchestration(app, config, store, orchestrator, github.connections, automationService)
+  const outcomeService = new OutcomeService(store, automationService)
+  registerOrchestration(app, config, store, orchestrator, github.connections, automationService, outcomeService)
+  registerOutcomeRoutes(app, config, outcomeService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
   registerPlatformToolCatalogRoutes(app, config, github.connections)
@@ -387,7 +399,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
-    await registerStaticWeb(app, staticDir)
+    await registerStaticWeb(app, staticDir, config.previewDomain)
   }
 
   let closing: Promise<void> | undefined
@@ -405,7 +417,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }, config.httpDrainSeconds * 1000)
     timeout.unref()
     try {
-      await app.close()
+      await Promise.all([app.close(), previews?.close()])
     } finally {
       clearTimeout(timeout)
     }
@@ -417,6 +429,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   return {
     app,
+    previews,
     config,
     store,
     sandboxes,
@@ -433,6 +446,7 @@ if (isMain) {
   createServer().then(async (server) => {
     server.orchestrator.startIdleReaper()
     await server.scheduler.syncAll()
+    await server.previews?.listen({ port: 8789, host: server.config.host })
     await server.app.listen({ port: server.config.port, host: server.config.host })
     console.log(
       `[moyai-server] v2 listening on http://${server.config.host}:${server.config.port} (profile=${server.config.runtimeProfile})`,

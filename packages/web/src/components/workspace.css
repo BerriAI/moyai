@@ -1,5 +1,5 @@
 @container conversation (width >= 740px) {
-  .workspace:not(.files-expanded):has(.workspace-panel) { grid-template-columns: minmax(360px, 1fr) clamp(380px, 42%, 600px); }
+  .workspace:not(.files-expanded):has(> .workspace-panel) { grid-template-columns: minmax(360px, 1fr) clamp(380px, 42%, 600px); }
 }
 .workspace.files-expanded .chat { display: none; }
 
@@ -97,7 +97,7 @@
 
 @container conversation (width < 740px) {
   .workspace-panel { border: 0; }
-  .workspace:has(.workspace-panel) .chat, .workspace-panel .workspace-expand { display: none; }
+  .workspace:has(> .workspace-panel, > .artifact-panel-slot:not([hidden])) .chat, .workspace-panel .workspace-expand { display: none; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .workspace-toolbar { padding-block: 0; }

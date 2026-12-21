@@ -180,8 +180,16 @@ export const SlackUpload = z.object({
 export const SlackFileRef = z.object({ id: z.string().regex(/^F[A-Z0-9]+$/), name: z.string().optional() })
 export type SlackFileRef = z.infer<typeof SlackFileRef>
 
+/** A message share or link unfurl carried in a Slack message's attachments. */
+export interface SlackShareRef {
+  url?: string
+  author?: string
+  text?: string
+}
+
 export interface SlackThreadMessage {
   files?: SlackFileRef[]
+  shares?: SlackShareRef[]
   ts: string
   author: string
   senderId: string
@@ -234,6 +242,10 @@ export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | 
   }
 }
 
+export function stripBotMention(text: string, botUserId: string): string {
+  return text.replace(/<@([A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id) => id === botUserId ? "" : tag).trim()
+}
+
 export function slackVisibleText(text: string, botUserId?: string, users?: Record<string, string>) {
   return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Moyai") : text)
     .replace(/<https?:\/\/[^<>|]+\|([^<>]+)>/g, "$1")
@@ -242,7 +254,7 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
   "Slack thread commands work as a thread reply, sent bare (`!model`) or tagged (`@Moyai !model`); the `!` prefix avoids Slack's own slash commands, and `/`-prefixed text goes to the coding harness as a prompt: " +
@@ -250,6 +262,8 @@ export const SLACK_COMMANDS_SUMMARY =
   "`!model <model-id>` (switch model from the next turn), " +
   "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
   "`!harness <harness> [model-id]` (switch harnesses in a linked session), " +
+  "`!effort` (show this session’s reasoning effort, with a dropdown plus Save button when the model supports levels), " +
+  "`!effort <level>` (set the reasoning effort from the next turn; `!effort default` returns to the model’s default), " +
   "`!profile` (saved harness × model profiles, applied with a dropdown plus Save button; alias `!profiles`), " +
   "`!profile save <name>`, `!profile <name>`, and `!profile delete <name>` (save, apply, or delete a profile), " +
   "`!allow @teammate` and `!revoke @teammate` (change who can steer), " +

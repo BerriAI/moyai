@@ -1,11 +1,14 @@
 import type { Button, ContextBlock, ExternalSelect, KnownBlock, PlainTextOption, SectionBlock, StaticSelect } from "@slack/web-api"
-import { profileHarnessPattern, profileModelPattern, profileNamePattern, type SessionProfile } from "@moyai/shared"
+import { profileHarnessPattern, profileModelPattern, profileNamePattern, ReasoningEffortSchema, type ReasoningEffort, type SessionProfile } from "@moyai/shared"
 import type { WorkspaceReply } from "../workspace/messages.js"
 import { signInBlock } from "./cards.js"
 
 export const profileActionBlock = "moyai_profile"
 export const pickAgentBlock = "moyai_pick"
 export const pickModelBlock = "moyai_pick_model"
+export const pickEffortBlock = "moyai_pick_effort"
+/** The picker's "back to the model default" choice; never a real effort level. */
+export const effortDefault = "default"
 export const slackInteractionBodyLimit = 1_048_576
 const slackTs = /^\d+\.\d+$/
 // Slack caps each suggestion response at 100 options and option values at 150 characters.
@@ -43,7 +46,7 @@ function picker(
   const { select, kind } = pickers[block]
   const common = {
     action_id: select,
-    placeholder: plainText(`Search ${kind === "agent" ? "harnesses" : `${kind}s`}…`),
+    placeholder: plainText(kind === "effort" ? "Pick an effort…" : `Search ${kind === "agent" ? "harnesses" : `${kind}s`}…`),
     ...(active && { initial_option: active }),
   }
   const menu: ExternalSelect | StaticSelect = choices
@@ -195,6 +198,26 @@ export function agentPickerReply(
   ] }
 }
 
+export function effortLabel(effort: ReasoningEffort | typeof effortDefault) {
+  return effort === "xhigh" ? "Extra high" : effort[0].toUpperCase() + effort.slice(1)
+}
+
+/** The effort control: the levels this session's model accepts; Save applies from the next turn. */
+export function effortPickerReply(
+  text: string,
+  threadTs: string,
+  current: ReasoningEffort | null,
+  efforts: ReasoningEffort[],
+): WorkspaceReply {
+  const choices = [option(effortDefault, "Model default"), ...efforts.map(effort => option(effort, effortLabel(effort)))]
+  const active = current && efforts.includes(current) ? option(current, effortLabel(current)) : option(effortDefault, "Model default")
+  const hint = "Pick a reasoning effort, then tap Save to apply it from the next turn."
+  return { text, blocks: [
+    { type: "section", text: { type: "mrkdwn", text } },
+    ...picker(pickEffortBlock, threadTs, active, hint, { options: choices }),
+  ] }
+}
+
 /** The model control: the owner's catalog grouped by provider; Save applies from the next turn. */
 export function modelPickerReply(
   text: string,
@@ -232,11 +255,13 @@ interface ClickBase {
   deliveryKey: string
 }
 
-/** A picker click; the value is absent when nothing is picked in the dropdown yet. */
+/** An approval or picker click; the value is absent when nothing is picked in the dropdown yet. */
 export type SlackClick = ClickBase & (
+  | { kind: "approval"; approvalId: string; approved: boolean }
   | { kind: "profile"; name?: string }
   | { kind: "agent"; harnessId?: string }
   | { kind: "model"; modelId?: string }
+  | { kind: "effort"; effort?: ReasoningEffort | typeof effortDefault }
 )
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -247,6 +272,7 @@ const pickers = {
   [profileActionBlock]: { kind: "profile", select: "pick_profile" },
   [pickAgentBlock]: { kind: "agent", select: "pick_agent" },
   [pickModelBlock]: { kind: "model", select: "pick_model" },
+  [pickEffortBlock]: { kind: "effort", select: "pick_effort" },
 } as const
 
 function legacyPick(payload: Record<string, unknown>, action: Record<string, unknown>, kind: SlackClick["kind"]) {
@@ -267,7 +293,7 @@ function legacyPick(payload: Record<string, unknown>, action: Record<string, unk
     && isRecord(action.selected_option)) return action.selected_option.value
 }
 
-function pickerContext(payload: Record<string, unknown>, blockId: unknown) {
+function actionContext(payload: Record<string, unknown>, blockId: unknown) {
   const teamId = isRecord(payload.team) ? payload.team.id : undefined
   const userId = isRecord(payload.user) ? payload.user.id : undefined
   const channel = isRecord(payload.channel) ? payload.channel.id
@@ -277,18 +303,18 @@ function pickerContext(payload: Record<string, unknown>, blockId: unknown) {
     || typeof channel !== "string" || !/^[CGD][A-Z0-9]{1,24}$/.test(channel)) return
   const [block, threadTs, extra] = typeof blockId === "string" ? blockId.split(":") : []
   if (extra !== undefined || !slackTs.test(threadTs ?? "")) return
-  const control = block === profileActionBlock || block === pickAgentBlock || block === pickModelBlock
+  const control = block === profileActionBlock || block === pickAgentBlock || block === pickModelBlock || block === pickEffortBlock
     ? pickers[block]
     : undefined
-  if (!control) return
-  return { teamId, userId, channel, threadTs, control }
+  return { teamId, userId, channel, threadTs, block, control }
 }
 
 export function parseSlackSuggestion(payload: Record<string, unknown>) {
   if (payload.type !== "block_suggestion" || typeof payload.value !== "string") return
-  const context = pickerContext(payload, payload.block_id)
-  if (!context || payload.action_id !== context.control.select) return
-  return { ...context, query: payload.value }
+  const context = actionContext(payload, payload.block_id)
+  if (!context?.control || payload.action_id !== context.control.select) return
+  const { teamId, userId, channel, threadTs, control } = context
+  return { teamId, userId, channel, threadTs, control, query: payload.value }
 }
 
 function slackResponseUrl(value: unknown) {
@@ -312,22 +338,29 @@ export function parseSlackSignInClick(payload: unknown) {
   return { teamId, userId, nonce, responseUrl }
 }
 
-/** Reads a signed Save tap or a one-tap control posted before Save was introduced. */
+/** Reads a signed approval, Save tap or legacy one-tap control. */
 export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (!isRecord(payload) || payload.type !== "block_actions") return
   const action = Array.isArray(payload.actions) && payload.actions.length === 1 && isRecord(payload.actions[0])
     ? payload.actions[0]
     : undefined
   if (!action) return
-  const context = pickerContext(payload, action.block_id)
+  const context = actionContext(payload, action.block_id)
   if (!context) return
-  const { teamId, userId, channel, threadTs, control } = context
+  const { teamId, userId, channel, threadTs } = context
   if (typeof action.action_ts !== "string" || !slackTs.test(action.action_ts)) return
   const responseUrl = slackResponseUrl(payload.response_url)
   const base: ClickBase = {
     teamId, userId, channel, threadTs, responseUrl,
     deliveryKey: `slack:interactive:${channel}:${userId}:${action.action_ts}`,
   }
+  if (context.block === "moyai_approval") {
+    if (action.type !== "button" || typeof action.value !== "string" || !/^[\w-]{1,128}$/.test(action.value)) return
+    if (action.action_id !== "approve_once" && action.action_id !== "deny") return
+    return { ...base, kind: "approval", approvalId: action.value, approved: action.action_id === "approve_once" }
+  }
+  const { control } = context
+  if (!control) return
   let picked: string | undefined
   if (action.action_id === "save") {
     const values = isRecord(payload.state) && isRecord(payload.state.values) ? payload.state.values : undefined
@@ -348,6 +381,12 @@ export function parseSlackClick(payload: unknown): SlackClick | undefined {
   if (control.kind === "agent") {
     if (picked === undefined) return { ...base, kind: "agent" }
     return profileHarnessPattern.test(picked) ? { ...base, kind: "agent", harnessId: picked } : undefined
+  }
+  if (control.kind === "effort") {
+    if (picked === undefined) return { ...base, kind: "effort" }
+    if (picked === effortDefault) return { ...base, kind: "effort", effort: effortDefault }
+    const effort = ReasoningEffortSchema.safeParse(picked)
+    return effort.success ? { ...base, kind: "effort", effort: effort.data } : undefined
   }
   if (picked === undefined) return { ...base, kind: "model" }
   return profileModelPattern.test(picked) ? { ...base, kind: "model", modelId: picked } : undefined
