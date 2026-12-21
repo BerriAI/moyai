@@ -50,7 +50,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
     model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
-    managedDir: process.env.HERMES_MANAGED_DIR,
+    managedDir: process.env.HERMES_MANAGED_DIR, openCodeConfig: process.env.OPENCODE_CONFIG_CONTENT,
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     claudeEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL,
@@ -126,6 +126,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     let configOptions = process.env.MOCK_CONFIG_OPTIONS === "1"
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
+    if (basename(process.argv[1]) === "opencode" && process.env.OPENCODE_CONFIG_CONTENT) {
+      const currentValue = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).model
+      configOptions = [{ id: "model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] }]
+    }
     if (report) {
       const file = join(process.env.HERMES_MANAGED_DIR || process.cwd(), "config.yaml")
       const seed = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).model
@@ -711,6 +715,30 @@ describe("ACP process reuse", () => {
     }])
   })
 
+  it("routes OpenCode through the gateway provider for the selected model without a redundant model switch", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "opencode")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const log = join(root, "opencode.log")
+    await turn(bridge, { ...request(), harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log } })
+    const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+    const config = JSON.parse(lines.find(line => line.method === "session/new").openCodeConfig)
+    assert.equal(config.model, "moyai/openai/gpt-5.1")
+    assert.deepEqual(config.autoupdate, false)
+    assert.deepEqual(config.share, "disabled")
+    assert.deepEqual(Object.keys(config.providers), ["moyai"])
+    assert.deepEqual(config.providers.moyai.settings, { baseURL: "${OPENAI_BASE_URL}", apiKey: "{env:OPENAI_API_KEY}" })
+    assert.deepEqual(Object.keys(config.providers.moyai.models), ["openai/gpt-5.1"])
+    assert.deepEqual(config.policies, [
+      { action: "provider.use", resource: "*", effect: "deny" },
+      { action: "provider.use", resource: "moyai", effect: "allow" },
+    ])
+    assert.ok(!lines.some(line => line.method === "session/set_model" || line.method === "session/set_config_option"))
+  })
+
   it("includes workspace instructions alongside the existing prompt on fresh and resumed ACP turns", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -780,7 +808,7 @@ describe("ACP process reuse", () => {
     assert.equal(events.find(event => event.type === "complete")?.text, "Result")
   })
 
-  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, and custom ACP turns", async t => {
+  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, OpenCode, and custom ACP turns", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const calls: Array<{ path?: string; tags?: string | string[]; agent?: string; session?: string | string[] }> = []
@@ -800,10 +828,10 @@ describe("ACP process reuse", () => {
     await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
     t.after(() => { gateway.closeAllConnections(); gateway.close() })
     const gatewayBaseUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`
-    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", custom: "/v1/chat/completions" }
+    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", opencode: "/v1/chat/completions", custom: "/v1/chat/completions" }
     for (const [id, path] of Object.entries(paths)) {
       const harness = DEFAULT_HARNESSES.find(harness => harness.id === id)!
-      if (id === "hermes" || id === "antigravity" || id === "custom") {
+      if (id === "hermes" || id === "antigravity" || id === "opencode" || id === "custom") {
         const executable = join(root, harness.command)
         await writeFile(executable, adapter, { mode: 0o700 })
         t.after(() => rm(executable))
@@ -859,7 +887,7 @@ describe("ACP process reuse", () => {
     await assert.rejects(readFile(logPath), { code: "ENOENT" })
   })
 
-  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity and custom process attribution", async t => {
+  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity, OpenCode and custom process attribution", async t => {
     const bridge = new AcpBridge({ maxProcesses: 4 })
     t.after(() => bridge.close())
     for (const harness of DEFAULT_HARNESSES.slice(2)) {
@@ -886,7 +914,7 @@ describe("ACP process reuse", () => {
       const native = await turn(bridge, req)
       const active = (await messages()).slice(before + idle.length)
       const prompt = active.find(line => line.method === "session/prompt")!
-      if (harness.id === "antigravity" || harness.id === "custom") {
+      if (harness.id === "antigravity" || harness.id === "opencode" || harness.id === "custom") {
         assert.equal(prepared, undefined)
         assert.equal(prompt.envSession, req.sessionId)
         assert.equal(prompt.envRun, req.runId)

@@ -550,6 +550,7 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "codex-acp": return { executable: "codex-acp", args: [] }
     case "hermes": return { executable: "hermes", args: ["acp"] }
     case "agy": return { executable: "agy", args: ["acp"] }
+    case "opencode": return { executable: "opencode", args: ["acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
   }
 }
@@ -573,6 +574,10 @@ function spawnEnvironment(
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
+    // OpenCode runs on one gateway provider with exactly the selected model;
+    // a caller-supplied config still takes precedence.
+    ...(harness.command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
+      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model) } : {}),
     // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
     // uniformly for all claude-code turns so prewarm and claim envs always match.
     ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
@@ -583,6 +588,34 @@ function spawnEnvironment(
 }
 
 const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
+
+// OpenCode addresses models as "<provider>/<model>"; route every turn through one
+// OpenAI-compatible provider on the gateway. The key is read from the spawn env.
+const OPENCODE_PROVIDER = "moyai"
+function openCodeModelId(model: string) {
+  return `${OPENCODE_PROVIDER}/${model}`
+}
+
+function openCodeConfig(model: string) {
+  return JSON.stringify({
+    $schema: "https://opencode.ai/config.json",
+    autoupdate: false,
+    share: "disabled",
+    providers: {
+      [OPENCODE_PROVIDER]: {
+        package: "@opencode/ai/providers/openai-compatible",
+        name: "Moyai",
+        settings: { baseURL: "${OPENAI_BASE_URL}", apiKey: "{env:OPENAI_API_KEY}" },
+        models: { [model]: { name: model } },
+      },
+    },
+    model: openCodeModelId(model),
+    policies: [
+      { action: "provider.use", resource: "*", effect: "deny" },
+      { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
+    ],
+  })
+}
 
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, relay: AcpRelaySession,
@@ -2139,6 +2172,7 @@ export class AcpBridge {
                     ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&
                       entry.hermesRelayProfile?.gatewayUrl === modelBaseUrl && model.currentValue === entry.hermesRelayProfile.selection
                     : model.currentValue === req.modelId ||
+                      (req.harness.command === "opencode" && model.currentValue === openCodeModelId(req.modelId)) ||
                       (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
                 if (!modelAlreadySelected) {
                   try {
