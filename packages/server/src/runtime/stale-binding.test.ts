@@ -9,6 +9,7 @@ import { RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER, RUNNER_TURN_SCOPE_HEAD
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
+import { checkpointAbandonedAfterMs } from "./checkpoint-policy.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 import { OpenSandboxProvider, WarmEndpointPoolProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
@@ -732,11 +733,12 @@ test("resumes a durable session left checkpointing after the checkpoint owner di
     writerEpoch: 1, latestCheckpointKey: checkpointKey, checkpointNativeSessionId: "saved-conversation",
   })
   f.states.set(oldSandbox, "Terminated")
+  assert.equal((await f.store.getSession(f.session.id))?.checkpointStartedAt, null)
   await f.sessions.reapIdleSessions()
   assert.equal((await f.store.getSession(f.session.id))?.status, "checkpointing", "a live checkpoint must not be disturbed")
 
   const beforeRecovery = (await f.store.getSession(f.session.id))!
-  assert.equal(beforeRecovery.checkpointStartedAt, null)
+  assert.equal(beforeRecovery.checkpointStartedAt, new Date().toISOString())
   const recoveryEvent = new Promise<unknown>((resolve, reject) => {
     t.after(f.sessions.watchEvents(f.session.id, beforeRecovery.latestEventSeq, event => {
       resolve({ kind: event.kind, runId: event.runId, payload: event.payload })
@@ -768,6 +770,39 @@ test("resumes a durable session left checkpointing after the checkpoint owner di
   assert.equal(submissions.length, 1)
   assert.ok(submissions[0].restoreUrl)
   assert.equal(submissions[0].nativeSessionId, "saved-conversation")
+})
+
+test("gives each legacy checkpoint a full window even on a long-running replica", { skip: !databaseUrl }, async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  const f = await incidentFixture(t, true)
+  const checkpointWindow = checkpointAbandonedAfterMs(f.storage, true)
+  t.mock.timers.tick(2 * checkpointWindow)
+
+  await f.store.updateSession(f.session.id, { status: "checkpointing" })
+  const observed = new Date().toISOString()
+  await f.sessions.reapIdleSessions()
+  assert.equal((await f.store.getSession(f.session.id))?.checkpointStartedAt, observed)
+  t.mock.timers.tick(checkpointWindow - 1)
+  await f.sessions.reapIdleSessions()
+  assert.equal((await f.store.getSession(f.session.id))?.status, "checkpointing")
+
+  // A pre-upgrade worker does not know to clear the timestamp it never wrote.
+  await f.store.updateSession(f.session.id, { status: "idle" })
+  const { run } = await f.sessions.startTurn({ sessionId: f.session.id, userId: f.session.userId, prompt: "Resume" })
+  await f.store.updateSession(f.session.id, { status: "checkpointing" })
+  assert.equal((await f.store.getSession(f.session.id))?.checkpointStartedAt, null)
+  const command = { id: run.id, runId: run.id, sessionId: f.session.id, kind: "turn" as const }
+  await assert.rejects(f.sessions.recoverTurn(command, new AbortController().signal), /Checkpoint in progress/)
+  const secondObserved = new Date().toISOString()
+  assert.equal((await f.store.getSession(f.session.id))?.checkpointStartedAt, secondObserved)
+
+  t.mock.timers.tick(checkpointWindow - 1)
+  await f.store.updateSession(f.session.id, { title: "Edited while waiting" })
+  await f.sessions.reapIdleSessions()
+  assert.equal((await f.store.getSession(f.session.id))?.checkpointStartedAt, secondObserved)
+  t.mock.timers.tick(1)
+  await f.sessions.reapIdleSessions()
+  assert.equal((await f.store.getSession(f.session.id))?.status, "idle")
 })
 
 test("recovers a checkpoint after unrelated updates and rejects its late completion", { skip: !databaseUrl, timeout: 5000 }, async t => {

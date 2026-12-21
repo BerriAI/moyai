@@ -360,7 +360,6 @@ export class SessionOrchestrator {
   private readonly blueprints = new Map<string, Blueprint>()
   readonly sandboxRegistry: SandboxRegistry
   private readonly sessionWatches = new Map<string, SessionListWatchState>()
-  private readonly startedAt = Date.now()
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
@@ -1289,10 +1288,15 @@ export class SessionOrchestrator {
   }
 
   private checkpointInProgress(session: Session, now = Date.now()): boolean {
-    // Give pre-upgrade workers one checkpoint window to finish during a rolling deployment.
-    const startedAt = session.checkpointStartedAt ? Date.parse(session.checkpointStartedAt) : this.startedAt
-    return now - startedAt <
+    return !!session.checkpointStartedAt && now - Date.parse(session.checkpointStartedAt) <
       checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)
+  }
+
+  private async observeCheckpoint(tx: Store, session: Session): Promise<boolean> {
+    if (session.status !== "checkpointing") return false
+    if (session.checkpointStartedAt) return this.checkpointInProgress(session)
+    await tx.updateSession(session.id, { checkpointStartedAt: new Date().toISOString() })
+    return true
   }
 
   async recoverTurn(command: SessionCommand, signal: AbortSignal) {
@@ -1301,9 +1305,7 @@ export class SessionOrchestrator {
     const claim = await this.withRunFinalization(command.sessionId, async (tx, session, finish) => {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
-      if (session.status === "checkpointing" && this.checkpointInProgress(session)) {
-        throw new Error("Checkpoint in progress")
-      }
+      if (await this.observeCheckpoint(tx, session)) return "checkpointing" as const
       const state = await tx.claimTurn(run.id, workerId, this.gateway.login ? Date.now() + RUN_CREDENTIAL_TTL_MS : undefined)
       if (!state) return
       if (!state.submitted) {
@@ -1321,6 +1323,7 @@ export class SessionOrchestrator {
       }
       return { run, ...state }
     })
+    if (claim === "checkpointing") throw new Error("Checkpoint in progress")
     if (claim) await this.executeRun(claim.run, claim, { ...claim, workerId, signal })
   }
 
@@ -3689,7 +3692,7 @@ export class SessionOrchestrator {
       if (!this.checkpointInProgress(s, now)) {
         try {
           const recovery = await this.store.withSession(s.id, async (tx, current) => {
-            if (current.status !== "checkpointing" || this.checkpointInProgress(current)) return
+            if (current.status !== "checkpointing" || await this.observeCheckpoint(tx, current)) return
             const updated = await tx.updateSession(s.id, { status: "idle", checkpointStartedAt: null })
             if (!updated) return
             const event = await tx.appendEvent(s.id, null, "status", { status: "idle", code: "checkpoint_abandoned" })
