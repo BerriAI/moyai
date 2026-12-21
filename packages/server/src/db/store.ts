@@ -103,6 +103,12 @@ export class CheckpointArchiveGone extends Error {
   }
 }
 
+export class SessionNotFound extends Error {
+  constructor(readonly sessionId: string) {
+    super(`Session ${sessionId} not found`)
+  }
+}
+
 export class DirectoryConflict extends Error {
   statusCode = 409
 }
@@ -420,7 +426,7 @@ export class PostgresStore implements Store {
   async withSession<T>(id: string, fn: (tx: PostgresStore, session: Session) => Promise<T>): Promise<T> {
     return this.db.transaction(async tx => {
       const [row] = await tx.select().from(sessionsTable).where(eq(sessionsTable.id, id)).for("update")
-      if (!row) throw new Error(`Session ${id} not found`)
+      if (!row) throw new SessionNotFound(id)
       return fn(new PostgresStore(this.pool, tx), mapSession(row))
     })
   }
@@ -2401,7 +2407,7 @@ export class MemoryStore implements Store {
     const previous = this.sessionUpdates.get(id) ?? Promise.resolve()
     const pending = previous.catch(() => {}).then(async () => {
       const session = await this.getSession(id)
-      if (!session) throw new Error(`Session ${id} not found`)
+      if (!session) throw new SessionNotFound(id)
       return fn(this, session)
     })
     this.sessionUpdates.set(id, pending)
