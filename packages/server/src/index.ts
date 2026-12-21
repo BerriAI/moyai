@@ -59,6 +59,7 @@ import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
 import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
+import { AgentChatRegistry } from "./agentchat/registry.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
@@ -319,9 +320,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       registerSlackTools(app, tools, connectorFlow)
       registerSlackFiles(app, tools)
     }
-    app.addHook("onReady", async () => slack.start())
-    app.addHook("onClose", async () => slack.close())
   }
+  // Every chat surface (Slack today) starts and stops through the AgentChat registry.
+  const chats = new AgentChatRegistry()
+  if (slack) chats.register(slack)
+  app.addHook("onReady", async () => chats.start())
+  app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections)
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
