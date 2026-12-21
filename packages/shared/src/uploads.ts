@@ -16,7 +16,4 @@ export function uploadError({ name, size }: Pick<Upload, "name" | "size">) {
   if (!size) return "Choose a non-empty file."
   if (size > MAX_UPLOAD_BYTES) return "Choose a file up to 50 MiB."
   if (!name.trim() || name.length > 255 || /[\\/\p{Cc}]/u.test(name)) return "Choose a valid filename."
-  if (!IMAGE_EXTENSIONS.test(name) && !TEXT_EXTENSIONS.test(name) && !/\.(zip|pdf)$/i.test(name)) {
-    return "Choose a PNG, JPEG, WebP, GIF, PDF, ZIP, text or source file."
-  }
 }

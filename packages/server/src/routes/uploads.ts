@@ -16,7 +16,8 @@ function matchesHeader(name: string, bytes: Buffer) {
   if (ext === ".pdf") return bytes.subarray(0, 5).toString() === "%PDF-"
   // Keep archives opaque. Only the sandbox may inspect their contents.
   if (ext === ".zip") return ["504b0304", "504b0506"].includes(bytes.subarray(0, 4).toString("hex"))
-  return false
+  // Other types (DOCX, XLSX, binaries) stay opaque downloads. serve() never previews them by name.
+  return true
 }
 
 // Check the type as the bytes arrive, before any of the file is published.
