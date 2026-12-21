@@ -12,6 +12,7 @@ import websocket from "@fastify/websocket"
 import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
+import { readSessionDefaults } from "./session-defaults.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
@@ -177,7 +178,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       store, config, orchestrator, slackLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
-      (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
+      async (userId, revision, options) => {
+        const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
+        return gateway.listModels(userId, revision, "sender", { ...options, fallbackDefaultModel })
+      },
       undefined,
       (modelId, userId, revision) => gateway.supportedEfforts(modelId, userId, revision),
     )
