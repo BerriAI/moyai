@@ -16,6 +16,10 @@ import {
   type Automation,
   type Bot,
   type Connection,
+  type Outcome,
+  type OutcomeData,
+  type OutcomePost,
+  OutcomeDataSchema,
   type FeedbackStatus,
   type SandboxPlugin,
   type UserRole,
@@ -103,6 +107,12 @@ export class CheckpointArchiveGone extends Error {
   }
 }
 
+export class SessionNotFound extends Error {
+  constructor(readonly sessionId: string) {
+    super(`Session ${sessionId} not found`)
+  }
+}
+
 export class DirectoryConflict extends Error {
   statusCode = 409
 }
@@ -128,6 +138,10 @@ export interface SessionTextMatch {
 
 type PreviewOptions = { userAuthored?: boolean }
 type SidebarMessage = NonNullable<Session["lastUserMessage"]> & { slackTs?: string }
+
+function eventUpdatesActivity(kind: SessionEventKind, payload: Record<string, unknown>) {
+  return kind !== "sandbox_checkpoint_failed" && !(kind === "status" && payload.code === "checkpoint_abandoned")
+}
 
 // Project only the authored event text. Run prompts can include private thread context.
 function sidebarMessage(kind: SessionEventKind, payload: Record<string, unknown>, options?: PreviewOptions) {
@@ -285,6 +299,17 @@ export interface Store {
   botInUse(id: string): Promise<boolean>
   deleteBot(id: string): Promise<boolean>
 
+  // Outcomes
+  listOutcomes(ownerId?: string): Promise<Outcome[]>
+  getOutcome(id: string): Promise<Outcome | null>
+  upsertOutcome(outcome: Outcome): Promise<Outcome>
+  deleteOutcome(id: string): Promise<boolean>
+  getOutcomeData(id: string): Promise<OutcomeData | null>
+  // Runs under a row lock so concurrent tool calls never drop each other's writes.
+  updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null>
+  addOutcomePost(post: OutcomePost): Promise<OutcomePost>
+  listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]>
+
   // Automations
   upsertAutomation(auto: Automation, expectedRevision?: string): Promise<Automation | null>
   listAutomations(): Promise<Automation[]>
@@ -327,6 +352,7 @@ export interface Store {
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
   /** Inserts only when the key is absent and returns the stored winner, so concurrent replicas converge on one value. */
   initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting>
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T>
   /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
   withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
 
@@ -339,6 +365,38 @@ export interface Store {
 function toIso(d: Date | string | null | undefined): string {
   if (!d) return new Date().toISOString()
   return d instanceof Date ? d.toISOString() : d
+}
+
+// Raw drizzle queries return timestamptz as Postgres text ("2026-11-20 09:00:00+00"), not ISO.
+function isoTimestamp(value: unknown): string {
+  return new Date(value instanceof Date ? value : String(value)).toISOString()
+}
+
+function mapOutcome(row: Record<string, unknown>): Outcome {
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    botId: String(row.bot_id),
+    statement: String(row.statement),
+    state: row.state as Outcome["state"],
+    automationId: row.automation_id == null ? null : String(row.automation_id),
+    cronExpression: String(row.cron_expression),
+    timezone: String(row.timezone),
+    createdAt: isoTimestamp(row.created_at),
+    updatedAt: isoTimestamp(row.updated_at),
+  }
+}
+
+function mapOutcomePost(row: Record<string, unknown>): OutcomePost {
+  return {
+    id: String(row.id),
+    outcomeId: String(row.outcome_id),
+    kind: row.kind as OutcomePost["kind"],
+    text: String(row.text),
+    metricId: row.metric_id == null ? null : String(row.metric_id),
+    sessionId: row.session_id == null ? null : String(row.session_id),
+    createdAt: isoTimestamp(row.created_at),
+  }
 }
 
 export type SessionCommand = {
@@ -420,7 +478,7 @@ export class PostgresStore implements Store {
   async withSession<T>(id: string, fn: (tx: PostgresStore, session: Session) => Promise<T>): Promise<T> {
     return this.db.transaction(async tx => {
       const [row] = await tx.select().from(sessionsTable).where(eq(sessionsTable.id, id)).for("update")
-      if (!row) throw new Error(`Session ${id} not found`)
+      if (!row) throw new SessionNotFound(id)
       return fn(new PostgresStore(this.pool, tx), mapSession(row))
     })
   }
@@ -1124,6 +1182,7 @@ export class PostgresStore implements Store {
   private async insertSession(s: Session): Promise<Session> {
     const insert = this.db.insert(sessionsTable).values({
       ...s,
+      checkpointStartedAt: s.checkpointStartedAt ? new Date(s.checkpointStartedAt) : null,
       lastActiveAt: new Date(s.lastActiveAt),
       createdAt: new Date(s.createdAt),
       updatedAt: new Date(s.updatedAt),
@@ -1275,6 +1334,7 @@ export class PostgresStore implements Store {
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
+    if (patch.checkpointStartedAt) values.checkpointStartedAt = new Date(patch.checkpointStartedAt)
     if (patch.createdAt) delete values.createdAt
     const update = async (db: typeof this.db) => {
       const [row] = await db.update(sessionsTable).set(values).where(eq(sessionsTable.id, id)).returning()
@@ -1451,7 +1511,7 @@ export class PostgresStore implements Store {
     const message = sidebarMessage(kind, payload, options)
     const preview = message
       ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now())` : sql``
-    const activity = kind === "sandbox_checkpoint_failed" ? sql`` : sql`last_active_at = now(),`
+    const activity = eventUpdatesActivity(kind, payload) ? sql`last_active_at = now(),` : sql``
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
@@ -1823,6 +1883,64 @@ export class PostgresStore implements Store {
     return res.length > 0
   }
 
+  async listOutcomes(ownerId?: string): Promise<Outcome[]> {
+    const result = ownerId
+      ? await this.db.execute(sql`SELECT * FROM outcomes WHERE owner_id = ${ownerId} ORDER BY created_at DESC`)
+      : await this.db.execute(sql`SELECT * FROM outcomes ORDER BY created_at DESC`)
+    return result.rows.map(mapOutcome)
+  }
+
+  async getOutcome(id: string): Promise<Outcome | null> {
+    const result = await this.db.execute(sql`SELECT * FROM outcomes WHERE id = ${id}`)
+    return result.rows[0] ? mapOutcome(result.rows[0]) : null
+  }
+
+  async upsertOutcome(o: Outcome): Promise<Outcome> {
+    await this.db.execute(sql`
+      INSERT INTO outcomes (id, owner_id, bot_id, statement, state, automation_id, cron_expression, timezone, created_at, updated_at)
+      VALUES (${o.id}, ${o.ownerId}, ${o.botId}, ${o.statement}, ${o.state}, ${o.automationId}, ${o.cronExpression}, ${o.timezone}, ${o.createdAt}, ${o.updatedAt})
+      ON CONFLICT (id) DO UPDATE SET bot_id = excluded.bot_id, statement = excluded.statement, state = excluded.state,
+        automation_id = excluded.automation_id, cron_expression = excluded.cron_expression, timezone = excluded.timezone,
+        updated_at = excluded.updated_at`)
+    return o
+  }
+
+  async deleteOutcome(id: string): Promise<boolean> {
+    const result = await this.db.execute(sql`DELETE FROM outcomes WHERE id = ${id} RETURNING id`)
+    return result.rows.length > 0
+  }
+
+  async getOutcomeData(id: string): Promise<OutcomeData | null> {
+    const result = await this.db.execute<{ data: unknown }>(sql`SELECT data FROM outcomes WHERE id = ${id}`)
+    return result.rows[0] ? OutcomeDataSchema.parse(result.rows[0].data ?? {}) : null
+  }
+
+  async updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null> {
+    return this.db.transaction(async tx => {
+      const result = await tx.execute<{ data: unknown }>(sql`SELECT data FROM outcomes WHERE id = ${id} FOR UPDATE`)
+      if (!result.rows[0]) return null
+      const next = OutcomeDataSchema.parse(update(OutcomeDataSchema.parse(result.rows[0].data ?? {})))
+      await tx.execute(sql`UPDATE outcomes SET data = ${JSON.stringify(next)}::jsonb WHERE id = ${id}`)
+      return next
+    })
+  }
+
+  async addOutcomePost(post: OutcomePost): Promise<OutcomePost> {
+    await this.db.execute(sql`
+      INSERT INTO outcome_posts (id, outcome_id, kind, text, metric_id, session_id, created_at)
+      VALUES (${post.id}, ${post.outcomeId}, ${post.kind}, ${post.text}, ${post.metricId}, ${post.sessionId}, ${post.createdAt})`)
+    return post
+  }
+
+  async listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]> {
+    const result = before
+      ? await this.db.execute(sql`SELECT * FROM outcome_posts WHERE outcome_id = ${outcomeId} AND created_at < ${before}
+          ORDER BY created_at DESC, id DESC LIMIT ${limit}`)
+      : await this.db.execute(sql`SELECT * FROM outcome_posts WHERE outcome_id = ${outcomeId}
+          ORDER BY created_at DESC, id DESC LIMIT ${limit}`)
+    return result.rows.map(mapOutcomePost)
+  }
+
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     return this.db.transaction(async tx => {
       const { id, ownerId, createdAt, lastRunAt, lastRunSessionId, lastRunStatus, lastRunError, lastStartError, ...settings } = a
@@ -2175,6 +2293,13 @@ export class PostgresStore implements Store {
     return stored
   }
 
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T> {
+    return this.db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`moyai-setting:${key}`}, 0))`)
+      return fn(new PostgresStore(this.pool, tx))
+    })
+  }
+
   async listSandboxPlugins(): Promise<SandboxPlugin[]> {
     const rows = await this.db.select().from(sandboxPluginsTable).orderBy(asc(sandboxPluginsTable.id))
     const plugins: SandboxPlugin[] = []
@@ -2365,6 +2490,9 @@ export class MemoryStore implements Store {
   private images = new Map<string, Map<string, Buffer>>()
   private approvals = new Map<string, Approval>()
   private bots = new Map<string, Bot>()
+  private outcomes = new Map<string, Outcome>()
+  private outcomeData = new Map<string, OutcomeData>()
+  private outcomePosts: OutcomePost[] = []
   private automations = new Map<string, Automation>()
   private connections = new Map<string, Connection>()
   private sandboxPlugins = new Map<string, SandboxPlugin>()
@@ -2401,7 +2529,7 @@ export class MemoryStore implements Store {
     const previous = this.sessionUpdates.get(id) ?? Promise.resolve()
     const pending = previous.catch(() => {}).then(async () => {
       const session = await this.getSession(id)
-      if (!session) throw new Error(`Session ${id} not found`)
+      if (!session) throw new SessionNotFound(id)
       return fn(this, session)
     })
     this.sessionUpdates.set(id, pending)
@@ -2642,7 +2770,7 @@ export class MemoryStore implements Store {
     if (!session) throw new Error(`Session ${sessionId} not found`)
     session.latestEventSeq += 1
     const now = new Date().toISOString()
-    if (kind !== "sandbox_checkpoint_failed") session.lastActiveAt = now
+    if (eventUpdatesActivity(kind, payload)) session.lastActiveAt = now
     session.updatedAt = now
     const evt: SessionEvent = {
       id: `evt-${randomUUID()}`,
@@ -2880,6 +3008,53 @@ export class MemoryStore implements Store {
     return this.bots.delete(id)
   }
 
+  async listOutcomes(ownerId?: string): Promise<Outcome[]> {
+    return [...this.outcomes.values()].filter(o => !ownerId || o.ownerId === ownerId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  }
+
+  async getOutcome(id: string): Promise<Outcome | null> {
+    return this.outcomes.get(id) ?? null
+  }
+
+  async upsertOutcome(o: Outcome): Promise<Outcome> {
+    const current = this.outcomes.get(o.id)
+    this.outcomes.set(o.id, { ...o, createdAt: current?.createdAt ?? o.createdAt })
+    if (!this.outcomeData.has(o.id)) this.outcomeData.set(o.id, { metrics: [], dashboards: [] })
+    return o
+  }
+
+  async deleteOutcome(id: string): Promise<boolean> {
+    this.outcomeData.delete(id)
+    this.outcomePosts = this.outcomePosts.filter(post => post.outcomeId !== id)
+    return this.outcomes.delete(id)
+  }
+
+  async getOutcomeData(id: string): Promise<OutcomeData | null> {
+    const data = this.outcomeData.get(id)
+    return data ? structuredClone(data) : null
+  }
+
+  async updateOutcomeData(id: string, update: (data: OutcomeData) => OutcomeData): Promise<OutcomeData | null> {
+    const data = this.outcomeData.get(id)
+    if (!data) return null
+    const next = OutcomeDataSchema.parse(update(structuredClone(data)))
+    this.outcomeData.set(id, next)
+    return structuredClone(next)
+  }
+
+  async addOutcomePost(post: OutcomePost): Promise<OutcomePost> {
+    if (!this.outcomes.has(post.outcomeId)) throw new Error(`Outcome ${post.outcomeId} not found`)
+    this.outcomePosts.push(post)
+    return post
+  }
+
+  async listOutcomePosts(outcomeId: string, limit: number, before?: string): Promise<OutcomePost[]> {
+    return this.outcomePosts.filter(post => post.outcomeId === outcomeId && (!before || post.createdAt < before))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
+      .slice(0, limit)
+  }
+
   async upsertAutomation(a: Automation, expectedRevision?: string): Promise<Automation | null> {
     const current = this.automations.get(a.id)
     if (expectedRevision && current?.updatedAt !== expectedRevision) return null
@@ -3106,6 +3281,18 @@ export class MemoryStore implements Store {
     return (await this.getSetting(key))!
   }
 
+  private settingUpdates = new Map<string, Promise<void>>()
+
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T> {
+    const result = (this.settingUpdates.get(key) ?? Promise.resolve()).then(() => fn(this))
+    const tail = result.then(() => {}, () => {})
+    this.settingUpdates.set(key, tail)
+    void tail.then(() => {
+      if (this.settingUpdates.get(key) === tail) this.settingUpdates.delete(key)
+    })
+    return result
+  }
+
   async listSandboxPlugins(): Promise<SandboxPlugin[]> {
     return [...this.sandboxPlugins.values()]
       .sort((a, b) => a.id.localeCompare(b.id))
@@ -3143,6 +3330,7 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
     ...r,
     runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
     status: r.status as Session["status"],
+    checkpointStartedAt: r.checkpointStartedAt ? toIso(r.checkpointStartedAt) : null,
     lastActiveAt: toIso(r.lastActiveAt),
     createdAt: toIso(r.createdAt),
     updatedAt: toIso(r.updatedAt),

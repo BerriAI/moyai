@@ -9,7 +9,10 @@ import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
-import { DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HarnessRoleScope, readHarnessSettings, sameHarnessRole } from "../harness-policy.js"
+import {
+  DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HARNESS_SETTINGS_KEY, HarnessRoleScope, HarnessSettingsInput,
+  readHarnessConfigs, readHarnessSettings, sameHarnessRole,
+} from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
 import { readTelemetryEnabled, writeTelemetryEnabled } from "../telemetry/index.js"
@@ -29,16 +32,17 @@ const PasswordChange = z.object({ currentPassword: z.string().max(256), password
 const TelemetryInput = z.object({ enabled: z.boolean() }).strict()
 const HarnessScopeQuery = z.object({}).strict().transform(() => null).or(HarnessRoleScope)
 
-export function registerSettingsRoutes(
-  app: FastifyInstance, config: AppConfig, accounts: Accounts, store: Store, sso?: SsoConfiguration,
-  gateway?: GatewaySettings, gatewayLogin?: Pick<AccountLogin, "exchange">,
+export function registerSessionDefaultsRoutes(
+  app: FastifyInstance,
+  config: AppConfig,
+  store: Store,
 ): void {
   app.register(async routes => {
     routes.addHook("onRequest", async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) return reply.code(401).send({ error: "Not authenticated" })
-      if (request.routeOptions.url?.startsWith("/api/admin/") && user.role !== "admin") {
-        return reply.code(403).send({ error: "Only admins can manage users and sign-in settings." })
+      if (user.role !== "admin") {
+        return reply.code(403).send({ error: "Only admins can manage session defaults." })
       }
     })
 
@@ -55,6 +59,21 @@ export function registerSettingsRoutes(
         return { harnessId, modelId, fallback: deploymentSessionDefaults(config) }
       })
     })
+  })
+}
+
+export function registerSettingsRoutes(
+  app: FastifyInstance, config: AppConfig, accounts: Accounts, store: Store, sso?: SsoConfiguration,
+  gateway?: GatewaySettings, gatewayLogin?: Pick<AccountLogin, "exchange">,
+): void {
+  app.register(async routes => {
+    routes.addHook("onRequest", async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) return reply.code(401).send({ error: "Not authenticated" })
+      if (request.routeOptions.url?.startsWith("/api/admin/") && user.role !== "admin") {
+        return reply.code(403).send({ error: "Only admins can manage users and sign-in settings." })
+      }
+    })
 
     const telemetryPath = "/api/admin/settings/telemetry"
     routes.get(telemetryPath, async () => ({ enabled: await readTelemetryEnabled(store) }))
@@ -65,17 +84,22 @@ export function registerSettingsRoutes(
     })
 
     const harnessesPath = "/api/admin/settings/harnesses"
-    const harnessesView = (global: ReadonlySet<string>, roleDisabled?: ReadonlySet<string>) => ({
-      harnesses: DEFAULT_HARNESSES.map(({ id, name, description }) => ({
+    const harnessesView = (
+      global: ReadonlySet<string>,
+      configs: Record<string, Record<string, unknown>>,
+      roleDisabled?: ReadonlySet<string>,
+    ) => ({
+      harnesses: DEFAULT_HARNESSES.map(({ id, name, description, settingsFile }) => ({
         id, name, description, disabled: global.has(id) || roleDisabled?.has(id) === true,
         ...(roleDisabled && { inherited: global.has(id) }),
+        settings: configs[id] ?? null, settingsFile: settingsFile ?? null,
       })),
       disabledHarnessIds: DEFAULT_HARNESSES.filter(({ id }) => (roleDisabled ?? global).has(id)).map(({ id }) => id),
     })
     routes.get(harnessesPath, async request => {
       const scope = HarnessScopeQuery.parse(request.query)
-      const { global, roleRules } = await readHarnessSettings(store)
-      return harnessesView(global, scope
+      const [{ global, roleRules }, configs] = await Promise.all([readHarnessSettings(store), readHarnessConfigs(store)])
+      return harnessesView(global, configs, scope
         ? new Set(roleRules.filter(rule => sameHarnessRole(rule, scope)).flatMap(rule => rule.disabledHarnessIds))
         : undefined)
     })
@@ -94,12 +118,34 @@ export function registerSettingsRoutes(
         await tx.putSetting(DISABLED_HARNESSES_KEY, global.size || roleRules.length
           ? { disabledHarnessIds: [...global], ...(roleRules.length && { roleRules }) }
           : null)
-        return harnessesView(global, scope ? disabled : undefined)
+        return harnessesView(global, await readHarnessConfigs(tx), scope ? disabled : undefined)
       })
       if (!saved) {
         return reply.code(400).send({ error: "At least one harness must stay enabled. Check the global and team role settings." })
       }
       return saved
+    })
+    routes.put(`${harnessesPath}/:harnessId/settings`, async (request, reply) => {
+      const { harnessId } = request.params as { harnessId: string }
+      const harness = DEFAULT_HARNESSES.find(entry => entry.id === harnessId)
+      if (!harness) {
+        return reply.code(404).send({ error: `Unknown harness '${harnessId}'` })
+      }
+      const input = HarnessSettingsInput.parse(request.body)
+      // Clearing a document is always allowed, so a harness that stops
+      // supporting settings cannot strand a stale document.
+      if (input.settings && Object.keys(input.settings).length > 0 && !harness.settingsFile) {
+        return reply.code(400).send({ error: `The ${harness.name} harness does not apply settings yet.` })
+      }
+      const documents = await store.withDirectoryLock(async tx => {
+        const current = Object.fromEntries(Object.entries(await readHarnessConfigs(tx))
+          .map(([id, settings]) => [id, { settings }]))
+        if (input.settings && Object.keys(input.settings).length > 0) current[harnessId] = { settings: input.settings }
+        else delete current[harnessId]
+        await tx.putSetting(HARNESS_SETTINGS_KEY, Object.keys(current).length ? current : null)
+        return readHarnessConfigs(tx)
+      })
+      return harnessesView((await readHarnessSettings(store)).global, documents)
     })
 
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))

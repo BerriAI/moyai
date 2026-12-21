@@ -3598,7 +3598,7 @@ describe("ACP process reuse", () => {
       await assert.rejects(readFile(join(workspaceDir, "background")), { code: "ENOENT" })
     }
   })
-  it("initializes after checkpoint extraction while skills load, then resumes on that adapter", async t => {
+  it("initializes after checkpoint extraction with harness settings while skills load, then resumes on that adapter", async t => {
     const source = await mkdtemp(join(root, "checkpoint-"))
     const workspaceDir = await mkdtemp(join(root, "restore-"))
     await mkdir(join(source, "repositories", "example", "project"), { recursive: true })
@@ -3636,13 +3636,17 @@ describe("ACP process reuse", () => {
     const app = createRunnerApp({ workspaceDir })
     t.after(() => app.close())
     const nativeSessionId = "restored-native"
+    const harnessSettings = { model: "sonnet" }
     const response = await app.inject({ method: "POST", url: "/turns", payload: {
       ...request(), nativeSessionId, restoreUrl: `file://${snapshot}`,
+      harnessSettings,
       gatewayBaseUrl: server + "/api/internal/gateway/v1",
       skills: { token: "<SKILL_TOKEN>", selected: [{ name: "handoff", id: "one", version: "1", updatedAt: null }] },
     } })
     assert.match(response.body, /"type":"complete"/)
     assert.equal(await readFile(join(workspaceDir, "checkpoint.txt"), "utf8"), "restored")
+    assert.deepEqual(JSON.parse(await readFile(join(workspaceDir, "repositories", "example", "project", ".claude", "settings.json"), "utf8")),
+      harnessSettings)
     assert.ok(initializedDuringSkills, "initialize must overlap skills loading")
     const setup = (await messages()).slice(offset).filter(line => line.method === "session/resume" || line.method === "session/new")
     assert.deepEqual(setup.map(line => [line.pid, line.method, line.nativeId, line.processCwd]), [
@@ -3946,6 +3950,9 @@ describe("ACP process reuse", () => {
     assert.match(MOYAI_PRODUCT_PROMPT, /If no browser tool is available, report what remains visually unverified/)
     assert.match(MOYAI_PRODUCT_PROMPT, /If the browser cannot complete a check, report the specific blocker and leave that verification incomplete/)
     assert.match(MOYAI_PRODUCT_PROMPT, /logs and status files inside the workspace and use wait_for_task/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Before ending the turn, use schedule_task or a matching watch for durable monitoring/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /For external review bots, use schedule_task, not a PR comment watch/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Promise unattended follow-up only after the wake is confirmed and can access the needed PR data/)
   })
 
   it("includes the deployment web UI URL in the setup blurb only when MOYAI_PUBLIC_URL is a usable http(s) URL", () => {
