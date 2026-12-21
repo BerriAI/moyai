@@ -2657,17 +2657,19 @@ describe("ACP process reuse", () => {
       ["Read", "read.permission_denied", { rawOutput: { error: { message: "EACCES: " + privateInput } } }],
       ["Read", "read.too_large", content("File content exceeds maximum allowed tokens")],
       ["Read", "read.invalid_arguments", content("Invalid offset")],
+      ["Read", "read.not_found", {}, { stderr: "ENOENT: /workspace/" + privateInput }],
       ["Read", "read.failed", {}],
       ["Read", undefined, { ...content("ENOENT"), status: "completed" }],
       ["WebSearch", "web_search.rate_limited", content("Received HTTP status 429")],
       ["WebSearch", "web_search.timeout", content("Search timed out")],
       ["WebSearch", "web_search.network_error", content("fetch failed")],
       ["WebSearch", "web_search.invalid_arguments", content("Invalid query")],
+      ["WebSearch", "web_search.rate_limited", {}, { output: "Received HTTP status 429 for " + privateInput }],
       ["WebSearch", "web_search.failed", content("Unexpected response")],
     ] as const
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes", env: { ...req.env,
-      ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(([name, , terminal]) => ({ name, terminal }))) } })
+      ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(([name, , terminal, progress]) => ({ name, terminal, progress }))) } })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)

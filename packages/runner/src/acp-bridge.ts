@@ -276,9 +276,11 @@ function pullRequestFailureOutput(update: ToolCall | ToolCallUpdate, name: strin
   }
 }
 
-function toolFailureSignals(update: ToolCall | ToolCallUpdate, tool: {
+type ToolFailureState = {
   details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
-} = {}) {
+}
+
+function toolFailureSignals(update: ToolCall | ToolCallUpdate, tool: ToolFailureState) {
   const raw = update.rawOutput
   const error = field(raw, "error")
   const signals = [
@@ -302,9 +304,10 @@ function toolFailureSignals(update: ToolCall | ToolCallUpdate, tool: {
     ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal))
 }
 
-function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string) {
+function toolCallErrorClass(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & { name: string }) {
+  const { name } = tool
   if (name === "Read" || name === "WebSearch") {
-    for (const text of toolFailureSignals(update)) {
+    for (const text of toolFailureSignals(update, tool)) {
       if (!text) continue
       const errorClass = readBuiltinToolErrorClass(name, text)
       if (errorClass) return errorClass
@@ -323,9 +326,7 @@ function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string) {
   }
 }
 
-function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
-  details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
-}, permissionDenial?: string) {
+function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: ToolFailureState, permissionDenial?: string) {
   if (permissionDenial) return "permission denied"
   for (const text of toolFailureSignals(update, tool)) {
     if (!text) continue
@@ -1836,7 +1837,7 @@ export class AcpBridge {
                 }
                 activeTools.delete(callId)
                 if (isError) {
-                  const errorClass = !denial ? toolCallErrorClass(update, tool.name) : undefined
+                  const errorClass = !denial ? toolCallErrorClass(update, tool) : undefined
                   if (errorClass) tool.span.setAttribute("moyai.tool.error.type", errorClass)
                   const reason = errorClass ?? toolCallFailureReason(update, tool, denial)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
