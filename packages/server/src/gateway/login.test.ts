@@ -1053,6 +1053,12 @@ describe("delegated LiteLLM sign-in", () => {
     let missingInfo = false
     let noImage = false
     let listOnly = false
+    let wildcardCatalog = false
+    const catalogOnly = [
+      "bedrock/amazon.titan-image-generator-v2", "bedrock/stability.stable-image-ultra-v1:1", "openai/gpt-image-1.5",
+    ]
+    const concreteImage = "openai/gpt-image-2"
+    const deploymentLookups: string[] = []
     const gptImage = "openai/gpt-image-2.6-flare"
     let listGptImage = false
     let editKey = "example/legacy"
@@ -1063,15 +1069,30 @@ describe("delegated LiteLLM sign-in", () => {
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === issuer + "/token") return Response.json({ ...token, team_id: team })
       if (url === issuer + "/revoke") return new Response()
-      checkProof(init, url, token.access_token)
+      checkProof(init, url.split("?")[0], token.access_token)
       if (catalogFailure && url === issuer + "/v1/model/info") {
         if (catalogFailure === "timeout") throw new DOMException("deadline", "TimeoutError")
         return new Response("private details")
       }
       if (missingInfo && url === issuer + "/model/info") return new Response(null, { status: 404 })
       if (listOnly && url === issuer + "/v1/model/info") return new Response(null, { status: 404 })
+      if (url.startsWith(issuer + "/model/info?") || url.startsWith(issuer + "/v1/model/info?")) {
+        const id = new URL(url).searchParams.get("litellm_model_id")
+        const model_name = id === "concrete-image" ? concreteImage : id === "openai-wildcard" ? "openai/*" : "bedrock/*"
+        assert.ok(id)
+        deploymentLookups.push(id)
+        return Response.json({ data: [{ model_name, litellm_params: { model: model_name }, model_info: { id } }] })
+      }
       if (url === issuer + "/model/info" || url === issuer + "/v1/model/info") return Response.json({ data: [
         { model_name: "chat", model_info: { supported_endpoints: hosted ? ["/v1/responses"] : [] } },
+        ...(wildcardCatalog ? catalogOnly.map(model_name => ({
+          model_name, litellm_params: { model: model_name },
+          model_info: { id: model_name.split("/")[0] + "-wildcard", mode: "image_generation" },
+        })) : []),
+        ...(wildcardCatalog ? [{
+          model_name: concreteImage, litellm_params: { model: concreteImage },
+          model_info: { id: "concrete-image", mode: "image_generation" },
+        }] : []),
         { model_name: "high/1024-x-1536/art", model_info: { mode: "image_generation" } },
         { model_name: "art", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
         { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
@@ -1085,6 +1106,8 @@ describe("delegated LiteLLM sign-in", () => {
         return Response.json({ data: [
           { id: "chat" }, { id: "blocked" },
           { id: "high/1024-x-1536/art", mode: "image_generation" },
+          ...(wildcardCatalog ? catalogOnly.map(id => ({ id, mode: "image_generation" })) : []),
+          ...(wildcardCatalog ? [{ id: concreteImage, mode: "image_generation" }] : []),
           ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : []),
           ...(listGptImage ? [
             { id: "other/gpt-image-2", mode: "image_generation" },
@@ -1100,6 +1123,7 @@ describe("delegated LiteLLM sign-in", () => {
       calls.push({ path: url.slice(issuer.length), body, headers: new Headers(init.headers) })
       if (noImage) return Response.json({ output: [{ type: "message", text: "private text" }] })
       if (refused) return new Response("private details", { status: 403 })
+      if (wildcardCatalog && catalogOnly.includes(body.model)) return new Response(null, { status: 400 })
       if (invalid || (url.endsWith("/images/generations") && body.response_format !== "b64_json")) {
         return Response.json({ data: [{ url: "https://example.test/image.png" }] })
       }
@@ -1324,9 +1348,23 @@ describe("delegated LiteLLM sign-in", () => {
       tool_choice: { type: "image_generation" }, max_tool_calls: 1,
     })
     assert.equal(calls.length, 16)
+    wildcardCatalog = true
+    hosted = false
+    const generated = await relay()
+    const generatedModel = (calls.at(-1)?.body as { model?: string } | undefined)?.model
+    assert.equal(generated.statusCode, 200, `Expected the deployed image model, got ${generatedModel}`)
+    assert.equal(generated.rawPayload.toString("base64"), png)
+    assert.equal(generatedModel, concreteImage)
+    assert.deepEqual(deploymentLookups.sort(), ["bedrock-wildcard", "concrete-image", "openai-wildcard"])
+    for (const image_model of catalogOnly) {
+      const unsupported = await relay({ image_model })
+      assert.equal(unsupported.statusCode, 403)
+      assert.equal(unsupported.headers["x-moyai-image-error"], "no_model")
+    }
+    assert.equal(calls.length, 17, "catalog-only models never start generation")
     await login.revokeGrant(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 16)
+    assert.equal(calls.length, 17)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })

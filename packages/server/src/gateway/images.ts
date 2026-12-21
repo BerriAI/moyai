@@ -11,7 +11,7 @@ interface ImageCapabilities {
 
 interface Deployment {
   model_name: string
-  model_info?: ImageCapabilities & { key?: string; base_model?: string }
+  model_info?: ImageCapabilities & { id?: string; key?: string; base_model?: string }
   litellm_params?: { model?: string }
 }
 
@@ -34,15 +34,37 @@ const imageEditors = new Set([
 
 type Request = (path: string, init: RequestInit) => Promise<Response>
 
+const isWildcard = (deployment: Deployment) =>
+  deployment.model_name.includes("*") || deployment.litellm_params?.model?.includes("*")
+
+async function verifyImageDeployments(request: Request, infoPath: string, ids: Set<string>) {
+  const signal = AbortSignal.timeout(4000)
+  const results = await Promise.allSettled([...ids].map(async id => {
+    const response = await request(`${infoPath}?litellm_model_id=${encodeURIComponent(id)}`, { signal })
+    if (!response.ok) {
+      await response.body?.cancel()
+      if (response.status === 400 || response.status === 404) return false
+      throw new ImageError(response.status >= 400 ? response.status : 502, "catalog")
+    }
+    const { data } = await response.json() as { data: Deployment[] }
+    if (!Array.isArray(data)) throw new ImageError(502, "catalog")
+    const original = data.length === 1 ? data[0] : undefined
+    return original?.model_info?.id === id && Boolean(original.model_name) && !isWildcard(original)
+  }))
+  return new Map([...ids].map((id, index) => [id, results[index]]))
+}
+
 // Look up capabilities only when the tool is called. Some gateways expose
 // Responses tools on the chat deployment without a separate image model.
 async function imageModel(request: Request, chat: string, requested: string | undefined, edit: boolean) {
   const lookup = (path: string) => request(path, { signal: AbortSignal.timeout(4000) })
   // Some inference gateways serve only the versioned routes.
-  let info = await lookup("/model/info")
+  let infoPath = "/model/info"
+  let info = await lookup(infoPath)
   if (info.status === 404) {
     await info.body?.cancel()
-    info = await lookup("/v1/model/info")
+    infoPath = "/v1/model/info"
+    info = await lookup(infoPath)
   }
   let deployments: Deployment[] = []
   if (info.ok) {
@@ -59,7 +81,11 @@ async function imageModel(request: Request, chat: string, requested: string | un
   if (!requested && hosted) return
   const endpoint = edit ? "/images/edits" : "/images/generations"
   const supportsEndpoint = (paths: string[]) => paths.includes(endpoint) || paths.includes("/v1" + endpoint)
-  const candidates = deployments.filter(({ model_info: info }) => {
+  const wildcardIds = new Set(deployments.filter(isWildcard).map(d => d.model_info?.id))
+  wildcardIds.delete(undefined)
+  const candidates = deployments.filter(deployment => {
+    const info = deployment.model_info
+    if (isWildcard(deployment) || wildcardIds.has(info?.id)) return false
     if (info?.mode !== "image_generation" || info.blocked) return false
     // Older catalogs only declare the mode. Do not assume they support edits.
     if (!info.supported_endpoints?.length) return !edit
@@ -74,24 +100,42 @@ async function imageModel(request: Request, chat: string, requested: string | un
     throw new ImageError(response.status >= 400 ? response.status : 502, "catalog")
   }
   const models = (await response.json() as { data: Array<ImageCapabilities & { id: string }> }).data
-  const known = new Set(deployments.map(d => d.model_name))
-  const selected = models.find(({ id, mode, blocked, supported_endpoints }) => {
+  const eligible = models.filter(({ id, mode, blocked, supported_endpoints }) => {
     if (!id || blocked || id === "default" || id.includes("*") || (requested && id !== requested)) return false
     // LiteLLM includes per-size price keys alongside callable models.
     if (/(?:^|\/)\d+-x-\d+\//.test(id)) return false
     if (supported_endpoints?.length && !supportsEndpoint(supported_endpoints)) return false
-    if (known.has(id)) return candidates.some(d => d.model_name === id)
+    if (info.ok) return candidates.some(d => d.model_name === id)
     if (mode !== "image_generation") return false
     if (!edit || supported_endpoints?.length) return true
-    return info.status === 404 && imageEditors.has(id.replace(/^openai\//, ""))
+    return imageEditors.has(id.replace(/^openai\//, ""))
   })
-  if (!selected) throw new ImageError(403, "no_model")
+  const matches = eligible.map(({ id }) => ({ id, deployments: candidates.filter(d => d.model_name === id) }))
+  // LiteLLM can replace both wildcard names in the listing. A shared ID
+  // alone is inconclusive because named aliases can share one too.
+  const ids = new Set<string>()
+  for (const match of matches) {
+    for (const { model_info } of match.deployments) if (model_info?.id) ids.add(model_info.id)
+    if (!match.deployments.length || match.deployments.some(d => !d.model_info?.id)) break
+  }
+  const verified = await verifyImageDeployments(request, infoPath, ids)
+  const concrete = (deployment: Deployment) => {
+    const id = deployment.model_info?.id
+    if (!id) return true
+    const result = verified.get(id)
+    if (result?.status === "rejected") throw result.reason
+    return result?.value === true
+  }
   // The edits adapter forwards response_format even with drop_params.
   // GPT Image always returns bytes and rejects that field, including behind an alias.
   const isGptImage = (name?: string) => name && /(?:^|\/)gpt-image(?:-|$)/i.test(name)
-  const inlineOnly = edit && (isGptImage(selected.id) || candidates.some(d => d.model_name === selected.id &&
-    [d.model_info?.key, d.model_info?.base_model, d.litellm_params?.model].some(isGptImage)))
-  return { id: selected.id, inlineOnly }
+  for (const { id, deployments } of matches) {
+    if (deployments.length && !deployments.some(concrete)) continue
+    const inlineOnly = edit && (isGptImage(id) || deployments.some(d =>
+      [d.model_info?.key, d.model_info?.base_model, d.litellm_params?.model].some(isGptImage) && concrete(d)))
+    return { id, inlineOnly }
+  }
+  throw new ImageError(403, "no_model")
 }
 
 // Accept inline raster data only. Never fetch an image URL provided by a model.
