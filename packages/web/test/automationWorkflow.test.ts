@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { AutomationRunProgress, AutomationStep } from "@moyai/shared"
-import { automationEditPrompt, workflowGraph, workflowNodeStates, workflowSummary } from "../src/components/automationWorkflow"
+import { automationEditPrompt, progressMismatch, workflowGraph, workflowNodeStates, workflowSummary } from "../src/components/automationWorkflow"
 
 const steps: AutomationStep[] = [
   { title: "Implement", kind: "agent" },
@@ -10,14 +10,15 @@ const steps: AutomationStep[] = [
   { title: "Open MR", kind: "action" },
 ]
 const progress = (patch: Partial<AutomationRunProgress>): AutomationRunProgress => ({
-  sessionId: "s1", sessionStatus: "idle", goalState: "active", steps: ["pending", "pending", "pending", "pending"], note: "", ...patch,
+  sessionId: "s1", sessionStatus: "idle", goalState: "active", steps: ["pending", "pending", "pending", "pending"],
+  titles: steps.map((step) => step.title), note: "", ...patch,
 })
 
 test("shows a blocked run waiting at its approval gate", () => {
   const p = progress({ goalState: "blocked", steps: ["passed", "passed", "pending", "pending"] })
   const states = workflowNodeStates({ steps, lastRunStatus: "running" }, p)
   assert.deepEqual(states, ["done", "done", "waiting", "idle"])
-  assert.equal(workflowSummary(states, p), "Waiting for your approval")
+  assert.equal(workflowSummary({ steps }, states, p), "Waiting for your approval")
 })
 
 test("marks the next step current while the run works and failed steps as failed", () => {
@@ -25,12 +26,23 @@ test("marks the next step current while the run works and failed steps as failed
   assert.deepEqual(running, ["done", "current", "idle", "idle"])
   const failed = workflowNodeStates({ steps, lastRunStatus: "failed" }, progress({ goalState: "expired", steps: ["passed", "failed", "pending", "pending"] }))
   assert.deepEqual(failed, ["done", "failed", "idle", "idle"])
+  // A failed review keeps the run there; later steps are not reached yet.
+  const reworking = workflowNodeStates({ steps, lastRunStatus: "running" }, progress({ steps: ["passed", "failed", "pending", "pending"] }))
+  assert.deepEqual(reworking, ["done", "failed", "idle", "idle"])
+})
+
+test("ignores progress from a run that tracked different steps of the same length", () => {
+  const renamed = progress({ goalState: "blocked", steps: ["passed", "passed", "pending", "pending"], titles: ["Implement", "Lint", "Approve", "Open MR"] })
+  assert.equal(progressMismatch({ steps }, renamed), true)
+  assert.deepEqual(workflowNodeStates({ steps, lastRunStatus: "running" }, renamed), ["idle", "idle", "idle", "idle"])
+  assert.equal(workflowSummary({ steps }, ["idle", "idle", "idle", "idle"], renamed), "The latest run started before this workflow changed")
+  assert.equal(progressMismatch({ steps }, progress({ titles: [" implement", "TEST", "Approve", "Open MR"] })), false)
 })
 
 test("falls back to the run status when the run has not created its goal", () => {
   assert.deepEqual(workflowNodeStates({ steps, lastRunStatus: "running" }), ["current", "idle", "idle", "idle"])
   assert.deepEqual(workflowNodeStates({ steps, lastRunStatus: "succeeded" }, progress({ steps: [] })), ["idle", "idle", "idle", "idle"])
-  assert.equal(workflowSummary(["idle"], undefined), null)
+  assert.equal(workflowSummary({ steps }, ["idle"], undefined), null)
 })
 
 test("lays out a BPMN-style graph with a gateway and a changes-requested loop", () => {
@@ -44,7 +56,7 @@ test("lays out a BPMN-style graph with a gateway and a changes-requested loop", 
   assert.equal(graph.edges.find((edge) => edge.key === "step-1-step-2")?.tone, "active")
   assert.equal(graph.edges.find((edge) => edge.key === "step-0-step-1")?.tone, "done")
   assert.ok(graph.height >= graph.nodes.at(-1)!.y + graph.nodes.at(-1)!.h)
-  assert.equal(workflowSummary(states, progress({ steps: ["passed", "pending"] })), "The latest run started before this workflow changed")
+  assert.equal(workflowSummary({ steps }, states, progress({ steps: ["passed", "pending"], titles: ["Implement", "Test"] })), "The latest run started before this workflow changed")
 })
 
 test("draws no loop without a human gate", () => {

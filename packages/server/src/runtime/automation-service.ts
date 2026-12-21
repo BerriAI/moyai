@@ -163,11 +163,13 @@ export class AutomationService {
     const runProgress: Record<string, AutomationRunProgress> = {}
     tracked.forEach((auto, index) => {
       const goal = goals[index]
+      const criteria = goal && goal.state !== "cancelled" ? goal.criteria : []
       runProgress[auto.id] = {
         sessionId: auto.lastRunSessionId!,
         sessionStatus: statuses.get(auto.lastRunSessionId!) ?? "idle",
         goalState: goal && goal.state !== "cancelled" ? goal.state : null,
-        steps: goal && goal.state !== "cancelled" ? goal.criteria.map((criterion) => criterion.status) : [],
+        steps: criteria.map((criterion) => criterion.status),
+        titles: criteria.map((criterion) => criterion.text),
         note: goal?.note ?? "",
       }
     })

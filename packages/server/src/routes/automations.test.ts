@@ -348,7 +348,8 @@ describe("automation management", () => {
       const listed = (await context.app.inject({ method: "GET", url: "/api/automations" })).json()
       assert.deepEqual(listed.runProgress[auto.id], {
         sessionId, sessionStatus: "running", goalState: "blocked",
-        steps: ["passed", "passed", "pending", "pending"], note: "Approve the diff",
+        steps: ["passed", "passed", "pending", "pending"],
+        titles: ["Implement fix", "Test in a separate agent", "Owner approves", "Open the MR"], note: "Approve the diff",
       })
 
       const cleared = await context.app.inject({ method: "PATCH", url: `/api/automations/${auto.id}`, payload: { steps: [] } })

@@ -4,6 +4,16 @@ export type WorkflowNodeState = "idle" | "done" | "failed" | "current" | "waitin
 
 const LIVE_SESSION = new Set(["allocating", "running", "waiting_approval", "checkpointing"])
 
+// True when the latest run's goal tracked a different list of steps, so its
+// statuses cannot be mapped onto the current workflow by position.
+export function progressMismatch(auto: Pick<Automation, "steps">, progress?: AutomationRunProgress): boolean {
+  if (!progress?.steps.length) return false
+  const key = (text: string) => text.trim().toLowerCase()
+  return progress.steps.length !== auto.steps.length
+    || progress.titles.length !== auto.steps.length
+    || auto.steps.some((step, index) => key(step.title) !== key(progress.titles[index]))
+}
+
 // Maps the latest run's goal criteria onto the automation's steps by position.
 // The run creates one criterion per step (see workflowPrompt on the server).
 export function workflowNodeStates(
@@ -11,24 +21,30 @@ export function workflowNodeStates(
   progress?: AutomationRunProgress,
 ): WorkflowNodeState[] {
   const idle = auto.steps.map((): WorkflowNodeState => "idle")
-  if (!progress || progress.steps.length !== auto.steps.length) {
+  if (!progress || !progress.steps.length || progressMismatch(auto, progress)) {
     // No goal yet: a live run is on the first step.
-    if (auto.lastRunStatus === "running" && idle.length) idle[0] = "current"
+    if (!progressMismatch(auto, progress) && auto.lastRunStatus === "running" && idle.length) idle[0] = "current"
     return idle
   }
   const states = progress.steps.map((status): WorkflowNodeState =>
     status === "passed" ? "done" : status === "failed" ? "failed" : "idle")
-  const next = states.indexOf("idle")
+  // The run is at the first step that has not passed. A failed step stays
+  // failed and later steps stay unreached until it is reworked.
+  const next = states.findIndex((state) => state !== "done")
   const live = progress.goalState === "active" || progress.goalState === "verifying"
     || progress.goalState === "blocked" || LIVE_SESSION.has(progress.sessionStatus)
   const waiting = progress.goalState === "blocked" || progress.sessionStatus === "waiting_approval"
-  if (next >= 0 && live) states[next] = waiting ? "waiting" : "current"
-  return states
+  if (next >= 0 && states[next] === "idle" && live) states[next] = waiting ? "waiting" : "current"
+  return states.map((state, index) => next >= 0 && index > next && state !== "failed" ? "idle" : state)
 }
 
-export function workflowSummary(states: WorkflowNodeState[], progress?: AutomationRunProgress): string | null {
+export function workflowSummary(
+  auto: Pick<Automation, "steps">,
+  states: WorkflowNodeState[],
+  progress?: AutomationRunProgress,
+): string | null {
   if (!progress) return null
-  if (progress.steps.length && progress.steps.length !== states.length) return "The latest run started before this workflow changed"
+  if (progressMismatch(auto, progress)) return "The latest run started before this workflow changed"
   const done = states.filter((state) => state === "done").length
   if (progress.goalState === "done") return "Last run completed every step"
   if (states.includes("waiting")) return "Waiting for your approval"

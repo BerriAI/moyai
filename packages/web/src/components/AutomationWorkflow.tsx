@@ -42,8 +42,10 @@ function GraphNode({ node, automation, triggerLabel }: { node: WorkflowGraphNode
   }
   const step = automation.steps[node.step!]
   const Icon = KIND_ICON[step.kind]
+  // Long titles are clamped in the graph; the tooltip and the text list keep them whole.
+  const tooltip = step.detail ? `${step.title}\n${step.detail}` : step.title
   if (node.shape === "gateway") {
-    return <div className="wf-gateway" data-state={node.state} style={style} title={step.detail}>
+    return <div className="wf-gateway" data-state={node.state} style={style} title={tooltip}>
       <span className="wf-diamond" aria-hidden><Icon size={18} /></span>
       <span className="wf-gateway-label">
         <strong>{step.title}</strong>
@@ -51,10 +53,12 @@ function GraphNode({ node, automation, triggerLabel }: { node: WorkflowGraphNode
       </span>
     </div>
   }
-  return <div className="wf-task" data-kind={step.kind} data-state={node.state} style={style} title={step.detail}>
-    <span className="wf-kind"><Icon size={13} aria-hidden />{KIND_LABEL[step.kind]}</span>
+  return <div className="wf-task" data-kind={step.kind} data-state={node.state} style={style} title={tooltip}>
+    <span className="wf-task-head">
+      <span className="wf-kind"><Icon size={13} aria-hidden />{KIND_LABEL[step.kind]}</span>
+      <NodeState state={node.state} />
+    </span>
     <strong>{step.title}</strong>
-    <NodeState state={node.state} />
   </div>
 }
 
@@ -65,7 +69,7 @@ export function AutomationWorkflow({ automation, progress, triggerLabel, onOpenS
   onOpenSession: (id: string) => void
 }) {
   const states = workflowNodeStates(automation, progress)
-  const summary = workflowSummary(states, progress)
+  const summary = workflowSummary(automation, states, progress)
   const graph = workflowGraph(automation, states, progress)
   const id = `wf-${automation.id}`
   return <figure className="wf" aria-labelledby={`${id}-caption`}>

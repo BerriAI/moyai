@@ -64,8 +64,10 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
     case "outcomes": return { tab: page, outcomeId: decodeSegment(segment) }
     case "automations": {
+      // The detail URL keeps the list's filter and search for the way back.
       const automationId = decodeSegment(segment)
-      if (automationId) return { tab: page, q: "", filter: "all", automationId }
+      const filter = params.get("filter")
+      if (automationId) return { tab: page, q, filter: filter === "active" || filter === "paused" ? filter : "all", automationId }
       break
     }
     case "skills": {
@@ -115,11 +117,11 @@ export function appRouteUrl(
       break
     case "automations":
       if (route.automationId) path += "/" + encodeURIComponent(route.automationId)
-      else if (route.filter !== "all") params.set("filter", route.filter)
+      if (route.filter !== "all") params.set("filter", route.filter)
       break
     case "integrations": if (route.category !== "connectors") params.set("tab", route.category); break
   }
-  if ("q" in route && route.q && !(route.tab === "skills" && route.skillName) && !(route.tab === "automations" && route.automationId)) params.set("q", route.q)
+  if ("q" in route && route.q && !(route.tab === "skills" && route.skillName)) params.set("q", route.q)
   if (route.tab === "board" && route.agent) params.set("agent", route.agent)
 
   const currentParams = new URLSearchParams(current?.search)

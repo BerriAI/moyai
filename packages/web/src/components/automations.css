@@ -45,6 +45,9 @@
 .wf-task, .wf-event, .wf-gateway { position: absolute; }
 .wf-task { display: flex; flex-direction: column; justify-content: center; gap: 3px; padding: 8px 11px; border: 1px solid var(--wf-rule); border-radius: 8px; background: var(--wf-surface); box-shadow: 0 1px 2px color-mix(in srgb, var(--wf-ink) 6%, transparent); }
 .wf-task strong, .wf-gateway-label strong { font: 600 13px/1.25 var(--ui-font); color: var(--wf-ink); overflow-wrap: break-word; min-width: 0; }
+.wf-task strong, .wf-gateway-label strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.wf-gateway-label strong { -webkit-line-clamp: 3; }
+.wf-task-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .wf-kind { display: inline-flex; align-items: center; gap: 5px; font: 500 11px/1 var(--ui-font); color: var(--wf-muted); }
 .wf-task[data-state=current], .wf-task[data-state=waiting] { border-color: var(--wf-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--wf-accent) 16%, transparent); }
 .wf-task[data-state=failed] { border-color: var(--wf-failed); }

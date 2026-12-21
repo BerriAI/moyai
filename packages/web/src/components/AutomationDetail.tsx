@@ -1,6 +1,6 @@
 import React from "react"
 import type { Automation, AutomationRunProgress, Bot } from "@moyai/shared"
-import { ArrowLeft, Check, ExternalLink, Loader2, Pause, Play, Sparkles, Workflow } from "lucide-react"
+import { ArrowLeft, Check, ExternalLink, Loader2, MessageSquare, Pause, Play, Sparkles, Workflow } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { AutomationWorkflow } from "./AutomationWorkflow"
@@ -10,10 +10,24 @@ import { errorMessage } from "./ManagementUI"
 type EditState =
   | { phase: "idle" }
   | { phase: "sending"; request: string }
-  | { phase: "editing"; request: string; sessionId: string; baseline: string }
-  | { phase: "updated"; request: string; sessionId: string }
+  | { phase: "editing"; request: string; sessionId: string; baseline: string; ended?: boolean }
+  | { phase: "updated" | "unchanged" | "input"; request: string; sessionId: string }
 
 const EDIT_POLL_MS = 4000
+
+const EDIT_STATUS: Record<EditState["phase"], string> = {
+  idle: "",
+  sending: "Starting Moyai",
+  editing: "Moyai is editing the workflow",
+  updated: "Workflow updated",
+  unchanged: "Moyai finished without changing the workflow. Open the session to see what it said.",
+  input: "Moyai is waiting for you in its session",
+}
+
+// What an edit can change. A pause or another unrelated save leaves it alone.
+function workflowRevision(auto: Pick<Automation, "prompt" | "steps">): string {
+  return JSON.stringify([auto.prompt, auto.steps])
+}
 
 export function AutomationDetail({ automation, progress, bot, scheduleLabel, timezone, busy, onBack, onRun, onToggle, onOpenSession, onRefresh }: {
   automation: Automation
@@ -33,18 +47,37 @@ export function AutomationDetail({ automation, progress, bot, scheduleLabel, tim
   const [error, setError] = React.useState("")
   const hasSteps = automation.steps.length > 0
   const working = edit.phase === "sending" || edit.phase === "editing"
+  const revision = workflowRevision(automation)
+  const editSession = edit.phase === "editing" && !edit.ended ? edit.sessionId : null
 
-  // While Moyai edits in its own session, refresh until the automation's
-  // revision changes, then the graph redraws from the saved steps.
+  // While Moyai works in its own session, refresh the automation so the graph
+  // redraws as it saves, and watch that session until its turn ends.
   React.useEffect(() => {
-    if (edit.phase !== "editing") return
-    if (automation.updatedAt !== edit.baseline) {
-      setEdit({ phase: "updated", request: edit.request, sessionId: edit.sessionId })
-      return
+    if (!editSession) return
+    let cancelled = false
+    const poll = async () => {
+      try {
+        const [{ session, runs }] = await Promise.all([api.getSession(editSession, true), onRefresh()])
+        if (cancelled) return
+        if (session.status === "waiting_approval" || runs.some((run) => run.status === "waiting_approval")) {
+          setEdit((current) => current.phase === "editing" && current.sessionId === editSession
+            ? { phase: "input", request: current.request, sessionId: current.sessionId } : current)
+        } else if (!runs.length && session.status !== "running" && session.status !== "allocating") {
+          setEdit((current) => current.phase === "editing" && current.sessionId === editSession ? { ...current, ended: true } : current)
+        }
+      } catch {
+        // A failed poll retries on the next interval.
+      }
     }
-    const timer = setInterval(() => { void onRefresh() }, EDIT_POLL_MS)
-    return () => clearInterval(timer)
-  }, [edit, automation.updatedAt, onRefresh])
+    const timer = setInterval(() => { void poll() }, EDIT_POLL_MS)
+    return () => { cancelled = true; clearInterval(timer) }
+  }, [editSession, onRefresh])
+
+  // The turn is over: report whether it changed the workflow.
+  React.useEffect(() => {
+    if (edit.phase !== "editing" || !edit.ended) return
+    setEdit({ phase: revision !== edit.baseline ? "updated" : "unchanged", request: edit.request, sessionId: edit.sessionId })
+  }, [edit, revision])
 
   async function send(event: React.FormEvent) {
     event.preventDefault()
@@ -58,7 +91,7 @@ export function AutomationDetail({ automation, progress, bot, scheduleLabel, tim
         prompt: automationEditPrompt(automation, text),
       })
       setRequest("")
-      setEdit({ phase: "editing", request: text, sessionId: session.id, baseline: automation.updatedAt })
+      setEdit({ phase: "editing", request: text, sessionId: session.id, baseline: revision })
     } catch (cause) {
       setError(errorMessage(cause))
       setEdit({ phase: "idle" })
@@ -108,8 +141,10 @@ export function AutomationDetail({ automation, progress, bot, scheduleLabel, tim
         {edit.phase !== "idle" && <div className="automation-edit-log" role="status" aria-live="polite">
           <p className="automation-edit-request">{edit.request}</p>
           <p className="automation-edit-status" data-phase={edit.phase}>
-            {edit.phase === "updated" ? <Check size={14} aria-hidden /> : <Loader2 size={14} className="spinning" aria-hidden />}
-            {edit.phase === "sending" ? "Starting Moyai" : edit.phase === "editing" ? "Moyai is editing the workflow" : "Workflow updated"}
+            {edit.phase === "updated" ? <Check size={14} aria-hidden />
+              : edit.phase === "unchanged" || edit.phase === "input" ? <MessageSquare size={14} aria-hidden />
+              : <Loader2 size={14} className="spinning" aria-hidden />}
+            {EDIT_STATUS[edit.phase]}
           </p>
           {"sessionId" in edit && <button type="button" className="wf-link" onClick={() => onOpenSession(edit.sessionId)}>Open session</button>}
         </div>}

@@ -177,6 +177,8 @@ export interface AutomationRunProgress {
   sessionStatus: string
   goalState: "active" | "verifying" | "paused" | "blocked" | "done" | "cancelled" | "expired" | null
   steps: Array<"pending" | "passed" | "failed">
+  /** The criterion text for each entry in steps, to tell whether the run tracked the current workflow. */
+  titles: string[]
   note: string
 }
 
