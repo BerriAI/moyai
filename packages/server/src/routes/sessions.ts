@@ -5,6 +5,7 @@ import { z } from "zod"
 import {
   CreateSessionInputSchema,
   GeneratedImageName,
+  SharedMediaName,
   ManualBoardStageSchema,
   OpenSessionPullRequest,
   ReasoningEffortSchema,
@@ -375,6 +376,38 @@ export function registerSessionRoutes(
       .header("cross-origin-resource-policy", "same-origin")
       .header("content-disposition", `inline; filename="${name}"`)
       .send(bytes)
+  })
+
+  app.route<{ Params: { id: string; name: string } }>({
+    method: ["GET", "HEAD"], url: "/api/sessions/:id/media/:name",
+    async handler(request, reply) {
+      const { id, name } = request.params
+      reply.header("cache-control", "private, no-store")
+      if (!SharedMediaName.safeParse(name).success || request.headers["sec-fetch-site"] === "cross-site") {
+        return reply.code(404).send()
+      }
+      const media = await store.media.get(id, name)
+      if (!media) return reply.code(404).send()
+      const { size, mimeType } = media
+      // The type comes from the bytes sniffed when the file was saved, never from its name.
+      reply.type(mimeType).header("accept-ranges", "bytes")
+        .header("x-content-type-options", "nosniff")
+        .header("cross-origin-resource-policy", "same-origin")
+        .header("content-disposition", `inline; filename="${name}"`)
+      if (request.method === "HEAD") return reply.header("content-length", size).send()
+      // Browsers seek to the MP4 index before playback. Serve a single range.
+      let start = 0, end = size - 1
+      const range = /^bytes=(\d*)-(\d*)$/i.exec(request.headers.range ?? "")
+      if (range && (range[1] || range[2]) && !request.headers["if-range"]) {
+        start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]))
+        end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1
+        if (start > end) return reply.code(416).header("content-range", `bytes */${size}`).send()
+        reply.code(206).header("content-range", `bytes ${start}-${end}/${size}`)
+      }
+      const body = await store.media.read(id, name, start, end)
+      if (!body) return reply.code(404).send()
+      return reply.header("content-length", end - start + 1).send(body)
+    },
   })
 
   app.delete("/api/sessions/:id", async (request, reply) => {

@@ -1,5 +1,6 @@
 import { lstat, readFile, realpath } from "node:fs/promises"
 import { dirname, relative, resolve, sep } from "node:path"
+import { isDeepStrictEqual as deepEqual } from "node:util"
 
 /**
  * Workspace-root-relative record of the admin settings document each harness
@@ -11,8 +12,6 @@ export const APPLIED_SETTINGS_STATE = ".moyai/harness-settings.json"
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
-
-const deepEqual = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right)
 
 /**
  * Deep-merges the admin settings document over the existing settings. Nested
@@ -29,58 +28,63 @@ export function mergeSettings(existing: unknown, overrides: Record<string, unkno
 }
 
 /**
- * Removes values a previous admin document applied that the next document no
- * longer sets, leaving values the repository or user changed since untouched.
+ * Unapplies the previous document while preserving local edits.
  */
 export function stripSettings(
-  existing: Record<string, unknown>, previous: Record<string, unknown>, next: Record<string, unknown>,
+  existing: Record<string, unknown>, previous: Record<string, unknown>,
+  originals: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return stripObject(existing, previous, originals, "root")
+}
+
+type SettingsLevel = "root" | "marketplaces" | "nested"
+
+function childLevel(level: SettingsLevel, key: string): SettingsLevel {
+  return level === "root" && key === "extraKnownMarketplaces" ? "marketplaces" : "nested"
+}
+
+function stripObject(
+  existing: Record<string, unknown>, previous: Record<string, unknown>, originals: Record<string, unknown>,
+  level: SettingsLevel,
 ): Record<string, unknown> {
   const base = { ...existing }
   for (const [key, prevValue] of Object.entries(previous)) {
     if (!(key in base)) continue
-    const nextValue = next[key]
-    if (nextValue === undefined) {
-      // An abandoned subtree is removed only where it still holds exactly
-      // what was applied; once the user edited any applied value inside it,
-      // the whole subtree stays intact rather than being partially gutted.
-      if (deepEqual(base[key], prevValue)) delete base[key]
-      else if (isPlainObject(base[key]) && isPlainObject(prevValue) && !editedSince(base[key] as Record<string, unknown>, prevValue)) {
-        const stripped = removeApplied(base[key] as Record<string, unknown>, prevValue)
-        if (Object.keys(stripped).length === 0) delete base[key]
-        else base[key] = stripped
-      }
-    } else if (isPlainObject(base[key]) && isPlainObject(prevValue) && isPlainObject(nextValue)) {
-      base[key] = stripSettings(base[key] as Record<string, unknown>, prevValue, nextValue)
+    const original = originals[key]
+    const applied = level === "marketplaces" && isPlainObject(original) && isPlainObject(prevValue)
+      ? mergeSettings(original, prevValue) : prevValue
+    const nestedLevel = childLevel(level, key)
+    const marketplaceMap = nestedLevel === "marketplaces" && isPlainObject(original) && isPlainObject(prevValue)
+    if (!marketplaceMap && deepEqual(base[key], applied)) {
+      restoreOriginal(base, key, originals)
+      continue
     }
-  }
-  return base
-}
-
-/** Whether any value the previous document applied was changed since. */
-function editedSince(existing: Record<string, unknown>, previous: Record<string, unknown>): boolean {
-  for (const [key, prevValue] of Object.entries(previous)) {
-    if (!(key in existing)) continue
-    const value = existing[key]
-    if (isPlainObject(value) && isPlainObject(prevValue)) {
-      if (editedSince(value, prevValue)) return true
-    } else if (!deepEqual(value, prevValue)) return true
-  }
-  return false
-}
-
-/** Removes unchanged applied values, keeping everything added since. */
-function removeApplied(existing: Record<string, unknown>, previous: Record<string, unknown>): Record<string, unknown> {
-  const base = { ...existing }
-  for (const [key, prevValue] of Object.entries(previous)) {
-    if (!(key in base)) continue
-    if (deepEqual(base[key], prevValue)) delete base[key]
-    else if (isPlainObject(base[key]) && isPlainObject(prevValue)) {
-      const stripped = removeApplied(base[key] as Record<string, unknown>, prevValue)
-      if (Object.keys(stripped).length === 0) delete base[key]
+    if (level !== "marketplaces" && isPlainObject(base[key]) && isPlainObject(prevValue)) {
+      const stripped = stripObject(base[key] as Record<string, unknown>, prevValue, isPlainObject(original) ? original : {},
+        nestedLevel)
+      if (Object.keys(stripped).length === 0 && !isPlainObject(original)) delete base[key]
       else base[key] = stripped
     }
   }
   return base
+}
+
+function restoreOriginal(base: Record<string, unknown>, key: string, originals: Record<string, unknown>) {
+  if (Object.hasOwn(originals, key)) base[key] = originals[key]
+  else delete base[key]
+}
+
+function overwrittenSettings(
+  existing: unknown, overrides: Record<string, unknown>, level: SettingsLevel = "root",
+): Record<string, unknown> {
+  if (!isPlainObject(existing)) return {}
+  return Object.fromEntries(Object.entries(overrides).flatMap(([key, override]) => {
+    if (!Object.hasOwn(existing, key)) return []
+    const value = existing[key]
+    if (level === "marketplaces" || !isPlainObject(value) || !isPlainObject(override)) return [[key, value]]
+    const originals = overwrittenSettings(value, override, childLevel(level, key))
+    return Object.keys(originals).length || !Object.keys(value).length ? [[key, originals]] : []
+  }))
 }
 
 /**
@@ -108,10 +112,11 @@ async function containedTarget(root: string, base: string, relPath: string): Pro
   if (ancestorReal !== rootReal && !ancestorReal.startsWith(rootReal + sep)) return undefined
   const stats = await lstat(target).catch(() => undefined)
   if (stats?.isSymbolicLink()) return undefined
-  return relative(root, target)
+  return relative(rootReal, resolve(ancestorReal, relative(ancestor, target)))
 }
 
-type AppliedState = Record<string, { file: string; settings: Record<string, unknown> }>
+type AppliedDocument = { file: string; settings: Record<string, unknown>; originals?: Record<string, unknown> }
+type AppliedState = Record<string, AppliedDocument[]>
 
 function parseAppliedState(raw: string | undefined): AppliedState {
   if (raw === undefined) return {}
@@ -119,10 +124,14 @@ function parseAppliedState(raw: string | undefined): AppliedState {
     const parsed: unknown = JSON.parse(raw)
     if (!isPlainObject(parsed)) return {}
     const state: AppliedState = {}
-    for (const [harnessId, entry] of Object.entries(parsed)) {
-      if (!isPlainObject(entry)) continue
-      const { file, settings } = entry as { file?: unknown; settings?: unknown }
-      if (typeof file === "string" && isPlainObject(settings)) state[harnessId] = { file, settings }
+    for (const [harnessId, entries] of Object.entries(parsed)) {
+      const documents = (Array.isArray(entries) ? entries : [entries]).flatMap((entry: unknown): AppliedDocument[] => {
+        if (!isPlainObject(entry)) return []
+        const { file, settings, originals } = entry
+        if (typeof file !== "string" || !isPlainObject(settings)) return []
+        return [{ file, settings, ...(isPlainObject(originals) && { originals }) }]
+      })
+      if (documents.length) state[harnessId] = documents
     }
     return state
   } catch {
@@ -135,7 +144,12 @@ async function rewriteTarget(
   change: (existing: unknown) => Record<string, unknown>,
 ): Promise<{ write?: [relPath: string, content: string]; untouched?: true }> {
   let existing: unknown
-  const raw = await readFile(resolve(root, relPath), "utf8").catch(() => undefined)
+  let raw: string | undefined
+  try {
+    raw = await readFile(resolve(root, relPath), "utf8")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { untouched: true }
+  }
   if (raw !== undefined) {
     try {
       existing = JSON.parse(raw)
@@ -170,39 +184,48 @@ export async function harnessSettingsWrites(
   const state = stateTarget
     ? parseAppliedState(await readFile(resolve(root, stateTarget), "utf8").catch(() => undefined))
     : {}
-  const previous = state[harnessId]
+  const previous = state[harnessId] ?? []
   const next = relPath && settings && Object.keys(settings).length > 0 ? settings : undefined
-  if (!previous && !next) return []
+  if (!previous.length && !next) return []
 
   const target = next ? await containedTarget(root, settingsRoot, relPath!) : undefined
-  const previousTarget = previous ? await containedTarget(root, root, previous.file) : undefined
   const writes: [string, string][] = []
-  let applied: AppliedState[string] | undefined = previous
+  const applied: AppliedDocument[] = []
+  let current: AppliedDocument | undefined
 
-  // Unapply the old document where the new one no longer reaches: a cleared
-  // document, a harness that stopped supporting settings, or a moved target.
-  if (previous && previousTarget && previousTarget !== target) {
+  for (const document of previous) {
+    let previousTarget: string | undefined
+    try {
+      previousTarget = await containedTarget(root, root, document.file)
+    } catch {
+      applied.push(document)
+      continue
+    }
+    if (!previousTarget) continue
+    if (previousTarget === target) {
+      current = document
+      continue
+    }
     const result = await rewriteTarget(root, previousTarget, existing =>
-      isPlainObject(existing) ? stripSettings(existing, previous.settings, {}) : {})
+      isPlainObject(existing) ? stripSettings(existing, document.settings, document.originals) : {})
     if (result.write) writes.push(result.write)
-    // A file hand-edited into unparseable JSON keeps its record: the applied
-    // values are still in it, and a later turn can strip them once it parses.
-    if (!result.untouched) applied = undefined
+    if (result.untouched) applied.push(document)
   }
-  if (previous && !previousTarget) applied = undefined
 
   if (next && target) {
-    const under = previous && previousTarget === target ? previous.settings : {}
-    const result = await rewriteTarget(root, target, existing =>
-      mergeSettings(isPlainObject(existing) ? stripSettings(existing, under, next) : existing, next))
+    let originals: Record<string, unknown> = {}
+    const result = await rewriteTarget(root, target, existing => {
+      const base = current && isPlainObject(existing) ? stripSettings(existing, current.settings, current.originals) : existing
+      originals = overwrittenSettings(base, next)
+      return mergeSettings(base, next)
+    })
     if (result.write) writes.push(result.write)
-    // Record the document as applied only when the file now reflects it; a
-    // skipped write (unparseable target) keeps the previous record instead.
-    if (!result.untouched) applied = { file: target, settings: next }
+    if (!result.untouched) applied.push({ file: target, settings: next, ...(Object.keys(originals).length && { originals }) })
+    else if (current) applied.push(current)
   }
 
   const nextState = { ...state }
-  if (applied) nextState[harnessId] = applied
+  if (applied.length) nextState[harnessId] = applied
   else delete nextState[harnessId]
   if (stateTarget && !deepEqual(state, nextState)) {
     writes.push([stateTarget, JSON.stringify(nextState, null, 2) + "\n"])

@@ -2,6 +2,7 @@ import type { SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
+import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -189,6 +190,7 @@ type AutomationOutcome = {
 
 export interface Store {
   readonly attachments: AttachmentStore
+  readonly media: MediaStore
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
@@ -448,6 +450,7 @@ async function bootstrapSchema(pool: pg.Pool): Promise<void> {
 
 export class PostgresStore implements Store {
   readonly attachments: PostgresAttachments
+  readonly media: PostgresMedia
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
   private readonly transactional: boolean
@@ -467,6 +470,7 @@ export class PostgresStore implements Store {
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool, this.db)
+    this.media = new PostgresMedia(this.pool)
   }
 
   warmSlots(pool: string) {
@@ -1353,12 +1357,14 @@ export class PostgresStore implements Store {
   }
 
   async deleteSession(id: string): Promise<boolean> {
-    const [files, res] = await this.db.transaction(async tx => [
+    const [files, media, res] = await this.db.transaction(async tx => [
       await this.attachments.held(tx, id),
+      await this.media.held(tx, id),
       await tx.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning({ userId: sessionsTable.userId }),
     ] as const)
     if (res[0]) await this.notifyUserSessions(this.db, res[0].userId)
     await this.attachments.sweep(files)
+    await this.media.sweep(media)
     return res.length > 0
   }
 
@@ -1615,6 +1621,7 @@ export class PostgresStore implements Store {
         )
       `)
     }
+    if (copied.rowCount && kinds.includes("shared_file")) await this.media.copy(this.db, source.id, targetId)
     if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
   }
 
@@ -2403,6 +2410,7 @@ export class MemoryStore implements Store {
   }
 
   readonly attachments = new MemoryAttachments()
+  readonly media = new MemoryMedia()
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
 
@@ -2653,6 +2661,7 @@ export class MemoryStore implements Store {
     this.sidebarMessages.delete(id)
     this.events.delete(id)
     this.images.delete(id)
+    this.media.delete(id)
     this.attachments.delete(id, !existing?.latestEventSeq)
     const deleted = this.sessions.delete(id)
     if (deleted && existing) this.notifyUserSessions(existing.userId)
@@ -2801,6 +2810,7 @@ export class MemoryStore implements Store {
     const transcript = this.events.get(targetId)!
     const visible = new Set(kinds)
     if (visible.has("user_message")) this.attachments.copyUploads(source.id, targetId)
+    if (visible.has("shared_file")) this.media.copy(source.id, targetId)
     const events = this.events.get(source.id) ?? []
     const completed = new Set(events.filter(event => event.seq <= source.latestEventSeq && event.kind === "assistant_message").map(event => event.runId))
     for (const event of events) {

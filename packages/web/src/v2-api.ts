@@ -84,6 +84,12 @@ export interface ModelItem {
   isAutoRouter?: boolean
 }
 
+export interface TelemetrySettingsView {
+  enabled: boolean
+  /** False when this server can't run the daily heartbeat (no DATABASE_URL). */
+  available: boolean
+}
+
 export interface SessionDefaults {
   harnessId: string
   modelId: string
@@ -230,6 +236,9 @@ export const api = {
   saveHarnessConfig: (harnessId: string, settings: Record<string, unknown> | null) =>
     req<HarnessSettingsView>(`/api/admin/settings/harnesses/${encodeURIComponent(harnessId)}/settings`,
       { method: "PUT", body: JSON.stringify({ settings }) }),
+  telemetrySettings: () => req<TelemetrySettingsView>("/api/admin/settings/telemetry"),
+  saveTelemetrySettings: (enabled: boolean) =>
+    req<TelemetrySettingsView>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
