@@ -46,7 +46,7 @@ export async function dispatchIssue(
   const name = repository.full_name.toLowerCase()
   const owners = new Map<string, Bot[]>()
   for (const bot of await store.listBots()) {
-    if (!bot.enabled || !matches(bot.systemPrompt, parsed.data)) continue
+    if (!bot.enabled || bot.maxChildSessions === 0 || !matches(bot.systemPrompt, parsed.data)) continue
     const bots = owners.get(bot.ownerId)
     if (bots) bots.push(bot)
     else owners.set(bot.ownerId, [bot])

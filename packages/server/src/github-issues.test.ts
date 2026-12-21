@@ -22,7 +22,7 @@ async function fixture(t: TestContext, config: AppConfig = loadConfig(devConfig)
     id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "selected",
     permissions: { issues: "read" },
   }
-  const access = { installed: true, issuesPermission: true, accessible: true, offline: false }
+  const access = { installed: true, issuesPermission: true, accessible: true, offline: false, rateLimited: false }
   const github = new GitHubAccess(config, async (input, init) => {
     switch (new URL(String(input)).pathname.toLowerCase()) {
       case "/app": return Response.json({ id: 42, slug: "moyai-test", client_id: "integration-client" })
@@ -39,6 +39,7 @@ async function fixture(t: TestContext, config: AppConfig = loadConfig(devConfig)
       case "/login/oauth/access_token": return Response.json({ access_token: randomBytes(32).toString("hex") })
       case "/user": return Response.json({ login: "bot-owner" })
       case "/user/installations/17/repositories":
+        if (access.rateLimited) return Response.json({ message: "You have exceeded a secondary rate limit." }, { status: 403 })
         return access.accessible ? Response.json({ repositories: [repo] }) : Response.json({}, { status: 404 })
       default: throw new Error(`Unexpected GitHub request: ${input}`)
     }
@@ -74,6 +75,8 @@ test("signed issue deliveries start background tasks from bot instructions witho
   await addBot(rule.replace("bug", "enhancement"))
   const disabled = await addBot(rule)
   await store.upsertBot({ ...disabled, enabled: false })
+  const noTasks = await addBot(rule)
+  await store.upsertBot({ ...noTasks, maxChildSessions: 0 })
   assert.equal((await send("unconfigured")).statusCode, 503)
   await github.connections.saveWebhookSecret(secret)
   assert.equal((await send("invalid-signature", {}, "wrong")).statusCode, 401)
@@ -98,12 +101,18 @@ test("signed issue deliveries start background tasks from bot instructions witho
   access.offline = true
   assert.equal((await send("redelivery", labeled)).statusCode, 503)
   access.offline = false
+  access.rateLimited = true
+  const throttled = await send("redelivery", labeled)
+  assert.equal(throttled.statusCode, 503, throttled.body)
+  access.rateLimited = false
   const result = await send("redelivery", labeled)
   assert.equal(result.json().handled, true, result.body)
   assert.equal((await send("redelivery", labeled)).json().deduplicated, true)
   const edited = await app.inject({ method: "PATCH", url: `/api/bots/${selected.id}`, payload: { systemPrompt: "No active watches." } })
   assert.equal(edited.statusCode, 200, edited.body)
-  assert.equal((await send("after-unsubscribe")).json().handled, false)
+  const afterUnsubscribe = await send("after-unsubscribe")
+  assert.equal(afterUnsubscribe.statusCode, 200, afterUnsubscribe.body)
+  assert.equal(afterUnsubscribe.json().handled, false)
 
   const tasks = (await store.listSessions()).filter(session => session.taskKey)
   assert.equal(tasks.length, 1)

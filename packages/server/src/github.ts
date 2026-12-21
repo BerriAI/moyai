@@ -1288,10 +1288,13 @@ export class GitHubAccess {
         span.setAttribute("moyai.github.repository_count", cached.repositories.length)
         return { repositories: cached.repositories, link: cached.link }
       }
-      if (!response.ok) throw new GitHubPageHttpError(
-        `Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`,
-        response.status, githubHttpFailureStatus(response, "") === 429,
-      )
+      if (!response.ok) {
+        const detail = response.status === 403 ? await response.text() : ""
+        throw new GitHubPageHttpError(
+          `Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`,
+          response.status, githubHttpFailureStatus(response, detail) === 429,
+        )
+      }
       const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
       if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
       const link = response.headers.get("link")
