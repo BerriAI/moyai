@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { AutomationRunProgress, AutomationStep } from "@moyai/shared"
-import { automationEditPrompt, progressMismatch, workflowGraph, workflowNodeStates, workflowSummary } from "../src/components/automationWorkflow"
+import { automationEditPrompt, automationRevision, progressMismatch, workflowGraph, workflowNodeStates, workflowSummary } from "../src/components/automationWorkflow"
 
 const steps: AutomationStep[] = [
   { title: "Implement", kind: "agent" },
@@ -71,4 +71,18 @@ test("the edit prompt names the automation and the tool that applies the change"
   assert.match(prompt, /"Ticket to MR" \(id auto-1\)/)
   assert.match(prompt, /Requested change:\nadd a security review\n/)
   assert.match(prompt, /update_automation/)
+})
+
+test("an edit counts any saved setting except the pause switch and run bookkeeping", () => {
+  const base = {
+    id: "auto-1", name: "Ticket to MR", ownerId: "u", botId: null, triggerType: "webhook", cronExpression: null, timezone: "UTC",
+    webhookProvider: "webhook", triggerFilter: null, webhookToken: null, prompt: "Fix it", steps, harnessId: "claude-code",
+    blueprintId: "portable-default", maxConcurrency: 1, enabled: true, lastRunAt: null, lastRunSessionId: null, lastRunStatus: null,
+    lastRunError: null, lastStartError: null, createdAt: "t0", updatedAt: "t0",
+  } as unknown as Parameters<typeof automationRevision>[0]
+  const before = automationRevision(base)
+  assert.equal(automationRevision({ ...base, enabled: false, updatedAt: "t1", lastRunStatus: "running" }), before)
+  for (const patch of [{ maxConcurrency: 2 }, { triggerFilter: { labels: ["bug"] } }, { name: "Renamed" }, { steps: [] }]) {
+    assert.notEqual(automationRevision({ ...base, ...patch } as typeof base), before, JSON.stringify(patch))
+  }
 })

@@ -137,6 +137,18 @@ export function workflowGraph(
   return { nodes, edges, width, height }
 }
 
+// Everything an edit can change: every setting except the pause switch, run
+// bookkeeping, and the webhook secret (the list never returns it). New settings
+// count automatically.
+export function automationRevision(auto: Automation): string {
+  const {
+    enabled: _enabled, updatedAt: _updatedAt, createdAt: _createdAt, webhookToken: _webhookToken,
+    lastRunAt: _lastRunAt, lastRunSessionId: _lastRunSessionId, lastRunStatus: _lastRunStatus,
+    lastRunError: _lastRunError, lastStartError: _lastStartError, ...settings
+  } = auto
+  return JSON.stringify(Object.entries(settings).sort(([a], [b]) => a.localeCompare(b)))
+}
+
 // What Moyai receives when someone asks it to change this automation. The
 // session's agent edits it through update_automation, so the graph and the
 // run instructions stay the agent's work, not a form we maintain.

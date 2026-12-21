@@ -4,7 +4,7 @@ import { ArrowLeft, Check, ExternalLink, Loader2, MessageSquare, Pause, Play, Sp
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
 import { AutomationWorkflow } from "./AutomationWorkflow"
-import { automationEditPrompt } from "./automationWorkflow"
+import { automationEditPrompt, automationRevision } from "./automationWorkflow"
 import { errorMessage } from "./ManagementUI"
 
 type EditState =
@@ -21,13 +21,6 @@ const EDIT_STATUS: Record<EditState["phase"], string> = {
   editing: "Moyai is editing the workflow",
   updated: "Automation updated",
   unchanged: "Moyai finished without changing the automation. Open the session to see what it said.",
-}
-
-// Everything an edit can change. Pause and Resume only touch enabled, so they
-// never count as the requested edit.
-function automationRevision(auto: Automation): string {
-  const { name, prompt, steps, triggerType, cronExpression, timezone, botId, webhookProvider } = auto
-  return JSON.stringify([name, prompt, steps, triggerType, cronExpression, timezone, botId, webhookProvider])
 }
 
 export function AutomationDetail({ automation, progress, bot, scheduleLabel, timezone, busy, onBack, onRun, onToggle, onOpenSession, onRefresh }: {
