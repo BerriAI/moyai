@@ -1,4 +1,4 @@
-import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, profileLimit, profileNamePattern, ReasoningEffortSchema, SLACK_COMMAND_KEYWORDS, slackMessageUrl, stripFeedbackQuotes } from "@moyai/shared"
+import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, profileNamePattern, ReasoningEffortSchema, SLACK_COMMAND_KEYWORDS, slackMessageUrl, stripFeedbackQuotes } from "@moyai/shared"
 import type { HarnessEntry, ReasoningEffort, Session, SessionProfile } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { rememberModel } from "../session-defaults.js"
@@ -579,11 +579,9 @@ export class SlackSessionCommands {
     const name = (id: string) => this.harnessName(catalog, id)
     if (command.op === "save") {
       const saved: SessionProfile = { harnessId: session.harnessId, modelId: session.modelId }
-      const profiles = await this.profiles.save(userId, command.name, saved)
-      return profiles
-        ? `Saved \`${command.name}\` → ${profileLine("", saved, name)}. ` +
-          `Apply it anytime with \`!profile ${command.name}\` or from the \`!profile\` list.`
-        : `You already have ${profileLimit} profiles. Delete one first with \`!profile delete <name>\`.`
+      await this.profiles.save(userId, command.name, saved)
+      return `Saved \`${command.name}\` → ${profileLine("", saved, name)}. ` +
+        `Apply it anytime with \`!profile ${command.name}\` or from the \`!profile\` list.`
     }
     if (command.op === "delete") {
       return await this.profiles.remove(userId, command.name)
