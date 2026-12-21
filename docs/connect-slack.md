@@ -37,7 +37,7 @@ For an existing workspace app, update its manifest with the permissions below be
 - `groups:read` — Verify private channel membership and resolve channels.
 - `files:read` — Read Slack file attachments.
 - `files:write` — Upload files to Slack.
-- `reactions:write` — Acknowledge thread controls with emoji reactions.
+- `reactions:write` — Acknowledge thread controls with emoji reactions, and mark merged pull requests with a check mark on their session's thread.
 
 ### Workspace manager user scopes
 

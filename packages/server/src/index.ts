@@ -190,6 +190,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (slack) {
     tools = new SlackTools(store, config.sessionSecret, slack)
     orchestrator.notifyCredentialHandoff = (...args) => slack.notifyCredentialHandoff(...args)
+    // Cosmetic and best effort: never hold the GitHub webhook response on Slack.
+    orchestrator.onPullRequestMerged = async pr => {
+      void slack.reactToMerge(pr.sessionId).catch(() => console.warn("Could not react to a merged PR in Slack."))
+    }
   }
   const connectorFlow = gatewayLogin
     ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))

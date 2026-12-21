@@ -3788,6 +3788,15 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(starts.length, 2)
 })
 
+test("a merged session PR gets a check mark on its thread root", async t => {
+  const { workspace, store, root, reactions } = await sharedThread(t)
+  const [session] = await store.listSessions()
+  await workspace.reactToMerge(session.id)
+  assert.deepEqual(reactions, [{ channel: "C1", timestamp: root, name: "white_check_mark" }])
+  await workspace.reactToMerge("missing-session")
+  assert.equal(reactions.length, 1)
+})
+
 test("a tagged sleep silently pauses just this thread until the next mention", async t => {
   const { starts, send, reply, reactions } = await sharedThread(t)
   assert.equal(await send(reply("1700.101", "sleep", "U2")), undefined)
