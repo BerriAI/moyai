@@ -12,7 +12,7 @@ Moyai ships four maintained templates out of the box:
 
 | ID | Description | Privileges | Default cleanup |
 | --- | --- | --- | --- |
-| `ubuntu-dev` | Ubuntu 24.04 developer sandbox with GitHub Actions-style tooling, `mise`, and `uv` stored in `/workspace` | Non-root user with passwordless `sudo` | Idle timeout |
+| `ubuntu-dev` | Ubuntu 24.04 developer sandbox with GitHub Actions-style tooling, `mise`, and `uv` stored in `/workspace` | Non-root user with passwordless `sudo`. Disabled by default; to opt in, create a custom sandbox that extends `ubuntu-dev` | Idle timeout |
 | `ubuntu-restricted` | Locked-down Ubuntu 24.04 sandbox for sensitive teams (e.g. finance) | Non-root, no `sudo`, no privilege escalation | Delete pod after each turn |
 | `desktop` | Browser & UI testing sandbox with Chromium + Xvfb computer-use support | Non-root | Idle timeout |
 | `minimal` | Lightweight sandbox for fast scripting and cold starts | Non-root | Idle timeout |
