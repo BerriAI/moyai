@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIRateLimitedError } from "@slack/web-api"
 import { watchTurn } from "./turn-watch.js"
-import type { Run } from "@moyai/shared"
+import { approvalReference, type Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice, WorkspaceReply } from "../workspace/messages.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
@@ -153,7 +153,7 @@ export class SlackNotices {
       if (watch.managedBotId || !this.sessions.decideApproval || !sender || approval.sessionId !== session.id) {
         return notify("Review the pending approval in Moyai.")
       }
-      const prompt = "A tool request needs your approval."
+      const prompt = `${approvalReference(approval.id)} needs your approval.`
       const link = this.workspace.sessionLink(session.id)
       return notify({
         text: `${prompt} Approve once or deny in Slack.`,

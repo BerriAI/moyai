@@ -2618,6 +2618,29 @@ function recovery(t: TestContext, store: MemoryStore, sessions: SessionOrchestra
   return { worker, other, privateNotices, rejectNext() { failNext = true } }
 }
 
+test("concurrent approval cards identify the same requests as the session without sharing tool titles", async t => {
+  const { store, start, workspace, sessions } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await workspace.close()
+  const { worker, privateNotices } = recovery(t, store, sessions)
+  const ids = ["12345678-abcd-4000-8000-000000000001", "12345678-ef01-4000-8000-000000000002"]
+  for (const id of ids) await store.createApproval(ApprovalSchema.parse({
+    id, runId, sessionId, toolName: "private.csv", summary: "private details", createdAt: new Date().toISOString(),
+  }))
+  await worker.recover()
+  assert.equal(privateNotices.length, 2)
+  for (const id of ids) {
+    const reference = `Tool request #${id.slice(0, 13)}`
+    const notice = privateNotices.find(item => item.text.includes(reference))
+    assert.ok(notice)
+    assert.doesNotMatch(JSON.stringify(notice), /private\.csv|private details/)
+    const section = notice.blocks?.find(block => block.type === "section")
+    assert.ok(section?.text?.text.includes(reference))
+    const actions = notice.blocks?.find(block => block.type === "actions")
+    assert.deepEqual(actions?.elements.map(element => element.type === "button" && element.value), [id, id])
+  }
+})
+
 test("after restart, approval notices remain private, deduplicated and independent of posting", async t => {
   const { store, start, workspace, sessions, call, sends, complete, controls } = await fixture(t)
   controls.question = "Post progress in <#C1> as a new thread."
