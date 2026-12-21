@@ -1,5 +1,5 @@
 import {
-  GeneratedImageName, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
+  ArtifactPublication, PreviewPublication, GeneratedImageName, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
   type PlanEntry, type SessionEvent, type ToolActivityDetails,
 } from "@moyai/shared"
 
@@ -28,6 +28,8 @@ interface Activity {
 
 type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number }
 type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string; name: string }
+  | { kind: "artifact"; id: string; artifact: ArtifactPublication }
+  | { kind: "preview"; id: string; preview: PreviewPublication }
 interface Turn {
   activities: string[]
   messages: Message[]
@@ -253,6 +255,18 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   function append(event: SessionEvent) {
     const { kind, payload, runId } = event
     if (kind === "user_message" && payload.automatic === true) return false
+    if (kind === "artifact_published") {
+      const artifact = ArtifactPublication.safeParse(payload)
+      if (!artifact.success) return false
+      insert(messageKey(event.id), { kind: "artifact", id: event.id, artifact: artifact.data })
+      return true
+    }
+    if (kind === "preview_published") {
+      const preview = PreviewPublication.safeParse(payload)
+      if (!preview.success) return false
+      insert(messageKey(event.id), { kind: "preview", id: event.id, preview: preview.data })
+      return true
+    }
     if (kind === "task_result") {
       finishedTasks.add(payload.taskId)
       const pending = pendingTasks.get(payload.taskId)
