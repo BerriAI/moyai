@@ -1,19 +1,40 @@
-import { imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent, slackToolErrorClasses } from "@moyai/shared"
+import { githubActionFailures, imageFailureReasons, slackToolErrorClasses, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
   "workspace_copy_failed", "cancelled",
 ] as const
-
 type ImageErrorClass = `image.${keyof typeof imageFailureReasons | typeof imageLocalReasons[number]}`
 const imageClasses = new Set<string>([
   ...Object.keys(imageFailureReasons), ...imageLocalReasons,
 ].map(reason => "image." + reason))
 
+const slackAvatarErrorClasses = [
+  "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
+  "slack.avatar_missing_scope", "slack.avatar_rate_limited", "slack.avatar_transfer_failed",
+  "slack.avatar_interrupted",
+] as const
+const browserNavigationErrorClasses = [
+  "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
+  "computer.browser_navigation_failed",
+] as const
+type ToolErrorClass = ImageErrorClass | typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
+
+const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
+const browserNavigationClasses = new Set<string>(browserNavigationErrorClasses)
 const toolClasses = new Map([
   ["mcp__images__generate_image", imageClasses],
   ["images: generate_image", imageClasses],
+  ["mcp__slack_files__download_profile_picture", slackAvatarClasses],
+  ["slack_files: download_profile_picture", slackAvatarClasses],
+  ["mcp__computer__browser", browserNavigationClasses],
+  ["Computer · browser", browserNavigationClasses],
 ])
+for (const [action, reasons] of Object.entries(githubActionFailures)) {
+  const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
+  toolClasses.set("mcp__moyai__github_" + action, classes)
+  toolClasses.set("moyai: github_" + action, classes)
+}
 
 const slackClasses = new Set<string>(slackToolErrorClasses)
 for (const name of ["read_thread", "search_messages", "send_message", "list_channels", "find_user", "read_channel_history", "request_connector_auth"]) {
@@ -21,16 +42,35 @@ for (const name of ["read_thread", "search_messages", "send_message", "list_chan
   toolClasses.set("slack: " + name, slackClasses)
 }
 
-export function failedTool(errorClass: ImageErrorClass, message: string) {
+const maxClassLength = Math.max(...[...toolClasses.values()].flatMap(classes => [...classes].map(value => value.length)))
+
+export function failedTool(errorClass: ToolErrorClass, message: string) {
   return { isError: true, content: [toolErrorContent(errorClass, message)] }
 }
 
 export function readToolErrorClass(name: string, text: string | undefined) {
   const classes = toolClasses.get(name)
   if (!classes || !text) return
-  const start = text.startsWith("\x60\x60\x60\n") ? 4 : 0
+  // Claude Code wraps some failed MCP results in a code fence.
+  const fence = "```\n"
+  const start = text.startsWith(fence) ? fence.length : 0
   if (!text.startsWith(prefix, start)) return
   const classStart = start + prefix.length
-  const errorClass = text.slice(classStart, classStart + 65).split("\n", 1)[0]
+  const errorClass = text.slice(classStart, classStart + maxClassLength + 1).split("\n", 1)[0]
   if (classes.has(errorClass) && text[classStart + errorClass.length] === "\n") return errorClass
+}
+
+export function readBuiltinToolErrorClass(name: "Read" | "WebSearch", text: string) {
+  if (name === "Read") {
+    if (/\b(?:ENOENT|no such file or directory|file (?:does not exist|not found))\b/i.test(text)) return "read.not_found"
+    if (/\b(?:EISDIR|is a directory)\b/i.test(text)) return "read.is_directory"
+    if (/\b(?:EACCES|EPERM|permission denied|access denied)\b/i.test(text)) return "read.permission_denied"
+    if (/\b(?:file too large|file (?:is )?too (?:large|big)|exceeds (?:the )?maximum allowed (?:size|tokens?))\b/i.test(text)) return "read.too_large"
+    if (/\b(?:EINVAL|invalid (?:arguments?|parameters?|input|offset|limit)|validation (?:error|failed))\b/i.test(text)) return "read.invalid_arguments"
+  } else {
+    if (/\b(?:HTTP(?:\/\d(?:\.\d)?)? (?:status )?429|rate[ -]limit(?:ed|ing)?|too many requests|quota exceeded)\b/i.test(text)) return "web_search.rate_limited"
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return "web_search.timeout"
+    if (/\b(?:network error|fetch failed|failed to (?:fetch|connect)|connection (?:refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return "web_search.network_error"
+    if (/\b(?:invalid (?:arguments?|parameters?|input|query)|validation (?:error|failed)|query (?:is )?required)\b/i.test(text)) return "web_search.invalid_arguments"
+  }
 }
