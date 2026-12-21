@@ -28,6 +28,9 @@ const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
 const oauthStateTtlMs = 10 * 60_000
 const refreshBufferMs = 5 * 60_000
+/** Custom emoji an admin uploads from docs/assets/moyai-merged.png; check mark until then. */
+export const MERGED_EMOJI = "moyai-merged"
+const MERGED_EMOJI_FALLBACK = "white_check_mark"
 const profileLinkTtlMs = 5 * 60_000
 const agentThreadIntentMs = 15 * 60_000
 const statusRefreshMs = 60_000
@@ -797,6 +800,30 @@ export class SlackWorkspace {
     const token = await this.activeBotToken(installation)
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
     return slackClient(token)
+  }
+
+  /**
+   * Marks a merged session PR on the Slack thread the session runs in. Uses the
+   * workspace's custom :moyai-merged: emoji, or a plain check mark until an admin uploads it.
+   */
+  async reactToMerge(sessionId: string) {
+    const session = await this.store.getSession(sessionId)
+    if (!session || session.status === "archived") return
+    const thread = await this.threadFor(session)
+    if (!thread?.threadTs) return
+    const bot = await this.botClient(thread.installation)
+    for (const name of [MERGED_EMOJI, MERGED_EMOJI_FALLBACK]) {
+      try {
+        await bot.reactions.add({ channel: thread.channel, timestamp: thread.threadTs, name })
+        return
+      } catch (error) {
+        const code = error instanceof WebAPIPlatformError ? error.data.error : undefined
+        // A missing custom emoji falls back; a redelivery or older install stays silent.
+        if (code === "invalid_name") continue
+        if (code) return
+        throw error
+      }
+    }
   }
 
   /** Rewrites one of the bot's own messages, e.g. flipping a Connect card to its connected state. */

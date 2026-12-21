@@ -85,6 +85,8 @@ export class PullRequestEvents {
     private readonly options: {
       retryDelaysMs?: readonly number[]
       notify?: (event: WatchEvent) => Promise<Set<string>>
+      /** Runs once per tracked PR, after the delivery that first records its merge. */
+      onMerged?: (pr: SessionPullRequest) => Promise<void>
     } = {},
   ) {}
 
@@ -137,9 +139,16 @@ export class PullRequestEvents {
       // A merge is final. A delayed ordinary close may already have been superseded
       // by a reopen. Keep its verification due until the watch worker can reach GitHub.
       if (pull_request.merged) {
-        if (row && row.status !== "merged") await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
-          status: "merged", headSha: pull_request.head.sha, closeCheckAt: null,
-        })
+        while (row && row.status !== "merged") {
+          // Only the delivery that wins the transition announces the merge.
+          const merged = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+            status: "merged", headSha: pull_request.head.sha, closeCheckAt: null,
+          }, row)
+          if (merged) {
+            await this.options.onMerged?.(merged).catch(() => {})
+            row = merged
+          } else row = await this.store.getSessionPullRequest(repository.full_name, pull_request.number)
+        }
       } else {
         while (row && row.status !== "merged") {
           const queued = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {

@@ -3476,7 +3476,7 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
     const code = (await send(slackEvent("link", "im", id)))!.split("`")[1]
     await workspace.messages.link(installation, code, account, true)
   }
-  const controls = { local: true, active: true, member: true, lookup: async () => {} }
+  const controls = { local: true, active: true, member: true, customEmoji: true, lookup: async () => {} }
   const reactions: Record<string, unknown>[] = []
   t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: { user?: string }) => {
     if (method === "users.info") {
@@ -3484,6 +3484,9 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
       return { ok: true, user: { id: args.user, team_id: controls.local ? "T1" : "T2", deleted: !controls.active } }
     }
     if (method === "reactions.add") {
+      if ((args as { name?: string }).name === "moyai-merged" && !controls.customEmoji) {
+        throw new WebAPIPlatformError({ ok: false, error: "invalid_name" })
+      }
       reactions.push(args)
       return { ok: true }
     }
@@ -3672,6 +3675,20 @@ test("only the owner can grant steering, and a grant never transfers the session
   assert.equal(directions.length, 2)
   assert.equal(await workspace.steering.authorized(installation, "T1", (await store.getSession(initial.sessionId))!, next.message!.source), false)
   assert.equal(starts.length, 2)
+})
+
+test("a merged session PR gets the Moyai merged reaction on its thread root", async t => {
+  const { workspace, store, root, reactions, controls } = await sharedThread(t)
+  const [session] = await store.listSessions()
+  await workspace.reactToMerge(session.id)
+  assert.deepEqual(reactions, [{ channel: "C1", timestamp: root, name: "moyai-merged" }])
+
+  // Until an admin uploads the custom emoji, a plain check mark stands in.
+  controls.customEmoji = false
+  await workspace.reactToMerge(session.id)
+  assert.deepEqual(reactions.at(-1), { channel: "C1", timestamp: root, name: "white_check_mark" })
+  await workspace.reactToMerge("missing-session")
+  assert.equal(reactions.length, 2)
 })
 
 test("a tagged sleep silently pauses just this thread until the next mention", async t => {

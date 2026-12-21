@@ -45,8 +45,10 @@ async function fixture(env: NodeJS.ProcessEnv = {}, configured = true) {
       return details
     },
   }
+  const merges: string[] = []
   const events = new PullRequestEvents(store, github, {
     retryDelaysMs: [1, 1],
+    onMerged: async pr => { merges.push(`${pr.repository}#${pr.prNumber}`) },
     notify: async event => {
       notifications.push(event)
       return new Set(state.watching ? [session.id] : [])
@@ -58,7 +60,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}, configured = true) {
   if (configured) await connections.saveWebhookSecret(webhookSecret)
   registerGitHubHook(app, config, store, events, connections)
   return {
-    app, store, session, events, notifications, state,
+    app, store, session, events, notifications, state, merges,
     tick: (now?: Date) => new SessionWakes(store, github, async () => assert.fail("Unexpected turn")).tick(now),
     setDetails: (patch: Partial<PullRequestDetails>) => { details = { ...details, ...patch } },
   }
@@ -227,12 +229,16 @@ describe("pull request events", () => {
   })
 
   it("keeps a merge final across queued closes, stale pushes and delayed publishes", async () => {
-    const { app, store, session, events, notifications, tick } = await fixture()
+    const { app, store, session, events, notifications, tick, merges } = await fixture()
     try {
       await events.trackPullRequest(session, input, prUrl)
       await deliver(app, "pull_request", prEvent("closed"))
       const merge = prEvent("closed", nextSha)
-      await deliver(app, "pull_request", { ...merge, pull_request: { ...merge.pull_request, merged: true } })
+      const mergedEvent = { ...merge, pull_request: { ...merge.pull_request, merged: true } }
+      await deliver(app, "pull_request", mergedEvent)
+      await deliver(app, "pull_request", mergedEvent)
+      // Redelivered merges announce once.
+      assert.deepEqual(merges, [`${storedRepository}#${prNumber}`])
       assert.equal(notifications.at(-1)?.event, "closed")
       const merged = await store.getSessionPullRequest(repository, prNumber)
       assert.equal(merged?.status, "merged")
