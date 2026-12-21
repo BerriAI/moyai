@@ -339,7 +339,7 @@ On a new install, the first visitor sees **Set up Moyai** and creates the platfo
 
 **Settings → Users** lists everyone who can sign in. People who sign in with SSO for the first time join as members of the team in their claim. Admins can add password accounts, change roles, reset passwords, and disable or remove people. Moyai always keeps at least one active admin. Every user can see their team and its members under **Settings → Members**, and **Settings → Roles & permissions** lists what admins and members can do.
 
-**Settings → Telemetry** controls anonymous usage telemetry, which is on by default. Once a day, starting 24 hours after install, Moyai sends one event with counts of AI gateway, MCP gateway and skills usage. It sends no personal data and no prompts. See [packages/server/src/telemetry/README.md](packages/server/src/telemetry/README.md) for the exact payload.
+**Settings → Runtime → Telemetry** controls anonymous usage telemetry, which is on by default. Once a day, starting 24 hours after install, Moyai sends one event with counts of AI gateway, MCP gateway and skills usage. It sends no personal data and no prompts. See [packages/server/src/telemetry/README.md](packages/server/src/telemetry/README.md) for the exact payload.
 
 Roles come only from Moyai's user directory, in every sign-in mode. In `litellm` and `proxy` modes, new people also join as members, and the first person to complete setup becomes the admin.
 

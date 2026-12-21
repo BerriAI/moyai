@@ -156,7 +156,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       version = String(JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version)
     } catch { /* telemetry must never block startup */ }
     readTelemetryEnabled(store).then(enabled => {
-      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP and skills usage to LiteLLM. Turn it off in Settings > Telemetry.")
+      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP and skills usage to LiteLLM. Turn it off in Settings > Runtime > Telemetry.")
     }, () => {})
     stopHeartbeat = startHeartbeat(mainPool, { version, log: (message, error) => console.warn(message, error) })
   }
