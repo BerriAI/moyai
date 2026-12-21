@@ -122,11 +122,12 @@ function App({ account, onAccountChange }: {
     : undefined
   const pendingSkillRef = React.useRef(pendingSkill)
   pendingSkillRef.current = pendingSkill
-  // Where the app was last asked to go, recorded synchronously: the rendered
-  // route in routeRef lags a navigation until React commits it.
-  const lastRequestedRoute = React.useRef<AppRoute | null>(null)
+  // Counts navigation intents the moment they're requested — the rendered
+  // route in routeRef lags until React commits. Replace navigations are
+  // transient updates (search edits, canonical fixes), not the person moving.
+  const navigationEpoch = React.useRef(0)
   const navigate = React.useCallback((next: AppRoute, options?: { replace?: boolean; pendingSkill?: SkillRef; approvalId?: string }) => {
-    lastRequestedRoute.current = next
+    if (!options?.replace) navigationEpoch.current++
     setApprovalTarget(next.tab === "sessions" && options?.approvalId
       ? { sessionId: next.sessionId, id: options.approvalId } : undefined)
     if (next.tab === "sessions") {
@@ -333,15 +334,13 @@ function App({ account, onAccountChange }: {
     // visible yet; the catalog avoids starting a chat nobody asked for.
     if (!foldersLoaded) return navigate(defaultRoute("bots"))
     openingBots.current = true
-    // Same-page route updates (search edits, canonical replaces) keep the key;
-    // a different key — from the rendered route or a navigation requested but
-    // not yet committed — means the person moved on while a request was pending.
+    // The person moved on while a request was pending when any navigation was
+    // requested since the click (the epoch counts them synchronously), or the
+    // rendered page changed another way, such as browser history.
     const routeKey = (r: AppRoute) => r.tab === "sessions" ? `sessions:${r.sessionId ?? ""}` : r.tab
-    lastRequestedRoute.current = routeRef.current
     const origin = routeKey(routeRef.current)
-    const moved = () =>
-      routeKey(routeRef.current) !== origin ||
-      routeKey(lastRequestedRoute.current ?? routeRef.current) !== origin
+    const epoch = navigationEpoch.current
+    const moved = () => navigationEpoch.current !== epoch || routeKey(routeRef.current) !== origin
     try {
       const { bots } = await api.listBots()
       if (moved()) return
