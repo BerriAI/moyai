@@ -6,7 +6,7 @@ import type { HarnessPolicyConfig } from "../harness-policy.js"
 import {
   SecretBox, WorkspaceMessages, type SenderLogin, type TurnNotice, type WorkspaceSessions,
 } from "../workspace/messages.js"
-import { workspaceOutput } from "../workspace/output.js"
+import { repliesToDirections, workspaceOutput } from "../workspace/output.js"
 import { deliverOnce } from "./delivery.js"
 import type {
   AgentChatMessage, AgentChatReceipt, AgentChatReply, ChatSurfaceId, ConversationRef, InboundEvent,
@@ -58,7 +58,6 @@ export abstract class AgentChatSurface {
   protected readonly publicUrl: string
   private readonly conversations = new Map<string, unknown>()
   private readonly typing = new Map<string, ReturnType<typeof setInterval>>()
-  private readonly openings = new Set<string>()
 
   constructor(
     readonly definition: AgentChatDefinition,
@@ -193,40 +192,36 @@ export abstract class AgentChatSurface {
         { text, card: { kind: "link", url, text, label: "Review in Moyai" } })
       return
     }
-    if (notice === "message") return this.postOpening(ref, runId)
+    if (notice === "message") return this.postOutput(ref, runId, false)
     this.stopTyping(runId)
-    if (notice === "completed") return this.postFinal(ref, runId)
+    if (notice === "completed") return this.postOutput(ref, runId, true)
     const text = turnNotices[notice]
     if (text) await this.deliverReply(`${this.id}:turn:${runId}:${notice}`, ref, text)
   }
 
-  private async runOutput(runId: string, streaming: boolean) {
+  /**
+   * Posts the turn's visible output: the opening line (when the agent spoke before
+   * starting work), answers to directions steered into the running turn, and the
+   * final answer once the turn completes. Every message has a stable key, so a
+   * later notice retries anything a rejected send left behind and skips the rest.
+   */
+  private async postOutput(ref: ConversationRef, runId: string, completed: boolean) {
     const run = await this.store.getRun(runId)
     if (!run) return
     const events = (await this.store.listEvents(run.sessionId)).filter(event => event.runId === runId)
-    const first = events.find(event => event.kind === "tool_call" || event.kind === "assistant_segment")
-    const messages = workspaceOutput(events, streaming)
+    const messages = workspaceOutput(events, !completed)
       .filter(message => typeof message.text === "string" && hasVisibleText(message.text))
-    return { messages, startedWithTool: first?.kind === "tool_call" }
-  }
-
-  // The agent is asked to say what it will do before its first tool call. Post that line live.
-  private async postOpening(ref: ConversationRef, runId: string) {
-    if (this.openings.has(runId)) return
-    const output = await this.runOutput(runId, true)
-    if (!output || output.startedWithTool) return
-    const opening = output.messages[0]
-    if (!opening || opening.final) return
-    this.openings.add(runId)
-    await this.deliverReply(`${this.id}:turn:${runId}:message:${opening.seq}:${opening.index ?? 0}`, ref, opening.text)
-  }
-
-  private async postFinal(ref: ConversationRef, runId: string) {
-    const output = await this.runOutput(runId, false)
-    this.openings.delete(runId)
-    const final = output?.messages.find(message => message.final)
-    if (!final) return
-    await this.deliverReply(`${this.id}:turn:${runId}:message:${final.seq}:${final.index ?? 0}`, ref, final.text)
+    const replies = repliesToDirections(events)
+    // Claude can look up tools before acknowledging the request. Once real work
+    // starts before the agent speaks, there is no opening line to post.
+    const first = events.find(event => (event.kind === "tool_call" && event.payload.name !== "ToolSearch")
+      || event.kind === "assistant_segment"
+      || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && hasVisibleText(event.payload.text)))
+    const opening = first?.kind !== "tool_call" ? messages[0] : undefined
+    for (const message of messages) {
+      if (message !== opening && replies.get(message.seq) !== "answered" && !(completed && message.final)) continue
+      await this.deliverReply(`${this.id}:turn:${runId}:message:${message.seq}:${message.index ?? 0}`, ref, message.text)
+    }
   }
 
   private startTyping(ref: ConversationRef, runId: string) {

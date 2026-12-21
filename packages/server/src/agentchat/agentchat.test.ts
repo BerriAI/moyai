@@ -5,6 +5,7 @@ import { MemoryStore } from "../db/store.js"
 import { SecretBox, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
 import Fastify from "fastify"
+import { RunSchema, SessionSchema } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { registerAgentChatRoutes } from "../routes/agentchat.js"
 import { slackDefinition } from "../slack/definition.js"
@@ -118,13 +119,16 @@ class EchoSurface extends AgentChatSurface {
     } }]
   }
 
+  reject = 0
+
   async sendReply(ref: ConversationRef, reply: AgentChatReply) {
+    if (this.reject > 0 && this.reject--) throw new Error("rejected")
     this.sent.push({ ref, reply })
     return { ref, messageId: `m${this.sent.length}` }
   }
 
-  isRejected() {
-    return false
+  isRejected(error: unknown) {
+    return error instanceof Error && error.message === "rejected"
   }
 }
 
@@ -179,4 +183,50 @@ test("the registry keeps one surface per ID and closes them all", async () => {
   assert.deepEqual(closed.sort(), ["slack", "teams"])
   assert.equal(isChatSurfaceId("slack"), true)
   assert.equal(isChatSurfaceId("web"), false)
+})
+
+test("the shared loop posts the opening, answers to steered directions and the final answer", async () => {
+  const store = new MemoryStore()
+  const echo = new EchoSurface(store)
+  const sessionId = "sess-echo"
+  const now = new Date().toISOString()
+  await store.createSession(SessionSchema.parse({
+    id: sessionId, userId: "u1", title: "Echo", harnessId: "test", modelId: "test", blueprintId: "test",
+    lastActiveAt: now, createdAt: now, updatedAt: now,
+  }))
+  const run = RunSchema.parse({
+    id: "run-echo", sessionId, operationKey: "op", status: "running", prompt: "do it", modelId: "m", harnessId: "codex",
+    writerEpoch: 1, startedAt: new Date().toISOString(),
+  })
+  await store.createRun(run)
+  const event = (kind: string, payload: Record<string, unknown>) => store.appendEvent(sessionId, run.id, kind as never, payload)
+  const ref: ConversationRef = { surface: echo.id, installation: "echo-bot", conversation: "c1", direct: true }
+  const notify = (notice: "message" | "completed") =>
+    (echo as unknown as { notifyTurn(...args: unknown[]): Promise<void> }).notifyTurn(ref, run.id, notice)
+  const texts = () => echo.sent.map(item => item.reply.text)
+
+  // A tool lookup before the opening line does not suppress it.
+  await event("tool_call", { name: "ToolSearch", callId: "t1" })
+  await event("assistant_segment", { text: "On it." })
+  await event("tool_call", { name: "Bash", callId: "t2" })
+  await event("assistant_segment", { text: "Private progress." })
+  // A rejected send is retried by the next notice.
+  echo.reject = 1
+  await assert.rejects(notify("message"), /rejected/)
+  assert.deepEqual(texts(), [])
+  await notify("message")
+  assert.deepEqual(texts(), ["On it."])
+
+  // An answer to a direction steered into the running turn is posted.
+  await event("user_message", { text: "also check X", steered: true })
+  await event("assistant_segment", { text: "Checked X too." })
+  await notify("message")
+  assert.deepEqual(texts(), ["On it.", "Checked X too."])
+
+  await event("assistant_segment", { text: "Done: here is the answer." })
+  await event("assistant_message", { text: "Done: here is the answer." })
+  await notify("completed")
+  await notify("completed")
+  assert.deepEqual(texts(), ["On it.", "Checked X too.", "Done: here is the answer."])
+  await echo.close()
 })

@@ -1,4 +1,4 @@
-import type { SessionEvent } from "@moyai/shared"
+import { hasVisibleText, type SessionEvent } from "@moyai/shared"
 
 // A runner emits each complete message, then a transcript for the web UI.
 // Older runners only expose their message boundaries on completion.
@@ -47,4 +47,23 @@ export function workspaceOutput(events: SessionEvent[], streaming: boolean) {
   const output = parts.join("") === text || parts.join("\n\n") === text ? parts : [text]
   const hasAnswer = !blankFinal && (output !== parts || Boolean(current.trim()))
   return output.map((text, index) => ({ seq: terminal.seq, index, text, final: hasAnswer && index === output.length - 1 }))
+}
+
+/** Marks which segments answer a direction the owner steered into the running turn. */
+export function repliesToDirections(events: SessionEvent[], direction = 0) {
+  const replies = new Map<number, "pending" | "answered">
+  let started: number | undefined
+  for (const event of events) {
+    if (event.kind === "user_message" && event.payload.steered) direction = event.seq
+    // The runner omits empty segments, so whitespace alone cannot start a reply.
+    if (event.kind === "assistant_delta" && typeof event.payload.text === "string" && hasVisibleText(event.payload.text)) started ??= event.seq
+    if (event.kind !== "assistant_segment") continue
+    if (direction) {
+      const answered = (started ?? event.seq) > direction
+      replies.set(event.seq, answered ? "answered" : "pending")
+      if (answered) direction = 0
+    }
+    started = undefined
+  }
+  return replies
 }
