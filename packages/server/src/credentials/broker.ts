@@ -8,6 +8,7 @@ import { SecretBox } from "../workspace/messages.js"
 import { GatewayCredentials } from "./gateway.js"
 import { GitHubCredentials } from "./github.js"
 import { humanRunPrincipal, inheritedTaskScope } from "./grants.js"
+import { OnePasswordSecrets } from "./onepassword.js"
 import { PersonalSecrets } from "./personal-secrets.js"
 import { SlackCredentials, type WorkspaceTools } from "./slack.js"
 
@@ -18,6 +19,7 @@ export class CredentialBroker {
   readonly gateway: GatewayCredentials
   readonly slack: SlackCredentials
   readonly personalSecrets: PersonalSecrets
+  readonly onePassword: OnePasswordSecrets
 
   constructor(private readonly config: AppConfig, private readonly store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
     workspaceTools?: WorkspaceTools) {
@@ -27,6 +29,7 @@ export class CredentialBroker {
     this.gateway = new GatewayCredentials(store, gateway)
     this.slack = new SlackCredentials(workspaceTools)
     this.personalSecrets = new PersonalSecrets(config, store, box)
+    this.onePassword = new OnePasswordSecrets(config, store, box)
   }
 
   async turnBundle(session: Session, run: Run, harnessId: string, repositories: RepositoryWorkspaceContext,
