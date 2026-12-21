@@ -387,7 +387,7 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
   for (const text of boundedSignals) {
     const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
     if (httpStatus) return { reason: `HTTP ${httpStatus}` }
-    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b|Team sharing needs an artifact published|Sharing with an organization needs an artifact published|Public links are disabled on this gateway|This gateway keeps its organizations separate|An admin (?:has turned sharing off|allows this page to be shared with)/i.test(text)) return { reason: "permission denied" }
+    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return { reason: "permission denied" }
     if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) return { reason: "request timed out", ...(tool.shell && { type: "TimeoutError" }) }
     if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return { reason: "request cancelled" }
     if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|MCP error -32602)\b/i.test(text)) return { reason: "invalid arguments" }
