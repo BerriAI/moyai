@@ -372,7 +372,7 @@ function App({ account, onAccountChange }: {
     if (current.tab === "board") navigate({ ...current, scope })
   }
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
-  const openGitHubSettings = () => openSettings("github")
+  const openGitHubSettings = () => openSettings("git")
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)

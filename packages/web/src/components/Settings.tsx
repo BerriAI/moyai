@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, BookOpenText, Box, Check, Cloud, Download, Github, Gitlab, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Blocks, BookOpenText, Box, Check, Cloud, Download, GitBranch, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -66,15 +66,14 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["sandboxes", "Sandboxes", Box],
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
-    ["github", "GitHub", Github],
-    ["gitlab", "GitLab", Gitlab],
+    ["git", "Git", GitBranch],
     ["cloud-access", "Cloud access", Cloud],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: [
       ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
       ["knowledge", "Knowledge", BookOpenText],
-      ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github], ["gitlab", "GitLab", Gitlab]] as Array<[SettingsSection, string, LucideIcon]> : []),
+      ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["git", "Git", GitBranch]] as Array<[SettingsSection, string, LucideIcon]> : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
@@ -133,12 +132,9 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
               <SlackAccess allowToolChoice={account?.gatewaySignIn} />
             </section>)}
         {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
-        {active === "github" && <section className="settings-section">
-          <PanelHeader title="GitHub" />
+        {active === "git" && <section className="settings-section">
+          <PanelHeader title="Git" />
           <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
-        </section>}
-        {active === "gitlab" && <section className="settings-section">
-          <PanelHeader title="GitLab" />
           <GitLabAccess admin={admin} result={gitlabReturn.get("gitlab")} returnError={gitlabReturn.get("gitlab_error")} />
         </section>}
       </div>

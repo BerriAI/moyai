@@ -1,7 +1,7 @@
 import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
-  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "slack", "github", "gitlab",
+  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "slack", "git",
   "cloud-access", "gateway", "harnesses", "session-defaults", "sandboxes", "feedback",
 ] as const
 
@@ -56,7 +56,9 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
     case "settings": {
       const requested = decodeSegment(segment)
-      const section = settingsSections.find(value => value === requested) ?? "profile"
+      // GitHub and GitLab share one Git page; keep the old per-provider URLs working.
+      const alias = requested === "github" || requested === "gitlab" ? "git" : requested
+      const section = settingsSections.find(value => value === alias) ?? "profile"
       return { tab: page, section }
     }
     case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
@@ -130,7 +132,7 @@ export function readAppRoute(location: Pick<Location, "pathname" | "search">, is
     consumed.push("slack")
     if (!slackError) consumed.push("slack_error")
   }
-  const route: AppRoute = hasGitHubReturn ? { tab: "settings", section: "github" }
+  const route: AppRoute = hasGitHubReturn ? { tab: "settings", section: "git" }
     : slack ? { tab: "settings", section: "slack" }
     : parseAppRoute(location.pathname, location.search)
   return { route, github, slackError, consumed }

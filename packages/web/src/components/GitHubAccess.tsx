@@ -102,7 +102,7 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
   return <section aria-label="GitHub repository access">
     <div className="management-row integration-access">
       <Github size={21} />
-      <div className="management-row-copy"><h2>Repository access</h2><p>{description}</p></div>
+      <div className="management-row-copy"><h2>GitHub</h2><p>{description}</p></div>
       <div className="management-actions">
         {error ? <Button variant="outline" disabled={loading} onClick={() => void refresh(true)}>Retry</Button>
           : available ? <Button variant="outline" onClick={() => { setOpen(true); setSearch("") }}>View repositories</Button>

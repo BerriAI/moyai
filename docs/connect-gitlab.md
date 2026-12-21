@@ -20,7 +20,7 @@ The server and the git relay need network access to the GitLab host. Sandboxes n
 
 ## Link your GitLab account
 
-Open **Settings > GitLab**, choose **Link account**, and authorize on GitLab. Back in Moyai, choose **View projects** to see the projects where you have the Developer role or higher. Choose **Disconnect** to remove the link. To revoke the token on GitLab as well, use **User Settings > Applications** there.
+Open **Settings > Git**, choose **Link account**, and authorize on GitLab. Back in Moyai, choose **View projects** to see the projects where you have the Developer role or higher. Choose **Disconnect** to remove the link. To revoke the token on GitLab as well, use **User Settings > Applications** there.
 
 In a session, GitLab projects appear in `.moyai/repositories.json` with a host-qualified `fullName`, such as `gitlab.example.com/payments/core/api`. Nested groups are supported. Agents clone from `https://gitlab.example.com/<group>/<project>.git`, commit on a feature branch, and call `open_pull_request` with that `fullName` as the repository. Moyai pushes the commit and opens a merge request against the project's default branch, or the requested base branch. A draft request opens as a `Draft:` merge request.
 
@@ -28,7 +28,7 @@ In a session, GitLab projects appear in `.moyai/repositories.json` with a host-q
 
 Add a project or group webhook in GitLab:
 
-- **URL:** your Moyai public URL followed by `/hooks/gitlab`. Admins can copy it from **Settings > GitLab**.
+- **URL:** your Moyai public URL followed by `/hooks/gitlab`. Admins can copy it from **Settings > Git**.
 - **Secret token:** the value of `GITLAB_WEBHOOK_SECRET`.
 - **Triggers:** Merge request events, Comments, Pipeline events and Job events.
 

@@ -68,7 +68,7 @@ export function GitLabAccess({ admin, result, returnError, onReturnHandled }: {
   return <section aria-label="GitLab repository access">
     <div className="management-row integration-access">
       <Gitlab size={21} />
-      <div className="management-row-copy"><h2>Repository access</h2><p>{description}</p></div>
+      <div className="management-row-copy"><h2>GitLab</h2><p>{description}</p></div>
       <div className="management-actions">
         {error ? <Button variant="outline" disabled={loading} onClick={() => void refresh()}>Retry</Button>
           : configured && (status.connected || status.bot) && <Button variant="outline" onClick={() => { setOpen(true); setSearch("") }}>View projects</Button>}
@@ -84,7 +84,7 @@ export function GitLabAccess({ admin, result, returnError, onReturnHandled }: {
       <p className="management-status active" role="status">GitLab account linked.</p>}
     {admin && configured && <div className="management-row integration-access">
       <div className="management-row-copy">
-        <h2>Webhook</h2>
+        <h2>GitLab webhook</h2>
         <p>{status.webhook
           ? `Add this URL as a project or group webhook with GITLAB_WEBHOOK_SECRET as the secret token. Events: ${gitlabWebhookEvents.join(", ")}.`
           : "Set GITLAB_WEBHOOK_SECRET so merge request comments and pipelines can wake sessions."}</p>

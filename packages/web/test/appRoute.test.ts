@@ -36,7 +36,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     assert.equal(appRouteUrl(state), path)
   }
   for (const section of [
-    "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
+    "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "git",
     "cloud-access", "gateway", "harnesses", "session-defaults", "profiles", "feedback",
   ]) {
     const path = "/settings/" + section
@@ -63,13 +63,16 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     assert.equal(appRouteUrl(parseAppRoute(pathname, search)), canonical, path)
   }
   assert.deepEqual(parseAppRoute("/made-up"), defaultRoute("sessions"))
+  for (const legacy of ["/settings/github", "/settings/gitlab"]) {
+    assert.deepEqual(parseAppRoute(legacy), { tab: "settings", section: "git" }, legacy)
+  }
 })
 
 test("OAuth returns choose settings and strip only consumed parameters", () => {
   for (const [path, isAdmin, canonical] of [
-    ["/?github=connected", true, "/settings/github"],
-    ["/?github_error=denied", false, "/settings/github"],
-    ["/?github=connected&slack_error=denied", true, "/settings/github"],
+    ["/?github=connected", true, "/settings/git"],
+    ["/?github_error=denied", false, "/settings/git"],
+    ["/?github=connected&slack_error=denied", true, "/settings/git"],
     ["/?slack=connected", true, "/settings/slack"],
     ["/?slack_error=", true, "/settings/slack"],
     ["/?slack_error=denied", true, "/settings/slack?slack_error=denied"],
