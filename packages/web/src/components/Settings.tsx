@@ -63,7 +63,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["usage", "Usage", BarChart3],
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ["gateway", "AI Gateway", Server],
-    ["harnesses", "Harnesses & models", Blocks],
+    ["harnesses", "Harnesses", Blocks],
     ["sandboxes", "Sandboxes", Box],
     ["runtime", "Runtime", Cpu],
     ["memory", "Memory", Brain],
@@ -537,8 +537,8 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
 
 function HarnessSettings({ directory, defaults, onChanged }: { directory: boolean; defaults: React.ReactNode; onChanged: () => Promise<void> }) {
   return <section className="settings-section">
-    <PanelHeader title="Harnesses & models"
-      description="Pick what new sessions start with, which harnesses people can use, and any deployment-wide harness config." />
+    <PanelHeader title="Coding harnesses"
+      description="Choose what new sessions start with, which harnesses people can use, and how each one is configured." />
     {defaults}
     {directory && <HarnessAvailability onChanged={onChanged} />}
   </section>
@@ -551,7 +551,7 @@ function HarnessAvailability({ onChanged }: { onChanged: () => Promise<void> }) 
   const scope = React.useMemo(() => teamId ? { teamId, role } : undefined, [teamId, role])
 
   return <div className="settings-subsection">
-    <h3 className="settings-subheading">Available harnesses</h3>
+    <h3 className="settings-subheading">Harness configuration</h3>
     <p className="management-muted">Enable harnesses globally or restrict them for a role on a team. Settings merge into the harness's own config in every sandbox before it starts — for Claude Code, the workspace .claude/settings.json (for example extraKnownMarketplaces). At least one harness stays enabled.</p>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {!!data?.teams.length && <div className="settings-person">
@@ -777,7 +777,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
   }
 
   return <div className="settings-subsection">
-    <h3 className="settings-subheading">Defaults for new sessions</h3>
+    <h3 className="settings-subheading">Session defaults</h3>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
       <div className="settings-card-body">
