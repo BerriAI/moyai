@@ -279,6 +279,13 @@ export class GoalManager {
           await tx.saveGoal(base)
           return { ...summary(base), reminder: "Blocker recorded; the goal stays paused by the owner." }
         }
+        // A resume always wins too: a pending wake during a turn means the owner re-armed the
+        // goal after this turn started, so the stale blocker never parks it again.
+        if (goal.state === "active"
+          && (await tx.sessionWakes({ sessionId: current.id })).some(wake => wake.goalId === current.id)) {
+          await tx.saveGoal(base)
+          return { ...summary(base), reminder: "Blocker recorded, but the owner resumed this goal after your turn started; the already-scheduled check stands." }
+        }
         if ((goal.maxTicks !== null && base.ticks + 1 > goal.maxTicks)
           || (goal.expiresAt !== null && now.toISOString() >= goal.expiresAt)) {
           await tx.removeWake(current.id, goalWakeId(current.id))

@@ -372,6 +372,25 @@ it("verification can reject a done claim, and a pause defers verification to the
   assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
 })
 
+it("a resume always wins: a stale blocked report never re-parks a resumed goal", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const clock = clockFrom("2026-01-01T00:00:00Z")
+  const goals = new GoalManager(store, clock)
+  await goals.create(session, run, params)
+  await goals.update(session, run, { status: "blocked", note: "need approval" })
+  const resumed = await goals.resume(session)
+  assert.equal(typeof resumed === "object" && resumed?.state, "active")
+  const [immediate] = await store.sessionWakes({ sessionId: session.id })
+  assert.equal(immediate.dueAt, clock.now().toISOString())
+  // The old turn's blocked report lands after the resume: recorded, but never parks the goal.
+  const stale = await goals.update(session, run, { status: "blocked", note: "still waiting (stale)" })
+  assert.equal(stale.state, "active")
+  const [kept] = await store.sessionWakes({ sessionId: session.id })
+  assert.equal(kept.dueAt, immediate.dueAt, "the owner's immediate check stands")
+  assert.equal((await store.sessionGoal(session.id))?.note, "still waiting (stale)")
+})
+
 it("expires an aged-out goal from the sweep with one wrap-up turn", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)
