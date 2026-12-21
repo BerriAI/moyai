@@ -4,13 +4,21 @@ import { WebAPIPlatformError } from "@slack/web-api"
 import { MemoryStore } from "../db/store.js"
 import { SecretBox, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
-import { SlackAdapter } from "../slack/adapter.js"
+import Fastify from "fastify"
+import { loadConfig } from "../config.js"
+import { registerAgentChatRoutes } from "../routes/agentchat.js"
+import { slackDefinition } from "../slack/definition.js"
+import { SlackWorkspace } from "../slack/workspace.js"
 import { renderSlackCard, signInBlocks, slackBlocks } from "../slack/cards.js"
-import { deliverOnce, DeliveryError } from "./delivery.js"
+import { deliverOnce, DeliveryError, type AgentChatDeliveryPolicy } from "./delivery.js"
 import { AgentChatRegistry } from "./registry.js"
-import { isChatSurfaceId } from "./types.js"
-import type { AgentChatDeliveryPolicy } from "./adapter.js"
-import type { AgentChatHost } from "./host.js"
+import { AgentChatSurface } from "./surface.js"
+import { isChatSurfaceId, type AgentChatReply, type ConversationRef, type InboundEvent, type RawRequest } from "./types.js"
+
+const slackConfig = loadConfig({
+  MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false",
+  MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters", MOYAI_PUBLIC_URL: "https://moyai.example.test",
+})
 
 const policy: AgentChatDeliveryPolicy = {
   name: "Chat",
@@ -56,29 +64,95 @@ test("the Slack card renderer matches the sign-in blocks the engine used to buil
   assert.deepEqual(slackBlocks("plain"), { text: "plain" })
 })
 
-test("the Slack adapter posts to the conversation's thread and edits by ts", async () => {
+test("SlackWorkspace fills in the AgentChat hooks with the same Slack calls as before", async () => {
   const posts: unknown[][] = []
   const updates: unknown[] = []
-  const client = (token?: string) => ({ chat: { update: async (args: unknown) => { updates.push({ token, args }); return { ok: true } } } })
-  const adapter = new SlackAdapter(async (...args) => { posts.push(args); return "171.5" }, client as never)
+  const workspace = new SlackWorkspace(new MemoryStore(), slackConfig, {} as never, undefined, undefined, undefined, undefined,
+    (async (...args: unknown[]) => { posts.push(args); return "171.5" }) as never)
   const ref = { surface: "slack" as const, installation: "T1", conversation: "C1", thread: "170.1", direct: false }
-  await assert.rejects(adapter.send(ref, { text: "hi" }), /Slack is disconnected/)
-  adapter.connect(async installation => installation === "T1" ? "xoxb-1" : null)
-  assert.deepEqual(await adapter.send(ref, { text: "hi" }), { ref, messageId: "171.5" })
+  await assert.rejects(workspace.sendReply(ref, { text: "hi" }), /Slack is disconnected/)
+  Object.assign(workspace, {
+    activeBotToken: async (installation: string) => installation === "T1" ? "xoxb-1" : null,
+    botClient: async () => ({ chat: { update: async (args: unknown) => { updates.push(args); return { ok: true } } } }),
+  })
+  assert.deepEqual(await workspace.sendReply(ref, { text: "hi" }), { ref, messageId: "171.5" })
   assert.deepEqual(posts[0], ["xoxb-1", { channel: "C1", threadTs: "170.1", senderId: "" }, "hi", undefined, undefined])
-  await adapter.update({ ref, messageId: "171.5" }, { text: "edited" })
-  assert.deepEqual(updates, [{ token: "xoxb-1", args: { channel: "C1", ts: "171.5", text: "edited", blocks: [] } }])
-  assert.equal(adapter.mention({ id: "U1" }), "<@U1>")
-  assert.equal(adapter.delivery.rejected(new Error("x")), false)
+  await workspace.editReply({ ref, messageId: "171.5" }, { text: "edited" })
+  assert.deepEqual(updates, [{ channel: "C1", ts: "171.5", text: "edited", blocks: [] }])
+  assert.equal(workspace.id, "slack")
+  assert.equal(workspace.receivesWebhooks, false)
+  await workspace.close()
 })
 
-test("Slack's delivery policy keeps its rejection messages", () => {
+test("Slack's rejection rules are unchanged", () => {
   const platform = (code: string) => Object.assign(Object.create(WebAPIPlatformError.prototype), { data: { error: code } })
-  const adapter = new SlackAdapter(async () => undefined)
-  assert.equal(adapter.delivery.rejected(platform("channel_not_found")), true)
-  assert.equal(adapter.delivery.rejected(platform("internal_error")), false)
-  assert.match(adapter.delivery.rejection!(platform("msg_too_long"))!, /too long/)
-  assert.equal(adapter.delivery.rejection!(platform("missing_scope")), undefined)
+  const workspace = new SlackWorkspace(new MemoryStore(), slackConfig, {} as never)
+  assert.equal(workspace.isRejected(platform("channel_not_found")), true)
+  assert.equal(workspace.isRejected(platform("internal_error")), false)
+  assert.equal(workspace.isRejected(new Error("x")), false)
+  assert.match(workspace.rejectionMessage(platform("msg_too_long"))!, /too long/)
+  assert.equal(workspace.rejectionMessage(platform("missing_scope")), undefined)
+})
+
+/**
+ * The smallest possible webhook surface: it fills in only the required hooks
+ * and gets the shared chat loop, delivery and routes from AgentChatSurface.
+ */
+class EchoSurface extends AgentChatSurface {
+  readonly installation = "echo-bot"
+  readonly sent: { ref: ConversationRef; reply: AgentChatReply }[] = []
+
+  constructor(store: MemoryStore) {
+    super({ ...slackDefinition, id: "echo" as never, displayName: "Echo", replyStyle: () => [] }, store, slackConfig, {} as never)
+  }
+
+  async verifyRequest(request: RawRequest) {
+    return request.headers.authorization === "Bearer echo"
+  }
+
+  async parseRequest(request: RawRequest): Promise<InboundEvent[]> {
+    const body = JSON.parse(request.body.toString()) as { id: string; from: string; text: string }
+    const ref: ConversationRef = { surface: this.id, installation: this.installation, conversation: `dm-${body.from}`, direct: true }
+    return [{ type: "message", message: {
+      id: body.id, ref, sender: { id: body.from }, text: body.text, mentioned: false, intent: "dm", files: [], receivedAt: Date.now(),
+    } }]
+  }
+
+  async sendReply(ref: ConversationRef, reply: AgentChatReply) {
+    this.sent.push({ ref, reply })
+    return { ref, messageId: `m${this.sent.length}` }
+  }
+
+  isRejected() {
+    return false
+  }
+}
+
+test("a surface that fills in the hooks gets the shared webhook, linking and replies", async t => {
+  const store = new MemoryStore()
+  const echo = new EchoSurface(store)
+  const surfaces = new AgentChatRegistry()
+  surfaces.register(echo)
+  const app = Fastify()
+  registerAgentChatRoutes(app, slackConfig as never, surfaces)
+  t.after(async () => { await app.close(); await surfaces.close() })
+  const post = (authorization: string, text: string, id: string) =>
+    app.inject({ method: "POST", url: "/hooks/echo/messages", headers: { authorization }, payload: { id, from: "u1", text } })
+
+  assert.equal((await post("Bearer nope", "link", "1")).statusCode, 401)
+  assert.equal(echo.sent.length, 0)
+  assert.equal((await post("Bearer echo", "link", "2")).statusCode, 200)
+  for (let i = 0; i < 100 && !echo.sent.length; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(echo.sent.length, 1)
+  assert.equal(echo.sent[0].ref.conversation, "dm-u1")
+  assert.match(echo.sent[0].reply.text, /Link Echo\. Paste this private code within five minutes: `u1\.[0-9a-f]{32}`/)
+  // The shared linking route binds the code to the signed-in Moyai user (dev auth here).
+  const code = /`([^`]+)`/.exec(echo.sent[0].reply.text)![1]
+  assert.deepEqual((await app.inject({ method: "GET", url: "/api/integrations/echo" })).json(), { available: true, linked: false })
+  assert.equal((await app.inject({ method: "POST", url: "/api/integrations/echo/link", payload: { code: "bad", allowTools: false } })).statusCode, 400)
+  const linked = await app.inject({ method: "POST", url: "/api/integrations/echo/link", payload: { code, allowTools: false } })
+  assert.equal(linked.statusCode, 200, linked.body)
+  assert.deepEqual((await app.inject({ method: "GET", url: "/api/integrations/echo" })).json(), { available: true, linked: true })
 })
 
 test("reply instructions add surface rules only for that surface", () => {
@@ -86,22 +160,23 @@ test("reply instructions add surface rules only for that surface", () => {
   const slack = workspaceReply({ ...base, kind: "slack" })!.instructions
   assert.match(slack, /Slack channel C1, threadTs 1.0, message ts 1.0\./)
   assert.match(slack, /Write like an engineer replying in Slack/)
-  const other = workspaceReply({ ...base, kind: "teams" })!.instructions
+  // A surface without its own rules gets only the shared instructions.
+  const other = workspaceReply({ ...base, kind: "chat" })!.instructions
   assert.doesNotMatch(other, /Slack/)
-  assert.ok(slack.startsWith(other.replace("Teams", "Slack")))
+  assert.ok(slack.startsWith(other.replace("Chat", "Slack")))
 })
 
-test("the registry keeps one host per surface and closes them all", async () => {
+test("the registry keeps one surface per ID and closes them all", async () => {
   const closed: string[] = []
-  const host = (surface: string) => ({ surface, start() {}, close: async () => { closed.push(surface) } }) as unknown as AgentChatHost
+  const host = (id: string) => ({ id, start() {}, close: async () => { closed.push(id) } }) as unknown as AgentChatSurface
   const registry = new AgentChatRegistry()
   registry.register(host("slack"))
   assert.throws(() => registry.register(host("slack")), /already registered/)
   registry.register(host("teams"))
-  assert.equal(registry.get("slack")?.surface, "slack")
+  assert.equal(registry.get("slack")?.id, "slack")
   assert.equal(registry.get("discord"), undefined)
   await registry.close()
   assert.deepEqual(closed.sort(), ["slack", "teams"])
-  assert.equal(isChatSurfaceId("teams"), true)
+  assert.equal(isChatSurfaceId("slack"), true)
   assert.equal(isChatSurfaceId("web"), false)
 })

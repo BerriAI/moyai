@@ -1,7 +1,18 @@
 import { createHash } from "node:crypto"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
-import type { AgentChatDeliveryPolicy } from "./adapter.js"
+
+/**
+ * How a surface tells a rejected send (safe to retry) from an uncertain one
+ * (might have been delivered). AgentChatSurface builds this from its hooks.
+ */
+export interface AgentChatDeliveryPolicy {
+  /** Shown in errors, for example "Slack". */
+  name: string
+  rejected(error: unknown): boolean
+  /** A friendlier error for a rejection, or undefined to rethrow the original. */
+  rejection?(error: unknown): string | undefined
+}
 
 export class DeliveryError extends WorkspaceError {}
 export class UnpublishedDeliveryError extends WorkspaceError {}

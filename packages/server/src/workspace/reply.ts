@@ -1,4 +1,4 @@
-import { chatReplyStyle } from "../agentchat/style.js"
+import { chatReplyStyle } from "../agentchat/surfaces.js"
 
 // Delivery is part of the signed turn, independent of connector availability.
 // Older queued turns still require their original explicit reply transport.

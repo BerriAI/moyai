@@ -1,0 +1,68 @@
+import type { FastifyInstance } from "fastify"
+import { z } from "zod"
+import type { AgentChatRegistry } from "../agentchat/registry.js"
+import { getRequestUser } from "../auth/auth.js"
+import type { AppConfig } from "../config.js"
+import { SignInRequired } from "../gateway/login.js"
+import { invalidProfileLink, WorkspaceError } from "../workspace/messages.js"
+
+// Codes are `<sender ID>.<32 hex>`, issued by the bot in a direct message.
+const link = z.object({
+  code: z.string().trim().max(256).regex(/^[^\s.]+\.[0-9a-f]{32}$/i),
+  allowTools: z.boolean(),
+}).strict()
+const signIn = z.object({ token: z.string().max(1024).regex(/^[\w-]+$/) }).strict()
+
+/**
+ * Shared routes for every webhook surface (one that implements `verifyRequest`
+ * and `parseRequest`). Slack keeps its own routes for OAuth and interactions.
+ *
+ * - `POST /hooks/<id>/messages`: the platform webhook, authenticated by the surface.
+ * - `GET  /api/integrations/<id>`: whether the signed-in user is linked.
+ * - `POST /api/integrations/<id>/link`: confirms the private code the bot sent in a DM.
+ * - `POST /api/integrations/<id>/sign-in`: confirms a "sign in to Moyai again" prompt.
+ */
+export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig, surfaces: AgentChatRegistry) {
+  for (const surface of surfaces.list()) {
+    const installation = surface.installation
+    if (!surface.receivesWebhooks || !installation) continue
+    const { id, displayName } = surface
+
+    // The platform authenticates with its own credentials, so the webhook skips user auth.
+    app.register(async hooks => {
+      hooks.post(`/hooks/${id}/messages`, { bodyLimit: 262_144 }, async (request, reply) => {
+        const body = request.body
+        if (!body || typeof body !== "object") return reply.code(400).send({ error: "Expected a JSON body." })
+        const response = await surface.receive({ headers: request.headers, body: JSON.stringify(body) })
+        return reply.code(response.status).send(response.body ?? {})
+      })
+    })
+
+    app.register(async routes => {
+      routes.setErrorHandler((error, _request, reply) => {
+        if (error instanceof WorkspaceError || error instanceof SignInRequired) return reply.code(error.statusCode).send({ error: error.message })
+        return reply.code(500).send({ error: `${displayName} settings are unavailable.` })
+      })
+      routes.addHook("onRequest", async (request, reply) => {
+        if (!getRequestUser(request, config)) return reply.code(401).send({ error: "Not authenticated" })
+      })
+      routes.get(`/api/integrations/${id}`, async request => {
+        const user = getRequestUser(request, config)!
+        return { available: true, linked: await surface.messages.isLinked(installation, user.id) }
+      })
+      routes.post(`/api/integrations/${id}/link`, { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
+        const parsed = link.safeParse(request.body)
+        if (!parsed.success) throw new WorkspaceError(`Paste the private code from your ${displayName} chat with Moyai.`)
+        const { allowOrganization } = await surface.messages.link(
+          installation, parsed.data.code, getRequestUser(request, config)!, parsed.data.allowTools)
+        return { ok: true, allowOrganization }
+      })
+      routes.post(`/api/integrations/${id}/sign-in`, { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
+        const parsed = signIn.safeParse(request.body)
+        if (!parsed.success) throw invalidProfileLink()
+        await surface.messages.confirmSignIn(installation, parsed.data.token, getRequestUser(request, config)!)
+        return { ok: true, resuming: false }
+      })
+    })
+  }
+}

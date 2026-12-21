@@ -60,6 +60,7 @@ import { SlackTools } from "./slack/access.js"
 import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { AgentChatRegistry } from "./agentchat/registry.js"
+import { registerAgentChatRoutes } from "./routes/agentchat.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
@@ -321,9 +322,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       registerSlackFiles(app, tools)
     }
   }
-  // Every chat surface (Slack today) starts and stops through the AgentChat registry.
+  // Every chat surface starts and stops through the AgentChat registry.
+  // Webhook surfaces also get the shared /hooks/<id>/messages and linking routes.
   const chats = new AgentChatRegistry()
   if (slack) chats.register(slack)
+  registerAgentChatRoutes(app, config, chats)
   app.addHook("onReady", async () => chats.start())
   app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)
