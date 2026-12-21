@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process"
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
 import { promisify } from "node:util"
 import { createReadStream, createWriteStream } from "node:fs"
-import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -59,23 +59,30 @@ function exitedNonzero(error: unknown): boolean {
   return typeof code === "number" && code !== 0
 }
 
-async function findGitMarkers(workspaceDir: string): Promise<Buffer> {
+function stopIsolatedProcess(pid: number | undefined) {
+  if (!pid) return
+  signalIsolatedHarness(pid, "SIGKILL")
+  try { process.kill(pid, "SIGKILL") } catch { /* Already exited or running as the agent UID. */ }
+}
+
+async function findGitMarkers(workspaceDir: string, signal?: AbortSignal): Promise<Buffer> {
   try {
     const { stdout } = await execFileAsync("find", [
       ".", "-ignore_readdir_race",
       "-name", "node_modules", "-prune", "-o",
       "-path", "*/.codex/.tmp", "-prune", "-o",
       "-name", ".git", "-prune", "(", "-type", "d", "-o", "-type", "f", "-o", "-type", "l", ")", "-print0",
-    ], { ...pathOutput, cwd: workspaceDir })
+    ], { ...pathOutput, cwd: workspaceDir, signal })
     return stdout
   } catch (error) {
+    signal?.throwIfAborted()
     const { stdout } = error as { stdout?: Buffer }
     if (exitedNonzero(error) && Buffer.isBuffer(stdout)) return stdout
     throw error
   }
 }
 
-async function indexedPaths(dir: Buffer): Promise<string[]> {
+async function indexedPaths(dir: Buffer, signal?: AbortSignal): Promise<string[]> {
   const cwd = dir.toString("utf8")
   // execFile only accepts a UTF-8 cwd; use an open directory descriptor for raw names.
   const handle = dir.equals(Buffer.from(cwd)) ? undefined : await open(dir)
@@ -85,12 +92,26 @@ async function indexedPaths(dir: Buffer): Promise<string[]> {
     env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
   }
   const config = [...(agentIsolation ? ["workspace-git"] : []), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
-  const git = (args: string[]) => execFileAsync(workspaceGitExecutable, [...config, ...args], options)
+  const git = async (args: string[]) => {
+    signal?.throwIfAborted()
+    if (!agentIsolation) return execFileAsync(workspaceGitExecutable, [...config, ...args], { ...options, signal })
+    // execFile cannot signal the agent UID; start Git in its own group for the isolation helper.
+    const command = execFileAsync("/usr/bin/setsid", [workspaceGitExecutable, ...config, ...args], options)
+    const stop = () => stopIsolatedProcess(command.child.pid)
+    signal?.addEventListener("abort", stop, { once: true })
+    try {
+      return await command
+    } finally {
+      signal?.removeEventListener("abort", stop)
+      signal?.throwIfAborted()
+    }
+  }
   try {
     let files: Buffer
     try {
       ({ stdout: files } = await git(["ls-files", "-z", "--cached", "--", ...gitPaths]))
     } catch (error) {
+      signal?.throwIfAborted()
       if (exitedNonzero(error)) return []
       throw error
     }
@@ -101,25 +122,31 @@ async function indexedPaths(dir: Buffer): Promise<string[]> {
     ])
     const intentToAdd = new Set(nullPaths(unstagedAdds))
     return [...nullPaths(files)].filter(file => !intentToAdd.has(file))
+  } catch (error) {
+    signal?.throwIfAborted()
+    throw error
   } finally {
     await handle?.close()
   }
 }
 
-async function trackedWorkspacePaths(workspaceDir: string): Promise<Buffer> {
+async function trackedWorkspacePaths(workspaceDir: string, signal?: AbortSignal): Promise<Buffer> {
+  signal?.throwIfAborted()
   const root = (await realpath(workspaceDir, { encoding: "buffer" })).toString("latin1")
   const tracked = new Set<string>()
-  for (const marker of nullPaths(await findGitMarkers(workspaceDir))) {
+  for (const marker of nullPaths(await findGitMarkers(workspaceDir, signal))) {
+    signal?.throwIfAborted()
     const cwd = join(root, dirname(marker))
     let files: string[]
     try {
-      files = await indexedPaths(Buffer.from(cwd, "latin1"))
+      files = await indexedPaths(Buffer.from(cwd, "latin1"), signal)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code === "EACCES" && (error as NodeJS.ErrnoException).syscall === "open") continue
       throw error
     }
     for (const file of files) {
+      signal?.throwIfAborted()
       const parts = file.split("/")
       if (parts.some(part => !part || part === "." || part === ".." || part === ".git")) continue
       if (parts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== parts.length - 1))) continue
@@ -164,11 +191,7 @@ async function archiveAsAgent(args: string[], manifest: Buffer, path: string, si
     child.once("error", reject)
     child.once("close", code => code === 0 ? resolve() : reject(Object.assign(new Error("Could not archive the workspace"), { code, stderr })))
   })
-  const stop = () => {
-    if (!child.pid) return
-    signalIsolatedHarness(child.pid, "SIGKILL")
-    try { process.kill(child.pid, "SIGKILL") } catch { /* Already exited or running as the agent UID. */ }
-  }
+  const stop = () => stopIsolatedProcess(child.pid)
   signal?.addEventListener("abort", stop, { once: true })
   try {
     await Promise.all([exit, pipeline(child.stdout, createWriteStream(path, { mode: 0o600 }), { signal })])
@@ -235,7 +258,7 @@ export async function createWorkspaceBundle<T>(
   const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
   try {
     const hasNativeState = agentIsolation && nativeStateKey && await sealNativeState(scratch, extraPaths, nativeStateKey, archiveSignal)
-    const tracked = await trackedWorkspacePaths(workspaceDir)
+    const tracked = await trackedWorkspacePaths(workspaceDir, archiveSignal)
     const manifest = join(scratch, "tracked")
     if (!agentIsolation) await writeFile(manifest, tracked)
     const tarArgs = [
@@ -433,9 +456,21 @@ export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed
   assertBundleUrl(parsed)
   if (parsed.protocol === "file:") {
     const filePath = fileURLToPath(parsed)
-    await mkdir(join(filePath, ".."), { recursive: true })
+    const parent = dirname(filePath)
+    await mkdir(parent, { recursive: true })
     signal?.throwIfAborted()
-    await copyFile(bundle.path, filePath)
+    const scratch = await mkdtemp(join(parent, ".moyai-upload-"))
+    const partial = join(scratch, "bundle")
+    try {
+      await pipeline(createReadStream(bundle.path), createWriteStream(partial, { mode: 0o600 }), { signal })
+      signal?.throwIfAborted()
+      await rename(partial, filePath)
+    } catch (error) {
+      signal?.throwIfAborted()
+      throw error
+    } finally {
+      await rm(scratch, { recursive: true, force: true })
+    }
     return
   }
   const target = trustedCheckpointUrl(parsed, allowed)

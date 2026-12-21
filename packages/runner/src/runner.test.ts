@@ -2,6 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
+import { ReadStream } from "node:fs"
 import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
@@ -518,6 +519,43 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
   })
 
+  for (const command of ["find", "git"]) {
+    it(`cancels workspace discovery while ${command} is running`, async t => {
+      const root = await mkdtemp(join(tmpdir(), "moyai-discovery-cancel-"))
+      t.after(() => rm(root, { recursive: true, force: true }))
+      const src = join(root, "source")
+      const bin = join(root, "bin")
+      await mkdir(src)
+      await mkdir(bin)
+      execFileSync("git", ["init", "--quiet", src])
+      const started = join(root, "started")
+      const controller = new AbortController()
+      const reason = new Error("Checkpoint cancelled during discovery")
+      await writeFile(join(bin, command), slowTar(started), { mode: 0o700 })
+      const path = process.env.PATH
+      process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
+      try {
+        const cancelled = assert.rejects(
+          createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), undefined, undefined, controller.signal),
+          error => error === reason,
+        )
+        try {
+          const deadline = performance.now() + 1_000
+          while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
+          await access(started)
+        } finally {
+          controller.abort(reason)
+          await cancelled
+        }
+        const pid = Number(await readFile(started, "utf8"))
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+      } finally {
+        if (path === undefined) delete process.env.PATH
+        else process.env.PATH = path
+      }
+    })
+  }
+
   it("retries the checkpoint archive when tar reports a file changed as we read it", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-tar-changed-"))
     t.after(() => rm(root, { recursive: true, force: true }))
@@ -794,6 +832,26 @@ createInterface({ input: process.stdin }).on("line", line => {
     const origin = `http://127.0.0.1:${(relay.address() as { port: number }).port}`
     await assert.rejects(uploadBundle(`${origin}/checkpoint`, { path, bytes: 7 }, checkpointOrigins([origin]), controller.signal),
       error => error === reason)
+  })
+
+  it("cancels a local upload after reading begins without replacing the destination or leaving a partial file", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-local-upload-cancel-"))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const source = join(dir, "bundle")
+    const destination = join(dir, "checkpoint.tar.gz")
+    await writeFile(source, "archive")
+    await writeFile(destination, "previous checkpoint")
+    const controller = new AbortController()
+    const reason = new Error("Local checkpoint cancelled")
+    const read = ReadStream.prototype._read
+    t.mock.method(ReadStream.prototype, "_read", function (this: ReadStream, size: number) {
+      read.call(this, size)
+      if (this.path === source) controller.abort(reason)
+    })
+    await assert.rejects(uploadBundle(pathToFileURL(destination).href, { path: source, bytes: 7 }, new Set(), controller.signal),
+      error => error === reason)
+    assert.equal(await readFile(destination, "utf8"), "previous checkpoint")
+    assert.deepEqual((await readdir(dir)).sort(), ["bundle", "checkpoint.tar.gz"])
   })
 
   it("rejects cloud metadata and link-local checkpoint URLs", async () => {

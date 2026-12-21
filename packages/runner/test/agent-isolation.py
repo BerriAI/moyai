@@ -118,6 +118,60 @@ await resetAgent()
 """, workspace, restored)
 print("Checkpoint restores encrypted native state only for its original principal")
 
+with tempfile.TemporaryDirectory() as bin_dir, tempfile.TemporaryDirectory(dir="/workspace") as workspace:
+    Path(bin_dir).chmod(0o755)
+    os.chown(workspace, 1000, 1000)
+    Path(workspace).chmod(0o2775)
+    tar = Path(bin_dir) / "tar"
+    tar.write_text(f'#!/bin/sh\nsleep 5 &\necho "$$ $!" > "{workspace}/archive-pids"\nwait\n')
+    tar.chmod(0o755)
+    run_as_runner("node", "--input-type=module", "-e", r"""
+import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+import { DEFAULT_HARNESSES, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
+import { AcpBridge } from "/app/packages/runner/dist/acp-bridge.js"
+import { createRunnerApp } from "/app/packages/runner/dist/index.js"
+const [workspaceDir, bin] = process.argv.slice(1)
+process.env.PATH = bin + ":" + process.env.PATH
+AcpBridge.prototype.runTurn = async (_request, _dir, _signal, emit) => {
+  emit({ type: "complete", text: "admitted", blankFinal: false })
+}
+const app = createRunnerApp({ workspaceDir, computer: false })
+try {
+  const { turnAdmissionScope } = (await app.inject("/activity")).json()
+  const headers = { [RUNNER_TURN_SCOPE_HEADER]: turnAdmissionScope }
+  const ownership = { sessionId: "session", writerEpoch: 1 }
+  const checkpoint = await app.inject({ method: "POST", url: "/checkpoint", headers, payload: {
+    ...ownership, archiveBudgetMs: 1_000, uploadUrl: pathToFileURL(join(workspaceDir, "bundle")).href,
+  } })
+  assert.equal(checkpoint.statusCode, 500, checkpoint.body)
+  assert.match(checkpoint.json().error, /timeout|timed out/i)
+  const pids = (await readFile(join(workspaceDir, "archive-pids"), "utf8")).trim().split(" ")
+  assert.equal(pids.length, 2)
+  for (const pid of pids) {
+    const status = await readFile(`/proc/${pid}/stat`, "utf8").catch(error => {
+      if (error.code !== "ENOENT") throw error
+    })
+    if (status) assert.match(status, /\) Z /, `isolated archive process ${pid} is still live`)
+  }
+  const runId = "after-checkpoint"
+  const turn = await app.inject({ method: "POST", url: "/turns", headers, payload: {
+    ...ownership, runId, prompt: "report workspace", modelId: "model",
+    harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+    gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+    attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session",
+      "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
+  } })
+  assert.equal(turn.statusCode, 200, turn.body)
+  assert.match(turn.body, /"type":"complete"/)
+} finally {
+  await app.close()
+}
+""", workspace, bin_dir)
+print("Checkpoint timeout stops isolated tar and its child before admitting the next turn")
+
 with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir="/workspace") as restore:
     source = Path(tmp)
     source.chmod(0o755)
