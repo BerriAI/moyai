@@ -319,10 +319,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
       }
     }
     if (text === "tool-span-outcomes") {
-      for (const [i, { name, progress, terminal }] of JSON.parse(process.env.ACP_TEST_TOOL_OUTCOMES).entries()) {
+      for (const [i, { name, start, progress, terminal }] of JSON.parse(process.env.ACP_TEST_TOOL_OUTCOMES).entries()) {
         const toolCallId = "outcome-" + i
         const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: { toolCallId, ...value } } })
-        update({ sessionUpdate: "tool_call", name, title: name, kind: progress ? "execute" : "other", status: "pending" })
+        update({ sessionUpdate: "tool_call", name, title: name, kind: progress ? "execute" : "other", status: "pending", ...start })
         for (const rawOutput of (Array.isArray(progress) ? progress : progress ? [progress] : [])) {
           update({ sessionUpdate: "tool_call_update", status: "in_progress", rawOutput })
         }
@@ -2690,9 +2690,10 @@ describe("ACP process reuse", () => {
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
-    for (const { name, reason } of cases) {
-      const span = spans.find(item => item.attributes["moyai.tool.name"] === name)
+    for (const [i, { name, reason, progress }] of cases.entries()) {
+      const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
       assert.ok(span, name)
+      assert.equal(span.attributes["moyai.tool.name"], progress ? "Bash" : name)
       if (reason) {
         assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: reason }, name)
         assert.deepEqual(span.events.map(event => [event.name, event.attributes?.["exception.message"]]),
@@ -2706,6 +2707,52 @@ describe("ACP process reuse", () => {
         assert.ok(!exported.includes(value), `${name} exported sensitive output`)
       }
     }
+  })
+
+  it("exports canonical Bash tool names and shell failure classes from ACP updates", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const outcomes = [
+      { start: { kind: "execute", title: "Run false" },
+        terminal: { _meta: { terminal_exit: { terminal_id: "outcome-0", exit_code: 1, signal: null } } } },
+      { start: { kind: "execute", title: "Run shell", name: "shell" },
+        terminal: { _meta: { terminal_exit: { terminal_id: "outcome-1", exit_code: null, signal: "SIGTERM" } } } },
+      { start: { kind: "execute", title: "Run timed command" },
+        terminal: { rawOutput: "Command timed out after 5000 ms" } },
+      { start: { kind: "execute", title: "Start process" },
+        terminal: { rawOutput: { error: { message: "spawn /missing-shell ENOENT" } } } },
+      { start: { kind: null, title: "Run another command" },
+        terminal: { kind: "execute", rawOutput: "Exit code 2\nUnexpected response" } },
+      { start: { kind: "execute", title: "Run true" }, terminal: { status: "completed" } },
+      { start: { kind: "execute", title: "Run unknown command" }, terminal: {} },
+      { start: { kind: null, title: "Infer shell from input", rawInput: { command: "false" } },
+        terminal: { rawOutput: { exitCode: 1 }, _meta: { terminal_exit: { terminal_id: "other", signal: "SIGTERM" } } } },
+      { name: "mcp__example__inspect", terminal: { rawOutput: { stderr: "Exit code 3" } } },
+    ]
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes",
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(outcomes) } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    const telemetry = spans.map(span => [
+      span.attributes["moyai.tool.name"], span.attributes["moyai.tool.error.type"], span.status.message,
+    ])
+    t.diagnostic(JSON.stringify(telemetry))
+    assert.deepEqual(telemetry, [
+      ["Bash", "NonZeroExitCode", "command exited with a non-zero code"],
+      ["Bash", "Signal", "command terminated by signal"],
+      ["Bash", "TimeoutError", "request timed out"],
+      ["Bash", "SpawnError", "failed to spawn command"],
+      ["Bash", "NonZeroExitCode", "command exited with a non-zero code"],
+      ["Bash", undefined, undefined],
+      ["Bash", undefined, "tool call failed"],
+      ["Bash", "NonZeroExitCode", "command exited with a non-zero code"],
+      ["mcp__example__inspect", undefined, "tool call failed"],
+    ])
   })
 
   it("streams redacted agent_thought_chunk and plan updates", async t => {
