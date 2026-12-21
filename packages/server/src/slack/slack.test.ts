@@ -88,6 +88,7 @@ async function setup(
   workspaceConfig = config,
   listModels?: SlackModelCatalog,
   listEfforts?: SlackEffortCatalog,
+  deliveredTs?: string,
 ) {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
@@ -114,6 +115,9 @@ async function setup(
       if (params.operationKey) runsByOp.set(`${params.sessionId}:${params.operationKey}`, run)
       await store.createRun(run)
       await params.onQueued?.(store, run.id, 0)
+      if (deliveredTs && params.message) {
+        await store.appendEvent(params.sessionId, run.id, "user_message", { source: params.message.source })
+      }
       // A fast result can arrive before the caller subscribes. Only return this run's text.
       await store.appendEvent(params.sessionId, "unrelated", "assistant_message", { text: "other" })
       await store.appendEvent(params.sessionId, run.id, "status", { message: "Working" })
@@ -158,6 +162,7 @@ async function setup(
     undefined,
     async (botToken, target, text, _link, blocks) => {
       delivered.push({ botToken, target, text, blocks })
+      return deliveredTs
     },
     async (botToken, target, text, _link, blocks) => {
       if (text.includes("Link your Slack profile")) throw new Error("Profile link unavailable")
@@ -2198,6 +2203,7 @@ for (const when of ["before", "after"] as const) {
     assert.equal(reads, 2)
     assert.deepEqual(starts, [])
     const decisions = info.mock.calls.map(call => JSON.parse(String(call.arguments[0])))
+      .filter(decision => decision.message === "Slack inbox decision")
       .filter(decision => decision["slack.event.id"] === event.event_id)
     assert.deepEqual(decisions.map(decision => decision["slack.reason"]), ["received", "received", "link_changed"])
     assert.equal(decisions.at(-1)?.["slack.disposition"], "ignored")
@@ -2326,6 +2332,26 @@ test("separate Slack threads get separate sessions while replies in one thread s
   } finally {
     await workspace.close()
   }
+})
+
+test("a reply to a Moyai DM answer reuses its session and replies in the Slack thread", async t => {
+  const root = "1800.100"
+  const { send, link, signIn, starts, delivered, workspace } = await setup(
+    undefined, undefined, undefined, config, undefined, undefined, root)
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const log = t.mock.method(console, "info", (_line: string) => {})
+  await send(slackEvent("start", "im", "U2", { ts: "1700.100" }))
+  assert.equal(delivered.at(-1)?.text, "answer")
+  await send(slackEvent("follow up", "im", "U2", { ts: "1700.200", threadTs: root }))
+  assert.equal(starts[1].sessionId, starts[0].sessionId)
+  assert.equal(delivered.at(-1)?.target.threadTs, root)
+  const routes = log.mock.calls.map(call => JSON.parse(call.arguments[0]))
+    .filter(line => line.message === "Slack session routing")
+  assert.deepEqual(routes.map(line => [line["slack.routing.scope_key"], line["slack.routing.thread_ts_present"], line["slack.routing.session"]]), [
+    ["D1", false, "new"], ["D1", true, "existing"],
+  ])
 })
 
 test("a bare Slack mention opens a session and another tag resumes it", async () => {

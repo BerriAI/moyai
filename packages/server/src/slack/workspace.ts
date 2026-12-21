@@ -15,7 +15,7 @@ import { parseSlackCommand, SlackSessionCommands, type SlackEffortCatalog, type 
 import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
 import { ProfileStore } from "../profiles.js"
 import { SlackSteering } from "./steering.js"
-import { slackDecision, slackPostDelivered, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
+import { slackDecision, slackPostDelivered, slackRouting, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
 import { checkMembership, replyPage, slackFiles, slackShares, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -528,7 +528,9 @@ export class SlackWorkspace {
       } else if (subtype === "message_changed" && isRecord(message)) {
         slackDecision(telemetry, "ignored", "unchanged_message")
       }
-      if (!managedBotId) await this.threads.record(settings.installation, payload.event, payload.event_id)
+      if (!managedBotId) await this.threads.record(settings.installation, payload.event, payload.event_id,
+        (channel, senderId, userId, teamId, threadTs) =>
+          this.conversationScope(settings.installation, { channel, senderId, threadTs }, userId, teamId))
     }
   }
 
@@ -989,6 +991,31 @@ export class SlackWorkspace {
     return { token: identity.token, author: identity.author }
   }
 
+  async rememberDMPost(installation: string, target: SlackTarget, sessionId: string, ts?: string, managedBotId?: string) {
+    if (!/^D[A-Z0-9]+$/.test(target.channel) || target.threadTs || !ts || !/^\d+\.\d+$/.test(ts)) return
+    const key = this.dmPostKey(installation, target, ts, managedBotId)
+    await this.store.updateGatewayGrant(key, async raw => raw ?? this.box.seal(key, { sessionId }))
+  }
+
+  private dmPostKey(installation: string, target: SlackTarget, ts: string, managedBotId?: string) {
+    return `slack:dm-post:${installation}:${target.senderId}:${managedBotId ?? "workspace"}:${target.channel}:${ts}`
+  }
+
+  async conversationScope(installation: string, target: SlackTarget, userId: string, teamId: string | null, managedBotId?: string) {
+    const { channel, threadTs, senderId } = target
+    const scope = (root?: string) => managedBotId ? managedConversation(managedBotId, channel, root) : slackConversationId(channel, root)
+    if (threadTs && /^D[A-Z0-9]+$/.test(channel) && /^\d+\.\d+$/.test(threadTs)) {
+      const explicit = await this.messages.conversationSession(installation, senderId, userId, scope(threadTs))
+      if (!explicit) {
+        const key = this.dmPostKey(installation, target, threadTs, managedBotId)
+        const post = this.box.open<{ sessionId: string }>(key, await this.store.getGatewayGrant(key))
+        const existing = post && await this.messages.conversationSession(installation, senderId, userId, scope())
+        if (existing && existing.id === post?.sessionId && existing.teamId === teamId && existing.status !== "archived") return scope()
+      }
+    }
+    return scope(threadTs)
+  }
+
   async prepareReply(installation: string, sessionId: string, managedBotId?: string) {
     const { token, author } = await this.replyIdentity(installation, managedBotId)
     return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId), undefined, author)
@@ -1011,8 +1038,10 @@ export class SlackWorkspace {
     if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
-    if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks, author)
-    else await this.deliverEphemeral(token, target, text, link, blocks, author)
+    if (target.channel.startsWith("D")) {
+      const ts = await this.deliver(token, target, text, link, blocks, author)
+      if (sessionId && ts) await this.rememberDMPost(installation, target, sessionId, ts, managedBotId)
+    } else await this.deliverEphemeral(token, target, text, link, blocks, author)
   }
 
   /**
@@ -1337,6 +1366,14 @@ export class SlackWorkspace {
       }
       : undefined
     const target: SlackTarget = { channel, threadTs, senderId: userId }
+    const conversationId = request.managedBotId
+      ? managedConversation(request.managedBotId, channel, threadTs) : slackConversationId(channel, threadTs)
+    const resolveConversation: WorkspaceContext["resolveConversation"] = direct && threadTs
+      ? ({ account }) => this.conversationScope(settings.installation, target, account.userId, account.teamId, request.managedBotId)
+      : undefined
+    const onRouting: WorkspaceContext["onRouting"] = (scope, sessionId, created) => {
+      slackRouting(event, scope, typeof message.metadata.thread_ts === "string", sessionId, created)
+    }
     const isCurrentInstallation = async () => {
       const current = await this.current()
       const reason = current?.installation !== settings.installation || (!request.managedBotId && !current.botToken)
@@ -1370,7 +1407,7 @@ export class SlackWorkspace {
           ...(threadTs && { threadTs }), ...(isChannelReply && { intent: "reply" }),
         },
         linkId: admission?.linkId, profileLinkRefresh, admitted: admission?.admitted, signal: this.abort.signal, onDecision,
-        sender: { id: userId }, message, conversation: { id: managedConversation(id, channel, threadTs) },
+        sender: { id: userId }, message, conversation: { id: conversationId }, resolveConversation, onRouting,
         followUpOnly: isChannelReply,
         route: async owner => {
           if (!await this.managed.admit(settings, app, bot.ownerId, owner.account.userId, userId)) {
@@ -1391,7 +1428,6 @@ export class SlackWorkspace {
       await complete(result, response => this.notifyRequester(installation, target, response, undefined, id))
       return
     }
-    const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const handlerId = randomUUID()
     const activity = threadTs && !request.command
       ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
@@ -1427,6 +1463,8 @@ export class SlackWorkspace {
       message,
       sender: { id: userId },
       conversation: { id: conversationId },
+      resolveConversation,
+      onRouting,
       signal: this.abort.signal,
       followUpOnly: isChannelReply,
       progress: activity && ((phase, detail) => {
