@@ -86,7 +86,7 @@ export const SessionSchema = z.object({
   blueprintId: z.string(),
   modelId: z.string(),
   // Null or absent means the model's default; set only for models that support it.
-  reasoningEffort: ReasoningEffortSchema.nullable().default(null),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   status: SessionStatusSchema.default("idle"),
   boardStage: BoardStageSchema.nullable().optional(),

@@ -9,16 +9,17 @@ export function effortLabel(effort: ReasoningEffort) {
   return effort === "xhigh" ? "Extra high" : effort[0].toUpperCase() + effort.slice(1)
 }
 
-// One lookup per model per page load; a failed lookup can retry on the next mount.
-const effortCache = new Map<string, Promise<ReasoningEffort[]>>()
+// Short-lived per-model cache: an admin can point the deployment at another
+// gateway without a reload, so levels expire instead of living for the page.
+const effortCache = new Map<string, { until: number; promise: Promise<ReasoningEffort[]> }>()
+const effortCacheTtl = 5 * 60_000
 
 function loadEfforts(modelId: string) {
-  let promise = effortCache.get(modelId)
-  if (!promise) {
-    promise = api.modelEfforts(modelId).then(result => result.efforts)
-    effortCache.set(modelId, promise)
-    promise.catch(() => effortCache.delete(modelId))
-  }
+  const cached = effortCache.get(modelId)
+  if (cached && cached.until > Date.now()) return cached.promise
+  const promise = api.modelEfforts(modelId).then(result => result.efforts)
+  effortCache.set(modelId, { until: Date.now() + effortCacheTtl, promise })
+  promise.catch(() => effortCache.delete(modelId))
   return promise
 }
 

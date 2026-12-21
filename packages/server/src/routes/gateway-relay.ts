@@ -490,9 +490,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               : await gateway.modelPolicy(modelId, access.service ? null : access.userId, access.service ? undefined : revision)
             // The owner's per-session effort pick replaces the harness's own choice,
             // but only on the session's model: script subcalls keep their defaults.
-            if (session.reasoningEffort && !script && modelId === run.modelId
-              && policy && (policy.reasoningEffort || policy.adaptiveThinking)) {
-              policy = { ...policy, reasoningEffort: session.reasoningEffort, reasoningEffortPinned: true }
+            // A pick left over from an earlier model is applied only when the
+            // current model accepts that level (the lookup shares the policy's cache).
+            if (session.reasoningEffort && !script && modelId === run.modelId && path !== "/v1/messages/count_tokens") {
+              const efforts = await gateway.supportedEfforts(modelId, access.service ? null : access.userId, access.service ? undefined : revision)
+              if (efforts?.includes(session.reasoningEffort)) {
+                policy = { ...policy, reasoningEffort: session.reasoningEffort, reasoningEffortPinned: true }
+              }
             }
             if (script) {
               await checkOwner() // Discovery can outlast the turn.

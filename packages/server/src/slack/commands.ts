@@ -32,7 +32,7 @@ export const slackCommandHelp = [
   "• `!harness` — pick a harness from a dropdown and tap Save to switch",
   "• `!harness <harness> [model-id]` — switch harnesses; the thread continues in a linked session",
   "• `!effort` — show this session’s reasoning effort, with a dropdown and a Save button when the model supports levels",
-  "• `!effort <level>` — set the reasoning effort from the next turn; `!effort default` returns to the model’s default",
+  "• `!effort <level>` — set the reasoning effort for model requests from now on; `!effort default` returns to the model’s default",
   "• `!profile` — your saved harness × model profiles, with a dropdown and a Save button to apply one",
   "• `!profile save <name>`, `!profile <name>`, `!profile delete <name>` — save, apply, or delete a profile",
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
@@ -409,7 +409,7 @@ export class SlackSessionCommands {
     }
     const current = `This session runs ${this.harnessName(catalog, session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
-      return command.modelId ? this.setModel(session.id, session.modelId, command.modelId, sender) : this.modelPicker(threadTs, sender, session, catalog, current)
+      return command.modelId ? this.setModel(session, command.modelId, sender) : this.modelPicker(threadTs, sender, session, catalog, current)
     }
     if (!command.harnessId) {
       return agentPickerReply(`${current} Available harnesses: ${this.available(catalog)}.`, threadTs,
@@ -422,7 +422,7 @@ export class SlackSessionCommands {
         ?? `I don’t know the harness \`${command.harnessId}\`. Available harnesses: ${this.available(catalog)}.`
     }
     if (target.id === session.harnessId) {
-      if (command.modelId) return this.setModel(session.id, session.modelId, command.modelId)
+      if (command.modelId) return this.setModel(session, command.modelId)
       return `${current} Pick a different harness to switch: ${this.available(catalog)}.`
     }
     return this.switchTo(request, sender.senderId, session, target, command.modelId, sender.account.revision)
@@ -539,7 +539,7 @@ export class SlackSessionCommands {
     pick: { harnessId: string } | { modelId: string } | { effort: ReasoningEffort | typeof effortDefault },
   ): Promise<string> {
     if ("effort" in pick) return this.setEffort(session, pick.effort, sender)
-    if ("modelId" in pick) return this.setModel(session.id, session.modelId, pick.modelId, sender)
+    if ("modelId" in pick) return this.setModel(session, pick.modelId, sender)
     const catalog = await this.harnessCatalog(sender.account)
     const target = this.findHarness(catalog, pick.harnessId)
     if (!target) {
@@ -563,7 +563,7 @@ export class SlackSessionCommands {
       return this.disabledRefusal(catalog, profile.harnessId)
         ?? `This profile uses the harness \`${profile.harnessId}\`, which isn’t available anymore.`
     }
-    if (target.id === session.harnessId) return this.setModel(session.id, session.modelId, profile.modelId)
+    if (target.id === session.harnessId) return this.setModel(session, profile.modelId)
     return this.switchTo(request, senderId, session, target, profile.modelId, loginRevision)
   }
 
@@ -616,7 +616,7 @@ export class SlackSessionCommands {
     if (!efforts?.length) {
       return `${this.effortStatus(session)} This model doesn’t declare effort levels, so there’s nothing to pick.`
     }
-    return effortPickerReply(this.effortStatus(session), threadTs, session.reasoningEffort, efforts)
+    return effortPickerReply(this.effortStatus(session), threadTs, session.reasoningEffort ?? null, efforts)
   }
 
   /** Sets or clears this session's reasoning effort; `default` returns to the model's own default. */
@@ -625,7 +625,7 @@ export class SlackSessionCommands {
       if (!session.reasoningEffort) return "Already using the model’s default reasoning effort."
       const updated = await this.store.updateSession(session.id, { reasoningEffort: null })
       if (!updated) return "Start a session in this thread first."
-      return "Back to the model’s default reasoning effort from the next turn."
+      return "Back to the model’s default reasoning effort for model requests from now on."
     }
     const parsed = ReasoningEffortSchema.safeParse(raw)
     const efforts = await this.modelEfforts(session, sender)
@@ -637,18 +637,20 @@ export class SlackSessionCommands {
     if (parsed.data === session.reasoningEffort) return `Already using *${effortLabel(parsed.data)}* reasoning effort.`
     const updated = await this.store.updateSession(session.id, { reasoningEffort: parsed.data })
     if (!updated) return "Start a session in this thread first."
-    return `Using *${effortLabel(parsed.data)}* reasoning effort from the next turn. Send \`!effort default\` to undo.`
+    return `Using *${effortLabel(parsed.data)}* reasoning effort for model requests from now on, including the current turn. Send \`!effort default\` to undo.`
   }
 
   /** A model the owner picks by name is also their default for new sessions, like the web picker. */
-  private async setModel(sessionId: string, currentModelId: string, modelId: string, picker?: SenderProfile) {
+  private async setModel(session: Session, modelId: string, picker?: SenderProfile) {
     if (modelId.length > modelIdMax) return "That model id is too long."
-    if (modelId === currentModelId) return `Already using \`${modelId}\`.`
+    if (modelId === session.modelId) return `Already using \`${modelId}\`.`
     // Saved before the thread changes: a retry after a failure completes both, and a repeat of a finished switch saves nothing.
     if (picker) await rememberModel(this.store, picker.account.directoryId ?? picker.account.userId, modelId)
-    const updated = await this.store.updateSession(sessionId, { modelId })
+    // A level picked for the previous model may not exist on this one.
+    const updated = await this.store.updateSession(session.id, { modelId, reasoningEffort: null })
     if (!updated) return "Start a session in this thread first."
-    return `Switching to \`${modelId}\` from the next turn. If the model id is wrong, the turn will fail — send \`!model\` to check.`
+    const resetNote = session.reasoningEffort ? " Reasoning effort is back to the model’s default." : ""
+    return `Switching to \`${modelId}\` from the next turn.${resetNote} If the model id is wrong, the turn will fail — send \`!model\` to check.`
   }
 }
 

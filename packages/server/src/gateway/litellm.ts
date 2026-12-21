@@ -169,7 +169,9 @@ function userConnectionState(rec: Record<string, unknown>, id: string, connected
 const nativeServerIds = ["a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c", "5ff0a778-1048-57e6-94bc-2ae2e0f2979d"]
 
 function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
-  if (!model || model.chat === false || (!model.maxOutputTokens && !model.reasoningEffort)) return
+  // Adaptive-only models carry no default effort or output cap, but their
+  // policy must survive so a pinned session effort has a vehicle to requests.
+  if (!model || model.chat === false || (!model.maxOutputTokens && !model.reasoningEffort && !model.adaptiveThinking)) return
   const { chat: _, supportedEfforts: _efforts, ...policy } = model
   return policy
 }

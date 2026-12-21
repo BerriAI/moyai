@@ -1992,12 +1992,12 @@ export class SessionOrchestrator {
     await repositories.revalidate?.()
     let gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
     // Key-based deployments relay model calls in the runner, so the session's
-    // effort pick rides along in the policy it applies there.
-    if (session.reasoningEffort && gatewayModelMetadata?.policy
-      && (gatewayModelMetadata.policy.reasoningEffort || gatewayModelMetadata.policy.adaptiveThinking)) {
+    // effort pick rides along in the policy it applies there — but only when
+    // the current model accepts that level (a pick can outlive a model switch).
+    if (session.reasoningEffort && (await this.gateway.supportedEfforts(run.modelId))?.includes(session.reasoningEffort)) {
       gatewayModelMetadata = {
-        ...gatewayModelMetadata,
-        policy: { ...gatewayModelMetadata.policy, reasoningEffort: session.reasoningEffort, reasoningEffortPinned: true },
+        nonChat: gatewayModelMetadata?.nonChat ?? [],
+        policy: { ...gatewayModelMetadata?.policy, reasoningEffort: session.reasoningEffort, reasoningEffortPinned: true },
       }
     }
     const harness = this.getHarness(run.harnessId)

@@ -201,7 +201,7 @@ export function effortLabel(effort: ReasoningEffort | typeof effortDefault) {
   return effort === "xhigh" ? "Extra high" : effort[0].toUpperCase() + effort.slice(1)
 }
 
-/** The effort control: the levels this session's model accepts; Save applies from the next turn. */
+/** The effort control: the levels this session's model accepts; Save applies to model requests from then on. */
 export function effortPickerReply(
   text: string,
   threadTs: string,
@@ -210,7 +210,7 @@ export function effortPickerReply(
 ): WorkspaceReply {
   const choices = [option(effortDefault, "Model default"), ...efforts.map(effort => option(effort, effortLabel(effort)))]
   const active = current && efforts.includes(current) ? option(current, effortLabel(current)) : option(effortDefault, "Model default")
-  const hint = "Pick a reasoning effort, then tap Save to apply it from the next turn."
+  const hint = "Pick a reasoning effort, then tap Save to apply it to model requests from then on."
   return { text, blocks: [
     { type: "section", text: { type: "mrkdwn", text } },
     ...picker(pickEffortBlock, threadTs, active, hint, { options: choices }),
