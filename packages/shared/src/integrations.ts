@@ -12,6 +12,7 @@ export const GatewayMcpServerSchema = z.object({
   description: z.string().optional(),
   /** The gateway's auth scheme for this server, e.g. "oauth2", when it reports one. */
   authType: z.string().optional(),
+  byok: z.boolean().optional(),
   /** This account's authorization state, for servers whose authType needs a per-user sign-in. */
   authStatus: z.enum(["connected", "needs_auth", "expired"]).optional(),
   logoUrl: z.string().optional(),
@@ -82,7 +83,7 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
-// Existing organization-wide shares are chat-only. Public editing is opt-in.
+// Team and organization shares are chat-only. Public also lets members edit general settings.
 export const BotVisibility = z.enum(["private", "team", "organization", "public"])
 export type BotChatAccessChange = { addEmail: string } | { removeUserId: string }
 
@@ -118,8 +119,10 @@ export const BotSchema = z.object({
   ownerId: z.string(),
   visibility: BotVisibility.optional(),
   chatGuests: z.array(z.object({ userId: z.string(), email: z.string() })).optional(),
-  // Owner-authorized runs keep the last text the owner saved when another member edits the bot.
-  ownerSettings: z.object({ name: z.string(), description: z.string(), systemPrompt: z.string() }).nullish(),
+  // What members of a public bot saved. The bot's own name, description and
+  // instructions change only when its owner saves, so a run that holds the
+  // owner's credentials never reads another member's text.
+  workspaceEdit: z.object({ name: z.string(), description: z.string(), systemPrompt: z.string() }).nullish(),
   mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
@@ -134,6 +137,22 @@ export type Bot = z.infer<typeof BotSchema>
 
 export function canEditBot(bot: Bot, userId: string) {
   return bot.ownerId === userId || (bot.enabled && bot.visibility === "public")
+}
+
+/** The bot as everyone except its owner sees and runs it. */
+export function sharedBot(bot: Bot): Bot {
+  return bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
+}
+
+export function botAvatarPreset(icon: Bot["avatarIcon"]): BotAvatarPreset {
+  switch (icon) {
+    case "code": return "fox"
+    case "shield": return "owl"
+    case "terminal": return "frog"
+    case "sparkles": return "rabbit"
+    case "workflow": return "penguin"
+    default: return icon
+  }
 }
 
 export const AutomationRunStatusSchema = z.enum([

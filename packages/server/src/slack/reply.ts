@@ -1,10 +1,10 @@
-import { ATTACHMENT_PROMPT, type Run, type Session, type SessionEvent } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, hasVisibleText, type Run, type Session, type SessionEvent } from "@moyai/shared"
 import { WebAPIPlatformError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 import { workspaceOutput } from "../workspace/output.js"
 import { DeliveryError, deliverOnce } from "./delivery.js"
-import { canSyncTo, postWebMessage } from "./sync.js"
+import { canSyncTo, postWebMessage, slackConversationId } from "./sync.js"
 import { checkMembership } from "./thread.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
 
@@ -71,7 +71,7 @@ async function postRefusal(
     if (!current || current.status === "archived" || current.botId !== session.botId) return "session_changed"
     const grant = await workspace.managed.authorize(current, source)
     if (!grant || grant.installation !== installation) return "conversation_unlinked"
-    await checkMembership(grant.client, target.channel, target.senderId)
+    if (source.delivery !== "dm") await checkMembership(grant.client, target.channel, target.senderId)
     return
   }
   const thread = await workspace.threadFor(session)
@@ -113,7 +113,7 @@ function repliesToDirections(events: SessionEvent[], direction = 0) {
   for (const event of events) {
     if (event.kind === "user_message" && event.payload.steered) direction = event.seq
     // The runner omits empty segments, so whitespace alone cannot start a reply.
-    if (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()) started ??= event.seq
+    if (event.kind === "assistant_delta" && typeof event.payload.text === "string" && hasVisibleText(event.payload.text)) started ??= event.seq
     if (event.kind !== "assistant_segment") continue
     if (direction) {
       const answered = (started ?? event.seq) > direction
@@ -138,13 +138,13 @@ export async function replyInPlace(
   // Send the opening live. Only completion distinguishes the answer (which can
   // be a question) from another progress update. Approvals travel separately.
   const messages = workspaceOutput(events, watch.through !== undefined)
-    .filter(message => typeof message.text === "string" && message.text.trim())
+    .filter(message => typeof message.text === "string" && hasVisibleText(message.text))
   const replies = repliesToDirections(events, watch.pendingDirection)
   // Claude can look up tools before acknowledging the request. Once work
   // starts, keep progress private even if the agent hasn't spoken yet.
   const first = events.find(event => (event.kind === "tool_call" && event.payload.name !== "ToolSearch")
     || event.kind === "assistant_segment"
-    || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && event.payload.text.trim()))
+    || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && hasVisibleText(event.payload.text)))
   const opening = watch.through === undefined && watch.legacyOffset === undefined && first?.kind !== "tool_call"
     ? messages[0] : undefined
   for (const message of messages) {
@@ -209,7 +209,7 @@ export async function shareWebMessages(
     try {
       const bot = await workspace.botClient(installation)
       const workspaceId = (await workspace.current())?.workspaceId
-      if (!workspaceId || !await workspace.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)
+      if (!workspaceId || !await workspace.messages.ownsConversation(installation, senderId, slackConversationId(channel, threadTs), session)
         || (!channel.startsWith("D") && !await canSyncTo(bot, workspaceId, senderId, channel))) {
         return "Your web message stayed in Moyai. You and Moyai no longer share this session’s Slack thread."
       }

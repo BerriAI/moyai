@@ -1,23 +1,14 @@
 import React from "react"
-import { ChevronDown, ChevronRight, File, Folder, FolderGit2, Link2, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
+import { ChevronDown, ChevronRight, File, Folder, Link2, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
 import { canUseSessionGit, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry, type SessionWorkspaceFile } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
+import { EditPreview } from "./SessionActivity"
+import type { SessionTimeline } from "./sessionTimeline"
 import { decodeBase64Text, formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
 import "./workspace.css"
-
-export function WorkspaceButton({ session, open, onToggle }: { session: Session; open: boolean; onToggle: () => void }) {
-  if (!session.sandboxId) return null
-  const ready = canUseSessionGit(session.status)
-  return (
-    <Button size="sm" variant={open ? "secondary" : "outline"} aria-expanded={open} disabled={!ready && !open}
-      title={ready || open ? "Browse the workspace files and diff" : "The workspace is not ready"} onClick={onToggle}>
-      <FolderGit2 /> Workspace
-    </Button>
-  )
-}
 
 const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label: string }> = {
   added: { letter: "A", label: "Added" },
@@ -27,9 +18,9 @@ const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label:
   untracked: { letter: "U", label: "Untracked" },
 }
 
-export function WorkspacePanel({ session, completedTurn, expanded, onExpand, onClose }: {
+export function WorkspacePanel({ session, timeline, expanded, onExpand, onClose }: {
   session: Session
-  completedTurn?: string
+  timeline: SessionTimeline
   expanded: boolean
   onExpand: (expanded: boolean) => void
   onClose: () => void
@@ -40,23 +31,46 @@ export function WorkspacePanel({ session, completedTurn, expanded, onExpand, onC
   return (
     <aside className="workspace-panel" aria-label="Workspace">
       <div className="workspace-toolbar">
-        <div className="workspace-tabs" role="tablist" aria-label="Workspace view">
+        {ready ? <div className="workspace-tabs" role="tablist" aria-label="Workspace view">
           <button type="button" role="tab" aria-selected={tab === "changes"} onClick={() => setTab("changes")}>Diff</button>
           <button type="button" role="tab" aria-selected={tab === "files"} onClick={() => setTab("files")}>Files</button>
-        </div>
+        </div> : <strong className="workspace-repo">Latest edits by file</strong>}
         <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand workspace"} className="workspace-expand"
           aria-label={expanded ? "Show chat" : "Expand workspace"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
         <Button size="icon" variant="ghost" aria-label="Close workspace" title="Close workspace" onClick={onClose}><X /></Button>
       </div>
-      {tab === "changes"
-        ? <WorkspaceChanges session={session} ready={ready} running={running} completedTurn={completedTurn} />
-        : <WorkspaceFiles session={session} ready={ready} completedTurn={completedTurn} />}
+      {!ready ? <RecordedChanges timeline={timeline} /> : tab === "changes"
+        ? <WorkspaceChanges session={session} running={running} completedTurn={timeline.completedTurn} />
+        : <WorkspaceFiles session={session} completedTurn={timeline.completedTurn} />}
     </aside>
   )
 }
 
-function WorkspaceChanges({ session, ready, running, completedTurn }: {
-  session: Session; ready: boolean; running: boolean; completedTurn?: string
+function RecordedChanges({ timeline }: { timeline: SessionTimeline }) {
+  // A paused sandbox has no live Git diff. Older tool cards can be evicted before their paths.
+  const edits = new Map<string, React.ComponentProps<typeof EditPreview>>()
+  for (const item of timeline.items) {
+    if (item.kind !== "activity") continue
+    for (const tool of item.tools) {
+      if (tool.state !== "done") continue
+      for (const edit of tool.details?.edits ?? []) edits.set(edit.path, edit)
+    }
+  }
+  return <div className="workspace-body">
+    <ul className="workspace-changes" aria-label="Changed files">
+      {timeline.files.map(path => {
+        const edit = edits.get(path)
+        return <li key={path} className="min-w-0 wrap-anywhere">
+          {edit ? <EditPreview {...edit} /> : <code className="workspace-change-file">{path}</code>}
+        </li>
+      })}
+    </ul>
+    {timeline.filesTruncated && <p className="workspace-note">Additional changed files were omitted.</p>}
+  </div>
+}
+
+function WorkspaceChanges({ session, running, completedTurn }: {
+  session: Session; running: boolean; completedTurn?: string
 }) {
   const { id } = session
   const [repositories, setRepositories] = React.useState<SessionGitRepository[] | "failed">()
@@ -71,7 +85,6 @@ function WorkspaceChanges({ session, ready, running, completedTurn }: {
   const changes = loaded && loaded.path === repo?.path ? loaded : undefined
 
   React.useEffect(() => {
-    if (!ready) return
     const controller = new AbortController()
     void api.sessionGit(id, controller.signal)
       .then(result => { if (!controller.signal.aborted) setRepositories(result.repositories) })
@@ -79,10 +92,10 @@ function WorkspaceChanges({ session, ready, running, completedTurn }: {
       .catch(() => { if (!controller.signal.aborted) setRepositories(current => Array.isArray(current) ? current : "failed") })
     return () => controller.abort()
     // The checkout list also resolves pull-request state on GitHub, so the 15s poll leaves it alone.
-  }, [id, ready, completedTurn, repositories === "failed" ? refreshedAt : 0])
+  }, [id, completedTurn, repositories === "failed" ? refreshedAt : 0])
 
   React.useEffect(() => {
-    if (!ready || !repo) return
+    if (!repo) return
     const controller = new AbortController()
     setLoading(true)
     const target = repo.path
@@ -95,16 +108,15 @@ function WorkspaceChanges({ session, ready, running, completedTurn }: {
       .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)) })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [id, ready, repo?.path, completedTurn, refreshedAt])
+  }, [id, repo?.path, completedTurn, refreshedAt])
 
   // A running agent keeps editing; refresh the list at a gentle cadence while watching it.
   React.useEffect(() => {
-    if (!running || !ready) return
+    if (!running) return
     const timer = window.setInterval(() => setRefreshedAt(Date.now()), 15000)
     return () => window.clearInterval(timer)
-  }, [running, ready])
+  }, [running])
 
-  if (!ready) return <p className="workspace-note">The workspace is not available right now.</p>
   if (repositories === "failed") return (
     <div className="workspace-body">
       <p className="workspace-error" role="alert">The workspace checkouts could not be loaded.</p>
@@ -201,7 +213,7 @@ function DiffView({ diff }: { diff: FileDiff }) {
   )
 }
 
-function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; ready: boolean; completedTurn?: string }) {
+function WorkspaceFiles({ session, completedTurn }: { session: Session; completedTurn?: string }) {
   const { id } = session
   const [dir, setDir] = React.useState(".")
   // Results carry the path they were read for, so a stale response never renders under another location.
@@ -215,7 +227,7 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
   const content = loaded && loaded.file === file ? loaded.content : undefined
 
   React.useEffect(() => {
-    if (!ready || file) return
+    if (file) return
     const controller = new AbortController()
     const target = dir
     void api.workspaceFiles(id, target, controller.signal)
@@ -231,10 +243,10 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
         setError(errorMessage(err))
       })
     return () => controller.abort()
-  }, [id, ready, dir, file, completedTurn, reload])
+  }, [id, dir, file, completedTurn, reload])
 
   React.useEffect(() => {
-    if (!ready || !file) return
+    if (!file) return
     const controller = new AbortController()
     const target = file
     void api.workspaceFile(id, target, controller.signal)
@@ -249,9 +261,8 @@ function WorkspaceFiles({ session, ready, completedTurn }: { session: Session; r
         setError(errorMessage(err))
       })
     return () => controller.abort()
-  }, [id, ready, file, completedTurn, reload])
+  }, [id, file, completedTurn, reload])
 
-  if (!ready) return <p className="workspace-note">The workspace is not available right now.</p>
   const segments = dir === "." ? [] : dir.split("/")
   const navigate = (nextDir: string) => {
     setFile(undefined)

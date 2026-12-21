@@ -19,7 +19,7 @@ export function BotSharing({ bot, canShareWithTeam, busy, update }: {
 
   function select(next: Visibility) {
     if (next === visibility) setPending(undefined)
-    else if (next === "public" || guests.length) setPending(next)
+    else if (next === "public" || guests.length || bot.workspaceEdit) setPending(next)
     else {
       setPending(undefined)
       void update({ visibility: next })
@@ -43,7 +43,8 @@ export function BotSharing({ bot, canShareWithTeam, busy, update }: {
     </Field>
     {pending ? <>
       <p role="status">{publishing && "Everyone in this workspace will be able to see and edit this bot’s instructions, name, description and avatar. You choose when to use their edits for your own runs. "}
-        {guests.length > 0 && "Changing visibility clears individual chat grants. You can grant access again when the bot is private."}</p>
+        {guests.length > 0 && "Changing visibility clears individual chat grants. You can grant access again when the bot is private."}
+        {bot.workspaceEdit && "Changing visibility discards the workspace version. Everyone gets your version."}</p>
       <div className="management-actions">
         <Button disabled={busy} onClick={async () => {
           if (await update({ visibility: pending })) setPending(undefined)

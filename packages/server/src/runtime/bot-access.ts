@@ -1,19 +1,18 @@
-import { canEditBot, type Bot, type BotChatAccessChange } from "@moyai/shared"
+import { sharedBot, type Bot, type BotChatAccessChange } from "@moyai/shared"
 import { findDirectoryUser } from "../auth/accounts.js"
 import type { DirectoryUser, Store } from "../db/store.js"
 
-export function forOwnerRun(bot: Bot): Bot {
-  return bot.ownerSettings ? { ...bot, ...bot.ownerSettings } : bot
-}
+const text = ({ name, description, systemPrompt }: Bot) => ({ name, description, systemPrompt })
 
-// A workspace editor can publish new instructions to shared chats. Only an
-// owner save can introduce text into a run that holds the owner's credentials.
-export function ownerSettingsAfterEdit(bot: Bot, patch: Partial<Bot>, userId: string) {
-  const trusted = bot.ownerSettings ?? bot
-  const { name, description, systemPrompt } = userId === bot.ownerId ? { ...trusted, ...patch } : trusted
-  const next = { ...bot, ...patch }
-  if (name === next.name && description === next.description && systemPrompt === next.systemPrompt) return null
-  return { name, description, systemPrompt }
+// A member's save changes only what shared chats read. The bot's own text is
+// what the owner's chats, tasks, Slack replies and automations run, so only an
+// owner save writes it. A bot that is not public has the owner's text alone.
+export function applyEdit(bot: Bot, patch: Partial<Bot>, owner: boolean): Bot {
+  const { avatarIcon = bot.avatarIcon, avatarColor = bot.avatarColor } = patch
+  const next = owner ? { ...bot, ...patch } : { ...bot, avatarIcon, avatarColor }
+  const shared = text({ ...sharedBot(bot), ...patch })
+  const same = JSON.stringify(shared) === JSON.stringify(text(next))
+  return { ...next, workspaceEdit: next.visibility !== "public" || same ? null : shared }
 }
 
 function verifiedEmail(account: DirectoryUser) {
@@ -36,9 +35,9 @@ export async function changeChatAccess(store: Store, bot: Bot, change: BotChatAc
 
 export async function canUseBot(store: Store, bot: Bot, userId: string, teamId: string | null,
   viewer = () => findDirectoryUser(store, userId)) {
-  if (canEditBot(bot, userId)) return true
+  if (bot.ownerId === userId) return true
   if (!bot.enabled) return false
-  if (bot.visibility === "organization") return true
+  if (bot.visibility === "organization" || bot.visibility === "public") return true
   if (bot.visibility === "private" && bot.chatGuests?.length) {
     // The directory ID follows team-scoped SSO sign-ins. A reused email alone cannot inherit access.
     const account = await viewer()

@@ -1,35 +1,39 @@
-import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@moyai/shared"
-import type { HarnessEntry, Session } from "@moyai/shared"
+import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, profileLimit, profileNamePattern, SLACK_COMMAND_KEYWORDS, stripFeedbackQuotes } from "@moyai/shared"
+import type { HarnessEntry, Session, SessionProfile } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { rememberModel } from "../session-defaults.js"
+import { enabledHarnesses, readHarnessPolicy, type HarnessPolicyConfig, type HarnessSubject } from "../harness-policy.js"
 import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import type { ProfileStore } from "../profiles.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SenderProfile, WorkspaceMessages, WorkspaceReply, WorkspaceSessions } from "../workspace/messages.js"
 import type { Admission, SlackCommand, SlackRequest } from "./inbox.js"
 import {
-  agentOptions, agentPickerReply, modelOptions, modelPickerReply, profileLine, profileListReply, profileNamePattern,
-  profileOptions, type SessionProfile, type SlackClick, type SlackProfiles,
+  agentOptions, agentPickerReply, modelOptions, modelPickerReply, profileLine, profileListReply,
+  profileOptions, type SlackClick,
 } from "./profiles.js"
 import type { SlackThreadEvents } from "./thread.js"
+import type { GoalSummary } from "../runtime/goals.js"
 
 export type SlackWorkspaceSessions = WorkspaceSessions
-  & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses">>
+  & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals">>
 export type SlackModelCatalog = LiteLLMGateway["listModels"]
 
 export const slackCommandHelp = [
   "Commands for this thread (send them bare, like `!model`, or tagged, like `@Moyai !model`):",
-  "• `!model` — show this session’s agent and model, with a dropdown and a Save button to pick another model",
+  "• `!model` — show this session’s harness and model, with a dropdown and a Save button to pick another model",
   "• `!model <model-id>` — use another model from the next turn and for your new sessions",
-  "• `!agent` — pick an agent from a dropdown and tap Save to switch (alias `!harness`)",
-  "• `!agent <agent> [model-id]` — switch the coding agent; the thread continues in a linked session",
-  "• `!profile` — your saved agent × model profiles, with a dropdown and a Save button to apply one",
+  "• `!harness` — pick a harness from a dropdown and tap Save to switch",
+  "• `!harness <harness> [model-id]` — switch harnesses; the thread continues in a linked session",
+  "• `!profile` — your saved harness × model profiles, with a dropdown and a Save button to apply one",
   "• `!profile save <name>`, `!profile <name>`, `!profile delete <name>` — save, apply, or delete a profile",
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
+  "• `!goal <objective>` — work an objective persistently until it is met; `!goal` or `!goal status`, `!goal pause`, `!goal resume`, `!goal cancel` to inspect or control it",
   "• `!flag <what you expected>` — flag this session for admin review",
   "• `!help` — show this list",
-  "Send `@Moyai sleep` to pause replies in this thread. Mention me again to resume.",
-  "No session yet? Mention me with `!model`, `!agent` or `!profile` to start one with that setup.",
+  "Send `@Moyai sleep` to pause replies in this thread. I confirm with a 💤 reaction. Mention me again to resume.",
+  "No session yet? Mention me with `!model`, `!harness` or `!profile` to start one with that setup.",
 ].join("\n")
 
 type OpeningCommand = SlackCommand & { action: "model" | "agent" | "profile" }
@@ -75,6 +79,14 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
     // Free text: keep the raw remainder (an empty one gets a usage reply).
     if (!prefixed) return
     return { action: "feedback", expectations: stripFeedbackQuotes(commandText.slice(keyword.length)) }
+  }
+  if (action === "goal") {
+    if (!prefixed) return
+    if (!rest.length) return { action: "goal", op: "status" }
+    const op = rest.length === 1 ? rest[0].toLowerCase() : undefined
+    if (op === "status" || op === "pause" || op === "resume" || op === "cancel") return { action: "goal", op }
+    // `!goal <objective>` is a prompt for the agent, which creates the goal itself.
+    return
   }
   if (!prefixed) return
   // Slack may wrap a pasted identifier in code formatting.
@@ -180,7 +192,8 @@ export class SlackSessionCommands {
     private readonly sessions: SlackWorkspaceSessions,
     private readonly sessionLink: (sessionId: string) => string | undefined,
     private readonly listModels?: SlackModelCatalog,
-    private readonly profiles?: SlackProfiles,
+    private readonly profiles?: ProfileStore,
+    private readonly config?: HarnessPolicyConfig,
   ) {}
 
   private allHarnesses() {
@@ -188,9 +201,10 @@ export class SlackSessionCommands {
   }
 
   /** Pickers and switches offer only harnesses an admin has not disabled; names still resolve for all. */
-  private async harnessCatalog(): Promise<HarnessCatalog> {
+  private async harnessCatalog(subject: HarnessSubject): Promise<HarnessCatalog> {
     const all = this.allHarnesses()
-    return { all, enabled: await this.sessions.listEnabledHarnesses?.() ?? all }
+    const { disabled } = await readHarnessPolicy(this.store, subject, this.config)
+    return { all, enabled: await this.sessions.listEnabledHarnesses?.(disabled) ?? enabledHarnesses(all, disabled) }
   }
 
   private harnessName(catalog: HarnessCatalog, id: string) {
@@ -209,7 +223,7 @@ export class SlackSessionCommands {
   private disabledRefusal(catalog: HarnessCatalog, wanted: string) {
     const disabled = matchHarness(catalog.all, wanted)
     if (!disabled || catalog.enabled.some(harness => harness.id === disabled.id)) return
-    return `The ${disabled.name} agent is disabled by an administrator. Available agents: ${this.available(catalog)}.`
+    return `The ${disabled.name} harness is disabled by an administrator. Available harnesses: ${this.available(catalog)}.`
   }
 
   isChatCommand(text: string) {
@@ -233,12 +247,12 @@ export class SlackSessionCommands {
     if (!request.command && !chat) return
     const opening = request.isMention && opensSession(request.command) ? request.command : undefined
     let selection: ReturnType<SlackSessionCommands["openingSelection"]> | undefined
-    const select = opening ? () => selection ??= this.openingSelection(request, sender, opening) : undefined
+    const select = opening ? () => selection ??= this.openingSelection(sender, opening) : undefined
     return {
       validateOpening: select,
       configure: (session?: Session) => this.run(request, sender, session, chat, isCurrent),
       openingSettings: chat && request.isMention ? async (defaultModel: string) => {
-        const command = await this.resolveChatSwitch(await this.harnessCatalog(), chat, sender, defaultModel)
+        const command = await this.resolveChatSwitch(await this.harnessCatalog(sender.account), chat, sender, defaultModel)
         if (!command || typeof command === "string") return command
         return command.action === "agent"
           ? { harnessId: command.harnessId, modelId: command.modelId ?? defaultModel }
@@ -250,32 +264,32 @@ export class SlackSessionCommands {
 
   /** Resolves the settings a mentioned command asks for, before this thread's session exists. */
   private async openingSelection(
-    request: SlackRequest, sender: SenderProfile, command: OpeningCommand,
+    sender: SenderProfile, command: OpeningCommand,
   ): Promise<Partial<Pick<Session, "harnessId" | "modelId">> | string> {
     if (command.action === "model") {
       if (!command.modelId) return {}
       if (command.modelId.length > modelIdMax) return "That model id is too long."
       return { modelId: command.modelId }
     }
-    const catalog = await this.harnessCatalog()
+    const catalog = await this.harnessCatalog(sender.account)
     if (command.action === "agent") {
       if (!command.harnessId) return {}
       const target = this.findHarness(catalog, command.harnessId)
       if (!target) {
         return this.disabledRefusal(catalog, command.harnessId)
-          ?? `I don’t know the agent \`${command.harnessId}\`. Available agents: ${this.available(catalog)}.`
+          ?? `I don’t know the harness \`${command.harnessId}\`. Available harnesses: ${this.available(catalog)}.`
       }
       if (command.modelId && command.modelId.length > modelIdMax) return "That model id is too long."
       return { harnessId: target.id, ...(command.modelId ? { modelId: command.modelId } : {}) }
     }
     if (command.op !== "apply") return {}
     if (!this.profiles) return "Profiles aren’t available here."
-    const profile = await this.profiles.get(request.installation, sender.account.userId, command.name)
+    const profile = await this.profiles.get(sender.account.userId, command.name)
     if (!profile) return `No profile named \`${command.name}\`. Send \`!profile\` to see yours.`
     const target = this.findHarness(catalog, profile.harnessId)
     if (!target) {
       return this.disabledRefusal(catalog, profile.harnessId)
-        ?? `This profile uses the agent \`${profile.harnessId}\`, which isn’t available anymore.`
+        ?? `This profile uses the harness \`${profile.harnessId}\`, which isn’t available anymore.`
     }
     return { harnessId: target.id, modelId: profile.modelId }
   }
@@ -284,7 +298,7 @@ export class SlackSessionCommands {
   private async openThread(
     request: SlackRequest, sender: SenderProfile, session: Session, command: OpeningCommand,
   ): Promise<string | WorkspaceReply> {
-    const catalog = await this.harnessCatalog()
+    const catalog = await this.harnessCatalog(sender.account)
     const link = withLink(this.sessionLink(session.id))
     const started = `Started a session running ${this.harnessName(catalog, session.harnessId)} with model ` +
       `\`${session.modelId}\`${link}.`
@@ -304,7 +318,7 @@ export class SlackSessionCommands {
     }
     if (command.action === "agent") {
       if (command.harnessId) return task
-      return ready(agentPickerReply(`${task} Available agents: ${this.available(catalog)}.`, threadTs, current,
+      return ready(agentPickerReply(`${task} Available harnesses: ${this.available(catalog)}.`, threadTs, current,
         catalog.enabled.map(({ id, name }) => ({ id, name })), id => this.harnessName(catalog, id)))
     }
     if (command.op === "apply") return task
@@ -319,7 +333,7 @@ export class SlackSessionCommands {
       if (refusal) return refusal
     }
     if (!harness && (chat.kind === "agent" || chat.kind === "harness")) {
-      return `I don’t know the agent \`${chat.target}\`. Available agents: ${this.available(catalog)}.`
+      return `I don’t know the harness \`${chat.target}\`. Available harnesses: ${this.available(catalog)}.`
     }
     if (!harness && chat.model !== undefined) return
     const wanted = harness ? chat.model : chat.target
@@ -354,6 +368,9 @@ export class SlackSessionCommands {
       return session ? this.recordFeedback(session, command.expectations, request)
         : "Start a session in this thread first."
     }
+    if (command?.action === "goal") {
+      return session ? this.goalCommand(session, command.op) : "Start a session in this thread first."
+    }
     if (command && command.action !== "model" && command.action !== "agent" && command.action !== "profile") {
       return slackCommandHelp
     }
@@ -365,7 +382,7 @@ export class SlackSessionCommands {
         ? "Start a session in this thread first, or mention me with the command (like `@Moyai !model`) to start one."
         : "Start a session in this thread first."
     }
-    const catalog = await this.harnessCatalog()
+    const catalog = await this.harnessCatalog(sender.account)
     if (chat) {
       const resolved = await this.resolveChatSwitch(catalog, chat, sender, session.modelId)
       if (await isCurrent?.() === false ||
@@ -380,18 +397,18 @@ export class SlackSessionCommands {
       return command.modelId ? this.setModel(session.id, session.modelId, command.modelId, sender) : this.modelPicker(threadTs, sender, session, catalog, current)
     }
     if (!command.harnessId) {
-      return agentPickerReply(`${current} Available agents: ${this.available(catalog)}.`, threadTs,
+      return agentPickerReply(`${current} Available harnesses: ${this.available(catalog)}.`, threadTs,
         { harnessId: session.harnessId, modelId: session.modelId },
         catalog.enabled.map(({ id, name }) => ({ id, name })), id => this.harnessName(catalog, id))
     }
     const target = this.findHarness(catalog, command.harnessId)
     if (!target) {
       return this.disabledRefusal(catalog, command.harnessId)
-        ?? `I don’t know the agent \`${command.harnessId}\`. Available agents: ${this.available(catalog)}.`
+        ?? `I don’t know the harness \`${command.harnessId}\`. Available harnesses: ${this.available(catalog)}.`
     }
     if (target.id === session.harnessId) {
       if (command.modelId) return this.setModel(session.id, session.modelId, command.modelId)
-      return `${current} Pick a different agent to switch: ${this.available(catalog)}.`
+      return `${current} Pick a different harness to switch: ${this.available(catalog)}.`
     }
     return this.switchTo(request, sender.senderId, session, target, command.modelId, sender.account.revision)
   }
@@ -401,7 +418,7 @@ export class SlackSessionCommands {
     senderId: string, session: Session, target: HarnessEntry, modelId: string | undefined, loginRevision?: string,
   ): Promise<string> {
     const { installation, channel, threadTs } = request
-    if (!this.sessions.switchHarness || !threadTs) return "Switching agents isn’t available here."
+    if (!this.sessions.switchHarness || !threadTs) return "Switching harnesses isn’t available here."
     let linked
     try {
       linked = await this.sessions.switchHarness({
@@ -421,6 +438,24 @@ export class SlackSessionCommands {
     if (rebound) await this.threads.watch(installation, channel, threadTs, linked.id, senderId)
     const suffix = rebound ? " This thread now continues there." : ` Follow it in Moyai; this thread stays on the previous session.`
     return `Switched to ${target.name} with model \`${linked.modelId}\` in a linked session${withLink(this.sessionLink(linked.id))}.${suffix}`
+  }
+
+  /** Owner controls for this session's persistent goal; the agent creates goals via goal_create. */
+  private async goalCommand(session: Session, op: "status" | "pause" | "resume" | "cancel"): Promise<string> {
+    const goals = this.sessions.goals
+    if (!goals) return "Goals aren’t available here."
+    const missing = "No goal in this session. Ask for one with `!goal <objective>`."
+    if (op === "status") {
+      const goal = await goals.status(session.id)
+      return goal ? formatGoal(goal) : missing
+    }
+    const result = op === "pause" ? await goals.pause(session)
+      : op === "resume" ? await goals.resume(session) : await goals.cancel(session)
+    if (result === null) return missing
+    if (typeof result === "string") return result
+    return op === "pause" ? "Goal paused; no checks run until `!goal resume`."
+      : op === "resume" ? "Goal resumed; it checks again now."
+        : "Goal cancelled."
   }
 
   /** Files a !flag report for this thread's session. Any linked sender in the thread may report. */
@@ -461,11 +496,11 @@ export class SlackSessionCommands {
     }
   }
 
-  async suggestions(installation: string, sender: SenderProfile, kind: SlackClick["kind"], query: string) {
-    if (kind === "agent") return agentOptions((await this.harnessCatalog()).enabled, query)
+  async suggestions(sender: SenderProfile, kind: SlackClick["kind"], query: string) {
+    if (kind === "agent") return agentOptions((await this.harnessCatalog(sender.account)).enabled, query)
     if (kind === "profile") {
-      const profiles = await this.profiles?.all(installation, sender.account.userId)
-      const catalog = await this.harnessCatalog()
+      const profiles = await this.profiles?.all(sender.account.userId)
+      const catalog = await this.harnessCatalog(sender.account)
       return profileOptions(profiles ?? {}, query, id => this.harnessName(catalog, id))
     }
     return modelOptions(await this.pickerModels(sender), query)
@@ -477,7 +512,7 @@ export class SlackSessionCommands {
     const models = await this.pickerModels(sender)
     if (!models.size) return fallback
     return modelPickerReply(fallback, threadTs,
-      { harnessId: session.harnessId, modelId: session.modelId }, [...models.keys()], id => this.harnessName(catalog, id))
+      { harnessId: session.harnessId, modelId: session.modelId }, models, id => this.harnessName(catalog, id))
   }
 
   /** Applies an agent button or model dropdown pick for the thread owner. */
@@ -486,14 +521,14 @@ export class SlackSessionCommands {
     sender: SenderProfile, session: Session, pick: { harnessId: string } | { modelId: string },
   ): Promise<string> {
     if ("modelId" in pick) return this.setModel(session.id, session.modelId, pick.modelId, sender)
-    const catalog = await this.harnessCatalog()
+    const catalog = await this.harnessCatalog(sender.account)
     const target = this.findHarness(catalog, pick.harnessId)
     if (!target) {
       return this.disabledRefusal(catalog, pick.harnessId)
-        ?? `I don’t know the agent \`${pick.harnessId}\`. Available agents: ${this.available(catalog)}.`
+        ?? `I don’t know the harness \`${pick.harnessId}\`. Available harnesses: ${this.available(catalog)}.`
     }
     if (target.id === session.harnessId) {
-      return `Already running ${target.name} with model \`${session.modelId}\`. Tap a different agent or pick a model.`
+      return `Already running ${target.name} with model \`${session.modelId}\`. Tap a different harness or pick a model.`
     }
     return this.switchTo(request, sender.senderId, session, target, undefined, sender.account.revision)
   }
@@ -503,11 +538,11 @@ export class SlackSessionCommands {
     request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
     senderId: string, session: Session, profile: SessionProfile, loginRevision?: string,
   ): Promise<string> {
-    const catalog = await this.harnessCatalog()
+    const catalog = await this.harnessCatalog(session)
     const target = this.findHarness(catalog, profile.harnessId)
     if (!target) {
       return this.disabledRefusal(catalog, profile.harnessId)
-        ?? `This profile uses the agent \`${profile.harnessId}\`, which isn’t available anymore.`
+        ?? `This profile uses the harness \`${profile.harnessId}\`, which isn’t available anymore.`
     }
     if (target.id === session.harnessId) return this.setModel(session.id, session.modelId, profile.modelId)
     return this.switchTo(request, senderId, session, target, profile.modelId, loginRevision)
@@ -517,27 +552,29 @@ export class SlackSessionCommands {
     request: SlackRequest, sender: SenderProfile, session: Session, catalog: HarnessCatalog,
     command: SlackCommand & { action: "profile" },
   ): Promise<string | WorkspaceReply> {
-    const { installation, threadTs } = request
+    const { threadTs } = request
     if (!this.profiles || !threadTs) return "Profiles aren’t available here."
     const { userId } = sender.account
     const name = (id: string) => this.harnessName(catalog, id)
     if (command.op === "save") {
       const saved: SessionProfile = { harnessId: session.harnessId, modelId: session.modelId }
-      const refusal = await this.profiles.save(installation, userId, command.name, saved)
-      return refusal ?? `Saved \`${command.name}\` → ${profileLine("", saved, name)}. ` +
-        `Apply it anytime with \`!profile ${command.name}\` or from the \`!profile\` list.`
+      const profiles = await this.profiles.save(userId, command.name, saved)
+      return profiles
+        ? `Saved \`${command.name}\` → ${profileLine("", saved, name)}. ` +
+          `Apply it anytime with \`!profile ${command.name}\` or from the \`!profile\` list.`
+        : `You already have ${profileLimit} profiles. Delete one first with \`!profile delete <name>\`.`
     }
     if (command.op === "delete") {
-      return await this.profiles.remove(installation, userId, command.name)
+      return await this.profiles.remove(userId, command.name)
         ? `Deleted profile \`${command.name}\`.`
         : `No profile named \`${command.name}\`.`
     }
     if (command.op === "apply") {
-      const profile = await this.profiles.get(installation, userId, command.name)
+      const profile = await this.profiles.get(userId, command.name)
       if (!profile) return `No profile named \`${command.name}\`. Send \`!profile\` to see yours.`
       return this.applyProfile(request, sender.senderId, session, profile, sender.account.revision)
     }
-    const profiles = await this.profiles.all(installation, userId)
+    const profiles = await this.profiles.all(userId)
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
   }
   /** A model the owner picks by name is also their default for new sessions, like the web picker. */
@@ -554,4 +591,14 @@ export class SlackSessionCommands {
 
 function withLink(link: string | undefined) {
   return link ? ` ${link}` : ""
+}
+
+function formatGoal(goal: GoalSummary) {
+  return [
+    `Goal (${goal.state}): ${goal.objective}`,
+    `Done when:\n${goal.criteria.map(criterion =>
+      `• ${criterion.status === "passed" ? "✅" : criterion.status === "failed" ? "❌" : "⬜"} ${criterion.text}${criterion.evidence ? ` — ${criterion.evidence}` : ""}`).join("\n")}`,
+    goal.note ? `Latest note: ${goal.note}` : "",
+    `Working turns used: ${goal.maxTicks === null ? goal.ticks : `${goal.ticks}/${goal.maxTicks}`}${goal.expiresAt === null ? "" : ` · expires ${goal.expiresAt.slice(0, 16).replace("T", " ")} UTC`}`,
+  ].filter(Boolean).join("\n")
 }

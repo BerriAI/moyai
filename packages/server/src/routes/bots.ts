@@ -1,16 +1,17 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { SkillsHub } from "../gateway/skills.js"
-import { BotSchema, canEditBot, Mentions, UploadIds, type Bot, type BotActivity, type Session } from "@moyai/shared"
+import { BotSchema, canEditBot, Mentions, sharedBot, UploadIds, type Bot, type BotActivity, type Session } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
-import { canUseBot, changeChatAccess, ownerSettingsAfterEdit } from "../runtime/bot-access.js"
+import { applyEdit, canUseBot, changeChatAccess } from "../runtime/bot-access.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { readHarnessPolicy } from "../harness-policy.js"
 import { Email } from "./auth.js"
 
 const GeneralSettings = BotSchema.pick({
@@ -23,6 +24,7 @@ const GeneralSettings = BotSchema.pick({
 
 const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   harnessId: true,
+  blueprintId: true,
   modelId: true,
   maxChildSessions: true,
   enabled: true,
@@ -87,14 +89,18 @@ export function registerBotRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
-  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask">,
+  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask" | "getBlueprint"> & {
+    sandboxRegistry?: Pick<SessionOrchestrator["sandboxRegistry"], "refreshIfStale">
+  },
   skills: SkillsHub,
+  syncBots?: () => void,
 ): void {
   const visibleBot = (bot: Bot, userId: string) => {
     if (bot.ownerId === userId) return bot
+    const shared = sharedBot(bot)
     return {
-      ...bot, chatGuests: undefined, ownerSettings: undefined, mcpAccess: undefined,
-      systemPrompt: canEditBot(bot, userId) ? bot.systemPrompt : "",
+      ...shared, chatGuests: undefined, workspaceEdit: undefined, mcpAccess: undefined,
+      systemPrompt: canEditBot(bot, userId) ? shared.systemPrompt : "",
     }
   }
   const canShareWithTeam = async (user: AuthUser, directory: Store = store) => {
@@ -141,7 +147,11 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const now = new Date().toISOString()
     const body = (request.body ?? {}) as Record<string, unknown>
-    const defaults = body.harnessId == null || body.modelId == null ? await resolveSessionDefaults(store, config) : undefined
+    const defaults = body.harnessId == null || body.modelId == null
+      ? await resolveSessionDefaults(store, config, (await readHarnessPolicy(store, {
+          userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
+        }, config)).disabled)
+      : undefined
     const parsed = BotSchema.safeParse({
       id: `bot-${randomUUID()}`,
       name: body.name,
@@ -150,8 +160,6 @@ export function registerBotRoutes(
       avatarColor: body.avatarColor,
       ownerId: user.id,
       visibility: "private",
-      chatGuests: [],
-      ownerSettings: null,
       mcpAccess: body.mcpAccess === undefined ? "all" : body.mcpAccess,
       harnessId: body.harnessId ?? defaults?.harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
@@ -164,7 +172,14 @@ export function registerBotRoutes(
     })
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = parsed.data
+    await orchestrator.sandboxRegistry?.refreshIfStale()
+    try {
+      orchestrator.getBlueprint(bot.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
+    } catch {
+      return reply.status(400).send({ error: `Unknown sandbox '${bot.blueprintId}'.` })
+    }
     await store.upsertBot(bot)
+    syncBots?.()
     return reply.status(201).send({ bot })
   })
 
@@ -172,15 +187,26 @@ export function registerBotRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
+    const parsed = BotUpdateSchema.safeParse(request.body ?? {})
+    if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
+    if (parsed.data.blueprintId !== undefined) {
+      await orchestrator.sandboxRegistry?.refreshIfStale()
+      try {
+        orchestrator.getBlueprint(parsed.data.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
+      } catch {
+        return reply.status(400).send({ error: `Unknown sandbox '${parsed.data.blueprintId}'.` })
+      }
+    }
     const bot = await store.withTaskLock(id, null, async tx => {
       const existing = await tx.getBot(id)
       if (!existing || !canEditBot(existing, user.id)) return null
-      const { expectedUpdatedAt, chatAccess, ...patch } = BotUpdateSchema.parse(request.body ?? {})
-      if (existing.ownerId !== user.id && (chatAccess || !GeneralSettings.safeParse(patch).success)) {
+      const { expectedUpdatedAt, chatAccess, ...patch } = parsed.data
+      const owner = existing.ownerId === user.id
+      if (!owner && (chatAccess || !GeneralSettings.safeParse(patch).success)) {
         throw taskError(403, "Only the bot owner can change these settings.")
       }
       if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updatedAt) {
-        throw taskError(409, "This bot changed while you were editing. Reload to see its latest instructions.")
+        throw taskError(409, "This bot changed while you were editing. Review the latest version, then save again.")
       }
       if (patch.visibility === "team" && !await canShareWithTeam(user, tx)) {
         throw taskError(400, "My team is not an available visibility option.")
@@ -194,10 +220,10 @@ export function registerBotRoutes(
         chatGuests = guests
       }
       const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-      const ownerSettings = ownerSettingsAfterEdit(existing, patch, user.id)
-      return tx.upsertBot(BotSchema.parse({ ...existing, ...patch, chatGuests, ownerSettings, updatedAt }))
+      return tx.upsertBot(BotSchema.parse({ ...applyEdit(existing, patch, owner), chatGuests, updatedAt }))
     })
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
+    syncBots?.()
     return { bot: visibleBot(bot, user.id) }
   })
 
@@ -208,7 +234,8 @@ export function registerBotRoutes(
     const bot = await store.getBot(id)
     if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
-    const session = await orchestrator.createSession({ ...chatSettings(bot), userId: user.id, teamId: user.teamId })
+    const settings = chatSettings(bot.ownerId === user.id ? bot : sharedBot(bot))
+    const session = await orchestrator.createSession({ ...settings, userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" })
     return { session }
   })
 
@@ -225,6 +252,7 @@ export function registerBotRoutes(
     const selection = await skills.select(user.id, task.prompt, mentions)
     const result = await orchestrator.startTask({
       ...task, ...selection, uploads, bot, userAuthored: true, delegateMcp: true, userId: user.id, teamId: user.teamId,
+      initiator: { source: "web", userId: user.id },
     })
     if (!result) return reply.status(429).send({ error: "This bot has reached its background task limit." })
     return reply.status(result.deduplicated ? 200 : 201).send(result)
@@ -245,6 +273,7 @@ export function registerBotRoutes(
     if (result === "in-use") {
       return reply.status(409).send({ error: "This bot is still used by a chat, task, or automation. Remove those links before deleting it." })
     }
+    syncBots?.()
     return { ok: true }
   })
 }

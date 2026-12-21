@@ -146,12 +146,13 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
         </>}
       </form>
       {!disconnect && <details className="management-details">
-        <summary>Give bots their own Slack mentions</summary>
+        <summary>Install individual bots in Slack</summary>
         <p>In your Slack app’s OAuth &amp; Permissions, add {slackManagerScopes.join(" and ")} under User Token Scopes.
           Add this redirect URL so bot owners can authorize Slack once and install bots from chat.
           Apps created or updated with the Commit app settings below already include both.</p>
         <CopyValue value={botRedirect} label="Bot redirect URL" />
-        <p>Named bots receive only @mentions. Editing or deleting a mention may still leave the original task running. To stop a task, open its session in Commit.</p>
+        <p>Owners can enable direct messages and thread replies in Bot settings → Slack. For older installs, choose Update app.
+          To stop a running task, open its session in Commit.</p>
       </details>}
       {!disconnect && <details className="management-details">
         <summary>Existing app and URL verification</summary>

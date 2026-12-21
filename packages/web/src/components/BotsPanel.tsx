@@ -1,9 +1,8 @@
 import React from "react"
-import { useLocation, useNavigate } from "react-router"
-import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Slack } from "lucide-react"
-import type { Bot, Session } from "@moyai/shared"
+import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search } from "lucide-react"
+import { sharedBot, type Bot, type SandboxPlugin, type Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { api, ApiError } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
@@ -17,21 +16,46 @@ const templates = [
   [botTemplates.account, "Prepare for a customer call."],
 ] as const
 
-export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
-  open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
+export function BotDetails({ settings, showInstructions }: {
+  settings: NonNullable<Bot["workspaceEdit"]>; showInstructions: boolean
+}) {
+  return <dl className="bot-details">
+    <dt>Name</dt><dd>{settings.name}</dd>
+    <dt>Description</dt><dd>{settings.description || "No description"}</dd>
+    {showInstructions && <><dt>Instructions</dt><dd className="bot-instructions-preview">{settings.systemPrompt || "No instructions"}</dd></>}
+  </dl>
+}
+
+export function BotEditor({ open, onClose, bot, owner = true, onSaved, toolsEnabled }: {
+  open: boolean; onClose: () => void; bot?: Bot; owner?: boolean; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
 }) {
   const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
+  // The version this draft replaces: the one it was opened on, or after
+  // someone else saved first, the latest one, shown beside the draft.
+  const [opened] = React.useState(bot)
+  const [latest, setLatest] = React.useState<Bot>()
+  const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "ubuntu-dev")
+  const [sandboxes, setSandboxes] = React.useState<SandboxPlugin[]>([])
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
+  React.useEffect(() => {
+    void api.listSandboxes().then(res => { if (Array.isArray(res?.sandboxes)) setSandboxes(res.sandboxes) }).catch(() => {})
+  }, [])
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!draft?.name.trim() || busy) return
     setBusy(true); setError("")
     try {
-      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor }
-      const res = bot ? await api.updateBot(bot, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess })
+      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, ...(owner && { blueprintId }) }
+      const base = latest ?? opened
+      const res = base ? await api.updateBot(base, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess })
       onSaved(res.bot); onClose()
-    } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
+    } catch (e) {
+      setError(errorMessage(e))
+      if (bot && e instanceof ApiError && e.status === 409) {
+        await api.listBots().then(({ bots }) => setLatest(bots.find(item => item.id === bot.id))).catch(() => {})
+      }
+    } finally { setBusy(false) }
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
     title={bot ? "Edit bot" : draft ? "New bot" : "Choose a template"} wide={!draft}
@@ -50,7 +74,10 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
       </article>)}
     </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
-      {bot?.ownerSettings && <p className="management-muted">Saving applies these settings to your own chats, tasks, Slack replies and automations.</p>}
+      {latest && <details className="management-details" open>
+        <summary>Latest saved version</summary>
+        <BotDetails settings={sharedBot(latest)} showInstructions />
+      </details>}
       <div className="bot-identity">
         <BotAvatar bot={draft} />
         <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
@@ -61,6 +88,17 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
       <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
         <summary>Instructions and settings</summary>
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
+        {owner && <Field label="Sandbox" hint="Execution environment, privilege level, and cleanup policy for this bot.">
+          <select value={blueprintId} onChange={e => setBlueprintId(e.target.value)}>
+            {sandboxes.length === 0 && <option value={blueprintId}>{blueprintId}</option>}
+            {sandboxes.map(s => <option key={s.id} value={s.id}>
+              {s.name} ({s.security.runAsRoot ? "root" : s.security.allowSudo ? "sudo" : "non-root"})
+            </option>)}
+            {sandboxes.length > 0 && !sandboxes.some(s => s.id === blueprintId) && (
+              <option value={blueprintId}>{blueprintId}</option>
+            )}
+          </select>
+        </Field>}
         <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
       </details>
     </form>}
@@ -119,9 +157,11 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening, retry }
 }
 
-export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, toolsEnabled }: {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, toolsEnabled, openError }: {
   accountId: string | undefined
   toolsEnabled?: boolean
+  // Why the bots rail icon landed here instead of in a bot chat.
+  openError?: string
   search: string
   onSearchChange: (search: string) => void
   onOpenSession: (id: string) => void
@@ -161,8 +201,8 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
     <BotAvatar bot={bot} />
     <div className="management-row-copy">
       <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
-      {bot.visibility === "public" && <span className="management-muted"> · Public · Everyone can edit</span>}
-      {bot.description && <p>{bot.description}</p>}
+      <p>{bot.description ? `${bot.description} · ` : ""}<span className="settings-tag">{bot.blueprintId}</span>
+        {bot.visibility === "public" && <> · Public, everyone can edit</>}</p>
     </div>
     <div className="management-actions">
       {bot.enabled ? <Button variant="ghost" size="sm" disabled={Boolean(chat.opening)} onClick={() => void chat.open(bot)}>
@@ -181,6 +221,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
       </div>
       <SearchField value={search} onChange={onSearchChange} placeholder="Search bots" />
     </div>
+    {openError && !chat.error && <ErrorNotice>Couldn’t open a bot chat: {openError} Pick a bot below to try again.</ErrorNotice>}
     {error && <ErrorNotice>{error}<Button variant="outline" onClick={() => void load()}>Retry</Button></ErrorNotice>}
     {restoreError && <ErrorNotice>{restoreError}</ErrorNotice>}
     {chat.error && <ErrorNotice>{chat.error}{chat.retry && <Button variant="ghost" onClick={() => void chat.open(chat.retry!)}>Retry opening chat</Button>}</ErrorNotice>}
@@ -242,9 +283,10 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
   </section>
 }
 
-export function BotSidebar({ current, sessions, onOpenSession, onManage, collapse, toolsEnabled }: {
+export function BotSidebar({ current, sessions, accountId, onOpenSession, onManage, collapse, toolsEnabled }: {
   collapse?: React.ReactNode
   toolsEnabled?: boolean
+  accountId?: string
   current: Session; sessions: Session[]; onOpenSession: (id: string) => void; onManage: () => void
 }) {
   const [bots, setBots] = React.useState<Bot[]>([])
@@ -253,12 +295,19 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
   const chat = useBotChat(onOpenSession)
   React.useEffect(() => {
     let active = true
-    void api.listBots("mine").then(({ bots }) => {
+    void api.listBots().then(({ bots }) => {
       if (active) setBots(bots.filter(bot => bot.enabled))
     }).catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
   }, [current.botId])
   const tasks = sessions.filter(s => s.taskKey && (s.botId === current.botId || s.parentSessionId === current.id))
+  const mine = bots.filter(bot => !accountId || bot.ownerId === accountId)
+  const shared = bots.filter(bot => accountId && bot.ownerId !== accountId)
+  const row = (bot: Bot) => <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}
+    aria-current={current.isBotChat && current.botId === bot.id ? "page" : undefined}
+    onClick={() => void chat.open(bot)}>
+    <BotAvatar bot={bot} /><span className="session-title">{bot.name}</span>
+  </button>
   return <>
     <header>
       <h2>All Bots</h2>
@@ -267,11 +316,11 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
     </header>
     {(error || chat.error) && <ErrorNotice>{error || chat.error}</ErrorNotice>}
     <div className="bot-sidebar-list">
-      {bots.map(bot => <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}
-        aria-current={current.isBotChat && current.botId === bot.id ? "page" : undefined}
-        onClick={() => void chat.open(bot)}>
-        <BotAvatar bot={bot} /><span className="session-title">{bot.name}</span>
-      </button>)}
+      {mine.map(row)}
+      {shared.length > 0 && <>
+        <h3>Shared with me</h3>
+        {shared.map(row)}
+      </>}
       {tasks.length > 0 && <>
         <h3>Sessions</h3>
         {tasks.map(task => <button key={task.id} className="sidebar-link" onClick={() => onOpenSession(task.id)}
@@ -287,63 +336,4 @@ export function BotSidebar({ current, sessions, onOpenSession, onManage, collaps
       void chat.open(saved)
     }} />}
   </>
-}
-
-export function BotSlack({ botId, sessionId, owner }: { botId: string; sessionId: string; owner: boolean }) {
-  const routerLocation = useLocation()
-  const routerNavigate = useNavigate()
-  const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.botSlack>>>()
-  const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState(() => new URLSearchParams(routerLocation.search).get("bot_slack_error") || "")
-  const [retry, setRetry] = React.useState(0)
-  React.useEffect(() => {
-    let active = true
-    const params = new URLSearchParams(routerLocation.search)
-    if (params.has("bot_slack_error") || params.has("bot_slack")) {
-      params.delete("bot_slack_error")
-      params.delete("bot_slack")
-      const next = params.toString()
-      routerNavigate(
-        { pathname: routerLocation.pathname, search: next ? `?${next}` : "", hash: routerLocation.hash },
-        { replace: true },
-      )
-    }
-    void api.botSlack(botId).then(result => { if (active) setStatus(result) })
-      .catch(e => { if (active) setError(errorMessage(e)) })
-    return () => { active = false }
-  }, [botId, retry, routerLocation.hash, routerLocation.pathname, routerLocation.search, routerNavigate])
-  React.useEffect(() => {
-    // Authorization happens in another tab; pick up the result when the user comes back.
-    if (!status?.available || status.name) return
-    let active = true
-    const refresh = () => void api.botSlack(botId).then(result => { if (active) setStatus(result) }).catch(() => {})
-    window.addEventListener("focus", refresh)
-    return () => { active = false; window.removeEventListener("focus", refresh) }
-  }, [botId, status])
-  async function add() {
-    setBusy(true)
-    setError("")
-    try {
-      if (!status?.available) return setError("Ask an admin to connect Slack to Commit first.")
-      const result = await api.addBotToSlack(botId, sessionId)
-      if ("url" in result) {
-        const popup = window.open(result.url, "_blank")
-        if (popup) popup.opener = null
-        else window.location.assign(result.url)
-      }
-      else setStatus({ ...status, name: result.name })
-    } catch (e) { setError(errorMessage(e)) }
-    finally { setBusy(false) }
-  }
-  return <div className="bot-general">
-    {error && <ErrorNotice>Couldn’t connect Slack. {error} <Button variant="ghost" size="sm" onClick={() => { setError(""); setRetry(value => value + 1) }}>Try again</Button></ErrorNotice>}
-    {!status && !error ? <p className="management-muted" role="status">Checking Slack connection…</p>
-      : status && (status.name ? <><strong className="bot-slack-name"><Slack size={16} /> Connected as @{status.name}</strong>
-        <p>Invite @{status.name} to a channel, then mention it with your request. Replies stay in that Slack thread.</p></>
-        : <><strong>Not connected</strong>
-          {!status.available ? <p>Ask a Moyai admin to connect Slack.</p>
-            : owner && status.owner !== false ? <div><Button variant="outline" disabled={busy} onClick={() => void add()}>
-              <Slack />{busy ? "Connecting…" : "Connect Slack"}</Button></div>
-              : <p>Only the owner can connect this bot to Slack.</p>}</>)}
-  </div>
 }

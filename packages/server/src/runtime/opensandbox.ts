@@ -7,6 +7,7 @@ import {
   Sandbox,
   SandboxManager,
   SandboxApiException,
+  type NetworkPolicy,
   type SandboxInfo,
 } from "@alibaba-group/opensandbox"
 import type { Blueprint, RunnerActivity, RuntimeProfile } from "@moyai/shared"
@@ -193,6 +194,68 @@ class TracedSandboxFactory extends DefaultAdapterFactory {
       })
     return stack
   }
+}
+
+function extractHostTarget(raw?: string): string | undefined {
+  if (!raw) return undefined
+  try {
+    const host = new URL(raw).hostname.replace(/^\[|\]$/g, "")
+    return host || undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function buildPluginNetworkPolicy(
+  blueprint: Blueprint,
+  config: Pick<AppConfig, "publicUrl" | "internalUrl" | "litellmApiUrl">,
+  checkpointOrigins: readonly string[] = [],
+): NetworkPolicy | undefined {
+  const network = blueprint.network
+  if (!network || network.mode === "default") return undefined
+  if (network.mode === "airgapped") {
+    return { defaultAction: "deny", egress: [] }
+  }
+  const targets = new Set<string>()
+  for (const url of [config.internalUrl, config.publicUrl, config.litellmApiUrl, ...checkpointOrigins]) {
+    const host = extractHostTarget(url)
+    if (host) targets.add(host)
+  }
+  for (const target of network.egressAllowlist) {
+    if (target) targets.add(target)
+  }
+  return {
+    defaultAction: "deny",
+    egress: [...targets].map(target => ({ action: "allow" as const, target })),
+  }
+}
+
+function buildPluginExtensions(blueprint: Blueprint): Record<string, string> | undefined {
+  const extensions: Record<string, string> = {}
+  if (blueprint.imagePullSecret) {
+    extensions["moyai.imagePullSecret"] = blueprint.imagePullSecret
+  }
+  const placement = blueprint.placement
+  if (placement?.runtimeClassName) extensions["moyai.runtimeClassName"] = placement.runtimeClassName
+  if (placement?.nodePool) extensions["moyai.nodePool"] = placement.nodePool
+  if (placement?.nodeSelector && Object.keys(placement.nodeSelector).length > 0) {
+    extensions["moyai.nodeSelector"] = JSON.stringify(placement.nodeSelector)
+  }
+  if (placement?.tolerations && placement.tolerations.length > 0) {
+    extensions["moyai.tolerations"] = JSON.stringify(placement.tolerations)
+  }
+  const security = blueprint.security
+  if (security) {
+    extensions["moyai.runAsRoot"] = String(security.runAsRoot)
+    extensions["moyai.allowPrivilegeEscalation"] = String(security.allowPrivilegeEscalation)
+    extensions["moyai.readOnlyRootFilesystem"] = String(security.readOnlyRootFilesystem)
+  }
+  return Object.keys(extensions).length > 0 ? extensions : undefined
+}
+
+function resolveBlueprintImage(config: AppConfig, blueprint: Blueprint): string {
+  if (blueprint.pluginSource) return blueprint.imageRef
+  return config.sandboxImage || blueprint.imageRef
 }
 
 export interface RunnerEndpoint {
@@ -449,19 +512,28 @@ export class OpenSandboxProvider implements SandboxProvider {
 
   private async creationSpec(blueprint: Blueprint) {
     const origins = await (this.checkpointOrigins ??= allowedCheckpointOrigins(this.config))
+    const networkPolicy = buildPluginNetworkPolicy(blueprint, this.config, origins)
+    const extensions = buildPluginExtensions(blueprint)
     return {
-      image: this.config.sandboxImage || blueprint.imageRef,
-      entrypoint: ["node", "/app/packages/runner/dist/index.js"],
+      image: resolveBlueprintImage(this.config, blueprint),
+      entrypoint: blueprint.entrypoint ?? ["node", "/app/packages/runner/dist/index.js"],
       resource: { cpu: blueprint.cpuLimit, memory: blueprint.memoryLimit },
       // The server uses explicit requests as the entire map, so a CPU request
       // must carry the memory request too. Absent, requests fall back to limits.
       ...(blueprint.cpuRequest !== undefined && {
         resourceRequests: { cpu: blueprint.cpuRequest, memory: blueprint.memoryLimit },
       }),
+      ...(networkPolicy ? { networkPolicy } : {}),
+      ...(extensions ? { extensions } : {}),
       metadata: {
         "moyai.blueprint": blueprint.id,
         "moyai.profile": blueprint.runtimeProfile,
         [memoryLimitMetadata]: blueprint.memoryLimit,
+        ...(blueprint.pluginSource
+          ? { "moyai.sandbox-plugin": blueprint.id, "moyai.sandbox-source": blueprint.pluginSource }
+          : {}),
+        ...(blueprint.placement?.nodePool ? { "moyai.node-pool": blueprint.placement.nodePool } : {}),
+        ...(blueprint.security ? { "moyai.run-as-root": String(blueprint.security.runAsRoot) } : {}),
       },
       env: {
         PORT: String(this.config.sandboxRunnerPort),
@@ -474,6 +546,12 @@ export class OpenSandboxProvider implements SandboxProvider {
             }
           : {}),
         ...blueprint.env,
+        ...(blueprint.computerUseEnabled !== undefined
+          ? { MOYAI_COMPUTER_ENABLED: String(blueprint.computerUseEnabled) }
+          : {}),
+        ...(blueprint.security !== undefined
+          ? { MOYAI_ALLOW_SUDO: String(blueprint.security.allowSudo) }
+          : {}),
         MOYAI_PUBLIC_URL: this.config.publicUrl,
         MOYAI_INTERNAL_URL: this.config.internalUrl || this.config.publicUrl,
         MOYAI_ALLOWED_CHECKPOINT_ORIGINS: origins.join(","),

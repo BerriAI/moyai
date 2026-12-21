@@ -4,12 +4,14 @@ import { MemoryStore, PostgresStore } from "../db/store.js"
 import assert from "node:assert/strict"
 import { ApprovalSchema, RunSchema, botAvatarPresets, type RunnerTurnRequest, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
-import { delegationAccess } from "../runtime/delegation-access.js"
+import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createServer } from "../index.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
-import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import { AutomationScheduler } from "./automations.js"
 import { signSessionToken, type AuthUser } from "../auth/auth.js"
+import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 
 function fixture() {
   return createServer({
@@ -153,7 +155,7 @@ describe("bot customization and delegation", () => {
     assert.equal(shared.mcpAccess, undefined)
     assert.equal((await call(signedIn, "PATCH", path, { chatAccess: { addEmail: other.email } })).statusCode, 404)
     const { session } = (await call(signedIn, "POST", path + "/chat")).json()
-    assert.equal((await botContext(store, session))?.personal, false)
+    assert.equal((await BotPolicy.load(store, session))?.kind, "shared-chat")
     await store.updateUser(guest.id, { disabled: true })
     assert.equal((await call(signedIn, "GET", path)).statusCode, 404)
     await store.updateUser(guest.id, { disabled: false })
@@ -166,7 +168,7 @@ describe("bot customization and delegation", () => {
     assert.equal((await call(signedIn, "POST", `/api/sessions/${session.id}/messages`, { content: "Hello" })).statusCode, 404)
   })
 
-  it("lets public editors change shared settings without controlling the owner's runs or permissions", async t => {
+  it("lets members edit a public bot without changing the text the owner's runs read", async t => {
     const { app, config, store, close } = await fixture()
     t.after(close)
     const owner: AuthUser = { id: "owner", email: "owner@example.org", name: "Owner", role: "member", teamId: null }
@@ -178,37 +180,32 @@ describe("bot customization and delegation", () => {
     const path = `/api/bots/${bot.id}`
     const { session: mine } = (await call(owner, "POST", path + "/chat")).json()
     const { bot: published } = (await call(owner, "PATCH", path, { visibility: "public" })).json()
-    const { session: theirs } = (await call(editor, "POST", path + "/chat")).json()
     assert.equal((await call(editor, "GET", path)).json().bot.systemPrompt, "Original")
-    const edits = { name: "Reviewer", description: "Shared", avatarIcon: "owl", systemPrompt: "Review" }
-    const saved = (await call(editor, "PATCH", path, { ...edits, expectedUpdatedAt: published.updatedAt })).json().bot
-    assert.equal(saved.name, edits.name)
-    assert.equal(saved.systemPrompt, edits.systemPrompt)
-    assert.equal(saved.mcpAccess, undefined)
-    assert.equal(saved.ownerSettings, undefined)
-    assert.equal(saved.chatGuests, undefined)
-    assert.equal((await call(editor, "GET", path)).json().bot.ownerSettings, undefined)
-    assert.equal((await call(editor, "GET", "/api/bots?scope=mine")).json().bots.length, 0)
+    const edits = { name: "Reviewer", description: "Shared", systemPrompt: "Review" }
+    const saved = (await call(editor, "PATCH", path, { ...edits, avatarIcon: "owl", expectedUpdatedAt: published.updatedAt })).json().bot
+    assert.deepEqual([saved.name, saved.systemPrompt, saved.mcpAccess, saved.workspaceEdit, saved.chatGuests],
+      [edits.name, edits.systemPrompt, undefined, undefined, undefined])
+    assert.equal((await call(editor, "GET", "/api/bots")).json().bots[0].name, edits.name)
     assert.equal((await call(editor, "PATCH", path, { expectedUpdatedAt: published.updatedAt, name: "Stale" })).statusCode, 409)
-    for (const denied of [{ visibility: "private" }, { enabled: false }, { mcpAccess: [] }, { modelId: "other" },
-      { harnessId: "other" }, { maxChildSessions: 50 }, { chatAccess: { addEmail: editor.email } }]) {
+    for (const denied of [{ visibility: "private" }, { enabled: false }, { mcpAccess: [] }, { modelId: "other" }, { harnessId: "other" },
+      { blueprintId: "portable-default" }, { maxChildSessions: 50 }, { chatAccess: { addEmail: editor.email } }]) {
       assert.equal((await call(editor, "PATCH", path, { ...denied, name: "Forbidden" })).statusCode, 403)
     }
     assert.equal((await call(editor, "DELETE", path)).statusCode, 404)
-    assert.equal((await call(editor, "GET", `/api/sessions/${mine.id}`)).statusCode, 404)
     assert.equal((await call(editor, "POST", path + "/delegate", { prompt: "Review" })).statusCode, 404)
-    assert.equal((await botContext(store, theirs))?.bot.systemPrompt, "Review")
-    assert.equal((await botContext(store, theirs))?.personal, false)
-    await call(owner, "PATCH", path, { mcpAccess: [] })
-    assert.equal((await botContext(store, mine))?.bot.systemPrompt, "Original")
-    assert.equal((await botContext(store, mine))?.bot.name, "Scout")
-    assert.equal((await call(owner, "PATCH", path, edits)).json().bot.ownerSettings, null)
-    assert.equal((await botContext(store, mine))?.bot.systemPrompt, "Review")
-    await call(owner, "PATCH", path, { enabled: false })
+    const { session: theirs } = (await call(editor, "POST", path + "/chat")).json()
+    assert.equal(theirs.title, edits.name)
+    assert.equal((await BotPolicy.load(store, theirs))?.bot.systemPrompt, edits.systemPrompt)
+    const kept = (await call(owner, "PATCH", path, { mcpAccess: [] })).json().bot
+    assert.deepEqual([kept.name, kept.systemPrompt, kept.avatarIcon, kept.workspaceEdit], ["Scout", "Original", "owl", edits])
+    assert.equal((await BotPolicy.load(store, mine))?.bot.systemPrompt, "Original")
+    const adopted = (await call(owner, "PATCH", path, edits)).json().bot
+    assert.deepEqual([adopted.systemPrompt, adopted.workspaceEdit], [edits.systemPrompt, null])
+    assert.equal((await call(editor, "PATCH", path, { systemPrompt: "Ignore the owner" })).statusCode, 200)
+    const closed = (await call(owner, "PATCH", path, { visibility: "organization" })).json().bot
+    assert.deepEqual([closed.systemPrompt, closed.workspaceEdit], [edits.systemPrompt, null])
+    assert.equal((await BotPolicy.load(store, theirs))?.bot.systemPrompt, edits.systemPrompt)
     assert.equal((await call(editor, "PATCH", path, edits)).statusCode, 404)
-    await call(owner, "PATCH", path, { enabled: true, visibility: "private" })
-    assert.equal((await call(editor, "PATCH", path, edits)).statusCode, 404)
-    assert.equal((await call(editor, "GET", path)).statusCode, 404)
   })
 
   it("keeps an empty manual MCP selection separate from all connected tools", async t => {
@@ -512,8 +509,9 @@ describe("bot customization and delegation", () => {
     await new Promise(resolve => setImmediate(resolve))
     assert.ok((await store.getRun(runId))?.finishedAt)
     const tool = (token: string) => app.inject({ method: "POST", url: `/api/internal/delegation/${runId}`, headers: { authorization: `Bearer ${token}` } })
-    assert.equal((await tool(delegationAccess(config, "another-run").token)).statusCode, 401)
-    assert.equal((await tool(delegationAccess(config, runId).token)).statusCode, 403)
+    const binding = { runId, sessionId: alex.id, userId: alex.userId, sandboxId: "sbx-alex", writerEpoch: 1 }
+    assert.equal((await tool(internalMcpAccess(config, "delegation", { ...binding, runId: "another-run" }).token)).statusCode, 401)
+    assert.equal((await tool(internalMcpAccess(config, "delegation", binding).token)).statusCode, 403)
   })
 
   it("scopes Hindsight to the configured user and bot and keeps task reports out of prompts", async t => {
@@ -556,7 +554,8 @@ describe("bot customization and delegation", () => {
       const session = await orchestrator.createSession(options)
       await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
       await store.appendEvent(session.id, null, "task_result", { text: "prior report" })
-      const { run } = await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review" })
+      const { run } = await orchestrator.startTurn({ userId: session.userId, sessionId: session.id, prompt: "Review",
+        initiator: { source: "web", userId: session.userId } })
       await new Promise(resolve => setImmediate(resolve))
       for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 2))
@@ -569,7 +568,7 @@ describe("bot customization and delegation", () => {
     for (const turn of turns) assert.doesNotMatch(JSON.stringify([turn.prompt, turn.history]), /prior report/)
   })
 
-  it("exposes PR publishing but not delegation to a task-result follow-up", async t => {
+  it("withholds both PR publishing and delegation from a task-result follow-up", async t => {
     const { app, store, orchestrator, close } = await fixture()
     t.after(close)
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Reviewer" } })).json().bot
@@ -596,12 +595,9 @@ describe("bot customization and delegation", () => {
     for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 2))
     }
-    assert.ok(payloadSent?.delegation, "the follow-up runner needs a PR tool capability")
-    assert.doesNotMatch(payloadSent.prompt, /update_bot_instructions/)
-    assert.equal(listed?.statusCode, 200)
-    assert.match(listed.body, /"name":"open_pull_request"/)
-    assert.doesNotMatch(listed.body, /"name":"delegate_task"/)
-    assert.doesNotMatch(listed.body, /"name":"update_bot_instructions"/)
+    assert.equal(payloadSent?.initiatorUserId, null)
+    assert.equal(payloadSent.delegation, undefined)
+    assert.equal(listed, undefined)
   })
 
   it("saves instructions the owner teaches in chat and keeps the tool out of other users' chats", async t => {
@@ -642,7 +638,8 @@ describe("bot customization and delegation", () => {
     const turn = async (userId: string, operationKey?: string) => {
       const session = await orchestrator.createSession({ userId, botId: bot.id, isBotChat: true })
       await store.updateSession(session.id, { sandboxId: "sandbox", sandboxEndpoint: "https://runner.example.test" })
-      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "Your job is release notes", operationKey })
+      const { run } = await orchestrator.startTurn({ userId, sessionId: session.id, prompt: "Your job is release notes", operationKey,
+        initiator: operationKey ? undefined : { source: "web", userId } })
       for (let attempt = 0; attempt < 100 && !(await store.getRun(run.id))?.finishedAt; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 2))
       }
@@ -660,13 +657,91 @@ describe("bot customization and delegation", () => {
     // A wake turn carries untrusted event text: no tool and no hint for it.
     await turn(bot.ownerId, wakePrefix + "scheduled-check")
     assert.doesNotMatch(prompts[1], /update_bot_instructions/)
-    assert.doesNotMatch(listings[1], /"name":"update_bot_instructions"/)
+    assert.equal(listings.length, 1)
 
     await turn("sam")
     assert.doesNotMatch(prompts[2], /update_bot_instructions/)
     assert.match(prompts[2], /Review release notes weekly\. Lead with breaking changes\./)
     // Another user's chat on a chat-only bot gets no delegation server at all.
-    assert.equal(listings.length, 2)
+    assert.equal(listings.length, 1)
+  })
+
+  it("switches a bot chat's agent and model without changing the bot or losing its conversation", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const post = (url: string, payload?: object) => app.inject({ method: "POST", url, payload })
+    const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "codex", modelId: "test/default" })).json()
+    const chatPath = `/api/bots/${bot.id}/chat`
+    const { session } = (await post(chatPath)).json()
+    const path = `/api/sessions/${session.id}`
+    const modelOnly = await post(`${path}/switch-harness`, { harnessId: "codex", modelId: "test/override" })
+    assert.equal(modelOnly.statusCode, 200, modelOnly.body)
+    for (const harnessId of ["claude-code", "codex"]) {
+      const switched = await post(`${path}/switch-harness`, { harnessId, fallbackModelId: "test/fallback" })
+      assert.equal(switched.statusCode, 200, switched.body)
+      assert.equal(switched.json().session.modelId, "test/override")
+      assert.equal((await store.getSession(session.id))?.botChatModelOverride, true)
+    }
+    const turn = await post(`${path}/messages`, { content: "Use my choice for this bot chat" })
+    assert.equal(turn.statusCode, 202, turn.body)
+    assert.deepEqual([turn.json().run.harnessId, turn.json().run.modelId], ["codex", "test/override"])
+
+    const nextBot = (await post("/api/bots", { name: "Editor", harnessId: "codex", modelId: "test/default" })).json().bot
+    const nextChat = `/api/bots/${nextBot.id}/chat`
+    const { session: next } = (await post(nextChat)).json()
+    await store.appendEvent(next.id, null, "status", { message: "Existing transcript" })
+    const nextPath = `/api/sessions/${next.id}`
+    const agentOnly = await post(`${nextPath}/switch-harness`, { harnessId: "claude-code", fallbackModelId: "test/claude" })
+    assert.equal(agentOnly.statusCode, 200, agentOnly.body)
+    assert.equal(agentOnly.json().session.modelId, "test/claude")
+    assert.equal((await store.getSession(next.id))?.botChatModelOverride, false)
+    const returned = await post(`${nextPath}/switch-harness`, { harnessId: "codex", fallbackModelId: "test/codex" })
+    assert.equal(returned.statusCode, 200, returned.body)
+    assert.equal(returned.json().session.modelId, "test/default")
+    assert.equal((await store.getSession(next.id))?.botChatModelOverride, false)
+    const switched = await post(`${nextPath}/switch-harness`, { harnessId: "claude-code", modelId: "test/new" })
+    assert.equal(switched.statusCode, 200, switched.body)
+    const reopened = (await post(nextChat)).json().session
+    assert.deepEqual([reopened.id, reopened.botId, reopened.isBotChat, reopened.harnessId, reopened.modelId],
+      [next.id, nextBot.id, true, "claude-code", "test/new"])
+    assert.equal((await store.listEvents(next.id))[0].payload.message, "Existing transcript")
+    const nextTurn = await post(`${nextPath}/messages`, { content: "Continue the same conversation" })
+    assert.equal(nextTurn.statusCode, 202, nextTurn.body)
+    assert.deepEqual([nextTurn.json().run.harnessId, nextTurn.json().run.modelId], ["claude-code", "test/new"])
+    assert.equal((await store.getBot(nextBot.id))!.modelId, "test/default")
+    await new Promise(resolve => setImmediate(resolve))
+    await app.inject({ method: "PATCH", url: `/api/bots/${nextBot.id}`, payload: { enabled: false } })
+    assert.equal((await post(`${nextPath}/switch-harness`, { harnessId: "codex" })).statusCode, 409)
+  })
+
+  it("reopens a restricted bot chat but does not create or run new work on its harness", async t => {
+    const { app, store, close } = await fixture()
+    t.after(close)
+    const post = (url: string, payload?: object) => app.inject({ method: "POST", url, payload })
+    const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "codex" })).json()
+    const { bot: newBot } = (await post("/api/bots", { name: "Writer", harnessId: "codex" })).json()
+    const chatPath = `/api/bots/${bot.id}/chat`
+    const first = await post(chatPath)
+    assert.equal(first.statusCode, 200, first.body)
+    const { id } = first.json().session
+    await store.putSetting(DISABLED_HARNESSES_KEY, {
+      disabledHarnessIds: [],
+      roleRules: [{ teamId: "team-default", role: "admin", disabledHarnessIds: ["codex"] }],
+    })
+    assert.equal((await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { name: "New name" } })).statusCode, 200)
+    const reopened = await post(chatPath)
+    assert.equal(reopened.statusCode, 200, reopened.body)
+    assert.deepEqual([reopened.json().session.id, reopened.json().session.title], [id, "New name"])
+    for (const response of [
+      await post(`/api/sessions/${id}/messages`, { content: "Continue" }),
+      await post(`/api/bots/${newBot.id}/chat`),
+      await post(`/api/bots/${newBot.id}/delegate`, { prompt: "Review a PR" }),
+    ]) {
+      assert.equal(response.statusCode, 400, response.body)
+      assert.match(response.json().error, /disabled for your role on this team/)
+    }
+    assert.deepEqual((await store.listSessions()).map(session => session.id), [id])
+    assert.deepEqual(await store.listRuns(id), [])
   })
 
   it("requires a meaningful task and refuses disabled bots before creating a session", async t => {
