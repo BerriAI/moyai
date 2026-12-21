@@ -1,6 +1,9 @@
 import type {
   Approval,
   Automation,
+  Outcome,
+  OutcomeDetail,
+  OutcomeSummary,
   Blueprint,
   Bot,
   BotActivity,
@@ -397,6 +400,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ prompt, operationKey, parentSessionId, mentions, ...uploads }),
     }),
+
+  listOutcomes: () => req<{ outcomes: OutcomeSummary[] }>("/api/outcomes"),
+  outcome: (id: string) => req<OutcomeDetail>(`/api/outcomes/${encodeURIComponent(id)}`),
+  createOutcome: (body: { statement: string; botId: string; cronExpression: string; timezone: string }) =>
+    req<{ outcome: Outcome }>("/api/outcomes", { method: "POST", body: JSON.stringify(body) }),
+  updateOutcome: (id: string, body: Partial<Pick<Outcome, "statement" | "state" | "cronExpression" | "timezone">>) =>
+    req<{ outcome: Outcome }>(`/api/outcomes/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteOutcome: (id: string) => req<{ ok: boolean }>(`/api/outcomes/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runOutcome: (id: string) =>
+    req<{ ok: boolean; sessionId: string | null }>(`/api/outcomes/${encodeURIComponent(id)}/run`, { method: "POST" }),
 
   listAutomations: () => req<{
     automations: Automation[]
