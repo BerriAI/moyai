@@ -24,3 +24,17 @@ export async function activeCredentialGrant(store: Store, grant: CredentialGrant
 export function humanRunPrincipal(run: Run) {
   return run.initiatorSource === "automation" ? null : run.initiatorUserId ?? null
 }
+
+/**
+ * A background child turn that inherited its parent turn's task-scoped grant
+ * (taskOrigin.delegateMcp) carries the owner principal only so its connector
+ * token passes the relay's run-initiator check. Owner-bound extras - personal
+ * secrets, repositories, GitHub relays - stay withheld, matching what its
+ * background parent held.
+ */
+export async function inheritedTaskScope(store: Store, run: Run) {
+  if (!run.initiatorUserId || run.initiatorSource === "automation") return false
+  const start = await store.turnStart(run.sessionId, run.id)
+  const origin = start?.taskOrigin as { delegateMcp?: boolean } | undefined
+  return origin?.delegateMcp === true && start?.background === true
+}

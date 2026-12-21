@@ -7,7 +7,7 @@ import type { GitHubAccess, RepositoryWorkspaceContext } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
 import { GatewayCredentials } from "./gateway.js"
 import { GitHubCredentials } from "./github.js"
-import { humanRunPrincipal } from "./grants.js"
+import { humanRunPrincipal, inheritedTaskScope } from "./grants.js"
 import { PersonalSecrets } from "./personal-secrets.js"
 import { SlackCredentials, type WorkspaceTools } from "./slack.js"
 
@@ -19,7 +19,7 @@ export class CredentialBroker {
   readonly slack: SlackCredentials
   readonly personalSecrets: PersonalSecrets
 
-  constructor(private readonly config: AppConfig, store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
+  constructor(private readonly config: AppConfig, private readonly store: Store, github: GitHubAccess, gateway: LiteLLMGateway,
     workspaceTools?: WorkspaceTools) {
     const box = new SecretBox(config.sessionSecret)
     const gitBox = new SecretBox(config.sessionSecret.length >= 32 ? config.sessionSecret : fallbackRelaySecret, "moyai-git-relay-v1")
@@ -34,7 +34,7 @@ export class CredentialBroker {
     gatewayMcpToken: typeof gateway.gatewayMcpToken) {
     const userId = humanRunPrincipal(run)
     const { env, redactions } = this.github.workspaceEnv(session, run, repositories)
-    const personalSecrets = userId ? await this.personalSecrets.read(userId) : {}
+    const personalSecrets = userId && !await inheritedTaskScope(this.store, run) ? await this.personalSecrets.read(userId) : {}
     const { sessionSecret } = this.config
     const nativeStateKey = userId && sessionSecret !== DEFAULT_SESSION_SECRET && sessionSecret.length >= 32
       ? createHmac("sha256", sessionSecret)
