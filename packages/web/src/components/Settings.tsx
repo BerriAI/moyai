@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -61,6 +61,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
     ["usage", "Usage", BarChart3],
+    ...(directory ? [["telemetry", "Telemetry", Activity] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ["gateway", "AI Gateway", Server],
     ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
@@ -134,10 +135,8 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
           modelsError={modelsError} onSave={onCatalogChange} />}
         {active === "sandboxes" && admin && <SandboxesSettings />}
-        {active === "runtime" && admin && <>
-          <RuntimeSettings />
-          {directory && <TelemetrySettings />}
-        </>}
+        {active === "telemetry" && admin && <TelemetrySettings />}
+        {active === "runtime" && admin && <RuntimeSettings />}
         {active === "memory" && admin && <HindsightSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
         {active === "slack" && (admin

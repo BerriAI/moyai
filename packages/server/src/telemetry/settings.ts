@@ -1,6 +1,6 @@
 import type { Store } from "../db/store.js"
 
-/** Admin toggle in Settings > Runtime > Telemetry. Missing means on. */
+/** Admin toggle in Settings > Telemetry. Missing means on. */
 export const TELEMETRY_SETTINGS_KEY = "telemetry"
 
 export async function readTelemetryEnabled(store: Pick<Store, "getSetting">): Promise<boolean> {
