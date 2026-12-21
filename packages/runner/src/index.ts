@@ -1,11 +1,13 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
 import { execFile } from "node:child_process"
+import { AsyncLocalStorage } from "node:async_hooks"
 import { lstatSync } from "node:fs"
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
+import websocket from "@fastify/websocket"
 import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
@@ -36,6 +38,9 @@ import { computerEvents } from "./computer/events.js"
 import { slackServer } from "./slack.js"
 import { registerSkills } from "./skills.js"
 import { registerImages } from "./images.js"
+import { publicationsPath, registerPublications } from "./publications.js"
+import { registerRunnerPreview } from "./preview.js"
+import { registerOnePassword } from "./onepassword.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
@@ -48,6 +53,7 @@ import { WorkloadIdentityLease } from "./workload-identity.js"
 import { checkoutChanges, GitPatchError, GitPushError, pushWorkspaceBranch, rebaseWorkspaceBranch, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 import { listWorkspaceDirectory, readWorkspaceFile, WorkspaceReadError } from "./workspace-files.js"
 import {
+  addRedactedSecret,
   initRunnerTelemetry,
   redactRunnerError,
   redactRunnerText,
@@ -113,7 +119,10 @@ function collectTurnSecrets(req: {
   slackToken?: string
   delegation?: { token?: string }
   uploadToken?: string
+  publication?: { token: string; previewKey?: string }
+  knowledge?: { token?: string }
   sessionLookup?: { token?: string }
+  onePasswordGrant?: string
   orchestration?: { token?: string }
   hindsight?: { token?: string }
   acpPeerToken?: string
@@ -142,7 +151,13 @@ function collectTurnSecrets(req: {
   if (req.slackToken) secrets.push(req.slackToken)
   if (req.delegation?.token) secrets.push(req.delegation.token)
   if (req.uploadToken) secrets.push(req.uploadToken)
+  if (req.publication) {
+    secrets.push(req.publication.token)
+    if (req.publication.previewKey) secrets.push(req.publication.previewKey)
+  }
+  if (req.knowledge?.token) secrets.push(req.knowledge.token)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
+  if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
   if (req.acpPeerToken) secrets.push(req.acpPeerToken)
@@ -160,7 +175,7 @@ function collectTurnSecrets(req: {
   return secrets
 }
 
-const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/skills/mcp", "/slack-files/mcp"])
+const localMcpRoutes = new Set(["/background-wait/mcp", "/computer/mcp", "/images/mcp", "/onepassword/mcp", "/skills/mcp", "/slack-files/mcp", publicationsPath])
 
 export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const workspaceDir = options.workspaceDir ?? process.env.MOYAI_WORKSPACE_DIR ?? "/workspace"
@@ -183,6 +198,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     },
   })
   void app.register(fastifyRateLimit, { max: 300, timeWindow: "1 minute" })
+  void app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   const activity = new ActivityTracker()
   const bootId = randomUUID()
   const sandboxId = process.env.OPENSANDBOX_ID
@@ -212,6 +228,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
+  const publications = registerPublications(app, workspaceDir)
+  const onePassword = registerOnePassword(app)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
@@ -220,6 +238,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   let turn: TurnStream | undefined
   let previousPrincipal: string | null | undefined
   let nativeStateKey: string | undefined
+  // Once a field has been read, only resume an ID issued by a subsequent
+  // turn on this binding. Null blocks all resumes until we see a fresh ID.
+  let allowedNativeSessionId: string | null | undefined
+  let nativeResetPending = false
+  async function discardNativeState() {
+    nativeResetPending = true
+    await bridge.clear()
+    await resetAgent()
+    nativeResetPending = false
+  }
   let steering: TurnSteering | undefined
   registerSteering(app, () => steering)
   const acpPeer = registerAcpServer(app, {
@@ -408,6 +436,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const state = activity.getActivity()
     return !resetting && !isRestorePending() && state.sessionId === sessionId && state.writerEpoch === writerEpoch
   }
+  const preview = registerRunnerPreview(app, ownsGitWorkspace)
 
   app.get("/git", async (request, reply) => {
     const query = request.query as { sessionId?: string; writerEpoch?: string; path?: unknown }
@@ -628,6 +657,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       )
       previousPrincipal = undefined
       nativeStateKey = undefined
+      allowedNativeSessionId = undefined
+      nativeResetPending = false
       if (bind) activity.bind(bind, 0)
       allowedOrigins = nextOrigins
       return reply.send({ ok: true })
@@ -727,7 +758,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     // The ack is a fence: callers persist retryable failures on it and the user's
     // retry turn must be admissible, so it cannot precede the workspace release.
     if (interrupted) await activity.whenReleased(runId)
-    return reply.send({ ok: interrupted })
+    const retired = turn?.runId === runId && turn.nativeSessionId() === null
+    return reply.send({ ok: interrupted, ...(retired && { nativeSessionId: null }) })
   })
 
   app.post("/approvals/:approvalId/decide", async (request, reply) => {
@@ -812,6 +844,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
+    // The server can miss the retirement event and retry the old ID across
+    // multiple failed turns. An intervening turn alone cannot lift the fence.
+    if (allowedNativeSessionId !== undefined && parsed.nativeSessionId !== allowedNativeSessionId) {
+      parsed.nativeSessionId = null
+    }
     const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
@@ -837,13 +874,25 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     reply.raw.setHeader(RUNNER_BOOT_ID_HEADER, bootId)
     stream.attach(reply.raw, 0)
     const secrets = collectTurnSecrets(parsed)
-    const hasPersonalSecrets = Object.keys(parsed.personalSecrets ?? {}).length > 0
+    let hasPersonalSecrets = Object.keys(parsed.personalSecrets ?? {}).length > 0
     const missingUploadServer = parsed.uploadToken && !readInput
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
+    let hasReply = false
+    let reportedLongWait = false
+    const reportLongWait = (message: string) => {
+      if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
+      reportedLongWait = true
+      stream.emit({ type: "status", code: "long_wait", message }, secrets)
+    }
     const emit = (event: RunnerStreamEvent) => {
+      if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
+      if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
+      if (event.type === "tool_call" && event.name === "Compact conversation") {
+        reportLongWait("I’m compacting the conversation so I can continue.")
+      }
       if (event.type === "complete" || event.type === "error") terminal = event
-      else if (!hasPersonalSecrets || (event.type !== "delta" && event.type !== "thought_delta")) stream.emit(event, secrets)
+      else stream.emit(event, secrets)
     }
 
     await withRedactedSecrets(secrets, () =>
@@ -858,6 +907,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         },
         async () => {
           let workspaceLost = false
+          if (nativeResetPending) await discardNativeState()
           if (agentIsolation && previousPrincipal === undefined && !parsed.restoreUrl) parsed.nativeSessionId = null
           if (principalChanged) {
             await resetAgent()
@@ -969,6 +1019,20 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               AbortSignal.any([controller.signal, resumePreparation.signal])).catch(() => {})
             : undefined
           const additionalServers: Record<string, { url: string; token: string }> = {}
+          if (parsed.onePasswordGrant) {
+            const local = onePassword.begin(parsed.onePasswordGrant, controller.signal, AsyncLocalStorage.bind((value: string) => {
+              // A command can print the field into the adapter's private transcript
+              // before stream redaction. Retire it before exposing the file path.
+              allowedNativeSessionId = null
+              nativeStateKey = undefined
+              stream.emit({ type: "native_session", nativeSessionId: null }, secrets)
+              hasPersonalSecrets = true
+              secrets.push(value)
+              addRedactedSecret(value)
+            }))
+            if (local) additionalServers.onepassword = local
+            delete parsed.onePasswordGrant
+          }
           const prepared = await skills.begin(parsed, controller.signal)
           if (slack) {
             additionalServers.slack = slack
@@ -989,7 +1053,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
-          const waitServer = waits.begin(controller.signal)
+          const publicationServer = publications.begin(parsed, controller.signal)
+          if (publicationServer) additionalServers.publications = publicationServer
+          preview.bind(parsed.sessionId, parsed.writerEpoch, parsed.publication?.previewKey)
+          delete parsed.publication
+          const waitServer = waits.begin(controller.signal, () => reportLongWait("I’m waiting for the background task to finish."))
           if (waitServer) additionalServers.wait = waitServer
           const local = computer?.begin(parsed, controller.signal)
           const tokens = [local, prepared?.skillServer, ...Object.values(additionalServers)].flatMap(server => server ? [server.token] : [])
@@ -1014,9 +1082,19 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         }
       })
       .finally(() => images.end())
+      .finally(() => publications.end())
+      .finally(() => onePassword.end())
       .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
       .finally(async () => {
+        const nativeId = stream.nativeSessionId()
+        if (nativeId === null) {
+          await discardNativeState().catch(() => {
+            terminal = { type: "error", message: "Could not clear the private agent session." }
+          })
+        } else if (allowedNativeSessionId !== undefined && nativeId !== undefined) {
+          allowedNativeSessionId = nativeId
+        }
         if (resumePreparation) {
           resumePreparation.abort()
           await bridge.discardRestoredResume(parsed.runId)

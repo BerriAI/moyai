@@ -6,6 +6,7 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
+import type { Goal, GoalState } from "../runtime/goals.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import {
   SandboxPluginSchema,
@@ -187,8 +188,15 @@ export interface Store {
   saveWake(wake: SessionWake): Promise<void>
   removeWake(sessionId: string, id: string): Promise<void>
 
+  // Persistent goals, one per session, serialized with the owning session.
+  sessionGoal(sessionId: string): Promise<Goal | null>
+  saveGoal(goal: Goal): Promise<void>
+  removeGoal(sessionId: string): Promise<void>
+  listGoals(states: GoalState[]): Promise<Goal[]>
+
   // Sessions
   createSession(session: Session): Promise<Session>
+  reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null>
   getSession(id: string, lock?: "update"): Promise<Session | null>
   listFolders(userId: string): Promise<SessionFolder[]>
   setDefaultFolder(userId: string, folderId: string | null, scopedId?: string): Promise<boolean>
@@ -239,6 +247,10 @@ export interface Store {
     options?: PreviewOptions,
   ): Promise<SessionEvent>
   listEvents(sessionId: string, afterSeq?: number, limit?: number, throughSeq?: number): Promise<SessionEvent[]>
+  lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string): Promise<Record<string, unknown> | undefined>
+  previewSessionId(id: string, ownerId: string): Promise<string | undefined>
+  previewIdByName(sessionId: string, name: string): Promise<string | undefined>
+  consumePreviewTicket(nonce: string, expires: number): Promise<boolean>
   /** Optional cross-process push notification when a session appends an event. */
   subscribeEvents?(sessionId: string, onNotify: () => void, onDisconnect?: () => void): () => void
   /** Optional cross-process push notification when a user's session list changes. */
@@ -247,7 +259,7 @@ export interface Store {
   isEventPushConnected?(): boolean
   copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string): Promise<void>
   latestSwitch(sessionId: string): Promise<SessionEvent["payload"] | undefined>
-  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; background?: boolean } | undefined>
+  turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; background?: boolean; interactive?: boolean } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff" | "in-place-handoff"): Promise<TranscriptContext>
@@ -1076,6 +1088,29 @@ export class PostgresStore implements Store {
     await this.db.execute(sql`DELETE FROM session_wakeups WHERE id = ${id} AND session_id = ${sessionId}`)
   }
 
+  async sessionGoal(sessionId: string) {
+    const { rows } = await this.db.execute<{ payload: Goal }>(
+      sql`SELECT payload FROM session_goals WHERE session_id = ${sessionId}`)
+    return rows[0]?.payload ?? null
+  }
+
+  async saveGoal(goal: Goal) {
+    await this.db.execute(sql`INSERT INTO session_goals(session_id, state, payload)
+      VALUES (${goal.sessionId}, ${goal.state}, ${JSON.stringify(goal)}::jsonb)
+      ON CONFLICT (session_id) DO UPDATE SET state = excluded.state, payload = excluded.payload`)
+  }
+
+  async removeGoal(sessionId: string) {
+    await this.db.execute(sql`DELETE FROM session_goals WHERE session_id = ${sessionId}`)
+  }
+
+  async listGoals(states: GoalState[]) {
+    if (!states.length) return []
+    const { rows } = await this.db.execute<{ payload: Goal }>(
+      sql`SELECT payload FROM session_goals WHERE state IN (${sql.join(states.map(state => sql`${state}`), sql`, `)}) ORDER BY session_id`)
+    return rows.map(row => row.payload)
+  }
+
   async createSession(s: Session): Promise<Session> {
     if (!s.folderId) return this.insertSession(s)
     return this.db.transaction(async tx => {
@@ -1105,6 +1140,15 @@ export class PostgresStore implements Store {
     await insert
     await this.notifyUserSessions(this.db, s.userId)
     return s
+  }
+
+  async reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null> {
+    const [chat] = await this.db.update(sessionsTable)
+      .set({ title: sql`CASE WHEN title_edited THEN title ELSE ${title} END` })
+      .where(and(eq(sessionsTable.userId, userId), eq(sessionsTable.botId, botId), sql`is_bot_chat`)).returning()
+    if (!chat) return null
+    await this.notifyUserSessions(this.db, userId)
+    return mapSession(chat)
   }
 
   async getSession(id: string, lock?: "update"): Promise<Session | null> {
@@ -1450,6 +1494,28 @@ export class PostgresStore implements Store {
     }))
   }
 
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+    const { rows: [event] } = await this.db.execute<{ payload: Record<string, unknown> }>(sql`
+      SELECT payload FROM session_events WHERE session_id = ${sessionId} AND kind = ${kind}
+        AND payload->>'id' = ${id} ORDER BY seq DESC LIMIT 1`)
+    return event?.payload
+  }
+
+  async previewSessionId(id: string, ownerId: string) {
+    const { rows: [event] } = await this.db.execute<{ session_id: string }>(sql`
+      SELECT event.session_id FROM session_events event JOIN sessions session ON session.id = event.session_id
+      WHERE event.kind = 'preview_published' AND event.payload->>'id' = ${id} AND session.user_id = ${ownerId}
+      LIMIT 1`)
+    return event?.session_id
+  }
+
+  async previewIdByName(sessionId: string, name: string) {
+    const { rows: [event] } = await this.db.execute<{ id: string }>(sql`
+      SELECT payload->>'id' AS id FROM session_events WHERE session_id = ${sessionId} AND kind = 'preview_published'
+        AND lower(payload->>'name') = ${name.toLowerCase()} ORDER BY seq DESC LIMIT 1`)
+    return event?.id
+  }
+
   async copyTranscript(source: Session, targetId: string, kinds: readonly SessionEventKind[], harnessName: string) {
     const copied = await this.db.execute(sql`
       INSERT INTO session_events (id, session_id, seq, kind, payload, created_at)
@@ -1502,9 +1568,10 @@ export class PostgresStore implements Store {
   }
 
   async turnStart(sessionId: string, runId: string) {
-    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; background?: boolean }>(sql`
+    const result = await this.db.execute<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; background?: boolean; interactive?: boolean }>(sql`
       SELECT seq, payload->'mentions' AS mentions, payload->'source' AS source,
-        payload->'uploads' AS uploads, payload->'taskOrigin' AS "taskOrigin", payload->'background' AS background FROM session_events
+        payload->'uploads' AS uploads, payload->'taskOrigin' AS "taskOrigin", payload->'background' AS background,
+        payload->'interactive' AS interactive FROM session_events
       WHERE session_id = ${sessionId} AND run_id = ${runId} AND kind = 'user_message'
       ORDER BY seq ASC LIMIT 1
     `)
@@ -1977,6 +2044,22 @@ export class PostgresStore implements Store {
     return row ? mapUser(row) : null
   }
 
+  async consumePreviewTicket(nonce: string, expires: number): Promise<boolean> {
+    const result = await this.db.execute(sql`
+      WITH expired AS (
+        DELETE FROM consumed_preview_tickets WHERE nonce IN (
+          SELECT nonce FROM consumed_preview_tickets
+          WHERE expires_at <= now() ORDER BY expires_at LIMIT 50 FOR UPDATE SKIP LOCKED
+        )
+      )
+      INSERT INTO consumed_preview_tickets (nonce, expires_at)
+      SELECT ${nonce}, ${new Date(expires).toISOString()}::timestamptz
+      WHERE ${new Date(expires).toISOString()}::timestamptz > now()
+      ON CONFLICT DO NOTHING RETURNING nonce
+    `)
+    return result.rows.length === 1
+  }
+
   async findUserByGrant(grantId: string): Promise<DirectoryUser | null> {
     const [row] = await this.db.select().from(usersTable).where(sql`${grantId} = ANY(${usersTable.grantIds})`).limit(1)
     return row ? mapUser(row) : null
@@ -2133,6 +2216,19 @@ export class PostgresStore implements Store {
 }
 
 export class MemoryStore implements Store {
+  async lastPublication(sessionId: string, kind: "artifact_published" | "preview_published", id: string) {
+    return this.events.get(sessionId)?.findLast(event => event.kind === kind && event.payload.id === id)?.payload
+  }
+  async previewSessionId(id: string, ownerId: string) {
+    for (const [sessionId, events] of this.events) {
+      if (this.sessions.get(sessionId)?.userId === ownerId && events.some(event => event.kind === "preview_published" && event.payload.id === id)) return sessionId
+    }
+  }
+  async previewIdByName(sessionId: string, name: string) {
+    const id = this.events.get(sessionId)?.findLast(event => event.kind === "preview_published" &&
+      typeof event.payload.name === "string" && event.payload.name.toLowerCase() === name.toLowerCase())?.payload.id
+    return typeof id === "string" ? id : undefined
+  }
   private folders = new Map<string, SessionFolder & { userId: string }>()
 
   async listFolders(userId: string) {
@@ -2332,6 +2428,21 @@ export class MemoryStore implements Store {
     if (this.wakes.get(id)?.sessionId === sessionId) this.wakes.delete(id)
   }
 
+  private goals = new Map<string, Goal>()
+
+  async sessionGoal(sessionId: string) {
+    const goal = this.goals.get(sessionId)
+    return goal ? structuredClone(goal) : null
+  }
+
+  async saveGoal(goal: Goal) { this.goals.set(goal.sessionId, structuredClone(goal)) }
+
+  async removeGoal(sessionId: string) { this.goals.delete(sessionId) }
+
+  async listGoals(states: GoalState[]) {
+    return [...this.goals.values()].filter(goal => states.includes(goal.state)).map(goal => structuredClone(goal))
+  }
+
   async createSession(s: Session): Promise<Session> {
     if (s.folderId && this.folders.get(s.folderId)?.userId !== s.userId) s = { ...s, folderId: null }
     if (s.isBotChat) {
@@ -2347,6 +2458,14 @@ export class MemoryStore implements Store {
     this.notifyUserSessions(s.userId)
     return { ...s }
   }
+  async reuseBotChat(userId: string, botId: string, title: string): Promise<Session | null> {
+    const chat = [...this.sessions.values()].find(row => row.isBotChat && row.userId === userId && row.botId === botId)
+    if (!chat) return null
+    if (!chat.titleEdited) chat.title = title
+    this.notifyUserSessions(userId)
+    return { ...chat }
+  }
+
   async getSession(id: string): Promise<Session | null> {
     const s = this.sessions.get(id)
     return s ? { ...s } : null
@@ -2402,6 +2521,7 @@ export class MemoryStore implements Store {
   async deleteSession(id: string): Promise<boolean> {
     const existing = this.sessions.get(id)
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
+    this.goals.delete(id)
     this.sidebarMessages.delete(id)
     this.events.delete(id)
     this.images.delete(id)
@@ -2583,7 +2703,7 @@ export class MemoryStore implements Store {
 
   async turnStart(sessionId: string, runId: string) {
     const event = this.events.get(sessionId)?.find(e => e.runId === runId && e.kind === "user_message")
-    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, background: event.payload.background === true }
+    if (event) return { seq: event.seq, mentions: event.payload.mentions, source: event.payload.source, uploads: event.payload.uploads, taskOrigin: event.payload.taskOrigin, background: event.payload.background === true, interactive: event.payload.interactive === true }
   }
 
   async pendingTaskFollowup(sessionId: string) {
@@ -2871,6 +2991,18 @@ export class MemoryStore implements Store {
 
   private users = new Map<string, DirectoryUser>()
   private settings = new Map<string, StoredSetting>()
+  private consumedPreviewTickets = new Map<string, number>()
+
+  async consumePreviewTicket(nonce: string, expires: number): Promise<boolean> {
+    const now = Date.now()
+    if (expires <= now) return false
+    for (const [key, deadline] of this.consumedPreviewTickets) {
+      if (deadline <= now) this.consumedPreviewTickets.delete(key)
+    }
+    if (this.consumedPreviewTickets.has(nonce)) return false
+    this.consumedPreviewTickets.set(nonce, expires)
+    return true
+  }
 
   async getUser(id: string): Promise<DirectoryUser | null> {
     const user = this.users.get(id)

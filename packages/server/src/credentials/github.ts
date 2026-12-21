@@ -8,7 +8,7 @@ import type { GitHubAccess, GitHubWriteMode, RepositoryWorkspaceContext } from "
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import type { SecretBox } from "../workspace/messages.js"
 import { relayGraphql } from "./github-graphql.js"
-import { activeCredentialGrant, humanRunPrincipal, type CredentialGrant } from "./grants.js"
+import { activeCredentialGrant, humanRunPrincipal, inheritedTaskScope, type CredentialGrant } from "./grants.js"
 
 function parseRepository(repository: string) {
   const match = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(repository)
@@ -26,7 +26,7 @@ export class GitHubCredentials {
 
   async context(run: Run): Promise<RepositoryWorkspaceContext> {
     const userId = humanRunPrincipal(run)
-    if (userId) return this.github.workspaceContext(userId)
+    if (userId && !await inheritedTaskScope(this.store, run)) return this.github.workspaceContext(userId)
     return { promptPrefix: "", workspaceFiles: { ".moyai/repositories.json": '{"organization":null,"repositories":[]}\n' }, env: {} }
   }
 

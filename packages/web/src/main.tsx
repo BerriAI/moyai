@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -12,7 +12,7 @@ import { SlackSessions, useSlackSessions, useSlackThread } from "./components/Sl
 import { Sidebar } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
-import type { OrganizationAction } from "./components/SessionHistory"
+import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { ArtifactLibrary } from "./components/Artifacts"
 import { SkillsPanel } from "./components/Skills"
@@ -122,7 +122,12 @@ function App({ account, onAccountChange }: {
     : undefined
   const pendingSkillRef = React.useRef(pendingSkill)
   pendingSkillRef.current = pendingSkill
+  // Counts navigation intents the moment they're requested — the rendered
+  // route in routeRef lags until React commits. Replace navigations are
+  // transient updates (search edits, canonical fixes), not the person moving.
+  const navigationEpoch = React.useRef(0)
   const navigate = React.useCallback((next: AppRoute, options?: { replace?: boolean; pendingSkill?: SkillRef; approvalId?: string }) => {
+    if (!options?.replace) navigationEpoch.current++
     setApprovalTarget(next.tab === "sessions" && options?.approvalId
       ? { sessionId: next.sessionId, id: options.approvalId } : undefined)
     if (next.tab === "sessions") {
@@ -297,6 +302,63 @@ function App({ account, onAccountChange }: {
 
   const selectSession = (id: string | null) => {
     navigateSession(id)
+  }
+
+  // The bots rail icon lands in a bot chat; its sidebar covers navigation, and
+  // the catalog stays behind the explicit "All Bots" links for management.
+  const openingBots = React.useRef(false)
+  const [botsOpenError, setBotsOpenError] = React.useState("")
+  // The notice explains the landing that just happened; leaving the catalog
+  // retires it so history or a direct URL doesn't resurface it.
+  React.useEffect(() => {
+    if (activeTab !== "bots") setBotsOpenError("")
+  }, [activeTab])
+  const openBots = async () => {
+    setMobileOpen(false)
+    const selected = sessions.find(s => s.id === activeSessionIdRef.current)
+    if (routeRef.current.tab === "sessions" && selected?.botId && selected.isBotChat) {
+      setSessionsCollapsed(false)
+      return
+    }
+    const recent = sessions
+      .filter(s => s.isBotChat && s.botId && s.status !== "archived")
+      .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))[0]
+    if (recent) {
+      setSessionsCollapsed(false)
+      navigateSession(recent.id)
+      return
+    }
+    if (openingBots.current) return
+    setBotsOpenError("")
+    // Until the session list has loaded, an existing chat may just not be
+    // visible yet; the catalog avoids starting a chat nobody asked for.
+    if (!foldersLoaded) return navigate(defaultRoute("bots"))
+    openingBots.current = true
+    // The person moved on while a request was pending when any navigation was
+    // requested since the click (the epoch counts them synchronously), or the
+    // rendered page changed another way, such as browser history.
+    const routeKey = (r: AppRoute) => r.tab === "sessions" ? `sessions:${r.sessionId ?? ""}` : r.tab
+    const origin = routeKey(routeRef.current)
+    const epoch = navigationEpoch.current
+    const moved = () => navigationEpoch.current !== epoch || routeKey(routeRef.current) !== origin
+    try {
+      const { bots } = await api.listBots()
+      if (moved()) return
+      const bot = bots.find(b => b.enabled)
+      if (bot) {
+        const { session } = await api.openBotChat(bot.id)
+        if (moved()) return
+        setSessionsCollapsed(false)
+        navigateSession(session.id)
+        void refreshSessions().catch(() => {})
+        return
+      }
+    } catch (error) {
+      if (moved()) return
+      setBotsOpenError(errorMessage(error))
+    }
+    finally { openingBots.current = false }
+    navigate(defaultRoute("bots"))
   }
 
   function openSettings(section: SettingsSection) {
@@ -745,6 +807,25 @@ function App({ account, onAccountChange }: {
   }
 
   const listed = sessions.find(item => item.id === activeSession?.id)
+  const syncedListedRef = React.useRef<Session | undefined>(undefined)
+  React.useEffect(() => {
+    if (!activeSession || !listed || syncedListedRef.current === listed) return
+    syncedListedRef.current = listed
+    const current = activeSession.goal
+    const next = listed.goal
+    if (next && (!current || next.updatedAt > current.updatedAt)) {
+      setActiveSession(session => session && session.id === activeSession.id ? { ...session, goal: next } : session)
+    } else if (!next && current && current.state in goalStateLabel) {
+      void refreshAfterSessionChange(activeSession.id)
+    }
+  }, [activeSession, listed])
+
+  const handleGoalChange = React.useCallback((sessionId: string, goal: SessionGoal | null) => {
+    setActiveSession(current => current && current.id === sessionId ? { ...current, goal } : current)
+    setSessions(current => current.map(item =>
+      item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
+    ))
+  }, [])
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
@@ -757,6 +838,7 @@ function App({ account, onAccountChange }: {
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
+        onOpenBots={() => void openBots()}
         folders={folders}
         onOrganized={() => refreshSessions().catch(() => {})}
         sessions={sessions}
@@ -911,6 +993,7 @@ function App({ account, onAccountChange }: {
               await api.decideApproval(approvalId, approved)
               dismissApproval(approvalId)
             }}
+            onGoalChange={goal => activeSessionId && handleGoalChange(activeSessionId, goal ?? null)}
             onSendNow={queuesFollowUps ? async (activeRunId, queuedRunId) => {
               if (!activeSessionId) return
               try {
@@ -972,6 +1055,7 @@ function App({ account, onAccountChange }: {
           <BotsPanel
             accountId={accountId}
             toolsEnabled={account?.skillsEnabled}
+            openError={botsOpenError}
             search={route.q}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onOpenSession={(id) => {

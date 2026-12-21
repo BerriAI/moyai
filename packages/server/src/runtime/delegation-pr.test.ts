@@ -375,6 +375,88 @@ it("traces MCP pull request failures before push and on push conflict without ch
   ])
   assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "prepare", "push", "publish"])
   assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, undefined, reason, undefined])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.failure_reason"]), [
+    "repo_outside_grant",
+    "default_branch_head",
+    reason,
+    undefined,
+  ])
+})
+
+it("records safe failure reasons for invalid arguments, handoff-required, and pre-MCP rejections", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+
+  const { config, sessions, run, store, runnerServer } = await setup()
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const pathname = new URL(url).pathname
+
+  // 1. Invalid arguments (short SHA) previously never created a moyai.open_pull_request span.
+  const secretValue = "not-a-sha-secret-value"
+  const invalid = await app.inject({
+    method: "POST", url: pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: { ...prInput, commit: secretValue } } },
+  })
+  assert.equal(invalid.statusCode, 200)
+  const validateSpan = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request" && s.attributes["moyai.pull_request.stage"] === "validate")
+  assert.ok(validateSpan, "must emit a validate span on invalid MCP arguments")
+  assert.equal(validateSpan.status.code, SpanStatusCode.ERROR)
+  assert.equal(validateSpan.attributes["moyai.pull_request.failure_reason"], "invalid_arguments")
+  assert.equal(validateSpan.attributes["moyai.pull_request.invalid_fields"], "commit")
+  assert.ok(!JSON.stringify(validateSpan.attributes).includes(secretValue), "must not leak argument values into span attributes")
+
+  // 2. Credential handoff required previously left the span status OK/UNSET with no failure reason.
+  t.mock.method(sessions.credentials.github, "originalRequester", async () => ({ ...run, id: "first", initiatorUserId: "original" }))
+  const handoff = await app.inject({
+    method: "POST", url: pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 2, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: { ...prInput, baseBranch: "main", asOriginalRequester: true } } },
+  })
+  assert.equal(handoff.statusCode, 200)
+  assert.equal(handoff.json().result.isError, true)
+  const handoffSpan = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request" && s.attributes["moyai.pull_request.failure_reason"] === "credential_handoff_required")
+  assert.ok(handoffSpan, "must record credential_handoff_required on span")
+  assert.equal(handoffSpan.status.code, SpanStatusCode.ERROR)
+
+  // 3. Pre-MCP auth/grant rejections record safe failure reason on the active span.
+  const tracer = trace.getTracer("test")
+  await tracer.startActiveSpan("http.delegation.invalid_grant", async parentSpan => {
+    const res = await app.inject({
+      method: "POST", url: pathname,
+      headers: { authorization: "Bearer bad-token", accept: "application/json, text/event-stream" },
+      payload: { id: 3, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+    })
+    assert.equal(res.statusCode, 401)
+    parentSpan.end()
+  })
+  const invalidGrantSpan = exporter.getFinishedSpans().find(s => s.name === "http.delegation.invalid_grant")
+  assert.equal(invalidGrantSpan?.attributes["moyai.delegation.failure_reason"], "invalid_grant")
+  assert.equal(invalidGrantSpan?.attributes["moyai.delegation.tool"], "open_pull_request")
+
+  await store.updateRun(run.id, { status: "completed" })
+  await tracer.startActiveSpan("http.delegation.inactive_grant", async parentSpan => {
+    const res = await app.inject({
+      method: "POST", url: pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 4, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+    })
+    assert.equal(res.statusCode, 403)
+    parentSpan.end()
+  })
+  const inactiveGrantSpan = exporter.getFinishedSpans().find(s => s.name === "http.delegation.inactive_grant")
+  assert.equal(inactiveGrantSpan?.attributes["moyai.delegation.failure_reason"], "inactive_grant")
+  assert.equal(inactiveGrantSpan?.attributes["moyai.delegation.tool"], "open_pull_request")
 })
 
 it("records a filtered exception for an unexpected MCP pull request failure", async t => {

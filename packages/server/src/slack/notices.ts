@@ -78,6 +78,9 @@ export class SlackNotices {
         if (sent && typeof notice === "string" && notice !== "message") return null
         if (sent && notice !== "message") current.sent = [...current.sent ?? [], kind]
         current.through = claimed.through
+        current.replyPosted = claimed.replyPosted
+        current.longWaitThrough = claimed.longWaitThrough
+        current.longWaitRetry = claimed.longWaitRetry
         current.pendingDirection = claimed.pendingDirection
         current.issue = claimed.issue
         current.refusal = claimed.refusal
@@ -94,7 +97,7 @@ export class SlackNotices {
     if (!run || (await this.workspace.current())?.installation !== watch.installation) return
     const session = await this.store.getSession(run.sessionId)
     if (!session || session.status === "archived") return
-    // Whatever the notice, a web-synced turn shares only the owner's messages. A final notice sends any still waiting.
+    // Whatever the notice, a web message turn shares only the owner's messages. A final notice sends any still waiting.
     if (watch.webMessages) return shareWebMessages(this.store, this.box, this.workspace, session, run, watch, renew)
     const sender = await this.workspace.messages.linkedSender(watch.installation, session, watch.target.senderId)
     if (sender?.linkId !== watch.linkId) {
