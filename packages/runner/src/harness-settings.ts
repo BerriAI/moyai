@@ -34,13 +34,34 @@ export function stripSettings(
   existing: Record<string, unknown>, previous: Record<string, unknown>,
   originals: Record<string, unknown> = {},
 ): Record<string, unknown> {
+  return stripObject(existing, previous, originals, "root")
+}
+
+type SettingsLevel = "root" | "marketplaces" | "nested"
+
+function childLevel(level: SettingsLevel, key: string): SettingsLevel {
+  return level === "root" && key === "extraKnownMarketplaces" ? "marketplaces" : "nested"
+}
+
+function stripObject(
+  existing: Record<string, unknown>, previous: Record<string, unknown>, originals: Record<string, unknown>,
+  level: SettingsLevel,
+): Record<string, unknown> {
   const base = { ...existing }
   for (const [key, prevValue] of Object.entries(previous)) {
     if (!(key in base)) continue
-    if (deepEqual(base[key], prevValue)) restoreOriginal(base, key, originals)
-    else if (isPlainObject(base[key]) && isPlainObject(prevValue)) {
-      const original = originals[key]
-      const stripped = stripSettings(base[key] as Record<string, unknown>, prevValue, isPlainObject(original) ? original : {})
+    const original = originals[key]
+    const applied = level === "marketplaces" && isPlainObject(original) && isPlainObject(prevValue)
+      ? mergeSettings(original, prevValue) : prevValue
+    const nestedLevel = childLevel(level, key)
+    const marketplaceMap = nestedLevel === "marketplaces" && isPlainObject(base[key]) && isPlainObject(prevValue)
+    if (!marketplaceMap && deepEqual(base[key], applied)) {
+      restoreOriginal(base, key, originals)
+      continue
+    }
+    if (level !== "marketplaces" && isPlainObject(base[key]) && isPlainObject(prevValue)) {
+      const stripped = stripObject(base[key] as Record<string, unknown>, prevValue, isPlainObject(original) ? original : {},
+        nestedLevel)
       if (Object.keys(stripped).length === 0 && !isPlainObject(original)) delete base[key]
       else base[key] = stripped
     }
@@ -53,13 +74,15 @@ function restoreOriginal(base: Record<string, unknown>, key: string, originals: 
   else delete base[key]
 }
 
-function overwrittenSettings(existing: unknown, overrides: Record<string, unknown>): Record<string, unknown> {
+function overwrittenSettings(
+  existing: unknown, overrides: Record<string, unknown>, level: SettingsLevel = "root",
+): Record<string, unknown> {
   if (!isPlainObject(existing)) return {}
   return Object.fromEntries(Object.entries(overrides).flatMap(([key, override]) => {
     if (!Object.hasOwn(existing, key)) return []
     const value = existing[key]
-    if (!isPlainObject(value) || !isPlainObject(override)) return [[key, value]]
-    const originals = overwrittenSettings(value, override)
+    if (level === "marketplaces" || !isPlainObject(value) || !isPlainObject(override)) return [[key, value]]
+    const originals = overwrittenSettings(value, override, childLevel(level, key))
     return Object.keys(originals).length || !Object.keys(value).length ? [[key, originals]] : []
   }))
 }
@@ -89,7 +112,7 @@ async function containedTarget(root: string, base: string, relPath: string): Pro
   if (ancestorReal !== rootReal && !ancestorReal.startsWith(rootReal + sep)) return undefined
   const stats = await lstat(target).catch(() => undefined)
   if (stats?.isSymbolicLink()) return undefined
-  return relative(root, target)
+  return relative(rootReal, resolve(ancestorReal, relative(ancestor, target)))
 }
 
 type AppliedDocument = { file: string; settings: Record<string, unknown>; originals?: Record<string, unknown> }

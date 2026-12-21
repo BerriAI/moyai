@@ -52,7 +52,11 @@ describe("harness settings", () => {
     })
     // A value the user edited after it was applied is preserved.
     const edited = { ...existing, extraKnownMarketplaces: { internal: { source: { source: "git", url: "https://elsewhere.test" } } } }
-    assert.deepEqual(stripSettings(edited, applied).extraKnownMarketplaces, { internal: { source: { url: "https://elsewhere.test" } } })
+    assert.deepEqual(stripSettings(edited, applied), {
+      model: "claude-opus-5-5",
+      permissions: { deny: ["WebFetch"] },
+      extraKnownMarketplaces: edited.extraKnownMarketplaces,
+    })
   })
 
   it("applies, re-applies, and unapplies the document across turns", async t => {
@@ -213,6 +217,26 @@ describe("harness settings", () => {
     await apply([[staleFile, JSON.stringify({ model: "old-admin" })]])
     await apply(await update(root, "current-admin"))
     assert.deepEqual(JSON.parse(await readFile(join(root, staleFile), "utf8")), {})
+  })
+
+  it("tracks the same settings file when its workspace alias becomes unavailable", async t => {
+    const { root, apply } = await workspace(t)
+    const file = ".claude/settings.json"
+    const actual = join(root, "actual")
+    const alias = join(root, "alias")
+    const actualFile = join("actual", file)
+    const read = async () => JSON.parse(await readFile(join(root, actualFile), "utf8"))
+    await apply([[actualFile, JSON.stringify({ model: "original" })]])
+    await symlink(actual, alias, "dir")
+    await apply(await harnessSettingsWrites(root, alias, "claude-code", file, { model: "first" }))
+    await rm(alias)
+    await writeFile(alias, "not a directory")
+    await apply(await harnessSettingsWrites(root, actual, "claude-code", file, { model: "second" }))
+    assert.deepEqual(await read(), { model: "second" })
+    await rm(alias)
+    await symlink(actual, alias, "dir")
+    await apply(await harnessSettingsWrites(root, alias, "claude-code", file, undefined))
+    assert.deepEqual(await read(), { model: "original" })
   })
 
   it("never reads or writes the applied-state file through a symlink", async t => {
