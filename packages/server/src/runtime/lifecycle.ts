@@ -2520,8 +2520,10 @@ export class SessionOrchestrator {
                 currentSegment += event.text
                 if (!firstTokenRecorded) {
                   firstTokenRecorded = true
-                  span.addEvent("first_token")
-                  turnSpan.addEvent("first_token")
+                  if (!resumedStream) {
+                    span.addEvent("first_token")
+                    turnSpan.addEvent("first_token")
+                  }
                   const ttfr = resumedStream ? moyaiMetrics.resumedTimeToFirstOutputMs : moyaiMetrics.timeToFirstOutputMs
                   ttfr.record(Date.now() - startedAt, {
                     harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
