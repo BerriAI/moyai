@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import type { PullRequestReviewLoop } from "../runtime/pr-review-loop.js"
+import type { PullRequestEvents } from "../runtime/pr-review-loop.js"
 import { applicationOrigin, getRequestUser } from "../auth/auth.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
 import type { GitHubConnections } from "../github-connections.js"
@@ -165,8 +165,8 @@ function verifyGitHubSignature(rawBody: Buffer | undefined, signature: unknown, 
   return equalSecret(signature, `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`)
 }
 
-/** GitHub App webhook feeding the pull request review loop (POST /hooks/github). */
-export function registerGitHubHook(app: FastifyInstance, config: AppConfig, store: Store, reviews: PullRequestReviewLoop, connections: GitHubConnections): void {
+/** GitHub App webhook for PR tracking and session watches (POST /hooks/github). */
+export function registerGitHubHook(app: FastifyInstance, config: AppConfig, store: Store, events: PullRequestEvents, connections: GitHubConnections): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
     const rawBodies = new WeakMap<FastifyRequest, Buffer>()
@@ -196,7 +196,7 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
       }
       try {
-        const result = await reviews.handleWebhook(event, body as Record<string, unknown>, deliveryId)
+        const result = await events.handleWebhook(event, body as Record<string, unknown>, deliveryId)
         return { ok: true, deduplicated: false, deliveryId, ...result }
       } catch {
         // Release the claim so GitHub's retry of this delivery is processed, not deduplicated.

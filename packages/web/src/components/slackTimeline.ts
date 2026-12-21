@@ -61,7 +61,7 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
     const body = deleted.has(ts) ? "Message deleted" : remote?.edited ? remote.text : legacy ? authored(text) : text
     const slack: SlackMessageView = {
       channel: origin?.channel ?? page!.channel, threadTs: page?.threadTs, senderId, ts, mine, edited: remote?.edited,
-      author: mine ? "You" : senderId, text: slackVisibleText(slackMarkdown(body), page?.botUserId),
+      author: mine ? "You" : senderId, text: slackVisibleText(slackMarkdown(body), page?.botUserId, page?.users),
     }
     if (!mine && remote?.senderId === senderId && remote.author !== "You") slack.author = remote.author
     if (!deleted.has(ts)) {
@@ -82,7 +82,7 @@ export function slackTimeline(events: SessionEvent[], page?: SlackThreadPage) {
       const mine = !message.bot && message.senderId === page!.senderId
       const slack: SlackMessageView = { ...message, channel: page!.channel, threadTs: page!.threadTs, mine,
         author: mine ? "You" : message.author === "You" ? message.senderId : message.author,
-        text: slackVisibleText(slackMarkdown(message.text), page!.botUserId) }
+        text: slackVisibleText(slackMarkdown(message.text), page!.botUserId, page!.users) }
       const id = `slack-${message.ts}`
       result.push({ id, sessionId: events[0]?.sessionId ?? "", runId: id, kind: "user_message",
         seq: 0, createdAt: new Date(Number(message.ts) * 1000).toISOString(), payload: { text: slack.text, slack } })

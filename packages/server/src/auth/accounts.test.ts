@@ -308,16 +308,17 @@ describe("accounts, roles and settings", () => {
         { id: "codex", name: "Codex", description: "OpenAI Codex via ACP v1 stdio adapter", disabled: false },
         { id: "hermes", name: "Hermes", description: "Hermes coding harness via native ACP v1 stdio mode", disabled: false },
         { id: "antigravity", name: "Antigravity", description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode", disabled: false },
+        { id: "opencode", name: "OpenCode", description: "OpenCode coding agent via native ACP v1 stdio mode", disabled: false },
         { id: "custom", name: "Custom ACP Harness", description: "Bring your own ACP v1 compliant coding harness", disabled: false },
       ],
     })
 
     assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["warp"] })).statusCode, 400)
-    const everything = await call("PUT", path, admin, { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "custom"] })
+    const everything = await call("PUT", path, admin, { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "custom"] })
     assert.equal(everything.statusCode, 400)
     assert.match(everything.json().error, /At least one harness must stay enabled\./)
     const duplicated = await call("PUT", path, admin,
-      { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "custom", "claude-code"] })
+      { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "custom", "claude-code"] })
     assert.equal(duplicated.statusCode, 400)
     assert.equal(await store.getSetting("disabled_harnesses"), null)
 
@@ -327,11 +328,123 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual((await store.getSetting("disabled_harnesses"))?.value, { disabledHarnessIds: ["hermes", "codex"] })
     assert.deepEqual((await call("GET", path, admin)).json().disabledHarnessIds, ["codex", "hermes"])
     const catalog = await call("GET", "/api/harnesses", member)
-    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["claude-code", "antigravity", "custom"])
+    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["claude-code", "antigravity", "opencode", "custom"])
 
     assert.equal((await call("PUT", path, admin, { disabledHarnessIds: [] })).statusCode, 200)
     assert.equal(await store.getSetting("disabled_harnesses"), null)
-    assert.equal((await call("GET", "/api/harnesses", member)).json().harnesses.length, 5)
+    assert.equal((await call("GET", "/api/harnesses", member)).json().harnesses.length, 6)
+  })
+
+  it("applies harness restrictions only to the selected team's role and keeps global restrictions inherited", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, {
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    }), "__Host-moyai_account")
+    async function addUser(name: string, teamId: string, role: "member" | "admin" = "member") {
+      const email = `${name}@example.test`
+      const added = await call("POST", "/api/admin/users", admin, { name, email, teamId, role, password: memberPassword })
+      assert.equal(added.statusCode, 201)
+      const signedIn = await call("POST", "/api/auth/password", {}, { email, password: memberPassword })
+      return { id: added.json().user.id, cookies: cookieFrom(signedIn, "__Host-moyai_account") }
+    }
+    const member = await addUser("grace", "team-alpha")
+    const { cookies: teamAdmin } = await addUser("alan", "team-alpha", "admin")
+    const { cookies: otherTeam } = await addUser("linus", "team-beta")
+    const existing = await call("POST", "/api/sessions", member.cookies, { harnessId: "claude-code" })
+    assert.equal(existing.statusCode, 201)
+    const sessionId = existing.json().session.id
+    const path = "/api/admin/settings/harnesses"
+    const scope = `${path}?teamId=team-alpha&role=member`
+    assert.equal((await call("PUT", scope, member.cookies, { disabledHarnessIds: ["claude-code"] })).statusCode, 403)
+    assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["codex"] })).statusCode, 200)
+    const saved = await call("PUT", scope, admin, { disabledHarnessIds: ["claude-code"] })
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json().disabledHarnessIds, ["claude-code"])
+    assert.equal(saved.json().harnesses.find((harness: { id: string }) => harness.id === "codex").inherited, true)
+    assert.deepEqual((await call("GET", scope, admin)).json(), saved.json())
+    assert.equal((await call("PUT", scope, admin, { disabledHarnessIds: ["claude-code", "hermes", "antigravity", "opencode", "custom"] })).statusCode, 400)
+    assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["codex", "hermes", "antigravity", "opencode", "custom"] })).statusCode, 400)
+    assert.deepEqual((await call("GET", scope, admin)).json(), saved.json())
+
+    const catalog = await call("GET", "/api/harnesses", member.cookies)
+    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["hermes", "antigravity", "opencode", "custom"])
+    assert.equal(catalog.json().defaults.harnessId, "hermes")
+    const defaults = await call("POST", "/api/sessions", member.cookies, {})
+    assert.equal(defaults.statusCode, 201)
+    assert.equal(defaults.json().session.harnessId, "hermes")
+    const blocked = await call("POST", "/api/sessions", member.cookies, { harnessId: "claude-code" })
+    assert.equal(blocked.statusCode, 400)
+    assert.match(blocked.json().error, /disabled for your role on this team/)
+    assert.equal((await call("POST", `/api/sessions/${defaults.json().session.id}/switch-harness`, member.cookies, { harnessId: "claude-code" })).statusCode, 400)
+    assert.equal((await call("POST", `/api/sessions/${sessionId}/messages`, member.cookies, { content: "continue" })).statusCode, 400)
+    assert.deepEqual(await store.listRuns(sessionId), [])
+    for (const cookies of [teamAdmin, otherTeam]) {
+      assert.equal((await call("POST", "/api/sessions", cookies, { harnessId: "claude-code" })).statusCode, 201)
+      assert.equal((await call("POST", "/api/sessions", cookies, { harnessId: "codex" })).statusCode, 400)
+    }
+    assert.equal((await call("PATCH", `/api/admin/users/${member.id}`, admin, { role: "admin" })).statusCode, 200)
+    assert.equal((await call("POST", "/api/sessions", member.cookies, { harnessId: "claude-code" })).statusCode, 201)
+  })
+
+  it("uses the current team for turns in a password account's existing session", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, {
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    }), "__Host-moyai_account")
+    const email = "grace@example.test"
+    const added = await call("POST", "/api/admin/users", admin, {
+      name: "Grace", email, teamId: "team-alpha", role: "member", password: memberPassword,
+    })
+    assert.equal(added.statusCode, 201)
+    const cookies = cookieFrom(await call("POST", "/api/auth/password", {}, { email, password: memberPassword }), "__Host-moyai_account")
+    const existing = await call("POST", "/api/sessions", cookies, { harnessId: "claude-code" })
+    assert.equal(existing.statusCode, 201, existing.body)
+    const sessionId = existing.json().session.id
+    assert.equal((await call("PUT", "/api/admin/settings/harnesses?teamId=team-beta&role=member", admin, {
+      disabledHarnessIds: ["claude-code"],
+    })).statusCode, 200)
+    assert.equal((await call("PATCH", `/api/admin/users/${added.json().user.id}`, admin, { teamId: "team-beta" })).statusCode, 200)
+    assert.equal((await store.getSession(sessionId))?.teamId, "team-alpha")
+
+    const turn = await call("POST", `/api/sessions/${sessionId}/messages`, cookies, { content: "continue" })
+    assert.equal(turn.statusCode, 400, turn.body)
+    assert.match(turn.json().error, /disabled for your role on this team/)
+    assert.deepEqual(await store.listRuns(sessionId), [])
+  })
+
+  it("applies the owner's team policy to A2A and non-bot automation tasks that omit a team", async t => {
+    const a2aSecret = ["accounts", "a2a", "test"].join("-")
+    const { app, call, cookieFrom, store } = await moyai(t, { ...config, a2aSecret })
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, {
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    }), "__Host-moyai_account")
+    const email = "grace@example.test"
+    assert.equal((await call("POST", "/api/admin/users", admin, {
+      name: "Grace", email, teamId: "team-alpha", role: "member", password: memberPassword,
+    })).statusCode, 201)
+    const cookies = cookieFrom(await call("POST", "/api/auth/password", {}, { email, password: memberPassword }), "__Host-moyai_account")
+    const bot = await call("POST", "/api/bots", cookies, { name: "Reviewer", harnessId: "claude-code" })
+    assert.equal(bot.statusCode, 201, bot.body)
+    const automation = await call("POST", "/api/automations", cookies, {
+      name: "Review", prompt: "Review CI", harnessId: "claude-code", cronExpression: "0 9 * * *",
+    })
+    assert.equal(automation.statusCode, 201, automation.body)
+    assert.equal((await call("PUT", "/api/admin/settings/harnesses?teamId=team-alpha&role=member", admin, {
+      disabledHarnessIds: ["claude-code"],
+    })).statusCode, 200)
+
+    const a2a = await app.inject({
+      method: "POST", url: `/a2a/bots/${bot.json().bot.id}`,
+      cookies, headers: { authorization: `Bearer ${a2aSecret}` },
+      payload: { jsonrpc: "2.0", id: 1, method: "message/send",
+        params: { message: { messageId: "msg-1", parts: [{ kind: "text", text: "Review CI" }] } } },
+    })
+    assert.equal(a2a.statusCode, 200, a2a.body)
+    assert.match(a2a.json().error.message, /disabled for your role on this team/)
+    const automated = await call("POST", `/api/automations/${automation.json().automation.id}/run`, cookies)
+    assert.equal(automated.statusCode, 400, automated.body)
+    assert.match(automated.json().error, /disabled for your role on this team/)
+    assert.deepEqual(await store.listSessions(), [])
   })
 
   it("infers the harness from the deployment or saved model unless an admin sets a harness", async t => {

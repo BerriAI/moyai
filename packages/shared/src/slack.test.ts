@@ -102,6 +102,26 @@ test("new apps get the same OAuth + Events API requirements and malformed sectio
   assert.throws(() => reviewSlackManifest({ ...app, oauth_config: { scopes: { bot: "chat:write" } } }), /oauth_config.scopes.bot/)
 })
 
+test("manifest review flags missing or mismatched Options Load URLs even when the Request URL is correct", () => {
+  const app = { display_information: { name: "Commit" } }
+  for (const optionsUrl of [undefined, "https://example.test/other", urls.interactiveUrl]) {
+    const input = {
+      ...app,
+      settings: { interactivity: {
+        is_enabled: true,
+        request_url: urls.interactiveUrl,
+        message_menu_options_url: optionsUrl,
+      } },
+    }
+    const { checks, updated } = reviewSlackManifest(input, urls)
+    assert.deepEqual(checks.filter(check => ["Interactivity URL", "Options Load URL"].includes(check.label)), [
+      { label: "Interactivity URL", ok: true },
+      { label: "Options Load URL", ok: optionsUrl === urls.interactiveUrl },
+    ])
+    assert.equal(updated.settings.interactivity.message_menu_options_url, urls.interactiveUrl)
+  }
+})
+
 test("Slack permalinks identify the thread only for replies with a known root", () => {
   assert.equal(slackMessageUrl("C1", "10.1"), "https://slack.com/archives/C1/p101")
   assert.equal(slackMessageUrl("C1", "10.1", "10.1"), slackMessageUrl("C1", "10.1"))
@@ -111,6 +131,11 @@ test("Slack permalinks identify the thread only for replies with a known root", 
 test("unfinished Slack markup cannot absorb the next link or channel", () => {
   const text = "<https://example.org/start <https://example.org/next|R&amp;D> <#C1|open <#C2|release>"
   assert.equal(slackVisibleText(text), "<https://example.org/start R&D <#C1|open #release")
+})
+
+test("Slack mentions use known display names and fall back to the raw user ID", () => {
+  assert.equal(slackVisibleText("<@U1> ask <@U9> and <@U7>", "U1", { U9: "Riley" }), "@Moyai ask @Riley and @U7")
+  assert.equal(slackVisibleText("ping <@U9>"), "ping @U9")
 })
 
 test("Slack command summary documents every supported command keyword", () => {
