@@ -4,7 +4,6 @@ import { findDirectoryUser } from "./auth/accounts.js"
 import { proxyTeamId, usesDirectory } from "./auth/auth.js"
 import type { AppConfig } from "./config.js"
 import type { Store } from "./db/store.js"
-import { SignInRequired } from "./gateway/login.js"
 import { GitHubAccessError, type GitHubAccess } from "./github.js"
 import type { SessionOrchestrator } from "./runtime/lifecycle.js"
 
@@ -52,7 +51,9 @@ export async function dispatchIssue(
     if (bots) bots.push(bot)
     else owners.set(bot.ownerId, [bot])
   }
-  if (!owners.size || !await github.canReceiveIssue(name, installation.id)) return false
+  if (!owners.size) return false
+  const canReceiveIssue = await github.issueRepositoryAccess(name, repository.id, installation.id)
+  if (!canReceiveIssue) return false
 
   const prompt = [
     `GitHub issue ${name}#${issue.number} ${action}. Follow your saved instructions.`,
@@ -72,9 +73,7 @@ export async function dispatchIssue(
         if (!owner || owner.disabled) continue
         teamId = config.authMode === "proxy" ? proxyTeamId(config) : owner.teamId
       }
-      const catalog = await github.repositoryCatalog(userId)
-      if (!catalog.repositories.some(repo =>
-        repo.id === String(repository.id) && repo.fullName.toLowerCase() === name && !repo.archived)) continue
+      if (!await canReceiveIssue(userId)) continue
     } catch (error) {
       if (error instanceof GitHubAccessError && [401, 403, 404].includes(error.statusCode)) continue
       failures.push(error)
@@ -86,8 +85,8 @@ export async function dispatchIssue(
           userId, teamId, bot, prompt, background: true, operationKey: "github-issue:" + deliveryId,
         })
         if (task) handled = true
+        else failures.push(new Error("The bot has no available task slots."))
       } catch (error) {
-        if (error instanceof SignInRequired) continue
         failures.push(error)
       }
     }

@@ -35,6 +35,8 @@ To enable GitHub watches and pull request review updates, open **Settings > Orga
 
 Supported actions are `opened`, `reopened`, `edited`, `labeled`, `unlabeled`, `assigned`, `unassigned`, and `closed`. Omitting the label matches any issue. For `labeled` and `unlabeled`, the filter matches the label that changed.
 
+If a delivery fails because a bot is at its task limit or its owner needs to sign back into Moyai, redeliver it from the GitHub App's delivery history once the bot can start work. GitHub does not automatically retry failed webhook deliveries.
+
 ## Optional deployment overrides
 
 Leave the Helm `github` values empty to configure your existing app in Settings. Existing deployments can retain these optional overrides:
