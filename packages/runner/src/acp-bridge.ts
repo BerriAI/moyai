@@ -21,6 +21,7 @@ import {
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { backgroundWaitInstructions } from "./background-wait.js"
+import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
 import { configuredRelay, configuredServer } from "./relay.js"
@@ -387,10 +388,11 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureSta
     const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
     if (httpStatus) return { reason: `HTTP ${httpStatus}` }
     if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return { reason: "permission denied" }
-    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return { reason: "request timed out", ...(tool.shell && { type: "TimeoutError" }) }
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) return { reason: "request timed out", ...(tool.shell && { type: "TimeoutError" }) }
     if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return { reason: "request cancelled" }
-    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i.test(text)) return { reason: "invalid arguments" }
-    if (/\b(?:not found|missing upload|upload (?:is )?missing)\b/i.test(text)) return { reason: "not found" }
+    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|MCP error -32602)\b/i.test(text)) return { reason: "invalid arguments" }
+    if (/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(text)) return { reason: "credential handoff required" }
+    if (/\b(?:not found|missing upload|upload (?:is )?missing|no such tool|MCP error -32601)\b/i.test(text)) return { reason: "not found" }
     if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return { reason: "rate or quota limit exceeded" }
     if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return { reason: "network error" }
   }
@@ -622,6 +624,7 @@ function spawnEnvironment(
   const env = { ...inherited, ...overrides }
   return {
     ...env,
+    ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env),
     // OpenSandbox still constrains egress; the adapter keeps its approval,
     // reviewer and filesystem policies when applying this workspace-write default.
     ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
