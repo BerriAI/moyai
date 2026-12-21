@@ -12,6 +12,7 @@ import websocket from "@fastify/websocket"
 import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
+import { readSessionDefaults } from "./session-defaults.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
@@ -35,7 +36,7 @@ import { GatewaySpendClient } from "./gateway/spend.js"
 import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
-import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
 import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
 import { registerAppSettingsRoutes } from "./routes/app-settings.js"
 import { RuntimeSettings } from "./runtime/runtime-settings.js"
@@ -178,7 +179,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       store, config, orchestrator, slackLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
-      (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
+      async (userId, revision, options) => {
+        const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
+        return gateway.listModels(userId, revision, "sender", { ...options, fallbackDefaultModel })
+      },
       undefined,
       (modelId, userId, revision) => gateway.supportedEfforts(modelId, userId, revision),
     )
@@ -302,6 +306,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   })
 
   registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
+  registerSessionDefaultsRoutes(app, config, store)
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
   registerAppSettingsRoutes(app, config, gatewayOptions, hindsightSettings)

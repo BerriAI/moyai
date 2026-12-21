@@ -76,7 +76,7 @@ import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
-import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
+import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession extends HarnessSubject {
@@ -2168,7 +2168,8 @@ export class SessionOrchestrator {
         cloudAccessHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
-      harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
+      harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
+      modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       steeringKey, uploadToken: fileToken,
       publication: {
         token: publicationToken(this.config, run.id, session.writerEpoch),

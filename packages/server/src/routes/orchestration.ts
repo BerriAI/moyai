@@ -32,6 +32,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested short-lived follow-up in this session. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
+  "Unlike turn-local shell monitors, schedule_task and watch (when available) survive sandbox restarts. Use schedule_task to check external review bots: pr_comment watches only match registered Moyai collaborators.",
   "When the user asks you to pursue an objective persistently until completion (for example a !goal message), or to keep working for a stated amount of time (\"work on this for 3 hours\"), call goal_create once with the objective and externally checkable acceptance criteria — pass maxHours when they gave a time box — then end every working turn with goal_update; the server re-wakes this session until the goal is done, blocked on the owner, cancelled, or past an explicitly requested budget. The owner controls it with !goal status, pause, resume and cancel.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
@@ -295,7 +296,7 @@ export function registerOrchestration(
     }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
 
     registerTool("watch", {
-      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery.",
+      description: "Wake this session on comments from registered Moyai collaborators or completed CI suites on an accessible GitHub PR. Like schedule_task, this watch survives sandbox restarts, unlike turn-local shell monitors. Use schedule_task to check external review bots. Requires GitHub webhook delivery.",
       inputSchema: {
         repository: GitHubRepoName,
         prNumber: z.number().int().positive(),

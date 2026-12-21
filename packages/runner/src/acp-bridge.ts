@@ -798,7 +798,7 @@ type TurnHandlers = {
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
-  | "early_attach_mismatch" | "early_attach_finalize_failed"
+  | "early_attach_mismatch" | "early_attach_finalize_failed" | "settings_ineligible"
 
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
@@ -931,7 +931,7 @@ function positiveInteger(value: number | string | undefined, fallback: number): 
   return Number.isInteger(number) && number > 0 && number <= 2_147_483_647 ? number : fallback
 }
 
-async function repositoryCwd(workspace: string): Promise<string> {
+export async function repositoryCwd(workspace: string): Promise<string> {
   const repositories = join(workspace, "repositories")
   try {
     if (!(await lstat(repositories)).isDirectory()) return workspace
@@ -1360,6 +1360,10 @@ export class AcpBridge {
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
           ? "dead"
           : !canClaimPrewarm ? "relay_ineligible" : !resumeMatches ? "resume_ineligible"
+          // The prewarmed process started before this turn merged the admin
+          // settings document into the harness's settings file, so it read the
+          // file without them (or with a previous document's values).
+          : req.harness.settingsFile && Object.keys(req.harnessSettings ?? {}).length ? "settings_ineligible"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
           : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
@@ -1678,7 +1682,11 @@ export class AcpBridge {
 
         const directGatewayKey = useGatewayRelay ? undefined : req.gatewayApiKey
         const fingerprint = createHmac("sha256", this.fingerprintKey).update(JSON.stringify([
-          req.harness, req.modelId, req.gatewayBaseUrl, useGatewayRelay,
+          // Admin harness settings are read by the harness at startup, so a
+          // changed document must invalidate a kept process. Prewarm adoption
+          // is gated separately: prewarmed entries carry an empty fingerprint
+          // and the claim path rejects turns that carry a settings document.
+          req.harness, req.harnessSettings ?? null, req.modelId, req.gatewayBaseUrl, useGatewayRelay,
           Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
           // Harnesses cache MCP discovery for the lifetime of a process.
           upstreamMcp.map(server => server.name), req.gatewayMcpScope, req.slackScope, leaseGit,
