@@ -937,7 +937,7 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
     return response
   }
 
-  async allocate(sessionId: string, blueprint: Blueprint): Promise<AllocatedSandbox> {
+  async allocate(sessionId: string, blueprint: Blueprint, _signal?: AbortSignal, options?: AllocateOptions): Promise<AllocatedSandbox> {
     return withSpan(
       "moyai.sandbox.allocate",
       {
@@ -958,6 +958,12 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
           return { sandboxId, endpoint, fromWarmPool: true, profile: this.profile }
         }
         moyaiMetrics.warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
+        // A static endpoint pool has no cold-create fallback, so when the
+        // caller can queue the turn durably, park it until a runner frees up.
+        if (options?.queueOnOverflow && this.allEndpoints.length > 0) {
+          span.setAttribute("moyai.sandbox.overflow_queued", true)
+          throw new WarmPoolExhausted("empty")
+        }
         throw new Error("No free warm sandbox endpoints. Set OPENSANDBOX_DOMAIN or MOYAI_SANDBOX_ENDPOINTS.")
       },
     )
