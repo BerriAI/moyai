@@ -525,7 +525,39 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "codex-acp": return { executable: "codex-acp", args: [] }
     case "hermes": return { executable: "hermes", args: ["acp"] }
     case "agy": return { executable: "agy", args: ["acp"] }
+    case "opencode": return { executable: "opencode", args: ["acp"] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
+  }
+}
+
+const OPENCODE_PROVIDER_ID = "moyai"
+
+/** OpenCode addresses models as `<provider>/<model>`; Moyai registers the gateway as one provider. */
+function opencodeModelId(model: string) {
+  return `${OPENCODE_PROVIDER_ID}/${model}`
+}
+
+// OpenCode reads inline config from the environment. Route every model through the
+// gateway's chat completions API, reading the key from OPENAI_API_KEY so it stays out
+// of the config text, and skip network-only startup work (models.dev, self-update).
+function opencodeEnvironment(gateway: string, model: string): NodeJS.ProcessEnv {
+  return {
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      autoupdate: false,
+      share: "disabled",
+      enabled_providers: [OPENCODE_PROVIDER_ID],
+      provider: {
+        [OPENCODE_PROVIDER_ID]: {
+          npm: "@ai-sdk/openai-compatible",
+          name: "Moyai",
+          options: { baseURL: gateway, apiKey: "{env:OPENAI_API_KEY}" },
+          models: { [model]: { name: model } },
+        },
+      },
+      model: opencodeModelId(model),
+    }),
+    OPENCODE_DISABLE_MODELS_FETCH: "true",
+    OPENCODE_DISABLE_AUTOUPDATE: "true",
   }
 }
 
@@ -548,6 +580,8 @@ function spawnEnvironment(
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
+    ...(harness.command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
+      ? opencodeEnvironment(gateway, model) : {}),
     // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
     // uniformly for all claude-code turns so prewarm and claim envs always match.
     ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
@@ -757,10 +791,14 @@ function appendBoundedStderr(current: string, chunk: string, redact?: (text: str
   return Buffer.from(combined, "utf8").subarray(-MAX_STDERR_BYTES).toString("utf8")
 }
 
-function isNativeSessionNotFound(error: unknown): boolean {
+function isNativeSessionNotFound(error: unknown, command?: string): boolean {
   if (!error || typeof error !== "object") return false
   const code = (error as { code?: unknown }).code
   if (code === -32002) return true
+  // OpenCode reports an unknown session (e.g. after a restore into a fresh sandbox)
+  // only as a generic session-service failure.
+  if (command === "opencode" && code === -32603 &&
+    (error as { data?: { service?: unknown } }).data?.service === "session") return true
   const message = error instanceof Error ? error.message : String(error)
   return /resource not found|session not found/i.test(message)
 }
@@ -2047,7 +2085,7 @@ export class AcpBridge {
                     }
                   } catch (resumeError) {
                     if (rebindingCheckout && attempt === 0 && !signal.aborted && !this.closed) return false
-                    if (!isNativeSessionNotFound(resumeError)) throw resumeError
+                    if (!isNativeSessionNotFound(resumeError, req.harness.command)) throw resumeError
                     await createNewSession()
                     recoveringNativeSession = !promptHasContext
                   }
@@ -2063,15 +2101,16 @@ export class AcpBridge {
                 const hermesGatewayModel = req.harness.command === "hermes" && (moyaiGateway || taggedDirectGateway) &&
                   /^(?:anthropic\/)?claude-/.test(req.modelId) ? `custom:${req.modelId}` : undefined
                 const modelChanged = entry.prewarmModel !== undefined && entry.prewarmModel !== req.modelId
+                const nativeModelId = req.harness.command === "opencode" ? opencodeModelId(req.modelId) : req.modelId
                 const retryModelSwitch = modelChanged || (req.harness.command === "hermes" && entry.prewarmModel !== undefined)
                 const modelInOptions = Boolean(
-                  model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
+                  model?.type === "select" && model.options.some(option => "value" in option && option.value === nativeModelId),
                 )
                 const modelAlreadySelected =
                   !useCodexCatalog && model?.type === "select" && (hermesGatewayModel
                     ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&
                       entry.hermesRelayProfile?.gatewayUrl === modelBaseUrl && model.currentValue === entry.hermesRelayProfile.selection
-                    : model.currentValue === req.modelId ||
+                    : model.currentValue === nativeModelId ||
                       (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
                 if (!modelAlreadySelected) {
                   try {
@@ -2082,10 +2121,10 @@ export class AcpBridge {
                         })
                       } else if (!hermesGatewayModel && model?.type === "select" && (modelInOptions || (modelChanged && req.harness.id === "claude-code"))) {
                         await agent.request(methods.agent.session.setConfigOption, {
-                          sessionId: sessionId!, configId: model.id, value: req.modelId,
+                          sessionId: sessionId!, configId: model.id, value: nativeModelId,
                         })
                       } else {
-                        await agent.request("session/set_model", { sessionId, modelId: hermesGatewayModel ?? req.modelId }).catch(error => {
+                        await agent.request("session/set_model", { sessionId, modelId: hermesGatewayModel ?? nativeModelId }).catch(error => {
                           if (retryModelSwitch || hermesGatewayModel) throw error
                         })
                       }

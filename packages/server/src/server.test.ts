@@ -1517,7 +1517,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       // 1. Catalog endpoints
       const harnessesRes = await server.app.inject({ method: "GET", url: "/api/harnesses" })
       assert.equal(harnessesRes.statusCode, 200)
-      assert.equal(harnessesRes.json().harnesses.length, 5)
+      assert.equal(harnessesRes.json().harnesses.length, 6)
 
       // 2. Create session with initial prompt + operationKey
       const createRes = await server.app.inject({

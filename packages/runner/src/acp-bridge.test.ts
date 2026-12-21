@@ -40,6 +40,13 @@ let approval
 let codexModels = []
 let codexProvider
 let geminiAuthenticated = false
+// OpenCode lists the configured provider's models and starts on the configured default.
+const opencodeModelOptions = () => {
+  const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT)
+  const provider = Object.keys(config.provider)[0]
+  const options = Object.keys(config.provider[provider].models).map(model => ({ value: provider + "/" + model, name: model }))
+  return [{ id: "model", category: "model", type: "select", currentValue: config.model, options }]
+}
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line)
   if (id === "approve") {
@@ -57,6 +64,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     hasGitCredentials: fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE || ""),
     hasPersonalSecret: Boolean(process.env.MOYAI_SECRET_EXAMPLE),
     usesGatewayRelay: process.env.OPENAI_API_KEY === "<RUNNER_RELAY>",
+    opencodeConfig: process.env.OPENCODE_CONFIG_CONTENT,
   }) + "\\n")
   const reply = result => send({ id, result })
   if (method === "initialize") {
@@ -132,6 +140,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
       const currentValue = provider + ":" + model
       configOptions = [{ id: "model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] }]
     }
+    if (basename(process.argv[1]) === "opencode") configOptions = opencodeModelOptions()
     reply({ sessionId: "native-" + process.pid, ...(configOptions ? { configOptions } : {}) })
   } else if (method === "_moyai/attach_prepared_mcp") {
     const mode = fs.readFileSync(join(process.cwd(), "attach-mcp"), "utf8")
@@ -167,6 +176,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     }
     if (params?.sessionId === "missing-native") {
       send({ id, error: { code: -32002, message: "Resource not found" } })
+      return
+    }
+    if (params?.sessionId === "missing-opencode") {
+      send({ id, error: { code: -32603, message: "Internal error: OpenCode service failure", data: { service: "session" } } })
       return
     }
     mcp = params.mcpServers?.find(server => ["litellm", "slack"].includes(server.name))?.url
@@ -571,7 +584,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean })
+      .map(line => JSON.parse(line) as { opencodeConfig?: string; pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean })
   }
 
   function request() {
@@ -631,6 +644,37 @@ describe("ACP process reuse", () => {
       url: "/api/internal/gateway/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
       authorized: true, clientKey: false,
     }])
+  })
+
+  it("routes OpenCode through the gateway provider and recovers when its native session is gone", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "opencode")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const before = (await messages().catch(() => [])).length
+    const req = { ...request(), harness, modelId: "openai/gpt-4.1-mini" }
+    await turn(bridge, req)
+    const fresh = (await messages()).slice(before)
+    assert.deepEqual(fresh.map(line => line.method), ["initialize", "session/new", "session/prompt"])
+    const config = JSON.parse(fresh[0].opencodeConfig!)
+    assert.equal(config.model, "moyai/openai/gpt-4.1-mini")
+    assert.deepEqual(config.enabled_providers, ["moyai"])
+    assert.deepEqual(config.provider.moyai.options, { baseURL: req.gatewayBaseUrl, apiKey: "{env:OPENAI_API_KEY}" })
+    assert.deepEqual(Object.keys(config.provider.moyai.models), ["openai/gpt-4.1-mini"])
+    assert.ok(!fresh[0].opencodeConfig!.includes(req.gatewayApiKey))
+
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({
+      ...req, runId: "second", nativeSessionId: "missing-opencode", prompt: "recovered",
+      history: [{ role: "user", content: "earlier question" }, { role: "assistant", content: "earlier answer" }],
+    }, root, new AbortController().signal, event => events.push(event))
+    const complete = events.at(-1)
+    assert.ok(complete?.type === "complete")
+    assert.match(complete.text, /earlier answer[\s\S]*recovered/)
+    const native = events.find(event => event.type === "native_session")
+    assert.ok(native?.type === "native_session" && native.nativeSessionId !== "missing-opencode")
   })
 
   it("includes workspace instructions alongside the existing prompt on fresh and resumed ACP turns", async t => {
@@ -702,7 +746,7 @@ describe("ACP process reuse", () => {
     assert.equal(events.find(event => event.type === "complete")?.text, "Result")
   })
 
-  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, and custom ACP turns", async t => {
+  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, OpenCode, and custom ACP turns", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const calls: Array<{ path?: string; tags?: string | string[]; agent?: string; session?: string | string[] }> = []
@@ -722,10 +766,10 @@ describe("ACP process reuse", () => {
     await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
     t.after(() => { gateway.closeAllConnections(); gateway.close() })
     const gatewayBaseUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`
-    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", custom: "/v1/chat/completions" }
+    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", opencode: "/v1/chat/completions", custom: "/v1/chat/completions" }
     for (const [id, path] of Object.entries(paths)) {
       const harness = DEFAULT_HARNESSES.find(harness => harness.id === id)!
-      if (id === "hermes" || id === "antigravity" || id === "custom") {
+      if (id === "hermes" || id === "antigravity" || id === "opencode" || id === "custom") {
         const executable = join(root, harness.command)
         await writeFile(executable, adapter, { mode: 0o700 })
         t.after(() => rm(executable))
@@ -781,7 +825,7 @@ describe("ACP process reuse", () => {
     await assert.rejects(readFile(logPath), { code: "ENOENT" })
   })
 
-  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity and custom process attribution", async t => {
+  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity, OpenCode and custom process attribution", async t => {
     const bridge = new AcpBridge({ maxProcesses: 4 })
     t.after(() => bridge.close())
     for (const harness of DEFAULT_HARNESSES.slice(2)) {
@@ -808,7 +852,7 @@ describe("ACP process reuse", () => {
       const native = await turn(bridge, req)
       const active = (await messages()).slice(before + idle.length)
       const prompt = active.find(line => line.method === "session/prompt")!
-      if (harness.id === "antigravity" || harness.id === "custom") {
+      if (harness.id === "antigravity" || harness.id === "opencode" || harness.id === "custom") {
         assert.equal(prepared, undefined)
         assert.equal(prompt.envSession, req.sessionId)
         assert.equal(prompt.envRun, req.runId)
