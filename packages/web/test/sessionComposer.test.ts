@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
@@ -75,7 +75,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     }),
   ))
   const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
-  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, submit, startBacklog }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, submit, startBacklog, createSessionTimeline }
 }
 
 test("Profiles settings show empty, limit, and deletion feedback", async t => {
@@ -370,6 +370,10 @@ test("opening an unstarted backlog task shows its full draft and starts it only 
   assert.equal(banner(), null)
 })
 
+function computerHarness(id: string): HarnessEntry {
+  return HarnessEntrySchema.parse({ id, slug: id, name: id, version: "1", command: id, capabilities: { supportsComputerUse: true } })
+}
+
 function botChat() {
   const now = new Date().toISOString()
   const bot = BotSchema.parse({ id: "scout", name: "Scout", ownerId: "alex", createdAt: now, updatedAt: now })
@@ -411,6 +415,85 @@ test("refreshing loaded bot work keeps older tasks and updates their status", as
   assert.match(container.textContent, /Older taskDone/)
   assert.match(container.textContent, /Newly started task/)
   assert.doesNotMatch(container.textContent, /Task 60/)
+})
+
+test("empty details never reserve chat space or displace bot work", async t => {
+  const { bot, chat } = botChat()
+  const session = chat(bot.ownerId)
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path.includes("/activity")) return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+    return Response.json({ repositories: [] })
+  })
+  const { container, render } = await sessionView(t)
+  const details = () => container.querySelector<HTMLButtonElement>('button[aria-label="Session details"]')
+  await render(false, { ...session, id: "new", isBotChat: false, botId: null })
+  assert.equal(container.querySelector(".details-open"), null)
+  assert.equal(details(), null)
+  await render(false, session)
+  await clickButton(container, "Work0")
+  assert.ok(container.querySelector('aside[aria-label="Work"]'))
+  assert.equal(details(), null)
+
+  await render(false, { ...session, botPersonalTools: true, sandboxId: "sandbox" })
+  await act(async () => details()!.click())
+  assert.ok(container.querySelector(".details-open"))
+  assert.equal(container.querySelector('aside[aria-label="Work"]'), null)
+  await clickButton(container, "Work0")
+  assert.ok(container.querySelector('aside[aria-label="Work"]'))
+  assert.equal(details()?.getAttribute("aria-pressed"), "false")
+})
+
+test("session toggles switch directly between visible panels even after a Computer handoff", async t => {
+  const session = { ...botChat().chat("alex"), isBotChat: false, botId: null, sandboxId: "sandbox" }
+  let handoff = false
+  t.mock.method(globalThis, "fetch", async (path: string) => path.endsWith("/computer")
+    ? Response.json({ available: true, media: [], recording: handoff, request: handoff ? { id: "confirm", reason: "Confirm" } : null })
+    : Response.json({ repositories: [] }))
+  const { container, render } = await sessionView(t)
+  const harnesses = [computerHarness(session.harnessId)]
+  const toggle = (name: string) => container.querySelector<HTMLButtonElement>(`.session-toggles [aria-label^="${name}"]`)!
+  const click = (name: string) => act(async () => toggle(name).click())
+  await render(false, { ...session, status: "allocating" }, harnesses)
+  assert.ok(toggle("Files").disabled)
+  await render(false, session, harnesses)
+  await click("Files")
+  assert.equal(toggle("Session details").getAttribute("aria-pressed"), "false")
+  await click("Session details")
+  assert.ok(container.querySelector(".details-open"))
+  assert.equal(container.querySelector(".workspace-panel"), null)
+  await click("Files")
+  handoff = true
+  await render(false, { ...session, status: "running" }, harnesses)
+  assert.ok(container.querySelector(".computer-panel"))
+  assert.equal(toggle("Files").getAttribute("aria-pressed"), "false")
+  assert.match(toggle("Computer").getAttribute("aria-label")!, /action needed, Recording paused/)
+  await click("Files")
+  assert.ok(container.querySelector(".workspace-panel"))
+  assert.equal(container.querySelector(".computer-panel"), null)
+  await click("Computer")
+  await click("Session details")
+  assert.equal(container.querySelector(".computer-panel"), null)
+  assert.equal(toggle("Session details").getAttribute("aria-pressed"), "true")
+})
+
+test("paused sessions show recorded changes without fetching live files or Git", async t => {
+  const session = { ...botChat().chat("alex"), isBotChat: false, botId: null, status: "paused" as const }
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({}))
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const event = { sessionId: session.id, runId: "run", createdAt: session.createdAt }
+  const edit = { path: "src/main.ts", oldText: "before", newText: "after" }
+  const timeline = createSessionTimeline([
+    { ...event, id: "1", seq: 1, kind: "tool_call", payload: { callId: "edit" } },
+    { ...event, id: "2", seq: 2, kind: "tool_result", payload: { callId: "edit", isError: false, details: { kind: "edit", edits: [edit] } } },
+  ]).snapshot()
+  await render(false, session, [], undefined, [], { timeline })
+  await clickButton(container, "Changes1 file")
+  const workspace = container.querySelector(".workspace-panel")!
+  assert.match(workspace.textContent, /src\/main.ts/)
+  assert.match(workspace.querySelector("pre")!.textContent, /- before\n\+ after/)
+  assert.equal(workspace.querySelector('[role="tab"]'), null)
+  assert.equal(fetch.mock.callCount(), 0)
 })
 
 test("Needs you opens from Workspace and routes an approval only for the review action", async t => {
@@ -617,4 +700,41 @@ test("General settings offer only distinct visibility choices, and only to the o
     select.dispatchEvent(new window.Event("change", { bubbles: true }))
   })
   assert.equal(visibility, "team")
+})
+
+test("hiding details preserves the repository, PR draft and newly opened PR", async t => {
+  const session = { ...botChat().chat("alex"), isBotChat: false, botId: null, sandboxId: "sandbox" }
+  const repositories = ["first", "second"].map(path => ({
+    path, repository: `example/${path}`, branch: "feature", lastCommit: { id: "a".repeat(40), subject: "Initial title" },
+  }))
+  const url = "https://example.test/second/pull/1"
+  let handoff = false
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path.endsWith("/git")) return Response.json({ repositories, truncated: false })
+    if (path.endsWith("/pull-requests")) return Response.json({ url })
+    if (path.endsWith("/computer")) return Response.json({ available: true, media: [], request: handoff ? { id: "handoff", reason: "Confirm" } : null })
+    return Response.json({})
+  })
+  const { window, container, render } = await sessionView(t)
+  const harnesses = [computerHarness(session.harnessId)]
+  await render(false, session, harnesses)
+  const toggle = () => act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Session details"]')!.click())
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label^="Repository,"]')!.click())
+  await clickButton(document, "example/second (second)")
+  await clickButton(container, "Open PR")
+  const title = () => document.querySelector<HTMLInputElement>('[role="dialog"] input[required]')!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(title(), "Edited title")
+    title().dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  handoff = true
+  await render(false, { ...session, status: "running" }, harnesses)
+  assert.notEqual(document.body.style.pointerEvents, "none")
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Close computer"]')!.click())
+  assert.equal(title()?.value, "Edited title")
+  await clickButton(document.querySelector('[role="dialog"]')!, "Open PR")
+  await toggle()
+  await toggle()
+  assert.equal(container.querySelector(".details-repo")?.textContent, "example/second")
+  assert.equal(container.querySelector(".session-details a")?.getAttribute("href"), url)
 })

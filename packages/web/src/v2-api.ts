@@ -13,10 +13,16 @@ import type {
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  KnowledgeResult,
   LiveSessionWake,
   ManualBoardStage,
   Run,
+  SandboxPlugin,
+  CreateSandboxPluginInput,
+  InstallGitSandboxPluginInput,
+  UpdateSandboxPluginInput,
   Session,
+  SessionGoal,
   SessionProfile,
   SessionProfiles,
   SessionFolder,
@@ -73,8 +79,15 @@ export interface SessionDefaultsView {
 }
 
 export interface HarnessSettingsView {
-  harnesses: Array<{ id: string; name: string; description: string; disabled: boolean }>
+  harnesses: Array<{ id: string; name: string; description: string; disabled: boolean; inherited?: boolean }>
   disabledHarnessIds: string[]
+}
+
+export type HarnessRoleScope = { teamId: string; role: UserRole }
+
+function harnessSettingsPath(scope?: HarnessRoleScope): string {
+  const path = "/api/admin/settings/harnesses"
+  return scope ? `${path}?${new URLSearchParams(scope)}` : path
 }
 
 export interface PoolStatus {
@@ -136,8 +149,15 @@ export function startBacklogTask(sessionId: string, draft: NonNullable<Session["
 }
 
 export const api = {
+  knowledge: (params: URLSearchParams, signal: AbortSignal) =>
+    req<KnowledgeResult>("/api/knowledge?" + params, { signal }),
+  saveKnowledge: (method: "POST" | "PUT" | "DELETE", id?: string, input?: object, botId?: string) =>
+    req<{ ok: true }>("/api/knowledge" + (id ? "/" + encodeURIComponent(id) : "") + (botId ? "?botId=" + encodeURIComponent(botId) : ""), { method, body: JSON.stringify(input) }),
   artifact: <T>(path: string, init?: RequestInit) => req<T>("/api/artifacts" + path, { ...init, cache: "no-store" }),
   secretNames: () => req<{ names: string[] }>("/api/settings/secrets"),
+  onePassword: () => req<{ vaults: string[] }>("/api/admin/onepassword"),
+  changeOnePassword: (token: string | null) =>
+    req<{ vaults: string[] }>("/api/admin/onepassword", { method: "PUT", body: JSON.stringify({ token }) }),
   changeSecret: (name: string, value: string | null) =>
     req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value }) }),
   authConfig: (signal?: AbortSignal) => req<AuthOptions>("/api/auth/config", { signal }),
@@ -183,9 +203,9 @@ export const api = {
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
   testGateway: () => req<{ modelCount: number }>("/api/admin/integrations/gateway/test", { method: "POST" }),
-  harnessSettings: () => req<HarnessSettingsView>("/api/admin/settings/harnesses"),
-  saveHarnessSettings: (disabledHarnessIds: string[]) =>
-    req<HarnessSettingsView>("/api/admin/settings/harnesses", { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
+  harnessSettings: (scope?: HarnessRoleScope) => req<HarnessSettingsView>(harnessSettingsPath(scope)),
+  saveHarnessSettings: (disabledHarnessIds: string[], scope?: HarnessRoleScope) =>
+    req<HarnessSettingsView>(harnessSettingsPath(scope), { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
@@ -234,6 +254,8 @@ export const api = {
     `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
   editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+  controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
+    req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
   listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
@@ -323,6 +345,24 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ approved }),
     }),
+
+  listSandboxes: () => req<{ sandboxes: SandboxPlugin[] }>("/api/sandboxes"),
+  getSandbox: (id: string) => req<{ sandbox: SandboxPlugin }>(`/api/sandboxes/${encodeURIComponent(id)}`),
+  createSandbox: (body: CreateSandboxPluginInput) =>
+    req<{ sandbox: SandboxPlugin }>("/api/admin/sandboxes", { method: "POST", body: JSON.stringify(body) }),
+  installGitSandbox: (body: InstallGitSandboxPluginInput) =>
+    req<{ sandbox: SandboxPlugin }>("/api/admin/sandboxes/install", { method: "POST", body: JSON.stringify(body) }),
+  syncGitSandbox: (id: string) =>
+    req<{ sandbox: SandboxPlugin }>(`/api/admin/sandboxes/${encodeURIComponent(id)}/sync`, { method: "POST" }),
+  updateSandbox: (id: string, body: UpdateSandboxPluginInput) =>
+    req<{ sandbox: SandboxPlugin }>(`/api/admin/sandboxes/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteSandbox: (id: string, force = false) =>
+    req<{ ok: boolean }>(`/api/admin/sandboxes/${encodeURIComponent(id)}${force ? "?force=true" : ""}`, { method: "DELETE" }),
+  testSandbox: (id: string) =>
+    req<{ ok: boolean; sandboxId: string; imageRef: string; profile: string; durationMs: number; canStartTurn: boolean }>(
+      `/api/admin/sandboxes/${encodeURIComponent(id)}/test`,
+      { method: "POST" },
+    ),
 
   botSlack: (id: string, checkOnly = false) => req<{
     available: boolean; owner?: boolean; name?: string | null; appId?: string | null; reauthorize?: boolean; migrating?: boolean
