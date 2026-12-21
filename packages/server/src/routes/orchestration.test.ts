@@ -1,3 +1,4 @@
+import { wakePrefix } from "../runtime/tasks.js"
 import assert from "node:assert/strict"
 import { createHmac, randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
@@ -389,7 +390,7 @@ describe("control plane orchestration MCP", () => {
     assert.equal(escapedRead.result?.isError, true)
   })
 
-  it("withholds personal capabilities and rejects steering for an agent-started child", async (t) => {
+  it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {
     const turns: RunnerTurnRequest[] = []
     const steeredTexts: string[] = []
     let releaseChildTurn: (() => void) | undefined
@@ -449,20 +450,102 @@ describe("control plane orchestration MCP", () => {
     }
     assert.equal(turns.length, 1)
 
+    // The child works with the parent turn's permissions: it keeps the owner
+    // principal and can orchestrate its own children.
     const childTurn = turns[0]!
-    assert.equal(childTurn.initiatorUserId, null)
-    assert.equal(childTurn.orchestration, undefined)
-    assert.equal(childTurn.sessionLookup, undefined)
-    assert.equal(childTurn.acpPeerToken, undefined)
+    assert.equal(childTurn.initiatorUserId, "alex")
+    assert.ok(childTurn.orchestration)
+    assert.ok(childTurn.sessionLookup)
+    assert.ok(childTurn.acpPeerToken)
+    const marked = await store.turnStart(childId, created.run.id as string)
+    assert.equal((marked?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
 
-    const steerResult = (await call("run-parent", undefined, "send_message", {
+    const steerResult = parseJson((await call("run-parent", undefined, "send_message", {
       sessionId: childId,
       prompt: "Actually prioritize edge cases first",
-    })).result
-    assert.equal(steerResult?.isError, true)
-    assert.deepEqual(steeredTexts, [])
+    })).result)
+    assert.equal(steerResult.delivery, "steered")
+    assert.deepEqual(steeredTexts, ["Actually prioritize edge cases first"])
 
     releaseChildTurn?.()
+  })
+
+  it("withholds delegation from a background turn that never held the owner's grant", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+
+    const parent = await orchestrator.createSession({ userId: "alex", title: "Background Parent" })
+    await activeRun(store, parent.id, "run-bg-parent")
+    await store.appendEvent(parent.id, "run-bg-parent", "user_message", { text: "work", background: true })
+
+    const created = parseJson((await call("run-bg-parent", undefined, "create_session", {
+      title: "Background Child",
+      prompt: "Do part of the work",
+    })).result)
+    const childRun = (await store.getRun(created.run.id))!
+    assert.equal(childRun.initiatorUserId, null)
+    const start = await store.turnStart(created.session.id, childRun.id)
+    assert.equal(start?.taskOrigin, undefined)
+  })
+
+  it("passes the owner's grant from an interactive wake and an automation task turn to spawned children", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+
+    // An owner-authorized interactive wake records interactive: true on its
+    // queued message while still being marked background.
+    const wake = await orchestrator.createSession({ userId: "alex", title: "Wake Orchestrator" })
+    await activeRun(store, wake.id, "run-wake")
+    await store.appendEvent(wake.id, "run-wake", "user_message", { text: "scheduled check", background: true, interactive: true })
+    const wakeChild = parseJson((await call("run-wake", undefined, "create_session", {
+      title: "Wake Worker", prompt: "Collect the data",
+    })).result)
+    const wakeChildRun = (await store.getRun(wakeChild.run.id))!
+    assert.equal(wakeChildRun.initiatorUserId, "alex")
+    const wakeStart = await store.turnStart(wakeChild.session.id, wakeChildRun.id)
+    assert.equal((wakeStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
+    // The wake holds the full interactive grant, so its worker starts as a
+    // live owner turn rather than a background one.
+    assert.equal(wakeStart?.background, false)
+
+    // The admitted automation task turn passes its grant on the same way.
+    const auto = await orchestrator.createSession({ userId: "alex", title: "Automation Task" })
+    await store.updateSession(auto.id, { taskKey: "op-run-auto", sandboxId: `sbx-${auto.id}`, writerEpoch: 1 })
+    await store.createRun({
+      id: "run-auto", sessionId: auto.id, operationKey: "op-run-auto", status: "running",
+      prompt: "orchestrate", harnessId: "claude-code", modelId: "example",
+      sandboxId: `sbx-${auto.id}`, writerEpoch: 1,
+      initiatorUserId: "alex", initiatorSource: "automation",
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    await store.appendEvent(auto.id, "run-auto", "user_message", { text: "run the drop", background: true })
+    const autoChild = parseJson((await call("run-auto", undefined, "create_session", {
+      title: "Automation Worker", prompt: "Render the films",
+    })).result)
+    const autoChildRun = (await store.getRun(autoChild.run.id))!
+    assert.equal(autoChildRun.initiatorUserId, "alex")
+    const autoStart = await store.turnStart(autoChild.session.id, autoChildRun.id)
+    assert.equal((autoStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
+    // An automation task turn holds only the task-scoped grant, so its worker
+    // stays background.
+    assert.equal(autoStart?.background, true)
+
+    // The inherited mark is what lets a grandchild spawn keep the grant too.
+    // Wait out the (sandbox-less) child turn before staging it as active.
+    for (let i = 0; i < 100 && !(await store.getRun(autoChildRun.id))!.finishedAt; i++) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    await store.updateSession(autoChild.session.id, { sandboxId: "sbx-grand", writerEpoch: autoChildRun.writerEpoch })
+    await store.updateRun(autoChildRun.id, { sandboxId: "sbx-grand", status: "running", finishedAt: null, error: null })
+    const grandchild = parseJson((await call(autoChildRun.id, undefined, "create_session", {
+      title: "Grandchild Worker", prompt: "Publish the result",
+    })).result)
+    const grandchildRun = (await store.getRun(grandchild.run.id))!
+    assert.equal(grandchildRun.initiatorUserId, "alex")
+    const grandchildStart = await store.turnStart(grandchild.session.id, grandchildRun.id)
+    assert.equal((grandchildStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
   })
 
   it("deduplicates create_session retries with operationKey and recovers from transient turn start failures", async (t) => {
@@ -749,6 +832,57 @@ describe("bot child sessions", () => {
     assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
     for (const finish of pending.values()) finish()
     await wait(async () => !!(await store.getRun(turns[1].runId))?.finishedAt)
+  })
+
+  it("lets workers started from the owner's scheduled wake in their bot thread keep the owner's access", async t => {
+    const { app, config, store, orchestrator, close } = await fixture("dev", ["https://runner.example.test"])
+    t.after(close)
+    const access = t.mock.method(LiteLLMGateway.prototype, "runnerAccess")
+    const userId = "user-dev"
+    const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: {
+      name: "What If", systemPrompt: "Gather customer intel.", harnessId: "codex", maxChildSessions: 3,
+    } })).json().bot
+    const thread = await orchestrator.createSession({ userId, botId: bot.id })
+    const turns: RunnerTurnRequest[] = []
+    const pending = new Map<string, () => void>()
+    t.after(() => { for (const finish of pending.values()) finish() })
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
+      const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
+      turns.push(turn)
+      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
+    })
+    const wait = async (condition: () => boolean | Promise<boolean>) => {
+      for (let i = 0; i < 250; i++) {
+        if (await condition()) return
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      assert.fail("Expected bot turn did not arrive")
+    }
+    const start = async (key: string, interactive: boolean) => (await orchestrator.startTurn({
+      userId, sessionId: thread.id, followup: true, interactive, operationKey: wakePrefix + key, prompt: "Scheduled drop",
+      ...(interactive && { initiator: { source: "slack" as const, userId } }),
+    })).run
+    // The owner's own timer: the wake and its worker both act for the owner.
+    const wake = await start("owner:1", true)
+    await wait(() => pending.has(wake.id))
+    const invoke = (runId: string) => toolCaller(app, config, store)(runId, undefined, "create_session",
+      { prompt: "Collect Linear issues", operationKey: "worker-" + runId })
+    assert.ok(!(await invoke(wake.id)).result?.isError)
+    await wait(() => turns.length === 2)
+    assert.equal((await store.getRun(turns[1].runId))?.initiatorUserId, userId)
+    assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
+    pending.get(wake.id)?.()
+    await wait(async () => !!(await store.getRun(wake.id))?.finishedAt)
+    // An automatic wake without the owner's grant still hands workers nothing.
+    const automatic = await start("automatic:1", false)
+    await wait(() => pending.has(automatic.id))
+    // It has no principal, so orchestration refuses it outright.
+    const refused = await invoke(automatic.id)
+    assert.equal(refused.result, undefined)
+    assert.equal(refused.statusCode, 403)
+    for (const finish of pending.values()) finish()
   })
 
   it("respects chat-only settings for both immediate and prepared work", async t => {
