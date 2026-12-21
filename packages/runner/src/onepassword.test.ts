@@ -1,11 +1,16 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { readFile, stat } from "node:fs/promises"
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { DEFAULT_HARNESSES, RunnerStreamEventSchema } from "@moyai/shared"
 import Fastify from "fastify"
 import { z } from "zod"
+import { AcpBridge } from "./acp-bridge.js"
+import { createRunnerApp } from "./index.js"
 import { registerOnePassword } from "./onepassword.js"
 
 test("MCP returns metadata and a turn-local path, redacts the field and removes it at turn end", async t => {
@@ -46,4 +51,63 @@ test("MCP returns metadata and a turn-local path, redacts the field and removes 
   await assert.rejects(stat(path), { code: "ENOENT" })
   await assert.rejects(client.callTool({ name: "list_onepassword", arguments: {} }))
   tools.end()
+})
+
+test("a field read retires native history even on recovery, replay and a racing interrupt", async t => {
+  const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-onepassword-test-"))
+  const broker = Fastify()
+  const value = randomUUID()
+  broker.post("/api/internal/onepassword", async () => ({ value }))
+  const previous = process.env.MOYAI_INTERNAL_URL
+  process.env.MOYAI_INTERNAL_URL = await broker.listen({ host: "localhost", port: 0 })
+  const runner = createRunnerApp({ workspaceDir })
+  t.after(async () => {
+    if (previous === undefined) delete process.env.MOYAI_INTERNAL_URL
+    else process.env.MOYAI_INTERNAL_URL = previous
+    await Promise.all([runner.close(), broker.close(), rm(workspaceDir, { recursive: true, force: true })])
+  })
+  await runner.listen({ host: "localhost", port: 0 })
+  const clear = t.mock.method(AcpBridge.prototype, "clear")
+  const resumeIds: Array<string | null> = []
+  const runTurn: AcpBridge["runTurn"] = async (req, _dir, _signal, emit) => {
+    resumeIds.push(req.nativeSessionId)
+    if (req.runId === "read") {
+      const server = req.additionalServers?.onepassword
+      assert.ok(server)
+      const client = new Client({ name: "test", version: "1" })
+      const headers = { authorization: `Bearer ${server.token}` }
+      await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }))
+      const result = await client.callTool({ name: "use_onepassword_field", arguments: { vault: "v", item: "i", field: "f" } })
+      await client.close()
+      assert.equal(result.isError, false)
+      emit({ type: "delta", text: value.slice(0, 8) })
+      emit({ type: "tool_result", callId: "print", output: value, isError: false })
+      emit({ type: "native_session", nativeSessionId: "late-recovery-id" })
+    }
+    emit({ type: "complete", text: "ok" })
+  }
+  t.mock.method(AcpBridge.prototype, "runTurn", runTurn)
+  const turn = (runId: string) => runner.inject({
+    method: "POST", url: "/turns", payload: {
+      sessionId: "session", runId, writerEpoch: 1, prompt: "test", modelId: "model",
+      nativeSessionId: "previous", onePasswordGrant: runId === "followup" ? undefined : "grant",
+      harness: DEFAULT_HARNESSES[0], gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+      attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
+    },
+  })
+  assert.equal((await turn("unused")).json().type, "complete")
+  assert.equal(clear.mock.callCount(), 0)
+  const response = await turn("read")
+  const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+  assert.deepEqual(events, [
+    { type: "native_session", nativeSessionId: null },
+    { type: "tool_result", callId: "print", output: "[REDACTED]", isError: false },
+    { type: "complete", text: "ok" },
+  ])
+  assert.equal(clear.mock.callCount(), 1)
+  assert.equal((await runner.inject("/turns/read/events?sessionId=session&epoch=1&after=0")).body, response.body)
+  const interrupt = await runner.inject({ method: "POST", url: "/turns/read/interrupt" })
+  assert.equal(interrupt.json().nativeSessionId, null)
+  assert.equal((await turn("followup")).json().type, "complete")
+  assert.deepEqual(resumeIds, ["previous", "previous", null])
 })

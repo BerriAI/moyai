@@ -263,7 +263,8 @@ export type ToolActivityDetails = z.infer<typeof ToolActivityDetailsSchema>
 
 export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("prepared_mcp_prompt") }),
-  z.object({ type: z.literal("native_session"), nativeSessionId: z.string() }),
+  // Null retires the adapter transcript. Continue from Moyai's redacted history.
+  z.object({ type: z.literal("native_session"), nativeSessionId: z.string().nullable() }),
   z.object({ type: z.literal("delta"), text: z.string() }),
   z.object({ type: z.literal("generated_image"), name: GeneratedImageName }),
   z.object({ type: z.literal("thought_delta"), text: z.string().max(THOUGHT_STREAM_LIMITS.maxBytes) }),

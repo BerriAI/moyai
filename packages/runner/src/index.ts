@@ -225,6 +225,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   let turn: TurnStream | undefined
   let previousPrincipal: string | null | undefined
   let nativeStateKey: string | undefined
+  let nativeResetPending = false
+  async function discardNativeState() {
+    nativeResetPending = true
+    await bridge.clear()
+    await resetAgent()
+    nativeResetPending = false
+  }
   let steering: TurnSteering | undefined
   registerSteering(app, () => steering)
   const acpPeer = registerAcpServer(app, {
@@ -703,7 +710,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     // The ack is a fence: callers persist retryable failures on it and the user's
     // retry turn must be admissible, so it cannot precede the workspace release.
     if (interrupted) await activity.whenReleased(runId)
-    return reply.send({ ok: interrupted })
+    const retired = turn?.runId === runId && turn.nativeSessionId() === null
+    return reply.send({ ok: interrupted, ...(retired && { nativeSessionId: null }) })
   })
 
   app.post("/approvals/:approvalId/decide", async (request, reply) => {
@@ -788,6 +796,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
+    // An interrupt or lost stream can leave the caller with a stale resume ID.
+    if (turn?.nativeSessionId() === null || nativeResetPending) parsed.nativeSessionId = null
     const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
@@ -834,6 +844,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         },
         async () => {
           let workspaceLost = false
+          if (nativeResetPending) await discardNativeState()
           if (agentIsolation && previousPrincipal === undefined && !parsed.restoreUrl) parsed.nativeSessionId = null
           if (principalChanged) {
             await resetAgent()
@@ -947,6 +958,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           const additionalServers: Record<string, { url: string; token: string }> = {}
           if (parsed.onePasswordGrant) {
             const local = onePassword.begin(parsed.onePasswordGrant, controller.signal, AsyncLocalStorage.bind((value: string) => {
+              // A command can print the field into the adapter's private transcript
+              // before stream redaction. Retire it before exposing the file path.
+              nativeStateKey = undefined
+              stream.emit({ type: "native_session", nativeSessionId: null }, secrets)
               hasPersonalSecrets = true
               secrets.push(value)
               addRedactedSecret(value)
@@ -1003,6 +1018,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
       .finally(async () => {
+        if (stream.nativeSessionId() === null) {
+          await discardNativeState().catch(() => {
+            terminal = { type: "error", message: "Could not clear the private agent session." }
+          })
+        }
         if (resumePreparation) {
           resumePreparation.abort()
           await bridge.discardRestoredResume(parsed.runId)

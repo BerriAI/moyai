@@ -2891,11 +2891,12 @@ export class SessionOrchestrator {
                 current.sandboxId !== run.sandboxId || current.writerEpoch !== run.writerEpoch) {
               throw new Error("Runner binding changed during interrupt")
             }
+            if ((nativeSessionId === null || (completion && typeof nativeSessionId === "string")) &&
+                nativeSessionId !== current.nativeSessionId) {
+              await tx.updateSession(session.id, { nativeSessionId })
+            }
             if (ok) return
             if (completion) {
-              if (typeof nativeSessionId === "string" && nativeSessionId !== current.nativeSessionId) {
-                await tx.updateSession(session.id, { nativeSessionId })
-              }
               await finish(active, "completed", completion.text, completion)
             } else await finish(active, "interrupted", "Run interrupted by user")
             return true
