@@ -70,6 +70,7 @@ jobs:
           npm test
       - uses: azure/setup-helm@v4
       - run: helm lint charts/moyai
+      - run: scripts/check-opensandbox-vendor.sh
       - name: Check Helm chart external Temporal and placement values
         run: |
           helm template demo charts/moyai \

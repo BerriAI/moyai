@@ -34,7 +34,9 @@ Each part can be placed or skipped on its own:
 | To | Pass |
 | --- | --- |
 | Choose namespaces | `--namespace`, `--temporal-namespace`, `--opensandbox-namespace`, `--sandbox-namespace` |
-| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-version` |
+| Pin versions | `--version`, `--temporal-chart-version` |
+| Pull every image from an internal mirror | `--image-registry registry.example.com/mirror`; see [Use an internal registry mirror](#use-an-internal-registry-mirror) |
+| Use your own copy of the OpenSandbox chart | `--opensandbox-chart DIR`, a `.tgz`, or an `oci://` reference |
 | Use a Temporal you already run | `--temporal-address HOST:PORT` |
 | Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
 | Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
@@ -42,6 +44,8 @@ Each part can be placed or skipped on its own:
 | Add your own chart values | `--values FILE` or `--set KEY=VALUE` for Moyai; `--temporal-values FILE`; `--opensandbox-values FILE` |
 | Preview without changing anything | `--dry-run` |
 | Remove the Helm releases | `--uninstall` |
+
+The script installs the OpenSandbox chart vendored in [`charts/opensandbox`](../charts/opensandbox/VENDORED.md): upstream commit `0ffc3cf` (release 1.3.1) with every image pinned by digest. It never downloads from the OpenSandbox project. Run from a checkout, it uses that directory; run on its own, it downloads `charts/opensandbox` from this repository and refuses any copy whose files don't match the hash built into the script.
 
 OpenSandbox installs cluster-wide CRDs, so a cluster holds one install; the script stops if it finds another and asks for `--opensandbox-domain` instead. Run `bash install.sh --help` for every option.
 
@@ -126,12 +130,9 @@ Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Tem
 
 ### Install OpenSandbox
 
-Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) from its release tag and put the same generated API key in both Kubernetes namespaces that need it.
+Run these commands once from a checkout of this repository. They install the OpenSandbox 1.3.1 chart vendored in [`charts/opensandbox`](../charts/opensandbox/VENDORED.md), pinned to upstream commit `0ffc3cf1b75b88027dd208582366944e7bb0dd2d` with every image pinned by digest, and put the same generated API key in both Kubernetes namespaces that need it. Check out a commit SHA or release tag of this repository, not a branch, so the chart cannot change under you. The subcharts are already unpacked, so there is no `helm dependency build` step.
 
 ```bash
-git clone --depth 1 --branch release-1.3.1 https://github.com/alibaba/OpenSandbox.git ../opensandbox-v1.3.1
-helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
-
 kubectl create namespace opensandbox-system
 kubectl create namespace opensandbox
 kubectl create namespace moyai
@@ -140,7 +141,7 @@ printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n opensandbox-system create secret
 printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n moyai create secret generic moyai-opensandbox --from-file=OPENSANDBOX_API_KEY=/dev/stdin
 unset OPENSANDBOX_API_KEY
 
-helm upgrade --install opensandbox ../opensandbox-v1.3.1/manifests/charts/opensandbox \
+helm upgrade --install opensandbox charts/opensandbox \
   -n opensandbox-system --wait --timeout 10m -f - <<'EOF'
 base:
   fastSandbox:
@@ -181,6 +182,44 @@ opensandbox-server:
 ```
 
 If you already use a custom template, add `spec.template.spec.imagePullSecrets` to the file configured by `[kubernetes].batchsandbox_template_file`. On dedicated sandbox nodes, add a toleration for the regular sandbox taint if needed. When using `sandboxImagePrepull.startupTaintKey`, remove any catch-all toleration from the runner template and do not tolerate the startup taint, or runner pods can schedule before the pre-pull finishes. Apply the OpenSandbox Helm upgrade before creating new runners. The template applies to new BatchSandbox pods, not pods that already exist.
+
+#### Use an internal registry mirror
+
+Every image Moyai installs can come from your own registry. Copy each image below to the mirror with its path unchanged and its digest preserved (for example `crane copy` or `skopeo copy --all`), then point each chart at the mirror. With the install script, `--image-registry registry.example.com/mirror` does this for the Moyai and OpenSandbox charts; set Temporal and PostgreSQL as shown in the table.
+
+| Chart | Image | Pinned to | Point at the mirror with |
+| --- | --- | --- | --- |
+| Moyai | `ghcr.io/berriai/moyai` (server and sandbox runner) | chart version | Moyai values `global.imageRegistry: registry.example.com/mirror` |
+| Moyai | `registry.k8s.io/pause:3.10.1` (only with `sandboxImagePrepull.enabled`) | tag | the same `global.imageRegistry` |
+| OpenSandbox | `sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/controller` | digest | OpenSandbox values below |
+| OpenSandbox | `.../opensandbox/server` | digest | OpenSandbox values below |
+| OpenSandbox | `.../opensandbox/execd` (injected into each sandbox) | digest | OpenSandbox values below |
+| OpenSandbox | `.../opensandbox/egress` (sandbox egress sidecar) | digest | OpenSandbox values below |
+| OpenSandbox | `.../opensandbox/image-committer` (pause/resume snapshots) | digest | OpenSandbox values below |
+| Temporal 1.9.0 | `temporalio/server:1.32.3`, `temporalio/admin-tools:1.32.3`, `temporalio/ui:2.59.0` (Docker Hub) | tag | Temporal values `server.image.repository`, `admintools.image.repository`, `web.image.repository` (pass with `--temporal-values`) |
+| PostgreSQL (evaluation only) | `postgres:17` | tag | `--postgres-image registry.example.com/mirror/library/postgres:17` |
+
+The OpenSandbox images are also published under `docker.io/opensandbox/*` with the same digests, so you can mirror from either source. The digests are listed in [`charts/opensandbox/VENDORED.md`](../charts/opensandbox/VENDORED.md). The `execd` and `egress` references live in the server's TOML config, so overriding them means replacing `configToml`. These OpenSandbox values are what `--image-registry` generates. Copy `configToml` from `charts/opensandbox/charts/server/values.yaml` and change only the two image hosts (and `namespace` if you changed the sandbox namespace):
+
+```yaml
+opensandbox-controller:
+  controller:
+    image:
+      repository: registry.example.com/mirror/opensandbox/controller
+    snapshot:
+      imageCommitterImage: registry.example.com/mirror/opensandbox/image-committer:release-1.3.1@sha256:35df1271820ecc4afced80165107e2f19c583e2420c2db2c5e4ece0fb790e649
+opensandbox-server:
+  server:
+    image:
+      repository: registry.example.com/mirror/opensandbox/server
+  configToml: |
+    # ...the chart's configToml, with:
+    execd_image = "registry.example.com/mirror/opensandbox/execd:release-1.3.1@sha256:773e18fdef801f446f084bda3ed38271731e79549abf27e505a3e8cc8915cda8"
+    # ...and under [egress]:
+    image = "registry.example.com/mirror/opensandbox/egress:release-1.3.1@sha256:848590c0e39639f6054337834b200bbc610e3cb3a0769bad5faf978b2956c9dd"
+```
+
+The controller and server image tags already carry their digests in the vendored chart, so overriding `repository` alone keeps them pinned. If the mirror needs credentials, set `imagePullSecrets` in each chart and in the sandbox template, as described in [Pull runner images from a private registry](#pull-runner-images-from-a-private-registry). To keep the charts themselves internal too, push `charts/opensandbox` and the Moyai chart to your own OCI registry with `helm package` and `helm push`, and pass `--opensandbox-chart oci://...` and `--chart oci://...` to the script.
 
 ### Install Moyai
 

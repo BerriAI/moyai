@@ -64,10 +64,21 @@ TEMPORAL_VALUES_FILES=()
 # OpenSandbox
 OPENSANDBOX_NAMESPACE="${OPENSANDBOX_NAMESPACE:-opensandbox-system}"
 SANDBOX_NAMESPACE="${SANDBOX_NAMESPACE:-opensandbox}"
-OPENSANDBOX_VERSION="${OPENSANDBOX_VERSION:-1.3.1}"
+OPENSANDBOX_CHART="${OPENSANDBOX_CHART:-}"
 OPENSANDBOX_DOMAIN="${OPENSANDBOX_DOMAIN:-}"
 OPENSANDBOX_PROTOCOL="${OPENSANDBOX_PROTOCOL:-http}"
 OPENSANDBOX_VALUES_FILES=()
+IMAGE_REGISTRY="${MOYAI_IMAGE_REGISTRY:-}"
+
+# The OpenSandbox chart is vendored in charts/opensandbox (see VENDORED.md there),
+# pinned to an upstream commit with its images pinned by digest. A copy of this
+# script outside a checkout downloads that directory from MOYAI_SOURCE_URL and
+# refuses it unless its files hash to OPENSANDBOX_CHART_SHA256.
+# scripts/check-opensandbox-vendor.sh keeps this hash in step with the chart.
+OPENSANDBOX_VERSION="1.3.1"
+OPENSANDBOX_CHART_SHA256="d0bf6ac8ab327e1a886e46be6b2c37f819c7ba3d713d6bf0878f86b08b82ddb2"
+MOYAI_SOURCE_URL="${MOYAI_SOURCE_URL:-https://github.com/BerriAI/moyai/archive/refs/heads/main.tar.gz}"
+OPENSANDBOX_UPSTREAM_REGISTRY="sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com"
 
 # Fixed Secret names, matching docs/deploy.md.
 DB_SECRET="moyai-db"
@@ -168,12 +179,24 @@ OpenSandbox:
   --opensandbox-namespace NS Controller and server namespace.
                              Default: opensandbox-system
   --sandbox-namespace NS     Namespace sandbox Pods run in. Default: opensandbox
-  --opensandbox-version V    Default: $OPENSANDBOX_VERSION
+  --opensandbox-chart REF    OpenSandbox chart: a local directory, a .tgz, or a
+                             chart reference such as oci://mirror.example.com/opensandbox.
+                             Default: the vendored chart in charts/opensandbox
+                             ($OPENSANDBOX_VERSION, images pinned by digest), taken from
+                             this checkout or downloaded from MOYAI_SOURCE_URL and
+                             checked against a hash in this script.
   --opensandbox-values FILE  Extra OpenSandbox values file. Repeatable.
   --opensandbox-domain H:PORT
                              Use an OpenSandbox server you already run. Implies
                              --skip opensandbox. Needs OPENSANDBOX_API_KEY.
   --opensandbox-protocol P   http or https. Default: http
+
+Images:
+  --image-registry PREFIX    Pull OpenSandbox and Moyai images from this registry
+                             mirror, e.g. registry.example.com/mirror. Keeps each
+                             image path and digest, so mirror them unchanged. Set
+                             Temporal and PostgreSQL images with --temporal-values
+                             and --postgres-image. See docs/deploy.md.
 
 Secrets are read from the environment, never from flags. Each one is stored in a
 Kubernetes Secret; leave a variable unset to keep a Secret that already exists.
@@ -312,7 +335,12 @@ while [ $# -gt 0 ]; do
     --temporal-address) TEMPORAL_ADDRESS="$val"; SKIP="${SKIP:+$SKIP,}temporal" ;;
     --opensandbox-namespace) OPENSANDBOX_NAMESPACE="$val" ;;
     --sandbox-namespace) SANDBOX_NAMESPACE="$val" ;;
-    --opensandbox-version) OPENSANDBOX_VERSION="$val" ;;
+    --opensandbox-chart) OPENSANDBOX_CHART="$val" ;;
+    --opensandbox-version)
+      [ "$val" = "$OPENSANDBOX_VERSION" ] ||
+        die "this script installs the vendored OpenSandbox $OPENSANDBOX_VERSION chart; for another version pass --opensandbox-chart"
+      ;;
+    --image-registry) IMAGE_REGISTRY="$val" ;;
     --opensandbox-values) OPENSANDBOX_VALUES_FILES+=("$val") ;;
     --opensandbox-domain) OPENSANDBOX_DOMAIN="$val"; SKIP="${SKIP:+$SKIP,}opensandbox" ;;
     --opensandbox-protocol) OPENSANDBOX_PROTOCOL="$val" ;;
@@ -345,6 +373,11 @@ for file in ${MOYAI_VALUES_FILES[@]+"${MOYAI_VALUES_FILES[@]}"} \
   ${OPENSANDBOX_VALUES_FILES[@]+"${OPENSANDBOX_VALUES_FILES[@]}"}; do
   [ -f "$file" ] || die "values file not found: $file"
 done
+
+case "$IMAGE_REGISTRY" in
+  *://*) die "--image-registry takes a registry host or prefix without a scheme, e.g. registry.example.com/mirror" ;;
+esac
+IMAGE_REGISTRY="${IMAGE_REGISTRY%/}"
 
 for tool in kubectl helm openssl curl tar base64; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required but was not found on PATH"
@@ -448,7 +481,7 @@ elif has moyai; then
   info "temporal:     existing, $TEMPORAL_ADDRESS"
 fi
 if has opensandbox; then
-  info "opensandbox:  namespace $OPENSANDBOX_NAMESPACE, sandboxes in $SANDBOX_NAMESPACE, version $OPENSANDBOX_VERSION"
+  info "opensandbox:  namespace $OPENSANDBOX_NAMESPACE, sandboxes in $SANDBOX_NAMESPACE, chart ${OPENSANDBOX_CHART:-vendored $OPENSANDBOX_VERSION}"
 elif has moyai; then
   info "opensandbox:  existing, $OPENSANDBOX_PROTOCOL://$OPENSANDBOX_DOMAIN"
 fi
@@ -456,6 +489,7 @@ if has moyai; then
   info "moyai:        namespace $MOYAI_NAMESPACE, release $MOYAI_RELEASE, chart $MOYAI_CHART ${MOYAI_VERSION:-latest}"
   info "public URL:   $MOYAI_PUBLIC_URL"
 fi
+if [ -n "$IMAGE_REGISTRY" ]; then info "images:       from $IMAGE_REGISTRY"; fi
 confirm "Install into this cluster?"
 
 TMP_DIR="$(mktemp -d)"
@@ -605,6 +639,51 @@ EOF
 # OpenSandbox
 # ---------------------------------------------------------------------------
 OSB_API_KEY="${OPENSANDBOX_API_KEY:-}"
+OSB_CHART_DIR=""
+
+# Print one hash over every file in a directory, so any copy of the vendored
+# chart can be compared with OPENSANDBOX_CHART_SHA256.
+tree_sha256() {
+  local sum="sha256sum"
+  command -v sha256sum >/dev/null 2>&1 || sum="shasum -a 256"
+  (cd "$1" && find . -type f -print | LC_ALL=C sort | while IFS= read -r f; do $sum "$f"; done) |
+    $sum | cut -d ' ' -f 1
+}
+
+# Set OSB_CHART_DIR to a local directory holding the OpenSandbox chart.
+resolve_opensandbox_chart() {
+  local dest="$TMP_DIR/opensandbox-chart"
+  if [ -n "$OPENSANDBOX_CHART" ]; then
+    info "OpenSandbox chart: $OPENSANDBOX_CHART"
+    if [ -d "$OPENSANDBOX_CHART" ]; then OSB_CHART_DIR="$OPENSANDBOX_CHART"; return; fi
+    mkdir -p "$dest"
+    if [ -f "$OPENSANDBOX_CHART" ]; then
+      tar -xzf "$OPENSANDBOX_CHART" -C "$dest"
+    else
+      helm pull "$OPENSANDBOX_CHART" --untar --untardir "$dest" >/dev/null
+    fi
+    OSB_CHART_DIR="$(dirname "$(find "$dest" -mindepth 2 -maxdepth 2 -name Chart.yaml | head -n 1)")"
+    [ -f "$OSB_CHART_DIR/Chart.yaml" ] || die "no Helm chart found in $OPENSANDBOX_CHART"
+    return
+  fi
+
+  local checkout=""
+  if [ -f "${BASH_SOURCE[0]:-}" ]; then checkout="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; fi
+  if [ -n "$checkout" ] && [ -f "$checkout/charts/opensandbox/Chart.yaml" ]; then
+    OSB_CHART_DIR="$checkout/charts/opensandbox"
+    info "OpenSandbox chart: $OSB_CHART_DIR"
+  else
+    info "downloading the OpenSandbox chart from $MOYAI_SOURCE_URL"
+    mkdir -p "$dest"
+    curl -fsSL "$MOYAI_SOURCE_URL" | tar -xz -C "$dest" --strip-components 1
+    OSB_CHART_DIR="$dest/charts/opensandbox"
+    [ -f "$OSB_CHART_DIR/Chart.yaml" ] || die "$MOYAI_SOURCE_URL has no chart at charts/opensandbox"
+  fi
+  local got
+  got="$(tree_sha256 "$OSB_CHART_DIR")"
+  [ "$got" = "$OPENSANDBOX_CHART_SHA256" ] ||
+    die "the OpenSandbox chart in $OSB_CHART_DIR does not match this script (sha256 $got, want $OPENSANDBOX_CHART_SHA256). Use the install.sh from the same commit, or pass --opensandbox-chart"
+}
 
 install_opensandbox() {
   step "OpenSandbox"
@@ -619,17 +698,22 @@ install_opensandbox() {
   fi
   put_secret "$OPENSANDBOX_NAMESPACE" "$OSB_KEY_SECRET" OPENSANDBOX_API_KEY "$OSB_API_KEY"
 
-  # OpenSandbox publishes its chart in the source tree, not in a chart repository.
-  local src="$TMP_DIR/opensandbox"
-  mkdir -p "$src"
-  info "downloading OpenSandbox $OPENSANDBOX_VERSION"
-  curl -fsSL "https://github.com/alibaba/OpenSandbox/archive/refs/tags/release-$OPENSANDBOX_VERSION.tar.gz" |
-    tar -xz -C "$src" --strip-components 1
-  local charts="$src/manifests/charts"
-  [ -d "$charts/opensandbox" ] || die "OpenSandbox $OPENSANDBOX_VERSION has no chart at manifests/charts/opensandbox"
-  helm dependency build "$charts/opensandbox" >/dev/null
+  resolve_opensandbox_chart
+  local chart="$OSB_CHART_DIR"
 
-  cat >"$TMP_DIR/opensandbox-values.yaml" <<EOF
+  # With --image-registry, swap the upstream registry host on each image and
+  # keep its path, tag and digest.
+  local committer=""
+  if [ -n "$IMAGE_REGISTRY" ]; then
+    committer="$(helm show values "$chart" | awk '$1 == "imageCommitterImage:" { print $2; exit }')"
+    [ -n "$committer" ] || die "could not find imageCommitterImage in the OpenSandbox chart values; set it with --opensandbox-values"
+    case "$committer" in
+      "$OPENSANDBOX_UPSTREAM_REGISTRY"/*) committer="$IMAGE_REGISTRY/${committer#"$OPENSANDBOX_UPSTREAM_REGISTRY"/}" ;;
+    esac
+  fi
+
+  {
+    cat <<EOV
 base:
   fastSandbox:
     namespaces:
@@ -637,33 +721,60 @@ base:
       system: "$OPENSANDBOX_NAMESPACE"
 opensandbox-controller:
   namespaceOverride: "$OPENSANDBOX_NAMESPACE"
+EOV
+    if [ -n "$IMAGE_REGISTRY" ]; then
+      cat <<EOV
+  controller:
+    image:
+      repository: "$IMAGE_REGISTRY/opensandbox/controller"
+    snapshot:
+      imageCommitterImage: "$committer"
+EOV
+    fi
+    cat <<EOV
 opensandbox-server:
   namespaceOverride: "$OPENSANDBOX_NAMESPACE"
   server:
+EOV
+    if [ -n "$IMAGE_REGISTRY" ]; then
+      cat <<EOV
+    image:
+      repository: "$IMAGE_REGISTRY/opensandbox/server"
+EOV
+    fi
+    cat <<EOV
     env:
       - name: OPENSANDBOX_SERVER_API_KEY
         valueFrom:
           secretKeyRef:
             name: $OSB_KEY_SECRET
             key: OPENSANDBOX_API_KEY
-EOF
-  if [ "$SANDBOX_NAMESPACE" != "opensandbox" ]; then
-    # The sandbox namespace lives inside the server's TOML config, so take the
-    # chart's own config and change that one line.
-    local toml="$TMP_DIR/opensandbox-config.toml"
-    helm show values "$charts/server" | awk '
+EOV
+  } >"$TMP_DIR/opensandbox-values.yaml"
+
+  if [ "$SANDBOX_NAMESPACE" != "opensandbox" ] || [ -n "$IMAGE_REGISTRY" ]; then
+    # The sandbox namespace and the execd and egress images live inside the
+    # server's TOML config, so take the chart's own config and change those lines.
+    local server_chart toml="$TMP_DIR/opensandbox-config.toml"
+    server_chart="$(find "$chart/charts" -maxdepth 1 \( -name server -o -name opensandbox-server -o -name 'opensandbox-server-*.tgz' \) 2>/dev/null | head -n 1)"
+    [ -n "$server_chart" ] || die "could not find the server subchart in $chart/charts; set its configToml with --opensandbox-values"
+    helm show values "$server_chart" | awk '
       /^configToml:/ { on = 1; next }
       on && /^[^[:space:]#]/ { on = 0 }
       on { sub(/^  /, ""); print }' >"$toml"
     grep -q '^namespace = "opensandbox"$' "$toml" ||
-      die "could not find the sandbox namespace in the OpenSandbox $OPENSANDBOX_VERSION server config; set it with --opensandbox-values"
+      die "could not find the sandbox namespace in the OpenSandbox server config; set it with --opensandbox-values"
+    local edits=(-e "s/^namespace = \"opensandbox\"\$/namespace = \"$SANDBOX_NAMESPACE\"/")
+    if [ -n "$IMAGE_REGISTRY" ]; then
+      edits+=(-e "s#\"$OPENSANDBOX_UPSTREAM_REGISTRY/#\"$IMAGE_REGISTRY/#")
+    fi
     {
       printf '  configToml: |\n'
-      sed -e "s/^namespace = \"opensandbox\"\$/namespace = \"$SANDBOX_NAMESPACE\"/" -e 's/^/    /' "$toml"
+      sed "${edits[@]}" -e 's/^/    /' "$toml"
     } >>"$TMP_DIR/opensandbox-values.yaml"
   fi
 
-  local args=(-n "$OPENSANDBOX_NAMESPACE" upgrade --install opensandbox "$charts/opensandbox"
+  local args=(-n "$OPENSANDBOX_NAMESPACE" upgrade --install opensandbox "$chart"
     --wait --timeout "$TIMEOUT" -f "$TMP_DIR/opensandbox-values.yaml")
   local file
   for file in ${OPENSANDBOX_VALUES_FILES[@]+"${OPENSANDBOX_VALUES_FILES[@]}"}; do args+=(-f "$file"); done
@@ -752,6 +863,7 @@ EOF
       if [ -n "$gateway_secret" ]; then printf '  existingSecret: %s\n' "$gateway_secret"; fi
     fi
     printf 'otel:\n  endpoint: "%s"\n' "$MOYAI_OTEL_ENDPOINT"
+    if [ -n "$IMAGE_REGISTRY" ]; then printf 'global:\n  imageRegistry: "%s"\n' "$IMAGE_REGISTRY"; fi
     if [ "$MOYAI_PREPULL" = "true" ]; then printf 'sandboxImagePrepull:\n  enabled: true\n'; fi
     if [ -n "$MOYAI_INGRESS_HOST" ]; then
       printf 'ingress:\n  enabled: true\n  host: "%s"\n' "$MOYAI_INGRESS_HOST"

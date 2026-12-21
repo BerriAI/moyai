@@ -1,0 +1,371 @@
+# Copyright 2026 The OpenSandbox Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Default values for the fast-sandbox chart.
+#
+# This chart deploys the fast-sandbox Firecracker chain: the all-in-one
+# control plane (controller + FastPath gRPC), the janitor, and the node-side
+# firecracker runtime (UDS management API + DART P2P + node readiness loop
+# that installs the Firecracker assets and self-labels the nodes).
+#
+# The upstream sandbox-proxy is intentionally not deployed: OpenSandbox
+# deployments reach fastlets through the ingress gateway's direct route
+# resolution.
+#
+# Requires the base chart first for the sandbox.fast.io CRDs and shared
+# namespaces (fastSandbox.namespaces.*). Control-plane ServiceAccounts and RBAC
+# are installed by this chart when rbac.create is true.
+#
+# The default image tags are empty and resolve to the `release-<appVersion>`
+# companion image tags built from the source pinned in
+# manifests/third-party/fast-sandbox.commit by
+# manifests/release/build-fast-sandbox.sh. The fastlet-proxy sidecar value is
+# a single image string, so it pins the released companion image explicitly
+# instead of using the empty-tag fallback.
+
+# -- Override the name of the chart
+nameOverride: ""
+# -- Override the full name of the chart
+fullnameOverride: ""
+
+# -- Namespace for the fast-sandbox control plane workloads and ServiceAccounts
+# (the shared OpenSandbox system namespace). Should match
+# base.fastSandbox.namespaces.system when base creates the namespace.
+systemNamespace: opensandbox-system
+
+# -- Namespace for fast-sandbox resource objects (SandboxPools, Templates,
+# Sandboxes and the fastlet/builder Pods they spawn). Must match
+# base.fastSandbox.namespaces.resources.
+resourceNamespace: opensandbox-dataplane
+
+rbac:
+  # -- Specifies whether the fast-sandbox control-plane ServiceAccounts,
+  # ClusterRoles, ClusterRoleBindings, and token-minter Roles/RoleBindings
+  # should be installed.
+  create: true
+
+# -- Image pull secrets for every workload in this chart
+imagePullSecrets: []
+
+fastpath:
+  callerAuth:
+    # -- Enable FastPath caller authentication and TLS (default false; set true to enforce caller authentication over TLS).
+    enabled: false
+    # -- Authorized workload namespaces. Empty uses resourceNamespace; use ["*"] only for intentionally cluster-wide access.
+    namespaces: []
+  tls:
+    # -- Use an existing TLS Secret (tls.crt / tls.key) instead of rendering a cert-manager Certificate resource.
+    existingSecret: ""
+    issuerRef:
+      # -- Required existing cert-manager Issuer/ClusterIssuer when existingSecret is empty. The chart does not install cert-manager or create a CA.
+      name: fast-sandbox-serving
+      # -- Issuer or ClusterIssuer.
+      kind: ClusterIssuer
+    # -- Additional serving DNS names for external Server access.
+    dnsNames: []
+
+# All-in-one control plane: one process runs both the reconcilers and the
+# FastPath gRPC API (development topology, no leader election).
+controller:
+  # -- Whether the control plane Deployment + FastPath Service are installed
+  enabled: true
+  image:
+    # -- Controller image repository (built by manifests/release/build-fast-sandbox.sh)
+    repository: opensandbox/fsb-controller
+    # -- Image tag. Empty uses the release-<appVersion> companion image tag.
+    tag: ""
+    # -- Image pull policy
+    pullPolicy: IfNotPresent
+  # -- Controller replica count. Only 1 is supported because the all-in-one controller does not use leader election.
+  replicaCount: 1
+  # -- Port for the optional FastPath gRPC-Web listener (HTTP/1.1, serving the
+  # same RPC methods as the gRPC listener for HTTP/1.1 clients such as Java
+  # Armeria stubs). 0 (default) disables the listener. When set, the port is
+  # also exposed on the fast-sandbox-fastpath Service.
+  fastpathHTTPPort: 0
+  # -- Image that executes SandboxTemplate golden-image builds (builder Pods
+  # are created by the controller; build it with manifests/release/build-fast-sandbox.sh).
+  # Empty uses the release-<appVersion> companion image tag.
+  sandboxtemplateBuilderImage: ""
+  # -- Extra labels merged into the controller pod template labels.
+  podLabels: {}
+  # -- Extra annotations merged into the controller pod template annotations.
+  podAnnotations: {}
+  # -- Node selector for the controller pod.
+  nodeSelector: {}
+  # -- Affinity for the controller pod.
+  affinity: {}
+  # -- Resource requests and limits for the controller
+  resources:
+    limits:
+      cpu: "1"
+      memory: 512Mi
+    requests:
+      cpu: 100m
+      memory: 128Mi
+  # -- Raw PodSpec fragment (YAML) merged into every SandboxTemplate build
+  # Pod by the controller: whitelisted scheduling fields only (tolerations
+  # appended; affinity and topologySpreadConstraints replaced). Rendered as
+  # the fast-sandbox-builder-pod-template ConfigMap; editing the live
+  # ConfigMap applies to the next build without a rollout.
+  sandboxtemplateBuilderPodSpec: ""
+  # -- Tolerations for the controller pod
+  tolerations: []
+  # -- Image injected as the platform-owned Fastlet Proxy sidecar into
+  # fastlet Pods. Defaults to the released companion image published by the
+  # umbrella release (build-fast-sandbox.sh); override for clusters that
+  # cannot pull from docker.io.
+  fastletProxyImage: opensandbox/fsb-fastlet-proxy:release-1.3.1
+  fastletProxy:
+    # -- Resource requests and limits for the platform-owned Fastlet Proxy
+    # sidecar injected into every fastlet Pod.
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
+  # -- Namespaces the controller informer cache watches; empty watches the
+  # whole cluster (upstream "--namespaces" flag, introduced at the f44561a
+  # pin). When set, the list must cover every namespace holding
+  # SandboxPool/Sandbox/SandboxTemplate objects plus systemNamespace (the
+  # runtime environment ConfigMap); the controller refuses to start
+  # otherwise. Keep empty for multi-tenant deployments where sandboxes span
+  # many namespaces (the OpenSandbox default); scope it only when this
+  # control plane shares a large cluster with unrelated workloads and the
+  # cluster-wide initial cache sync is too heavy.
+  namespaces: []
+  # -- API-server client rate limit in queries per second for the shared
+  # controller client (upstream "--kube-client-qps" flag; speeds up the
+  # initial cache-sync LISTs on large clusters; watches are exempt). Must
+  # be set together with kubeClientBurst; 0 keeps the client-go default.
+  kubeClientQPS: 0
+  # -- API-server client burst budget for the rate limiter (upstream
+  # "--kube-client-burst" flag). Must be set together with kubeClientQPS;
+  # 0 keeps the client-go default.
+  kubeClientBurst: 0
+
+# Artifact store shared by the controller, the runtime-agent and golden-image
+# builds. Rendered into the fast-sandbox-artifact-store ConfigMap.
+artifactStore:
+  # -- Store URI root for published artifacts (golden images, snapshots)
+  store: s3://sandbox-images/publish
+  # -- S3-compatible endpoint (empty = AWS default)
+  endpoint: ""
+
+# Ed25519 keypair consumed by the fast-sandbox controller itself
+# (FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY / FAST_SANDBOX_ROUTE_VERIFY_PUBLIC_KEY).
+# This is NOT the OpenSandbox f1.* route-scope key ring: those f1.* scopes
+# are HMAC-SHA256, signed by the lifecycle server ([ingress.secure_access],
+# server.gateway.* in charts/server) and verified by the ingress gateway
+# (--secure-access-keys, gateway.secureAccess in charts/ingress-gateway).
+# Development-only RFC 8032 test keys by default; production must provision
+# real keys via routeKeys.existingSecret or explicit values.
+routeKeys:
+  # -- Specifies whether the fast-sandbox-route-keys Secret is created here
+  create: true
+  # -- Use an existing Secret instead of creating one (its keys must be
+  # private-key / public-key)
+  existingSecret: ""
+  # -- Ed25519 private key (base64) used by the controller's route signer
+  privateKey: nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A=
+  # -- Ed25519 public key (base64) used by the controller's route verifier
+  publicKey: 11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
+  # -- Mark the Secret with fast-sandbox.io/development-only (set false when
+  # provisioning real keys via privateKey/publicKey)
+  developmentOnly: true
+
+# Runtime environment definitions shared by the controller and the janitor
+# (rendered into the fast-sandbox-runtime-environments ConfigMap). The
+# default matches the pinned fast-sandbox source; override to add profiles.
+runtimeEnvironments: |-
+  version: v1alpha2
+  environments:
+    default:
+      containerd:
+        socket: /run/containerd/containerd.sock
+        namespace: k8s.io
+        defaultSnapshotter: overlayfs
+        root: /var/lib/containerd
+      kubelet:
+        root: /var/lib/kubelet
+      runtimes:
+        container: {}
+        gvisor: {}
+        kata-qemu: {}
+        kata-clh: {}
+        kata-fc:
+          snapshotter: blockfile
+          configPath: /opt/kata/share/defaults/kata-containers/configuration-fc-fast-sandbox.toml
+        kata-dragonball:
+          configPath: /opt/kata/share/defaults/kata-containers/runtime-rs/configuration-dragonball-fast-sandbox.toml
+        boxlite: {}
+        firecracker:
+          firecracker:
+            binaryPath: /opt/fast-sandbox/firecracker/firecracker
+            vmmDir: /opt/fast-sandbox/firecracker
+            jailerPath: /opt/fast-sandbox/firecracker/jailer
+            kernelPath: /opt/fast-sandbox/firecracker/kernels
+            rootfsPath: /var/lib/fast-sandbox/firecracker/rootfs
+            stateRoot: /var/lib/fast-sandbox/firecracker
+
+# janitor: settings for the janitor sidecar inside the firecracker-runtime
+# pod (sweeps orphaned fastlet network state, boxlite leftovers and leaked
+# VMM processes; the containerd backend is disabled there). There is no
+# standalone janitor DaemonSet: containerd-based runtimes are out of scope
+# for this chart.
+janitor:
+  image:
+    # -- Janitor image repository (built by manifests/release/build-fast-sandbox.sh)
+    repository: opensandbox/fsb-janitor
+    # -- Image tag. Empty uses the release-<appVersion> companion image tag.
+    tag: ""
+    # -- Image pull policy
+    pullPolicy: IfNotPresent
+  # -- Orphan scan interval
+  scanInterval: 2m
+  # -- Orphan timeout before cleanup
+  orphanTimeout: 30s
+
+# firecracker-runtime: node-level daemon serving the UDS management API
+# (artifact pull + lease state) that fastlet Firecracker drivers talk to,
+# with a node-local DART child for P2P delivery, the node janitor sidecar,
+# and the node readiness loop (the kata-deploy pattern: host checks +
+# Firecracker asset install + the sandbox.fast.io/kvm and
+# fast-sandbox.io/firecracker-node labels + the FirecrackerReady node
+# condition). Replaces the former installer DaemonSet: no manual node
+# labeling — the runtime self-labels the nodes it verified.
+runtime:
+  # -- Whether the firecracker-runtime DaemonSet, its RBAC, the agent
+  # config ConfigMap and the dart headless Service are installed
+  enabled: true
+  image:
+    # -- Runtime image repository (built by manifests/release/build-fast-sandbox.sh)
+    repository: opensandbox/fsb-firecracker-runtime
+    # -- Image tag. Empty uses the release-<appVersion> companion image tag.
+    tag: ""
+    # -- Image pull policy
+    pullPolicy: IfNotPresent
+  # -- Node selector. Empty by default: the runtime applies the firecracker
+  # scheduling labels itself, so it must run on every candidate node. Pin
+  # it with your own coarse selector only if the cluster hosts unrelated
+  # node pools.
+  nodeSelector: {}
+  # -- Extra labels merged into the firecracker-runtime pod template labels.
+  podLabels: {}
+  # -- Extra annotations merged into the firecracker-runtime pod template
+  # annotations (on top of the built-in prometheus.io/* ones).
+  podAnnotations: {}
+  # -- Affinity for the firecracker-runtime DaemonSet pod.
+  affinity: {}
+  # -- DART P2P artifact delivery: when true (default) the chart renders
+  # the dart headless Service, the DaemonSet peer port, and the default
+  # agent.yaml p2p block (each node runs a node-local DART child and peers
+  # fetch blocks from each other). When false the agent pulls artifacts
+  # directly from the origin store (upstream semantics: an empty p2p
+  # config section means direct header-signed pulls) and none of the DART
+  # resources are rendered. Ignored when runtime.config overrides the
+  # whole agent.yaml.
+  p2p:
+    enabled: true
+  # -- PriorityClassName for the firecracker-runtime DaemonSet pod. Defaults to
+  # the built-in system-node-critical class so node runtime and block-storage
+  # daemons are not evicted ahead of tenant workloads under node pressure. Set
+  # to "" to omit priorityClassName (for example on clusters whose ResourceQuota
+  # restricts system-node-critical outside kube-system).
+  priorityClassName: system-node-critical
+  # -- Container resources for the DaemonSet. Defaults are sized for
+  # high-density production nodes (200-1,000 sandboxes/node, ublk warm pool
+  # 64-80); lower them for small dev/Kind clusters. Setting requests matters
+  # more than limits here: without them the pod is BestEffort and is evicted
+  # first under node pressure, taking down the management API and block data
+  # path for every fastlet on the node. Limits stay off by default so artifact
+  # pulls, ublk block IO, and the readiness loop are not throttled or
+  # OOM-killed at their spikes.
+  resources:
+    # -- Resources for the firecracker-runtime agent container.
+    agent:
+      requests:
+        cpu: "1"
+        memory: 1Gi
+    # -- Resources for the janitor sidecar container.
+    janitor:
+      requests:
+        cpu: 200m
+        memory: 256Mi
+    # -- Resources for the overlaybd-ublkd sidecar container
+    # (runtime.overlaybd.enabled only).
+    ublkd:
+      requests:
+        cpu: "2"
+        memory: 2Gi
+  # -- Secret carrying the compiled agent registry configuration
+  # (registry.json key with artifact-store pull credentials); must be
+  # provisioned by the operator.
+  registrySecret: fast-sandbox-agent-registry
+  # -- Additional tolerations for the firecracker-runtime DaemonSet pod,
+  # appended to the built-in control-plane toleration. Needed when target
+  # nodes carry infra taints (e.g. sigma.ali resource-pool taints).
+  tolerations: []
+  # -- Node hostPath holding per-node Firecracker state (rootfs,
+  # snapshots). Each node needs its own directory; do not share across
+  # nodes.
+  stateRoot: /var/lib/fast-sandbox/firecracker
+  # -- Node hostPath sharing the agent UDS socket with fastlet Pods
+  socketDir: /run/fast-sandbox/firecracker
+  # -- DART P2P peer listen port (also the headless dart Service port;
+  # rendered only when runtime.p2p.enabled=true)
+  dartPeerPort: 9000
+  # -- Agent config (agent.yaml). Empty = the chart default (upstream
+  # config/dev/agent-config.yaml with the dart discover URL pointing at
+  # this chart's namespace). socket/stateRoot/registryConfig/p2p are
+  # startup-only; the nodeReadiness section (fcVersion, interval,
+  # minFree, minMemory) hot-reloads on every readiness pass.
+  config: ""
+  # -- OverlayBD on-demand block loading: installs the fsb-vm + OverlayBD
+  # tools bundle (init container), enables OverlayBD mode on the agent, and
+  # runs one overlaybd-ublkd sidecar per node. Nodes need KVM plus kernel ublk
+  # support. Pool fastlets enable OverlayBD separately (pools are not managed
+  # by this chart).
+  overlaybd:
+    # -- Whether the node OverlayBD stack (tools init + overlaybd-ublkd sidecar
+    # + agent flag + janitor state-root cleanup) is installed
+    enabled: false
+    # -- Shared overlaybd block cache capacity (OVERLAYBD_CACHE_SIZE_GB).
+    cacheSizeGB: 16
+    # -- Target idle ublk device count when OverlayBD is enabled. Set to 0 to disable pooling.
+    poolLow: 4
+    # -- Maximum idle ublk devices retained on release; not a Sandbox count limit. Must be >= poolLow.
+    poolHigh: 8
+    # -- Pool device capacity in GiB (OVERLAYBD_POOL_SIZE_GB). Default 2 matches the OpenSandbox template API's default resourceLimits.disk=2Gi. Must exactly match the built template rootfs capacity; a mismatch falls back to cold device creation.
+    # For 60Gi/200Gi templates set 60/200, respectively; a 200Gi pool cannot
+    # serve a 60Gi template. One daemon supports one capacity. The standalone
+    # fast-sandbox CRD default (30Gi) and fsb-vm build default (20Gi) differ.
+    # Check machine.rootfsSizeMiB in the snapfiles artifact's manifest.json:
+    # for whole-GiB templates,
+    # poolSizeGB = rootfsSizeMiB / 1024. This is unrelated to image layer size,
+    # disk usage or runtime.overlaybd.cacheSizeGB, and is not inferred by Helm.
+    poolSizeGB: 2
+    # -- OverlayBD ublk user-recovery mode (OVERLAYBD_RECOVERY_MODE). "auto"
+    # preserves live /dev/ublkbN devices across overlaybd-ublkd restarts/crashes
+    # and requires Linux >= 6.6 with UBLK_F_USER_RECOVERY and
+    # UBLK_F_USER_RECOVERY_REISSUE (fails fast on unsupported kernels; set "off"
+    # on pre-6.6 nodes). Allowed values: "off", "auto", "manual".
+    recoveryMode: "auto"
+    # -- Seconds to wait for ublk user-recovery at overlaybd-ublkd startup
+    # (OVERLAYBD_RECOVERY_TIMEOUT). Integer between 1 and 600. Also scales the
+    # firecracker-agent readiness timeout and overlaybd-ublkd startupProbe
+    # window when recoveryMode is not "off".
+    recoveryTimeout: 60
