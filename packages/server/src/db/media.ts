@@ -17,8 +17,12 @@ export interface MediaSource extends Bytes, MediaRecord {
   // Repeating a request returns the media it already saved, so a retried tool call never shows a file twice.
   requestKey: string
 }
+// published turns true once the chat event that shows the file is written. A retry of a request whose earlier attempt
+// saved the bytes but never wrote the event finishes it instead of reporting success for an invisible file.
+export type SavedMedia = { media: MediaRecord; created: boolean; published: boolean }
 export interface MediaStore {
-  save(source: MediaSource): Promise<{ media: MediaRecord; created: boolean }>
+  save(source: MediaSource): Promise<SavedMedia>
+  markPublished(sessionId: string, name: string): Promise<void>
   get(sessionId: string, name: string): Promise<MediaRecord | undefined>
   // An inclusive byte range of a saved file.
   read(sessionId: string, name: string, start: number, end: number): Promise<Readable | undefined>
@@ -49,14 +53,14 @@ async function* chunked(source: Bytes) {
 const bucketKey = (blobId: string) => `media-${blobId}`
 const abandoned = "2 minutes"
 
-type Row = { storage_id: string; blob_id: string; mime_type: SharedMediaType; size: string; chunks: number | null; name: string }
+type Row = { storage_id: string; blob_id: string; mime_type: SharedMediaType; size: string; chunks: number | null; name: string; published: boolean }
 const record = (row: Row): MediaRecord => ({ name: row.name, mimeType: row.mime_type, size: Number(row.size) })
 
 export class PostgresMedia implements MediaStore {
   bucket?: UploadBucket
   constructor(private pool: pg.Pool) {}
 
-  async save(source: MediaSource) {
+  async save(source: MediaSource): Promise<SavedMedia> {
     const { sessionId, requestKey, name, mimeType, size, signal } = source
     const blobId = randomUUID()
     let storageId: string | undefined
@@ -68,7 +72,7 @@ export class PostgresMedia implements MediaStore {
       if (inserted) { storageId = inserted.storage_id; break }
       const { rows: [current] } = await this.pool.query<Row>(
         "SELECT * FROM session_media WHERE session_id = $1 AND request_key = $2", [sessionId, requestKey])
-      if (current?.chunks != null) return { media: record(current), created: false }
+      if (current?.chunks != null) return { media: record(current), created: false, published: current.published }
       // Recover a save abandoned by a crashed replica. Another one still saving keeps its claim.
       const removed = current && await this.pool.query(
         `DELETE FROM session_media WHERE storage_id = $1 AND chunks IS NULL AND created_at < now() - interval '${abandoned}'`,
@@ -83,12 +87,16 @@ export class PostgresMedia implements MediaStore {
       }
       const saved = await this.pool.query("UPDATE session_media SET chunks = $2, created_at = now() WHERE storage_id = $1", [storageId, chunks])
       if (!saved.rowCount) throw new Error("Media expired.")
-      return { media: { name, mimeType, size }, created: true }
+      return { media: { name, mimeType, size }, created: true, published: false }
     } catch (error) {
       await this.pool.query("DELETE FROM session_media WHERE storage_id = $1 AND chunks IS NULL", [storageId])
       if (this.bucket) await this.bucket.remove(bucketKey(blobId)).catch(() => {})
       throw error
     }
+  }
+
+  async markPublished(sessionId: string, name: string) {
+    await this.pool.query("UPDATE session_media SET published = true WHERE session_id = $1 AND name = $2", [sessionId, name])
   }
 
   private async row(sessionId: string, name: string) {
@@ -125,8 +133,8 @@ export class PostgresMedia implements MediaStore {
   // A fork shows the same media. In the bucket it shares the source's objects; in the database it copies chunks.
   async copy(db: NodePgDatabase<Record<string, unknown>>, sourceId: string, targetId: string) {
     await db.execute(sql`WITH copies AS (
-      INSERT INTO session_media (blob_id, session_id, name, request_key, mime_type, size, chunks, created_at)
-      SELECT blob_id, ${targetId}, name, request_key, mime_type, size, chunks, created_at
+      INSERT INTO session_media (blob_id, session_id, name, request_key, mime_type, size, chunks, published, created_at)
+      SELECT blob_id, ${targetId}, name, request_key, mime_type, size, chunks, published, created_at
       FROM session_media WHERE session_id = ${sourceId} AND chunks IS NOT NULL
       ON CONFLICT DO NOTHING RETURNING storage_id, name
     ) INSERT INTO session_media_chunks (storage_id, seq, data)
@@ -153,33 +161,57 @@ export class PostgresMedia implements MediaStore {
   }
 }
 
-export class MemoryMedia implements MediaStore {
-  private sessions = new Map<string, Map<string, { media: MediaRecord; requestKey: string; bytes: Buffer }>>()
+type MemoryFile = { media: MediaRecord; requestKey: string; bytes?: Buffer; published: boolean }
 
-  async save(source: MediaSource) {
+export class MemoryMedia implements MediaStore {
+  private sessions = new Map<string, Map<string, MemoryFile>>()
+
+  // Reserve the request before streaming, so overlapping uploads share the session's map and the same request
+  // cannot save twice.
+  async save(source: MediaSource): Promise<SavedMedia> {
     const { sessionId, requestKey, name, mimeType, size } = source
-    const files = this.sessions.get(sessionId) ?? new Map()
-    for (const file of files.values()) if (file.requestKey === requestKey) return { media: file.media, created: false }
-    const parts: Buffer[] = []
-    for await (const piece of exact(source)) parts.push(piece)
-    const media = { name, mimeType, size }
-    files.set(name, { media, requestKey, bytes: Buffer.concat(parts) })
-    this.sessions.set(sessionId, files)
-    return { media, created: true }
+    let files = this.sessions.get(sessionId)
+    if (!files) this.sessions.set(sessionId, files = new Map())
+    for (const file of files.values()) {
+      if (file.requestKey !== requestKey) continue
+      if (!file.bytes) busy()
+      return { media: file.media, created: false, published: file.published }
+    }
+    const file: MemoryFile = { media: { name, mimeType, size }, requestKey, published: false }
+    files.set(name, file)
+    try {
+      const parts: Buffer[] = []
+      for await (const piece of exact(source)) parts.push(piece)
+      file.bytes = Buffer.concat(parts)
+    } catch (error) {
+      if (files.get(name) === file) files.delete(name)
+      throw error
+    }
+    return { media: file.media, created: true, published: false }
+  }
+
+  async markPublished(sessionId: string, name: string) {
+    const file = this.sessions.get(sessionId)?.get(name)
+    if (file) file.published = true
+  }
+
+  private file(sessionId: string, name: string) {
+    const file = this.sessions.get(sessionId)?.get(name)
+    return file?.bytes ? { ...file, bytes: file.bytes } : undefined
   }
 
   async get(sessionId: string, name: string) {
-    return this.sessions.get(sessionId)?.get(name)?.media
+    return this.file(sessionId, name)?.media
   }
 
   async read(sessionId: string, name: string, start: number, end: number) {
-    const file = this.sessions.get(sessionId)?.get(name)
+    const file = this.file(sessionId, name)
     if (file) return Readable.from([file.bytes.subarray(start, end + 1)], { objectMode: false })
   }
 
   copy(sourceId: string, targetId: string) {
     const files = this.sessions.get(sourceId)
-    if (files) this.sessions.set(targetId, new Map(files))
+    if (files) this.sessions.set(targetId, new Map([...files].filter(([, file]) => file.bytes)))
   }
 
   delete(sessionId: string) {

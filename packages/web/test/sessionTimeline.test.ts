@@ -76,6 +76,7 @@ test("a file shown with send_file appears inline once, and malformed payloads ar
   const result = sessionTimeline([
     event("tool_call", { callId: "a", name: "mcp__publications__send_file" }),
     shared, event("shared_file", { ...file, name: "../private.mp4" }), event("shared_file", { ...file, mimeType: "text/html" }),
+    event("shared_file", file),
     event("tool_result", { callId: "a", output: "" }),
     event("assistant_message", { text: "Here it is" }),
   ])

@@ -53,7 +53,9 @@ export const SharedFile = z.object({
 })
 export type SharedFile = z.infer<typeof SharedFile>
 
-// The runner sends a JSON prefix of this length, then the file bytes.
+// The runner sends a JSON prefix of this length, then the file bytes. JSON escapes a string unit to at most 6 bytes
+// ("\u001f"), so the largest allowed caption, file name and request key fit with room to spare.
+export const MAX_SHARED_FILE_PREFIX_BYTES = 32 * 1024
 export const SharedFileUpload = z.object({
   writerEpoch: z.number().int().positive(),
   requestKey: z.string().min(1).max(200),

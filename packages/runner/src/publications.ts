@@ -3,7 +3,7 @@ import { basename, relative, resolve } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import {
-  ArtifactPath, MAX_ARTIFACT_BYTES, MEDIA_SNIFF_BYTES, PreviewName, PreviewPort, PreviewPorts, SharedFile, SharedFileUpload,
+  ArtifactPath, MAX_ARTIFACT_BYTES, MAX_SHARED_FILE_PREFIX_BYTES, MEDIA_SNIFF_BYTES, PreviewName, PreviewPort, PreviewPorts, SharedFile, SharedFileUpload,
   sharedMediaInfo, sharedMediaType, type RunnerTurnRequest, type SharedMediaKind,
 } from "@moyai/shared"
 import { z } from "zod"
@@ -50,6 +50,7 @@ export function registerPublications(app: FastifyInstance, workspace: string, ca
       if (size > maxBytes) return { ok: false, message: `This file is too large to show inline: ${mediaFormats}.` }
       const filename = SharedFile.shape.filename.safeParse(basename(path)).data ?? `file.${sharedMediaInfo(type).extension}`
       const metadata = Buffer.from(JSON.stringify(SharedFileUpload.parse({ writerEpoch: grant.writerEpoch, requestKey, filename, text })))
+      if (metadata.length > MAX_SHARED_FILE_PREFIX_BYTES) return { ok: false, message: "Shorten the caption and try again." }
       const body = mediaBody(metadata, handle)
       try {
         const response = await fetch(grant.endpoint + "/media", {

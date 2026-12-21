@@ -403,6 +403,7 @@ $$`,
   mime_type TEXT NOT NULL,
   size BIGINT NOT NULL,
   chunks INTEGER,
+  published BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (session_id, name),
   UNIQUE (session_id, request_key)

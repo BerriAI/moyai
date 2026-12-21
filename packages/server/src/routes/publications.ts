@@ -2,7 +2,7 @@ import { createHmac, randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
 import type { FastifyInstance } from "fastify"
 import {
-  ArtifactPath, ArtifactPublication, MAX_ARTIFACT_BYTES, MAX_SHARED_VIDEO_BYTES, MEDIA_SNIFF_BYTES, PreviewName, PreviewPort,
+  ArtifactPath, ArtifactPublication, MAX_ARTIFACT_BYTES, MAX_SHARED_FILE_PREFIX_BYTES, MAX_SHARED_VIDEO_BYTES, MEDIA_SNIFF_BYTES, PreviewName, PreviewPort,
   PreviewPorts, PreviewPublication, SharedFile, SharedFileUpload, TEXT_EXTENSIONS, sharedMediaInfo, sharedMediaType,
 } from "@moyai/shared"
 import { z } from "zod"
@@ -121,7 +121,7 @@ export function registerPublications(app: FastifyInstance, config: AppConfig, st
       const length = Number(request.headers["x-moyai-upload-length"])
       const size = Number(request.headers["content-length"]) - length
       const body = request.body
-      if (!(body instanceof Readable) || !Number.isSafeInteger(length) || length < 1 || length > 8192 ||
+      if (!(body instanceof Readable) || !Number.isSafeInteger(length) || length < 1 || length > MAX_SHARED_FILE_PREFIX_BYTES ||
           !Number.isSafeInteger(size) || size < 1) return reply.code(400).send()
       const prefix = await readPrefix(body, length)
       const metadata = SharedFileUpload.safeParse(prefix && (() => { try { return JSON.parse(prefix.toString()) } catch { return undefined } })())
@@ -137,13 +137,16 @@ export function registerPublications(app: FastifyInstance, config: AppConfig, st
       if (size > maxBytes) return reply.code(413).send()
       const abort = new AbortController()
       reply.raw.once("close", () => abort.abort())
-      const { media, created } = await store.media.save({
+      const { media, created, published } = await store.media.save({
         sessionId: session.id, requestKey: `${run.id}:${requestKey}`, name: `${randomUUID()}.${extension}`,
         mimeType, size, signal: abort.signal, read: async () => body,
       })
-      if (created) {
+      // A retry also finishes a request whose earlier attempt saved the file but never showed it. The web chat shows
+      // each file once, so the rare race of two retries writing the event is harmless.
+      if (!published) {
         if (!await stillLive(session)) return reply.code(409).send()
         await orchestrator.publishWorkspaceItem(run, "shared_file", SharedFile.parse({ ...media, kind, filename, text }))
+        await store.media.markPublished(session.id, media.name)
       }
       return reply.code(created ? 201 : 200).send({ name: media.name, kind })
     })

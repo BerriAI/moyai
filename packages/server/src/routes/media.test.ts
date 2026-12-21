@@ -75,6 +75,40 @@ test("send_file media is stored once per request, served to the owner with byte 
     { name, kind: "image", mimeType: "image/png", size: png.length, filename: "chart.png", text: "Weekly signups" },
   ])
 
+  // A save whose chat event never landed (a crash between the two) is finished by the retry, not reported as done.
+  const orphan = await server.store.media.save({
+    sessionId: id, requestKey: `${run.id}:orphan`, name: `${randomUUID()}.png`, mimeType: "image/png", size: png.length,
+    signal: new AbortController().signal, read: async () => Readable.from([png]),
+  })
+  assert.equal(orphan.published, false)
+  const finished = await send({ ...meta, requestKey: "orphan" }, png)
+  assert.equal(finished.statusCode, 200)
+  assert.equal(finished.json().name, orphan.media.name)
+  const shown = (await server.store.listEvents(id)).filter(event => event.kind === "shared_file").map(event => event.payload.name)
+  assert.deepEqual(shown, [name, orphan.media.name])
+  assert.equal((await send({ ...meta, requestKey: "orphan" }, png)).statusCode, 200)
+  assert.equal((await server.store.listEvents(id)).filter(event => event.kind === "shared_file").length, 2)
+
+  // Overlapping uploads keep every file, and the same request cannot save twice while it is still arriving.
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const slow = async function* () { yield png.subarray(0, 4); await gate; yield png.subarray(4) }
+  const saving = (requestKey: string, file = `${randomUUID()}.png`) => server.store.media.save({
+    sessionId: id, requestKey, name: file, mimeType: "image/png", size: png.length,
+    signal: new AbortController().signal, read: async () => Readable.from(slow()),
+  })
+  const first = saving("overlap:1"), second = saving("overlap:2")
+  await assert.rejects(saving("overlap:1"), (error: { statusCode?: number }) => error.statusCode === 409)
+  release()
+  const [one, two] = await Promise.all([first, second])
+  assert.ok(await server.store.media.get(id, one.media.name))
+  assert.ok(await server.store.media.get(id, two.media.name))
+
+  // The largest caption the schema allows fits in the upload prefix.
+  const caption = "图".repeat(4000)
+  const captioned = await send({ ...meta, requestKey: "caption", text: caption }, png)
+  assert.equal(captioned.statusCode, 201, captioned.body)
+
   const mediaUrl = `/api/sessions/${id}/media/${name}`
   assert.equal((await server.app.inject({ url: mediaUrl, headers: other })).statusCode, 404)
   assert.equal((await server.app.inject({ url: mediaUrl, headers: { ...owner, "sec-fetch-site": "cross-site" } })).statusCode, 404)
@@ -106,7 +140,7 @@ test("send_file media is stored once per request, served to the owner with byte 
   assert.equal(outside.headers["content-range"], `bytes */${mp4.length}`)
 
   // A finished run can no longer post into the chat.
-  await server.store.updateRun(run.id, { status: "succeeded", finishedAt: new Date().toISOString() })
+  await server.store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
   assert.equal((await send({ ...meta, requestKey: "6" }, png)).statusCode, 403)
 })
 
@@ -145,10 +179,13 @@ test("PostgreSQL media reads only the chunks a range overlaps, survives forks, a
   }
   assert.deepEqual(await read(session.id, MEDIA_CHUNK_BYTES - 3, MEDIA_CHUNK_BYTES + 2), bytes.subarray(MEDIA_CHUNK_BYTES - 3, MEDIA_CHUNK_BYTES + 3))
   assert.deepEqual(await read(session.id, size - 5, size - 1), bytes.subarray(size - 5))
-  assert.equal((await store.media.save({
+  const again = () => store.media.save({
     sessionId: session.id, requestKey: "run:1", name: `${randomUUID()}.mp4`, mimeType: "video/mp4", size,
     signal: new AbortController().signal, read: async () => Readable.from([bytes]),
-  })).created, false)
+  })
+  assert.deepEqual(await again(), { media: { name, mimeType: "video/mp4", size }, created: false, published: false })
+  await store.media.markPublished(session.id, name)
+  assert.equal((await again()).published, true)
 
   const fork = await newSession("Fork")
   await store.appendEvent(session.id, null, "shared_file", { name })

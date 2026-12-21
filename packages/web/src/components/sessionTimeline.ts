@@ -171,6 +171,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   let filesTruncated = false
   const pendingTasks = new Map<unknown, string>()
   const finishedTasks = new Set<unknown>()
+  // A retried send_file can write the same file twice. Show it once.
+  const sharedFiles = new Set<string>()
   let lastUserMessageId: string | undefined
   let completedTurn: string | undefined
   let tail: string | undefined
@@ -311,7 +313,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     }
     if (kind === "shared_file") {
       const file = SharedFile.safeParse(payload)
-      if (!file.success) return false
+      if (!file.success || sharedFiles.has(file.data.name)) return false
+      sharedFiles.add(file.data.name)
       insert(messageKey(event.id), { kind: "media", id: event.id, sessionId: event.sessionId, file: file.data })
       return true
     }
