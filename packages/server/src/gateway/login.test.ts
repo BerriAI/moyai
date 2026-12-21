@@ -1062,6 +1062,7 @@ describe("delegated LiteLLM sign-in", () => {
     const deploymentLookups: string[] = []
     let slowLookup: AbortSignal | undefined
     let deniedDeployment = false
+    let uncertainEditAlias = false
     const gptImage = "openai/gpt-image-2.6-flare"
     let listGptImage = false
     let editKey = "example/legacy"
@@ -1085,6 +1086,7 @@ describe("delegated LiteLLM sign-in", () => {
         assert.ok(id)
         deploymentLookups.push(id)
         if (deniedDeployment && id === "bedrock-wildcard") return new Response(null, { status: 503 })
+        if (uncertainEditAlias && id === "gpt-edit") return new Response(null, { status: 503 })
         if (id === slowImage) {
           const signal = init.signal!
           slowLookup = signal
@@ -1108,6 +1110,10 @@ describe("delegated LiteLLM sign-in", () => {
         { model_name: "high/1024-x-1536/art", model_info: { mode: "image_generation" } },
         { model_name: "art", model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
         { model_name: "edit", model_info: { key: editKey, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] } },
+        ...(uncertainEditAlias ? [{
+          model_name: "edit",
+          model_info: { id: "gpt-edit", key: "openai/gpt-image-2", mode: "image_generation", supported_endpoints: ["/v1/images/edits"] },
+        }] : []),
         { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
         { model_name: "hidden", model_info: { mode: "image_generation" } },
         { model_name: gptImage, model_info: { mode: "image_generation", supported_endpoints: ["/v1/images/generations"] } },
@@ -1383,6 +1389,12 @@ describe("delegated LiteLLM sign-in", () => {
     const unavailableDeployment = await relay({ image_model: catalogOnly[0] })
     assert.equal(unavailableDeployment.statusCode, 503)
     assert.equal(unavailableDeployment.headers["x-moyai-image-error"], "catalog")
+    uncertainEditAlias = true
+    direct = true
+    editKey = "example/legacy"
+    const unavailableEdit = await relay({ ...reference, image_model: "edit" })
+    assert.equal(unavailableEdit.statusCode, 503, "do not submit an edit when its GPT Image requirements are uncertain")
+    assert.equal(unavailableEdit.headers["x-moyai-image-error"], "catalog")
     await login.revokeGrant(cookie)
     assert.equal((await relay()).statusCode, 401)
     assert.equal(calls.length, 18)

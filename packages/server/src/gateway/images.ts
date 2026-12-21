@@ -37,6 +37,8 @@ type Request = (path: string, init: RequestInit) => Promise<Response>
 const isWildcard = (deployment: Deployment) =>
   deployment.model_name.includes("*") || deployment.litellm_params?.model?.includes("*")
 
+type DeploymentVerification = { concrete: boolean; failure?: { error: unknown } }
+
 function verifyImageDeployments(request: Request, infoPath: string, ids: Set<string>, signal: AbortSignal) {
   const verify = async (id: string) => {
     const response = await request(`${infoPath}?litellm_model_id=${encodeURIComponent(id)}`, { signal })
@@ -50,7 +52,7 @@ function verifyImageDeployments(request: Request, infoPath: string, ids: Set<str
     const original = data.length === 1 ? data[0] : undefined
     return original?.model_info?.id === id && Boolean(original.model_name) && !isWildcard(original)
   }
-  return new Map([...ids].map(id => [id, verify(id).then(
+  return new Map([...ids].map(id => [id, verify(id).then<DeploymentVerification, DeploymentVerification>(
     concrete => ({ concrete }),
     (error: unknown) => ({ concrete: false, failure: { error } }),
   )]))
@@ -123,12 +125,10 @@ async function imageModel(request: Request, chat: string, requested: string | un
   const unused = new AbortController()
   const verified = verifyImageDeployments(request, infoPath, ids, AbortSignal.any([unused.signal, AbortSignal.timeout(4000)]))
   let firstFailure: { error: unknown } | undefined
-  const concrete = async (deployment: Deployment) => {
-    const id = deployment.model_info?.id
-    if (!id) return true
-    const result = await verified.get(id)
-    if (result && "failure" in result) firstFailure ??= result.failure
-    return result?.concrete === true
+  const verification = async ({ model_info }: Deployment): Promise<DeploymentVerification | undefined> => {
+    const result = model_info?.id ? await verified.get(model_info.id) : { concrete: true }
+    if (result?.failure) firstFailure ??= result.failure
+    return result
   }
   // The edits adapter forwards response_format even with drop_params.
   // GPT Image always returns bytes and rejects that field, including behind an alias.
@@ -137,7 +137,7 @@ async function imageModel(request: Request, chat: string, requested: string | un
     for (const { id, deployments } of matches) {
       let usable = !deployments.length
       for (const deployment of deployments) {
-        if (await concrete(deployment)) {
+        if ((await verification(deployment))?.concrete) {
           usable = true
           break
         }
@@ -145,14 +145,18 @@ async function imageModel(request: Request, chat: string, requested: string | un
       if (!usable) continue
       let inlineOnly = edit && Boolean(isGptImage(id))
       if (edit && !inlineOnly) {
+        let uncertain = false
         for (const deployment of deployments) {
           const { model_info, litellm_params } = deployment
-          if ([model_info?.key, model_info?.base_model, litellm_params?.model].some(isGptImage) &&
-              await concrete(deployment)) {
+          if (![model_info?.key, model_info?.base_model, litellm_params?.model].some(isGptImage)) continue
+          const result = await verification(deployment)
+          if (result?.failure) uncertain = true
+          if (result?.concrete) {
             inlineOnly = true
             break
           }
         }
+        if (uncertain && !inlineOnly) continue
       }
       return { id, inlineOnly }
     }
