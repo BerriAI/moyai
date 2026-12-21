@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
 import { request as httpRequest } from "node:http"
 import { describe, it, type TestContext } from "node:test"
-import { setImmediate } from "node:timers/promises"
 import { zipSync, strToU8 } from "fflate"
 import { BotSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -361,6 +360,8 @@ describe("delegated LiteLLM sign-in", () => {
         checkProof(init, url, "access-one")
         return Response.json({ data: [{ model_name: modelId, model_info: { mode: "responses", supports_reasoning: true, max_output_tokens: 2048 } }] })
       }
+      if (url === `${issuer}/v1/models`) return Response.json({ data: [{ id: modelId }] })
+      if (url === `${issuer}/v1/model/info`) return Response.json({ data: [] })
       if (url === `${issuer}/revoke`) {
         revocations++
         return new Response()
@@ -386,6 +387,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await app.inject({ method: "POST", url: `${url}/messages`, cookies, payload: { content: "hello" } })).statusCode, 404)
     assert.equal((await app.inject({ method: "DELETE", url, cookies })).statusCode, 404)
     assert.equal((await app.inject({ url, cookies: { [login.sessionCookie]: first } })).statusCode, 200)
+    assert.equal((await app.inject({ url: "/api/models", cookies: { [login.sessionCookie]: first } })).statusCode, 200)
     await store.updateSession(session.id, { sandboxId: "sandbox" })
     const run = await store.createRun({
       id: "run-1", sessionId: session.id, operationKey: "op-1", status: "running", prompt: "hello",
@@ -420,7 +422,7 @@ describe("delegated LiteLLM sign-in", () => {
     assert.equal((await login.identify(second)).teamId, team)
   })
 
-  it("does not forward inference when the client disconnects during model metadata lookup", { timeout: 5_000 }, async (t) => {
+  it("aborts forwarded inference when the client disconnects during background model metadata lookup", { timeout: 5_000 }, async (t) => {
     const server = await createServer({ config })
     const { app, store } = server
     const login = new GatewayLogin(config, store)
@@ -428,9 +430,13 @@ describe("delegated LiteLLM sign-in", () => {
     let start!: () => void
     let release!: () => void
     let disconnect!: () => void
+    let startInference!: () => void
+    let abortInference!: () => void
     const started = new Promise<void>(resolve => { start = resolve })
     const released = new Promise<void>(resolve => { release = resolve })
     const disconnected = new Promise<void>(resolve => { disconnect = resolve })
+    const inferenceStarted = new Promise<void>(resolve => { startInference = resolve })
+    const inferenceAborted = new Promise<void>(resolve => { abortInference = resolve })
     t.after(async () => {
       release()
       await server.close()
@@ -439,8 +445,15 @@ describe("delegated LiteLLM sign-in", () => {
       reply.raw.once("close", disconnect)
     })
     const requests = t.mock.method(AccountLogin.prototype, "request")
-    t.mock.method(globalThis, "fetch", async (url: string) => {
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/v1/responses`) {
+        assert.ok(init.signal)
+        init.signal.addEventListener("abort", abortInference, { once: true })
+        startInference()
+        await inferenceAborted
+        init.signal.throwIfAborted()
+      }
       assert.equal(url, `${issuer}/model/info`)
       start()
       await released
@@ -471,12 +484,11 @@ describe("delegated LiteLLM sign-in", () => {
     client.on("error", () => {})
     t.after(() => { client.destroy() })
     client.end(payload)
-    await started
+    await Promise.all([started, inferenceStarted])
     client.destroy()
-    await disconnected
+    await Promise.all([disconnected, inferenceAborted])
     release()
-    await setImmediate()
-    assert.deepEqual(requests.mock.calls.map(call => call.arguments[1]), ["/model/info"])
+    assert.deepEqual(requests.mock.calls.map(call => call.arguments[1]), ["/model/info", "/v1/responses"])
   })
 
   it("grants interactive tools independently of mentions and isolates unrelated background turns", async (t) => {
@@ -867,6 +879,7 @@ describe("delegated LiteLLM sign-in", () => {
       if (url === issuer + "/model/info") return Response.json({ data: [
         { model_name: "vision", model_info: { mode: "responses", max_output_tokens: 512 } },
       ] })
+      if (url === issuer + "/v1/model/info") return Response.json({ data: [] })
       if (url === issuer + "/v1/models") return Response.json({ data: [
         { id: "chat" }, { id: "*" }, { id: "blocked", blocked: true }, { id: "default" },
         { id: "edit", mode: "image_generation", private: "omit" }, { id: "embed", mode: "embedding" },
@@ -882,6 +895,7 @@ describe("delegated LiteLLM sign-in", () => {
     const cookie = await login.finish(flow.flow, new URL(flow.url).searchParams.get("state"), "code")
     const user = await login.identify(cookie)
     const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId, modelId: "chat" })
+    assert.equal((await app.inject({ url: "/api/models", cookies: { [login.sessionCookie]: cookie } })).statusCode, 200)
     await new Accounts(config, store).recordSignIn(user)
     await store.updateSession(session.id, { sandboxId: "script-sandbox" })
     const run = await store.createRun({

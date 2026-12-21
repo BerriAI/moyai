@@ -1,6 +1,6 @@
 import React from "react"
 import { Plus } from "lucide-react"
-import { profileLimit, profileNamePattern, type HarnessEntry, type SessionProfile, type SessionProfiles } from "@moyai/shared"
+import { profileNamePattern, type HarnessEntry, type SessionProfile, type SessionProfiles } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem } from "../v2-api"
 import { HarnessLogo } from "./HarnessLogo"
@@ -21,7 +21,6 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
   const [error, setError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
   const entries = Object.entries(profiles ?? {}).sort(([a], [b]) => a.localeCompare(b, "en"))
-  const atLimit = entries.length >= profileLimit
 
   async function change(action: () => Promise<{ profiles: SessionProfiles }>) {
     setBusy(true)
@@ -36,12 +35,12 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
 
   return <section className="settings-section">
     <PanelHeader title="Profiles" description="Save a harness and model together and switch to them from the composer or Slack.">
-      <Button disabled={!profiles || busy || atLimit} onClick={() => { setError(""); setEditing("") }}><Plus size={14} /> New profile</Button>
+      <Button disabled={!profiles || busy} onClick={() => { setError(""); setEditing("") }}><Plus size={14} /> New profile</Button>
     </PanelHeader>
     {loadError && <><ErrorNotice>{loadError}</ErrorNotice><Button variant="outline" onClick={onRetry}>Retry</Button></>}
     {!profiles && !loadError && <p role="status">Loading profiles…</p>}
     {profiles && <>
-      <p className="management-muted">{entries.length} of {profileLimit} profiles{atLimit && ". Delete a profile before creating another."}</p>
+      <p className="management-muted">{entries.length} {entries.length === 1 ? "profile" : "profiles"}</p>
       {entries.length === 0 ? <EmptyState title="No profiles yet" description="Create a profile to reuse your favorite harness and model." /> :
         <div className="settings-card">
           <table className="settings-table">
