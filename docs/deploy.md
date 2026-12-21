@@ -19,7 +19,7 @@ flowchart LR
 
 ## Install with the script
 
-[`scripts/install.sh`](../scripts/install.sh) creates the Secrets, then installs Temporal, OpenSandbox, and Moyai with Helm. It asks before changing the cluster and is safe to run again to upgrade or change settings. It needs `kubectl`, `helm`, `curl`, and `openssl`.
+[`scripts/install.sh`](../scripts/install.sh) creates the Secrets, then installs Temporal, OpenSandbox, and Moyai with Helm. It asks before changing the cluster and is safe to run again to upgrade or change settings. It needs `kubectl`, `helm`, `tar`, `base64`, `openssl`, and `curl` for downloads.
 
 To try Moyai with an in-cluster PostgreSQL and no ingress:
 
@@ -34,7 +34,7 @@ Each part can be placed or skipped on its own:
 | To | Pass |
 | --- | --- |
 | Choose namespaces | `--namespace`, `--temporal-namespace`, `--opensandbox-namespace`, `--sandbox-namespace` |
-| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-version` |
+| Pin versions | `--version`, `--temporal-chart-version`. OpenSandbox is locked to 1.3.1. |
 | Use a Temporal you already run | `--temporal-address HOST:PORT` |
 | Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
 | Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
@@ -126,11 +126,13 @@ Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Tem
 
 ### Install OpenSandbox
 
-Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) from its release tag and put the same generated API key in both Kubernetes namespaces that need it.
+Moyai ships [OpenSandbox 1.3.1](../charts/opensandbox/) with all chart dependencies and image digests. The installer uses the local package in a checkout or downloads it from BerriAI/moyai, then checks its SHA-256 before changing the cluster. For offline installs pass `--opensandbox-chart /path/to/opensandbox-1.3.1.tgz`. Other versions are rejected.
+
+For manual installation, run from the Moyai checkout (or copy the package and adjust `chart`). This creates the same API key in both namespaces. See the mirror instructions below before installing on a restricted cluster.
 
 ```bash
-git clone --depth 1 --branch release-1.3.1 https://github.com/alibaba/OpenSandbox.git ../opensandbox-v1.3.1
-helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
+chart=charts/opensandbox/opensandbox-1.3.1.tgz
+printf '2f78c1c71c21f98679eaf7d1bc18f4515ae34c4b666d867ddd0c4951333fc4b5  %s\n' "$chart" | sha256sum -c - || exit 1
 
 kubectl create namespace opensandbox-system
 kubectl create namespace opensandbox
@@ -140,7 +142,7 @@ printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n opensandbox-system create secret
 printf '%s' "$OPENSANDBOX_API_KEY" | kubectl -n moyai create secret generic moyai-opensandbox --from-file=OPENSANDBOX_API_KEY=/dev/stdin
 unset OPENSANDBOX_API_KEY
 
-helm upgrade --install opensandbox ../opensandbox-v1.3.1/manifests/charts/opensandbox \
+helm upgrade --install opensandbox "$chart" \
   -n opensandbox-system --wait --timeout 10m -f - <<'EOF'
 base:
   fastSandbox:
@@ -157,9 +159,23 @@ opensandbox-server:
 EOF
 ```
 
-Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTTP. Use the default Kubernetes runtime and keep the OpenSandbox service internal. Moyai must be able to reach runner Pods in `opensandbox` on TCP port `8788`; runners must be able to reach Moyai's Service. The Moyai and sandbox Pods both need access to `ghcr.io` to pull the published image.
+Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTTP. Use the default Kubernetes runtime and keep the OpenSandbox service internal. Moyai must be able to reach runner Pods in `opensandbox` on TCP port `8788`; runners must be able to reach Moyai's Service. Unless mirrored, Moyai and runners pull from `ghcr.io` and OpenSandbox pulls from Docker Hub.
 
 If you restrict sandbox egress, allow DNS, Moyai's server for callbacks and relays, your checkpoint bucket if you use S3, GitHub (`github.com` and `api.github.com`) if used, and any package registries required by your workflows. Test a clone, a model turn, and checkpoint restore under that policy.
+
+#### Mirror OpenSandbox images
+
+Copy the `docker.io/opensandbox/` repositories listed in [the packaged defaults](../charts/opensandbox/values.yaml) to the same paths under your mirror. Preserve the **full multi-platform manifests and digests** (for example, use `skopeo copy --all --preserve-digests`). The default install uses `controller`, `server`, `image-committer`, `execd` and `egress`. The file also pins `ingress`, `nodeagent` and all five `fsb-*` images for optional components.
+
+Pass `--opensandbox-registry registry.example.com/team` to the installer. For manual Helm installs, generate the equivalent file and add `-f mirror.yaml` **before** `-f -` above:
+
+```bash
+helm show values "$chart" | sed 's|docker\.io/opensandbox/|registry.example.com/team/opensandbox/|g' > mirror.yaml
+```
+
+This also rewrites the execd and egress images inside `opensandbox-server.configToml`. If you override that string, start from the mirrored copy: Helm replaces it in full. For authenticated pulls set `imagePullSecrets: [{name: regcred}]` under `opensandbox-controller`, `opensandbox-server` and any enabled `ingress-gateway`, `opensandbox-node-agent` or `fast-sandbox` values. Set `opensandbox-controller.controller.snapshot.imageCommitterPullSecret: regcred` for commit jobs. Create credentials in each workload namespace, including the runner namespace below.
+
+This setting only covers OpenSandbox. Configure Moyai separately below, use `--postgres-image` for evaluation PostgreSQL and `--temporal-values` for Temporal images.
 
 #### Pull runner images from a private registry
 

@@ -69,6 +69,16 @@ jobs:
           done
           npm test
       - uses: azure/setup-helm@v4
+      - name: Check vendored OpenSandbox chart and mirror
+        run: |
+          chart=charts/opensandbox/opensandbox-1.3.1.tgz
+          tar -xOzf "$chart" opensandbox/values.yaml | diff - charts/opensandbox/values.yaml
+          sed 's|docker\.io/opensandbox/|mirror.example/opensandbox/|g' charts/opensandbox/values.yaml > "$RUNNER_TEMP/mirror.yaml"
+          helm template opensandbox "$chart" -n opensandbox-system -f "$RUNNER_TEMP/mirror.yaml" > "$RUNNER_TEMP/osb.yaml"
+          for image in controller server image-committer execd egress; do
+            grep -Eq "mirror.example/opensandbox/$image:release-1.3.1@sha256:[0-9a-f]{64}" "$RUNNER_TEMP/osb.yaml"
+          done
+          if grep -Eq 'aliyuncs.com/opensandbox/|docker.io/opensandbox/' "$RUNNER_TEMP/osb.yaml"; then exit 1; fi
       - run: helm lint charts/moyai
       - name: Check Helm chart external Temporal and placement values
         run: |

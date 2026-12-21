@@ -65,6 +65,8 @@ TEMPORAL_VALUES_FILES=()
 OPENSANDBOX_NAMESPACE="${OPENSANDBOX_NAMESPACE:-opensandbox-system}"
 SANDBOX_NAMESPACE="${SANDBOX_NAMESPACE:-opensandbox}"
 OPENSANDBOX_VERSION="${OPENSANDBOX_VERSION:-1.3.1}"
+OPENSANDBOX_CHART="${OPENSANDBOX_CHART:-}"
+OPENSANDBOX_REGISTRY="${OPENSANDBOX_REGISTRY:-docker.io}"
 OPENSANDBOX_DOMAIN="${OPENSANDBOX_DOMAIN:-}"
 OPENSANDBOX_PROTOCOL="${OPENSANDBOX_PROTOCOL:-http}"
 OPENSANDBOX_VALUES_FILES=()
@@ -168,7 +170,9 @@ OpenSandbox:
   --opensandbox-namespace NS Controller and server namespace.
                              Default: opensandbox-system
   --sandbox-namespace NS     Namespace sandbox Pods run in. Default: opensandbox
-  --opensandbox-version V    Default: $OPENSANDBOX_VERSION
+  --opensandbox-version V    Only the pinned version 1.3.1 is supported.
+  --opensandbox-chart FILE   Local copy of the pinned Moyai OpenSandbox package.
+  --opensandbox-registry R   Mirror host and optional path prefix (default: docker.io).
   --opensandbox-values FILE  Extra OpenSandbox values file. Repeatable.
   --opensandbox-domain H:PORT
                              Use an OpenSandbox server you already run. Implies
@@ -312,6 +316,8 @@ while [ $# -gt 0 ]; do
     --temporal-address) TEMPORAL_ADDRESS="$val"; SKIP="${SKIP:+$SKIP,}temporal" ;;
     --opensandbox-namespace) OPENSANDBOX_NAMESPACE="$val" ;;
     --sandbox-namespace) SANDBOX_NAMESPACE="$val" ;;
+    --opensandbox-chart) OPENSANDBOX_CHART="$val" ;;
+    --opensandbox-registry) OPENSANDBOX_REGISTRY="$val" ;;
     --opensandbox-version) OPENSANDBOX_VERSION="$val" ;;
     --opensandbox-values) OPENSANDBOX_VALUES_FILES+=("$val") ;;
     --opensandbox-domain) OPENSANDBOX_DOMAIN="$val"; SKIP="${SKIP:+$SKIP,}opensandbox" ;;
@@ -346,7 +352,7 @@ for file in ${MOYAI_VALUES_FILES[@]+"${MOYAI_VALUES_FILES[@]}"} \
   [ -f "$file" ] || die "values file not found: $file"
 done
 
-for tool in kubectl helm openssl curl tar base64; do
+for tool in kubectl helm openssl tar base64; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required but was not found on PATH"
 done
 if [ -z "$KUBE_CONTEXT" ]; then
@@ -458,7 +464,35 @@ if has moyai; then
 fi
 confirm "Install into this cluster?"
 
+prepare_opensandbox() {
+  local package="opensandbox-1.3.1.tgz" chart="$TMP_DIR/opensandbox.tgz" actual
+  local expected="2f78c1c71c21f98679eaf7d1bc18f4515ae34c4b666d867ddd0c4951333fc4b5"
+  [ "$OPENSANDBOX_VERSION" = 1.3.1 ] || die "only the pinned OpenSandbox 1.3.1 chart is supported"
+  [[ "$OPENSANDBOX_REGISTRY" =~ ^[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._-]+)*$ ]] || die "invalid OpenSandbox registry prefix"
+  [[ "$SANDBOX_NAMESPACE" =~ ^[a-z0-9-]+$ ]] || die "invalid sandbox namespace"
+
+  # Prefer the checkout. A standalone or piped installer gets the same bytes from Moyai.
+  if [ -z "$OPENSANDBOX_CHART" ] && [ -n "${BASH_SOURCE[0]:-}" ]; then
+    local bundled
+    bundled="$(dirname "${BASH_SOURCE[0]}")/../charts/opensandbox/$package"
+    if [ -f "$bundled" ]; then OPENSANDBOX_CHART="$bundled"; fi
+  fi
+  if [ -n "$OPENSANDBOX_CHART" ]; then
+    cp "$OPENSANDBOX_CHART" "$chart"
+  else
+    curl -fsSL "https://raw.githubusercontent.com/BerriAI/moyai/main/charts/opensandbox/$package" -o "$chart"
+  fi
+  actual="$(openssl dgst -sha256 -r "$chart")"
+  [ "${actual%% *}" = "$expected" ] || die "OpenSandbox chart SHA-256 mismatch"
+
+  # Rewrite all image paths, including those inside the server's TOML, before user overrides.
+  tar -xOzf "$chart" opensandbox/values.yaml |
+    sed -e "s|docker\.io/opensandbox/|$OPENSANDBOX_REGISTRY/opensandbox/|g" \
+        -e "s/^    namespace = \"opensandbox\"$/    namespace = \"$SANDBOX_NAMESPACE\"/" >"$TMP_DIR/opensandbox-defaults.yaml"
+}
+
 TMP_DIR="$(mktemp -d)"
+if has opensandbox; then prepare_opensandbox; fi
 
 # ---------------------------------------------------------------------------
 # PostgreSQL (evaluation only)
@@ -619,16 +653,6 @@ install_opensandbox() {
   fi
   put_secret "$OPENSANDBOX_NAMESPACE" "$OSB_KEY_SECRET" OPENSANDBOX_API_KEY "$OSB_API_KEY"
 
-  # OpenSandbox publishes its chart in the source tree, not in a chart repository.
-  local src="$TMP_DIR/opensandbox"
-  mkdir -p "$src"
-  info "downloading OpenSandbox $OPENSANDBOX_VERSION"
-  curl -fsSL "https://github.com/alibaba/OpenSandbox/archive/refs/tags/release-$OPENSANDBOX_VERSION.tar.gz" |
-    tar -xz -C "$src" --strip-components 1
-  local charts="$src/manifests/charts"
-  [ -d "$charts/opensandbox" ] || die "OpenSandbox $OPENSANDBOX_VERSION has no chart at manifests/charts/opensandbox"
-  helm dependency build "$charts/opensandbox" >/dev/null
-
   cat >"$TMP_DIR/opensandbox-values.yaml" <<EOF
 base:
   fastSandbox:
@@ -647,27 +671,12 @@ opensandbox-server:
             name: $OSB_KEY_SECRET
             key: OPENSANDBOX_API_KEY
 EOF
-  if [ "$SANDBOX_NAMESPACE" != "opensandbox" ]; then
-    # The sandbox namespace lives inside the server's TOML config, so take the
-    # chart's own config and change that one line.
-    local toml="$TMP_DIR/opensandbox-config.toml"
-    helm show values "$charts/server" | awk '
-      /^configToml:/ { on = 1; next }
-      on && /^[^[:space:]#]/ { on = 0 }
-      on { sub(/^  /, ""); print }' >"$toml"
-    grep -q '^namespace = "opensandbox"$' "$toml" ||
-      die "could not find the sandbox namespace in the OpenSandbox $OPENSANDBOX_VERSION server config; set it with --opensandbox-values"
-    {
-      printf '  configToml: |\n'
-      sed -e "s/^namespace = \"opensandbox\"\$/namespace = \"$SANDBOX_NAMESPACE\"/" -e 's/^/    /' "$toml"
-    } >>"$TMP_DIR/opensandbox-values.yaml"
-  fi
-
-  local args=(-n "$OPENSANDBOX_NAMESPACE" upgrade --install opensandbox "$charts/opensandbox"
+  local args=(-n "$OPENSANDBOX_NAMESPACE" upgrade --install opensandbox "$TMP_DIR/opensandbox.tgz"
+    -f "$TMP_DIR/opensandbox-defaults.yaml"
     --wait --timeout "$TIMEOUT" -f "$TMP_DIR/opensandbox-values.yaml")
   local file
   for file in ${OPENSANDBOX_VALUES_FILES[@]+"${OPENSANDBOX_VALUES_FILES[@]}"}; do args+=(-f "$file"); done
-  if [ "$DRY_RUN" = "true" ]; then sed 's/^/    /' "$TMP_DIR/opensandbox-values.yaml"; fi
+  if [ "$DRY_RUN" = "true" ]; then sed 's/^/    /' "$TMP_DIR/opensandbox-defaults.yaml" "$TMP_DIR/opensandbox-values.yaml"; fi
   run h "${args[@]}"
 }
 
