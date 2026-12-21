@@ -151,14 +151,14 @@ it("correlates a rejected Git HTTP push without recording response content", asy
   const { port } = relay.address() as { port: number }
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" }).toString().trim()
   git("init", "-b", "feature")
-  git("remote", "add", "origin", "https://github.com/example/project.git")
+  git("remote", "add", "origin", "https://github.com/example/project403.git")
   git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
   const push = () => trace.getTracer("test").startActiveSpan("POST /git/push", async span => {
     try {
       await assert.rejects(pushWorkspaceBranch(root, {
-        sessionId: "session", writerEpoch: 1, path: ".", repository: "example/project",
+        sessionId: "session", writerEpoch: 1, path: ".", repository: "example/project403",
         branch: "feature", commit: git("rev-parse", "HEAD"),
-        relay: { url: `http://127.0.0.1:${port}/api/internal/git/example/project.git`, capability: "<TEST_CAPABILITY>" },
+        relay: { url: `http://127.0.0.1:${port}/api/internal/git/example/project403.git`, capability: "<TEST_CAPABILITY>" },
       }), { statusCode: 502 })
       const { traceId, spanId } = span.spanContext()
       assert.equal(traceparent, `00-${traceId}-${spanId}-01`)
