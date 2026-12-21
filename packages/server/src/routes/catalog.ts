@@ -44,14 +44,10 @@ export function registerCatalogRoutes(
   })
 
   app.get("/api/models", async (request) => {
-    const models = await gateway.listModels(getRequestUser(request, config)?.id)
-    if (!gateway.login) {
-      const defaults = await readSessionDefaults(store)
-      if (defaults.modelId && !models.some((m) => m.id === defaults.modelId)) {
-        models.splice(Math.min(1, models.length), 0, { id: defaults.modelId, provider: "litellm" })
-      }
+    const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
+    return {
+      models: await gateway.listModels(getRequestUser(request, config)?.id, undefined, undefined, { fallbackDefaultModel }),
     }
-    return { models }
   })
 
   // Lazy lookup for effort pickers: levels the named model accepts, empty when
