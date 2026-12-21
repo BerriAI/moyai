@@ -1,0 +1,266 @@
+import assert from "node:assert/strict"
+import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto"
+import { test } from "node:test"
+import Fastify from "fastify"
+import { RunSchema } from "@moyai/shared"
+import { signSessionToken } from "../auth/auth.js"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { GatewayLogin } from "../gateway/login.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import { registerTeamsRoutes } from "../routes/teams.js"
+import { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { createSandboxProvider } from "../runtime/opensandbox.js"
+import { createCheckpointStorage } from "../runtime/storage.js"
+import { workspaceReply } from "../workspace/reply.js"
+import { SecretBox, type WorkspaceSessions } from "../workspace/messages.js"
+import { deliverOnce, DeliveryError } from "../agentchat/delivery.js"
+import { connectorConversation, parseActivity, teamsText, type TeamsActivity } from "./activity.js"
+import { teamsDeliveryPolicy } from "./adapter.js"
+import { TeamsTokenClient, TeamsTokenVerifier } from "./auth.js"
+import { renderTeamsCard, teamsActivity } from "./cards.js"
+import { TeamsApiError, trustedServiceUrl } from "./connector.js"
+import { createTeamsChat } from "./index.js"
+
+const appId = "00000000-0000-0000-0000-0000000000a1"
+const tenant = "11111111-1111-1111-1111-111111111111"
+const serviceUrl = "https://smba.trafficmanager.net/amer/"
+const senderAad = "22222222-2222-2222-2222-222222222222"
+const config = loadConfig({
+  MOYAI_CHECKPOINT_STORAGE: "local",
+  MOYAI_TEMPORAL_ENABLED: "false",
+  MOYAI_AUTH_MODE: "litellm", LITELLM_API_URL: "https://gateway.example.test",
+  MOYAI_SESSION_SECRET: "test-only-session-secret-32-characters", MOYAI_PUBLIC_URL: "https://moyai.example.test",
+  TEAMS_APP_ID: appId, TEAMS_APP_PASSWORD: "teams-app-password", TEAMS_TENANT_ID: tenant,
+})
+// Route tests authenticate with a bearer session, which directory-backed auth modes do not read.
+const routeConfig = { ...config, authMode: "dev" as const }
+const user = { id: "litellm-member", subject: "litellm-person", teamId: "team" }
+
+// A local stand-in for Microsoft's signing keys and endpoints.
+function botFramework() {
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
+  const kid = "test-key"
+  const jwk = { ...publicKey.export({ format: "jwk" }), kid, endorsements: ["msteams"] }
+  const sent: { method: string; url: string; body: Record<string, unknown> }[] = []
+  let tokenRequests = 0
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = String(input)
+    if (url.endsWith("openidconfiguration")) return Response.json({ jwks_uri: "https://login.botframework.com/v1/.well-known/keys" })
+    if (url.endsWith("/keys")) return Response.json({ keys: [jwk] })
+    if (url.startsWith("https://login.microsoftonline.com/")) {
+      tokenRequests++
+      return Response.json({ access_token: `bot-token-${tokenRequests}`, expires_in: 3600 })
+    }
+    if (url.startsWith("https://smba.trafficmanager.net/")) {
+      assert.match(String((init?.headers as Record<string, string>).authorization), /^Bearer bot-token-/)
+      sent.push({ method: init?.method ?? "GET", url, body: JSON.parse(String(init?.body)) })
+      return Response.json({ id: `activity-${sent.length}` })
+    }
+    return new Response("not found", { status: 404 })
+  }
+  const token = (claims: Record<string, unknown> = {}, key: KeyObject = privateKey, headerKid = kid) => {
+    const now = Math.floor(Date.now() / 1000)
+    const header = Buffer.from(JSON.stringify({ alg: "RS256", kid: headerKid, typ: "JWT" })).toString("base64url")
+    const payload = Buffer.from(JSON.stringify({
+      iss: "https://api.botframework.com", aud: appId, exp: now + 600, nbf: now - 10, serviceurl: serviceUrl, ...claims,
+    })).toString("base64url")
+    const signature = sign("RSA-SHA256", Buffer.from(`${header}.${payload}`), key).toString("base64url")
+    return `Bearer ${header}.${payload}.${signature}`
+  }
+  return { fetcher, token, sent, tokenRequests: () => tokenRequests }
+}
+
+function activity(text: string, options: Partial<TeamsActivity> & { channel?: boolean; mention?: boolean } = {}): TeamsActivity {
+  const { channel, mention, ...rest } = options
+  const id = rest.id ?? `${Date.now()}${Math.floor(Math.random() * 1000)}`
+  return {
+    type: "message", id, timestamp: new Date().toISOString(), serviceUrl, channelId: "msteams",
+    text: mention ? `<at>Moyai</at> ${text}` : text,
+    from: { id: "29:sender", name: "Dana", aadObjectId: senderAad },
+    recipient: { id: `28:${appId}`, name: "Moyai" },
+    conversation: channel
+      ? { id: `19:channel@thread.tacv2;messageid=${id}`, conversationType: "channel", tenantId: tenant }
+      : { id: "a:personal-chat", conversationType: "personal", tenantId: tenant },
+    entities: mention ? [{ type: "mention", text: "<at>Moyai</at>", mentioned: { id: `28:${appId}` } }] : [],
+    ...rest,
+  }
+}
+
+async function until(check: () => boolean, label: string) {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(check(), `timed out waiting for ${label}`)
+}
+
+test("Teams tokens: accepts Microsoft-signed tokens for this bot and rejects the rest", async () => {
+  const bf = botFramework()
+  const verifier = new TeamsTokenVerifier(appId, { fetch: bf.fetcher })
+  const ok = { serviceUrl, channelId: "msteams" }
+  assert.equal(await verifier.verify(bf.token(), ok), true)
+  assert.equal(await verifier.verify(undefined, ok), false)
+  assert.equal(await verifier.verify(bf.token({ aud: "another-bot" }), ok), false)
+  assert.equal(await verifier.verify(bf.token({ iss: "https://evil.example" }), ok), false)
+  assert.equal(await verifier.verify(bf.token({ exp: Math.floor(Date.now() / 1000) - 3600 }), ok), false)
+  assert.equal(await verifier.verify(bf.token(), { serviceUrl: "https://attacker.example/", channelId: "msteams" }), false)
+  assert.equal(await verifier.verify(bf.token(), { serviceUrl, channelId: "webchat" }), false, "key is not endorsed for this channel")
+  const other = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey
+  assert.equal(await verifier.verify(bf.token({}, other), ok), false, "signature from another key")
+  assert.equal(await verifier.verify(bf.token({}, undefined, "unknown-kid"), ok), false)
+})
+
+test("Teams tokens: the outbound app token is cached", async () => {
+  const bf = botFramework()
+  const client = new TeamsTokenClient({ appId, appPassword: "secret", tenantId: tenant }, { fetch: bf.fetcher })
+  assert.equal(await client.token(), "bot-token-1")
+  assert.equal(await client.token(), "bot-token-1")
+  assert.equal(bf.tokenRequests(), 1)
+})
+
+test("Teams activities: parse mentions, reply chains and DMs into neutral messages", () => {
+  const post = activity("deploy the fix", { channel: true, mention: true, id: "1700000000000" })
+  const [event] = parseActivity(post, appId)
+  assert.equal(event.type, "message")
+  if (event.type !== "message") return
+  assert.equal(event.message.text, "deploy the fix")
+  assert.equal(event.message.intent, "mention")
+  assert.deepEqual(event.message.ref, {
+    surface: "teams", installation: appId, conversation: "19:channel@thread.tacv2", direct: false, thread: "1700000000000",
+  })
+  assert.equal(connectorConversation(event.message.ref), "19:channel@thread.tacv2;messageid=1700000000000")
+  assert.equal(event.message.sender.id, senderAad)
+
+  const [dm] = parseActivity(activity("hello"), appId)
+  assert.ok(dm.type === "message" && dm.message.intent === "dm" && dm.message.ref.direct && !dm.message.ref.thread)
+
+  const own = activity("echo", { from: { id: `28:${appId}`, aadObjectId: senderAad } })
+  assert.deepEqual(parseActivity(own, appId), [{ type: "ignored", reason: "own_message" }])
+  assert.equal(parseActivity({ ...activity("x"), type: "conversationUpdate", membersAdded: [{ id: `28:${appId}` }] }, appId)[0].type, "install")
+  assert.equal(teamsText({ text: "<p>Hi&nbsp;<b>there</b> &amp; you</p>" }, undefined), "Hi there & you")
+})
+
+test("Teams cards and replies render as Adaptive Cards and markdown", () => {
+  const signIn = renderTeamsCard({ kind: "signIn", nonce: "n", url: "https://moyai.example.test/x", text: "Sign in", label: "Sign in to Moyai" })
+  assert.equal(signIn.contentType, "application/vnd.microsoft.card.adaptive")
+  assert.deepEqual((signIn.content.actions as unknown[])[0], { type: "Action.OpenUrl", title: "Sign in to Moyai", url: "https://moyai.example.test/x" })
+  assert.deepEqual(teamsActivity({ text: "**done**" }), { type: "message", text: "**done**", textFormat: "markdown" })
+  const withCard = teamsActivity({ text: "fallback", card: { kind: "notice", text: "hi" }, blocks: [{ type: "section" }] })
+  assert.equal(withCard.summary, "fallback")
+  assert.equal(withCard.attachments?.length, 1)
+})
+
+test("Teams connector only sends the bot token to Microsoft hosts", () => {
+  assert.equal(trustedServiceUrl("https://smba.trafficmanager.net/amer/"), "https://smba.trafficmanager.net/amer")
+  assert.equal(trustedServiceUrl("https://evil.example/amer/"), undefined)
+  assert.equal(trustedServiceUrl("http://smba.trafficmanager.net/amer/"), undefined)
+  assert.equal(trustedServiceUrl("https://user:pw@smba.trafficmanager.net/"), undefined)
+})
+
+test("Teams delivery policy: 4xx releases the key, timeouts and 5xx hold it", async () => {
+  const store = new MemoryStore()
+  const box = new SecretBox("teams delivery")
+  await assert.rejects(deliverOnce(teamsDeliveryPolicy, store, box, "a", {}, async () => { throw new TeamsApiError(403, "send") }),
+    (error: unknown) => error instanceof DeliveryError && /rejected the message/.test(error.message))
+  assert.deepEqual(await deliverOnce(teamsDeliveryPolicy, store, box, "a", {}, async () => ({ ok: true })), { ok: true })
+  await assert.rejects(deliverOnce(teamsDeliveryPolicy, store, box, "b", {}, async () => { throw new TeamsApiError(502, "send") }),
+    (error: unknown) => error instanceof DeliveryError && error.statusCode === 409 && /Check Microsoft Teams/.test(error.message))
+})
+
+test("Teams reply instructions use Teams rules, not Slack's", () => {
+  const reply = workspaceReply({ kind: "teams", senderId: senderAad, delivery: "thread", botUserId: "Moyai", channel: "19:c", ts: "1.0" })
+  assert.match(reply!.instructions, /Microsoft Teams/)
+  assert.doesNotMatch(reply!.instructions, /Slack thread commands|!model/)
+})
+
+function harness() {
+  const store = new MemoryStore()
+  const login = new GatewayLogin(config, store)
+  const orchestrator = new SessionOrchestrator(
+    config, store, createSandboxProvider(config), createCheckpointStorage(config), new LiteLLMGateway(config, login),
+  )
+  const prompts: string[] = []
+  const sessions: WorkspaceSessions = {
+    createSession: orchestrator.createSession.bind(orchestrator),
+    watchEvents: orchestrator.watchEvents.bind(orchestrator),
+    async startTurn(params) {
+      prompts.push(params.prompt)
+      const run = RunSchema.parse({
+        ...params, id: randomUUID(), status: "completed", modelId: config.defaultModel, harnessId: "codex", writerEpoch: 1,
+        startedAt: new Date().toISOString(),
+      })
+      await store.createRun(run)
+      await params.onQueued?.(store, run.id, 0)
+      await store.appendEvent(params.sessionId, run.id, "assistant_message", { text: `answer to ${params.prompt.split("\n").at(-1)}` })
+      return { run, deduplicated: false }
+    },
+  }
+  const bf = botFramework()
+  const teams = createTeamsChat(config.teams!, store, config, sessions, login, undefined, undefined, bf.fetcher)
+  const app = Fastify()
+  registerTeamsRoutes(app, routeConfig, teams)
+  const post = (body: TeamsActivity, authorization = bf.token()) =>
+    app.inject({ method: "POST", url: "/hooks/teams/messages", headers: { authorization }, payload: body })
+  // The linked Moyai user is signed in to the gateway.
+  const signIn = () => store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
+    user, revision: "first", expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
+  }))
+  return { app, teams, bf, post, prompts, store, signIn }
+}
+
+test("Teams end to end: link from a DM, start a session, reply in the same chat", async () => {
+  const { app, teams, bf, post, prompts, signIn } = harness()
+  try {
+    await signIn()
+    assert.equal((await post(activity("link"), "Bearer nope.nope.nope")).statusCode, 401)
+    assert.equal(bf.sent.length, 0)
+
+    assert.equal((await post(activity("link"))).statusCode, 200)
+    await until(() => bf.sent.length === 1, "link code")
+    assert.equal(bf.sent[0].url, `${serviceUrl}v3/conversations/a%3Apersonal-chat/activities`)
+    const code = /`([^`]+)`/.exec(String(bf.sent[0].body.text))?.[1]
+    assert.ok(code?.startsWith(`${senderAad}.`), "the bot DMs a private link code")
+
+    const auth = `Bearer ${signSessionToken({ ...user, name: "Member", email: "member@example.test", role: "member" }, config.sessionSecret)}`
+    assert.equal((await app.inject({ method: "POST", url: "/api/integrations/teams/link", headers: { authorization: auth }, payload: { code: "bad", allowTools: false } })).statusCode, 400)
+    const linked = await app.inject({ method: "POST", url: "/api/integrations/teams/link", headers: { authorization: auth }, payload: { code, allowTools: false } })
+    assert.equal(linked.statusCode, 200, linked.body)
+    assert.equal((await app.inject({ method: "GET", url: "/api/integrations/teams", headers: { authorization: auth } })).json().linked, true)
+
+    assert.equal((await post(activity("fix the flaky test"))).statusCode, 200)
+    await until(() => bf.sent.some(sent => sent.body.text === "answer to fix the flaky test"), "turn reply")
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0], "fix the flaky test")
+
+    // A different tenant is ignored even with a valid token.
+    const foreign = activity("hi", { conversation: { id: "a:other", conversationType: "personal", tenantId: "other-tenant" } })
+    const before = bf.sent.length
+    assert.equal((await post(foreign)).statusCode, 200)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(bf.sent.length, before)
+  } finally {
+    await teams.close()
+    await app.close()
+  }
+})
+
+test("Teams end to end: a channel mention from an unlinked person gets the link instruction in its reply chain", async () => {
+  const { app, teams, bf, post } = harness()
+  try {
+    assert.equal((await post(activity("help", { channel: true, mention: true, id: "1700000000001" }))).statusCode, 200)
+    await until(() => bf.sent.length === 1, "link instruction")
+    assert.match(String(bf.sent[0].body.text), /Send me `link` in a direct message/)
+    assert.equal(bf.sent[0].url, `${serviceUrl}v3/conversations/${encodeURIComponent("19:channel@thread.tacv2;messageid=1700000000001")}/activities`)
+  } finally {
+    await teams.close()
+    await app.close()
+  }
+})
+
+test("Teams routes report not configured without a bot registration", async () => {
+  const app = Fastify()
+  registerTeamsRoutes(app, config)
+  try {
+    assert.equal((await app.inject({ method: "POST", url: "/hooks/teams/messages", payload: {} })).statusCode, 404)
+  } finally {
+    await app.close()
+  }
+})

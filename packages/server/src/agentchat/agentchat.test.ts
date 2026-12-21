@@ -86,9 +86,10 @@ test("reply instructions add surface rules only for that surface", () => {
   const slack = workspaceReply({ ...base, kind: "slack" })!.instructions
   assert.match(slack, /Slack channel C1, threadTs 1.0, message ts 1.0\./)
   assert.match(slack, /Write like an engineer replying in Slack/)
-  const other = workspaceReply({ ...base, kind: "teams" })!.instructions
+  // A surface without its own rules gets only the shared instructions.
+  const other = workspaceReply({ ...base, kind: "chat" })!.instructions
   assert.doesNotMatch(other, /Slack/)
-  assert.ok(slack.startsWith(other.replace("Teams", "Slack")))
+  assert.ok(slack.startsWith(other.replace("Chat", "Slack")))
 })
 
 test("the registry keeps one host per surface and closes them all", async () => {

@@ -20,6 +20,11 @@ export function renderSlackCard(card: AgentChatCard): KnownBlock[] {
       return signInBlocks(card.nonce, card.url, card.text, card.label)
     case "notice":
       return [{ type: "section", text: { type: "mrkdwn", text: card.text } }]
+    case "link":
+      return [
+        { type: "section", text: { type: "mrkdwn", text: card.text } },
+        { type: "actions", elements: [{ type: "button", action_id: "open_link", url: card.url, text: { type: "plain_text", text: card.label } }] },
+      ]
     case "picker":
       return [{ type: "section", text: { type: "mrkdwn", text: [
         `*${card.title}*`, ...card.options.map(option => `• ${option.label}${option.id === card.selected ? " (current)" : ""}`),

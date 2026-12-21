@@ -60,6 +60,8 @@ import { SlackTools } from "./slack/access.js"
 import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { AgentChatRegistry } from "./agentchat/registry.js"
+import { registerTeamsRoutes } from "./routes/teams.js"
+import { createTeamsChat } from "./teams/index.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
@@ -321,9 +323,17 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       registerSlackFiles(app, tools)
     }
   }
-  // Every chat surface (Slack today) starts and stops through the AgentChat registry.
+  // Microsoft Teams runs only with a bot registration and encrypted storage.
+  const teams = config.databaseUrl && config.teams
+    ? createTeamsChat(config.teams, store, config, orchestrator, slackLogin?.senderLogin,
+      accounts && (id => accounts.isActive(id)),
+      (userId, revision, options) => gateway.listModels(userId, revision, "sender", options))
+    : undefined
+  registerTeamsRoutes(app, config, teams)
+  // Every chat surface starts and stops through the AgentChat registry.
   const chats = new AgentChatRegistry()
   if (slack) chats.register(slack)
+  if (teams) chats.register(teams)
   app.addHook("onReady", async () => chats.start())
   app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)

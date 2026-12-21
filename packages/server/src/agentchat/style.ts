@@ -1,4 +1,5 @@
 import { slackReplyStyle } from "../slack/style.js"
+import { teamsReplyStyle } from "../teams/style.js"
 import type { ChatSurfaceId } from "./types.js"
 
 export interface ReplyContext {
@@ -10,6 +11,7 @@ export interface ReplyContext {
 
 const styles: Partial<Record<ChatSurfaceId, (context: ReplyContext) => string[]>> = {
   slack: slackReplyStyle,
+  teams: teamsReplyStyle,
 }
 
 /** Surface-specific reply rules appended after the shared chat instructions. */

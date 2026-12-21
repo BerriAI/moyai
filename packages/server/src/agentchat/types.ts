@@ -53,6 +53,7 @@ export type AgentChatCard =
   | { kind: "signIn"; text: string; url: string; label: string; nonce: string }
   | { kind: "picker"; title: string; action: string; options: { id: string; label: string }[]; selected?: string }
   | { kind: "notice"; text: string }
+  | { kind: "link"; text: string; url: string; label: string }
 
 export interface AgentChatReply {
   /** Plain fallback text. Always present so every surface can show something. */
