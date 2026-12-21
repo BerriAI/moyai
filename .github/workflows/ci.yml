@@ -48,6 +48,16 @@ jobs:
             npm run typecheck --workspace "@moyai/$workspace"
           done
       - run: npm run build
+      - name: UI smoke test (app loads, sidebar stays bounded, composer usable)
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:e2e --workspace @moyai/web
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: packages/web/playwright-report
+          if-no-files-found: ignore
       - name: Run tests
         env:
           MOYAI_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/moyai_test

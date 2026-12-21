@@ -7,6 +7,7 @@
     "build": "vite build --config src/vite.config.ts",
     "dev": "vite --config src/vite.config.ts",
     "test": "node --import tsx --test test/*.test.ts src/*.test.ts",
+    "test:e2e": "playwright test",
     "pretypecheck": "tsc -b ../shared",
     "typecheck": "tsc --project tsconfig.json --noEmit"
   },
@@ -34,6 +35,7 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/vite": "^4.1.16",
     "@types/novnc__novnc": "1.7.0",
     "@types/react": "^19.2.0",
