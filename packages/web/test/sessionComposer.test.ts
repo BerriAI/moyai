@@ -143,7 +143,7 @@ test("Profiles settings show empty and deletion feedback and allow creating more
   assert.equal(button("New profile").disabled, false)
   const item = { harnessId: "codex", modelId: "provider/model" }
   await renderProfiles({ profiles: { "saved-0": item } })
-  assert.match(container.textContent!, /\b1 profile\b/)
+  assert.equal(container.querySelector("p.management-muted")?.textContent, "1 profile")
   const profiles = Object.fromEntries(Array.from({ length: 11 }, (_, index) => [`saved-${index}`, item]))
   await renderProfiles({ profiles })
   assert.match(container.textContent!, /11 profiles/)
