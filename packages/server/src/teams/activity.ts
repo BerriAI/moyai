@@ -43,8 +43,8 @@ const htmlTag = /<\/?(?:p|div|br|b|i|u|s|strong|em|span|pre|code|ul|ol|li|a|bloc
 /**
  * The prompt text of a Teams message. The bot's `<at>` mention is removed and
  * other mentions keep the person's name. Plain text is otherwise unchanged, so
- * `a < b` and code indentation survive. Only HTML-formatted text has its tags
- * and entities converted.
+ * `a < b` and code indentation survive. Only HTML text (`textFormat: "xml"`,
+ * or real tags when the format is unmarked) has its tags and entities converted.
  */
 export function teamsText(activity: TeamsActivity, botId: string | undefined) {
   let text = activity.text ?? ""
@@ -52,7 +52,9 @@ export function teamsText(activity: TeamsActivity, botId: string | undefined) {
     if (entity.type === "mention" && entity.mentioned?.id === botId && entity.text) text = text.split(entity.text).join("")
   }
   text = text.replace(/<at>([^<]*)<\/at>/g, "$1")
-  if (activity.textFormat === "xml" || htmlTag.test(text)) {
+  // Teams' own format wins. Only an unmarked message is sniffed for HTML tags.
+  const html = activity.textFormat ? activity.textFormat === "xml" : htmlTag.test(text)
+  if (html) {
     text = text
       .replace(/<br\s*\/?>/gi, "\n")
       .replace(/<\/(?:p|div|li|h[1-6]|pre|blockquote)>/gi, "\n")

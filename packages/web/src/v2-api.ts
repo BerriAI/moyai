@@ -510,7 +510,7 @@ export const api = {
     req<{ available: boolean; linked: boolean }>(`/api/integrations/${encodeURIComponent(surface)}`),
   linkChatSurface: (surface: string, code: string, allowTools: boolean) =>
     req<{ ok: true; allowOrganization: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/link`, {
-      method: "POST", body: JSON.stringify({ code, allowTools }),
+      method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
     }),
   confirmChatSignIn: (surface: string, token: string) =>
     req<{ ok: true; resuming?: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/sign-in`, { method: "POST", body: JSON.stringify({ token }) }),

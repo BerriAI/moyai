@@ -199,6 +199,9 @@ test("Teams activities: parse mentions, reply chains and DMs into neutral messag
   const mentioned = { text: "<at>Moyai</at> ask <at>Dana</at>:\n  x <  y", entities: [{ type: "mention", text: "<at>Moyai</at>", mentioned: { id: "bot" } }] }
   assert.equal(teamsText(mentioned, "bot"), "ask Dana:\n  x <  y")
   assert.equal(teamsText({ text: "<pre>if x:\n    y()</pre>", textFormat: "xml" }, undefined), "if x:\n    y()")
+  // A plain or markdown message that mentions a tag keeps it.
+  assert.equal(teamsText({ text: "wrap it in <code>x</code> &amp; done", textFormat: "plain" }, undefined), "wrap it in <code>x</code> &amp; done")
+  assert.equal(teamsText({ text: "use <b>bold</b>", textFormat: "markdown" }, undefined), "use <b>bold</b>")
 })
 
 test("Teams cards and replies render as Adaptive Cards and markdown", () => {
