@@ -1,0 +1,13 @@
+{
+  "name": "moyai-agent-clis",
+  "private": true,
+  "description": "Agent CLIs installed into the sandbox image from a committed lockfile.",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.118.0",
+    "@agentclientprotocol/codex-acp": "2.16.1",
+    "@anthropic-ai/claude-code": "2.1.348",
+    "@openai/codex": "0.178.0",
+    "@opencode/cli": "2.6.6",
+    "open-computer-use": "1.1.7"
+  }
+}
