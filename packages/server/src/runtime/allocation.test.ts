@@ -343,6 +343,13 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     const traced = exporter.getFinishedSpans().find(span => span.name === "moyai.session.run" && span.attributes["moyai.run_id"] === id)
     assert.equal(traced?.attributes["moyai.run.stream_mode"], mode)
   }
+  for (const [id, count] of [[run.id, 1], [reattach.id, 0], [fallback.id, 1]] as const) {
+    for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+      const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === id)
+      assert.ok(span, name)
+      assert.equal(span.events.filter(event => event.name === "first_token").length, count, `${name} first_token count for ${id}`)
+    }
+  }
   const { resourceMetrics } = await reader.collect()
   const instruments = resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
   for (const [name, mode, count] of [
