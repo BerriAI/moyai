@@ -16,7 +16,8 @@ import {
   type SessionEvent,
 } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
-import { botContext, taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "../runtime/bot-access.js"
 import type { SkillsHub } from "../gateway/skills.js"
@@ -289,6 +290,7 @@ export function registerSessionRoutes(
       conversation: uploads && { key: `web:${JSON.stringify([user.id, user.teamId, input.operationKey])}` },
       userId: user.id,
       teamId: user.teamId,
+      isAdmin: user.role === "admin",
       title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
@@ -327,14 +329,14 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
     const metadataOnly = (request.query as { metadataOnly?: string }).metadataOnly === "true"
-    const [events, runs, approvals, context] = await Promise.all([
+    const [events, runs, approvals, policy] = await Promise.all([
       metadataOnly ? [] : store.listEvents(id, 0),
       // The event snapshot may predate a just-queued run or be omitted entirely.
       store.listRuns(id, { unfinishedOnly: metadataOnly, authored: true }),
       store.listApprovals(id),
-      botContext(store, session),
+      BotPolicy.load(store, session),
     ])
-    return { session: { ...session, sandboxEndpoint: null, botPersonalTools: context?.personal }, events, approvals, runs }
+    return { session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat }, events, approvals, runs }
   })
 
   app.get<{ Params: { id: string; name: string } }>("/api/sessions/:id/images/:name", async (request, reply) => {
@@ -512,6 +514,7 @@ export function registerSessionRoutes(
       fallbackModelId: input.fallbackModelId,
       blueprintId: input.blueprintId,
       userId: user.id,
+      isAdmin: user.role === "admin",
       preserveBotChat: true,
     })
     return reply.status(session.id === id ? 200 : 201).send({ session })
