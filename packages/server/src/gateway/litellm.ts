@@ -143,6 +143,7 @@ function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
 }
 
 export class LiteLLMGateway {
+  botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
   private readonly metadata = new Map<string, { until: number; result: Promise<Map<string, ModelCapabilities>> }>()
 

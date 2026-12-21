@@ -1,0 +1,118 @@
+import { z } from "zod"
+import { KnowledgeEntry, KnowledgePage, type KnowledgeResult, type KnowledgeSpace } from "@moyai/shared"
+import { AccountError } from "../auth/accounts.js"
+import { canUseBot } from "../runtime/bot-access.js"
+import type { Store } from "../db/store.js"
+import type { LiteLLMGateway } from "./litellm.js"
+
+type Request = (path: string, init: RequestInit) => Promise<Response>
+type Scope = KnowledgeSpace["scope"]
+type Filters = { scope?: Scope; scope_id?: string; query?: string; page?: number; page_size?: number }
+const forbidden = () => new AccountError("This knowledge is unavailable or read-only.", 403)
+const legacy = z.object({ memories: z.array(z.unknown()), spaces: z.never().optional() })
+const problem = z.object({ detail: z.string().optional(), error: z.object({ message: z.string() }).optional() })
+const setup = z.object({ setup: z.enum(["upgrade", "enable"]) })
+const memory = "/v1/memory"
+
+async function send(request: Request, path: string, method = "GET", input?: object) {
+  const response = await request(path, {
+    method, signal: AbortSignal.timeout(10000), headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+  })
+  const data = await response.json().catch(() => null)
+  if (path.startsWith(memory + "?")) {
+    if (response.status === 404 || (response.ok && legacy.safeParse(data).success)) return { setup: "upgrade" }
+    const error = problem.safeParse(data).data
+    if (response.status === 403 && [error?.detail, error?.error?.message].includes(
+      "Content search requires a gateway user or an authenticated agent.",
+    )) return { setup: "enable" }
+  }
+  if ([401, 403, 404].includes(response.status)) throw forbidden()
+  if (!response.ok) throw new AccountError("Couldn’t reach LiteLLM memory. Try again.", 502)
+  return data
+}
+
+export async function knowledgeFor(store: Store, gateway: LiteLLMGateway, userId: string, botId?: string, revision?: string) {
+  const login = gateway.login
+  if (!login?.connectorRequest) throw forbidden()
+  const account = await login.account(userId, revision, revision ? "task" : undefined)
+  const user: Request = (path, init) => login.connectorRequest!(userId, path, init, account.revision)
+  if (!botId) return new Knowledge(user)
+  const bot = await store.getBot(botId)
+  if (!bot?.enabled || !await canUseBot(store, bot, userId, account.user.teamId) || !gateway.botKnowledge) throw forbidden()
+  const agent = await gateway.botKnowledge.forBot(bot.id)
+  return new Knowledge(user, { ...agent, name: bot.name })
+}
+
+export class Knowledge {
+  constructor(private user: Request, private bot?: { id: string; name: string; request: Request }) {}
+
+  get defaultScope() { return this.bot ? "agent" : "personal" }
+
+  private target(scope: Scope, id?: string) {
+    if (scope === "agent") {
+      if (!this.bot || (id && id !== this.bot.id)) throw forbidden()
+      return { request: this.bot.request, scope, scope_id: this.bot.id }
+    }
+    if (this.bot && scope === "personal") throw forbidden()
+    return { request: this.user, scope, scope_id: id }
+  }
+
+  async search(filters: Filters): Promise<KnowledgeResult> {
+    const { scope, scope_id, query = "", page = 1, page_size = 50 } = filters
+    if (this.bot && !scope) {
+      // Never mix a user's personal facts into a bot turn.
+      const [own, ...shared] = await Promise.all((["agent", "team", "org"] as const).map(
+        part => this.search({ ...filters, scope: part })))
+      if ("setup" in own) return own
+      for (const result of shared) {
+        if ("setup" in result) return result
+        own.spaces.push(...result.spaces)
+        own.memories.push(...result.memories)
+        own.total = Math.max(own.total, result.total)
+      }
+      return own
+    }
+    const target = scope ? this.target(scope, scope_id) : { request: this.user, scope_id }
+    const params = new URLSearchParams({ query, page: String(page), page_size: String(page_size) })
+    if (scope) params.set("scope", scope)
+    if (target.scope_id) params.set("scope_id", target.scope_id)
+    const data = await send(target.request, memory + "?" + params)
+    const required = setup.safeParse(data)
+    if (required.success) return required.data
+    const result = KnowledgePage.parse(data)
+    if (scope === "agent") {
+      if (!result.spaces.some(s => s.scope === "agent" && s.scope_id === this.bot!.id)) throw forbidden()
+      result.spaces = [{ scope, scope_id: this.bot!.id, name: this.bot!.name }]
+    } else {
+      result.spaces = result.spaces.filter(s => s.scope !== "agent" && (!this.bot || s.scope === scope))
+    }
+    if (result.memories.some(m => !result.spaces.some(s => s.scope === m.scope && s.scope_id === m.scope_id))) throw forbidden()
+    return result
+  }
+
+  async save(content: string, scope: Scope = this.defaultScope, id?: string) {
+    const { request, scope_id } = this.target(scope, id)
+    const row = await send(request, memory, "POST", { content, scope, scope_id })
+    return z.object({ memory_id: z.string().uuid() }).parse(row)
+  }
+
+  async change(id: string, content?: string) {
+    const path = memory + "/fact/" + id
+    // Look up the authoritative scope before modifying by ID. A bot credential
+    // can see other registered agents, and a user can also see personal notes.
+    let request = this.user
+    let entry
+    if (this.bot) {
+      try {
+        entry = KnowledgeEntry.parse(await send(this.bot.request, path))
+        request = this.bot.request
+      } catch (error) {
+        if (!(error instanceof AccountError && error.statusCode === 403)) throw error
+      }
+    }
+    entry ??= KnowledgeEntry.parse(await send(request, path))
+    if (!entry.can_edit || this.target(entry.scope, entry.scope_id).request !== request) throw forbidden()
+    await send(request, path, content === undefined ? "DELETE" : "PUT", content === undefined ? undefined : { content })
+    return { ok: true }
+  }
+}
