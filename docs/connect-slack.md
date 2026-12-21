@@ -37,11 +37,7 @@ For an existing workspace app, update its manifest with the permissions below be
 - `groups:read` — Verify private channel membership and resolve channels.
 - `files:read` — Read Slack file attachments.
 - `files:write` — Upload files to Slack.
-- `reactions:write` — Acknowledge thread controls with emoji reactions, and mark merged pull requests.
-
-### Merged pull request reaction
-
-When a pull request a session opened is merged, Moyai reacts on that session's Slack thread root with `:moyai-merged:`. Slack apps can't create custom emoji, so a workspace admin uploads [docs/assets/moyai-merged.png](assets/moyai-merged.png) once under **Customize workspace → Emoji** with the name `moyai-merged`. Until then Moyai reacts with `:white_check_mark:`.
+- `reactions:write` — Acknowledge thread controls with emoji reactions, and mark merged pull requests with a check mark on their session's thread.
 
 ### Workspace manager user scopes
 
