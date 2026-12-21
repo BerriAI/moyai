@@ -95,6 +95,7 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   const allocating = new EventEmitter()
   let releaseAllocation!: () => void
   const allocationGate = new Promise<void>(resolve => { releaseAllocation = resolve })
+  t.after(releaseAllocation)
   const allocate = sandboxes.allocate.bind(sandboxes)
   if (store instanceof PostgresStore) t.mock.method(sandboxes, "allocate", async (...args: Parameters<typeof allocate>) => {
     if (args[0] !== session.id) {
@@ -103,7 +104,7 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
     }
     return allocate(...args)
   })
-  const allocationStarted = store instanceof PostgresStore ? once(allocating, "started") : undefined
+  const allocationStarted = store instanceof PostgresStore ? once(allocating, "started", { signal: AbortSignal.timeout(5000) }) : undefined
   const shown = (await send([left[1], left[24]], "read", crowd)).json()
   const show = (id: string) => app.inject({ url: `/api/sessions/${shown.session?.id}/uploads/${id}?seq=${shown.event?.seq}`, headers: crowd })
   // A picture is recognised by its first bytes. One whose bytes left the bucket fails, and is not served empty.
