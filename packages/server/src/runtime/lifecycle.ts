@@ -64,19 +64,18 @@ import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-id
 import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
-import { PullRequestReviewLoop } from "./pr-review-loop.js"
-import { admitTask, botChildKey, botContext, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
+import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
+import { PullRequestEvents } from "./pr-review-loop.js"
+import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
+import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
-import { assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses } from "../harness-policy.js"
+import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
-interface NewSession {
-  userId: string
-  teamId?: string | null
-  isAdmin?: boolean
+interface NewSession extends HarnessSubject {
   title?: string
   harnessId?: string
   blueprintId?: string
@@ -361,9 +360,10 @@ export class SessionOrchestrator {
   private readonly sessionWatches = new Map<string, SessionListWatchState>()
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
-  readonly pullRequestReviews: PullRequestReviewLoop
+  readonly pullRequestEvents: PullRequestEvents
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
+  readonly goals: GoalManager
 
   constructor(
     private readonly config: AppConfig,
@@ -384,7 +384,8 @@ export class SessionOrchestrator {
     this.box = new SecretBox(config.sessionSecret)
     this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools)
     this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
-    this.pullRequestReviews = new PullRequestReviewLoop(store, this.github, this, {
+    this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
+    this.pullRequestEvents = new PullRequestEvents(store, this.github, {
       notify: event => this.wakes.notify(event),
     })
     if (config.temporalEnabled) {
@@ -561,8 +562,12 @@ export class SessionOrchestrator {
         state.dirty = false
         const sessions = (await this.store.listSessions(state.userId, { sidebar: true })).map(s => ({ ...s, sandboxEndpoint: null }))
         if (state.closed || !state.viewers.size) return
-        // The web client refreshes the sidebar on a frame, including folder-only edits.
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId)])
+        // The web client refreshes the sidebar on a frame, including folder-only edits
+        // and goal-only changes (the SSE route re-attaches live goals per delivery).
+        const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
+          .filter(goal => goal.userId === state.userId)
+          .map(goal => [goal.sessionId, goal.updatedAt])
+        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)
@@ -819,50 +824,52 @@ export class SessionOrchestrator {
   async createSession(params: NewSession): Promise<Session> {
     const { conversation } = params
     await this.sandboxRegistry.refreshIfStale()
-    const resolved = await this.resolveNewSession(params)
-    const harness = this.getHarness(resolved.harnessId)
     const account = await this.gateway.login?.account(params.userId, conversation?.loginRevision)
-    const effectiveTeamId = account ? account.user.teamId : params.teamId
+    const effectiveTeamId = (account ? account.user.teamId : params.teamId) ?? null
     const effectiveIsAdmin = params.isAdmin ?? (account?.user.role === "admin")
-    const blueprint = this.getBlueprint(params.blueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
+    const create = async (store: Store) => {
+      const resolved = await this.resolveNewSession({ ...params, teamId: effectiveTeamId }, store)
+      this.getBlueprint(params.blueprintId, { teamId: effectiveTeamId, isAdmin: effectiveIsAdmin })
+      return store.createSession(this.newSession(resolved))
+    }
     return withSpan(
       "moyai.session.create",
       {
         "moyai.user_id": params.userId,
-        "moyai.harness_id": harness.id,
-        "moyai.blueprint_id": blueprint.id,
-        "moyai.model_id": resolved.modelId,
         ...(params.botId ? { "moyai.bot_id": params.botId } : {}),
       },
       async (span) => {
-        let session = this.newSession({ ...resolved, teamId: effectiveTeamId })
-        if (!conversation) {
-          span.setAttribute("moyai.session_id", session.id)
-          if (session.isBotChat && session.botId) {
-            const botId = session.botId
-            return this.store.withTaskLock(botId, null, async tx => {
-              const bot = await tx.getBot(botId)
-              if (!bot || !await canUseBot(tx, bot, session.userId, session.teamId)) throw taskError(404, "Bot not found")
-              if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
-              return tx.createSession(session)
-            })
-          }
-          return this.store.createSession(session)
+        let session!: Session
+        if (conversation) {
+          // Commit the session and its encrypted conversation mapping under one lock.
+          const { key } = conversation
+          await this.store.updateGatewayGrant(key, async (raw, tx) => {
+            const saved = this.box.open<{ id: string }>(key, raw)
+            const existing = saved && await tx.getSession(saved.id)
+            if (existing && existing.userId === params.userId && existing.teamId === effectiveTeamId) {
+              session = existing
+              return raw
+            }
+            session = await create(tx)
+            return this.box.seal(key, { id: session.id, openingMessageId: conversation.openingMessageId })
+          })
+        } else if (params.isBotChat && params.botId) {
+          const botId = params.botId
+          session = await this.store.withTaskLock(botId, null, async tx => {
+            const bot = await tx.getBot(botId)
+            if (!bot || !await canUseBot(tx, bot, params.userId, effectiveTeamId)) throw taskError(404, "Bot not found")
+            if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
+            return await tx.reuseBotChat(params.userId, botId, params.title?.trim() || "New session") ?? create(tx)
+          })
+        } else {
+          session = await create(this.store)
         }
-        // Commit the session and its encrypted conversation mapping under one lock.
-        const { key } = conversation
-        await this.store.updateGatewayGrant(key, async (raw, tx) => {
-          const saved = this.box.open<{ id: string }>(key, raw)
-          const existing = saved && await tx.getSession(saved.id)
-          if (existing && existing.userId === session.userId && existing.teamId === session.teamId) {
-            session = existing
-            return raw
-          }
-          const reference = this.box.seal(key, { id: session.id, openingMessageId: conversation.openingMessageId })
-          await tx.createSession(session)
-          return reference
+        span.setAttributes({
+          "moyai.session_id": session.id,
+          "moyai.harness_id": session.harnessId,
+          "moyai.blueprint_id": session.blueprintId,
+          "moyai.model_id": session.modelId,
         })
-        span.setAttribute("moyai.session_id", session.id)
         return session
       },
     )
@@ -877,11 +884,20 @@ export class SessionOrchestrator {
     }
   }
 
+  private harnessSubject(subject: HarnessSubject): HarnessSubject {
+    if (subject.isAdmin === undefined && this.config.authMode === "dev" && subject.userId === "user-dev") {
+      return { ...subject, isAdmin: true }
+    }
+    return subject
+  }
+
   private async resolveNewSession(params: NewSession, store = this.store) {
     const { harnessId, modelId } = params
-    if (harnessId !== undefined) await assertHarnessEnabled(store, harnessId)
+    const policy = await readHarnessPolicy(store, this.harnessSubject(params), this.config)
+    if (harnessId !== undefined) assertHarnessAllowed(policy, harnessId)
     if (harnessId !== undefined && modelId !== undefined) return { ...params, harnessId, modelId }
-    const defaults = await resolveSessionDefaults(store, this.config)
+    const defaults = await resolveSessionDefaults(store, this.config, policy.disabled)
+    if (harnessId === undefined) assertHarnessAllowed(policy, defaults.harnessId)
     return { ...params, harnessId: harnessId ?? defaults.harnessId, modelId: modelId ?? defaults.modelId }
   }
 
@@ -1001,7 +1017,9 @@ export class SessionOrchestrator {
       }
       let parentSessionId = input.parentSessionId
       if (!parentSessionId && bot) {
-        const chat = await store.createSession(this.newSession({ ...chatSettings(bot), userId, teamId }))
+        const settings = chatSettings(bot)
+        const chat = await store.reuseBotChat(userId, bot.id, settings.title.trim() || "New session")
+          ?? await store.createSession(this.newSession(await this.resolveNewSession({ ...settings, userId, teamId }, store)))
         parentSessionId = chat.id
       }
       const promptTitle = input.prompt.trim().replace(/\s+/g, " ")
@@ -1009,7 +1027,7 @@ export class SessionOrchestrator {
       const summary = promptTitle.length > 48 ? `${boundary > 0 ? promptTitle.slice(0, boundary) : "Task"}…` : promptTitle
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
-          userId, teamId, parentSessionId, botId: bot?.id,
+          userId, teamId, parentSessionId, botId: bot?.id, automationId: automation?.id,
           title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
           harnessId: bot?.harnessId ?? automation?.harnessId,
           blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
@@ -1032,7 +1050,7 @@ export class SessionOrchestrator {
       const background = input.background || !!automation || !!(input.parentSessionId && input.parentRunId &&
         (await store.turnStart(input.parentSessionId, input.parentRunId))?.background)
       const initiator = !background ? input.initiator : undefined
-      const interactive = !!initiator && (await botContext(store, session))?.personal === true
+      const interactive = !!initiator && (await BotPolicy.load(store, session))?.isPrivateChat === true
       const delegateMcp = !!initiator && input.delegateMcp === true && !interactive && !!bot && !!input.parentSessionId
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
@@ -1102,10 +1120,10 @@ export class SessionOrchestrator {
       if (await store.hasUnfinishedRun(session.id)) throw new SessionBusy()
     }
     const connectorTask = params.taskOrigin?.delegateMcp && params.mentions?.every(item => item.kind === "connector")
-    if (session.botId && params.mentions?.length && !connectorTask && !(await botContext(store, session))?.personal) {
+    if (session.botId && params.mentions?.length && !connectorTask && !(await BotPolicy.load(store, session))?.isPrivateChat) {
       throw taskError(400, "Personal tools require your own private chat.")
     }
-    await assertHarnessEnabled(store, session.harnessId)
+    await assertHarnessEnabled(store, session.harnessId, this.harnessSubject(session), this.config)
     let modelId = params.modelId ?? session.modelId
     if (session.isBotChat && session.botId) {
       const bot = await store.getBot(session.botId)
@@ -1173,17 +1191,24 @@ export class SessionOrchestrator {
     return (await this.admitTurn(params))!
   }
 
-  async startWebTurn(params: TurnInput & { operationKey: string; parentRunId?: string }) {
+  async startWebTurn(params: TurnInput & {
+    operationKey: string
+    parentRunId?: string
+    /** The owner's grant for a prepared bot task, from BotPolicy.canDelegateOwnerAccess. */
+    ownerDelegation?: Pick<TaskRequest, "delegateMcp" | "initiator">
+  }) {
     const session = await this.store.getSession(params.sessionId)
     if (session?.taskKey && session.parentSessionId && session.botId && !session.automationId) {
       let initial = await this.store.findRunByOperationKey(session.id, session.taskKey)
       if (!initial) {
         const bot = await this.store.getBot(session.botId)
         if (!bot?.enabled) throw taskError(409, "Bot unavailable.")
+        const { ownerDelegation, ...turn } = params
         const result = await this.startTask({
-          ...params, bot, prepared: session, parentSessionId: session.parentSessionId,
+          ...turn, bot, prepared: session, parentSessionId: session.parentSessionId,
           initiator: params.initiator?.source === "web" && params.initiator.userId === params.userId
             ? { source: "web", userId: params.userId } : undefined,
+          ...ownerDelegation,
         })
         if (!result) throw taskError(429, "This bot has reached its background task limit.")
         if (!result.deduplicated) return result
@@ -1585,8 +1610,7 @@ export class SessionOrchestrator {
         }),
       })
     })
-    // Review tracking must not undo an opened pull request; the next push retries the triggers.
-    await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
+    await this.pullRequestEvents.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
   }
 
@@ -1658,7 +1682,7 @@ export class SessionOrchestrator {
       }, reason => { span?.setAttribute("moyai.pull_request.push_reason", reason) })
       span?.setAttribute("moyai.pull_request.stage", "publish")
     }, assertActive, mode)
-    if (run.initiatorUserId === session.userId) await this.pullRequestReviews.trackPullRequest(session, input, opened.url).catch(() => {})
+    if (run.initiatorUserId === session.userId) await this.pullRequestEvents.trackPullRequest(session, input, opened.url).catch(() => {})
     return opened
   }
 
@@ -1831,14 +1855,14 @@ export class SessionOrchestrator {
     const { history, mentions, before, source, uploads, delegateMcp } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
-    const context = await botContext(this.store, session)
-    const bot = context?.bot
+    const policy = await BotPolicy.load(this.store, session)
+    const bot = policy?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
-    const allowTools = !!userId && interactive && (!session.botId || context?.personal === true)
+    const allowTools = !!userId && interactive && (!session.botId || policy?.canUseTools(userId) === true)
     // Only the admitted task turn gets this grant. A result notification or
     // later session wake must not inherit the automation's authority.
     const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
-      && (!session.botId || bot?.ownerId === run.initiatorUserId)
+      && (!session.botId || policy?.isOwnedBy(run.initiatorUserId) === true)
     const slackSource = source as { kind?: string; connectorId?: string } | undefined
     const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
       && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
@@ -1848,7 +1872,7 @@ export class SessionOrchestrator {
     // turnContext completes; run them concurrently to cut wall-clock time.
     // Workspace turns carry a revocable identity. A private chat has its own
     // authenticated actor and can always continue without an optional connector.
-    const [workspace, access, handoff] = await Promise.all([
+    const [workspace, granted, handoff] = await Promise.all([
       withPreSubmitSpan("build_request.slack_auth", () =>
         withSpan("moyai.sandbox.workspace_tools", { "moyai.session_id": sessionId }, async () =>
           this.credentials.slack.forTurn(session, run, actor, source))),
@@ -1856,11 +1880,12 @@ export class SessionOrchestrator {
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
-          connectorId ? { connectorId } : taskMcp ? "task" : undefined,
+          connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
     ])
+    const access = policy ? policy.withholdUnusable(granted) : granted
     if ((workspace?.slackToken || access.gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
         !session.botId && run.harnessId === "claude-code") {
       attachMcp?.({
@@ -1878,7 +1903,7 @@ export class SessionOrchestrator {
     })
     if (workspace?.slackToken) secrets.push(workspace.slackToken)
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
-    const manual = Array.isArray(bot?.mcpAccess) ? bot.mcpAccess : undefined
+    const manual = Array.isArray(policy?.mcpSelection) ? policy.mcpSelection : undefined
     const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
     const gatewayMcpScope = gatewayMcpToken && manual
       ? createHash("sha256").update(JSON.stringify(manual)).digest("hex") : undefined
@@ -1934,14 +1959,16 @@ export class SessionOrchestrator {
     const originalRequester = toolBinding && !repositories.promptPrefix
       ? (await this.credentials.github.originalRequester(sessionId))?.initiatorUserId : null
     const canRequestHandoff = originalRequester && originalRequester !== userId
-    const delegationPayload = toolBinding && ((session.isBotChat && context?.personal && userId === session.userId)
+    const delegationPayload = toolBinding && ((session.isBotChat && policy?.isPrivateChat && userId === session.userId)
       || repositories.promptPrefix || canRequestHandoff || pending.length)
       ? internalMcpAccess(this.config, "delegation", {
         ...toolBinding, repositories: repositories.repositories ?? [],
         ...(canRequestHandoff && !repositories.repositories?.length ? { handoffOnly: true } : {}),
       }) : undefined
     if (delegationPayload) secrets.push(delegationPayload.token)
-    const sessionLookup = allowTools && toolBinding ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
+    const sessionLookup = allowTools && toolBinding && (!policy || policy.canSearchSessions) ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
+    const onePasswordGrant = allowTools ? await this.credentials.onePassword.forTurn(session, run) : undefined
+    if (onePasswordGrant) secrets.push(onePasswordGrant)
     const fileToken = uploads && uploadToken(this.config, run.id)
     if (fileToken) secrets.push(fileToken)
     if (sessionLookup) secrets.push(sessionLookup.token)
@@ -1949,9 +1976,9 @@ export class SessionOrchestrator {
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
-    const hindsight = userId === session.userId && context?.memory ? this.config.hindsightMcp?.[userId]?.[context.bot.id] : undefined
+    const hindsight = userId === session.userId && policy?.hasMemory ? this.config.hindsightMcp?.[userId]?.[policy.bot.id] : undefined
     if (hindsight) secrets.push(hindsight.token)
-    const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, context?.memory ? context.bot : null, userId) : undefined
+    const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.hasMemory ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
     const bundle = await this.credentials.turnBundle(session, run, harness.id, repositories, access, workspace, gatewayMcpToken)
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
@@ -1975,13 +2002,13 @@ export class SessionOrchestrator {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
       workspacePreparation,
-      delegation: delegationPayload, sessionLookup, orchestration, hindsight, acpPeerToken: peerAcp,
+      delegation: delegationPayload, sessionLookup, onePasswordGrant, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [
         repositories.promptPrefix, bot?.systemPrompt,
         // Only on owner-authored turns: follow-up and wake turns don't get the tool.
-        session.isBotChat && context?.personal && userId === session.userId
+        session.isBotChat && policy?.isPrivateChat && userId === session.userId
           && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
           ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
           : undefined,
@@ -2186,9 +2213,9 @@ export class SessionOrchestrator {
       }
 
       try {
-        if (!submitted) await assertHarnessEnabled(this.store, run.harnessId)
         let current = await this.store.getSession(sessionId)
         if (!current) return
+        if (!submitted) await assertHarnessEnabled(this.store, run.harnessId, this.harnessSubject(current), this.config)
         await this.sandboxRegistry.refreshIfStale()
         const blueprint = this.getBlueprint(current.blueprintId, { includeDisabled: false })
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
@@ -2326,12 +2353,12 @@ export class SessionOrchestrator {
                 stopped = true
                 return true
               }
-              await assertHarnessEnabled(store, current.harnessId)
+              await assertHarnessEnabled(store, current.harnessId, this.harnessSubject(session), this.config)
               await store.markSubmitted(run.id, admissionScope ?? null, Boolean(effectiveRestoreUrl))
             }))
             if (finished) reapAfterTurn = followup?.run.sessionId !== sessionId
             if (stopped) return
-          } else await assertHarnessEnabled(this.store, run.harnessId)
+          } else await assertHarnessEnabled(this.store, run.harnessId, this.harnessSubject(session), this.config)
           submitted = true
         }
         await withSpan(
@@ -2377,7 +2404,7 @@ export class SessionOrchestrator {
                     scope: admissionScope, activity, probe: async () => ({ activity: await probeAdmission(), restoreUrl: download }),
                   }, recovery))
                 try {
-                  await this.writeRun(run, recovery, store => assertHarnessEnabled(store, run.harnessId))
+                  await this.writeRun(run, recovery, store => assertHarnessEnabled(store, run.harnessId, this.harnessSubject(session), this.config))
                 } catch (error) {
                   if (!(error instanceof HarnessDisabledError)) throw error
                   const reclaimed = await this.fenceRunner(session, run.id)
@@ -2871,11 +2898,12 @@ export class SessionOrchestrator {
                 current.sandboxId !== run.sandboxId || current.writerEpoch !== run.writerEpoch) {
               throw new Error("Runner binding changed during interrupt")
             }
+            if ((nativeSessionId === null || (completion && typeof nativeSessionId === "string")) &&
+                nativeSessionId !== current.nativeSessionId) {
+              await tx.updateSession(session.id, { nativeSessionId })
+            }
             if (ok) return
             if (completion) {
-              if (typeof nativeSessionId === "string" && nativeSessionId !== current.nativeSessionId) {
-                await tx.updateSession(session.id, { nativeSessionId })
-              }
               await finish(active, "completed", completion.text, completion)
             } else await finish(active, "interrupted", "Run interrupted by user")
             return true
@@ -3062,7 +3090,7 @@ export class SessionOrchestrator {
     // timers minted by background turns or system wakes carry no owner authority,
     // so those wakes stay restricted.
     const personal = !session.taskKey && !session.automationId && !session.parentSessionId
-      && (session.botId ? (await botContext(tx, session))?.personal === true : !session.isBotChat)
+      && (session.botId ? (await BotPolicy.load(tx, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat)
     const scheduled = !wake.watch && !wake.connectorId && wake.authorized === true && personal
     const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
     if (wake.slack && !continuation) return
@@ -3088,6 +3116,7 @@ export class SessionOrchestrator {
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
       prompt, ...(continuation && { message: continuation.message, onQueued: continuation.onQueued }),
     })
+    if (wake.goalId && !queued.deduplicated) await this.goals.bindVerificationRun(tx, queued.run)
     return () => this.dispatchTaskFollowup(queued)
   }
 
@@ -3162,8 +3191,6 @@ export class SessionOrchestrator {
     await this.sandboxRegistry.refreshIfStale()
     const source = await this.store.getSession(params.sessionId)
     if (!source) throw new Error(`Session ${params.sessionId} not found`)
-    await assertHarnessEnabled(this.store, params.harnessId)
-
     if (["allocating", "running", "waiting_approval", "checkpointing"].includes(source.status)) {
       throw new SessionBusy()
     }
@@ -3171,15 +3198,15 @@ export class SessionOrchestrator {
     const effectiveTeamId = account ? account.user.teamId : source.teamId
     const effectiveIsAdmin = params.isAdmin ?? (account?.user.role === "admin")
     const targetBlueprintId = params.blueprintId ?? source.blueprintId
+    const resolved = await this.resolveNewSession({
+      userId: params.userId, teamId: effectiveTeamId, isAdmin: params.isAdmin,
+      harnessId: params.harnessId, modelId: params.modelId ?? source.modelId, blueprintId: targetBlueprintId,
+    })
     const blueprint = this.getBlueprint(targetBlueprintId, { teamId: effectiveTeamId ?? null, isAdmin: effectiveIsAdmin })
     if (params.preserveBotChat && source.isBotChat && source.botId) return this.switchBotChat(source, params, blueprint)
     const linked = this.newSession({
-      userId: params.userId,
-      teamId: effectiveTeamId,
+      ...resolved,
       title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
-      harnessId: params.harnessId,
-      blueprintId: targetBlueprintId,
-      modelId: params.modelId ?? source.modelId,
       folderId: source.folderId,
       linkedFromSessionId: source.id,
     })
@@ -3255,7 +3282,7 @@ export class SessionOrchestrator {
         throw taskError(404, "Bot not found")
       }
       if (!bot.enabled) throw taskError(409, "This bot is unavailable.")
-      await assertHarnessEnabled(store, harness.id)
+      await assertHarnessEnabled(store, harness.id, this.harnessSubject(current), this.config)
       return bot
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
