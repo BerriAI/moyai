@@ -15,6 +15,7 @@ import type { AppConfig } from "../config.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { injectTraceHeaders, withSpan } from "../telemetry.js"
 import { gatewayIdentityHeaders, isDirectProvider } from "./identity.js"
+import type { GatewayAppOptions } from "./app-options.js"
 
 export interface ModelEntry {
   id: string
@@ -181,11 +182,16 @@ function policyFor(model?: ModelCapabilities, effort?: ReasoningEffort | null): 
 export class LiteLLMGateway {
   botKnowledge?: import("./bot-knowledge.js").BotKnowledge
   readonly skills: SkillsHub
-  private readonly metadata = new Map<string, { until: number; result: Promise<Map<string, ModelCapabilities> | null> }>()
+  private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
 
-  constructor(private readonly config: AppConfig, readonly login?: DelegatedGatewayLogin, private readonly settings?: GatewaySettings) {
+  constructor(
+    private readonly config: AppConfig,
+    readonly login?: DelegatedGatewayLogin,
+    private readonly settings?: GatewaySettings,
+    private readonly options?: GatewayAppOptions,
+  ) {
     if (config.authMode === "litellm" && !login) throw new SignInRequired()
     this.skills = new SkillsHub(login)
   }
@@ -195,7 +201,7 @@ export class LiteLLMGateway {
   }
 
   private identityHeaders(harnessId?: string): Record<string, string> {
-    return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.config, harnessId)
+    return !this.login && isDirectProvider(this.baseUrl) ? {} : gatewayIdentityHeaders(this.options?.snapshot() ?? this.config, harnessId)
   }
 
   async endpoints() {
@@ -220,6 +226,7 @@ export class LiteLLMGateway {
   async runnerAccess(
     userId: string | null, runId: string, traceparent: string, interactive = false,
     loginRevision?: string, skills?: SkillRef[], mcp?: "task" | "owner-task" | "automation" | "inherited" | { connectorId: string },
+    policyModelId?: string,
   ) {
     const connection = await this.settings?.current()
     if (this.settings && !connection) {
@@ -230,6 +237,7 @@ export class LiteLLMGateway {
     if (!login) return { gatewayBaseUrl: this.baseUrl, gatewayApiKey: this.config.litellmApiKey }
     const relayBase = stripTrailingSlashes(this.config.internalUrl || login.publicUrl)
     if (userId === null) {
+      if (policyModelId) void this.modelMetadata(null, undefined, false).catch(() => {})
       return {
         gatewayBaseUrl: `${relayBase}/api/internal/gateway/v1`,
         gatewayApiKey: login.seal("run", { userId: "", revision: "", runId, traceparent, service: true, expires: Date.now() + RUN_CREDENTIAL_TTL_MS }),
@@ -248,6 +256,7 @@ export class LiteLLMGateway {
     const perUser = this.config.authMode === "accounts" && (user.subject
       ? connection?.method === "token-exchange"
       : connection?.method === "personal-key" && !!await this.settings?.personal(userId, connection))
+    if (policyModelId) void this.modelMetadata(userId, revision, false).catch(() => {})
     const runAccess = { ...access, runRevision }
     let gatewayMcpToken: string | undefined
     if (mcp === "task" || mcp === "owner-task" || mcp === "automation" || mcp === "inherited") {
@@ -286,11 +295,11 @@ export class LiteLLMGateway {
     return fetch(base + path, { ...init, headers, redirect: "error" })
   }
 
-  private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void) {
+  private async catalog(userId: string | undefined, path: string, revision?: string, onUpstreamRequest?: () => void, metadataTimeoutMs = 1000) {
     const metadata = path === "/model/info"
     const signal = metadata ? undefined : AbortSignal.timeout(4000)
     const headers = new Headers(injectTraceHeaders(this.identityHeaders()))
-    const beforeRequest = metadata ? () => AbortSignal.timeout(1000) : onUpstreamRequest && (() => {
+    const beforeRequest = metadata ? () => AbortSignal.timeout(metadataTimeoutMs) : onUpstreamRequest && (() => {
       signal?.throwIfAborted()
       onUpstreamRequest()
     })
@@ -305,7 +314,7 @@ export class LiteLLMGateway {
     return fetch(url, { headers, signal: requestSignal, ...(metadata && { redirect: "error" }) })
   }
 
-  private async modelMetadata(userId?: string | null, revision?: string) {
+  private async modelMetadata(userId?: string | null, revision?: string, waitForMetadata = true) {
     const service = userId === null
     if (this.login && !service && (!userId || !revision)) return new Map<string, ModelCapabilities>()
     const connection = await this.settings?.current().catch(() => null)
@@ -314,13 +323,29 @@ export class LiteLLMGateway {
     const fingerprint = credential ? createHash("sha256").update(credential).digest("hex") : undefined
     const key = JSON.stringify([connection?.url, connection?.revision, fingerprint, userId, revision])
     const now = Date.now()
+    const timeoutMs = waitForMetadata ? 1000 : 5_000
     const cached = this.metadata.get(key)
-    if (cached && cached.until > now) return cached.result
+    if (cached && cached.until > now) {
+      if (!cached.pending) return cached.result
+      if (!waitForMetadata) return new Map<string, ModelCapabilities>()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), timeoutMs)
+      })
+      return Promise.race([cached.result, timeout]).finally(() => clearTimeout(timer))
+    }
     if (cached) this.metadata.delete(key)
-    if (this.metadata.size >= 256) this.metadata.delete(this.metadata.keys().next().value!)
+    if (this.metadata.size >= 256) {
+      for (const [previousKey, entry] of this.metadata) {
+        if (entry.pending && entry.until > now) continue
+        this.metadata.delete(previousKey)
+        break
+      }
+    }
+    if (!waitForMetadata && this.metadata.size >= 256) return new Map<string, ModelCapabilities>()
     const request = service
-      ? this.serviceModelRequest("/model/info", { signal: AbortSignal.timeout(1000) })
-      : this.catalog(userId, "/model/info", revision)
+      ? this.serviceModelRequest("/model/info", { signal: AbortSignal.timeout(timeoutMs) })
+      : this.catalog(userId, "/model/info", revision, undefined, timeoutMs)
     const result = request.then(async response => {
       if (!response.ok) {
         await response.body?.cancel()
@@ -328,17 +353,26 @@ export class LiteLLMGateway {
       }
       return modelCapabilities(await response.json())
     }).catch(() => null)
-    const entry = { until: now + 5 * 60_000, result }
+    if (this.metadata.size >= 256) return result
+    const entry = { until: now + 5 * 60_000, pending: true, result }
     this.metadata.set(key, entry)
     void result.then(models => {
-      if (!models && this.metadata.get(key) === entry) this.metadata.delete(key)
-      if (models?.size === 0) entry.until = now + 30_000
+      if (this.metadata.get(key) !== entry) return
+      if (!models?.size) {
+        this.metadata.delete(key)
+        return
+      }
+      entry.pending = false
+      entry.until = Date.now() + 5 * 60_000
     })
-    return result
+    return waitForMetadata ? result : new Map<string, ModelCapabilities>()
   }
 
-  async modelPolicy(modelId: string, userId?: string | null, revision?: string, effort?: ReasoningEffort | null): Promise<ModelPolicy | undefined> {
-    return policyFor((await this.modelMetadata(userId, revision))?.get(modelId), effort)
+  async modelPolicy(
+    modelId: string, userId?: string | null, revision?: string, effort?: ReasoningEffort | null,
+    { waitForMetadata = true } = {},
+  ): Promise<ModelPolicy | undefined> {
+    return policyFor((await this.modelMetadata(userId, revision, waitForMetadata))?.get(modelId), effort)
   }
 
   /** An empty list means a known model has no levels. Undefined means no metadata. */
@@ -401,7 +435,12 @@ export class LiteLLMGateway {
     }
   }
 
-  async listModels(userId?: string, revision?: string, scope?: "sender", { includeAutoRouterLabels = true } = {}): Promise<ModelEntry[]> {
+  async listModels(
+    userId?: string,
+    revision?: string,
+    scope?: "sender",
+    { includeAutoRouterLabels = true, fallbackDefaultModel }: { includeAutoRouterLabels?: boolean; fallbackDefaultModel?: string } = {},
+  ): Promise<ModelEntry[]> {
     const connection = await this.settings?.current()
     if (this.settings && !connection) return []
     return withSpan(
@@ -421,7 +460,7 @@ export class LiteLLMGateway {
             if (!requestRevision.endsWith(":" + personal.revision)) throw new SignInRequired()
           }
           const key = JSON.stringify([account?.user.id ?? userId, account?.user.teamId, requestRevision,
-            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels])
+            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels, fallbackDefaultModel])
           const models = await this.cachedModelCatalog(key, async preventCaching => {
             const res = await this.catalog(userId, "/v1/models", requestRevision, () => { upstream = true })
             upstream = true
@@ -459,7 +498,7 @@ export class LiteLLMGateway {
                 if (!models.some((m) => m.id === extra.id)) models.unshift(extra)
               }
             }
-            if (!models.length) return this.fallbackModels()
+            if (!models.length) return this.fallbackModels(fallbackDefaultModel)
             const metadata = await this.modelMetadata()
             if (!metadata) preventCaching()
             return models.filter(({ id }) => metadata?.get(id)?.chat !== false)
@@ -484,7 +523,7 @@ export class LiteLLMGateway {
             console.warn("LiteLLM model discovery failed", { source, type, status })
             throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
           }
-          return this.fallbackModels()
+          return this.fallbackModels(fallbackDefaultModel)
         }
       },
       { kind: SpanKind.CLIENT },
@@ -783,15 +822,16 @@ export class LiteLLMGateway {
     return null
   }
 
-  private fallbackModels(): ModelEntry[] {
+  private fallbackModels(fallbackDefaultModel?: string): ModelEntry[] {
     const defaults: ModelEntry[] = [
       { id: "anthropic/claude-fable-5", provider: "anthropic" },
       { id: "claude-opus-4-6", provider: "anthropic" },
       { id: "gpt-6.2-sol", provider: "openai" },
       { id: "gpt-6.3-astra", provider: "openai" },
     ]
-    if (!defaults.some((m) => m.id === this.config.defaultModel)) {
-      defaults.splice(1, 0, { id: this.config.defaultModel, provider: "litellm" })
+    const defaultModel = fallbackDefaultModel || this.config.defaultModel
+    if (!defaults.some((m) => m.id === defaultModel)) {
+      defaults.splice(1, 0, { id: defaultModel, provider: "litellm" })
     }
     return defaults
   }

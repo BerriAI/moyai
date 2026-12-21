@@ -11,6 +11,29 @@ import { loadConfig } from "../config.js"
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 for (const backend of ["memory", "postgres"]) {
+  it(`serializes concurrent updates to an unset setting (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const replica = pool ? new PostgresStore(pool) : store
+    const key = `test-setting-${randomUUID()}`
+    t.after(async () => {
+      try {
+        await store.putSetting(key, null)
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const claim = (target: typeof store, owner: string) => target.withSettingLock(key, async tx => {
+      if (await tx.getSetting(key)) return false
+      await tx.putSetting(key, { owner })
+      return true
+    })
+    const claims = await Promise.all([claim(store, "first"), claim(replica, "second")])
+    assert.deepEqual(claims.filter(Boolean), [true])
+    assert.deepEqual((await store.getSetting(key))?.value, { owner: claims[0] ? "first" : "second" })
+  })
+
   it(`persists pending PR close checks and rejects stale results (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()

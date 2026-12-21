@@ -152,12 +152,19 @@ describe("control plane orchestration MCP", () => {
       const names = listed.json<{ result: { tools: { name: string }[] } }>().result.tools.map(tool => tool.name)
       assert.equal(names.includes("watch"), configured)
       assert.ok(names.includes("schedule_task"))
+      if (configured) {
+        const watch = listed.json<{ result: { tools: { name: string; description: string }[] } }>()
+          .result.tools.find(tool => tool.name === "watch")!
+        assert.match(watch.description, /registered Moyai collaborators/)
+        assert.match(watch.description, /Use schedule_task to check external review bots/)
+      }
 
       const initialized = await request("initialize", {
         protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" },
       })
       assert.equal(initialized.statusCode, 200)
       assert.equal(initialized.json<{ result: { instructions: string } }>().result.instructions.includes("watch for GitHub events"), configured)
+      assert.match(initialized.json<{ result: { instructions: string } }>().result.instructions, /survive sandbox restarts/)
     })
   }
 

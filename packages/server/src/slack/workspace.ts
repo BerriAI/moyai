@@ -808,6 +808,21 @@ export class SlackWorkspace extends AgentChatSurface {
     return slackClient(token)
   }
 
+  /** Marks a merged session PR with a check mark on the Slack thread the session runs in. */
+  async reactToMerge(sessionId: string) {
+    const session = await this.store.getSession(sessionId)
+    if (!session || session.status === "archived") return
+    const thread = await this.threadFor(session)
+    if (!thread?.threadTs) return
+    const bot = await this.botClient(thread.installation)
+    try {
+      await bot.reactions.add({ channel: thread.channel, timestamp: thread.threadTs, name: "white_check_mark" })
+    } catch (error) {
+      // Redeliveries (already_reacted) and installs predating reactions:write stay silent.
+      if (!(error instanceof WebAPIPlatformError)) throw error
+    }
+  }
+
   /** Rewrites one of the bot's own messages, e.g. flipping a Connect card to its connected state. */
   async updateMessage(installation: string, channel: string, ts: string, text: string) {
     await this.editReply(

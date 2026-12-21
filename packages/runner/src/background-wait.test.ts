@@ -287,6 +287,9 @@ it("waits for a wrapped background command to exit or log a pattern, bounded and
   await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }))
   const tools = (await client.listTools()).tools
   assert.deepEqual(tools.map(tool => tool.name), ["wait_for_task"])
+  assert.match(tools[0].description ?? "", /turn-local, not durable across turn end or sandbox restart/)
+  assert.match(tools[0].description ?? "", /Use schedule_task or a matching watch/)
+  assert.match(tools[0].description ?? "", /For external review bots, use schedule_task/)
   // MCP clients route tool approvals by these hints; Codex's default Auto mode
   // treats a tool with no read-only hint as needing approval, which stalls the
   // wait this tool exists to make unattended. The hint must stay truthful: the
@@ -424,6 +427,7 @@ it("keeps the Codex launch recipe alive until the status file is written, generi
   const codex = backgroundWaitInstructions("codex-acp")
   assert.equal(codex, CODEX_BACKGROUND_WAIT_INSTRUCTIONS)
   assert.match(codex, /wait_for_task/)
+  assert.match(codex, /turn-local, not durable across turn end or sandbox restart/)
   assert.match(codex, /sleep/i)
   assert.ok(codex.includes(CODEX_BACKGROUND_WAIT_EXAMPLE))
   // Jobs detached with a bare '&' or under setsid were observed not to

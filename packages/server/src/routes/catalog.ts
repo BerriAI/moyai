@@ -10,7 +10,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { Store } from "../db/store.js"
-import { resolveSessionDefaults } from "../session-defaults.js"
+import { readSessionDefaults, resolveSessionDefaults } from "../session-defaults.js"
 import { readHarnessPolicy } from "../harness-policy.js"
 
 export function registerCatalogRoutes(
@@ -43,9 +43,12 @@ export function registerCatalogRoutes(
     }
   })
 
-  app.get("/api/models", async (request) => ({
-    models: await gateway.listModels(getRequestUser(request, config)?.id),
-  }))
+  app.get("/api/models", async (request) => {
+    const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
+    return {
+      models: await gateway.listModels(getRequestUser(request, config)?.id, undefined, undefined, { fallbackDefaultModel }),
+    }
+  })
 
   // Lazy lookup for effort pickers: levels the named model accepts, empty when
   // it takes none (or the gateway does not say).
