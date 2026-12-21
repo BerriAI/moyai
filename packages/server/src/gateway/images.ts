@@ -120,7 +120,7 @@ async function imageModel(request: Request, chat: string, requested: string | un
   const ids = new Set<string>()
   for (const match of matches) {
     for (const { model_info } of match.deployments) if (model_info?.id) ids.add(model_info.id)
-    if (!match.deployments.length || match.deployments.some(d => !d.model_info?.id)) break
+    if (!match.deployments.length || (!edit && match.deployments.some(d => !d.model_info?.id))) break
   }
   const unused = new AbortController()
   const verified = verifyImageDeployments(request, infoPath, ids, AbortSignal.any([unused.signal, AbortSignal.timeout(4000)]))

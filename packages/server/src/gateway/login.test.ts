@@ -1063,6 +1063,7 @@ describe("delegated LiteLLM sign-in", () => {
     let slowLookup: AbortSignal | undefined
     let deniedDeployment = false
     let uncertainEditAlias = false
+    const fallbackEdit = "fallback-edit"
     const gptImage = "openai/gpt-image-2.6-flare"
     let listGptImage = false
     let editKey = "example/legacy"
@@ -1082,7 +1083,8 @@ describe("delegated LiteLLM sign-in", () => {
       if (listOnly && url === issuer + "/v1/model/info") return new Response(null, { status: 404 })
       if (url.startsWith(issuer + "/model/info?") || url.startsWith(issuer + "/v1/model/info?")) {
         const id = new URL(url).searchParams.get("litellm_model_id")
-        const model_name = id === "concrete-image" ? concreteImage : id === "openai-wildcard" ? "openai/*" : "bedrock/*"
+        const model_name = id === fallbackEdit ? fallbackEdit
+          : id === "concrete-image" ? concreteImage : id === "openai-wildcard" ? "openai/*" : "bedrock/*"
         assert.ok(id)
         deploymentLookups.push(id)
         if (deniedDeployment && id === "bedrock-wildcard") return new Response(null, { status: 503 })
@@ -1113,6 +1115,9 @@ describe("delegated LiteLLM sign-in", () => {
         ...(uncertainEditAlias ? [{
           model_name: "edit",
           model_info: { id: "gpt-edit", key: "openai/gpt-image-2", mode: "image_generation", supported_endpoints: ["/v1/images/edits"] },
+        }, {
+          model_name: fallbackEdit,
+          model_info: { id: fallbackEdit, mode: "image_generation", supported_endpoints: ["/v1/images/edits"] },
         }] : []),
         { model_name: "blocked", model_info: { mode: "image_generation", blocked: true } },
         { model_name: "hidden", model_info: { mode: "image_generation" } },
@@ -1127,6 +1132,7 @@ describe("delegated LiteLLM sign-in", () => {
           ...(wildcardCatalog ? catalogOnly.map(id => ({ id, mode: "image_generation" })) : []),
           ...(wildcardCatalog ? [{ id: concreteImage, mode: "image_generation" }, { id: slowImage }] : []),
           ...(direct ? [{ id: "art", mode: "image_generation" }, { id: "edit" }] : []),
+          ...(uncertainEditAlias ? [{ id: fallbackEdit }] : []),
           ...(listGptImage ? [
             { id: "other/gpt-image-2", mode: "image_generation" },
             { id: "openai/gpt-image-2-preview", mode: "image_generation" },
@@ -1395,9 +1401,13 @@ describe("delegated LiteLLM sign-in", () => {
     const unavailableEdit = await relay({ ...reference, image_model: "edit" })
     assert.equal(unavailableEdit.statusCode, 503, "do not submit an edit when its GPT Image requirements are uncertain")
     assert.equal(unavailableEdit.headers["x-moyai-image-error"], "catalog")
+    assert.equal((await relay(reference)).statusCode, 200, "an uncertain edit alias must not hide a verified fallback")
+    const fallbackForm = calls.at(-1)!.body
+    assert.ok(fallbackForm instanceof FormData)
+    assert.equal(fallbackForm.get("model"), fallbackEdit)
     await login.revokeGrant(cookie)
     assert.equal((await relay()).statusCode, 401)
-    assert.equal(calls.length, 18)
+    assert.equal(calls.length, 19)
     await store.deleteSession(session.id)
     assert.equal(await store.getImage(session.id, name), undefined)
   })
