@@ -269,6 +269,19 @@ createInterface({ input: process.stdin }).on("line", async line => {
       }
       return reply({ stopReason: "end_turn" })
     }
+    if (text.startsWith("approve-shell:")) {
+      approval = id
+      const command = text.slice("approve-shell:".length)
+      if (command) send({ method: "session/update", params: {
+        sessionId: params.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "shell",
+          title: "Running command", kind: "execute", status: "pending", rawInput: { command } },
+      } })
+      send({ id: "approve", method: "session/request_permission", params: {
+        sessionId: params.sessionId, toolCall: { toolCallId: "shell", kind: "execute", status: "pending", rawInput: null },
+        options: [{ optionId: "yes", name: "Approve", kind: "allow_once" }],
+      } })
+      return
+    }
     if (text.startsWith("approve:")) {
       approval = id
       send({ id: "approve", method: "session/request_permission", params: {
@@ -2413,6 +2426,25 @@ describe("ACP process reuse", () => {
     assert.notEqual(recent.at(-1)!.pid, pid)
     assert.equal(recent[2].nativeId, nativeSessionId)
     await waitForExit(pid)
+  })
+
+  it("previews a sparse Codex shell approval using the matching redacted tool call", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = request()
+    const secret = randomUUID()
+    for (const command of [`printf %s ${secret}`, ""]) {
+      const events: RunnerStreamEvent[] = []
+      await withRedactedSecrets([secret], () => bridge.runTurn({
+        ...req, harness: codex, runId: randomUUID(), prompt: "approve-shell:" + command,
+      }, root, new AbortController().signal, event => {
+        events.push(event)
+        if (event.type === "approval_request") assert.ok(bridge.resolveApproval(event.approvalId, true))
+      }))
+      const approval = events.find(event => event.type === "approval_request")
+      assert.equal(approval?.toolName, "Shell command requires approval")
+      assert.deepEqual(approval?.input.rawInput, command ? { command: "printf %s [REDACTED]" } : null)
+    }
   })
 
   it("redacts the current turn's rotated credential from approval spans on a reused adapter", async t => {
