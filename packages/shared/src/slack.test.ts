@@ -102,6 +102,26 @@ test("new apps get the same OAuth + Events API requirements and malformed sectio
   assert.throws(() => reviewSlackManifest({ ...app, oauth_config: { scopes: { bot: "chat:write" } } }), /oauth_config.scopes.bot/)
 })
 
+test("manifest review flags missing or mismatched Options Load URLs even when the Request URL is correct", () => {
+  const app = { display_information: { name: "Commit" } }
+  for (const optionsUrl of [undefined, "https://example.test/other", urls.interactiveUrl]) {
+    const input = {
+      ...app,
+      settings: { interactivity: {
+        is_enabled: true,
+        request_url: urls.interactiveUrl,
+        message_menu_options_url: optionsUrl,
+      } },
+    }
+    const { checks, updated } = reviewSlackManifest(input, urls)
+    assert.deepEqual(checks.filter(check => ["Interactivity URL", "Options Load URL"].includes(check.label)), [
+      { label: "Interactivity URL", ok: true },
+      { label: "Options Load URL", ok: optionsUrl === urls.interactiveUrl },
+    ])
+    assert.equal(updated.settings.interactivity.message_menu_options_url, urls.interactiveUrl)
+  }
+})
+
 test("Slack permalinks identify the thread only for replies with a known root", () => {
   assert.equal(slackMessageUrl("C1", "10.1"), "https://slack.com/archives/C1/p101")
   assert.equal(slackMessageUrl("C1", "10.1", "10.1"), slackMessageUrl("C1", "10.1"))

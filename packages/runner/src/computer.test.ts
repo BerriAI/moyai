@@ -88,6 +88,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   const [header, cookie, token, env, value] = secrets
   let failure: unknown
   let presses = 0
+  let clicks = 0
   let snapshots = 0
   let snapshotTimeouts = 0
   const page = {
@@ -103,8 +104,11 @@ it("traces browser actions and exports only safe failure reasons", async t => {
       return "- heading Demo"
     },
     keyboard: { press: async () => { presses++; throw failure } },
+    getByRef: () => ({ click: async () => { clicks++; throw failure } }),
   }
-  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+  const displayPage = t.mock.fn(async () => page)
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: displayPage }))
+  const agent = t.mock.method(Computer.prototype, "agent")
 
   await app.listen({ port: 0, host: "localhost" })
   const local = computer.begin(req, new AbortController().signal)!
@@ -128,10 +132,52 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   assert.deepEqual(snapshot.browser.status, { code: SpanStatusCode.OK })
   assert.deepEqual(snapshot.browser.events, [])
 
+  await t.test("preserves desktop control guidance in the tool result but not the span", async () => {
+    const recovery = "Control changed. Inspect the current screen before acting."
+    agent.mock.mockImplementationOnce(async () => {
+      throw Object.assign(new Error(recovery), { statusCode: 409 })
+    })
+    const rejected = await call("click", { ref: "e1" })
+    const message = "Desktop control unavailable."
+    assert.deepEqual(rejected.result, { content: [{ type: "text", text: recovery }], isError: true })
+    assert.equal(rejected.browser.attributes["moyai.tool.error.operation"], "desktop.acquire")
+    assert.deepEqual(rejected.browser.status, { code: SpanStatusCode.ERROR, message })
+    assert.deepEqual(rejected.browser.events.map(event => event.attributes), [{ "exception.message": message }])
+  })
+
   const missingRef = await call("click")
   const hint = "Use a ref from the current browser snapshot."
   assert.deepEqual(missingRef.result, { content: [{ type: "text", text: hint }], isError: true })
   assert.deepEqual(missingRef.browser.status, { code: SpanStatusCode.ERROR, message: hint })
+  await t.test("rejects missing element refs before acquiring the desktop", async () => {
+    for (const action of ["click", "fill", "select"]) {
+      const agentCalls = agent.mock.callCount()
+      const pageCalls = displayPage.mock.callCount()
+      const rejected = await call(action)
+      assert.equal(rejected.browser.attributes["moyai.tool.error.operation"], "input.validate")
+      assert.equal(agent.mock.callCount(), agentCalls)
+      assert.equal(displayPage.mock.callCount(), pageCalls)
+      assert.deepEqual(rejected.result, { content: [{ type: "text", text: hint }], isError: true })
+    }
+  })
+
+  for (const [action, url, message] of [
+    ["navigate", "ftp://example.com", "Use an http:// or https:// web address (or about:blank)."],
+    ["navigate", "not a url", "Invalid browser URL. Use a full http:// or https:// web address (or about:blank)."],
+    ["new_tab", `https://${value}@example.com`, "Ask the user to sign in."],
+  ]) {
+    await t.test(`rejects ${action} before acquiring the desktop: ${message}`, async () => {
+      const agentCalls = agent.mock.callCount()
+      const pageCalls = displayPage.mock.callCount()
+      const rejected = await call(action, { url })
+      assert.equal(rejected.browser.attributes["moyai.tool.error.operation"], "input.validate")
+      assert.equal(agent.mock.callCount(), agentCalls)
+      assert.equal(displayPage.mock.callCount(), pageCalls)
+      assert.deepEqual(rejected.result, { content: [{ type: "text", text: message }], isError: true })
+      assert.deepEqual(rejected.browser.status, { code: SpanStatusCode.ERROR, message })
+      assert.deepEqual(rejected.browser.events.map(event => event.attributes), [{ "exception.message": message }])
+    })
+  }
 
   failure = new errors.TimeoutError([
     "x-private: " + header, "Cookie: session=" + cookie, "Authorization: Bearer " + token, "PRIVATE_ENV=" + env, value,
@@ -149,6 +195,19 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   const traceData = JSON.stringify(exporter.getFinishedSpans().map(({ attributes, events, status }) => ({ attributes, events, status })))
   for (const secret of [...secrets, local.token]) assert.ok(!traceData.includes(secret))
   assert.doesNotMatch(traceData, /x-private|Cookie:|Authorization:|PRIVATE_ENV/)
+
+  await t.test("suggests a fresh snapshot after a locator click times out", async () => {
+    const ref = "e123"
+    failure = new errors.TimeoutError(`locator.click: timed out waiting for ${ref} at https://example.com/${value}`)
+    const clicked = await call("click", { ref })
+    const message = "Browser operation timed out waiting for the element. Take a fresh snapshot before retrying."
+    assert.equal(clicks, 1)
+    assert.equal(clicked.browser.attributes["moyai.tool.error.type"], "TimeoutError")
+    assert.equal(clicked.browser.attributes["moyai.tool.error.operation"], "locator.click")
+    assert.deepEqual(clicked.browser.status, { code: SpanStatusCode.ERROR, message })
+    assert.deepEqual(clicked.browser.events.map(event => event.attributes), [{ "exception.message": message }])
+    assert.deepEqual(clicked.result, { content: [{ type: "text", text: message }], isError: true })
+  })
 
   failure = undefined
   const unknown = await call("press")

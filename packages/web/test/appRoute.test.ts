@@ -75,6 +75,7 @@ test("OAuth returns choose settings and strip only consumed parameters", () => {
     ["/?slack_error=denied", true, "/settings/slack?slack_error=denied"],
     ["/?slack_error=denied", false, "/?slack_error=denied"],
     ["/sessions/bot.1/?bot_slack_error=cancelled#top", false, "/sessions/bot.1?bot_slack_error=cancelled#top"],
+    ["/sessions/bot.1/?bot_slack=connected", false, "/sessions/bot.1?bot_slack=connected"],
     ["/?local", true, "/?local="],
     ["/?signin=failed", false, "/?signin=failed"],
   ] as const) {
