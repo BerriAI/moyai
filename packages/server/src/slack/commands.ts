@@ -596,10 +596,11 @@ export class SlackSessionCommands {
     const profiles = await this.profiles.all(userId)
     return profileListReply(threadTs, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
   }
+  /** Confirmed levels; an empty list means the model takes none, undefined means the lookup failed. */
   private async modelEfforts(session: Session, sender: SenderProfile) {
+    if (!this.listEfforts) return undefined
     try {
-      const efforts = await this.listEfforts?.(session.modelId, sender.account.userId, sender.account.revision)
-      return efforts?.length ? efforts : undefined
+      return await this.listEfforts(session.modelId, sender.account.userId, sender.account.revision) ?? []
     } catch {
       return undefined
     }
@@ -613,7 +614,8 @@ export class SlackSessionCommands {
 
   private async effortPicker(threadTs: string, sender: SenderProfile, session: Session): Promise<string | WorkspaceReply> {
     const efforts = await this.modelEfforts(session, sender)
-    if (!efforts?.length) {
+    if (!efforts) return `${this.effortStatus(session)} I couldn’t check its effort levels just now — try again shortly.`
+    if (!efforts.length) {
       return `${this.effortStatus(session)} This model doesn’t declare effort levels, so there’s nothing to pick.`
     }
     return effortPickerReply(this.effortStatus(session), threadTs, session.reasoningEffort ?? null, efforts)
@@ -631,7 +633,8 @@ export class SlackSessionCommands {
     const efforts = await this.modelEfforts(session, sender)
     const offered = (efforts?.length ? efforts : ReasoningEffortSchema.options).map(level => `\`${level}\``).join(", ")
     if (!parsed.success) return `I don’t know the effort \`${raw}\`. Use ${offered}, or \`default\`.`
-    if (!efforts) return "I couldn’t confirm which effort levels this model supports. Try `!effort` to check."
+    if (!efforts) return "I couldn’t check this model’s effort levels just now. Try again shortly."
+    if (!efforts.length) return `\`${session.modelId}\` doesn’t take a reasoning effort setting.`
     if (!efforts.includes(parsed.data)) {
       return `\`${session.modelId}\` takes ${offered}. Pick one of those, or \`default\`.`
     }
