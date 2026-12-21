@@ -19,6 +19,10 @@ const imageClasses = new Set<string>([
 const slackFileClasses = new Set<string>(slackFileErrorClasses)
 const githubChecksClasses = new Set<string>(githubChecksErrorClasses)
 
+const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wait.watch_file_rejected", "wait.watch_cancelled"] as const
+export type WaitErrorClass = typeof waitErrorClasses[number]
+const waitClasses = new Set<string>(waitErrorClasses)
+
 const slackAvatarErrorClasses = [
   "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
   "slack.avatar_missing_scope", "slack.avatar_rate_limited", "slack.avatar_transfer_failed",
@@ -37,7 +41,7 @@ const computerErrorClasses = [
 export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
-type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass |
+type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
   typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
@@ -45,6 +49,8 @@ const browserClasses = new Set<string>([...browserNavigationErrorClasses, ...com
 const toolClasses = new Map([
   ["mcp__images__generate_image", imageClasses],
   ["images: generate_image", imageClasses],
+  ["mcp__wait__wait_for_task", waitClasses],
+  ["wait: wait_for_task", waitClasses],
   ["mcp__slack_files__send_file", slackFileClasses],
   ["slack_files: send_file", slackFileClasses],
   ["mcp__moyai__github_pr_checks", githubChecksClasses],

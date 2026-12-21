@@ -18,7 +18,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
-import { BACKGROUND_WAIT_INSTRUCTIONS } from "./background-wait.js"
+import { BACKGROUND_WAIT_INSTRUCTIONS, registerBackgroundWait } from "./background-wait.js"
 import { Computer } from "./computer/computer.js"
 import { Display } from "./computer/display.js"
 import { computerMcp } from "./computer/mcp.js"
@@ -4737,6 +4737,7 @@ const notify = (method, params) => send({ method, params })
 let threads = 0
 let turns = 0
 let imageMcp
+let waitMcp
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params } = JSON.parse(line)
   if (method === undefined) return
@@ -4756,6 +4757,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
         supportedReasoningEfforts: [], defaultReasoningEffort: "medium", isDefault: true, isRecommended: true }], nextCursor: null })
     case "thread/start": {
       imageMcp = params.config?.mcp_servers?.images
+      waitMcp = params.config?.mcp_servers?.wait
       const thread = { id: "thread-" + ++threads, parentThreadId: null, status: { type: "idle" },
         path: null, cwd: params.cwd, preset: null, metadata: null }
       reply({ thread })
@@ -4775,6 +4777,21 @@ createInterface({ input: process.stdin }).on("line", async line => {
         status: "completed", error: null, startedAt: null, completedAt: null, durationMs: null }
       reply({ turn: { ...turn, status: "inProgress" } })
       notify("turn/started", { threadId: params.threadId, turn: { ...turn, status: "inProgress" } })
+      if (waitMcp) {
+        const item = { id: "bad-wait", type: "mcpToolCall", server: "wait", tool: "wait_for_task",
+          arguments: {}, status: "inProgress", result: null, error: null }
+        const update = (method, item) => notify(method, { threadId: params.threadId, turnId: turn.id, item })
+        update("item/started", item)
+        const response = await fetch(waitMcp.url, {
+          method: "POST", headers: { ...waitMcp.http_headers, "content-type": "application/json",
+            accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: item.id, method: "tools/call",
+            params: { name: item.tool, arguments: item.arguments } }),
+        })
+        if (!response.ok) throw new Error("Wait MCP returned " + response.status)
+        const { result } = await response.json()
+        update("item/completed", { ...item, result, status: result.isError ? "failed" : "completed" })
+      }
       if (imageMcp) {
         const item = (id, prompt) => ({ id, type: "mcpToolCall", server: "images", tool: "generate_image",
           arguments: { prompt }, status: "inProgress", result: null, error: null })
@@ -4961,5 +4978,26 @@ describe("Codex workspace-write sandbox network access", () => {
     ])
     assert.doesNotMatch(JSON.stringify(spans.map(({ attributes, events, status }) => ({ attributes, events, status }))),
       /private gateway details|Delivery is unknown|No image request was sent/)
+  })
+
+  it("records invalid wait input through the Codex adapter", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    const runner = Fastify()
+    const wait = registerBackgroundWait(runner, join(root, "workspace"))
+    t.after(async () => { wait.end(); await runner.close(); await provider.shutdown(); trace.disable() })
+    await runner.listen({ host: "localhost", port: 0 })
+
+    const endpoint = wait.begin(new AbortController().signal)
+    assert.ok(endpoint)
+    await runCodexTurn({ ...codexRequest("wait-errors"), additionalServers: { wait: endpoint } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.equal(spans.length, 1)
+    const [span] = spans
+    assert.equal(span.attributes["moyai.tool.call_id"], "bad-wait")
+    assert.equal(span.attributes["moyai.tool.error.type"], "wait.invalid_watch_input", JSON.stringify(span.status))
+    assert.doesNotMatch(JSON.stringify({ attributes: span.attributes, events: span.events, status: span.status }), /Provide status_file/)
   })
 })
