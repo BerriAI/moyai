@@ -2354,6 +2354,48 @@ test("a reply to a Moyai DM answer reuses its session and replies in the Slack t
   ])
 })
 
+test("a DM thread opened during delivery waits for the receipt and expired receipts are removed", async t => {
+  const root = "1800.100"
+  const { send, link, signIn, starts, store, workspace, makeWorkspace } = await setup()
+  const replica = makeWorkspace()
+  t.after(async () => { await workspace.close(); await replica.close() })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await send(slackEvent("start", "im", "U2", { ts: "1700.100" }))
+  const session = (await store.getSession(starts[0].sessionId))!
+  const { installation } = (await workspace.current())!
+  const target = { channel: "D1", senderId: "U2" }
+  let acknowledge!: (receipt: { channel: string; ts: string }) => void
+  const receipt = new Promise<{ channel: string; ts: string }>(resolve => { acknowledge = resolve })
+  let posting!: () => void
+  const started = new Promise<void>(resolve => { posting = resolve })
+  const post = workspace.postToDM(installation, target, session.id, undefined, () => {
+    posting()
+    return receipt
+  })
+  await started
+  let checked!: () => void
+  const lookup = new Promise<void>(resolve => { checked = resolve })
+  const list = store.listGatewayGrants.bind(store)
+  t.mock.method(store, "listGatewayGrants", async (prefix: string, suffix?: string) => {
+    const rows = await list(prefix, suffix)
+    if (prefix.startsWith("slack:dm-post-pending:")) checked()
+    return rows
+  })
+  const resolve = () => replica.conversationScope(installation, { ...target, threadTs: root }, session.userId, session.teamId)
+  const scope = resolve()
+  await lookup
+  acknowledge({ channel: target.channel, ts: root })
+  await post
+  assert.equal(await scope, "D1")
+  const receiptExpires = Date.now() + 31 * 24 * 60 * 60_000
+  t.mock.method(Date, "now", () => receiptExpires)
+  assert.equal(await resolve(), `D1:${root}`)
+  assert.equal((await list("slack:dm-post:")).length, 1)
+  await replica.recover()
+  assert.equal((await list("slack:dm-post:")).length, 0)
+})
+
 test("a bare Slack mention opens a session and another tag resumes it", async () => {
   const { send, link, starts, signIn, workspace, store } = await setup()
   try {

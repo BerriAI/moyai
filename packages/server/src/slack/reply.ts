@@ -199,8 +199,10 @@ export async function replyInPlace(
       const sent = await deliverOnce(store, box, key, { target, text }, async () => {
         // Consume muted output so recovery cannot replay it after a later mention.
         if (asleep) return { channel: target.channel }
-        const ts = await post(target, text)
-        return { channel: target.channel, ts: ts || undefined }
+        return workspace.postToDM(installation, target, session.id, watch.managedBotId, async () => {
+          const ts = await post(target, text)
+          return { channel: target.channel, ts: ts || undefined }
+        })
       }, async () => {
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
       })
@@ -262,7 +264,7 @@ export async function shareWebMessages(
       }
       await renew()
       const sent = await deliverOnce(store, box, `slack:turn:${run.id}:web:${seq}`, { target, text },
-        () => postWebMessage(bot, target, text))
+        () => workspace.postToDM(installation, target, session.id, undefined, () => postWebMessage(bot, target, text)))
       if (sent.ts) {
         await workspace.rememberDMPost(installation, target, session.id, sent.ts)
         await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })

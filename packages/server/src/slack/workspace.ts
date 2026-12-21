@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
@@ -33,6 +34,10 @@ const agentThreadIntentMs = 15 * 60_000
 const statusRefreshMs = 60_000
 const statusLeaseMs = 2 * statusRefreshMs
 const statusUpdateMs = 1500
+const dmPostPrefix = "slack:dm-post:"
+const dmPostPendingPrefix = "slack:dm-post-pending:"
+const dmPostRetentionMs = 30 * 24 * 60 * 60_000
+const dmPostPendingMs = 15_000
 const progressText: Record<WorkspaceProgress, string> = {
   queued: "is getting ready…",
   starting: "is opening the workspace…",
@@ -334,6 +339,7 @@ export class SlackWorkspace {
   private readonly publicUrl: string
   private readonly providedApp?: SlackAppCredentials
   private readonly abort = new AbortController()
+  private nextDMPostCleanup = 0
   private timer?: NodeJS.Timeout
   private refreshing?: { installation: string; promise: Promise<string> }
 
@@ -994,11 +1000,43 @@ export class SlackWorkspace {
   async rememberDMPost(installation: string, target: SlackTarget, sessionId: string, ts?: string, managedBotId?: string) {
     if (!/^D[A-Z0-9]+$/.test(target.channel) || target.threadTs || !ts || !/^\d+\.\d+$/.test(ts)) return
     const key = this.dmPostKey(installation, target, ts, managedBotId)
-    await this.store.updateGatewayGrant(key, async raw => raw ?? this.box.seal(key, { sessionId }))
+    await this.store.updateGatewayGrant(key, async raw => raw ?? this.box.seal(key, { sessionId, expiresAt: Date.now() + dmPostRetentionMs }))
+  }
+
+  private dmPostScope(installation: string, target: SlackTarget, managedBotId?: string) {
+    return `${installation}:${target.senderId}:${managedBotId ?? "workspace"}:${target.channel}:`
   }
 
   private dmPostKey(installation: string, target: SlackTarget, ts: string, managedBotId?: string) {
-    return `slack:dm-post:${installation}:${target.senderId}:${managedBotId ?? "workspace"}:${target.channel}:${ts}`
+    return dmPostPrefix + this.dmPostScope(installation, target, managedBotId) + ts
+  }
+
+  async postToDM(installation: string, target: SlackTarget, sessionId: string, managedBotId: string | undefined, post: () => Promise<Receipt>) {
+    if (!/^D[A-Z0-9]+$/.test(target.channel) || target.threadTs) return post()
+    const key = dmPostPendingPrefix + this.dmPostScope(installation, target, managedBotId) + randomUUID()
+    await this.store.updateGatewayGrant(key, async () => this.box.seal(key, { expiresAt: Date.now() + dmPostPendingMs }))
+    try {
+      const receipt = await post()
+      await this.rememberDMPost(installation, target, sessionId, receipt.ts, managedBotId)
+      return receipt
+    } finally {
+      await this.store.updateGatewayGrant(key, async () => null)
+    }
+  }
+
+  private async cleanupDMPosts() {
+    const now = Date.now()
+    if (now < this.nextDMPostCleanup) return
+    this.nextDMPostCleanup = now + 60 * 60_000
+    for (const prefix of [dmPostPrefix, dmPostPendingPrefix]) {
+      for (const { key, encrypted } of await this.store.listGatewayGrants(prefix)) {
+        if (this.abort.signal.aborted) return
+        const data = this.box.open<{ expiresAt?: number }>(key, encrypted)
+        if ((data?.expiresAt ?? 0) <= now) {
+          await this.store.updateGatewayGrant(key, async raw => raw === encrypted ? null : raw)
+        }
+      }
+    }
   }
 
   async conversationScope(installation: string, target: SlackTarget, userId: string, teamId: string | null, managedBotId?: string) {
@@ -1008,9 +1046,24 @@ export class SlackWorkspace {
       const explicit = await this.messages.conversationSession(installation, senderId, userId, scope(threadTs))
       if (!explicit) {
         const key = this.dmPostKey(installation, target, threadTs, managedBotId)
-        const post = this.box.open<{ sessionId: string }>(key, await this.store.getGatewayGrant(key))
-        const existing = post && await this.messages.conversationSession(installation, senderId, userId, scope())
-        if (existing && existing.id === post?.sessionId && existing.teamId === teamId && existing.status !== "archived") return scope()
+        const existing = await this.messages.conversationSession(installation, senderId, userId, scope())
+        if (existing && existing.teamId === teamId && existing.status !== "archived") {
+          const readPost = async () => this.box.open<{ sessionId: string; expiresAt?: number }>(key, await this.store.getGatewayGrant(key))
+          let post = await readPost()
+          if (!post) {
+            const pending = dmPostPendingPrefix + this.dmPostScope(installation, target, managedBotId)
+            const deadline = Date.now() + dmPostPendingMs
+            while (Date.now() < deadline && !this.abort.signal.aborted) {
+              const records = await this.store.listGatewayGrants(pending)
+              if (!records.some(({ key, encrypted }) => (this.box.open<{ expiresAt: number }>(key, encrypted)?.expiresAt ?? 0) > Date.now())) break
+              await delay(100, undefined, { signal: this.abort.signal }).catch(() => {})
+              post = await readPost()
+              if (post) break
+            }
+            post ??= await readPost()
+          }
+          if (existing.id === post?.sessionId && (post.expiresAt ?? 0) > Date.now()) return scope()
+        }
       }
     }
     return scope(threadTs)
@@ -1039,8 +1092,11 @@ export class SlackWorkspace {
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
     if (target.channel.startsWith("D")) {
-      const ts = await this.deliver(token, target, text, link, blocks, author)
-      if (sessionId && ts) await this.rememberDMPost(installation, target, sessionId, ts, managedBotId)
+      if (sessionId) {
+        await this.postToDM(installation, target, sessionId, managedBotId, async () => ({
+          channel: target.channel, ts: await this.deliver(token, target, text, link, blocks, author) || undefined,
+        }))
+      } else await this.deliver(token, target, text, link, blocks, author)
     } else await this.deliverEphemeral(token, target, text, link, blocks, author)
   }
 
@@ -1497,6 +1553,7 @@ export class SlackWorkspace {
     await this.settleAgentThreads()
     await this.notices.recover(this.abort.signal)
     await this.interactions.recover()
+    await this.cleanupDMPosts()
   }
 
   start() {
