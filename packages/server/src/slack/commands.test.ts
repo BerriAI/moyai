@@ -43,6 +43,12 @@ test("thread mentions parse into session commands", () => {
   )
 })
 
+test("an explicit command can touch the bot mention", () => {
+  assert.deepEqual(parseSlackCommand("<@U1>!harness", bot), { action: "agent", harnessId: undefined, modelId: undefined })
+  assert.equal(parseSlackCommand("<@U3>!harness", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1>harness", bot), undefined)
+})
+
 test("!flag keeps the raw expectation text, minus one layer of quotes", () => {
   assert.deepEqual(
     parseSlackCommand("<@U1> !flag it should have opened a PR, not pushed to main", bot),

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { resolve, dirname, sep } from "node:path"
 import type { IncomingMessage } from "node:http"
@@ -14,6 +14,7 @@ import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
 import { readSessionDefaults } from "./session-defaults.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
+import { readTelemetryEnabled, startHeartbeat } from "./telemetry/index.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
@@ -72,6 +73,7 @@ import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
+import { dispatchIssue } from "./github-issues.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
@@ -113,7 +115,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     max: config.databasePoolMax,
   }) : undefined
   const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
-  if (store instanceof PostgresStore) store.attachments.bucket = createUploadBucket(config)
+  if (store instanceof PostgresStore) store.attachments.bucket = store.media.bucket = createUploadBucket(config)
   const gatewayOptions = new GatewayAppOptions(config, store)
   const hindsightSettings = new HindsightSettings(config, store)
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store, gatewayOptions) : undefined
@@ -145,6 +147,20 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     console.warn("Failed to load gateway options at startup; using defaults:", err instanceof Error ? err.message : String(err))
   })
   await gatewaySettings?.seed()
+  let stopHeartbeat: (() => void) | undefined
+  // Only deployments with the admin Settings page get telemetry, so every install that
+  // sends it also has the off switch.
+  const telemetryAvailable = Boolean(mainPool && !deps.store && accounts)
+  if (telemetryAvailable && mainPool) {
+    let version = "unknown"
+    try {
+      version = String(JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version)
+    } catch { /* telemetry must never block startup */ }
+    readTelemetryEnabled(store).then(enabled => {
+      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP and skills usage to LiteLLM. Turn it off in Settings > Telemetry.")
+    }, () => {})
+    stopHeartbeat = startHeartbeat(mainPool, { version, log: (message, error) => console.warn(message, error) })
+  }
   const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
   if (seeded === "unreachable") {
     console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: the issuer's OpenID Connect discovery could not be read.")
@@ -190,6 +206,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (slack) {
     tools = new SlackTools(store, config.sessionSecret, slack)
     orchestrator.notifyCredentialHandoff = (...args) => slack.notifyCredentialHandoff(...args)
+    // Cosmetic and best effort: never hold the GitHub webhook response on Slack.
+    orchestrator.onPullRequestMerged = async pr => {
+      void slack.reactToMerge(pr.sessionId).catch(() => console.warn("Could not react to a merged PR in Slack."))
+    }
   }
   const connectorFlow = gatewayLogin
     ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))
@@ -305,9 +325,10 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(status).send({ error: message })
   })
 
-  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
+  const profiles = new ProfileStore(store, new SecretBox(config.sessionSecret))
+  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store, profiles })
   registerSessionDefaultsRoutes(app, config, store)
-  if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
+  if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
   registerAppSettingsRoutes(app, config, gatewayOptions, hindsightSettings)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
@@ -323,7 +344,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
-  registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
+  registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
     gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)
   }
@@ -359,7 +380,8 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     app.addHook("onClose", async () => slack.close())
   }
   registerGitHubRoutes(app, config, github)
-  registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections,
+    (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId))
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()
@@ -424,6 +446,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     drainingHttp = true
     workerStartup.abort()
     clearInterval(abandonedTimer)
+    stopHeartbeat?.()
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
     await orchestrator.wakes.stop()

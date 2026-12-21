@@ -17,6 +17,21 @@ interface Handoff {
   answer: (confirmed: boolean) => void
 }
 
+const desktopConflicts = {
+  "computer.desktop_busy": "A person is using the computer. Wait for control to return.",
+  "computer.desktop_observation_required": "Control changed. Inspect the current screen before acting.",
+  "computer.handoff_pending": "A handoff is already in progress.",
+  "computer.desktop_closed": "The desktop is no longer available.",
+} as const
+
+export class DesktopConflict extends Error {
+  readonly statusCode = 409
+
+  constructor(readonly errorClass: keyof typeof desktopConflicts) {
+    super(desktopConflicts[errorClass])
+  }
+}
+
 function busy(message: string): never {
   throw Object.assign(new Error(message), { statusCode: 409 })
 }
@@ -60,7 +75,7 @@ export class Computer {
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     this.pending++
     const task = this.queue.then(async () => {
-      if (this.closed) busy("The desktop is no longer available.")
+      if (this.closed) throw new DesktopConflict("computer.desktop_closed")
       return fn()
     }).finally(() => { this.pending-- })
     this.queue = task.then(() => {}, () => {})
@@ -78,8 +93,9 @@ export class Computer {
   agent(observe: boolean, signal: AbortSignal, action: (display: Display, capture: Capture) => Promise<CallToolResult>) {
     return this.serial(async () => {
       signal.throwIfAborted()
-      if (this.owner || this.handoff) busy("A person is using the computer. Wait for control to return.")
-      if (!observe && this.observeFirst) busy("Control changed. Inspect the current screen before acting.")
+      if (this.handoff) throw new DesktopConflict("computer.handoff_pending")
+      if (this.owner) throw new DesktopConflict("computer.desktop_busy")
+      if (!observe && this.observeFirst) throw new DesktopConflict("computer.desktop_observation_required")
       const { display, capture } = await this.open()
       signal.throwIfAborted()
       const result = await action(display, capture)
@@ -92,7 +108,7 @@ export class Computer {
     // Never hold the queue while waiting for a human.
     const { result } = await this.serial(async () => {
       signal.throwIfAborted()
-      if (this.handoff) busy("A handoff is already in progress.")
+      if (this.handoff) throw new DesktopConflict("computer.handoff_pending")
       const { capture } = await this.open()
       await capture.pause()
       if (signal.aborted) {

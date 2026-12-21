@@ -5,6 +5,7 @@ import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initia
 import { slackTimeline } from "../src/components/slackTimeline"
 import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"
 import { computeFollowUpRuns } from "../src/sessionQueue"
+import { profileAfterDraftCreation, type AppliedProfile } from "../src/modelSelection"
 
 interface Detail { session: { id: string }; events: SessionEvent[]; runs: Run[]; approvals: never[] }
 interface Subscription {
@@ -497,6 +498,33 @@ test("opens from the creation response without a GET and subscribes after the fi
   h.flushFrames()
   assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2"])
   opened.close()
+})
+
+test("sending a draft moves its applied profile to the created session only if it still matches", async () => {
+  const profile = { harnessId: "codex", modelId: "test-model" }
+  const profiles = { fast: profile, "quick-review": profile }
+  const draftProfile: AppliedProfile = { accountId: "alex", sessionId: null, name: "quick-review" }
+  for (const modelId of [profile.modelId, "other-model"]) {
+    let applied: AppliedProfile | undefined = draftProfile
+    const session = { id: "created", ...profile, modelId }
+    await openCreatedSession(async () => ({ session, event: message(session.id, 1) }), () => null, detail => {
+      applied = profileAfterDraftCreation(applied, "alex", profiles, detail.session)
+    }, { current: 0 })
+    assert.deepEqual(applied, modelId === profile.modelId ? { ...draftProfile, sessionId: session.id } : undefined)
+  }
+})
+
+test("a failed first send keeps the draft’s applied profile", async () => {
+  const draftProfile: AppliedProfile = { accountId: "alex", sessionId: null, name: "quick-review" }
+  const profile = { harnessId: "codex", modelId: "test-model" }
+  let applied: AppliedProfile | undefined = draftProfile
+  await assert.rejects(openCreatedSession(
+    async (): Promise<{ session: typeof profile & { id: string } }> => { throw new Error("Creation failed") },
+    () => null,
+    detail => { applied = profileAfterDraftCreation(applied, "alex", { "quick-review": profile }, detail.session) },
+    { current: 0 },
+  ), /Creation failed/)
+  assert.equal(applied, draftProfile)
 })
 
 for (const selected of ["A", "B"]) {

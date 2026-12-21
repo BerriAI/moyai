@@ -57,7 +57,11 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const workspace = await mkdtemp(join(tmpdir(), "moyai-slack-files-"))
   const api = Fastify()
   const runner = Fastify()
-  const files = registerSlackFiles(runner, workspace)
+  const shared: [string, string, string | undefined][] = []
+  const files = registerSlackFiles(runner, workspace, undefined, async (path, requestKey, text) => {
+    shared.push([path, requestKey, text])
+    return { ok: true, kind: "image" }
+  })
   const bytes = Buffer.alloc(2 * 1024 * 1024, 19)
   const calls: unknown[] = []
   let status = 200
@@ -142,6 +146,9 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.equal(typeof (calls.at(-1) as { requestId: number }).requestId, "number")
   assert.deepEqual(calls.at(-1), { filename: path.split("/").at(-1), text: "Report", channel: "C1", threadTs: "1700.123",
     requestId: (calls.at(-1) as { requestId: number }).requestId })
+  // Slack delivery also shows the file in the web chat, under the same request so a retry shows it once.
+  assert.match(JSON.stringify(result), /shownInMoyai/)
+  assert.deepEqual(shared.at(-1), [path, "file:" + (calls.at(-1) as { requestId: number }).requestId, "Report"])
   assert.ok(JSON.stringify([result, download]).length < 1024)
   assert.doesNotMatch(JSON.stringify([result, download]), /example-turn|https?:/)
   const missingUpload = await call("send_file", { path: "missing-report.png" })

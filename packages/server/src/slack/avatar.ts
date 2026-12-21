@@ -1,9 +1,59 @@
 import { createHmac, timingSafeEqual } from "node:crypto"
 import { readFile } from "node:fs/promises"
-import { botAvatarPreset, type Bot } from "@moyai/shared"
+import { botAvatarPreset, slackCustomizeScope, type Bot } from "@moyai/shared"
+import { WebAPIPlatformError, type WebClient } from "@slack/web-api"
 import sharp from "sharp"
 
-export type SlackAuthorship = { username: string; icon_url: string }
+export type SlackAuthorship = { username: string; icon_url?: string }
+
+export function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
+  for (const value of values) {
+    const trimmed = value?.trim()
+    if (trimmed) return trimmed
+  }
+  return undefined
+}
+
+export function safeHttpsUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined
+  try {
+    const url = new URL(value)
+    return url.protocol === "https:" ? url.toString() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export async function withSlackAuthorship<T>(
+  author: SlackAuthorship | undefined,
+  send: (author?: SlackAuthorship) => Promise<T>,
+) {
+  try {
+    return await send(author)
+  } catch (error) {
+    if (!author || !(error instanceof WebAPIPlatformError)
+      || error.data.error !== "missing_scope" || !("needed" in error.data) || error.data.needed !== slackCustomizeScope) throw error
+    return send()
+  }
+}
+
+export async function slackUserAuthorship(bot: WebClient, slackUserId: string): Promise<SlackAuthorship | undefined> {
+  const response = await bot.users.info({ user: slackUserId }).catch(() => null)
+  const user = response?.ok ? response.user : undefined
+  if (!user) return undefined
+  const profile = user.profile
+  const username = firstNonEmpty(
+    profile?.display_name_normalized,
+    profile?.display_name,
+    profile?.real_name_normalized,
+    profile?.real_name,
+    user.real_name,
+    user.name,
+  )
+  if (!username) return undefined
+  const icon_url = safeHttpsUrl(profile?.image_192 ?? profile?.image_72 ?? profile?.image_512 ?? profile?.image_48)
+  return icon_url ? { username, icon_url } : { username }
+}
 
 const tints = {
   original: undefined, violet: "#b7a4eb", blue: "#91bdf0", teal: "#76c9b1",

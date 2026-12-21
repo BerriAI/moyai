@@ -76,19 +76,20 @@ export class Display {
     await this.spawn(name, args, false)
   }
 
-  async launchAgentApp(name: string, args: string[]) {
-    await this.spawn(name, args, agentIsolation)
+  async launchAgentApp(name: string, args: string[], stderr: "ignore" | "inherit" = "ignore") {
+    return this.spawn(name, args, agentIsolation, stderr)
   }
 
-  private async spawn(name: string, args: string[], isolated: boolean) {
+  private async spawn(name: string, args: string[], isolated: boolean, stderr: "ignore" | "inherit" = "ignore") {
     const command = isolated ? isolatedHarness(name, args) : { executable: name, args }
     const child = spawn(command.executable, command.args, {
       env: isolated ? { ...this.env, DBUS_SESSION_BUS_ADDRESS: "disabled:" } : this.env,
-      cwd: isolated ? "/" : this.dir, detached: true, stdio: "ignore",
+      cwd: isolated ? "/" : this.dir, detached: true, stdio: ["ignore", "ignore", stderr],
     })
     this.children.set(child, isolated)
     child.once("close", () => this.children.delete(child))
     await once(child, "spawn")
+    return child
   }
 
   async run(name: string, ...args: string[]) {

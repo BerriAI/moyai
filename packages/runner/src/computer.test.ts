@@ -14,7 +14,7 @@ import { errors } from "playwright-core"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, turnMcpServers } from "./acp-bridge.js"
 import { Computer } from "./computer/computer.js"
-import { Capture } from "./computer/capture.js"
+import { Capture, RecordingError } from "./computer/capture.js"
 import { Display } from "./computer/display.js"
 import { CaptureFiles } from "./computer/files.js"
 import { computerMcp } from "./computer/mcp.js"
@@ -141,7 +141,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
     })
     const rejected = await call("click", { ref: "e1" })
     const message = "Desktop control unavailable."
-    assert.deepEqual(rejected.result, { content: [{ type: "text", text: recovery }], isError: true })
+    assert.deepEqual(rejected.result, { content: [{ type: "text", text: "Moyai tool error: computer.desktop_acquire_failed\n" + recovery }], isError: true })
     assert.equal(rejected.browser.attributes["moyai.tool.error.operation"], "desktop.acquire")
     assert.deepEqual(rejected.browser.status, { code: SpanStatusCode.ERROR, message })
     assert.deepEqual(rejected.browser.events.map(event => event.attributes), [{ "exception.message": message }])
@@ -149,7 +149,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
 
   const missingRef = await call("click")
   const hint = "Use a ref from the current browser snapshot."
-  assert.deepEqual(missingRef.result, { content: [{ type: "text", text: hint }], isError: true })
+  assert.deepEqual(missingRef.result, { content: [{ type: "text", text: "Moyai tool error: computer.browser_action_failed\n" + hint }], isError: true })
   assert.deepEqual(missingRef.browser.status, { code: SpanStatusCode.ERROR, message: hint })
   await t.test("rejects missing element refs before acquiring the desktop", async () => {
     for (const action of ["click", "fill", "select"]) {
@@ -159,7 +159,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
       assert.equal(rejected.browser.attributes["moyai.tool.error.operation"], "input.validate")
       assert.equal(agent.mock.callCount(), agentCalls)
       assert.equal(displayPage.mock.callCount(), pageCalls)
-      assert.deepEqual(rejected.result, { content: [{ type: "text", text: hint }], isError: true })
+      assert.deepEqual(rejected.result, { content: [{ type: "text", text: "Moyai tool error: computer.browser_action_failed\n" + hint }], isError: true })
     }
   })
 
@@ -175,7 +175,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
       assert.equal(rejected.browser.attributes["moyai.tool.error.operation"], "input.validate")
       assert.equal(agent.mock.callCount(), agentCalls)
       assert.equal(displayPage.mock.callCount(), pageCalls)
-      assert.deepEqual(rejected.result, { content: [{ type: "text", text: message }], isError: true })
+      assert.deepEqual(rejected.result, { content: [{ type: "text", text: "Moyai tool error: computer.browser_action_failed\n" + message }], isError: true })
       assert.deepEqual(rejected.browser.status, { code: SpanStatusCode.ERROR, message })
       assert.deepEqual(rejected.browser.events.map(event => event.attributes), [{ "exception.message": message }])
     })
@@ -208,7 +208,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
     assert.equal(clicked.browser.attributes["moyai.tool.error.operation"], "locator.click")
     assert.deepEqual(clicked.browser.status, { code: SpanStatusCode.ERROR, message })
     assert.deepEqual(clicked.browser.events.map(event => event.attributes), [{ "exception.message": message }])
-    assert.deepEqual(clicked.result, { content: [{ type: "text", text: message }], isError: true })
+    assert.deepEqual(clicked.result, { content: [{ type: "text", text: "Moyai tool error: computer.browser_timeout\n" + message }], isError: true })
   })
 
   failure = undefined
@@ -244,6 +244,81 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   }
 })
 
+it("reports a cancelled handoff as a tool failure without suggesting a retry", async t => {
+  const computer = new Computer()
+  t.mock.method(computer, "request", async () => false)
+  const server = computerMcp(computer, new AbortController().signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+
+  const result = await client.callTool({ name: "request_handoff", arguments: {} })
+  assert.deepEqual(result, {
+    isError: true,
+    content: [{ type: "text", text: "Moyai tool error: computer.cancelled\nThe user cancelled. Do not assume success or repeat the action." }],
+  })
+})
+
+it("preserves safe recording guidance without exposing unexpected capture errors", async t => {
+  const computer = new Computer()
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {} }))
+  const server = computerMcp(computer, new AbortController().signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+
+  const capture = (action: string) => client.callTool({ name: "capture", arguments: { action } })
+  const failure = (text: string) => ({
+    isError: true, content: [{ type: "text", text: "Moyai tool error: computer.capture_failed\n" + text }],
+  })
+  assert.deepEqual(await capture("stop_recording"), failure("No recording in progress"))
+  const dir = await mkdtemp(join(tmpdir(), "moyai-recording-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const part = await new CaptureFiles(dir).prepare("recording")
+  const partial = "Recording stopped during startup. Saved a partial clip in Computer."
+  let error: Error = new RecordingError("Already recording")
+  t.mock.method(Capture.prototype, "start", async () => { throw error })
+  assert.deepEqual(await capture("start_recording"), failure("Already recording"))
+  error = new RecordingError(partial, part)
+  assert.deepEqual(await capture("start_recording"), failure(partial + " Saved in the sandbox at " + part.path))
+  error = new Error(partial + " Saved in the sandbox at " + randomUUID())
+  assert.deepEqual(await capture("start_recording"), failure("Could not capture the desktop."))
+})
+
+it("distinguishes pending handoff, inspect-first, and closed desktop failures", { timeout: 5000 }, async t => {
+  const computer = new Computer()
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {} }))
+  const signal = new AbortController().signal
+  const server = computerMcp(computer, signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+
+  const handoff = computer.request("Finish the private step", false, signal)
+  const desktop = () => client.callTool({ name: "desktop", arguments: { action: "open_editor" } })
+  const pending = await desktop()
+  const request = (await computer.state()).request
+  assert.ok(request)
+  await computer.action({ action: "confirm", requestId: request.id, clientId: "viewer" })
+  assert.equal(await handoff, true)
+  const inspect = await desktop()
+  await computer.close()
+  const closed = await desktop()
+  for (const [result, reason] of [
+    [pending, "computer.handoff_pending\nA handoff is already in progress."],
+    [inspect, "computer.desktop_observation_required\nControl changed. Inspect the current screen before acting."],
+    [closed, "computer.desktop_closed\nThe desktop is no longer available."],
+  ] as const) {
+    assert.deepEqual(result, { isError: true, content: [{ type: "text", text: "Moyai tool error: " + reason }] })
+  }
+})
+
 it("bounds a stalled browser call without running a late fill or releasing desktop control early", async t => {
   const computer = new Computer()
   const server = computerMcp(computer, new AbortController().signal)
@@ -276,7 +351,7 @@ it("bounds a stalled browser call without running a late fill or releasing deskt
   try {
     t.mock.timers.tick(25_000)
     const result = await Promise.race([fill, new Promise<void>(resolve => setImmediate(resolve))])
-    assert.deepEqual(result, { content: [{ type: "text", text: "Browser operation timed out." }], isError: true })
+    assert.deepEqual(result, { content: [{ type: "text", text: "Moyai tool error: computer.browser_timeout\nBrowser operation timed out." }], isError: true })
     assert.equal(computer.busy, true)
   } finally {
     release("text")
@@ -316,7 +391,7 @@ it("bounds switch_tab when Playwright bringToFront stalls", async t => {
   try {
     t.mock.timers.tick(25_000)
     const result = await Promise.race([switched, new Promise<void>(resolve => setImmediate(resolve))])
-    assert.deepEqual(result, { content: [{ type: "text", text: "Browser operation timed out." }], isError: true })
+    assert.deepEqual(result, { content: [{ type: "text", text: "Moyai tool error: computer.browser_timeout\nBrowser operation timed out." }], isError: true })
     assert.equal(computer.busy, true)
   } finally {
     release()
