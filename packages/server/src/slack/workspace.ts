@@ -33,6 +33,7 @@ const agentThreadIntentMs = 15 * 60_000
 const statusRefreshMs = 60_000
 const statusLeaseMs = 2 * statusRefreshMs
 const statusUpdateMs = 1500
+const dmSessionMetadata = "moyai_session"
 const progressText: Record<WorkspaceProgress, string> = {
   queued: "is getting ready…",
   starting: "is opening the workspace…",
@@ -197,6 +198,7 @@ export function formatSlackReply(text: string, link?: string) {
 
 export async function deliverSlackReply(
   botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[], author?: SlackAuthorship,
+  sessionId?: string,
 ): Promise<string | void> {
   // Without blocks, a reply whose text Slack would render as empty becomes a
   // bare session-link message. Skip delivery entirely.
@@ -208,6 +210,9 @@ export async function deliverSlackReply(
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: withSessionLink(body, link),
     ...(blocks && { blocks }),
+    ...(sessionId && target.channel.startsWith("D") && !target.threadTs && {
+      metadata: { event_type: dmSessionMetadata, event_payload: { session_id: sessionId } },
+    }),
     ...identity,
     unfurl_links: false, unfurl_media: false,
   }))
@@ -989,10 +994,26 @@ export class SlackWorkspace {
     return { token: identity.token, author: identity.author }
   }
 
-
   async prepareReply(installation: string, sessionId: string, managedBotId?: string) {
     const { token, author } = await this.replyIdentity(installation, managedBotId)
-    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId), undefined, author)
+    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId), undefined, author, sessionId)
+  }
+
+  private async dmParentSession(settings: SlackSettings, request: SlackRequest, threadTs: string) {
+    const app = request.managedBotId ? await this.managed.get(settings.installation, request.managedBotId) : settings
+    if (!app?.botUserId || (request.dmParentUserId && request.dmParentUserId !== app.botUserId)) return
+    try {
+      const { token } = await this.replyIdentity(settings.installation, request.managedBotId)
+      const { messages } = await slackClient(token, 2000).conversations.history({
+        channel: request.channel, latest: threadTs, inclusive: true, limit: 1, include_all_metadata: true,
+      })
+      const parent = messages?.[0]
+      if (parent?.ts !== threadTs || parent.user !== app.botUserId || parent.metadata?.event_type !== dmSessionMetadata) return
+      const payload: unknown = parent.metadata.event_payload
+      if (isRecord(payload) && typeof payload.session_id === "string") return payload.session_id
+    } catch {
+      return undefined
+    }
   }
 
   async notifyCredentialHandoff(session: Session, original: Run, message: string) {
@@ -1012,7 +1033,7 @@ export class SlackWorkspace {
     if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
-    if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks, author)
+    if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks, author, sessionId)
     else await this.deliverEphemeral(token, target, text, link, blocks, author)
   }
 
@@ -1156,7 +1177,7 @@ export class SlackWorkspace {
     const command = direct || managedBotId ? undefined : parseSlackCommand(rawText, botUserId)
     const request: SlackRequest = {
       installation: settings.installation, managedBotId, channel, ts, threadTs, userId, isMention, direct, isChannelReply, telemetry,
-      ...(direct && threadTs && threadTs !== ts && event.parent_user_id === botUserId && { dmBotParent: true }),
+      ...(direct && typeof event.parent_user_id === "string" && { dmParentUserId: event.parent_user_id }),
       // Top-level feedback has no session to flag. Keep routing it to the sender's agent.
       command: command?.action === "feedback" && threadTs === ts ? undefined : command,
       message: {
@@ -1341,10 +1362,15 @@ export class SlackWorkspace {
     const target: SlackTarget = { channel, threadTs, senderId: userId }
     const conversationId = request.managedBotId
       ? managedConversation(request.managedBotId, channel, threadTs) : slackConversationId(channel, threadTs)
-    const resolveConversation: WorkspaceContext["resolveConversation"] = direct && threadTs && request.dmBotParent
+    const resolveConversation: WorkspaceContext["resolveConversation"] = direct && threadTs && threadTs !== ts
       ? async ({ account, senderId }) => {
+        if (await this.messages.conversationSession(settings.installation, senderId, account.userId, conversationId)) return conversationId
         const root = request.managedBotId ? managedConversation(request.managedBotId, channel) : channel
-        await this.messages.aliasConversation(settings.installation, senderId, account, root, conversationId)
+        const existing = await this.messages.conversationSession(settings.installation, senderId, account.userId, root)
+        if (existing && existing.teamId === account.teamId && existing.status !== "archived" &&
+          await this.dmParentSession(settings, request, threadTs) === existing.id) {
+          await this.messages.aliasConversation(settings.installation, senderId, account, root, conversationId, existing.id)
+        }
         return conversationId
       }
       : undefined

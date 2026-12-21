@@ -479,13 +479,13 @@ export class WorkspaceMessages {
   }
 
   async aliasConversation(installation: string, senderId: string, account: Pick<LinkedAccount, "userId" | "teamId">,
-    source: string, alias: string) {
+    source: string, alias: string, expectedSessionId: string) {
     const key = `${this.channel.id}:conversation:${installation}:${senderId}:${account.userId}:${alias}`
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       if (raw) return raw
       const sourceKey = `${this.channel.id}:conversation:${installation}:${senderId}:${account.userId}:${source}`
       const binding = this.box.open<{ id: string }>(sourceKey, await tx.getGatewayGrant(sourceKey))
-      const session = binding && await tx.getSession(binding.id)
+      const session = binding?.id === expectedSessionId && await tx.getSession(binding.id)
       if (!session || session.userId !== account.userId || session.teamId !== account.teamId || session.status === "archived") return raw
       return this.box.seal(key, { id: session.id })
     })
