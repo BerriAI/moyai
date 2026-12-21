@@ -69,6 +69,7 @@ RUN --mount=type=cache,target=/root/.npm \
       @agentclientprotocol/codex-acp@2.16.1 \
       @anthropic-ai/claude-code@2.1.348 \
       @openai/codex@0.178.0 \
+      opencode-ai@1.19.6 \
       open-computer-use@1.1.7 && \
     adapter="$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
     patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
