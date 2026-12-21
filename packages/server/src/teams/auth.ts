@@ -38,6 +38,7 @@ function decodeSegment(segment: string): Record<string, unknown> | undefined {
 export class TeamsTokenVerifier {
   private keys = new Map<string, SigningKey>()
   private loadedAt = 0
+  private attemptedAt = 0
   private loading?: Promise<void>
 
   constructor(
@@ -80,8 +81,11 @@ export class TeamsTokenVerifier {
   }
 
   private async key(kid: string) {
-    const stale = this.now() - this.loadedAt > keyRefreshMs
-    const unknownRetry = !this.keys.has(kid) && this.now() - this.loadedAt > unknownKeyRetryMs
+    // A failed refresh keeps the cached keys and waits before trying again, so an
+    // outage at Microsoft doesn't put a metadata fetch in front of every webhook.
+    const sinceAttempt = this.now() - this.attemptedAt
+    const stale = this.now() - this.loadedAt > keyRefreshMs && sinceAttempt > unknownKeyRetryMs
+    const unknownRetry = !this.keys.has(kid) && sinceAttempt > unknownKeyRetryMs
     if (stale || unknownRetry) {
       this.loading ??= this.load().finally(() => { this.loading = undefined })
       await this.loading.catch(() => {})
@@ -90,6 +94,7 @@ export class TeamsTokenVerifier {
   }
 
   private async load() {
+    this.attemptedAt = this.now()
     const fetcher = this.options.fetch ?? fetch
     const openId = await fetcher(this.options.openIdUrl ?? botFrameworkOpenId, { signal: AbortSignal.timeout(10_000) })
     if (!openId.ok) throw new Error(`Bot Framework OpenID metadata returned ${openId.status}.`)

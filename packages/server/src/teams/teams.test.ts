@@ -110,6 +110,34 @@ test("Teams tokens: accepts Microsoft-signed tokens for this bot and rejects the
   assert.equal(await verifier.verify(bf.token({}, undefined, "unknown-kid"), ok), false)
 })
 
+test("Teams tokens: a failed key refresh keeps the cached keys and backs off", async () => {
+  const bf = botFramework()
+  let clock = Date.now()
+  let metadataDown = false
+  let metadataFetches = 0
+  const fetcher: typeof fetch = async (input, init) => {
+    if (String(input).endsWith("openidconfiguration")) {
+      metadataFetches++
+      if (metadataDown) return new Response("", { status: 503 })
+    }
+    return bf.fetcher(input, init)
+  }
+  // The token's own expiry uses real time; only the verifier's clock moves.
+  const verifier = new TeamsTokenVerifier(appId, { fetch: fetcher, now: () => clock })
+  const ok = { serviceUrl, channelId: "msteams" }
+  assert.equal(await verifier.verify(bf.token(), ok), true)
+  assert.equal(metadataFetches, 1)
+  metadataDown = true
+  clock += 25 * 60 * 60_000
+  const token = bf.token({ exp: Math.floor(clock / 1000) + 600, nbf: Math.floor(clock / 1000) - 10 })
+  assert.equal(await verifier.verify(token, ok), true, "stale cached key still verifies")
+  assert.equal(await verifier.verify(token, ok), true)
+  assert.equal(metadataFetches, 2, "no second fetch inside the back-off window")
+  clock += 6 * 60_000
+  assert.equal(await verifier.verify(bf.token({ exp: Math.floor(clock / 1000) + 600, nbf: Math.floor(clock / 1000) - 10 }), ok), true)
+  assert.equal(metadataFetches, 3)
+})
+
 test("Teams tokens: the outbound app token is cached", async () => {
   const bf = botFramework()
   const client = new TeamsTokenClient({ appId, appPassword: "secret", tenantId: tenant }, { fetch: bf.fetcher })
