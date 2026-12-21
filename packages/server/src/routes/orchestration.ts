@@ -514,8 +514,11 @@ export function registerOrchestration(
       // A task or child keeps the title it was created with: create_session retries match on it,
       // and a bot chat takes the bot's name back each time it reopens.
       if (current.parentSessionId || current.taskKey || current.isBotChat) return textResult({ updated: false, title: current.title, reason: "This session's title is set by whoever started it." })
-      await store.updateSession(caller.id, { title })
-      return textResult({ updated: true, title })
+      // Store it already cleaned so the sidebar shows exactly this text.
+      const clean = readableTitle(title, 80)
+      if (!clean) return textResult({ error: "Title has no readable text." }, true)
+      await store.updateSession(caller.id, { title: clean })
+      return textResult({ updated: true, title: clean })
     })
 
     registerTool("get_session", {

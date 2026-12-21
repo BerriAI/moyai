@@ -1009,7 +1009,7 @@ export class WorkspaceMessages {
         // Opening with only a model named is the person's own pick; saved first so a retry completes both.
         if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         session = await this.sessions.createSession({
-          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${readableTitle(prompt, 48)}`,
+          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${readableTitle(prompt, 48) || "New session"}`,
           ...defaults,
           ...personal,
           ...selection,

@@ -1993,6 +1993,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const explicitTitle = `${"b".repeat(80)}\u{1F600}`
     const explicit = await create({ title: explicitTitle, prompt: splitPrompt })
     assert.equal(explicit.session.title, explicitTitle)
+    assert.equal((await server.store.getSession(explicit.session.id))?.titleEdited, true)
+    assert.equal((await server.store.getSession(split.session.id))?.titleEdited ?? false, false)
     assert.equal(explicit.run?.prompt, splitPrompt)
     const list = await server.app.inject({ method: "GET", url: "/api/sessions" })
     const row = list.json().sessions.find((item: { id: string }) => item.id === explicit.session.id)

@@ -82,6 +82,8 @@ import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession extends HarnessSubject {
   title?: string
+  /** The title was chosen by the person, not derived from a prompt. */
+  titleEdited?: boolean
   harnessId?: string
   blueprintId?: string
   modelId?: string
@@ -942,6 +944,7 @@ export class SessionOrchestrator {
     return {
       id: `sess-${randomUUID()}`,
       title: params.title?.trim() || "New session",
+      ...(params.titleEdited && params.title?.trim() && { titleEdited: true }),
       userId: params.userId,
       teamId: params.teamId ?? null,
       isBotChat: params.isBotChat ?? false,

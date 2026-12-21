@@ -411,9 +411,12 @@ describe("control plane orchestration MCP", () => {
     t.after(close)
     const call = toolCaller(app, config, store)
     const session = await orchestrator.createSession({ userId: "alex", title: "https://linear.app/x/issue/LIT-1" })
+    const chosen = await orchestrator.createSession({ userId: "alex", title: "Picked by me", titleEdited: true })
+    await activeRun(store, chosen.id, "run-title-chosen")
+    assert.equal(parseJson((await call("run-title-chosen", undefined, "set_session_title", { title: "Other" })).result).updated, false)
     await activeRun(store, session.id, "run-title")
 
-    const named = parseJson((await call("run-title", undefined, "set_session_title", { title: " Fix SSO login " })).result)
+    const named = parseJson((await call("run-title", undefined, "set_session_title", { title: " Fix `SSO` login " })).result)
     assert.deepEqual(named, { updated: true, title: "Fix SSO login" })
     assert.equal((await store.getSession(session.id))!.title, "Fix SSO login")
     assert.equal((await call("run-title", undefined, "set_session_title", { title: "bad\ntitle" })).result?.isError, true)

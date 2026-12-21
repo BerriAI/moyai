@@ -311,6 +311,7 @@ export function registerSessionRoutes(
       teamId: user.teamId,
       isAdmin: user.role === "admin",
       title: input.title ?? (input.prompt === undefined ? undefined : readableTitle(input.prompt)),
+      titleEdited: input.title !== undefined,
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,
