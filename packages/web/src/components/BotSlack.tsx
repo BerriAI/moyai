@@ -80,6 +80,8 @@ export function BotSlack({ bot, sessionId }: { bot: Bot; sessionId: string }) {
   async function save(next: BotSlackAccess) {
     const access = await api.saveBotSlackAccess(bot.id, next)
     queryClient.setQueryData<BotSlackStatus>(queryKey, current => current && { ...current, access })
+    // A status read that started before the save would put the old access back, so it is replaced.
+    if (queryClient.isFetching({ queryKey })) void refresh()
   }
   // While an app update runs, the check repeats every second, so one failed check is not worth showing.
   const failure = error || (query.error && !status?.migrating ? errorMessage(query.error) : "")

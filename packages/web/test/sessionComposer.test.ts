@@ -684,29 +684,39 @@ test("bot schedules show each write at once, keep an older or abandoned list res
   assert.equal(row(), "")
 })
 
-test("the bot Slack tab asks for its own full status on each visit and only checks on a running app update until it finishes", async t => {
+test("the bot Slack tab asks for its own full status on each visit, keeps a saved choice over an older status and only checks on a running app update until it finishes", async t => {
   const { bot, chat } = botChat()
   const fetches: string[] = []
+  let access = { revision: null, audience: "shared", members: [], allowedChannels: [] }
+  let deliverOld!: (response: Response) => void
+  const status = (saved = access) => Response.json({ available: true, linked: true, authorized: true, name: "Scout", migrating: fetches.length < 7, access: saved })
   t.mock.timers.enable({ apis: ["setInterval"] })
-  t.mock.method(globalThis, "fetch", async (path: string) => {
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
     if (path === "/api/bots") return Response.json({ bots: [bot] })
     if (!path.includes("/slack")) return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
-    if (fetches.push(path) === 2) return new Promise<Response>(() => {})
-    if (fetches.length === 5) return Response.json({ error: "Check failed" }, { status: 500 })
-    return Response.json({ available: true, linked: true, authorized: true, name: "Scout", migrating: fetches.length < 6 })
+    if (init?.method) return Response.json(access = JSON.parse(String(init.body)))
+    if (fetches.push(path) === 2 || fetches.length === 3) return new Promise<Response>(resolve => { deliverOld ??= resolve })
+    if (fetches.length === 6) return Response.json({ error: "Check failed" }, { status: 500 })
+    return status()
   })
   const { render } = await sessionView(t, "/sessions/alex?bot_slack=connected")
   await render(false, chat(bot.ownerId))
-  for (const _visit of [2, 3]) {
-    await clickButton(document.body, "General")
-    await clickButton(document.body, "Slack")
-  }
-  for (const _check of [4, 5]) await act(async () => t.mock.timers.tick(1000))
+  const revisit = async () => { await clickButton(document.body, "General"); await clickButton(document.body, "Slack") }
+  const choice = () => document.querySelector<HTMLButtonElement>('[aria-label^="Who can message, "]')!
+  await revisit()
+  await act(async () => choice().click())
+  await clickButton(document.body, "Only me")
+  await act(async () => deliverOld(status({ ...access, audience: "shared" })))
+  assert.match(choice().getAttribute("aria-label")!, /Only me/)
+  await revisit()
+  for (const _check of [5, 6]) await act(async () => t.mock.timers.tick(1000))
   assert.match(document.body.textContent!, /Updating…/)
   assert.doesNotMatch(document.body.textContent!, /Check failed/)
-  for (const _check of [6, "none"]) await act(async () => t.mock.timers.tick(1000))
+  for (const _check of [7, "none"]) await act(async () => t.mock.timers.tick(1000))
   assert.doesNotMatch(document.body.textContent!, /Updating…/)
-  assert.deepEqual(fetches.map(path => path.endsWith("?checkOnly=true")), [false, false, false, true, true, true])
+  await act(async () => choice().click())
+  await clickButton(document.body, "People with access")
+  assert.deepEqual(fetches.map(path => path.endsWith("?checkOnly=true")), [false, false, false, false, true, true, true])
 })
 
 test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {
