@@ -146,9 +146,12 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
   ) {}
 
   async fetchSpend(params: GatewaySpendParams & { refresh?: boolean }): Promise<GatewaySpendResult> {
+    const gateway = await this.gatewayIdentity()
+    // Without a known gateway there is nothing safe to cache against; read through.
+    if (gateway === null) return this.loadSpend(params)
     const sessionIds = [...new Set(params.sessionIds ?? [])].sort()
     const cacheKey = JSON.stringify([
-      await this.gatewayIdentity(),
+      gateway,
       params.startDate,
       params.endDate,
       params.userId ?? "",
@@ -183,12 +186,12 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
   }
 
   /** Changes whenever the configured gateway or its saved credential changes, so cached spend is never reused across gateways. */
-  private async gatewayIdentity(): Promise<string> {
+  private async gatewayIdentity(): Promise<string | null> {
     if (this.settings) {
       const connection = await this.settings.current().catch(() => null)
-      return connection ? `${connection.url}#${connection.revision ?? ""}` : ""
+      return connection ? `${connection.url}#${connection.revision ?? ""}` : null
     }
-    return this.config.litellmApiBase.trim()
+    return this.config.litellmApiBase.trim() || null
   }
 
   private async loadSpend(params: GatewaySpendParams): Promise<GatewaySpendResult> {
