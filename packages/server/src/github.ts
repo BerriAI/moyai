@@ -12,6 +12,17 @@ import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
+export class GitHubApiError extends GitHubAccessError {
+  constructor(message: string, statusCode: number, readonly failureStatus = statusCode) {
+    super(message, statusCode)
+  }
+}
+
+export function githubHttpFailureStatus(response: Response, detail: string) {
+  return response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" ||
+    response.headers.has("retry-after") || /\brate limit\b/i.test(detail)) ? 429 : response.status
+}
+
 class GitHubPageHttpError extends GitHubAccessError {
   constructor(message: string, readonly httpStatus: number) { super(message) }
 }
@@ -472,13 +483,18 @@ export class GitHubAccess {
       method: "POST",
       body: JSON.stringify({ query, variables }),
     })
-    const payload = await this.readJson(response) as { data?: T; errors?: Array<{ message?: string }> }
+    const payload = await this.readJson(response) as { data?: T; message?: string; errors?: Array<{ message?: string; type?: string }> }
     if (!response.ok) {
       const msg = payload?.errors?.map(e => e.message).filter(Boolean).join("; ") || `GitHub GraphQL error (${response.status})`
-      throw new GitHubAccessError(msg, response.status >= 400 && response.status < 500 ? response.status : 502)
+      throw new GitHubApiError(msg, response.status >= 400 && response.status < 500 ? response.status : 502,
+        githubHttpFailureStatus(response, typeof payload?.message === "string" ? payload.message : msg))
     }
     if (payload?.errors?.length) {
-      throw new GitHubAccessError(payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error", 422)
+      const message = payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error"
+      const type = payload.errors[0]?.type
+      const failureStatus = type === "RATE_LIMITED" || /\brate limit\b/i.test(message) ? 429 : type === "FORBIDDEN" ? 403
+        : type === "NOT_FOUND" ? 404 : type === "INTERNAL" ? 502 : 422
+      throw new GitHubApiError(message, 422, failureStatus)
     }
     if (payload?.data == null) throw new GitHubAccessError("GitHub returned no GraphQL data.")
     return payload.data

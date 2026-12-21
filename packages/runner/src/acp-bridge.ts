@@ -26,6 +26,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import { readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -284,6 +285,10 @@ function pullRequestFailureOutput(update: ToolCall | ToolCallUpdate, name: strin
   }
 }
 
+type ToolFailureState = {
+  details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
+}
+
 function shellToolFailure(update: ToolCall | ToolCallUpdate, exitCode: number | undefined, signals: string[]) {
   const signal = textField(terminalExit(update), "signal")
   if (signal && /^SIG[A-Z0-9]+$/.test(signal)) {
@@ -297,10 +302,7 @@ function shellToolFailure(update: ToolCall | ToolCallUpdate, exitCode: number | 
   }
 }
 
-function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: {
-  shell: boolean; details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
-}, permissionDenial?: string): { reason: string; type?: string } {
-  if (permissionDenial) return { reason: "permission denied" }
+function toolFailureSignals(update: ToolCall | ToolCallUpdate, tool: ToolFailureState) {
   const raw = update.rawOutput
   const error = field(raw, "error")
   const signals = [
@@ -320,9 +322,38 @@ function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: {
     }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
-  const boundedSignals = signals.filter((signal): signal is string => !!signal).map(signal =>
+  return signals.filter((signal): signal is string => !!signal).map(signal =>
     signal.length > FAILURE_SIGNAL_WINDOW * 2
       ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
+}
+
+function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
+  if (name === "Read" || name === "WebSearch") {
+    for (const text of signals) {
+      const errorClass = readBuiltinToolErrorClass(name, text)
+      if (errorClass) return errorClass
+    }
+    return name === "Read" ? "read.failed" : "web_search.failed"
+  }
+  const raw = update.rawOutput
+  for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
+    if (!Array.isArray(blocks)) continue
+    for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+      const value = field(block, "type") === "content" ? field(block, "content") : block
+      if (field(value, "type") !== "text") continue
+      const errorClass = readToolErrorClass(name, textField(value, "text"))
+      if (errorClass) return errorClass
+    }
+  }
+}
+
+function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
+  name: string; shell: boolean
+}, permissionDenial?: string): { reason: string; type?: string } {
+  if (permissionDenial) return { reason: "permission denied" }
+  const boundedSignals = toolFailureSignals(update, tool)
+  const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
+  if (errorClass) return { reason: errorClass, type: errorClass }
   if (tool.shell) {
     const failure = shellToolFailure(update, tool.details?.exitCode, boundedSignals)
     if (failure) return failure
