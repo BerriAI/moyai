@@ -120,7 +120,7 @@ describe("usage heartbeat", () => {
     }
   })
 
-  it("releases the day when every endpoint fails, so the next check retries", async t => {
+  it("resends the same event until an endpoint accepts it", async t => {
     const database = process.env.MOYAI_TEST_DATABASE_URL
     if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
     const pool = new pg.Pool({ connectionString: database, max: 2 })
@@ -135,9 +135,15 @@ describe("usage heartbeat", () => {
       await sendHeartbeat(pool, down)
       now = start + DAY
       await assert.rejects(sendHeartbeat(pool, down), /not accepted/)
+      const pendingUuid = (await pool.query("SELECT value->'pending'->'event'->>'uuid' AS uuid FROM app_settings WHERE key = 'telemetry.heartbeat'")).rows[0].uuid
+      assert.ok(pendingUuid)
       const up = { ...down, endpoints: ["https://example.test"] }
+      now = start + DAY + 3_600_000
       assert.ok(await sendHeartbeat(pool, up), "retried after the failed send")
       assert.equal(sent.length, 1)
+      assert.equal(sent[0].body.uuid, pendingUuid, "same event, so PostHog keeps one copy")
+      now = start + DAY + 2 * 3_600_000
+      assert.equal(await sendHeartbeat(pool, up), undefined, "nothing left to send today")
     } finally {
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.close()
@@ -175,7 +181,8 @@ describe("usage heartbeat", () => {
       assert.equal(sent[1].body.properties.turns, 2, "13:00 and 00:10 fall in the second window; 01:00 is after it")
       assert.equal(sent[1].body.properties.window_hours, 12.5)
 
-      // A send interrupted by shutdown skips its day but leaves its turns for the next window.
+      // A send interrupted by shutdown is resent as-is, even on the next UTC day, and
+      // that day's window is only collected once it is delivered.
       const aborted = new AbortController()
       const abortingFetch = (async () => { aborted.abort(); throw new Error("aborted") }) as unknown as typeof globalThis.fetch
       now = at("2025-06-04T00:30:00Z")
@@ -184,7 +191,12 @@ describe("usage heartbeat", () => {
       assert.ok(await sendHeartbeat(pool, options))
       assert.equal(sent.length, 3)
       assert.equal(sent[2].body.properties.turns, 1, "01:00 on 06-03 is still reported")
-      assert.equal(sent[2].body.properties.window_hours, 48)
+      assert.equal(sent[2].body.properties.window_hours, 24)
+      now = at("2025-06-05T01:30:00Z")
+      assert.ok(await sendHeartbeat(pool, options))
+      assert.equal(sent.length, 4)
+      assert.equal(sent[3].body.properties.turns, 0)
+      assert.equal(sent[3].body.properties.window_hours, 25, "starts where the resent window ended")
     } finally {
       await pool.query("DELETE FROM runs WHERE session_id = $1", [session])
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
@@ -192,7 +204,7 @@ describe("usage heartbeat", () => {
     }
   })
 
-  it("starts after the last legacy send day, so an upgrade never recounts turns", async t => {
+  it("continues from the last legacy send, so an upgrade neither recounts nor skips turns", async t => {
     const database = process.env.MOYAI_TEST_DATABASE_URL
     if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
     const pool = new pg.Pool({ connectionString: database, max: 2 })
@@ -201,10 +213,12 @@ describe("usage heartbeat", () => {
     try {
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.putSetting("telemetry.heartbeat", { deploymentId: "legacy", firstSeenAt: "2025-07-01T00:00:00Z", lastSentDay: "2025-07-02" })
+      // The old code counted the 24 hours before it claimed the day, when it wrote this row.
+      await pool.query("UPDATE app_settings SET updated_at = '2025-07-02T12:00:00Z' WHERE key = 'telemetry.heartbeat'")
       const { sent, fetch } = recorder()
       const options = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://example.test"], fetch, now: () => new Date("2025-07-03T12:00:00Z") }
       assert.ok(await sendHeartbeat(pool, options))
-      assert.equal(sent[0].body.properties.window_hours, 11.8, "from 07-03 00:00 to 11:50")
+      assert.equal(sent[0].body.properties.window_hours, 23.8, "from the legacy send at 07-02 12:00 to 07-03 11:50")
     } finally {
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.close()
@@ -230,12 +244,12 @@ describe("usage heartbeat", () => {
       assert.equal(sent.length, 0)
 
       now = start + DAY
-      const properties = await sendHeartbeat(pool, options)
-      assert.ok(properties)
+      const event = await sendHeartbeat(pool, options)
+      assert.ok(event)
       assert.equal(sent.length, 1)
       assert.equal(sent[0].url, "https://example.test/i/v0/e/", "falls back to the next endpoint")
       assert.equal(sent[0].body.event, HEARTBEAT_EVENT)
-      assert.equal(sent[0].body.distinct_id, properties.deploymentId)
+      assert.equal(sent[0].body.distinct_id, event.distinct_id)
       assert.equal(sent[0].body.properties.$process_person_profile, false)
       assert.equal(typeof sent[0].body.properties.uses_mcp_gateway, "boolean")
 
@@ -250,7 +264,7 @@ describe("usage heartbeat", () => {
       await writeTelemetryEnabled(store, true)
       await sendHeartbeat(pool, options)
       assert.equal(sent.length, 2)
-      assert.equal(sent[1].body.distinct_id, properties.deploymentId, "deployment id is stable")
+      assert.equal(sent[1].body.distinct_id, event.distinct_id, "deployment id is stable")
     } finally {
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.close()

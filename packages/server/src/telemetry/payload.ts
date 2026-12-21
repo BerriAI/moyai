@@ -66,9 +66,11 @@ export class HeartbeatPayload {
   }
 
   /** Body for PostHog's capture endpoint. `$process_person_profile: false` keeps PostHog from building a person profile. */
-  toCaptureEvent(apiKey: string, timestamp: Date) {
+  toCaptureEvent(apiKey: string, timestamp: Date, uuid?: string) {
     return {
       api_key: apiKey,
+      // A fixed uuid lets PostHog drop a resent copy of the same event.
+      ...(uuid ? { uuid } : {}),
       event: HEARTBEAT_EVENT,
       distinct_id: this.deploymentId,
       timestamp: timestamp.toISOString(),

@@ -28,7 +28,7 @@ One `moyai_heartbeat` event, shaped like this:
 ```
 
 - `deployment_id` is a random UUID, created on first start and stored in `app_settings`. It isn't derived from anything about the deployment.
-- Each event covers the time since the previous accepted one (`window_hours`, usually about 24), so windows sit back to back with no overlap or gap. A window ends 10 minutes before the send, by the database clock, so turns still committing are counted next time. If a send is interrupted, the next event covers both windows. The first event, or one after more than 48 hours without a send, covers 24 hours.
+- Each event covers the time since the previous one (`window_hours`, usually about 24), so windows sit back to back with no overlap or gap. A window ends 10 minutes before the send, by the database clock, so turns still committing are counted next time. The first event, or one after more than 48 hours with no event, covers 24 hours.
 - `turns` counts agent turns submitted in the window, by when they were submitted, so each turn is counted exactly once. This is daily request volume. Moyai sends model calls to its LiteLLM gateway, so `uses_ai_gateway` is `turns > 0`.
 - MCP and skills are only yes/no: whether the deployment used them at all that day. The server's gateway relay writes a timestamp to `app_settings` when it forwards a LiteLLM MCP tool call or loads a skill from LiteLLM. Built-in Moyai skills don't count. No tool, server or skill names are stored.
 - Every other field is a count, a yes/no flag, the version, or a harness ID.
@@ -42,7 +42,7 @@ PostHog sees the IP address of the request and turns it into a country. Moyai do
 - Nothing is sent in the first 24 hours after install, so admins can turn it off first.
 - After that, one event per UTC day. A Postgres advisory lock keeps multiple replicas from sending twice.
 - It only runs when Moyai has a database (`DATABASE_URL`) and the admin Settings page (accounts, LiteLLM or proxy sign-in), so every install that sends it can turn it off.
-- The day is marked as sent before the request goes out, and unmarked if every endpoint fails. A successful send is never repeated, and no database connection is held during the request.
+- Claiming a day collects its window and stores the finished event in one transaction. That event is resent every hour until an endpoint accepts it, with the same `uuid` so PostHog keeps one copy, and no new window is collected meanwhile. A failed or interrupted send loses nothing. No database connection is held during the request.
 
 ## Where it goes
 

@@ -11,7 +11,7 @@ export const POSTHOG_PROJECT_KEY = "phc_upsFA5iBuDFKnznEdV9pA5HYW8fwsLMJ8pF2p4xZ
 export const CAPTURE_ENDPOINTS = ["https://telemetry.litellm.ai", "https://us.i.posthog.com"] as const
 
 const STATE_KEY = "telemetry.heartbeat"
-// Any constant works; it only keeps replicas from sending the same day twice.
+// Any constant works; it only keeps replicas from claiming the same day twice.
 const LOCK_ID = 0x6d6f7961
 const DAY_MS = 86_400_000
 const MAX_WINDOW_MS = 2 * DAY_MS
@@ -30,7 +30,18 @@ export interface HeartbeatOptions {
   signal?: AbortSignal
 }
 
-interface HeartbeatState { deploymentId?: string; firstSeenAt?: string; lastSentDay?: string; lastSentAt?: string }
+type CaptureEvent = Omit<ReturnType<HeartbeatPayload["toCaptureEvent"]>, "api_key"> & { uuid: string }
+interface PendingEvent { day: string; event: CaptureEvent }
+interface HeartbeatState {
+  deploymentId?: string
+  firstSeenAt?: string
+  /** UTC day of the latest claimed heartbeat. */
+  lastSentDay?: string
+  /** End of the latest claimed window; the next window starts here. */
+  windowEnd?: string
+  /** Claimed event not yet accepted by PostHog; resent until it is. */
+  pending?: PendingEvent
+}
 
 type Client = Pick<pg.PoolClient, "query" | "release">
 type Pool = { connect(): Promise<Client> }
@@ -43,8 +54,8 @@ async function saveState(client: Pick<pg.PoolClient, "query">, state: HeartbeatS
   )
 }
 
-async function post(payload: HeartbeatPayload, options: HeartbeatOptions, now: Date): Promise<void> {
-  const body = JSON.stringify(payload.toCaptureEvent(options.apiKey ?? POSTHOG_PROJECT_KEY, now))
+async function post(event: CaptureEvent, options: HeartbeatOptions): Promise<void> {
+  const body = JSON.stringify({ api_key: options.apiKey ?? POSTHOG_PROJECT_KEY, ...event })
   const errors: string[] = []
   for (const endpoint of options.endpoints ?? CAPTURE_ENDPOINTS) {
     try {
@@ -65,14 +76,16 @@ async function post(payload: HeartbeatPayload, options: HeartbeatOptions, now: D
 
 /**
  * Sends today's heartbeat when telemetry is on, the deployment is at least a day old,
- * and no replica has sent one today. Returns the payload it sent.
+ * and no replica has claimed today. Returns the event it sent.
  *
- * The day is claimed and committed before the HTTP post, so no database connection is
- * held during the request and a successful send is never repeated. If the post fails,
- * the claim is released so the next hourly check retries.
+ * Claiming a day collects the window, stores the finished event as `pending` and moves
+ * `windowEnd`, all in one transaction. The HTTP post happens afterwards without holding
+ * a database connection. Until the post succeeds, every check resends that same event
+ * (same `uuid`, so PostHog keeps one copy) and no new window is collected. A failed,
+ * aborted or crashed send therefore loses nothing and never overlaps the next window.
  */
-export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Promise<HeartbeatPayload | undefined> {
-  let claimed: { payload: HeartbeatPayload; previous: HeartbeatState; day: string; until: Date; now: Date } | undefined
+export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Promise<CaptureEvent | undefined> {
+  let pending: PendingEvent | undefined
   const client = await pool.connect()
   try {
     await client.query("BEGIN")
@@ -84,13 +97,14 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
       await client.query("ROLLBACK")
       return undefined
     }
-    const settings = await client.query("SELECT key, value FROM app_settings WHERE key = ANY($1)", [[TELEMETRY_SETTINGS_KEY, STATE_KEY]])
-    const byKey = new Map(settings.rows.map(row => [row.key as string, row.value as Record<string, unknown>]))
-    if (byKey.get(TELEMETRY_SETTINGS_KEY)?.enabled === false) {
+    const settings = await client.query("SELECT key, value, updated_at FROM app_settings WHERE key = ANY($1)", [[TELEMETRY_SETTINGS_KEY, STATE_KEY]])
+    const byKey = new Map(settings.rows.map(row => [row.key as string, row as { value: Record<string, unknown>; updated_at: Date }]))
+    if (byKey.get(TELEMETRY_SETTINGS_KEY)?.value.enabled === false) {
       await client.query("ROLLBACK")
       return undefined
     }
-    const state = (byKey.get(STATE_KEY) ?? {}) as HeartbeatState
+    const stateRow = byKey.get(STATE_KEY)
+    const state = (stateRow?.value ?? {}) as HeartbeatState
     // Wait a full day after first start so admins can turn telemetry off before anything is sent.
     const firstSeen = Date.parse(state.firstSeenAt ?? "")
     if (!state.deploymentId || !Number.isFinite(firstSeen)) {
@@ -98,18 +112,22 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
       await client.query("COMMIT")
       return undefined
     }
-    if (now.getTime() - firstSeen < DAY_MS || state.lastSentDay === day) {
+    if (state.pending) {
+      pending = state.pending
+      await client.query("ROLLBACK")
+    } else if (now.getTime() - firstSeen < DAY_MS || state.lastSentDay === day) {
       await client.query("ROLLBACK")
       return undefined
+    } else {
+      const until = new Date(now.getTime() - SETTLE_MS)
+      const since = windowStart(state, until, stateRow ? new Date(stateRow.updated_at) : undefined)
+      const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, until, SETTLE_MS)
+      const uuid = randomUUID()
+      const { api_key: _key, ...event } = payload.toCaptureEvent("", now, uuid)
+      pending = { day, event: { ...event, uuid } }
+      await saveState(client, { deploymentId: state.deploymentId, firstSeenAt: state.firstSeenAt, lastSentDay: day, windowEnd: until.toISOString(), pending })
+      await client.query("COMMIT")
     }
-    const until = new Date(now.getTime() - SETTLE_MS)
-    const since = windowStart(state, until)
-    const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, until)
-    // Claim the day now; lastSentAt only moves once the event is accepted, so an
-    // interrupted send leaves its turns for the next window.
-    await saveState(client, { ...state, lastSentDay: day })
-    await client.query("COMMIT")
-    claimed = { payload, previous: state, day, until, now }
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {})
     throw error
@@ -117,59 +135,41 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
     client.release()
   }
 
-  const { day, until, now } = claimed
-  try {
-    await post(claimed.payload, options, now)
-  } catch (error) {
-    // On shutdown the pool is closing; keep the claim and skip today rather than reconnect.
-    if (options.signal?.aborted) throw error
-    const release = await pool.connect()
-    try {
-      // Only undo our own claim; another replica may have sent since.
-      await release.query(
-        `UPDATE app_settings SET value = $2, updated_at = NOW() WHERE key = $1 AND value->>'lastSentDay' = $3`,
-        [STATE_KEY, JSON.stringify(claimed.previous), day],
-      )
-    } finally {
-      release.release()
-    }
-    throw error
-  }
+  if (!pending) return undefined
+  await post(pending.event, options)
   try {
     const done = await pool.connect()
     try {
       await done.query(
-        `UPDATE app_settings SET value = jsonb_set(value, '{lastSentAt}', to_jsonb($2::text)), updated_at = NOW()
-         WHERE key = $1 AND value->>'lastSentDay' = $3`,
-        [STATE_KEY, until.toISOString(), day],
+        `UPDATE app_settings SET value = value - 'pending', updated_at = NOW()
+         WHERE key = $1 AND value->'pending'->'event'->>'uuid' = $2`,
+        [STATE_KEY, pending.event.uuid],
       )
     } finally {
       done.release()
     }
   } catch (error) {
-    // The event went out; the next window just starts earlier and may overlap this one.
-    options.log?.("Usage telemetry sent but its window end was not saved", error)
+    // The next check resends the same uuid, which PostHog deduplicates.
+    options.log?.("Usage telemetry sent but not marked delivered", error)
   }
-  return claimed.payload
+  return pending.event
 }
 
 /**
- * Each heartbeat covers [end of the previous accepted heartbeat, until), so consecutive
- * events never overlap or leave a gap however far apart the hourly checks land. With no
- * earlier send, or after more than 48 hours, it covers the 24 hours before `until`.
+ * Start of the next window: the end of the previous one, so windows sit back to back.
+ * With no earlier window, or after more than 48 hours (server or telemetry off), it
+ * covers the 24 hours before `until`.
  */
-function windowStart(state: HeartbeatState, until: Date): Date {
+function windowStart(state: HeartbeatState, until: Date, savedAt?: Date): Date {
   const end = until.getTime()
-  const lastSent = Date.parse(state.lastSentAt ?? "")
-  if (Number.isFinite(lastSent) && lastSent < end && end - lastSent <= MAX_WINDOW_MS) return new Date(lastSent)
   const fallback = end - DAY_MS
-  // State written before lastSentAt existed: that rolling window ended during lastSentDay,
-  // so starting at the next midnight never counts a turn twice.
-  const legacyDay = Date.parse(`${state.lastSentDay ?? ""}T00:00:00Z`)
-  if (!Number.isFinite(lastSent) && Number.isFinite(legacyDay)) {
-    const after = legacyDay + DAY_MS
-    if (after > fallback && after < end) return new Date(after)
-  }
+  const within = (t: number) => Number.isFinite(t) && t < end && end - t <= MAX_WINDOW_MS
+  const windowEnd = Date.parse(state.windowEnd ?? "")
+  if (within(windowEnd)) return new Date(windowEnd)
+  // State from before windowEnd existed: the old code claimed the day and counted the
+  // 24 hours before that moment, which is when this row was last written.
+  const legacyEnd = savedAt?.getTime() ?? NaN
+  if (!state.windowEnd && state.lastSentDay && within(legacyEnd)) return new Date(legacyEnd)
   return new Date(fallback)
 }
 

@@ -436,15 +436,9 @@ $$`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
-// An interrupted CONCURRENTLY build leaves an invalid index that IF NOT EXISTS would skip
-// forever, so drop it first. Dropping an invalid index is quick.
-`DO $idx$ BEGIN
-  IF EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('runs_started_at') AND NOT indisvalid) THEN
-    DROP INDEX runs_started_at;
-  END IF;
-END $idx$`,
 // CONCURRENTLY so upgrading a deployment with a large runs table doesn't block new turns.
 // Bootstrap runs each statement in its own implicit transaction, which CONCURRENTLY needs.
+// bootstrapSchema drops an invalid copy left by an interrupted build before this runs.
 `CREATE INDEX CONCURRENTLY IF NOT EXISTS runs_started_at ON runs (started_at)`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
