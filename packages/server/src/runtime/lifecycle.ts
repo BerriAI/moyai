@@ -93,6 +93,12 @@ export interface AuthoredMessage {
   text: string
   source: Record<string, string>
   files?: { id: string; name?: string }[]
+  /**
+   * The owner request a scheduled wake inherits for destination checks. It is
+   * authorization evidence only: the transcript and model see `text`, so an
+   * old request is never shown again as if the owner had just re-sent it.
+   */
+  authorizedText?: string
 }
 
 interface TurnInput {
@@ -3099,7 +3105,10 @@ export class SessionOrchestrator {
       wake.cron ? "The schedule already repeats. Do not create another copy." : "",
       wake.prompt,
     ].filter(Boolean).join("\n\n")
-    if (continuation) continuation.message.text = interactive ? continuation.ownerText : prompt
+    if (continuation) {
+      continuation.message.text = prompt
+      if (interactive) continuation.message.authorizedText = continuation.ownerText
+    }
     const queued = await this.enqueueTurn(tx, session, {
       sessionId: session.id, userId: session.userId, teamId: session.teamId, followup: true, interactive,
       initiator: interactive ? { source: wake.slack ? "slack" : "web", userId: wake.userId } : undefined,

@@ -82,3 +82,21 @@ test("a correction can select recipients only for the same Slack owner and threa
     assert.equal(wake?.ownerText, "Scheduled Slack task.")
   }
 })
+
+test("a wake's inherited owner request stays authorization evidence without replaying as its text", async () => {
+  const store = new MemoryStore()
+  const sessions = new SessionOrchestrator(config, store, new WarmEndpointPoolProvider([]),
+    createCheckpointStorage(config), new LiteLLMGateway(config))
+  const { id } = await sessions.createSession({ userId: "owner", teamId: "team" })
+  const source = { kind: "slack", channel: "C1", senderId: "U2", linkId: "link", threadTs: "1700.1", ts: "1700.2" }
+  await store.appendEvent(id, "wake-run", "user_message", {
+    text: "Scheduled for 2026-12-21T08:00:00Z\n\nCheck the deploy", authorizedText: "Post to <#C5>", source, automatic: true,
+  })
+  // Destination checks and chained wakes read the owner's request, not the wake prompt.
+  assert.equal((await store.latestUserMessage(id, "wake-run"))?.text, "Post to <#C5>")
+  // The transcript keeps the wake prompt, so the owner's old message is not shown as re-sent.
+  const event = (await store.listEvents(id)).find(e => e.runId === "wake-run")
+  assert.equal(event?.payload.text, "Scheduled for 2026-12-21T08:00:00Z\n\nCheck the deploy")
+  await store.appendEvent(id, "live-run", "user_message", { text: "Post in <#C9>", source })
+  assert.equal((await store.latestUserMessage(id, "live-run"))?.text, "Post in <#C9>")
+})
