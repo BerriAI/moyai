@@ -133,7 +133,7 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   assert.ok(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"))
 })
 
-test("Profiles settings show empty, limit, and deletion feedback", async t => {
+test("Profiles settings show empty and deletion feedback and allow creating more than ten profiles", async t => {
   const fetchProfile = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Profile not found." }, { status: 404 }))
   const { renderProfiles, container } = await sessionView(t)
   const button = (name: string, scope: ParentNode = container) => Array.from(scope.querySelectorAll("button"))
@@ -142,11 +142,13 @@ test("Profiles settings show empty, limit, and deletion feedback", async t => {
   assert.match(container.textContent!, /No profiles yet/)
   assert.equal(button("New profile").disabled, false)
   const item = { harnessId: "codex", modelId: "provider/model" }
-  const profiles = Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`saved-${index}`, item]))
+  await renderProfiles({ profiles: { "saved-0": item } })
+  assert.match(container.textContent!, /\b1 profile\b/)
+  const profiles = Object.fromEntries(Array.from({ length: 11 }, (_, index) => [`saved-${index}`, item]))
   await renderProfiles({ profiles })
-  assert.match(container.textContent!, /10 of 10 profiles/)
+  assert.match(container.textContent!, /11 profiles/)
   assert.match(container.textContent!, /provider\/model/)
-  assert.equal(button("New profile").disabled, true)
+  assert.equal(button("New profile").disabled, false)
   await act(() => button("Delete saved-0").click())
   await act(async () => button("Delete profile", document).click())
   assert.match(document.body.textContent!, /Profile not found/)
