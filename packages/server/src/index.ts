@@ -312,6 +312,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()
+    orchestrator.goals.start()
   })
 
   // Internal checkpoint blob relay for remote sandbox Pods. Direct S3 needs no relay.
@@ -375,6 +376,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
     await orchestrator.wakes.stop()
+    await orchestrator.goals.stop()
     const timeout = setTimeout(() => {
       app.server.closeAllConnections()
       for (const socket of upgradeSockets) socket.destroy()
