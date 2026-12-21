@@ -28,9 +28,9 @@ One `moyai_heartbeat` event, shaped like this:
 ```
 
 - `deployment_id` is a random UUID, created on first start and stored in `app_settings`. It isn't derived from anything about the deployment.
-- MCP and skills are only yes/no: whether the deployment used them at all that day. Moyai doesn't count those calls.
+- MCP and skills are only yes/no: whether the deployment used them at all that day. The server's gateway relay writes a timestamp to `app_settings` when it forwards a LiteLLM MCP tool call or loads a skill from LiteLLM. Built-in Moyai skills don't count. No tool, server or skill names are stored.
 - Every other field is a count, a yes/no flag, the version, or a harness ID.
-- The counts are exact. They're read from the deployment's own Postgres (`runs`, `session_events`, `users`, `session_pull_requests`, `automations`, `bots`). For tool calls, Moyai only checks whether any tool name matches the LiteLLM MCP gateway or skill loading.
+- The counts are exact. They're read from the deployment's own Postgres (`runs`, `users`, `session_pull_requests`, `automations`, `bots`, `app_settings`).
 - [`payload.ts`](payload.ts) is the full list of fields. Nothing outside it is sent.
 
 PostHog sees the IP address of the request and turns it into a country. Moyai doesn't add an IP or location to the event.
@@ -39,7 +39,8 @@ PostHog sees the IP address of the request and turns it into a country. Moyai do
 
 - Nothing is sent in the first 24 hours after install, so admins can turn it off first.
 - After that, one event per UTC day. A Postgres advisory lock keeps multiple replicas from sending twice.
-- It only runs when Moyai has a database (`DATABASE_URL`).
+- It only runs when Moyai has a database (`DATABASE_URL`) and the admin Settings page (accounts, LiteLLM or proxy sign-in), so every install that sends it can turn it off.
+- The day is marked as sent before the request goes out, and unmarked if every endpoint fails. A successful send is never repeated, and no database connection is held during the request.
 
 ## Where it goes
 
@@ -57,5 +58,6 @@ Admins turn it off under **Settings → Telemetry**. The setting is stored in th
 | `collector.ts` | Builds a `HeartbeatPayload` from Postgres |
 | `heartbeat.ts` | Daily schedule, 24-hour wait, replica lock, send |
 | `settings.ts` | The admin on/off setting |
+| `usage.ts` | Records MCP and skills gateway use from the relay |
 
 Moyai's operational OpenTelemetry export lives separately in `../telemetry.ts`. It goes only to the collector each deployment configures, never to LiteLLM.

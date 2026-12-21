@@ -17,6 +17,7 @@ import { GatewayLogin } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import type { Store } from "../db/store.js"
 import { observeAnthropicSse } from "./sse-timing.js"
+import { USAGE_KEYS } from "../telemetry/usage.js"
 
 const issuer = "https://sse-relay.example.test"
 const publicUrl = "https://moyai-sse.example.test"
@@ -101,6 +102,7 @@ for (const serviceAccount of [true, false]) {
       }] } })
     }
     assert.equal(calls, 2)
+    assert.ok((await store.getSetting(USAGE_KEYS.mcp))?.value.at, "the relay records MCP gateway use for telemetry")
   })
 }
 

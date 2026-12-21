@@ -23,6 +23,7 @@ export interface HeartbeatOptions {
   fetch?: typeof fetch
   now?: () => Date
   log?: (message: string, error?: unknown) => void
+  signal?: AbortSignal
 }
 
 interface HeartbeatState { deploymentId?: string; firstSeenAt?: string; lastSentDay?: string }
@@ -47,7 +48,7 @@ async function post(payload: HeartbeatPayload, options: HeartbeatOptions, now: D
         method: "POST",
         headers: { "content-type": "application/json" },
         body,
-        signal: AbortSignal.timeout(10_000),
+        signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
       })
       if (response.ok) return
       errors.push(`${endpoint}: HTTP ${response.status}`)
@@ -61,10 +62,15 @@ async function post(payload: HeartbeatPayload, options: HeartbeatOptions, now: D
 /**
  * Sends today's heartbeat when telemetry is on, the deployment is at least a day old,
  * and no replica has sent one today. Returns the payload it sent.
+ *
+ * The day is claimed and committed before the HTTP post, so no database connection is
+ * held during the request and a successful send is never repeated. If the post fails,
+ * the claim is released so the next hourly check retries.
  */
 export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Promise<HeartbeatPayload | undefined> {
   const now = options.now?.() ?? new Date()
   const day = now.toISOString().slice(0, 10)
+  let claimed: { payload: HeartbeatPayload; previous: HeartbeatState } | undefined
   const client = await pool.connect()
   try {
     await client.query("BEGIN")
@@ -92,29 +98,51 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
       return undefined
     }
     const payload = await collectHeartbeat(client, state.deploymentId, options.version, new Date(now.getTime() - DAY_MS))
-    await post(payload, options, now)
     await saveState(client, { ...state, lastSentDay: day })
     await client.query("COMMIT")
-    return payload
+    claimed = { payload, previous: state }
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {})
     throw error
   } finally {
     client.release()
   }
+
+  try {
+    await post(claimed.payload, options, now)
+    return claimed.payload
+  } catch (error) {
+    // On shutdown the pool is closing; keep the claim and skip today rather than reconnect.
+    if (options.signal?.aborted) throw error
+    const release = await pool.connect()
+    try {
+      // Only undo our own claim; another replica may have sent since.
+      await release.query(
+        `UPDATE app_settings SET value = $2, updated_at = NOW() WHERE key = $1 AND value->>'lastSentDay' = $3`,
+        [STATE_KEY, JSON.stringify(claimed.previous), day],
+      )
+    } finally {
+      release.release()
+    }
+    throw error
+  }
 }
 
 /** Checks hourly and sends at most one heartbeat per UTC day across all replicas. */
 export function startHeartbeat(pool: Pool, options: HeartbeatOptions): () => void {
   const log = options.log ?? (() => {})
+  const stopped = new AbortController()
+  const signal = options.signal ? AbortSignal.any([options.signal, stopped.signal]) : stopped.signal
   const tick = () => {
-    sendHeartbeat(pool, options).catch(error => log("Usage telemetry heartbeat failed", error))
+    if (signal.aborted) return
+    sendHeartbeat(pool, { ...options, signal }).catch(error => { if (!signal.aborted) log("Usage telemetry heartbeat failed", error) })
   }
   const first = setTimeout(tick, 60_000)
   const timer = setInterval(tick, options.intervalMs ?? 3_600_000)
   first.unref()
   timer.unref()
   return () => {
+    stopped.abort()
     clearTimeout(first)
     clearInterval(timer)
   }

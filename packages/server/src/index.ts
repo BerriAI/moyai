@@ -129,14 +129,16 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   await store.init()
   await gatewaySettings?.seed()
   let stopHeartbeat: (() => void) | undefined
-  if (mainPool && !deps.store) {
+  // Only deployments with the admin Settings page get telemetry, so every install that
+  // sends it also has the off switch.
+  if (mainPool && !deps.store && accounts) {
     let version = "unknown"
     try {
       version = String(JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version)
     } catch { /* telemetry must never block startup */ }
-    if (await readTelemetryEnabled(store)) {
-      console.log("Anonymous usage telemetry is on: Moyai sends one daily count of gateway, MCP and skill usage to LiteLLM. Turn it off in Settings > Telemetry.")
-    }
+    readTelemetryEnabled(store).then(enabled => {
+      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP and skills usage to LiteLLM. Turn it off in Settings > Telemetry.")
+    }, () => {})
     stopHeartbeat = startHeartbeat(mainPool, { version, log: (message, error) => console.warn(message, error) })
   }
   const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined

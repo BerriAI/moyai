@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import pg from "pg"
 import { MemoryStore, PostgresStore } from "../db/store.js"
-import { collectHeartbeat, DeploymentActivity, GatewayUsage, HEARTBEAT_EVENT, HeartbeatPayload, readTelemetryEnabled, sendHeartbeat, writeTelemetryEnabled } from "./index.js"
+import { collectHeartbeat, DeploymentActivity, GatewayUsage, HEARTBEAT_EVENT, HeartbeatPayload, readTelemetryEnabled, recordGatewayUse, sendHeartbeat, USAGE_KEYS, writeTelemetryEnabled } from "./index.js"
 
 const DAY = 86_400_000
 
@@ -38,7 +38,21 @@ describe("usage heartbeat", () => {
     assert.equal(event.properties.$process_person_profile, false)
   })
 
-  it("counts gateway turns and flags MCP and skills usage from Postgres", async t => {
+  it("records gateway use at most once per interval and never throws", async () => {
+    const store = new MemoryStore()
+    const t0 = Date.parse("2026-12-21T00:00:00Z")
+    recordGatewayUse(store, "mcp", t0)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((await store.getSetting(USAGE_KEYS.mcp))?.value.at, new Date(t0).toISOString())
+    recordGatewayUse(store, "mcp", t0 + 60_000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((await store.getSetting(USAGE_KEYS.mcp))?.value.at, new Date(t0).toISOString(), "throttled")
+    assert.equal(await store.getSetting(USAGE_KEYS.skills), null, "products are tracked separately")
+    const failing = { putSetting: async () => { throw new Error("db down") } }
+    assert.doesNotThrow(() => recordGatewayUse(failing, "skills", t0))
+  })
+
+  it("counts gateway turns and reads MCP and skills use recorded by the relay", async t => {
     const database = process.env.MOYAI_TEST_DATABASE_URL
     if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
     const pool = new pg.Pool({ connectionString: database, max: 2 })
@@ -51,51 +65,47 @@ describe("usage heartbeat", () => {
          VALUES ($1, $3, 'a', 'done', 'p', 'claude', 'm', 1, 'u1'), ($2, $3, 'b', 'done', 'p', 'codex', 'm', 1, 'u2')`,
         [`${session}-1`, `${session}-2`, session],
       )
-      const events: Array<[string, string]> = [
-        ["c1", "mcp__litellm__linear-ListIssues"], ["c2", "mcp__skills__load_skill"], ["c3", "Bash"], ["c4", "mcp__slack__send_message"],
-      ]
-      for (const [seq, [callId, name]] of events.entries()) {
-        await pool.query(
-          `INSERT INTO session_events (id, session_id, run_id, seq, kind, payload) VALUES ($1, $2, $3, $4, 'tool_call', $5)`,
-          [`${session}-e${seq}`, session, `${session}-1`, seq, JSON.stringify({ callId, name })],
-        )
-      }
-      const result = await collectHeartbeat(pool as never, "dep", "2.0.0", new Date(Date.now() - DAY))
+      const since = new Date(Date.now() - DAY)
+      await store.putSetting(USAGE_KEYS.mcp, { at: new Date(since.getTime() - 1000).toISOString() })
+      await store.putSetting(USAGE_KEYS.skills, null)
+      let result = await collectHeartbeat(pool as never, "dep", "2.0.0", since)
       assert.ok(result.gateways.aiGatewayRequests >= 2)
       assert.ok(result.activity.harnesses.includes("claude") && result.activity.harnesses.includes("codex"))
+      assert.equal(result.gateways.usesMcpGateway, false, "use before the window does not count")
+      assert.equal(result.gateways.usesSkillsGateway, false, "never used")
+
+      await store.putSetting(USAGE_KEYS.mcp, { at: new Date().toISOString() })
+      await store.putSetting(USAGE_KEYS.skills, { at: new Date().toISOString() })
+      result = await collectHeartbeat(pool as never, "dep", "2.0.0", since)
       assert.equal(result.gateways.usesMcpGateway, true)
       assert.equal(result.gateways.usesSkillsGateway, true)
     } finally {
-      await pool.query("DELETE FROM session_events WHERE session_id = $1", [session])
       await pool.query("DELETE FROM runs WHERE session_id = $1", [session])
+      await pool.query("DELETE FROM app_settings WHERE key = ANY($1)", [[USAGE_KEYS.mcp, USAGE_KEYS.skills]])
       await store.close()
     }
   })
 
-  it("does not flag MCP or skills for other tools", async t => {
+  it("releases the day when every endpoint fails, so the next check retries", async t => {
     const database = process.env.MOYAI_TEST_DATABASE_URL
     if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
     const pool = new pg.Pool({ connectionString: database, max: 2 })
     const store = new PostgresStore(pool)
     await store.init()
-    const session = `hb-neg-${Date.now()}`
     try {
-      const others = await pool.query(`SELECT count(*) AS n FROM session_events WHERE kind = 'tool_call'`)
-      if (Number(others.rows[0].n) > 0) return t.skip("database already has tool calls")
-      await pool.query(
-        `INSERT INTO runs (id, session_id, operation_key, status, prompt, harness_id, model_id, writer_epoch)
-         VALUES ($1, $2, 'a', 'done', 'p', 'claude', 'm', 1)`, [`${session}-1`, session])
-      for (const [seq, name] of ["Bash", "mcp__slack__send_message", "mcp__litellm_lookalike__x", "skills_list"].entries()) {
-        await pool.query(
-          `INSERT INTO session_events (id, session_id, run_id, seq, kind, payload) VALUES ($1, $2, $3, $4, 'tool_call', $5)`,
-          [`${session}-e${seq}`, session, `${session}-1`, seq, JSON.stringify({ callId: `c${seq}`, name })])
-      }
-      const result = await collectHeartbeat(pool as never, "dep", "2.0.0", new Date(Date.now() - DAY))
-      assert.equal(result.gateways.usesMcpGateway, false)
-      assert.equal(result.gateways.usesSkillsGateway, false)
+      await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
+      const { sent, fetch } = recorder()
+      const start = Date.parse("2026-12-01T12:00:00Z")
+      let now = start
+      const down = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://down.test"], fetch, now: () => new Date(now) }
+      await sendHeartbeat(pool, down)
+      now = start + DAY
+      await assert.rejects(sendHeartbeat(pool, down), /not accepted/)
+      const up = { ...down, endpoints: ["https://example.test"] }
+      assert.ok(await sendHeartbeat(pool, up), "retried after the failed send")
+      assert.equal(sent.length, 1)
     } finally {
-      await pool.query("DELETE FROM session_events WHERE session_id = $1", [session])
-      await pool.query("DELETE FROM runs WHERE session_id = $1", [session])
+      await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.close()
     }
   })
