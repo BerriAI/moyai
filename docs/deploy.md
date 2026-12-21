@@ -34,7 +34,7 @@ Each part can be placed or skipped on its own:
 | To | Pass |
 | --- | --- |
 | Choose namespaces | `--namespace`, `--temporal-namespace`, `--opensandbox-namespace`, `--sandbox-namespace` |
-| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-version` |
+| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-commit` |
 | Use a Temporal you already run | `--temporal-address HOST:PORT` |
 | Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
 | Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
@@ -126,10 +126,12 @@ Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Tem
 
 ### Install OpenSandbox
 
-Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) from its release tag and put the same generated API key in both Kubernetes namespaces that need it.
+Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/opensandbox-group/OpenSandbox/blob/0ffc3cf1b75b88027dd208582366944e7bb0dd2d/manifests/HELM-DEPLOYMENT.md) from its pinned commit, `0ffc3cf1b75b88027dd208582366944e7bb0dd2d` (tag `release-1.3.1`), and put the same generated API key in both Kubernetes namespaces that need it.
 
 ```bash
-git clone --depth 1 --branch release-1.3.1 https://github.com/alibaba/OpenSandbox.git ../opensandbox-v1.3.1
+mkdir ../opensandbox-v1.3.1
+curl -fsSL https://github.com/opensandbox-group/OpenSandbox/archive/0ffc3cf1b75b88027dd208582366944e7bb0dd2d.tar.gz |
+  tar -xz -C ../opensandbox-v1.3.1 --strip-components 1
 helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
 
 kubectl create namespace opensandbox-system
