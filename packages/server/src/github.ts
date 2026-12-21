@@ -365,6 +365,22 @@ export class GitHubAccess {
     return { organization: scopeLabel, repositories }
   }
 
+  async canReceiveIssue(repository: string, installationId: number): Promise<boolean> {
+    const [owner, name] = repository.split("/")
+    if (!owner || !name || name === "." || name === ".." || !this.matchesOrganization(owner)) return false
+    const settings = await this.connections.settings()
+    const app = this.connections.app(settings)
+    if (!app || (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installationId))) return false
+
+    const response = await this.request(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/installation`, this.appJwt(app))
+    if (response.status === 404) return false
+    if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
+    const { data } = InstallationSchema.safeParse(await this.readJson(response))
+    return !!data && data.id === installationId && String(data.app_id) === app.id &&
+      data.account.login.toLowerCase() === owner.toLowerCase() && !data.suspended_at &&
+      permission(data.permissions.issues) !== "none"
+  }
+
   async isRegisteredGitHubLogin(login: string): Promise<boolean> {
     return this.connections.isRegisteredGitHubLogin(login)
   }

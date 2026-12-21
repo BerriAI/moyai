@@ -27,6 +27,14 @@ Select **Disconnect** to remove the GitHub account link from Moyai. To revoke au
 
 To enable GitHub watches and pull request review updates, open **Settings > Organization > GitHub > Set up webhook** as a Moyai administrator. Copy the webhook URL into your GitHub App, enable JSON deliveries, and subscribe to the events listed in Moyai. Choose **Generate secret**, then copy the new secret into your GitHub App before closing the dialog. Moyai encrypts it and won't show it again. If your GitHub App already has a signing secret, choose **Use an existing secret** instead. To rotate or clear it, choose **Manage webhook**. Changes take effect without a restart. If you previously supplied the signing secret through the deployment, save it in Moyai before relying on webhook delivery after upgrading.
 
+### Watch GitHub issues with a bot
+
+1. In your GitHub App on GitHub, enable **Issues** events and grant the app at least **Issues: Read** on the repositories it should watch. Reuse the webhook URL and signing secret you already configured in Moyai. There is no separate Moyai admin opt-in for each repository.
+2. Create a bot from the **GitHub Issues** template and open its private chat. For example, ask: “Watch `my-org/my-repo` for opened or reopened issues labeled `bug`. Summarize each report and flag any missing reproduction steps.” The bot saves a rule like `Watch GitHub issues in my-org/my-repo when opened, reopened with label "bug"` in its standing instructions. Ask it to change or remove a rule from the same chat.
+3. Open a matching issue on GitHub. The bot starts a background task with the issue snapshot if its owner has access under the existing GitHub connection. These tasks do not inherit the owner's interactive GitHub credentials; continue in a signed-in turn to inspect the repository or publish changes.
+
+Supported actions are `opened`, `reopened`, `edited`, `labeled`, `unlabeled`, `assigned`, `unassigned`, and `closed`. Omitting the label matches any issue. For `labeled` and `unlabeled`, the filter matches the label that changed.
+
 ## Optional deployment overrides
 
 Leave the Helm `github` values empty to configure your existing app in Settings. Existing deployments can retain these optional overrides:
