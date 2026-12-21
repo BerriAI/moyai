@@ -225,6 +225,9 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   let turn: TurnStream | undefined
   let previousPrincipal: string | null | undefined
   let nativeStateKey: string | undefined
+  // Once a field has been read, only resume an ID issued by a subsequent
+  // turn on this binding. Null blocks all resumes until we see a fresh ID.
+  let allowedNativeSessionId: string | null | undefined
   let nativeResetPending = false
   async function discardNativeState() {
     nativeResetPending = true
@@ -611,6 +614,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       )
       previousPrincipal = undefined
       nativeStateKey = undefined
+      allowedNativeSessionId = undefined
+      nativeResetPending = false
       if (bind) activity.bind(bind, 0)
       allowedOrigins = nextOrigins
       return reply.send({ ok: true })
@@ -796,8 +801,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
     // Claim the workspace before the first await, including checkpoint restore.
     const controller = activity.startRun(parsed.runId)
-    // An interrupt or lost stream can leave the caller with a stale resume ID.
-    if (turn?.nativeSessionId() === null || nativeResetPending) parsed.nativeSessionId = null
+    // The server can miss the retirement event and retry the old ID across
+    // multiple failed turns. An intervening turn alone cannot lift the fence.
+    if (allowedNativeSessionId !== undefined && parsed.nativeSessionId !== allowedNativeSessionId) {
+      parsed.nativeSessionId = null
+    }
     const resumePreparation = parsed.restoreUrl && process.env.MOYAI_ACP_PREWARM === "true" ? new AbortController() : undefined
     admissions.set(parsed.runId, "started")
     const pending = preparedMcp
@@ -960,6 +968,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             const local = onePassword.begin(parsed.onePasswordGrant, controller.signal, AsyncLocalStorage.bind((value: string) => {
               // A command can print the field into the adapter's private transcript
               // before stream redaction. Retire it before exposing the file path.
+              allowedNativeSessionId = null
               nativeStateKey = undefined
               stream.emit({ type: "native_session", nativeSessionId: null }, secrets)
               hasPersonalSecrets = true
@@ -1018,10 +1027,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
       .finally(async () => {
-        if (stream.nativeSessionId() === null) {
+        const nativeId = stream.nativeSessionId()
+        if (nativeId === null) {
           await discardNativeState().catch(() => {
             terminal = { type: "error", message: "Could not clear the private agent session." }
           })
+        } else if (allowedNativeSessionId !== undefined && nativeId !== undefined) {
+          allowedNativeSessionId = nativeId
         }
         if (resumePreparation) {
           resumePreparation.abort()

@@ -71,6 +71,8 @@ test("a field read retires native history even on recovery, replay and a racing 
   const resumeIds: Array<string | null> = []
   const runTurn: AcpBridge["runTurn"] = async (req, _dir, _signal, emit) => {
     resumeIds.push(req.nativeSessionId)
+    if (req.runId.startsWith("failed")) throw new Error("Adapter failed before session creation")
+    if (req.runId === "fresh") emit({ type: "native_session", nativeSessionId: "replacement" })
     if (req.runId === "read") {
       const server = req.additionalServers?.onepassword
       assert.ok(server)
@@ -87,10 +89,10 @@ test("a field read retires native history even on recovery, replay and a racing 
     emit({ type: "complete", text: "ok" })
   }
   t.mock.method(AcpBridge.prototype, "runTurn", runTurn)
-  const turn = (runId: string) => runner.inject({
+  const turn = (runId: string, nativeSessionId = "previous") => runner.inject({
     method: "POST", url: "/turns", payload: {
       sessionId: "session", runId, writerEpoch: 1, prompt: "test", modelId: "model",
-      nativeSessionId: "previous", onePasswordGrant: runId === "followup" ? undefined : "grant",
+      nativeSessionId, onePasswordGrant: ["unused", "read"].includes(runId) ? "grant" : undefined,
       harness: DEFAULT_HARNESSES[0], gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
       attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session", "x-moyai-run-id": runId, "x-moyai-harness-id": "claude-code" },
     },
@@ -108,6 +110,12 @@ test("a field read retires native history even on recovery, replay and a racing 
   assert.equal((await runner.inject("/turns/read/events?sessionId=session&epoch=1&after=0")).body, response.body)
   const interrupt = await runner.inject({ method: "POST", url: "/turns/read/interrupt" })
   assert.equal(interrupt.json().nativeSessionId, null)
-  assert.equal((await turn("followup")).json().type, "complete")
-  assert.deepEqual(resumeIds, ["previous", "previous", null])
+  // Simulate a worker missing the retirement, then failing twice before it
+  // can persist a replacement. Even a delayed retry must reject the old ID.
+  assert.equal((await turn("failed-1")).json().type, "error")
+  assert.equal((await turn("failed-2")).json().type, "error")
+  assert.match((await turn("fresh")).body, /"nativeSessionId":"replacement"/)
+  assert.equal((await turn("stale")).json().type, "complete")
+  assert.equal((await turn("resumed", "replacement")).json().type, "complete")
+  assert.deepEqual(resumeIds, ["previous", "previous", null, null, null, null, "replacement"])
 })
