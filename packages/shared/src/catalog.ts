@@ -23,6 +23,9 @@ export const HarnessEntrySchema = z.object({
   command: z.string(),
   args: z.array(z.string()).default([]),
   nativeStatePaths: z.array(z.string()).default([]),
+  // Workspace-relative file admin harness settings merge into before launch.
+  // Harnesses without one do not apply admin settings documents.
+  settingsFile: z.string().optional(),
   capabilities: HarnessCapabilitiesSchema,
   certified: z.boolean().default(true),
   description: z.string().default(""),
@@ -86,6 +89,7 @@ export const DEFAULT_HARNESSES: HarnessEntry[] = [
     command: "claude-code-acp",
     args: [],
     nativeStatePaths: [".claude"],
+    settingsFile: ".claude/settings.json",
     capabilities: {
       acpVersion: "1",
       supportsLoadSession: true,
