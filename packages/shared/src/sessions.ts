@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
 import { RuntimeProfileSchema } from "./catalog.js"
+import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
 
 export const SessionStatusSchema = z.enum([
@@ -84,6 +85,8 @@ export const SessionSchema = z.object({
   harnessId: z.string(),
   blueprintId: z.string(),
   modelId: z.string(),
+  // Null or absent means the model's default; set only for models that support it.
+  reasoningEffort: ReasoningEffortSchema.nullable().default(null),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   status: SessionStatusSchema.default("idle"),
   boardStage: BoardStageSchema.nullable().optional(),
@@ -189,6 +192,7 @@ export const CreateSessionInputSchema = z.object({
   harnessId: z.string().optional(),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
   folderId: z.string().nullable().optional(),
   boardStage: z.literal("backlog").optional(),
   parentSessionId: z.string().nullable().optional(),

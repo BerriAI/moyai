@@ -82,6 +82,7 @@ interface NewSession extends HarnessSubject {
   harnessId?: string
   blueprintId?: string
   modelId?: string
+  reasoningEffort?: Session["reasoningEffort"]
   folderId?: string | null
   boardStage?: Session["boardStage"]
   backlogDraft?: Session["backlogDraft"]
@@ -926,6 +927,7 @@ export class SessionOrchestrator {
       harnessId: harness.id,
       blueprintId: blueprint.id,
       modelId: params.modelId,
+      reasoningEffort: params.reasoningEffort ?? null,
       runtimeProfile: blueprint.runtimeProfile,
       status: "idle",
       nativeSessionId: null,
@@ -1988,7 +1990,16 @@ export class SessionOrchestrator {
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
     await repositories.revalidate?.()
-    const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
+    let gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
+    // Key-based deployments relay model calls in the runner, so the session's
+    // effort pick rides along in the policy it applies there.
+    if (session.reasoningEffort && gatewayModelMetadata?.policy
+      && (gatewayModelMetadata.policy.reasoningEffort || gatewayModelMetadata.policy.adaptiveThinking)) {
+      gatewayModelMetadata = {
+        ...gatewayModelMetadata,
+        policy: { ...gatewayModelMetadata.policy, reasoningEffort: session.reasoningEffort, reasoningEffortPinned: true },
+      }
+    }
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,

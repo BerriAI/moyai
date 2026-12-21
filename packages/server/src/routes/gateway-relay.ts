@@ -486,8 +486,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               }
               relaySpan.setAttribute("gen_ai.request.model", modelId)
             }
-            const policy = path === "/v1/messages/count_tokens" ? undefined
+            let policy = path === "/v1/messages/count_tokens" ? undefined
               : await gateway.modelPolicy(modelId, access.service ? null : access.userId, access.service ? undefined : revision)
+            // The owner's per-session effort pick replaces the harness's own choice,
+            // but only on the session's model: script subcalls keep their defaults.
+            if (session.reasoningEffort && !script && modelId === run.modelId
+              && policy && (policy.reasoningEffort || policy.adaptiveThinking)) {
+              policy = { ...policy, reasoningEffort: session.reasoningEffort, reasoningEffortPinned: true }
+            }
             if (script) {
               await checkOwner() // Discovery can outlast the turn.
               await checkScriptTeam()

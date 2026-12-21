@@ -4,8 +4,8 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel } from "@moyai/shared"
-import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, SkillRef } from "@moyai/shared"
+import { isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
+import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
@@ -26,6 +26,8 @@ export interface ModelEntry {
 
 interface ModelCapabilities extends ModelPolicy {
   chat: boolean | undefined
+  /** Effort levels the model accepts, in ascending order. Absent when unknown or unsupported. */
+  supportedEfforts?: ReasoningEffort[]
 }
 
 export const McpAuthStatusSchema = z.object({
@@ -57,6 +59,34 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
+/**
+ * Effort levels a deployment accepts, from LiteLLM's declared
+ * `reasoning_effort_levels` when present, else from its capability flags.
+ * Adaptive-thinking models take effort through output_config.
+ */
+function deploymentEfforts(info: Record<string, unknown>, reasoning: unknown, adaptive: unknown): ReasoningEffort[] | undefined {
+  const declared = info.reasoning_effort_levels
+  if (Array.isArray(declared)) {
+    const levels = REASONING_EFFORTS.filter(effort => declared.includes(effort))
+    return levels.length ? levels : undefined
+  }
+  if (reasoning !== true && adaptive !== true) return undefined
+  const levels = new Set<ReasoningEffort>(["low", "medium", "high"])
+  if (info.supports_minimal_reasoning_effort === true) levels.add("minimal")
+  if (info.supports_xhigh_reasoning_effort === true) levels.add("xhigh")
+  if (info.supports_max_reasoning_effort === true || adaptive === true) levels.add("max")
+  return REASONING_EFFORTS.filter(effort => levels.has(effort))
+}
+
+/** Levels every deployment of a model group accepts, so a pick cannot fail on one of them. */
+function sharedEfforts(entries: ModelCapabilities[]): ReasoningEffort[] | undefined {
+  if (!entries.length || !entries.every(entry => entry.supportedEfforts?.length)) return undefined
+  const shared = entries.map(entry => new Set(entry.supportedEfforts))
+    .reduce((left, right) => new Set([...left].filter(effort => right.has(effort))))
+  const levels = REASONING_EFFORTS.filter(effort => shared.has(effort))
+  return levels.length ? levels : undefined
+}
+
 function modelCapabilities(body: unknown) {
   const rows = record(body).data
   const deployments = new Map<string, ModelCapabilities[]>()
@@ -76,6 +106,7 @@ function modelCapabilities(body: unknown) {
       reasoningEffort: reasoning === true ? "medium" : undefined,
       ...(adaptive === true && { adaptiveThinking: true }),
       maxOutputTokens: typeof max === "number" && Number.isSafeInteger(max) && max > 0 ? max : undefined,
+      supportedEfforts: deploymentEfforts(record(model_info), reasoning, adaptive),
     }
     const existing = deployments.get(id)
     if (existing) existing.push(entry)
@@ -90,6 +121,7 @@ function modelCapabilities(body: unknown) {
       reasoningEffort: eligible.length && eligible.every(entry => entry.reasoningEffort) ? "medium" : undefined,
       ...(eligible.length > 0 && eligible.every(entry => entry.adaptiveThinking) && { adaptiveThinking: true }),
       maxOutputTokens: limits.length ? Math.min(...limits) : undefined,
+      supportedEfforts: sharedEfforts(eligible),
     })
   }
   return models
@@ -138,7 +170,7 @@ const nativeServerIds = ["a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c", "5ff0a778-1048-
 
 function policyFor(model?: ModelCapabilities): ModelPolicy | undefined {
   if (!model || model.chat === false || (!model.maxOutputTokens && !model.reasoningEffort)) return
-  const { chat: _, ...policy } = model
+  const { chat: _, supportedEfforts: _efforts, ...policy } = model
   return policy
 }
 
@@ -303,6 +335,13 @@ export class LiteLLMGateway {
 
   async modelPolicy(modelId: string, userId?: string | null, revision?: string): Promise<ModelPolicy | undefined> {
     return policyFor((await this.modelMetadata(userId, revision))?.get(modelId))
+  }
+
+  /** Effort levels a model accepts, for pickers. Undefined when unknown or unsupported. */
+  async supportedEfforts(modelId: string, userId?: string | null, revision?: string): Promise<ReasoningEffort[] | undefined> {
+    const account = this.login && userId ? await this.login.account(userId, revision) : undefined
+    const model = (await this.modelMetadata(userId, account?.revision ?? revision))?.get(modelId)
+    return model?.chat === false ? undefined : model?.supportedEfforts
   }
 
   async directModelMetadata(modelId: string) {

@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
-import type { Approval, HarnessEntry, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import { initializeAppearance } from "./appearance"
@@ -250,12 +250,25 @@ function App({ account, onAccountChange }: {
       return
     }
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
+    // A level picked for the previous model may not exist on this one.
+    if (!activeSessionId && modelId !== selectedModel) setDraftEffort(null)
     // The pick is also this person's starting model for new web and Slack sessions.
     setDraftChoice(current => ({ ...current, modelId }))
     if (!account) return
     onAccountChange({ preferredModelId: modelId })
     api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId)
       .catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
+  }
+  const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
+  const selectedEffort = activeSessionId ? activeSession?.reasoningEffort ?? null : draftEffort
+  const setSelectedEffort = async (reasoningEffort: ReasoningEffort | null) => {
+    if (!activeSessionId) {
+      setDraftEffort(reasoningEffort)
+      return
+    }
+    const { session } = await api.setSessionEffort(activeSessionId, reasoningEffort)
+    setActiveSession(current => current && current.id === session.id
+      ? { ...current, reasoningEffort: session.reasoningEffort } : current)
   }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
@@ -782,6 +795,7 @@ function App({ account, onAccountChange }: {
       await openCreatedSession(() => api.createSession({
         prompt, mentions,
         ...options,
+        ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,
         operationKey: `op-${crypto.randomUUID()}`,
       }, uploads), () => activeSessionIdRef.current, (detail) => {
@@ -951,6 +965,8 @@ function App({ account, onAccountChange }: {
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
             onChangeModel={setSelectedModel}
+            selectedEffort={selectedEffort}
+            onChangeEffort={setSelectedEffort}
             homeFolders={folders}
             homeFolderId={homeFolderId ?? null}
             onChangeHomeFolder={setHomeProject}

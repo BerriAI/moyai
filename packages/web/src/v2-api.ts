@@ -21,6 +21,7 @@ import type {
   KnowledgeResult,
   LiveSessionWake,
   ManualBoardStage,
+  ReasoningEffort,
   Run,
   SandboxPlugin,
   CreateSandboxPluginInput,
@@ -305,6 +306,7 @@ export const api = {
     harnessId?: string
     blueprintId?: string
     modelId?: string
+    reasoningEffort?: ReasoningEffort
     folderId?: string | null
     boardStage?: "backlog"
     operationKey?: string
@@ -314,6 +316,10 @@ export const api = {
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setSessionPinned: (id: string, pinned: boolean) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ pinned }) }),
+  setSessionEffort: (id: string, reasoningEffort: ReasoningEffort | null) =>
+    req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ reasoningEffort }) }),
+  modelEfforts: (modelId: string, signal?: AbortSignal) =>
+    req<{ efforts: ReasoningEffort[] }>(`/api/models/efforts?${new URLSearchParams({ model: modelId })}`, { signal }),
   sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`) =>
     req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
