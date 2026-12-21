@@ -1,7 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
-import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
+import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
 import type { Approval, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
@@ -197,15 +197,17 @@ function App({ account, onAccountChange }: {
     setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
   }), [])
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
-  // A new session starts on the model this person last picked, while their gateway still offers it.
-  const draft = resolveDraftChoice(models, draftChoice, account?.preferredModelId)
-  const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
-    ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draft)
   const accountId = account?.id
   const [profileState, setProfileState] = React.useState<{ owner?: string; profiles: SessionProfiles }>()
   const [profileError, setProfileError] = React.useState("")
   const profileRequest = React.useRef(0)
   const profiles = profileState?.owner === accountId ? profileState?.profiles : undefined
+  const personalDefaults = defaults && resolveSessionPreference(account?.sessionPreference, defaults,
+    id => harnesses.some(harness => harness.id === id), models, profiles)
+  const composerDefaults = personalDefaults ?? defaults
+  const draft = resolveDraftChoice(models, draftChoice, personalDefaults ? undefined : account?.preferredModelId)
+  const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
+    ? sessionChoice : selectDraftDefaults(models, composerDefaults ?? initialDefaults, draft)
   const refreshProfiles = React.useCallback(async () => {
     if (!accountId) return
     const request = ++profileRequest.current
@@ -240,6 +242,7 @@ function App({ account, onAccountChange }: {
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
   const [modelsLoading, setModelsLoading] = React.useState(true)
+  const awaitingPersonalProfile = account?.sessionPreference?.kind === "profile" && !draftChoice && !profiles && !profileError
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
@@ -251,8 +254,8 @@ function App({ account, onAccountChange }: {
       return
     }
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
+    else setDraftChoice(current => ({ ...current, modelId }))
     // The pick is also this person's starting model for new web and Slack sessions.
-    setDraftChoice(current => ({ ...current, modelId }))
     if (!account) return
     onAccountChange({ preferredModelId: modelId })
     api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId)
@@ -794,7 +797,7 @@ function App({ account, onAccountChange }: {
       return
     }
     if (!activeSessionId) {
-      const options = draftSessionOptions(models, selectedModel, draft, defaults, Boolean(account), modelError)
+      const options = draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError)
       await openCreatedSession(() => api.createSession({
         prompt, mentions,
         ...options,
@@ -944,7 +947,7 @@ function App({ account, onAccountChange }: {
             approvals={approvals}
             harnesses={harnesses}
             models={models}
-            modelsLoading={modelsLoading}
+            modelsLoading={modelsLoading || awaitingPersonalProfile}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
             profiles={profiles}

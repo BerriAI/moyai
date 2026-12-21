@@ -93,6 +93,34 @@ async function moyai(t: TestContext, options = config, store = new MemoryStore()
 }
 
 describe("accounts, roles and settings", () => {
+  it("saves and clears a personal session default without changing other accounts or the last model", async t => {
+    const { call, cookieFrom } = await moyai(t)
+    const cookie = "__Host-moyai_account"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), cookie)
+    const created = await call("POST", "/api/admin/users", admin,
+      { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    assert.equal(created.statusCode, 201)
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), cookie)
+    const adminId = (await call("GET", "/api/me", admin)).json().user.id
+    const accountId = created.json().user.id
+    const save = (choice: object | null, id = accountId) => call("PUT", "/api/me/session-preference", member, { accountId: id, choice })
+    const profile = { kind: "profile", id: "review" }
+    assert.equal((await save(profile)).statusCode, 400)
+    assert.equal((await call("PUT", "/api/profiles/review", member, { harnessId: "codex", modelId: "openai/gpt-5" })).statusCode, 200)
+    assert.equal((await save(profile, adminId)).statusCode, 409)
+    for (const choice of [{ kind: "harness", id: "codex" }, { kind: "model", id: "openai/gpt-5" }, profile]) {
+      assert.equal((await save(choice)).statusCode, 200)
+      assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, choice)
+      assert.equal((await call("GET", "/api/me", admin)).json().sessionPreference, null)
+    }
+    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "another-model" })).statusCode, 200)
+    assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, profile)
+    assert.equal((await save(null)).statusCode, 200)
+    const me = (await call("GET", "/api/me", member)).json()
+    assert.equal(me.sessionPreference, null)
+    assert.equal(me.preferredModelId, "another-model")
+  })
+
   it("refuses to start without a database, so a restart cannot reopen first-run setup", async () => {
     await assert.rejects(createServer({ config }), /requires DATABASE_URL/)
   })

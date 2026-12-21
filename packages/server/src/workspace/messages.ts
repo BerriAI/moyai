@@ -1,12 +1,13 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import type { InputFiles, Session, SessionEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, resolveSessionPreference, type InputFiles, type Session, type SessionEvent } from "@moyai/shared"
 import type { KnownBlock } from "@slack/web-api"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
-import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
+import { preferredModel, readSessionPreference, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
+import { ProfileStore } from "../profiles.js"
 import { readHarnessPolicy, type HarnessPolicyConfig } from "../harness-policy.js"
 import { signInNotice } from "./sign-in-notice.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
@@ -237,6 +238,7 @@ export const turnWaitMs = 60 * 60_000
 
 export class WorkspaceMessages {
   private readonly box: SecretBox
+  private readonly profiles: ProfileStore
   private readonly sessionSecret: string
   private readonly publicUrl: string
   private readonly defaultModel: string
@@ -252,6 +254,7 @@ export class WorkspaceMessages {
   ) {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
+    this.profiles = new ProfileStore(store, this.box)
     this.publicUrl = stripTrailingSlashes(config.publicUrl)
     this.defaultModel = config.defaultModel
   }
@@ -960,12 +963,14 @@ export class WorkspaceMessages {
       if (!session) {
         context.progress?.("starting")
         const { disabled } = await readHarnessPolicy(this.store, { userId, teamId }, this.config)
-        const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled)
-        // The model this person last picked on the web or in Slack, while their gateway still offers it.
         const person = owner.account.directoryId ?? userId
-        const picked = await preferredModel(this.store, person)
-        const offered = picked && await this.listModels?.(userId, revision, { includeAutoRouterLabels: false }).catch(() => [])
-        if (picked && (!offered || offered.some(model => model.id === picked))) defaults.modelId = picked
+        const [base, picked, preference] = await Promise.all([
+          resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled),
+          preferredModel(this.store, person),
+          readSessionPreference(this.store, person),
+        ])
+        const offered = (picked || preference) ? await this.listModels?.(userId, revision, { includeAutoRouterLabels: false }).catch(() => []) : undefined
+        const defaults = picked && (!offered || offered.some(model => model.id === picked)) ? { ...base, modelId: picked } : base
         const selection = await route.openingSettings?.(defaults.modelId)
         if (route.openingSettings) {
           if (signal.aborted) return
@@ -973,11 +978,16 @@ export class WorkspaceMessages {
           if (await context.isCurrentInstallation?.() === false) return
         }
         if (typeof selection === "string") return selection
+        const personal = preference && !selection?.harnessId && !selection?.modelId && !selection?.botId && !selection?.blueprintId
+          ? resolveSessionPreference(preference, base, id => !disabled.has(id) && DEFAULT_HARNESSES.some(harness => harness.id === id),
+            offered ?? [], preference.kind === "profile" ? await this.profiles.all(userId) : undefined)
+          : undefined
         // Opening with only a model named is the person's own pick; saved first so a retry completes both.
         if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         session = await this.sessions.createSession({
           userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
           ...defaults,
+          ...personal,
           ...selection,
           conversation: {
             key: conversationKey,
