@@ -3526,8 +3526,7 @@ for (const approved of [true, false]) test(`only the linked owner can ${approved
   assert.equal(delivered.length, before + 1)
   const card = delivered.at(-1)!
   assert.deepEqual(card.target, target)
-  assert.doesNotMatch(JSON.stringify(card), /private-/)
-  assert.match(JSON.stringify(card.blocks), /publish_files/)
+  assert.doesNotMatch(JSON.stringify(card), /private-|publish_files/)
   const actions = card.blocks!.at(-1) as { block_id: string; elements: Record<string, unknown>[] }
   const tap = (ts: string, who = "U2", channel = target.channel, index = approved ? 0 : 1) => workspace.handleInteraction({
     type: "block_actions", team: { id: "T1" }, user: { id: who }, channel: { id: channel },

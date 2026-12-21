@@ -149,16 +149,16 @@ export class SlackNotices {
     } else if (typeof notice === "object") {
       const approval = await this.store.getApproval(notice.approvalId)
       if (run.finishedAt || approval?.runId !== runId || approval.status !== "pending") return
-      // Tool titles can include command lines. Never copy arguments or arbitrary titles to Slack.
+      // ACP supplies toolName from the tool call title, which can include private arguments.
       if (watch.managedBotId || !this.sessions.decideApproval || !sender || approval.sessionId !== session.id) {
         return notify("Review the pending approval in Moyai.")
       }
-      const tool = /^[\w.-]{1,160}$/.test(approval.toolName) ? approval.toolName : "Tool request"
+      const prompt = "A tool request needs your approval."
       const link = this.workspace.sessionLink(session.id)
       return notify({
-        text: `Approval required: ${tool}. Approve once or deny in Slack.`,
+        text: `${prompt} Approve once or deny in Slack.`,
         blocks: [
-          { type: "section", text: { type: "plain_text", text: `Approval required: ${tool}` } },
+          { type: "section", text: { type: "plain_text", text: prompt } },
           ...(link ? [{ type: "context" as const, elements: [{ type: "mrkdwn" as const, text: `Review details in Moyai ${link}` }] }] : []),
           { type: "actions", block_id: `moyai_approval:${watch.target.threadTs ?? unthreadedDM}`, elements: [
             { type: "button", action_id: "approve_once", value: approval.id, style: "primary", text: { type: "plain_text", text: "Approve once" } },
