@@ -2630,6 +2630,59 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("records allowlisted MCP and builtin tool failure classes on ACP spans", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const privateInput = randomUUID()
+    const text = (message: string) => ({ type: "text", text: message + "\n" + privateInput })
+    const raw = (message: string) => ({ rawOutput: { result: { content: [text(message)] } } })
+    const content = (message: string) => ({ content: [{ type: "content", content: text(message) }] })
+    const cases = [
+      ["mcp__moyai__github_workflow_runs", "github.workflow_runs_rate_limited", raw("Moyai tool error: github.workflow_runs_rate_limited")],
+      ["moyai: github_merge_pr", "github.merge_pr_not_mergeable", content("Moyai tool error: github.merge_pr_not_mergeable")],
+      ["mcp__moyai__github_close_pr", "github.close_pr_not_found", content("```\nMoyai tool error: github.close_pr_not_found")],
+      ["mcp__slack_files__download_profile_picture", "slack.avatar_user_not_found", content("Moyai tool error: slack.avatar_user_not_found")],
+      ["slack_files: download_profile_picture", "slack.avatar_interrupted", content("Moyai tool error: slack.avatar_interrupted")],
+      ["mcp__computer__browser", "computer.browser_navigation_timeout", content("Moyai tool error: computer.browser_navigation_timeout")],
+      ["Computer · browser", "computer.browser_navigation_network_error", raw("Moyai tool error: computer.browser_navigation_network_error")],
+      ["mcp__moyai__github_close_pr", undefined, raw("Moyai tool error: github.merge_pr_not_mergeable")],
+      ["moyai: github_workflow_runs", undefined, raw("Moyai tool error: github.workflow_runs_" + privateInput)],
+      ["mcp__computer__desktop", undefined, content("Moyai tool error: computer.browser_navigation_timeout")],
+      ["Read", "read.not_found", { rawOutput: "ENOENT: /workspace/" + privateInput }],
+      ["Read", "read.is_directory", content("EISDIR: illegal operation on a directory")],
+      ["Read", "read.permission_denied", { rawOutput: { error: { message: "EACCES: " + privateInput } } }],
+      ["Read", "read.too_large", content("File content exceeds maximum allowed tokens")],
+      ["Read", "read.invalid_arguments", content("Invalid offset")],
+      ["Read", "read.failed", {}],
+      ["Read", undefined, { ...content("ENOENT"), status: "completed" }],
+      ["WebSearch", "web_search.rate_limited", content("Received HTTP status 429")],
+      ["WebSearch", "web_search.timeout", content("Search timed out")],
+      ["WebSearch", "web_search.network_error", content("fetch failed")],
+      ["WebSearch", "web_search.invalid_arguments", content("Invalid query")],
+      ["WebSearch", "web_search.failed", content("Unexpected response")],
+    ] as const
+    const req = request()
+    await turn(bridge, { ...req, prompt: "tool-span-outcomes", env: { ...req.env,
+      ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(([name, , terminal]) => ({ name, terminal }))) } })
+
+    const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
+    assert.equal(spans.length, cases.length)
+    for (const [index, [name, errorClass]] of cases.entries()) {
+      const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + index)
+      assert.ok(span, name)
+      assert.equal(span.attributes["moyai.tool.error.type"], errorClass, name)
+      if (errorClass) {
+        assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: errorClass }, name)
+        assert.deepEqual(span.events.map(event => event.attributes?.["exception.message"]), [errorClass], name)
+      }
+      assert.ok(!JSON.stringify({ status: span.status, attributes: span.attributes, events: span.events }).includes(privateInput), name)
+    }
+  })
+
   it("streams redacted agent_thought_chunk and plan updates", async t => {
     const bridge = new AcpBridge({ toolUpdateIntervalMs: 0 })
     t.after(() => bridge.close())

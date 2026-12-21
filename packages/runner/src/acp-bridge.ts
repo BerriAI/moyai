@@ -26,6 +26,7 @@ import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, 
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import { readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -275,10 +276,9 @@ function pullRequestFailureOutput(update: ToolCall | ToolCallUpdate, name: strin
   }
 }
 
-function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
+function toolFailureSignals(update: ToolCall | ToolCallUpdate, tool: {
   details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
-}, permissionDenial?: string) {
-  if (permissionDenial) return "permission denied"
+} = {}) {
   const raw = update.rawOutput
   const error = field(raw, "error")
   const signals = [
@@ -298,9 +298,36 @@ function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
     }
   }
   signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
-  for (const signal of signals) {
-    const text = signal && (signal.length > FAILURE_SIGNAL_WINDOW * 2
-      ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
+  return signals.map(signal => signal && (signal.length > FAILURE_SIGNAL_WINDOW * 2
+    ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal))
+}
+
+function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string) {
+  if (name === "Read" || name === "WebSearch") {
+    for (const text of toolFailureSignals(update)) {
+      if (!text) continue
+      const errorClass = readBuiltinToolErrorClass(name, text)
+      if (errorClass) return errorClass
+    }
+    return name === "Read" ? "read.failed" : "web_search.failed"
+  }
+  const raw = update.rawOutput
+  for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
+    if (!Array.isArray(blocks)) continue
+    for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+      const value = field(block, "type") === "content" ? field(block, "content") : block
+      if (field(value, "type") !== "text") continue
+      const errorClass = readToolErrorClass(name, textField(value, "text"))
+      if (errorClass) return errorClass
+    }
+  }
+}
+
+function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
+  details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
+}, permissionDenial?: string) {
+  if (permissionDenial) return "permission denied"
+  for (const text of toolFailureSignals(update, tool)) {
     if (!text) continue
     const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
     if (httpStatus) return `HTTP ${httpStatus}`
@@ -1809,7 +1836,9 @@ export class AcpBridge {
                 }
                 activeTools.delete(callId)
                 if (isError) {
-                  const reason = toolCallFailureReason(update, tool, denial)
+                  const errorClass = !denial ? toolCallErrorClass(update, tool.name) : undefined
+                  if (errorClass) tool.span.setAttribute("moyai.tool.error.type", errorClass)
+                  const reason = errorClass ?? toolCallFailureReason(update, tool, denial)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
                 } else {

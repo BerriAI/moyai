@@ -1,8 +1,8 @@
 import { setTimeout as sleep } from "node:timers/promises"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { GitHubRepoName } from "@moyai/shared"
+import { GitHubRepoName, toolErrorContent, type GitHubActionErrorReason, type GitHubClassifiedAction } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, type GitHubAccess } from "../github.js"
+import { GitHubAccessError, GitHubApiError, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
 
 const PR_TEMPLATE_PATHS = [
   ".github/pull_request_template.md",
@@ -26,11 +26,30 @@ function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }] }
 }
 
-function fail(error: unknown) {
+function githubActionFailure(error: unknown, action: GitHubClassifiedAction): GitHubActionErrorReason {
+  const status = error instanceof GitHubApiError ? error.failureStatus
+    : error instanceof GitHubAccessError ? error.statusCode : undefined
+  switch (status) {
+    case 400: return "invalid_arguments"
+    case 401:
+    case 403: return "access_denied"
+    case 404: return "not_found"
+    case 405: return action === "merge_pr" ? "not_mergeable" : "conflict"
+    case 409: return "conflict"
+    case 422: return "validation_failed"
+    case 429: return "rate_limited"
+    default: return status !== undefined && status >= 500 ? "unavailable" : "failed"
+  }
+}
+
+function fail(error: unknown, action?: GitHubClassifiedAction) {
   const message = error instanceof GitHubAccessError
     ? error.message
     : error instanceof Error ? error.message : "GitHub request failed."
-  return { isError: true, content: [{ type: "text" as const, text: message }] }
+  const content = action
+    ? toolErrorContent(`github.${action}_${githubActionFailure(error, action)}`, message)
+    : { type: "text" as const, text: message }
+  return { isError: true, content: [content] }
 }
 
 async function readApiJson<T = unknown>(response: Response): Promise<T> {
@@ -45,7 +64,8 @@ async function readApiJson<T = unknown>(response: Response): Promise<T> {
     const detail = parsed && typeof parsed === "object" && "message" in parsed && typeof (parsed as { message?: unknown }).message === "string"
       ? (parsed as { message: string }).message
       : text.slice(0, 300) || `HTTP ${response.status}`
-    throw new GitHubAccessError(`GitHub API error (${response.status}): ${detail}`, response.status >= 400 && response.status < 500 ? response.status : 502)
+    throw new GitHubApiError(`GitHub API error (${response.status}): ${detail}`,
+      response.status >= 400 && response.status < 500 ? response.status : 502, githubHttpFailureStatus(response, detail))
   }
   return parsed as T
 }
@@ -158,7 +178,7 @@ async function requireReviewThread(
 
 export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
-  const wrap = <T>(fn: (input: T) => Promise<unknown>) => async (input: T) => {
+  const wrap = <T>(fn: (input: T) => Promise<unknown>, action?: GitHubClassifiedAction) => async (input: T) => {
     try {
       if (input && typeof input === "object" && "repository" in input &&
           (typeof input.repository !== "string" || !allowed.has(input.repository.toLowerCase()))) {
@@ -166,7 +186,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       }
       return ok(await fn(input))
     } catch (error) {
-      return fail(error)
+      return fail(error, action)
     }
   }
 
@@ -452,7 +472,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     })
     const pr = await readApiJson<Record<string, unknown>>(res)
     return { number: pr.number, state: pr.state, htmlUrl: pr.html_url }
-  }))
+  }, "close_pr"))
 
   server.registerTool("github_reopen_pr", {
     description: "Reopen a closed pull request.",
@@ -508,7 +528,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
       }),
     })
     return readApiJson(res)
-  }))
+  }, "merge_pr"))
 
   // --- PR Triage, Comments & Reviews ---
 
@@ -819,7 +839,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     })
     if (!res.ok) await readApiJson(res)
     return { ok: true, action, workflowId, ref }
-  }))
+  }, "workflow_runs"))
 
   // --- Issues & Repository Labels ---
 
