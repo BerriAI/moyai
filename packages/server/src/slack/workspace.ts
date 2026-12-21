@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { WebAPIPlatformError, WebClient, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
-import { definitelyRejected } from "./delivery.js"
+import { definitelyRejected, digestOf, type Receipt } from "./delivery.js"
 import { canSyncTo, postSessionThread, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps } from "./managed.js"
 import type { SlackAuthorship } from "./avatar.js"
@@ -27,6 +27,7 @@ const oauthStateKey = "slack:oauth-state"
 const oauthStateTtlMs = 10 * 60_000
 const refreshBufferMs = 5 * 60_000
 const profileLinkTtlMs = 5 * 60_000
+const agentThreadIntentMs = 15 * 60_000
 const statusRefreshMs = 60_000
 const statusLeaseMs = 2 * statusRefreshMs
 const statusUpdateMs = 1500
@@ -1173,6 +1174,38 @@ export class SlackWorkspace {
     await this.inbox.receive(request, linkId)
   }
 
+  /**
+   * A crash between the Slack post and the inbox ticket must not strand the
+   * posted thread. The intent persists alongside the delivery receipt until
+   * recovery settles it or, with no confirmed post, it expires.
+   */
+  async saveAgentThreadIntent(binding: { installation: string; senderId: string }, deliveryKey: string, text: string) {
+    const key = `slack:agent-thread:${binding.installation}:${digestOf(deliveryKey)}`
+    await this.store.updateGatewayGrant(key, async () =>
+      this.box.seal(key, { binding, deliveryKey, text, until: Date.now() + agentThreadIntentMs }))
+    return key
+  }
+
+  async clearAgentThreadIntent(key: string) {
+    await this.store.updateGatewayGrant(key, async () => null)
+  }
+
+  private async settleAgentThreads() {
+    for (const { key, encrypted } of await this.store.listGatewayGrants("slack:agent-thread:")) {
+      if (this.abort.signal.aborted) return
+      const intent = this.box.open<{
+        binding: { installation: string; senderId: string }; deliveryKey: string; text: string; until: number
+      }>(key, encrypted)
+      if (!intent) continue
+      const receipt = this.box.open<{ receipt?: Receipt }>(
+        intent.deliveryKey, await this.store.getGatewayGrant(intent.deliveryKey))?.receipt
+      // The inbox deduplicates on the posted message, so settling twice is safe.
+      if (receipt?.ts) await this.startAgentThread(intent.binding, receipt.channel, receipt.ts, intent.text)
+      else if (intent.until > Date.now()) continue
+      await this.clearAgentThreadIntent(key)
+    }
+  }
+
   private async dispatch(request: SlackRequest, settings: SlackSettings, admission?: Admission) {
     const { channel, ts, threadTs, userId, direct, isMention, isChannelReply, message } = request
     const event = slackRequestEvent(request)
@@ -1337,6 +1370,7 @@ export class SlackWorkspace {
 
   async recover() {
     await this.inbox.recover(request => this.steering.ignoresReply(request))
+    await this.settleAgentThreads()
     await this.notices.recover(this.abort.signal)
     await this.interactions.recover()
   }

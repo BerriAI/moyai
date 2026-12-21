@@ -1,4 +1,4 @@
-import { deliverOnce, digestOf, type Receipt } from "./delivery.js"
+import { definitelyRejected, deliverOnce, digestOf, type Receipt } from "./delivery.js"
 import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import { z } from "zod"
@@ -438,14 +438,29 @@ export class SlackToolAccess {
     if (this.wake) throw originOnly()
     if (!this.fromSlack || !this.nativeReply || this.steered) throw denied()
     const { bot } = await this.clients()
-    const receipt = await this.once(requestId, { channel, text }, async () => {
-      const sent = await bot.chat.postMessage({ channel, text, unfurl_links: false, unfurl_media: false })
-      if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
-      return { channel, ts: sent.ts }
-    }, () => this.checkPost(bot, channel, requestTs))
-    if (!receipt.ts) throw new WorkspaceError("Slack did not confirm delivery.")
-    await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text)
-    return { channel: receipt.channel, ts: receipt.ts }
+    // The intent outlives a crash between the Slack post and the inbox ticket:
+    // recovery settles any confirmed receipt into a session.
+    const intent = await this.workspace.saveAgentThreadIntent(this.binding, this.deliveryKey(requestId), text)
+    try {
+      const receipt = await this.once(requestId, { channel, text }, async () => {
+        const sent = await bot.chat.postMessage({ channel, text, unfurl_links: false, unfurl_media: false })
+        if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+        return { channel, ts: sent.ts }
+      }, () => this.checkPost(bot, channel, requestTs))
+      if (!receipt.ts) throw new WorkspaceError("Slack did not confirm delivery.")
+      await this.workspace.startAgentThread(this.binding, receipt.channel, receipt.ts, text)
+      await this.workspace.clearAgentThreadIntent(intent)
+      return { channel: receipt.channel, ts: receipt.ts }
+    } catch (error) {
+      // A rejected post leaves nothing to recover. An ambiguous failure keeps
+      // the intent so recovery can settle a receipt that did commit.
+      if (definitelyRejected(error)) await this.workspace.clearAgentThreadIntent(intent)
+      throw error
+    }
+  }
+
+  private deliveryKey(requestId: string | number) {
+    return `slack:turn:${this.runId}:delivery:${digestOf(requestId)}`
   }
 
   // Commit the attempt before crossing the network. If Slack accepts a post
@@ -453,7 +468,7 @@ export class SlackToolAccess {
   async once<T extends Target>(
     requestId: string | number, payload: T, send: () => Promise<Receipt>, checkTarget?: () => Promise<void>,
   ): Promise<Receipt> {
-    const key = `slack:turn:${this.runId}:delivery:${digestOf(requestId)}`
+    const key = this.deliveryKey(requestId)
     return deliverOnce(this.store, this.box, key, payload, send, async () => {
       await this.validate()
       await checkTarget?.()
