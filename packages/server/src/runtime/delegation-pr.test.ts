@@ -112,6 +112,7 @@ async function setup(options: {
   repositoryStatus?: () => number
   repositoryName?: () => string
   repositoryPushPermission?: () => boolean | undefined
+  managedInstallation?: () => Response
   createStatus?: () => number
   pushError?: Parameters<typeof makeRunnerServer>[0]
   rebaseResult?: { status?: number; body: Record<string, unknown> }
@@ -179,11 +180,21 @@ async function setup(options: {
   const key = `workspace:github:link:${session.userId}`
   const box = new SecretBox(baseConfigValues.MOYAI_SESSION_SECRET, "moyai-github-v1")
   await store.updateGatewayGrant(key, async () => box.seal(key, { clientId: baseConfigValues.GITHUB_USER_APP_CLIENT_ID, login: "requester", token: scoped }))
+  if (options.managedInstallation) {
+    const appKey = "workspace:github:app"
+    await store.updateGatewayGrant(appKey, async () => box.seal(appKey, {
+      app: { id: 42, slug: "moyai-test", client_id: baseConfigValues.GITHUB_USER_APP_CLIENT_ID,
+        client_secret: baseConfigValues.GITHUB_USER_APP_CLIENT_SECRET, pem },
+      installations: [{ id: installation.id, organization: "Example" }],
+    }))
+  }
 
   const targetOrg = options.foreignRepo ? "ForeignOrg" : "Example"
 
   const github = new GitHubAccess(
-    loadConfig({ ...baseConfigValues, GITHUB_ORGANIZATION: targetOrg }),
+    loadConfig({ ...baseConfigValues, GITHUB_ORGANIZATION: targetOrg, ...(options.managedInstallation ? {
+      GITHUB_APP_ID: undefined, GITHUB_USER_APP_CLIENT_ID: undefined,
+    } : {}) }),
     async (resource, init?) => {
       const path = new URL(String(resource)).pathname
       const method = (init?.method ?? "GET").toUpperCase()
@@ -202,6 +213,7 @@ async function setup(options: {
       switch (path) {
         case "/repos/Example/project/installation":
           githubCalls.push("installation")
+          if (options.managedInstallation) return options.managedInstallation()
           return Response.json(installation)
         case "/app/installations/17/access_tokens":
           githubCalls.push("grant")
@@ -324,6 +336,42 @@ it("tells the agent how to proceed when GitHub does not confirm push access", as
   }
   assert.deepEqual(githubCalls, ["repository", "repository"])
   assert.equal(pushBodies.length, 0)
+})
+
+it("diagnoses managed GitHub App pull request write denials without retrying the write", async t => {
+  let push: boolean | undefined
+  let lookup = () => new Response(null, { status: 404 })
+  const { sessions, run, githubCalls, pushBodies, runnerServer } = await setup({
+    repositoryPushPermission: () => push,
+    managedInstallation: () => lookup(),
+  })
+  t.after(() => { runnerServer.close() })
+  const open = () => sessions.openPullRequestFromRun(run, prInput, [prInput.repository])
+
+  await assert.rejects(open(), {
+    statusCode: 403, reason: "app_not_installed",
+    message: /add this repository.*https:\/\/moyai\.example\.com\/api\/github\/install\/start/,
+  })
+  lookup = () => Response.json({ ...installation, permissions: { contents: "read" } })
+  push = false
+  await assert.rejects(open(), {
+    statusCode: 403, reason: "app_missing_contents_write",
+    message: /Contents: write.*https:\/\/github\.com\/organizations\/Example\/settings\/installations\/17/,
+  })
+  lookup = () => Response.json(installation)
+  await assert.rejects(open(), {
+    statusCode: 403, reason: "user_lacks_push", message: /linked account.*maintainer.*patch/,
+  })
+  lookup = () => new Response(null, { status: 503 })
+  await assert.rejects(open(), { statusCode: 403, reason: "repo_write_denied" })
+  assert.deepEqual(githubCalls, Array.from({ length: 4 }, () => ["repository", "installation"]).flat())
+  assert.equal(pushBodies.length, 0)
+
+  push = true
+  githubCalls.length = 0
+  assert.deepEqual(await open(), { url: "https://github.com/Example/project/pull/42" })
+  assert.equal(githubCalls.includes("installation"), false)
+  assert.equal(pushBodies.length, 1)
 })
 
 it("checks the requesting and approving scopes before creating, notifying or consuming a handoff", async t => {

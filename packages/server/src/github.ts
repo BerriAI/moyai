@@ -448,7 +448,8 @@ export class GitHubAccess {
     }
     const token = link?.token ?? await installationToken()
     const prUrl = (number: number) => ({ url: `https://github.com/${owner}/${name}/pull/${number}` })
-    return { link, repoPath, token, prUrl, owner: owner! }
+    const managedApp = settings && !this.connections.legacyClient && !this.connections.legacyApp ? app : null
+    return { link, repoPath, token, prUrl, owner: owner!, managedApp }
   }
 
   async apiRequest(
@@ -637,9 +638,34 @@ export class GitHubAccess {
     return token
   }
 
+  private async linkedPullRequestDenial(repoPath: string, owner: string, app: AppKey | null): Promise<GitHubAccessError> {
+    const guidance = "GitHub did not confirm push access to this repository for your linked account. Ask a repository maintainer to check your write access or open the pull request from your patch. Do not retry until access changes."
+    const denial = new GitHubAccessError(guidance, 403, "repo_write_denied")
+    if (!app) return denial
+
+    try {
+      const response = await this.request(`${repoPath}/installation`, this.appJwt(app))
+      if (response.status === 404) {
+        const url = new URL("/api/github/install/start", this.config.publicUrl)
+        return new GitHubAccessError(`The Moyai GitHub App is not installed on this repository. Ask an organization owner to add this repository to the installation: ${url.href}`, 403, "app_not_installed")
+      }
+      if (!response.ok) return denial
+      const { data: installation } = InstallationSchema.safeParse(await this.readJson(response))
+      if (!installation || installation.suspended_at || String(installation.app_id) !== app.id ||
+          installation.account.login.toLowerCase() !== owner.toLowerCase()) return denial
+      if (installation.permissions.contents !== "write") {
+        const url = this.manageUrl(installation.account.login, installation.id)
+        return new GitHubAccessError(`The Moyai GitHub App needs Contents: write on this repository. Ask an organization owner to grant or approve this permission: ${url}`, 403, "app_missing_contents_write")
+      }
+      return new GitHubAccessError(guidance, 403, "user_lacks_push")
+    } catch {
+      return denial
+    }
+  }
+
   async openSessionPullRequest(userId: string | undefined, input: OpenSessionPullRequest, push: (token: string) => Promise<void>,
     assertActive?: () => Promise<void>, mode: GitHubWriteMode = "user-or-app") {
-    const { link, repoPath, token, prUrl } = await this.repositoryCredential(userId, input.repository, "open-pr", mode)
+    const { link, repoPath, token, prUrl, owner, managedApp } = await this.repositoryCredential(userId, input.repository, "open-pr", mode)
     const response = await this.request(repoPath, token)
     if (!response.ok) throw pullRequestError(response.status)
     const parsedRepo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })
@@ -655,7 +681,7 @@ export class GitHubAccess {
       throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403, "repo_archived")
     }
     if (link && repo.permissions?.push !== true) {
-      throw new GitHubAccessError("GitHub did not confirm push access to this repository for your linked account. Ask a repository maintainer to check your write access or open the pull request from your patch. Do not retry until access changes.", 403, "repo_write_denied")
+      throw await this.linkedPullRequestDenial(repoPath, owner, managedApp)
     }
     const base = input.baseBranch ?? repo.default_branch
     if (input.branch === base || input.branch === repo.default_branch) {
