@@ -97,6 +97,9 @@ test("ready for review needs checks and every bot clean on the latest commit", (
   assert.equal(value({ bots: null }), "Status unknown")
   assert.equal(value({ reviews: [{ author: "a", state: "changes_requested" }] }), "Merge blocked")
   assert.equal(value({ mergeState: "ready", reviews: [{ author: "a", state: "approved" }] }), "Ready to merge")
+  assert.equal(value({ mergeState: "ready", reviews: [{ author: "helper[bot]", state: "approved" }] }), "Ready for review")
+  assert.equal(reviewFact([{ author: "helper[bot]", state: "approved" }]).value, "None yet")
+  assert.deepEqual([reviewStatus({ ...base, reviews: [{ author: "helper[bot]", state: "changes_requested" }] })].map(({ value, detail }) => [value, detail]), [["Needs work", "helper[bot]"]])
 })
 
 test("a finding informs but does not take Merge away when GitHub allows it", () => {
