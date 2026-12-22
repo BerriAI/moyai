@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { resolveSessionPreference } from "@moyai/shared"
 import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
 
 test("only the newest profile application stays current across async harness switches", async () => {
@@ -32,14 +33,27 @@ test("other sessions and accounts do not supersede a pending profile application
   assert.equal(requests.size, 0)
 })
 
-test("a draft uses its pick, then its chosen agent's model, then the person's last pick, each only while the gateway offers it", () => {
-  const models = [{ id: "anthropic/claude-haiku-5-5" }, { id: "openai/gpt-5.4" }]
-  const [haiku, gpt] = models.map(model => model.id)
-  assert.deepEqual(resolveDraftChoice(models, { modelId: gpt }, haiku), { modelId: gpt })
-  assert.deepEqual(resolveDraftChoice(models, { modelId: "gone" }, haiku), { modelId: haiku })
-  assert.deepEqual(resolveDraftChoice(models, { harnessId: "codex", modelId: "gone" }, haiku), { harnessId: "codex", modelId: gpt })
-  assert.deepEqual(resolveDraftChoice(models, { harnessId: "hermes" }, haiku), { harnessId: "hermes", modelId: haiku })
-  assert.deepEqual(resolveDraftChoice(models, undefined, "gone"), { modelId: undefined })
+test("a draft uses its pick or its chosen harness's model only while the gateway offers it", () => {
+  const gpt = "openai/gpt-5.4"
+  const models = [{ id: "anthropic/claude-haiku-5-5" }, { id: gpt }]
+  assert.deepEqual(resolveDraftChoice(models, { modelId: gpt }), { modelId: gpt })
+  assert.deepEqual(resolveDraftChoice(models, { modelId: "gone" }), { modelId: undefined })
+  assert.deepEqual(resolveDraftChoice(models, { harnessId: "codex", modelId: "gone" }), { harnessId: "codex", modelId: gpt })
+  assert.deepEqual(resolveDraftChoice(models, { harnessId: "hermes" }), { harnessId: "hermes", modelId: undefined })
+  assert.deepEqual(resolveDraftChoice(models), { modelId: undefined })
+})
+
+test("a web model pick is local to its draft and a fresh draft uses the available Settings default", () => {
+  const defaults = { harnessId: "claude-code", modelId: "anthropic/claude-sonnet-5" }
+  const preference = { kind: "model", id: "anthropic/claude-opus-5" } as const
+  const picked = "anthropic/claude-haiku-5"
+  const models = [defaults.modelId, preference.id, picked].map(id => ({ id }))
+  const currentModel = (offered: typeof models, draft?: { modelId: string }) => selectDraftDefaults(
+    offered, resolveSessionPreference(preference, defaults, () => true, offered) ?? defaults, resolveDraftChoice(offered, draft),
+  ).modelId
+  assert.equal(currentModel(models, { modelId: picked }), picked)
+  assert.equal(currentModel(models), preference.id)
+  assert.equal(currentModel(models.filter(model => model.id !== preference.id)), defaults.modelId)
 })
 
 test("uses the refreshed catalog default for both the picker and submission after disabling a draft agent", () => {
