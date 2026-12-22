@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -41,7 +41,7 @@ import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
-import { createCatalogRefresher } from "./catalogRefresh"
+import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
@@ -182,33 +182,30 @@ function App({ account, onAccountChange }: {
     decidedApprovals.current.add(id)
     setApprovals(current => current.filter(a => a.id !== id))
   }, [])
-  const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
+  const [models, setModels] = React.useState<ModelItem[]>([])
+  const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
+  const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
+  const accountId = account?.id
+  const onHarnessCatalogLoaded = React.useCallback((result: Awaited<ReturnType<typeof api.harnesses>>) => {
+    setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
+  }, [])
+  const { catalog: harnessCatalog, failed: harnessCatalogFailed, refresh: refreshHarnessCatalog, markFailed: markHarnessCatalogFailed } =
+    useScopedCatalog(api.harnesses, onHarnessCatalogLoaded, accountId)
+  const harnesses = harnessCatalog?.harnesses ?? []
+  const defaults = harnessCatalog?.defaults
   // Undefined until /api/harnesses reports the capability; stays undefined when
   // the catalog fails or an older server omits the field, so the composer
   // submits and lets the server decide instead of silently refusing.
-  const [queuesFollowUps, setQueuesFollowUps] = React.useState<boolean | undefined>(undefined)
-  const [yoloAllowed, setYoloAllowed] = React.useState(true)
-  const [models, setModels] = React.useState<ModelItem[]>([])
-  const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
-
-  const [defaults, setDefaults] = React.useState<SessionDefaults>()
-  const [harnessCatalogFailed, setHarnessCatalogFailed] = React.useState(false)
-  const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
-  const refreshHarnessCatalog = React.useMemo(() => createCatalogRefresher(api.harnesses, result => {
-    setHarnesses(result.harnesses)
-    setQueuesFollowUps(typeof result.queuesFollowUps === "boolean" ? result.queuesFollowUps : undefined)
-    setYoloAllowed(result.yoloAllowed !== false)
-    setDefaults(result.defaults)
-    setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
-  }), [])
+  const queuesFollowUps = typeof harnessCatalog?.queuesFollowUps === "boolean" ? harnessCatalog.queuesFollowUps : undefined
+  const yoloAllowed = harnessCatalogAllowsYolo(harnessCatalog)
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
-  const accountId = account?.id
   const [profileState, setProfileState] = React.useState<{ owner?: string; profiles: SessionProfiles }>()
   const [appliedProfile, setAppliedProfile] = React.useState<AppliedProfile>()
   const profileApplyRequests = React.useRef(new Map<string, symbol>())
-  const [profileError, setProfileError] = React.useState("")
+  const [profileFailure, setProfileFailure] = React.useState<{ owner: string; message: string }>()
   const profileRequest = React.useRef(0)
   const profiles = profileState?.owner === accountId ? profileState?.profiles : undefined
+  const profileError = profileFailure?.owner === accountId ? profileFailure?.message ?? "" : ""
   const personalDefaults = defaults && resolveSessionPreference(account?.sessionPreference, defaults,
     id => harnesses.some(harness => harness.id === id), models, profiles)
   const composerDefaults = personalDefaults ?? defaults
@@ -218,12 +215,12 @@ function App({ account, onAccountChange }: {
   const refreshProfiles = React.useCallback(async () => {
     if (!accountId) return
     const request = ++profileRequest.current
-    setProfileError("")
+    setProfileFailure(undefined)
     try {
       const { profiles } = await api.profiles()
       if (request === profileRequest.current) setProfileState({ owner: accountId, profiles })
     } catch (err) {
-      if (request === profileRequest.current) setProfileError(errorMessage(err))
+      if (request === profileRequest.current) setProfileFailure({ owner: accountId, message: errorMessage(err) })
     }
   }, [accountId])
   React.useEffect(() => {
@@ -237,7 +234,7 @@ function App({ account, onAccountChange }: {
   const onProfilesChange = (profiles: SessionProfiles) => {
     ++profileRequest.current
     setProfileState({ owner: accountId, profiles })
-    setProfileError("")
+    setProfileFailure(undefined)
   }
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
@@ -248,6 +245,7 @@ function App({ account, onAccountChange }: {
   const [recentSessionsError, setRecentSessionsError] = React.useState("")
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
+  const [modelLoadFailed, setModelLoadFailed] = React.useState(false)
   const [modelsLoading, setModelsLoading] = React.useState(true)
   const awaitingPersonalProfile = account?.sessionPreference?.kind === "profile" && !profiles && !profileError
   const personalDefaultStatus = draftPreferenceCatalogStatus(account?.sessionPreference, undefined, defaults, harnessCatalogFailed, awaitingPersonalProfile)
@@ -374,14 +372,14 @@ function App({ account, onAccountChange }: {
   React.useEffect(() => {
     let cancelled = false
     setModelError("")
+    setModelLoadFailed(false)
     setModelsLoading(true)
-    setHarnessCatalogFailed(false)
     const failed = (error: unknown) => {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
     }
     const catalog = Promise.all([
       refreshHarnessCatalog(() => !cancelled).catch(error => {
-        if (!cancelled) setHarnessCatalogFailed(true)
+        if (!cancelled) markHarnessCatalogFailed()
         failed(error)
       }),
       api.models().then((r) => {
@@ -399,6 +397,7 @@ function App({ account, onAccountChange }: {
       refreshSessions(() => !cancelled),
       (error) => {
         if (cancelled) return
+        setModelLoadFailed(true)
         setModelsLoading(false)
         setModels([])
         failed(error)
@@ -449,7 +448,7 @@ function App({ account, onAccountChange }: {
       clearRetry()
       unsubscribeSessions?.()
     }
-  }, [refreshSessions, refreshHarnessCatalog, accountId, gatewayRevision])
+  }, [refreshSessions, refreshHarnessCatalog, markHarnessCatalogFailed, accountId, gatewayRevision])
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
@@ -1111,7 +1110,10 @@ function App({ account, onAccountChange }: {
                 admin={isAdmin} allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
                 githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
                 gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}
-              harnesses={harnesses} models={models} modelsError={modelError}
+              harnesses={harnesses} defaults={defaults}
+              defaultLoading={modelsLoading || (!harnessCatalog && !harnessCatalogFailed) || awaitingPersonalProfile}
+              defaultError={harnessCatalogFailed}
+              models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
               onOpenSession={(id) => {

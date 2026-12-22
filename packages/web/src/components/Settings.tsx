@@ -3,7 +3,7 @@ import { DropdownMenu } from "radix-ui"
 import { BarChart3, Blocks, BookOpenText, Box, Check, Cpu, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
+import { api, type HarnessRoleScope, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
@@ -31,13 +31,17 @@ const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" 
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, connections, collapsed, onCollapse, onGatewayChange, harnesses, models, modelsError, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, connections, collapsed, onCollapse, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
   harnesses: HarnessEntry[]
+  defaults?: SessionDefaults
+  defaultLoading: boolean
+  defaultError: boolean
   models: ModelItem[]
   modelsError: string
+  modelLoadFailed: boolean
   profiles?: SessionProfiles
   profileError: string
   onProfilesChange: (profiles: SessionProfiles) => void
@@ -68,7 +72,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   ]
   const groups: Array<{ label: string; items: SettingsNavItem[] }> = [
     { label: "Account", items: [
-      ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["personal-credentials", "Personal credentials", KeyRound],
+      ["profile", "Profile", UserRound], ["session-preferences", "Session preferences", SlidersHorizontal], ["personal-credentials", "Personal credentials", KeyRound],
       ["knowledge", "Knowledge", BookOpenText],
       ...(!admin ? [["usage", "Usage", BarChart3], ["connections", "Connections", Plug]] as SettingsNavItem[] : []),
     ] },
@@ -92,16 +96,20 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
-        {active === "profile" && account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
-          harnesses={harnesses} models={models} profiles={profiles} />}
         {active === "knowledge" && <KnowledgeSettings key={account?.id} />}
         {active === "personal-credentials" && <>
           <PanelHeader title="Personal credentials" description="Only you can use these credentials in Moyai." />
           <PersonalSecrets />
           {account?.personalGateway && <PersonalGateway key={account.id} accountId={account.id} />}
         </>}
-        {active === "profiles" && <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
-          onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />}
+        {active === "session-preferences" && <div className="settings-section">
+          <PanelHeader title="Session preferences" />
+          {account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
+            harnesses={harnesses} defaults={defaults} defaultLoading={defaultLoading} defaultError={defaultError}
+            models={models} modelLoadFailed={modelLoadFailed} profiles={profiles} profileError={profileError} />}
+          <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
+            onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />
+        </div>}
         {active === "usage" && (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>
             <UsageAnalyticsPanel onOpenSession={onOpenSession} />
@@ -820,11 +828,11 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
   }
 
   return <div className="settings-section-group">
-    <h3 className="settings-subheading">Session defaults</h3>
+    <h3 className="settings-subheading">Workspace session defaults</h3>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
       <div className="settings-card-body">
-        <p className="management-muted">Choose the organization’s default harness and model for new sessions. Personal defaults can override these settings.</p>
+        <p className="management-muted">Choose the fallback harness and model for new sessions when someone hasn’t set an available personal default in Session preferences.</p>
         {modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
         <div className="settings-form-grid">
           <Field label="Default harness">
@@ -841,7 +849,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
         </div>
       </div>
       <footer className="settings-card-footer">
-        <span role="status" className="management-muted">{saved ? "Session defaults saved." : ""}</span>
+        <span role="status" className="management-muted">{saved ? "Workspace session defaults saved." : ""}</span>
         <Button type="submit" disabled={busy || !Object.keys(draft).length}>Save changes</Button>
         <Button type="button" variant="outline" disabled={busy || (!data.harnessId && !data.modelId && !Object.keys(draft).length)}
           onClick={() => void save({ harnessId: null, modelId: null })}>Reset to deployment defaults</Button>

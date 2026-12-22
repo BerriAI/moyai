@@ -39,7 +39,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
     "personal-credentials", "usage", "team", "roles", "members", "teams", "sso",
-    "security-privacy", "gateway", "harnesses", "profiles",
+    "security-privacy", "gateway", "harnesses", "session-preferences",
   ]) {
     const path = "/settings/" + section
     assert.deepEqual(parseAppRoute(path), { tab: "settings", section })
@@ -65,6 +65,7 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/skills/%E0%A4%A?q=check", "/skills?q=check"], ["/skills/name/?q=list-only", "/skills/name"],
     ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"], ["/settings/memory", "/settings"],
     ["/settings/session-defaults", "/settings/harnesses"],
+    ["/settings/profiles", "/settings/session-preferences"],
     ["/settings/connections?provider=unknown", "/settings/connections"],
     ["/settings/connections?provider=microsoft-teams", "/settings/connections?provider=microsoft-teams&view=workspace"],
     ["/connections", "/settings/connections"],
