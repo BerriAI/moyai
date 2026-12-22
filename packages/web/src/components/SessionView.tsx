@@ -92,6 +92,11 @@ interface SessionViewProps {
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
 
+/** The open session's detail can lack the last message the sidebar's list has, which titles fall back to. */
+function withLastMessage(session: Session, sessions: Session[]) {
+  return session.lastUserMessage ? session : { ...session, lastUserMessage: sessions.find(item => item.id === session.id)?.lastUserMessage }
+}
+
 export function SessionView({
   session,
   slackDestination,
@@ -251,8 +256,8 @@ export function SessionView({
 
   const slackSession = Boolean(session && slack.has(session.id))
   React.useEffect(() => {
-    document.title = session ? `${sessionTitle(session, slackSession, slackHeading)} · Moyai` : "New session · Moyai"
-  }, [session, slackSession, slackHeading])
+    document.title = session ? `${sessionTitle(withLastMessage(session, sessions), slackSession, slackHeading)} · Moyai` : "New session · Moyai"
+  }, [session, sessions, slackSession, slackHeading])
 
   React.useEffect(() => {
     setPanel(null)
@@ -460,7 +465,7 @@ export function SessionView({
     setDetailsOpen(!showDetails)
   }
   const isSlack = slack.has(session.id)
-  const title = botChat.bot?.name ?? sessionTitle(session, isSlack, slackHeading)
+  const title = botChat.bot?.name ?? sessionTitle(withLastMessage(session, sessions), isSlack, slackHeading)
   const parentTitle = parent && sessionTitle(parent, slack.has(parent.id))
   return (
     <div className="conversation">
