@@ -26,11 +26,18 @@ export function buildSessionUrl(currentHref: string, sessionId: string | null): 
 
 const SLACK_RETURN_KEY = "moyai:slack-return"
 
-export function parseSlackReturn(fragment: string) {
+/** Chat apps whose "sign in to Moyai again" prompts open `#<surface>_sign_in=<token>`. */
+export const CHAT_SIGN_IN_SURFACES = ["slack", "teams"] as const
+export type ChatSignInSurface = typeof CHAT_SIGN_IN_SURFACES[number]
+
+export function parseSlackReturn(fragment: string): { signIn: boolean; token: string; surface: ChatSignInSurface } | null {
   const params = new URLSearchParams(fragment)
-  const signIn = params.get("slack_sign_in")
-  const token = signIn || params.get("slack_profile_link")
-  return token ? { signIn: !!signIn, token } : null
+  for (const surface of CHAT_SIGN_IN_SURFACES) {
+    const token = params.get(`${surface}_sign_in`)
+    if (token) return { signIn: true, token, surface }
+  }
+  const token = params.get("slack_profile_link")
+  return token ? { signIn: false, token, surface: "slack" } : null
 }
 
 // A private Slack link stays in this tab through the sign-in redirect, a reload

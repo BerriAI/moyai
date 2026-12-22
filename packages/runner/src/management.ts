@@ -1,10 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
-import { mcpOperation, skillOperation } from "@moyai/shared"
+import { mcpOperation, safeManagementErrorDetail, skillOperation } from "@moyai/shared"
 import { readSkillZip } from "@moyai/shared/skill-archive"
 
 const catalog = z.object({ skills: z.array(z.string()), mcp: z.array(z.string()).default([]) })
 const rpc = z.object({ method: z.string(), params: z.object({ name: z.string().optional() }).passthrough().optional() })
+const relayError = z.object({ detail: z.unknown() })
 
 type Save = (name: string, bytes: Buffer) => Promise<string>
 
@@ -16,7 +17,9 @@ async function execute(send: (body: object) => Promise<Response>, body: object, 
   try {
     const response = await send(body)
     if (!response.ok) {
-      await response.body?.cancel()
+      const parsed = relayError.safeParse(await response.json().catch(() => undefined))
+      const detail = parsed.success ? safeManagementErrorDetail(parsed.data.detail) : undefined
+      if (detail) return message(`HTTP ${response.status}: ${detail}`, true)
       const reason = response.status === 409 ? "Reload the latest revision before editing or reviewing."
         : response.status === 403 ? "Check your gateway permissions."
         : response.status === 401 ? "Sign in with SSO again."
@@ -63,7 +66,7 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
     if (skills.length) {
       const operation: z.ZodTypeAny = z.discriminatedUnion("action", [skills[0], ...skills.slice(1)])
       server.registerTool("manage_skills", {
-        description: "Manage LiteLLM Skills Hub as the signed-in user. Upload a complete SKILL.md with supporting files or import from a repository. Check for pending review before reporting success. Use the latest revision for edits and reviews. Publish makes a skill public.",
+        description: "Manage LiteLLM Skills Hub as the signed-in user. To save a skill, upload a complete SKILL.md with supporting files or import from a repository directly without a draft scan. Check for pending review before reporting success. Use the latest revision for edits and reviews. Publish makes a skill public.",
         inputSchema: { operation },
       }, ({ operation }) => execute(send, { group: "skills", operation }, save))
     }

@@ -1,0 +1,134 @@
+.effort-trigger svg {
+  color: var(--ui-muted);
+  flex-shrink: 0;
+}
+
+.effort-menu {
+  width: 220px;
+  padding: 12px 14px;
+}
+
+.effort-head {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.effort-current {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ui-accent);
+}
+
+.effort-reset {
+  position: absolute;
+  right: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 50%;
+  background: none;
+  color: var(--ui-muted);
+  cursor: pointer;
+}
+
+.effort-reset:hover:not(:disabled) {
+  background: var(--ui-hover);
+  color: var(--ui-foreground);
+}
+
+.effort-reset:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.effort-model {
+  margin-top: 2px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ui-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.effort-track {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 12px 2px 4px;
+  height: 20px;
+}
+
+.effort-rail,
+.effort-fill {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 8px;
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+.effort-rail {
+  right: 0;
+  background: var(--ui-hover);
+}
+
+.effort-fill {
+  background: var(--ui-accent);
+}
+
+.effort-stop {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+.effort-stop .effort-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--ui-muted);
+  transition: transform 0.1s ease;
+}
+
+.effort-stop.reached .effort-dot {
+  background: color-mix(in srgb, var(--ui-accent) 40%, white);
+}
+
+.effort-stop.selected .effort-dot {
+  width: 16px;
+  height: 16px;
+  background: white;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.35);
+}
+
+.effort-stop:hover .effort-dot {
+  transform: scale(1.5);
+}
+
+.effort-stop.selected:hover .effort-dot {
+  transform: none;
+}
+
+.effort-ends {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--ui-muted);
+}

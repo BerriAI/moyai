@@ -69,7 +69,8 @@
 .task-message button { display: inline-flex; align-items: center; gap: 7px; font-weight: 510; color: var(--ui-accent); }
 /* Markdown body styles live in markdown.css (Markdown.tsx primitives). */
 .generated-image { margin: 0; width: fit-content; max-width: 100%; }
-.generated-image img { display: block; max-width: 100%; height: auto; border-radius: 8px; max-height: min(40vh, 380px); object-fit: contain; }
+.generated-image img, .generated-image video { display: block; max-width: 100%; height: auto; border-radius: 8px; max-height: min(40vh, 380px); object-fit: contain; }
+.generated-image figcaption { margin-top: 6px; color: var(--ui-muted); font-size: 13px; }
 .copy-response {
   display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 6px 8px;
   margin: 6px 0 0 -8px; color: var(--ui-muted); font-size: 13px; border-radius: 7px;
