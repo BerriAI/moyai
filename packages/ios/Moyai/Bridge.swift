@@ -43,6 +43,7 @@ enum BridgeMessage: Equatable {
 
 /// Exposes `window.moyaiDesktop` (the `DesktopBridge` in packages/shared/src/desktop.ts) with platform "ios",
 /// so the web UI's desktop features work unchanged. The app checks the sender of every message again.
+@MainActor
 enum Bridge {
   static let handlerName = "moyai"
   static let commandFunction = "__moyaiCommand"

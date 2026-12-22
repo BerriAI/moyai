@@ -22,6 +22,12 @@ enum QuickActions {
 }
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
+  /// The notification delegate must be set before launch ends, or a tap that launched the app is lost.
+  func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+    MainActor.assumeIsolated { Notifier.shared.start() }
+    return true
+  }
+
   func application(
     _ application: UIApplication, configurationForConnecting session: UISceneSession, options: UIScene.ConnectionOptions
   ) -> UISceneConfiguration {

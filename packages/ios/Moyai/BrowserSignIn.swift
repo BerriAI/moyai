@@ -117,7 +117,11 @@ final class LoopbackSignIn: @unchecked Sendable {
           starting.resume()
         case .failed(let error):
           self.starting = nil
+          listener.cancel()
           starting.resume(throwing: error)
+        case .cancelled:
+          self.starting = nil
+          starting.resume(throwing: CancellationError())
         default: break
         }
       }
@@ -205,7 +209,13 @@ final class BrowserSignIn: NSObject, ASWebAuthenticationPresentationContextProvi
     let session = ASWebAuthenticationSession(url: current.url(origin: origin), callbackURLScheme: "moyai") { _, _ in current.close() }
     session.presentationContextProvider = self
     self.session = session
-    session.start()
+    // Fails when another sheet is up or the app isn't active.
+    guard session.start() else {
+      current.close()
+      self.session = nil
+      attempt = nil
+      return nil
+    }
     let cookies = await current.cookies()
     if attempt === current { self.session?.cancel(); self.session = nil; attempt = nil }
     return cookies

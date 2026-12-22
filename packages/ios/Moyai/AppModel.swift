@@ -31,6 +31,7 @@ final class AppModel {
   @ObservationIgnored private var resumePath = "/"
   @ObservationIgnored private var retryTask: Task<Void, Never>?
   @ObservationIgnored private var pendingCommand: AppCommand?
+  @ObservationIgnored private var signInAttempt = 0
   private static let retrySeconds: UInt64 = 5
 
   var host: String { origin.flatMap { URL(string: $0)?.host(percentEncoded: false) } ?? "" }
@@ -168,8 +169,11 @@ final class AppModel {
 
   func signIn() async {
     guard let origin else { return }
+    signInAttempt += 1
+    let attempt = signInAttempt
     waitingForSignIn = true
-    defer { waitingForSignIn = false }
+    // A newer attempt cancels this one and keeps waiting.
+    defer { if attempt == signInAttempt { waitingForSignIn = false } }
     do {
       guard let cookies = try await browserSignIn.run(origin: origin), origin == self.origin else { return }
       await SignInStore.save(cookies, origin: origin)

@@ -12,7 +12,6 @@ struct MoyaiApp: App {
         .environment(model)
         .onOpenURL { model.openDeepLink($0) }
         .onAppear {
-          Notifier.shared.start()
           QuickActions.handler = { model.perform($0) }
           if model.screen == .starting { model.load() }
         }

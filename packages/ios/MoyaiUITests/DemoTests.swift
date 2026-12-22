@@ -1,18 +1,20 @@
 import XCTest
 
-/// Drives the app end to end against a Moyai server in dev mode (`MOYAI_TEST_SERVER_ADDRESS`, for example localhost:8787).
+/// Drives the app end to end against a Moyai server in dev mode (`MOYAI_TEST_SERVER_ADDRESS`, for example http://localhost:8787).
 /// CI records the simulator while this runs, so the steps pause long enough to follow.
+@MainActor
 final class DemoTests: XCTestCase {
-  private let app = XCUIApplication()
+  private var app: XCUIApplication!
   private var web: XCUIElement { app.webViews.firstMatch }
 
-  override func setUp() {
+  override func setUp() async throws {
     continueAfterFailure = false
+    app = XCUIApplication()
     app.launchArguments = ["-reset"]
   }
 
   func testConnectAndUseMoyai() throws {
-    let address = ProcessInfo.processInfo.environment["MOYAI_TEST_SERVER_ADDRESS"] ?? "localhost:8787"
+    let address = ProcessInfo.processInfo.environment["MOYAI_TEST_SERVER_ADDRESS"] ?? "http://localhost:8787"
     app.launch()
 
     // Connect, as a person would the first time.
