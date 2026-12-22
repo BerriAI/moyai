@@ -10,13 +10,13 @@ import { after, before, describe, it, test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { strToU8, zipSync } from "fflate"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable"
-import { SpanStatusCode, trace } from "@opentelemetry/api"
+import { context, SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
-import { AcpBridge, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
+import { AcpBridge, EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
 import { BACKGROUND_WAIT_INSTRUCTIONS, registerBackgroundWait } from "./background-wait.js"
 import { Computer } from "./computer/computer.js"
@@ -1618,6 +1618,52 @@ describe("ACP process reuse", () => {
       "disposed prepared process must not receive a prompt")
     assert.ok(active.some(line => line.pid !== prepared.pid && line.method === "session/prompt"),
       "fresh process must receive the prompt after cancel")
+  })
+
+  it("waits out a slow adapter during early attach up to the three-second deadline", { timeout: 30_000 }, async t => {
+    assert.equal(EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, 3_000)
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const previous = process.env.ACP_TEST_LOG
+    process.env.ACP_TEST_LOG = log
+    const flag = join(root, "attach-mcp")
+    const release = join(root, "release-attach")
+    await writeFile(flag, "gated")
+    t.after(async () => {
+      if (previous === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = previous
+      await rm(flag)
+      await rm(release, { force: true })
+    })
+    const upstream = createServer(async (request, response) => {
+      if (request.method === "DELETE") { response.writeHead(204).end(); return }
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      if (method === "initialize") response.setHeader("mcp-session-id", "slack")
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify({}))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(3000)), true)
+    const req = request()
+    const started = Date.now()
+    const pending = bridge.earlyAttachPreparedMcp({
+      runId: req.runId,
+      sessionId: req.sessionId,
+      writerEpoch: req.writerEpoch,
+      gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+      slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
+    })
+    // Hold the adapter's reply most of the way to the deadline.
+    await new Promise(resolve => setTimeout(resolve, 2_000))
+    await writeFile(release, "")
+    const result = await pending
+    assert.ok(Date.now() - started >= 2_000)
+    assert.equal(result.attached, true, "a reply inside the three-second deadline must still attach")
+    assert.deepEqual(result.servers, ["slack"])
   })
 
   it("cancelEarlyAttach before earlyAttachPreparedMcp blocks the attach but leaves the prepared entry alive", async t => {
@@ -4214,8 +4260,19 @@ describe("ACP prompt span timing events", () => {
     const dispatched: string[] = []
     const setupEndedAtDispatch = (runId: string, event: RunnerStreamEvent) => {
       if (event.type === "prepared_mcp_prompt") {
-        assert.ok(timingExporter.getFinishedSpans().some(span =>
+        const exported = timingExporter.getFinishedSpans()
+        assert.ok(exported.some(span =>
           span.name === "moyai.runner.acp.setup" && span.attributes["moyai.run_id"] === runId))
+        assert.ok(!exported.some(span =>
+          span.name === "moyai.runner.acp.prompt" && span.attributes["moyai.run_id"] === runId))
+        const byId = new Map(exported.map(span => [span.spanContext().spanId, span]))
+        let id = trace.getSpanContext(context.active())?.spanId
+        assert.ok(id)
+        while (id) {
+          const parent = byId.get(id)
+          assert.ok(parent, "the live prompt's context referenced a span that had not ended")
+          id = parent.parentSpanId
+        }
         dispatched.push(runId)
       }
     }
