@@ -109,6 +109,8 @@ async function setup(options: {
   matchingPrAfterOtherBase?: boolean
   /** Simulates a concurrent creation race: first pr-list empty, POST returns 422 duplicate, recovery pr-list returns a PR. */
   concurrentRace?: boolean
+  repositoryStatus?: () => number
+  createStatus?: () => number
   pushError?: { error: string; reason?: string; attempts?: number }
   rebaseResult?: { status?: number; body: Record<string, unknown> }
 } = {}) {
@@ -207,6 +209,7 @@ async function setup(options: {
           )
         case "/repos/Example/project":
           githubCalls.push("repository")
+          if (options.repositoryStatus?.() === 401) return new Response(null, { status: 401 })
           return Response.json({
             id: 7, owner: { login: "Example" }, name: "project",
             description: null, default_branch: "main", private: true, archived: false,
@@ -231,6 +234,7 @@ async function setup(options: {
             return Response.json([])
           }
           githubCalls.push("pr-create")
+          if (options.createStatus?.() === 503) return new Response(null, { status: 503 })
           if (options.concurrentRace) {
             return new Response("A pull request already exists for this branch.", { status: 422 })
           }
@@ -326,8 +330,12 @@ it("traces MCP pull request failures before push and on push conflict without ch
 
   const pushError = "The remote branch has newer commits. Update your branch before opening a pull request."
   const reason = "non_fast_forward"
+  let repositoryStatus = 200
+  let createStatus = 201
   const { config, sessions, run, store, githubCalls, pushBodies, runnerServer } = await setup({
     pushError: { error: pushError, reason },
+    repositoryStatus: () => repositoryStatus,
+    createStatus: () => createStatus,
   })
   const app = Fastify()
   registerDelegation(app, config, store, sessions)
@@ -366,21 +374,37 @@ it("traces MCP pull request failures before push and on push conflict without ch
   assert.equal(success.content[0].text, "https://github.com/Example/project/pull/42")
   assert.equal(pushBodies.length, 2)
 
+  repositoryStatus = 401
+  assert.equal((await call()).isError, true)
+  assert.equal(pushBodies.length, 2)
+  repositoryStatus = 200
+  createStatus = 503
+  assert.equal((await call()).isError, true)
+
   const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.open_pull_request")
   assert.deepEqual(spans.map(span => span.status), [
     { code: SpanStatusCode.ERROR, message: "HTTP 403" },
     { code: SpanStatusCode.ERROR, message: "HTTP 422" },
     { code: SpanStatusCode.ERROR, message: "HTTP 409" },
     { code: SpanStatusCode.OK },
+    { code: SpanStatusCode.ERROR, message: "HTTP 403" },
+    { code: SpanStatusCode.ERROR, message: "HTTP 502" },
   ])
-  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "prepare", "push", "publish"])
-  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, undefined, reason, undefined])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.stage"]), ["prepare", "prepare", "push", "publish", "prepare", "publish"])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.push_reason"]), [undefined, undefined, reason, undefined, undefined, undefined])
   assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.failure_reason"]), [
     "repo_outside_grant",
     "default_branch_head",
     reason,
     undefined,
+    "github_auth_expired",
+    "github_api_error",
   ])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.status_code"]), [403, 422, 409, undefined, 403, 502])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.error_class"]),
+    ["GitHubAccessError", "GitHubAccessError", "GitHubAccessError", undefined, "GitHubAccessError", "GitHubAccessError"])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.upstream_status_code"]), [undefined, undefined, undefined, undefined, 401, 503])
+  assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.upstream_error_class"]), [undefined, undefined, undefined, undefined, "http", "http"])
 })
 
 it("records safe failure reasons for invalid arguments, handoff-required, and pre-MCP rejections", async t => {
@@ -414,6 +438,8 @@ it("records safe failure reasons for invalid arguments, handoff-required, and pr
   assert.equal(validateSpan.status.code, SpanStatusCode.ERROR)
   assert.equal(validateSpan.attributes["moyai.pull_request.failure_reason"], "invalid_arguments")
   assert.equal(validateSpan.attributes["moyai.pull_request.invalid_fields"], "commit")
+  assert.equal(validateSpan.attributes["moyai.pull_request.status_code"], 400)
+  assert.equal(validateSpan.attributes["moyai.pull_request.error_class"], "ValidationError")
   assert.ok(!JSON.stringify(validateSpan.attributes).includes(secretValue), "must not leak argument values into span attributes")
 
   // 2. Credential handoff required previously left the span status OK/UNSET with no failure reason.
@@ -443,6 +469,8 @@ it("records safe failure reasons for invalid arguments, handoff-required, and pr
   const invalidGrantSpan = exporter.getFinishedSpans().find(s => s.name === "http.delegation.invalid_grant")
   assert.equal(invalidGrantSpan?.attributes["moyai.delegation.failure_reason"], "invalid_grant")
   assert.equal(invalidGrantSpan?.attributes["moyai.delegation.tool"], "open_pull_request")
+  assert.equal(invalidGrantSpan?.attributes["moyai.pull_request.stage"], "authorize")
+  assert.equal(invalidGrantSpan?.attributes["moyai.pull_request.error_class"], "DelegationRejection")
 
   await store.updateRun(run.id, { status: "completed" })
   await tracer.startActiveSpan("http.delegation.inactive_grant", async parentSpan => {

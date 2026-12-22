@@ -1593,7 +1593,7 @@ export class SessionOrchestrator {
         ),
       })
     } catch {
-      throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
+      throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.", 502, "runner_unreachable")
     }
     const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown } | null
     if (response.ok) return body
@@ -1605,7 +1605,8 @@ export class SessionOrchestrator {
         throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
-    throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
+    throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status,
+      response.status === 401 ? "runner_unauthorized" : undefined)
   }
 
   private async pushSessionBranch(
@@ -1671,7 +1672,7 @@ export class SessionOrchestrator {
       }
       const parsed = RunnerGitRebaseResult.safeParse(rebased)
       if (!parsed.success) {
-        throw new GitHubAccessError("The session workspace returned an invalid rebase response.")
+        throw new GitHubAccessError("The session workspace returned an invalid rebase response.", 502, "invalid_rebase_response")
       }
       commit = parsed.data.commit
       options.span?.setAttribute("moyai.pull_request.rebased", true)
