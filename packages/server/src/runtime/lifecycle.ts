@@ -3947,8 +3947,9 @@ export class SessionOrchestrator {
     const retry = this.idleCheckpointRetries.get(s.id)
     const previousFailures = retry?.sandboxId === s.sandboxId && retry.lastActiveAt === s.lastActiveAt ? retry.failures : 0
     if (previousFailures && now < retry!.retryAt) {
-      // The reaper may reach the retry a tick or more after retryAt, so keep the lease ahead of it.
-      if (blueprint && now - retry!.renewedAt >= leaseSeconds(blueprint, runtime) * 500) {
+      // The reaper may reach the retry a tick or more after retryAt. Renewing every quarter lease, while the
+      // delay is capped at half a lease, leaves at least three quarters of a lease when the retry comes due.
+      if (blueprint && now - retry!.renewedAt >= leaseSeconds(blueprint, runtime) * 250) {
         retry!.renewedAt = now
         await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, runtime)).catch(() => {})
       }
