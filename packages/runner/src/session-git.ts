@@ -370,9 +370,10 @@ type CheckoutMismatch = "path" | "repository" | "branch" | "head" | "unresolved"
 
 export class GitPushError extends Error {
   constructor(message: string, statusCode: 409, reason?: RunnerGitPushConflictReason, checkoutMismatch?: CheckoutMismatch)
+  constructor(message: string, statusCode: 413, reason: "request_body_limit")
   constructor(message: string, statusCode: 403 | 404 | 502, reason: "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed")
   constructor(message: string, readonly statusCode: number,
-    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed",
+    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed" | "request_body_limit",
     readonly checkoutMismatch?: CheckoutMismatch) { super(message) }
 }
 
@@ -463,6 +464,9 @@ async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
         : relayStatus ? "relay_http" : error.killed && error.signal === "SIGTERM" ? "git_timeout"
           : /failed to connect|could not resolve|connection reset|timed out|early EOF|unexpected disconnect|remote end hung up/i.test(output)
             ? "relay_transport" : "git_exit")
+      if (relayStatus === "413") {
+        throw new GitPushError("The Git push exceeds Moyai's 64 MiB limit. Fetch the latest base branch if your checkout is stale. If your commits contain large files, remove them from the commits being pushed or share a patch instead.", 413, "request_body_limit")
+      }
       throw new GitPushError("Could not push the branch to GitHub. Try again shortly.", 502, "git_failed")
     })
   })

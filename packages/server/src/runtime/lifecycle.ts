@@ -1604,6 +1604,9 @@ export class SessionOrchestrator {
     const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown; checkoutMismatch?: unknown } | null
     if (response.ok) return body
     const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
+    if (path === "/git/push" && response.status === 413 && body?.reason === "request_body_limit") {
+      throw new GitHubAccessError(message, 413, body.reason)
+    }
     if (onPushConflict && (path === "/git/push" || path === "/git/rebase") && response.status === 409) {
       const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
       if (reason.success) {

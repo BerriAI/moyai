@@ -51,7 +51,7 @@ const installation = {
 }
 
 async function makeRunnerServer(
-  pushError?: { error: string; reason?: string; checkoutMismatch?: string; attempts?: number },
+  pushError?: { status?: number; error: string; reason?: string; checkoutMismatch?: string; attempts?: number },
   rebaseResult?: { status?: number; body: Record<string, unknown> },
 ) {
   const pushBodies: unknown[] = []
@@ -75,7 +75,7 @@ async function makeRunnerServer(
         const conflict = pushError && pushBodies.length <= failLimit
           ? { error: pushError.error, reason: pushError.reason, checkoutMismatch: pushError.checkoutMismatch }
           : false
-        res.writeHead(conflict ? 409 : 200, { "content-type": "application/json" })
+        res.writeHead(conflict ? pushError?.status ?? 409 : 200, { "content-type": "application/json" })
         res.end(JSON.stringify(conflict || { ok: true }))
       })
       return
@@ -782,6 +782,39 @@ it("records a checkout mismatch without changing the checkout conflict reason", 
   const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
   assert.equal(span?.attributes["moyai.pull_request.push_reason"], "checkout_changed")
   assert.equal(span?.attributes["moyai.pull_request.checkout_mismatch"], "checkout_branch")
+})
+
+it("reports an oversized push without retrying or publishing a pull request", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+  const message = "The Git push exceeds Moyai's 64 MiB limit. Fetch the latest base branch if your checkout is stale. If your commits contain large files, remove them from the commits being pushed or share a patch instead."
+  const { config, sessions, run, store, pushBodies, rebaseBodies, githubCalls, runnerServer } = await setup({
+    pushError: { status: 413, error: message, reason: "request_body_limit" },
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+  })
+  assert.equal(response.json().result.isError, true)
+  assert.equal(response.json().result.content[0].text, message)
+  const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
+  assert.equal(span?.attributes["moyai.pull_request.stage"], "push")
+  assert.equal(span?.attributes["moyai.pull_request.status_code"], 413)
+  assert.equal(span?.attributes["moyai.pull_request.failure_reason"], "request_body_limit")
+  assert.equal(pushBodies.length, 1)
+  assert.equal(rebaseBodies.length, 0)
+  assert.ok(!githubCalls.includes("pr-create"))
 })
 
 it("rebases and retries with a fresh relay capability when a push fails with non_fast_forward", async t => {
