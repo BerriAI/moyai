@@ -102,8 +102,14 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-state[data-tone="finished"] { color: var(--ui-success); }
 .sidebar-session[data-tone="working"] .session-title, .sidebar-session[data-tone="attention"] .session-title { font-weight: 560; }
 .sidebar-session[data-tone="quiet"] .session-title { color: color-mix(in srgb, var(--ui-foreground) 82%, transparent); font-weight: 450; }
-.session-prs { display: inline-flex; align-items: center; gap: 3px; color: var(--ui-pr, #8250df); font-variant-numeric: tabular-nums; }
-html[data-theme="dark"] .session-prs { color: #b392f0; }
+/* GitHub's PR state colours: open green, merged purple, closed red. */
+.session-prs { display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
+.session-prs[data-state="open"] { color: #1a7f37; }
+.session-prs[data-state="merged"] { color: #8250df; }
+.session-prs[data-state="closed"] { color: #cf222e; }
+html[data-theme="dark"] .session-prs[data-state="open"] { color: #3fb950; }
+html[data-theme="dark"] .session-prs[data-state="merged"] { color: #a371f7; }
+html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 .session-spinner { color: var(--ui-accent) !important; animation: session-spin 1s linear infinite; }
 @keyframes session-spin { to { rotate: 360deg; } }
 @media (prefers-reduced-motion: reduce) { .session-spinner { animation: none; } }
