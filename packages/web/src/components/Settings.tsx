@@ -854,7 +854,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
       <div className="settings-card-body">
-        <p className="management-muted">Choose the organization’s default harness and model for new sessions. Personal defaults and available recent model picks can override these settings.</p>
+        <p className="management-muted">Choose the organization’s default harness and model for new sessions. Personal defaults can override these settings.</p>
         {modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
         <div className="settings-form-grid">
           <Field label="Default harness">

@@ -209,7 +209,7 @@ function App({ account, onAccountChange }: {
   const personalDefaults = defaults && resolveSessionPreference(account?.sessionPreference, defaults,
     id => harnesses.some(harness => harness.id === id), models, profiles)
   const composerDefaults = personalDefaults ?? defaults
-  const draft = resolveDraftChoice(models, draftChoice, personalDefaults ? undefined : account?.preferredModelId)
+  const draft = resolveDraftChoice(models, draftChoice)
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
     ? sessionChoice : selectDraftDefaults(models, composerDefaults ?? initialDefaults, draft)
   const refreshProfiles = React.useCallback(async () => {
@@ -262,11 +262,6 @@ function App({ account, onAccountChange }: {
     }
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
     else setDraftChoice(current => ({ ...current, modelId }))
-    // The pick is also this person's starting model for new web and Slack sessions.
-    if (!account) return
-    onAccountChange({ preferredModelId: modelId })
-    api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId)
-      .catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
   }
   const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
   // A new model isn't persisted until send. Keep its pick off the previous model.
@@ -694,7 +689,7 @@ function App({ account, onAccountChange }: {
     }
     const current = activeSessionId
       ? `This session runs ${harnessName(selectedHarness)} with model ${selectedModel}.`
-      : `New sessions start with ${harnessName(selectedHarness)} and model ${selectedModel}.`
+      : `This draft uses ${harnessName(selectedHarness)} and model ${selectedModel}.`
     if (command.action === "model") {
       if (!command.modelId) {
         setFeedbackNotice(`${current} Pick another from the Model dropdown or send !model <model-id>.`)
@@ -717,7 +712,7 @@ function App({ account, onAccountChange }: {
     if (!activeSessionId) {
       setSelectedHarness(target.id)
       if (modelId) await setSelectedModel(modelId)
-      setFeedbackNotice(`New sessions start with ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
+      setFeedbackNotice(`This draft uses ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
       return
     }
     if (target.id === selectedHarness) {

@@ -7,6 +7,7 @@ import { api, ApiError } from "../v2-api"
 import { BotAvatar } from "./BotAvatar"
 import { BotSchedules } from "./BotSchedules"
 import { BotSharing } from "./BotSharing"
+import { BotGitHubIdentity } from "./BotGitHubIdentity"
 import { BotTools } from "./BotTools"
 import { BotDetails, BotEditor, BotTaskDialog } from "./BotsPanel"
 import { BotSlack } from "./BotSlack"
@@ -234,6 +235,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
             refresh={async () => { setBusy(true); await model.loadBot(); setBusy(false) }} />
             : <p className="management-muted">{editable ? "Everyone in this workspace can edit this public bot’s general settings."
               : "You have chat access. Only the owner can edit this bot."}</p>}
+          {owner && <BotGitHubIdentity bot={bot} busy={busy} update={update} />}
           {error && !confirm && <ErrorNotice>{error}</ErrorNotice>}
           {editable && <div className="bot-empty-actions">
             <Button disabled={busy || !!theirs} onClick={() => setEdit(true)}>Edit general settings</Button>

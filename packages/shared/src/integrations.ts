@@ -123,6 +123,9 @@ const generalSettings = {
   systemPrompt: z.string().default(""),
 }
 
+export const BotGitHubIdentity = z.enum(["owner", "app"])
+export type BotGitHubIdentity = z.infer<typeof BotGitHubIdentity>
+
 export const BotSchema = z.object({
   id: z.string(),
   ...generalSettings,
@@ -138,6 +141,9 @@ export const BotSchema = z.object({
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),
   maxChildSessions: z.number().int().min(0).default(5),
+  // Who GitHub sees when this bot's automation runs call GitHub tools: the
+  // bot owner's linked account, or the Moyai GitHub App.
+  githubIdentity: BotGitHubIdentity.optional(),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),

@@ -1363,6 +1363,8 @@ export class SlackWorkspace extends AgentChatSurface {
     if (!userId || !channel || !ts) return filter("invalid_event")
     if (isChannelReply && (rawText.includes(`<@${botUserId}>`) || rawText.includes(`<@${botUserId}|`))) return filter("mention_copy")
     if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return filter("aside")
+    // A reply that opens by tagging someone else is for them. Tagging this bot anywhere arrives as its own mention.
+    if (isChannelReply && /^\s*<@[UW][A-Z0-9]+(?:\|[^>]*)?>/.test(rawText)) return filter("addressed_to_other")
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? ts
