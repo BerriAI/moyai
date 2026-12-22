@@ -81,7 +81,11 @@ async function sessionView(t: TestContext, initialPath = "/") {
       profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,
     }),
   ))
-  const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
+  const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { workspace: true })))
+  const renderGitLab = async (workspace: boolean) => {
+    const { GitProviderAccess, gitProviders } = await server.ssrLoadModule("/components/GitProviderAccess.tsx") as typeof import("../src/components/GitProviderAccess")
+    await act(() => root.render(React.createElement(GitProviderAccess, { provider: gitProviders[0], workspace })))
+  }
   const renderSandboxes = () => act(() => root.render(React.createElement(SandboxesSettings)))
   const renderBoard = async (props: Partial<React.ComponentProps<typeof KanbanBoard>>) => {
     const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
@@ -93,7 +97,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderSandboxes, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderGitLab, renderSandboxes, renderBoard, submit, startBacklog, createSessionTimeline }
 }
 
 test("a board task waits for the personal profile and submits its harness and model", async t => {
@@ -318,6 +322,34 @@ test("generates and rotates a webhook secret without displaying it after dismiss
   assert.ok(generated !== previous && secret()?.value === generated)
   await click("Close dialog")
   assert.equal(secret(), null)
+})
+
+test("GitHub workspace setup does not attribute personal repositories to the app", async t => {
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path.endsWith("/github/status")) return Response.json({
+      configured: true, managedApp: true, installed: true, suspended: false, linkedAccount: "octocat", organizations: ["Example"],
+    })
+    if (path.endsWith("/github/repositories")) return Response.json({ repositories: [{ id: 1, fullName: "octocat/personal" }] })
+    return Response.json({ configured: false, url: "https://moyai.example.test/hooks/github" })
+  })
+  const { container, renderGitHub } = await sessionView(t)
+  await renderGitHub()
+  assert.equal(container.querySelector(".integration-access p")?.textContent, "Moyai GitHub App · Example")
+  assert.ok([...container.querySelectorAll("button")].some(button => button.textContent === "View your repositories"))
+})
+
+test("GitLab bot-only projects are available from workspace setup, not from personal account setup", async t => {
+  const fetched = t.mock.method(globalThis, "fetch", async (path: string) => path.endsWith("/gitlab/status")
+    ? Response.json({ configured: true, host: "gitlab.example.test", oauth: false, bot: true, connected: false })
+    : Response.json({ repositories: [] }))
+  const { container, renderGitLab } = await sessionView(t)
+  const hasProjects = () => [...container.querySelectorAll("button")].some(button => button.textContent === "View projects")
+  await renderGitLab(true)
+  assert.ok(hasProjects())
+  assert.equal(fetched.mock.calls.filter(call => String(call.arguments[0]).endsWith("/gitlab/repositories")).length, 1)
+  await renderGitLab(false)
+  assert.ok(!hasProjects())
+  assert.equal(fetched.mock.calls.filter(call => String(call.arguments[0]).endsWith("/gitlab/repositories")).length, 1)
 })
 
 test("files stay local until Send and a retry uploads only the failed file", async t => {

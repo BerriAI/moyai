@@ -63,7 +63,7 @@ main{text-align:center;max-width:26rem;padding:2rem}
 p{color:#9a9ba1;font-size:.92rem;line-height:1.5}
 a{display:inline-block;margin-top:1.1rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:.92rem;padding:.6rem 1.2rem;border-radius:.5rem}</style></head>
 <body><main><div class="badge">${ok ? "✓" : "✕"}</div><h1>${esc(heading)}</h1><p>${esc(detail)}</p>
-<a href="${esc(backUrl)}">Back to Moyai</a></main></body></html>`
+<a href="${esc(backUrl)}">Back to Connectors</a></main></body></html>`
 }
 
 function collectStringValues(value: unknown, out: string[] = []): string[] {
@@ -161,7 +161,7 @@ export function registerIntegrationRoutes(
         if (!server) return reply.status(404).send({ error: "Connector unavailable." })
         await connectorFlow.decorateAuthStatus(user.id, [server])
         if (server.userConnection === "needed") {
-          return reply.status(403).send({ error: "Connect this account in Integrations first." })
+          return reply.status(403).send({ error: "Connect this account in Connectors first." })
         }
         return { tools: await gateway.listMcpTools(user.id, serverId) }
       } catch (error) {
@@ -171,7 +171,7 @@ export function registerIntegrationRoutes(
     })
 
     const page = (heading: string, detail: string, ok: boolean) =>
-      connectorResultPage(heading, detail, ok, stripTrailingSlashes(config.publicUrl))
+      connectorResultPage(heading, detail, ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`)
     // Browser routes for a connector's per-user OAuth. The person must already
     // be signed in to Moyai; the sealed state binds the flow to their account.
     app.get("/api/integrations/connectors/:serverId/oauth/start", async (request, reply) => {

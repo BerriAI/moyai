@@ -138,17 +138,6 @@ export interface PoolStatus {
   totalCapacity: number
 }
 
-export interface TriggerStatus {
-  verificationRequired: boolean
-  triggers: Array<{
-    provider: "slack" | "webhook"
-    configured: boolean
-    verification: "slack-signature" | "bearer-token"
-    endpoint: string
-    accepting: boolean
-  }>
-}
-
 let signingOut = false
 
 export class ApiError extends Error {
@@ -568,7 +557,6 @@ export const api = {
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
-  triggerStatus: () => req<TriggerStatus>("/api/integrations/triggers/status"),
   listConnections: () => req<{ connections: Connection[] }>("/api/connections"),
   createConnection: (body: { provider: Connection["provider"]; displayName: string; scope?: Connection["scope"] }) =>
     req<{ connection: Connection }>("/api/connections", { method: "POST", body: JSON.stringify(body) }),

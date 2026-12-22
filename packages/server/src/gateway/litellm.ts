@@ -685,7 +685,7 @@ export class LiteLLMGateway {
   /**
    * The gateway's catalog of well-known remote connectors. Undefined when the
    * gateway predates the endpoint or won't share it with this user, so the
-   * Integrations page can fall back to the installed-only view.
+   * Connectors page can fall back to the installed-only view.
    */
   async listMcpCatalog(userId?: string, revision?: string): Promise<CatalogEntry[] | undefined> {
     if (this.settings && !(await this.settings.current())) return undefined

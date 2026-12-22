@@ -174,7 +174,7 @@ test("a surface that fills in the hooks gets the shared webhook, linking and rep
   for (let i = 0; i < 100 && !echo.sent.length; i++) await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(echo.sent.length, 1)
   assert.equal(echo.sent[0].ref.conversation, "dm-u1")
-  assert.match(echo.sent[0].reply.text, /Link Echo\. Paste this private code within five minutes: `u1\.[0-9a-f]{32}`/)
+  assert.match(echo.sent[0].reply.text, /Settings → Connections → Your accounts → Echo\. Paste this private code within five minutes: `u1\.[0-9a-f]{32}`/)
   // The shared linking route binds the code to the signed-in Moyai user (dev auth here).
   const code = /`([^`]+)`/.exec(echo.sent[0].reply.text)![1]
   assert.deepEqual((await app.inject({ method: "GET", url: "/api/integrations/echo" })).json(), { available: true, linked: false })

@@ -4,14 +4,13 @@ import type { TeamsStatus } from "@moyai/shared"
 import { api } from "../v2-api"
 import { Button } from "@/components/ui/button"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
-import { ChatSurfaceAccess } from "./ChatSurfaceAccount"
 import { AddToTeams, TeamsLogo } from "./TeamsSetup"
 
 /**
  * Admin setup for the Microsoft Teams bot: "Add to Microsoft Teams" does it from a Microsoft sign-in.
- * An existing Azure Bot can still be connected by hand. People link their own accounts in Integrations.
+ * An existing Azure Bot can still be connected by hand.
  */
-export default function MicrosoftTeams({ allowToolChoice }: { allowToolChoice?: boolean }) {
+export default function MicrosoftTeams() {
   const [status, setStatus] = React.useState<TeamsStatus>()
   const [error, setError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
@@ -65,8 +64,6 @@ export default function MicrosoftTeams({ allowToolChoice }: { allowToolChoice?: 
       <summary>{status.revision ? "Bot credentials" : "Advanced: use an existing Azure Bot"}</summary>
       <Button variant="outline" onClick={() => setDialog("connect")}>{manual}</Button>
     </details>}
-    {(status?.revision || status?.deployment) &&
-      <ChatSurfaceAccess key={status.revision} surface="teams" name="Microsoft Teams" allowToolChoice={allowToolChoice} />}
     {dialog && status && <ManagementDialog open onOpenChange={open => {
       if (!open && !busy) { setDialog(undefined); setError(""); refresh() }
     }} title={dialog === "disconnect" ? "Disconnect Microsoft Teams?" : manual}
