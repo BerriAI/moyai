@@ -549,8 +549,7 @@ export class SlackWorkspace extends AgentChatSurface {
     }
     const base = { channel, senderId, botUserId, ...(webMessages && { webMessages: true }) }
     // Never read the bot DM history. It can contain private linking codes.
-    // A DM session can still live in a thread, so keep its timestamp for links.
-    if (!threadTs || channel.startsWith("D")) return { ...base, ...(threadTs && { threadTs }), messages: [] }
+    if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
     const token = await this.activeBotToken(installation)
     if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
     const client = slackClient(token)
