@@ -700,7 +700,7 @@ for (const dm of [false, true]) {
     const web = posts.length
     const before = delivered.length
     const answers = () => delivered.slice(before).map(({ target, text }) => ({ ...target, text }))
-    const target = { channel: dm ? "D1" : "C1", ...(!dm && { threadTs: "1700.5" }), senderId: "U2" }
+    const target = { channel: dm ? "D1" : "C1", threadTs: "1700.5", senderId: "U2" }
     const emit = (runId: string, kind: "tool_call" | "assistant_segment" | "assistant_message" | "error", payload: Record<string, unknown>) =>
       (sessions as unknown as { emitEvent(...args: unknown[]): Promise<unknown> }).emitEvent(id, runId, kind, payload)
 
@@ -4746,20 +4746,21 @@ test("an unreadable catalog keeps the typed model ID", async t => {
   assert.equal((await store.getSession(starts[0].sessionId))!.modelId, "claude-opus-5-6")
 })
 
-test("DM commands change the DM's session instead of prompting the agent", async t => {
+test("commands in a DM thread change its session instead of prompting the agent", async t => {
   const { send, store, starts, turns, delivered, responses, workspace } = await sharedThread(t, opusCatalog)
   const dm = (text: string, ts: string, threadTs?: string) => send(slackEvent(text, "im", "U2", { ts, threadTs, parentUserId: threadTs && "U2" }))
   assert.match((await dm("!effort", "1900.100"))!, /Send me a task first/)
   assert.match((await dm("!allow <@U3>", "1900.101"))!, /direct messages are private/)
   assert.equal(await dm("!help", "1900.102"), slackCommandHelp)
   assert.equal((await store.listSessions()).length, 1)
-  // With no session yet, the command opens one.
-  assert.match((await dm("!model", "1900.103"))!, /Started a session.*Send a message here to give it a task/)
+  // Each top-level command opens its own thread and session.
+  const root = "1900.103"
+  assert.match((await dm("!model", root))!, /Started a session.*Reply in the thread on .*p1900103.* to give it a task/)
   const session = (await store.listSessions()).find(item => item.id !== starts[0].sessionId)!
-  assert.match((await dm("!model claude-opus-5-6", "1900.104"))!, /Switching to `anthropic\/claude-opus-5-6`/)
+  assert.match((await dm("!model claude-opus-5-6", "1900.104", root))!, /Switching to `anthropic\/claude-opus-5-6`/)
   assert.equal((await store.getSession(session.id))!.modelId, "anthropic/claude-opus-5-6")
-  assert.match((await dm(" /model", "1900.105"))!, /This session runs Claude Code with model `anthropic\/claude-opus-5-6`/)
-  const block = "moyai_pick_model:0.0"
+  assert.match((await dm(" /model", "1900.105", root))!, /This session runs Claude Code with model `anthropic\/claude-opus-5-6`/)
+  const block = `moyai_pick_model:${root}`
   assert.ok((delivered.at(-1)!.blocks as KnownBlock[]).some(item => item.block_id === block))
   assert.equal(starts.length, 1)
   const save = (user: string, actionTs: string, blockId: string, select: string, value: string, channel = "D1") => ({
@@ -4773,22 +4774,26 @@ test("DM commands change the DM's session instead of prompting the agent", async
   assert.equal((await store.getSession(session.id))!.modelId, "anthropic/claude-opus-5-6")
   await workspace.handleInteraction(save("U2", "1901.003", block, "pick_model", "openai/gpt-5"))
   assert.equal((await store.getSession(session.id))!.modelId, "openai/gpt-5")
-  // A harness switch moves the whole DM to the linked session.
+  // A harness switch moves the DM thread to the linked session.
   turns.switchHarness = async params => store.createSession({
     ...session, id: `sess-${randomUUID()}`, harnessId: params.harnessId, linkedFromSessionId: session.id,
   })
-  await workspace.handleInteraction(save("U2", "1901.004", "moyai_pick:0.0", "pick_agent", "codex"))
-  assert.match(responses.at(-1)!.text, /Switched to Codex.*This chat now continues there/)
+  await workspace.handleInteraction(save("U2", "1901.004", `moyai_pick:${root}`, "pick_agent", "codex"))
+  assert.match(responses.at(-1)!.text, /Switched to Codex.*now continues there/)
   const linked = (await store.listSessions()).find(item => item.linkedFromSessionId === session.id)!
-  await dm("do the thing", "1900.106")
+  await dm("do the thing", "1900.106", root)
   assert.equal(starts.at(-1)!.sessionId, linked.id)
   // Prompts meant for the agent still reach it.
-  await dm(" /review", "1900.107")
+  await dm(" /review", "1900.107", root)
   assert.equal(starts.length, 3)
+  assert.equal(starts.at(-1)!.sessionId, linked.id)
+  // Another top-level command leaves this thread's session alone.
+  assert.match((await dm("!model claude-opus-5-6", "1900.108"))!, /Started a session/)
+  assert.equal((await store.getSession(linked.id))!.modelId, linked.modelId)
 })
 
 test("a DM thread switching harness leaves the main chat's session claimed", async t => {
-  const { send, store, starts, workspace, installation } = await sharedThread(t)
+  const { send, store, starts, workspace, installation } = await sharedThread(t, opusCatalog)
   const { messages } = workspace
   await send(slackEvent("start", "im", "U2", { ts: "1900.100" }))
   const original = (await store.getSession(starts[1].sessionId))!
@@ -4796,7 +4801,18 @@ test("a DM thread switching harness leaves the main chat's session claimed", asy
   const [main, side] = [await link(), await link()]
   const bind = (conversation: string, from: string | null, to: string) =>
     messages.rebindConversation(installation, "U2", user.id, conversation, from, to)
+  // Chats from before DMs were threaded are bound to the whole DM.
+  await messages.aliasConversation(installation, "U2", { userId: user.id, teamId: user.teamId }, "D1:1900.100", "D1", original.id)
   assert.ok(await bind("D1", original.id, main))
+  // Pickers already posted in those chats still work.
+  await workspace.handleInteraction({
+    type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "D1" },
+    response_url: "https://hooks.slack.com/actions/T1/123/abc",
+    actions: [{ block_id: "moyai_pick_model:0.0", action_id: "save", action_ts: "1901.001" }],
+    state: { values: { "moyai_pick_model:0.0": { pick_model: { selected_option: { value: "openai/gpt-5" } } } } },
+  })
+  assert.equal((await store.getSession(main))!.modelId, "openai/gpt-5")
+  assert.notEqual(original.modelId, "openai/gpt-5")
   await messages.aliasConversation(installation, "U2", { userId: user.id, teamId: user.teamId }, "D1", "D1:1900.200", main)
   assert.ok(await bind("D1:1900.200", main, side))
   assert.equal((await messages.conversationSession(installation, "U2", user.id, "D1"))?.id, main)

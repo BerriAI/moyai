@@ -344,9 +344,9 @@ export class SlackSessionCommands {
     const link = withLink(this.sessionLink(session.id))
     const started = `Started a session running ${this.harnessName(catalog, session.harnessId)} with model ` +
       `\`${session.modelId}\`${link}.`
-    const { channel, threadTs, ts, direct } = request
+    const { channel, threadTs, ts } = request
     const originalCommand = threadTs === ts ? slackMessageUrl(channel, ts) : undefined
-    const hint = (thread: string) => direct && !threadTs ? "Send a message here to give it a task." : `Reply in ${thread} to give it a task.`
+    const hint = (thread: string) => `Reply in ${thread} to give it a task.`
     const task = `${started} ${hint(originalCommand ? `the thread on [your original command](${originalCommand})` : "this thread")}`
     // Slack shows blocks instead of the fallback text when a picker is available.
     const ready = (reply: string | WorkspaceReply): string | WorkspaceReply => {
