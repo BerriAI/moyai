@@ -12,6 +12,7 @@ import {
   OpenSessionPullRequest,
   ReasoningEffortSchema,
   readableTitle,
+  hasVisibleText,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
@@ -35,6 +36,7 @@ import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
+import { recordRunTiming } from "../telemetry.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -655,9 +657,25 @@ export function registerSessionRoutes(
     }
     eventStreams.add(reply.raw)
     const span = trace.getActiveSpan()
+    const liveAfter = Math.max(afterSeq, session.latestEventSeq)
+    const observedRuns = new Set<string>()
     const unsubscribe = orchestrator.watchEvents(id, afterSeq, evt => {
       if (reply.raw.writableEnded || reply.raw.destroyed) return
       reply.raw.write(`id: ${evt.seq}\ndata: ${JSON.stringify(evt)}\n\n`)
+      if (evt.runId && evt.seq > liveAfter && !observedRuns.has(evt.runId)) {
+        const kind = evt.kind === "status" && evt.payload.code === "long_wait" ? "progress"
+          : (evt.kind === "assistant_delta" || evt.kind === "assistant_segment" || evt.kind === "assistant_message") ? "assistant" : undefined
+        const text = kind === "progress" ? evt.payload.message : evt.payload.text
+        if (kind && typeof text === "string" && hasVisibleText(text)) {
+          const runId = evt.runId
+          const at = Date.now()
+          if (observedRuns.size >= 256) observedRuns.delete(observedRuns.values().next().value!)
+          observedRuns.add(runId)
+          void store.getRun(runId).then(run => {
+            if (run) recordRunTiming(store, run, "web", kind, at)
+          }).catch(() => {})
+        }
+      }
       if (evt.kind === "approval_request" && typeof evt.payload.approvalId === "string") {
         span?.addEvent("approval_request", { "moyai.approval_id": evt.payload.approvalId })
       }
