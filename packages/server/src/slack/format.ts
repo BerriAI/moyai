@@ -4,6 +4,8 @@ import remarkGfm from "remark-gfm"
 import remarkParse from "remark-parse"
 import { slackifyMarkdown } from "slackify-markdown"
 import { unified } from "unified"
+import { WorkspaceError } from "../workspace/messages.js"
+import { definitelyRejected, UnpublishedDeliveryError } from "./delivery.js"
 
 // Slack's limits: characters in one section, characters across a message's markdown blocks, and blocks in a message.
 const sectionLimit = 3_000
@@ -130,14 +132,25 @@ export function slackTableBlocks(text: string, link?: string, sanitize = (value:
     : { type: "section", text: { type: "mrkdwn", text: part.text }, expand: true })
 }
 
-/** Posts with table blocks, or as text alone if Slack refuses the blocks. A refusal means nothing was posted. */
-export async function withTableBlocks<T>(blocks: KnownBlock[] | undefined, post: (blocks?: KnownBlock[]) => Promise<T>) {
+/**
+ * Posts with table blocks, or as text alone if Slack refuses the blocks. A refusal means nothing was posted.
+ * `recheck` runs before that second post, since the destination may have changed since the first.
+ */
+export async function withTableBlocks<T>(
+  blocks: KnownBlock[] | undefined, post: (blocks?: KnownBlock[]) => Promise<T>, recheck?: () => Promise<void>,
+) {
   try {
     return await post(blocks)
   } catch (error) {
     if (!blocks || !(error instanceof WebAPIPlatformError)
       || !["invalid_blocks", "invalid_blocks_format", "msg_blocks_too_long"].includes(error.data.error)) throw error
     console.warn(`Slack refused table blocks: ${error.data.error}`)
-    return post()
   }
+  await recheck?.().catch(error => {
+    // Nothing was posted, so the caller can safely try again.
+    if (definitelyRejected(error)) throw error
+    throw new UnpublishedDeliveryError(error instanceof WorkspaceError ? error.message : "Could not recheck the Slack destination. Try again.",
+      error instanceof WorkspaceError ? error.statusCode : 503)
+  })
+  return post()
 }

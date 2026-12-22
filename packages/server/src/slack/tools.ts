@@ -96,7 +96,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   const input = message.extend({ requestTs })
   const send: ToolCallback<typeof input> = ({ text, requestTs, ...target }, extra) => result(async () => {
     const { bot, channel, threadTs } = await access.postTarget(target)
-    return access.once(extra.requestId, { channel, threadTs, text, requestTs }, async () => {
+    return access.once(extra.requestId, { channel, threadTs, text, requestTs }, async recheck => {
       // Only a leading address on a deliberate channel post is a broadcast.
       // Leave explanations, code, DMs and ordinary thread replies alone.
       const body = !access.wake && access.nativeReply && /^[CG]/.test(channel)
@@ -108,7 +108,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
         ...dmSessionTag(channel, threadTs, access.sessionId),
         channel, ...(threadTs && { thread_ts: threadTs }), text: safe(formatSlackReply(body)),
         ...(blocks && { blocks }), unfurl_links: false, unfurl_media: false,
-      }))
+      }), recheck)
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
       return { channel, ts: sent.ts }
     }, () => access.checkPost(bot, channel, requestTs))

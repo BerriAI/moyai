@@ -462,10 +462,10 @@ export class SlackToolAccess {
     const intent = await this.workspace.saveAgentThreadIntent(this.binding, this.deliveryKey(requestId), payload)
     let receipt: Receipt
     try {
-      receipt = await this.once(requestId, payload, async () => {
+      receipt = await this.once(requestId, payload, async recheck => {
         const sent = await withTableBlocks(tableBlocks, blocks => bot.chat.postMessage({
           channel, text, ...(blocks && { blocks }), unfurl_links: false, unfurl_media: false,
-        }))
+        }), recheck)
         if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
         return { channel, ts: sent.ts }
       }, () => this.checkPost(bot, channel, requestTs))
@@ -491,13 +491,14 @@ export class SlackToolAccess {
   // Commit the attempt before crossing the network. If Slack accepts a post
   // but the worker loses the response, a replay must not post a second copy.
   async once<T extends Target>(
-    requestId: string | number, payload: T, send: () => Promise<Receipt>, checkTarget?: () => Promise<void>,
+    requestId: string | number, payload: T, send: (recheck: () => Promise<void>) => Promise<Receipt>, checkTarget?: () => Promise<void>,
   ): Promise<Receipt> {
     const key = this.deliveryKey(requestId)
-    return deliverOnce(this.store, this.box, key, payload, send, async () => {
+    const check = async () => {
       await this.validate()
       await checkTarget?.()
       await this.checkThread(payload)
-    })
+    }
+    return deliverOnce(this.store, this.box, key, payload, () => send(check), check)
   }
 }
