@@ -7,7 +7,7 @@ import { api, ApiError } from "../v2-api"
 import { BotAvatar } from "./BotAvatar"
 import { BotSchedules } from "./BotSchedules"
 import { BotTools } from "./BotTools"
-import { BotEditor, BotTaskDialog } from "./BotsPanel"
+import { BotEditor, BotTaskDialog, useBotWrite } from "./BotsPanel"
 import { BotSlack } from "./BotSlack"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, Select, errorMessage } from "./ManagementUI"
 import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
@@ -147,7 +147,7 @@ export function BotChatSurface({ model, session, sessions, onOpenSession, onRevi
     {(error || model.botError) && <ErrorNotice>{error ? `${needsYou ? "Couldn’t load approvals" : "Couldn’t load work"}. ${error}` : model.botError}
       <Button variant="ghost" size="sm" onClick={() => { void refresh(); void model.loadBot() }}>Retry</Button>
     </ErrorNotice>}
-    {!activity && !error ? <p className="management-muted" role="status">{needsYou ? "Loading approvals…" : "Loading work…"}</p> : activity && (needsYou
+    {!activity && !error ? <p className="management-muted loading-hint" role="status">{needsYou ? "Loading approvals…" : "Loading work…"}</p> : activity && (needsYou
       ? activity.pendingApprovals.length ? <ul className="bot-work-list">{activity.pendingApprovals.map(approval => <li key={approval.id}>
         <div><strong>{approval.summary}</strong><small>{approval.sessionTitle}</small></div>
         <Button variant="outline" size="sm" onClick={() => { select(null); onReview(approval.sessionId, approval.id) }}>Review approval</Button>
@@ -179,12 +179,13 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   const { bot, setBot, select } = model
+  const writeBot = useBotWrite()
   const owner = bot?.ownerId === session.userId
   const activeTab = owner ? tab : "General"
   const visibility = bot?.visibility ?? "private"
   function saved(next: Bot) {
     setBot(next)
-    window.dispatchEvent(new Event("moyai:bots-updated"))
+    writeBot(next)
   }
   async function update(settings: Partial<Bot>) {
     if (!bot || busy) return
@@ -215,7 +216,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
         })}
       </div>}
       {!bot ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void model.loadBot()}>Retry</Button></ErrorNotice>
-        : <p className="management-muted" role="status">Loading settings…</p>
+        : <p className="management-muted loading-hint" role="status">Loading settings…</p>
         : activeTab === "General" ? <div className="bot-general">
           <dl><dt>Description</dt><dd>{bot.description || "No description"}</dd>
             {owner && <><dt>Instructions</dt><dd className="bot-instructions-preview">{bot.systemPrompt || "No instructions"}</dd></>}</dl>

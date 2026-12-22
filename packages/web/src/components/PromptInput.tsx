@@ -96,7 +96,7 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const open = Boolean(focused && (shortcut || match))
   const slash = (shortcut ?? match?.symbol) === "/"
   const { page } = useSkillCatalog(open && slash ? match?.query ?? "" : undefined)
-  const connectors = useMcpCatalog(api.listGatewayMcps, botId, open && !slash)
+  const connectors = useMcpCatalog("gateway-mcps", api.listGatewayMcps, botId, open && !slash)
   const query = match?.query.toLowerCase() ?? ""
   const commands = open && slash ? matchSlashCommands(query) : []
   const items = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query))

@@ -6,7 +6,7 @@ import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, Field, PanelHeader, errorMessage, useLoad } from "./ManagementUI"
 
 export function HindsightSettings() {
-  const { data: settings, setData, error } = useLoad<HindsightSettingsView>(api.hindsightSettings)
+  const { data: settings, setData, error } = useLoad<HindsightSettingsView>(["hindsight-settings"], api.hindsightSettings)
   const [userId, setUserId] = React.useState("")
   const [botId, setBotId] = React.useState("")
   const [url, setUrl] = React.useState("")
@@ -80,7 +80,7 @@ export function HindsightSettings() {
       )}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
-    {!settings && !error && <p role="status">Loading memory settings…</p>}
+    {!settings && !error && <p className="loading-hint" role="status">Loading memory settings…</p>}
     {settings && <>
       {formError && <ErrorNotice>{formError}</ErrorNotice>}
       <form className="management-form" onSubmit={submit}>

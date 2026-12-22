@@ -1,14 +1,34 @@
 import React from "react"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Target } from "lucide-react"
 import type { Blueprint, Bot, Session } from "@moyai/shared"
+import { useQueryClient } from "@tanstack/react-query"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
 import { BotOutcomeRows, NewOutcome, useOutcomes } from "./OutcomesPanel"
 import "./bots.css"
+
+const botsKey = ["bots"]
+const noBots: Bot[] = []
+type BotList = Awaited<ReturnType<typeof api.listBots>>
+
+/**
+ * Every bot write ends here. The saved bot shows at once in the cached list, then every bot list is read again.
+ * That read replaces one still in flight, so a response that started before the write never lands after it.
+ */
+export function useBotWrite() {
+  const queryClient = useQueryClient()
+  return React.useCallback((saved: Bot) => {
+    queryClient.setQueryData<BotList>(botsKey, list => list && {
+      ...list,
+      bots: list.bots.some(bot => bot.id === saved.id) ? list.bots.map(bot => bot.id === saved.id ? saved : bot) : [saved, ...list.bots],
+    })
+    void queryClient.invalidateQueries({ queryKey: botsKey })
+  }, [queryClient])
+}
 
 const templates = [
   [botTemplates.engineer, "Build and test product changes."],
@@ -149,14 +169,16 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
   onOpenSession: (id: string) => void
 }) {
   const chat = useBotChat(onOpenSession)
-  const [bots, setBots] = React.useState<Bot[]>([])
-  const [loading, setLoading] = React.useState(true)
-  const [error, setError] = React.useState("")
+  const list = useLoad(botsKey, () => api.listBots(), { enabled: Boolean(accountId) })
+  const bots = list.data?.bots ?? noBots
+  const loading = Boolean(accountId) && list.loading
+  const error = list.error
+  const load = list.refresh
+  const writeBot = useBotWrite()
   const [creating, setCreating] = React.useState(false)
   const setArchived = onArchivedChange
   const [restoring, setRestoring] = React.useState<string>()
   const [restoreError, setRestoreError] = React.useState("")
-  const request = React.useRef(0)
   const outcomes = useOutcomes(accountId)
   const [outcomeFor, setOutcomeFor] = React.useState<string>()
   const outcomesOf = (botId: string) => outcomes.outcomes?.filter(outcome => outcome.botId === botId) ?? []
@@ -164,21 +186,9 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
     setRestoring(bot.id); setRestoreError("")
     try {
       const { bot: saved } = await api.updateBot(bot, { enabled: true })
-      setBots(old => old.map(item => item.id === saved.id ? saved : item))
-      window.dispatchEvent(new Event("moyai:bots-updated"))
+      writeBot(saved)
     } catch (e) { setRestoreError(errorMessage(e)) } finally { setRestoring(undefined) }
   }
-  const load = React.useCallback(async () => {
-    const revision = ++request.current
-    setLoading(true); setError("")
-    try {
-      if (!accountId) { setBots([]); return }
-      const result = await api.listBots()
-      if (revision === request.current) setBots(result.bots)
-    } catch (e) { if (revision === request.current) setError(errorMessage(e)) }
-    finally { if (revision === request.current) setLoading(false) }
-  }, [accountId])
-  React.useEffect(() => { void load() }, [load])
   const filtered = bots.filter(b => b.enabled !== archived && `${b.name} ${b.description}`.toLowerCase().includes(search.trim().toLowerCase()))
   const mine = filtered.filter(bot => bot.ownerId === accountId)
   const shared = filtered.filter(bot => bot.ownerId !== accountId)
@@ -221,7 +231,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
     {restoreError && <ErrorNotice>{restoreError}</ErrorNotice>}
     {outcomes.error && <ErrorNotice>Couldn’t load outcomes: {outcomes.error}<Button variant="outline" onClick={() => void outcomes.reload()}>Retry</Button></ErrorNotice>}
     {chat.error && <ErrorNotice>{chat.error}{chat.retry && <Button variant="ghost" onClick={() => void chat.open(chat.retry!)}>Retry opening chat</Button>}</ErrorNotice>}
-    {loading ? <p className="management-muted" role="status">Loading bots…</p>
+    {loading ? <p className="management-muted loading-hint" role="status">Loading bots…</p>
       : error ? otherOutcomes
       : !filtered.length && search.trim() ? <EmptyState icon={Search} title="No bots match your search" description="Try a different name or description." />
       : <>
@@ -237,33 +247,17 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
       onCreated={id => { setOutcomeFor(undefined); onSelectOutcome(id) }} />
     {creating && <BotEditor open toolsEnabled={toolsEnabled} onClose={() => setCreating(false)}
       onSaved={saved => {
-        setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])
+        writeBot(saved)
         setArchived(false, "")
         void chat.open(saved)
-        window.dispatchEvent(new Event("moyai:bots-updated"))
       }} />}
   </div></div>
 }
 
 export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; onOpenSession: (id: string) => void }) {
   const chat = useBotChat(onOpenSession)
-  const [bots, setBots] = React.useState<Bot[] | null>()
-  React.useEffect(() => {
-    let revision = 0
-    const load = () => {
-      const request = ++revision
-      setBots(undefined)
-      void api.listBots("mine").then(({ bots }) => {
-        if (request === revision) setBots(bots.filter(b => b.enabled).slice(0, 6))
-      }).catch(() => { if (request === revision) setBots(null) })
-    }
-    load()
-    window.addEventListener("moyai:bots-updated", load)
-    return () => {
-      revision++
-      window.removeEventListener("moyai:bots-updated", load)
-    }
-  }, [])
+  const mine = useLoad([...botsKey, "mine"], () => api.listBots("mine"))
+  const bots = mine.data ? mine.data.bots.filter(b => b.enabled).slice(0, 6) : mine.error ? null : undefined
   if (bots === undefined) return null
   return <section className="home-bots" aria-label="Your bots">
     <div className="home-bots-heading">
@@ -288,17 +282,20 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
   accountId?: string
   current: Session; sessions: Session[]; onOpenSession: (id: string) => void; onManage: () => void
 }) {
-  const [bots, setBots] = React.useState<Bot[]>([])
+  const list = useLoad(botsKey, () => api.listBots())
+  const bots = React.useMemo(() => (list.data?.bots ?? noBots).filter(bot => bot.enabled), [list.data])
+  const error = list.data ? "" : list.error
+  const writeBot = useBotWrite()
   const [creating, setCreating] = React.useState(false)
-  const [error, setError] = React.useState("")
   const chat = useBotChat(onOpenSession)
+  // Opening another bot reads the list again, as it did before the list was cached.
+  const shownBot = React.useRef(current.botId)
+  const { refresh } = list
   React.useEffect(() => {
-    let active = true
-    void api.listBots().then(({ bots }) => {
-      if (active) setBots(bots.filter(bot => bot.enabled))
-    }).catch(e => { if (active) setError(errorMessage(e)) })
-    return () => { active = false }
-  }, [current.botId])
+    if (shownBot.current === current.botId) return
+    shownBot.current = current.botId
+    void refresh()
+  }, [current.botId, refresh])
   const tasks = sessions.filter(s => s.taskKey && (s.botId === current.botId || s.parentSessionId === current.id))
   const mine = bots.filter(bot => !accountId || bot.ownerId === accountId)
   const shared = bots.filter(bot => accountId && bot.ownerId !== accountId)
@@ -330,8 +327,7 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
     </div>
     <button className="sidebar-link" onClick={onManage}>All Bots</button>
     {creating && <BotEditor open toolsEnabled={toolsEnabled} onClose={() => setCreating(false)} onSaved={saved => {
-      setBots(old => [saved, ...old])
-      window.dispatchEvent(new Event("moyai:bots-updated"))
+      writeBot(saved)
       void chat.open(saved)
     }} />}
   </>

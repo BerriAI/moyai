@@ -59,7 +59,7 @@ export function ChatSurfaceAccess({ surface, name, allowToolChoice }: ChatSurfac
       <MessagesSquare size={21} />
       <div className="management-row-copy">
         <h2>{name}</h2>
-        <p role="status">{failed ? `Couldn’t check ${name} access.` : !status ? "Checking access…"
+        <p role="status">{failed ? `Couldn’t check ${name} access.` : !status ? <span className="loading-hint">Checking access…</span>
           : linked ? `Account linked. Message Moyai in ${name} to start a session.`
             : `Send “link” to Moyai in a ${name} chat, then enter the code here.`}</p>
       </div>

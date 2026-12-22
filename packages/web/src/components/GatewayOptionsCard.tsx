@@ -5,10 +5,10 @@ import { api } from "../v2-api"
 import { ErrorNotice, Field, errorMessage, useLoad } from "./ManagementUI"
 
 export function GatewayOptionsCard({ showLoginRegistration = true }: { showLoginRegistration?: boolean } = {}) {
-  const { data: options, setData, error } = useLoad<GatewayOptionsView>(api.gatewayOptions)
+  const { data: options, setData, error } = useLoad<GatewayOptionsView>(["gateway-options"], api.gatewayOptions, { keep: false })
   const [saved, setSaved] = React.useState("")
   if (error) return <ErrorNotice>{error}</ErrorNotice>
-  if (!options) return <p role="status">Loading gateway options…</p>
+  if (!options) return <p className="loading-hint" role="status">Loading gateway options…</p>
   return <GatewayOptionsForm
     key={options.updatedAt ?? "defaults"}
     options={options}

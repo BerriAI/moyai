@@ -31,7 +31,7 @@ function blueprintDraftFrom(bp: BlueprintSettingsView): BlueprintDraft {
 }
 
 export function RuntimeSettings() {
-  const { data: settings, setData, error } = useLoad<RuntimeSettingsView>(api.runtimeSettings)
+  const { data: settings, setData, error } = useLoad<RuntimeSettingsView>(["runtime-settings"], api.runtimeSettings, { keep: false })
   const [saved, setSaved] = React.useState("")
   return <section className="settings-section">
     <PanelHeader title="Runtime"
@@ -39,7 +39,7 @@ export function RuntimeSettings() {
       {settings?.updatedAt && <span className="management-status active">Customized</span>}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
-    {!settings && !error && <p role="status">Loading runtime settings…</p>}
+    {!settings && !error && <p className="loading-hint" role="status">Loading runtime settings…</p>}
     {settings && <RuntimeSettingsForm
       key={settings.updatedAt ?? "defaults"}
       settings={settings}
