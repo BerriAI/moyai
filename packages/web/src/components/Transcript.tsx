@@ -85,12 +85,13 @@ interface TranscriptProps {
   activeRunId?: string
   compactionStartedAt?: string
   onSelectSession: (id: string) => void
-  onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
+  onDecideApproval: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
+  yoloAllowed?: boolean
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
   onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => void
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, yoloAllowed = true }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
@@ -196,7 +197,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />
             {queued ? "Queued…" : session.status === "allocating" ? "Starting session…" : "Working…"}</div>}
         {compactionStartedAt && <CompactionBanner key={compactionStartedAt} startedAt={compactionStartedAt} />}
-        {pending.map(a => <ApprovalRequest key={a.id} approval={a} onDecide={onDecideApproval} />)}
+        {pending.map(a => <ApprovalRequest key={a.id} approval={a} onDecide={onDecideApproval} yoloAllowed={yoloAllowed} />)}
       </div>
     </div>
     {showJump && <button className="jump-to-latest" onClick={jump} aria-label="Jump to latest message"><ArrowDown size={16} /></button>}

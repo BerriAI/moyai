@@ -7,6 +7,25 @@ import type { Store } from "./db/store.js"
 
 export const DISABLED_HARNESSES_KEY = "disabled_harnesses"
 export const HARNESS_SETTINGS_KEY = "harness_settings"
+export const HARNESS_PERMISSIONS_KEY = "harness_permissions"
+
+export const HarnessPermissionsInput = z.object({ allowYolo: z.boolean() }).strict()
+
+/**
+ * Whether harness permission requests may be auto-approved (YOLO). On unless an
+ * administrator turned it off, in which case every session asks before tools run.
+ */
+export async function readYoloAllowed(store: Pick<Store, "getSetting">): Promise<boolean> {
+  return (await store.getSetting(HARNESS_PERMISSIONS_KEY))?.value?.allowYolo !== false
+}
+
+export class YoloDisabledError extends Error {
+  readonly statusCode = 403
+
+  constructor() {
+    super("YOLO mode is disabled by an administrator. Approve each tool request instead.")
+  }
+}
 
 // Caps the admin-provided settings document so a single setting row can never
 // bloat every turn payload sent to runners.
