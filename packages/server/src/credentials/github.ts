@@ -39,6 +39,12 @@ export class GitHubCredentials {
     return emptyWorkspace()
   }
 
+  /** Repositories a bot using the Moyai GitHub App identity may reach: the ones its owner can see. */
+  async appRepositories(ownerId: string) {
+    const { repositories } = await this.github.repositoryCatalog(ownerId)
+    return repositories.filter(repository => !repository.archived).map(repository => repository.fullName)
+  }
+
   workspaceEnv(session: Session, run: Run, context: RepositoryWorkspaceContext) {
     const relay = this.gitRelay(session, run, context.repositories ?? [])
     const apiRelay = this.apiRelay(session, run, context.repositories ?? [])

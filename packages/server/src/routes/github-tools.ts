@@ -228,6 +228,38 @@ async function requireReviewThread(
   throw new GitHubAccessError("Review thread does not belong to this pull request.", 403)
 }
 
+/**
+ * GitHub access that acts as the Moyai GitHub App for a bot owner. Reads use the
+ * App's installation token. Writes also require the owner's own write access to
+ * the repository, so the App never does more than the owner could.
+ */
+export function actAsGitHubApp(github: GitHubAccess, ownerId: string): GitHubAccess {
+  const ownerCanWrite = new Map<string, Promise<boolean>>()
+  const canWrite = (repository: string) => {
+    const key = repository.toLowerCase()
+    let check = ownerCanWrite.get(key)
+    if (!check) {
+      check = github.linkedUserPermissions(ownerId, repository)
+        .then(permissions => permissions?.push === true || permissions?.maintain === true || permissions?.admin === true, () => false)
+      ownerCanWrite.set(key, check)
+    }
+    return check
+  }
+  const apiRequest: GitHubAccess["apiRequest"] = async (_userId, path, options) => {
+    const method = (options.method ?? "GET").toUpperCase()
+    const write = path === "/graphql" ? !!options.graphqlMutation : method !== "GET" && method !== "HEAD"
+    if (write && !await canWrite(options.repository)) {
+      throw new GitHubAccessError("The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App.", 403)
+    }
+    return github.apiRequest(undefined, path, options)
+  }
+  return new Proxy(github, {
+    get(target, property, receiver) {
+      return property === "apiRequest" ? apiRequest : Reflect.get(target, property, receiver)
+    },
+  })
+}
+
 export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
   const wrap = <T>(fn: (input: T) => Promise<unknown>, action?: ClassifiedAction) => async (input: T) => {

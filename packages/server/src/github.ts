@@ -453,6 +453,19 @@ export class GitHubAccess {
     return { link, repoPath, token, prUrl, owner: owner! }
   }
 
+  /** The user's own permissions on a repository through their linked account, or null without one. */
+  async linkedUserPermissions(userId: string, repository: string): Promise<Record<string, boolean> | null> {
+    const [owner, name] = repository.split("/")
+    if (!owner || !name || !this.matchesOrganization(owner)) return null
+    const settings = await this.connections.settings()
+    const link = await this.connections.token(userId, this.connections.client(settings))
+    if (!link?.token) return null
+    const response = await this.request(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, link.token)
+    if (!response.ok) return null
+    const parsed = z.object({ permissions: z.record(z.boolean()).optional() }).safeParse(await this.readJson(response))
+    return parsed.success ? parsed.data.permissions ?? null : null
+  }
+
   async apiRequest(
     userId: string | undefined,
     path: string,
