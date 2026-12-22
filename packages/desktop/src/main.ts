@@ -193,7 +193,7 @@ function savedBounds() {
 function createWindow() {
   const created = win = new BrowserWindow({
     ...savedBounds(), minWidth: 800, minHeight: 520, backgroundColor: background(), title: "Moyai",
-    ...(mac && { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 9, y: 14 } }),
+    ...(mac && { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 19 } }),
     webPreferences: { preload: join(__dirname, "preload.cjs"), sandbox: true, contextIsolation: true, nodeIntegration: false },
   })
   if (state.current.maximized) created.maximize()
