@@ -58,10 +58,25 @@ test("does not show the generic error while a chunk reload is in progress", t =>
   boundary.state = ErrorBoundary.getDerivedStateFromError(error)
   t.mock.method(console, "error", () => {})
   t.mock.method(boundary, "setState", (update: Partial<ErrorBoundary["state"]>) => { Object.assign(boundary.state, update) })
+  const initialMarkup = renderToStaticMarkup(boundary.render() as React.ReactElement)
+  assert.match(initialMarkup, /Reloading Moyai/)
+  assert.doesNotMatch(initialMarkup, /Something went wrong/)
   boundary.componentDidCatch(error, { componentStack: "at App" } as React.ErrorInfo)
   const markup = renderToStaticMarkup(boundary.render() as React.ReactElement)
   assert.match(markup, /Reloading Moyai/)
   assert.doesNotMatch(markup, /Something went wrong/)
+})
+
+test("shows the manual fallback if chunk recovery declines to reload", t => {
+  const error = new Error("Failed to fetch dynamically imported module: https://x/assets/chunk.js")
+  const boundary = new ErrorBoundary({ children: null, onError: () => false })
+  boundary.state = ErrorBoundary.getDerivedStateFromError(error)
+  t.mock.method(console, "error", () => {})
+  t.mock.method(boundary, "setState", (update: Partial<ErrorBoundary["state"]>) => { Object.assign(boundary.state, update) })
+  boundary.componentDidCatch(error, { componentStack: "at App" } as React.ErrorInfo)
+  const markup = renderToStaticMarkup(boundary.render() as React.ReactElement)
+  assert.match(markup, /Something went wrong/)
+  assert.match(markup, /<button[^>]*>Reload<\/button>/)
 })
 
 test("the Reload button triggers the provided reload handler", () => {
