@@ -196,6 +196,14 @@ export const SlackUpload = z.object({
   topLevel: z.boolean().optional().describe("Set true only when the request asks for the file in the main channel. Posts it at the channel root instead of in this thread. Omit threadTs."),
   requestTs: z.string().regex(/^\d+\.\d+$/).optional().describe("With topLevel, the message ts of the latest Slack request after any live follow-up."),
 }).strict()
+export const SlackUploadDenial = z.enum([
+  "invalid_grant", "turn_inactive", "access_denied", "destination_mismatch",
+  "channel_access_denied", "thread_paused", "upload_url_rejected",
+])
+export const SlackUploadInvalid = z.enum([
+  "invalid_framing", "invalid_metadata", "invalid_destination", "request_id_conflict", "slack_rejected",
+])
+
 export const SlackFileRef = z.object({ id: z.string().regex(/^F[A-Z0-9]+$/), name: z.string().optional() })
 export type SlackFileRef = z.infer<typeof SlackFileRef>
 
