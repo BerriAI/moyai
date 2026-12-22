@@ -1,0 +1,254 @@
+import React from "react"
+import { Check, ChevronDown, ChevronRight, ChevronUp, Clock, ExternalLink, GitMerge, GitPullRequest, GitPullRequestClosed, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
+import type { PullRequestDetails, PullRequestFile, PullRequestRef } from "@moyai/shared"
+import { Button } from "@/components/ui/button"
+import { api } from "../v2-api"
+import { errorMessage } from "./ManagementUI"
+import { GitHubHtml } from "./Markdown"
+import { SearchSelect } from "./SearchSelect"
+import { DiffView, STATUS_LABELS } from "./WorkspacePanel"
+import { parseUnifiedDiff } from "./diff"
+import { checksFact, descriptionImages, filesByFolder, isViewed, pullRequestKey, pullRequestSize, reviewFact, viewMark, type Fact, type ViewedFiles } from "./pullRequestState"
+import "./workspace.css"
+import "./pull-request.css"
+
+const CHECK_POLL_MS = 30_000
+const states = {
+  open: { label: "Open", Icon: GitPullRequest },
+  merged: { label: "Merged", Icon: GitMerge },
+  closed: { label: "Closed", Icon: GitPullRequestClosed },
+}
+const shortName = (pr: PullRequestRef) => `${pr.repository.split("/")[1]}#${pr.number}`
+/** Name first, so a narrow picker cuts off the folder instead. */
+const fileLabel = (path: string) => path.replace(/^(.*)\/([^/]+)$/, "$2 · $1")
+const githubUrl = (pr: PullRequestRef) => `https://github.com/${pr.repository}/pull/${pr.number}`
+
+export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, completedTurn, expanded, onExpand, onClose }: {
+  sessionId: string
+  pullRequests: PullRequestRef[]
+  selected?: PullRequestRef
+  onSelect: (pr: PullRequestRef) => void
+  completedTurn?: string
+  expanded: boolean
+  onExpand: (expanded: boolean) => void
+  onClose: () => void
+}) {
+  const current = pullRequests.find(pr => selected && pullRequestKey(pr) === pullRequestKey(selected)) ?? pullRequests[0]!
+  const key = pullRequestKey(current)
+  const [tab, setTab] = React.useState<"overview" | "files">("overview")
+  const [path, setPath] = React.useState<string>()
+  // Results carry the pull request they belong to, so a slow response never shows under another one.
+  const [loaded, setLoaded] = React.useState<{ key: string; details: PullRequestDetails }>()
+  const [failure, setFailure] = React.useState<{ key: string; message: string }>()
+  const [loading, setLoading] = React.useState(false)
+  const [refresh, setRefresh] = React.useState(0)
+  const details = loaded?.key === key ? loaded.details : undefined
+  const error = failure?.key === key ? failure.message : undefined
+
+  React.useEffect(() => {
+    const controller = new AbortController()
+    setLoading(true)
+    void api.pullRequest(sessionId, current, controller.signal)
+      .then(result => {
+        if (controller.signal.aborted) return
+        setLoaded({ key, details: result })
+        setFailure(undefined)
+      })
+      .catch(err => { if (!controller.signal.aborted) setFailure({ key, message: errorMessage(err) }) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [sessionId, key, completedTurn, refresh])
+
+  const waiting = details?.state === "open" && details.checks?.some(check => check.state === "pending")
+  React.useEffect(() => {
+    if (!waiting) return
+    const timer = window.setInterval(() => { if (!document.hidden) setRefresh(value => value + 1) }, CHECK_POLL_MS)
+    return () => window.clearInterval(timer)
+  }, [waiting])
+
+  const openFile = (file?: string) => {
+    setPath(file)
+    setTab("files")
+  }
+  return <aside className="workspace-panel pull-request-panel" aria-label="Pull request">
+    <div className="workspace-toolbar">
+      {pullRequests.length > 1
+        ? <SearchSelect compact label="Pull request" value={key}
+            options={pullRequests.map(pr => ({ value: pullRequestKey(pr), label: shortName(pr) }))}
+            onChange={value => {
+              setPath(undefined)
+              onSelect(pullRequests.find(pr => pullRequestKey(pr) === value)!)
+            }} />
+        : <strong className="pull-request-name">{shortName(current)}</strong>}
+      <div className="workspace-tabs" role="tablist" aria-label="Pull request view">
+        <button type="button" role="tab" aria-selected={tab === "overview"} onClick={() => setTab("overview")}>Overview</button>
+        <button type="button" role="tab" aria-selected={tab === "files"} onClick={() => setTab("files")}>
+          Files{details && ` ${details.changedFiles}`}
+        </button>
+      </div>
+      <Button size="icon" variant="ghost" aria-label="Refresh pull request" title="Refresh" disabled={loading}
+        onClick={() => setRefresh(value => value + 1)}>{loading ? <LoaderCircle className="spinning" /> : <RefreshCw />}</Button>
+      <Button size="icon" variant="ghost" asChild><a href={details?.url ?? githubUrl(current)} target="_blank" rel="noreferrer"
+        aria-label="Open on GitHub" title="Open on GitHub"><ExternalLink /></a></Button>
+      <Button size="icon" variant="ghost" className="workspace-expand" title={expanded ? "Show chat" : "Expand pull request"}
+        aria-label={expanded ? "Show chat" : "Expand pull request"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
+      <Button size="icon" variant="ghost" aria-label="Close pull request panel" title="Close" onClick={onClose}><X /></Button>
+    </div>
+    {error && <p className="workspace-error" role="alert">
+      {details ? `Showing the last loaded version. ${error}` : error}
+    </p>}
+    {!details ? !error && <p className="workspace-note" role="status"><LoaderCircle size={14} className="spinning" aria-hidden /> Loading pull request…</p>
+      : tab === "overview" ? <Overview details={details} onOpenFile={openFile} />
+        : <Files key={key} details={details} path={path} onSelect={setPath} />}
+  </aside>
+}
+
+function FactCell({ label, fact }: { label: string; fact: Fact }) {
+  const Icon = fact.tone === "success" ? Check : fact.tone === "danger" ? X : fact.tone === "warning" ? Clock : undefined
+  return <div className="pull-request-fact">
+    <dt>{label}</dt>
+    <dd data-tone={fact.tone}>{Icon && <Icon size={14} aria-hidden />}{fact.value}</dd>
+    <dd title={fact.detail}>{fact.detail}</dd>
+  </div>
+}
+
+const Counts = ({ additions, deletions }: Pick<PullRequestFile, "additions" | "deletions">) =>
+  <span className="pull-request-counts"><span className="diff-added">+{additions}</span> <span className="diff-removed">−{deletions}</span></span>
+
+function FileStatus({ status }: Pick<PullRequestFile, "status">) {
+  const { letter, label } = STATUS_LABELS[status]
+  return <span className={`workspace-status status-${status}`} title={label} aria-label={label}>{letter}</span>
+}
+
+function Overview({ details, onOpenFile }: { details: PullRequestDetails; onOpenFile: (path?: string) => void }) {
+  const images = React.useMemo(() => descriptionImages(details.bodyHtml), [details.bodyHtml])
+  const dialog = React.useRef<HTMLDialogElement>(null)
+  const [preview, setPreview] = React.useState<{ src: string; alt: string }>()
+  const { label, Icon } = states[details.state]
+  const failed = details.checks?.filter(check => check.state === "failed") ?? []
+  return <div className="workspace-body pull-request-overview">
+    <h2>{details.title} <span>#{details.number}</span></h2>
+    <p className="pull-request-byline">
+      <span className="pull-request-state" data-state={details.state}><Icon size={13} aria-hidden /> {details.draft && details.state === "open" ? "Draft" : label}</span>
+      {" "}{details.author} · <code>{details.branch}</code> into <code>{details.baseBranch}</code>
+    </p>
+    <dl className="pull-request-facts">
+      <div className="pull-request-fact">
+        <dt>Size</dt>
+        <dd>{pullRequestSize(details)}</dd>
+        <dd>{details.changedFiles} {details.changedFiles === 1 ? "file" : "files"} <Counts {...details} /></dd>
+      </div>
+      <FactCell label="Images" fact={{ value: images.length ? String(images.length) : "None", detail: images.length ? "In the description" : "Not in the description", tone: "muted" }} />
+      <FactCell label="Checks" fact={checksFact(details.checks)} />
+      <FactCell label="Review" fact={reviewFact(details.reviews)} />
+    </dl>
+    {failed.length > 0 && <section aria-label="Failed checks">
+      <h3>Failed checks</h3>
+      <ul className="pull-request-files">{failed.map(check => <li key={check.name}>
+        {check.url ? <a href={check.url} target="_blank" rel="noreferrer"><X size={14} className="diff-removed" aria-hidden /><span>{check.name}</span><ExternalLink size={14} aria-hidden /></a>
+          : <span className="pull-request-check"><X size={14} className="diff-removed" aria-hidden />{check.name}</span>}
+      </li>)}</ul>
+    </section>}
+    {images.length > 0 && <section aria-label="Images">
+      <h3>Images</h3>
+      <div className="pull-request-images">{images.map((image, index) => <button key={image.src} type="button" title="View full size"
+        onClick={() => { setPreview(image); dialog.current?.showModal() }}>
+        <img src={image.src} alt={image.alt || `Image ${index + 1}`} loading="lazy" />
+      </button>)}</div>
+    </section>}
+    <section aria-label="Description">
+      <h3>Description</h3>
+      {details.bodyHtml ? <GitHubHtml html={details.bodyHtml} /> : <p className="management-muted">No description.</p>}
+    </section>
+    <section aria-label="Files changed">
+      <h3>Files changed</h3>
+      <ul className="pull-request-files">{details.files.map(file => <li key={file.path}>
+        <button type="button" onClick={() => onOpenFile(file.path)}>
+          <FileStatus status={file.status} /><code>{file.path}</code><Counts {...file} /><ChevronRight size={14} aria-hidden />
+        </button>
+      </li>)}</ul>
+      <Omitted details={details} />
+    </section>
+    <dialog ref={dialog} aria-label="Image preview" onClose={() => setPreview(undefined)}
+      onClick={event => { if (event.target === event.currentTarget) dialog.current?.close() }}>
+      {preview && <>
+        <Button variant="ghost" size="icon" aria-label="Close preview" onClick={() => dialog.current?.close()}><X /></Button>
+        <img src={preview.src} alt={preview.alt} />
+      </>}
+    </dialog>
+  </div>
+}
+
+function Omitted({ details }: { details: PullRequestDetails }) {
+  const omitted = details.changedFiles - details.files.length
+  return omitted > 0 ? <p className="workspace-note">{omitted} more {omitted === 1 ? "file is" : "files are"} only on GitHub.</p> : null
+}
+
+function useViewedFiles(details: PullRequestDetails) {
+  const storageKey = `moyai:viewed:${pullRequestKey(details)}`
+  const [viewed, setViewed] = React.useState<ViewedFiles>(() => {
+    try { return JSON.parse(localStorage.getItem(storageKey) ?? "{}") as ViewedFiles } catch { return {} }
+  })
+  const toggle = (file: PullRequestFile) => {
+    const { [file.path]: _, ...rest } = viewed
+    const next = isViewed(viewed, file) ? rest : { ...rest, [file.path]: viewMark(file) }
+    setViewed(next)
+    try { localStorage.setItem(storageKey, JSON.stringify(next)) } catch { /* Storage is full or blocked; keep it for this visit. */ }
+  }
+  return { viewed, toggle }
+}
+
+function Files({ details, path, onSelect }: { details: PullRequestDetails; path?: string; onSelect: (path: string) => void }) {
+  const { viewed, toggle } = useViewedFiles(details)
+  const [filter, setFilter] = React.useState("")
+  const body = React.useRef<HTMLDivElement>(null)
+  const { files } = details
+  const index = Math.max(0, files.findIndex(file => file.path === path))
+  const file = files[index]
+  const diff = React.useMemo(() => file?.patch === undefined ? undefined : parseUnifiedDiff(file.patch), [file?.patch])
+  React.useEffect(() => { body.current?.scrollTo({ top: 0 }) }, [file?.path])
+  if (!file) return <p className="workspace-note">{details.changedFiles ? "GitHub returned no files for this pull request." : "This pull request changes no files."}</p>
+  const step = (delta: number) => {
+    const next = files[index + delta]
+    if (next) onSelect(next.path)
+  }
+  const onKeyDown = (event: React.KeyboardEvent) => {
+    if (event.metaKey || event.ctrlKey || event.altKey || (event.target as HTMLElement).closest("input, [role=dialog]")) return
+    const action = { j: () => step(1), k: () => step(-1), v: () => toggle(file) }[event.key.toLowerCase()]
+    if (action) { event.preventDefault(); action() }
+  }
+  const query = filter.trim().toLowerCase()
+  const shown = filesByFolder(query ? files.filter(item => item.path.toLowerCase().includes(query)) : files)
+  return <div className="pull-request-review" tabIndex={-1} onKeyDown={onKeyDown}>
+    <nav className="pull-request-tree" aria-label="Changed files">
+      <input type="search" value={filter} onChange={event => setFilter(event.target.value)} placeholder="Filter files" aria-label="Filter files" />
+      <p>{files.filter(item => isViewed(viewed, item)).length} of {files.length} viewed</p>
+      {shown.map(group => <React.Fragment key={group.folder}>
+        {group.folder && <div className="pull-request-folder" title={group.folder}>{group.folder}</div>}
+        {group.files.map(item => <button key={item.path} type="button" title={item.path} aria-current={item === file || undefined} onClick={() => onSelect(item.path)}>
+          {isViewed(viewed, item) ? <Check size={14} aria-label="Viewed" /> : <FileStatus status={item.status} />}
+          <code>{item.path.split("/").at(-1)}</code><Counts {...item} />
+        </button>)}
+      </React.Fragment>)}
+      {!shown.length && <p>No files match.</p>}
+      <Omitted details={details} />
+    </nav>
+    <div className="pull-request-file">
+      <div className="pull-request-file-bar">
+        <div className="pull-request-jump"><SearchSelect compact label="File" value={file.path}
+          options={files.map(item => ({ value: item.path, label: fileLabel(item.path) }))} onChange={onSelect} /></div>
+        <span className="pull-request-path"><FileStatus status={file.status} /><code title={file.path}>{file.from ? `${file.from} → ${file.path}` : file.path}</code></span>
+        <Counts {...file} />
+        <label><input type="checkbox" checked={isViewed(viewed, file)} onChange={() => toggle(file)} title="Mark viewed (V)" /> Viewed</label>
+        <span className="pull-request-position">{index + 1} of {files.length}</span>
+        <Button size="icon" variant="ghost" aria-label="Previous file" title="Previous file (K)" disabled={index === 0} onClick={() => step(-1)}><ChevronUp /></Button>
+        <Button size="icon" variant="ghost" aria-label="Next file" title="Next file (J)" disabled={index === files.length - 1} onClick={() => step(1)}><ChevronDown /></Button>
+      </div>
+      <div className="workspace-body" ref={body}>
+        {diff ? <DiffView diff={diff} />
+          : <p className="workspace-note"><span>{file.status === "renamed" && !file.additions && !file.deletions ? "Renamed without changes."
+            : <>GitHub has no inline diff for this file. It may be binary or too large. <a href={`${details.url}/files`} target="_blank" rel="noreferrer">Open on GitHub</a></>}</span></p>}
+      </div>
+    </div>
+  </div>
+}

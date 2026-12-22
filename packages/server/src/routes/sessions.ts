@@ -10,6 +10,7 @@ import {
   ManualBoardStageSchema,
   PermissionModeSchema,
   OpenSessionPullRequest,
+  PullRequestRefSchema,
   ReasoningEffortSchema,
   readableTitle,
   SendMessageInputSchema,
@@ -36,6 +37,8 @@ import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.
 import { findDirectoryUser } from "../auth/accounts.js"
 import { captureSessionFeedback } from "../session-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
+import type { GitHubAccess } from "../github.js"
+import { pullRequestDetails } from "../github-pull-request.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
@@ -93,6 +96,7 @@ export function registerSessionRoutes(
   authenticate: Authenticator,
   chats?: Pick<AgentChatRegistry, "webMessage">,
   slack?: SlackWorkspace,
+  github?: Pick<GitHubAccess, "apiRequest">,
 ): void {
   const eventStreams = new Set<ServerResponse>()
 
@@ -572,6 +576,19 @@ export function registerSessionRoutes(
     if (!mediaType) return reply.code(404).send()
     return reply.type(mediaType).header("cache-control", "private, no-store")
       .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
+  })
+
+  // Owner only: it reads GitHub as the caller, and only for pull requests this session opened.
+  if (github) app.get("/api/sessions/:id/pull-request", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const ref = PullRequestRefSchema.parse(request.query)
+    const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
+    if (tracked?.sessionId !== id) return reply.status(404).send({ error: "This session has no such pull request." })
+    if (ref.repository.split("/").length !== 2) return reply.status(400).send({ error: "Only GitHub pull requests open in Moyai." })
+    reply.header("cache-control", "private, no-store")
+    return pullRequestDetails(github, user.id, ref)
   })
 
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {

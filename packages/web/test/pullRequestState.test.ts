@@ -1,0 +1,64 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { createRequire } from "node:module"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { GitHubHtml } from "../src/components/Markdown"
+import { checksFact, descriptionImages, filesByFolder, isViewed, reviewablePullRequests, reviewFact, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
+
+const { JSDOM } = createRequire(import.meta.url)("jsdom")
+const file = (path: string, sha = "1") => ({ path, status: "modified" as const, additions: 1, deletions: 0, sha })
+
+test("counts screenshots in the description, not badges", t => {
+  const { window } = new JSDOM()
+  Object.assign(globalThis, { DOMParser: window.DOMParser })
+  t.after(() => { Reflect.deleteProperty(globalThis, "DOMParser") })
+  assert.deepEqual(descriptionImages(`
+    <a href="x"><img src="https://private-user-images.githubusercontent.com/1/a.png?jwt=x" alt="Before"></a>
+    <img src="https://private-user-images.githubusercontent.com/1/a.png?jwt=x">
+    <img src="https://camo.githubusercontent.com/abc" data-canonical-src="https://badges.test/View.svg?v=2">
+    <img src="/relative.png">`), [{ src: "https://private-user-images.githubusercontent.com/1/a.png?jwt=x", alt: "Before" }])
+})
+
+test("a check that failed, is running or could not be read never shows as passed", () => {
+  const check = (state: "passed" | "failed" | "pending" | "skipped", name: string = state) => ({ name, state })
+  assert.equal(checksFact(null).value, "Unavailable")
+  assert.equal(checksFact([]).value, "None")
+  assert.deepEqual(checksFact([check("passed"), check("skipped")]), { value: "Passed", detail: "1 of 1", tone: "success" })
+  assert.deepEqual(checksFact([check("passed"), check("pending")]), { value: "Running", detail: "1 of 2 passed", tone: "warning" })
+  assert.deepEqual(checksFact([check("pending"), check("failed", "verify")]), { value: "1 failed", detail: "verify", tone: "danger" })
+})
+
+test("one request for changes outweighs an approval", () => {
+  assert.equal(reviewFact([{ author: "a", state: "approved" }, { author: "b", state: "changes_requested" }]).detail, "b")
+  assert.equal(reviewFact([]).value, "None yet")
+})
+
+test("only GitHub pull requests open in the panel", () => {
+  const pr = (repository: string, prNumber: number) => ({ repository, prNumber, branch: "b", status: "open" })
+  const pullRequests = [pr("example/project", 7), pr("gitlab.test/group/project", 8)]
+  assert.deepEqual(reviewablePullRequests(pullRequests), [{ repository: "example/project", number: 7 }])
+  assert.deepEqual(trackedPullRequest({ pullRequests }, { repository: "Example/Project", url: "https://github.com/Example/Project/pull/7" }),
+    { repository: "example/project", number: 7 })
+  assert.equal(trackedPullRequest({ pullRequests }, { repository: "example/project", url: "https://github.com/example/project/pull/9" }), undefined)
+})
+
+test("a viewed file becomes unviewed when it changes again", () => {
+  const viewed = { "a.ts": viewMark(file("a.ts")) }
+  assert.equal(isViewed(viewed, file("a.ts")), true)
+  assert.equal(isViewed(viewed, file("a.ts", "2")), false)
+})
+
+test("groups files under their folder", () => {
+  assert.deepEqual(filesByFolder([file("README.md"), file("src/a.ts"), file("src/b.ts")])
+    .map(group => [group.folder, group.files.length]), [["", 1], ["src", 2]])
+})
+
+test("GitHub HTML renders across blank lines and drops scripts", () => {
+  const html = renderToStaticMarkup(createElement(GitHubHtml, {
+    html: "<pre><code>one\n\n  two</code></pre><script>alert(1)</script><img src=\"https://x.test/a.png\" onerror=\"alert(1)\"><video src=\"https://x.test/a.mp4\" controls></video>",
+  }))
+  assert.match(html, /one\n\n {2}two/)
+  assert.match(html, /<video src="https:\/\/x.test\/a.mp4"/)
+  assert.doesNotMatch(html, /script|onerror|alert/)
+})

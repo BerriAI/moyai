@@ -21,6 +21,8 @@ At 720px and below, move navigation into the drawer. Adapt each panel to its ava
 - Session state lives in the details card, not the top bar. Group rows into sections separated by hairlines: sandbox (Computer, Files, Pause), Git (branch, pull request, changes), then child sessions with their harness logo and status. Rows are 32px, icon then label then a muted trailing value.
 - Files and Computer open as a docked panel on the right with a hairline left border and a compact 44px toolbar of small tabs and icon buttons. Opening a panel hides the details card. The diff uses sticky file rows, 12px mono code on 20px lines, a tinted hunk bar and a 2px add/remove edge.
 
+- A session's GitHub pull requests open as a docked panel too. Overview leads with size, images, checks and review, then the description. Files shows one diff at a time, with a file tree once the panel is wide. Show a check or review that could not be read as unavailable, never as passed.
+
 ## Color and type
 
 - Use `--ui-canvas` for the workspace, `--ui-subtle` for the side pane and `--ui-secondary` for inputs. Leave space between groups. Keep shadows for floating controls.

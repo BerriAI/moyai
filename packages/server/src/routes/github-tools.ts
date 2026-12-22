@@ -16,7 +16,7 @@ const PR_TEMPLATE_PATHS = [
   "docs/pull_request_template.md",
 ]
 
-function repoPath(repository: string): string {
+export function repoPath(repository: string): string {
   const [owner, name] = repository.split("/")
   return `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`
 }
@@ -76,7 +76,7 @@ function fail(error: unknown, action?: ClassifiedAction) {
   return { isError: true, content: [content] }
 }
 
-async function readApiJson<T = unknown>(response: Response): Promise<T> {
+export async function readApiJson<T = unknown>(response: Response): Promise<T> {
   const text = await response.text()
   let parsed: unknown
   try {
@@ -94,7 +94,7 @@ async function readApiJson<T = unknown>(response: Response): Promise<T> {
   return parsed as T
 }
 
-async function fetchChecksSnapshot(github: GitHubAccess, userId: string, repository: string, ref: string, signal?: AbortSignal) {
+export async function fetchChecksSnapshot(github: Pick<GitHubAccess, "apiRequest">, userId: string, repository: string, ref: string, signal?: AbortSignal) {
   const base = repoPath(repository)
   const [runsRes, statusRes] = await Promise.all([
     github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/check-runs?per_page=100`, { repository, signal }),

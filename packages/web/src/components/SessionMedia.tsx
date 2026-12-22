@@ -1,9 +1,11 @@
 import React from "react"
 import { Download, GitPullRequestArrow, Images, PanelRight, X } from "lucide-react"
-import type { ComputerMedia, Session } from "@moyai/shared"
+import type { ComputerMedia, PullRequestRef, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
+import { reviewablePullRequests } from "./pullRequestState"
 import { mediaName, mediaUrl } from "./computerMedia"
 
+/** `prCount` leaves out the pull requests that open in their own panel. */
 export function SessionMediaButton({ media, prCount, open, onToggle }: { media: ComputerMedia[]; prCount: number; open: boolean; onToggle: () => void }) {
   if (!media.length && !prCount) return null
   return (
@@ -26,12 +28,13 @@ function fileLabel(item: ComputerMedia) {
  * every session — including ones whose current harness has no computer-use
  * tools.
  */
-export function SessionMediaPanel({ media, session, expanded, onExpand, onClose }: {
+export function SessionMediaPanel({ media, session, expanded, onExpand, onClose, onOpenPullRequest }: {
   media: ComputerMedia[]
   session: Session
   expanded: boolean
   onExpand: (expanded: boolean) => void
   onClose: () => void
+  onOpenPullRequest?: (pr: PullRequestRef) => void
 }) {
   const dialog = React.useRef<HTMLDialogElement>(null)
   const [selected, setSelected] = React.useState<ComputerMedia>()
@@ -53,13 +56,17 @@ export function SessionMediaPanel({ media, session, expanded, onExpand, onClose 
           <ul className="session-media-prs">
             {pullRequests.map(pr => {
               const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
+              const content = <>
+                <GitPullRequestArrow size={15} aria-hidden />
+                <span className="session-media-pr-name">{pr.repository.split("/").at(-1)}#{pr.prNumber}</span>
+                <small>{pr.branch}</small>
+                <span className="session-media-pr-status" data-status={pr.status}>{pr.status}</span>
+              </>
+              const [reviewable] = reviewablePullRequests([pr])
               return <li key={`${pr.repository}#${pr.prNumber}`}>
-                <a href={`https://github.com/${repositoryPath}/pull/${pr.prNumber}`} target="_blank" rel="noopener noreferrer">
-                  <GitPullRequestArrow size={15} aria-hidden />
-                  <span className="session-media-pr-name">{pr.repository.split("/").at(-1)}#{pr.prNumber}</span>
-                  <small>{pr.branch}</small>
-                  <span className="session-media-pr-status" data-status={pr.status}>{pr.status}</span>
-                </a>
+                {reviewable && onOpenPullRequest
+                  ? <button type="button" onClick={() => onOpenPullRequest(reviewable)}>{content}</button>
+                  : <a href={`https://github.com/${repositoryPath}/pull/${pr.prNumber}`} target="_blank" rel="noopener noreferrer">{content}</a>}
               </li>
             })}
           </ul>

@@ -134,6 +134,7 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   const source = "# Release notes\n\n- Includes `previews`\n\n[Visit details](#details)\n\n## Details\n\n<details><summary>Expand</summary>More text</details>\n\n<script>bad()</script>"
   t.mock.method(globalThis, "fetch", async (input: string) =>
     input.endsWith(largeId) ? new Response("# Large file\n\n" + "long line\n".repeat(70_000) + "End marker")
+      : input.includes("/pull-request?") ? Response.json({ error: "GitHub is unavailable." }, { status: 502 })
       : input.includes("/artifacts/") ? new Response(source) : Response.json({ bots: [] }))
   const { window, container, render, createSessionTimeline } = await sessionView(t)
   const now = new Date().toISOString()
@@ -148,11 +149,11 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   }
   const large: SessionEvent = { ...event, seq: 2, id: crypto.randomUUID(), payload: { id: largeId, name: "large.md", path: "docs/large.md", size: 700_000 } }
   await render(false, session, [], undefined, [], { timeline: createSessionTimeline([event, large]).snapshot() })
-  const mediaToggle = container.querySelector<HTMLButtonElement>('[title="View this session’s pull requests"]')!
-  await act(async () => mediaToggle.click())
-  assert.ok(container.querySelector(".session-media-panel"))
+  const pullRequestToggle = container.querySelector<HTMLButtonElement>('[title="Read this session’s pull requests"]')!
+  await act(async () => pullRequestToggle.click())
+  assert.match(container.querySelector(".pull-request-panel [role=alert]")!.textContent!, /GitHub is unavailable/)
   await act(async () => container.querySelector<HTMLButtonElement>(".publication-chip")!.click())
-  assert.equal(mediaToggle.getAttribute("aria-expanded"), "false")
+  assert.equal(pullRequestToggle.getAttribute("aria-expanded"), "false")
   const panel = container.querySelector(".artifact-panel")!
   assert.equal(panel.querySelector("h1")?.textContent, "Release notes")
   assert.equal(panel.querySelector("li code")?.textContent, "previews")

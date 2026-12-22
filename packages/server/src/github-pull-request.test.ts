@@ -1,0 +1,116 @@
+import assert from "node:assert/strict"
+import { it } from "node:test"
+import Fastify from "fastify"
+import { loadConfig } from "./config.js"
+import { MemoryStore } from "./db/store.js"
+import { latestChecks, latestReviews, pullRequestDetails } from "./github-pull-request.js"
+import { createServer } from "./index.js"
+import type { GitHubAccess } from "./github.js"
+import { WarmEndpointPoolProvider } from "./runtime/opensandbox.js"
+import { registerSessionRoutes } from "./routes/sessions.js"
+
+const sha = "a".repeat(40)
+const pull = {
+  number: 7, html_url: "https://github.com/Example/project/pull/7", title: "Fix the slider", body_html: "<p>Why</p>",
+  user: { login: "author" }, state: "open", merged: false, draft: false,
+  head: { ref: "fix/slider", sha }, base: { ref: "main", repo: { full_name: "Example/project" } },
+  additions: 3, deletions: 1, changed_files: 101,
+}
+const file = (name: string, extra = {}) => ({ filename: name, status: "modified", additions: 1, deletions: 0, sha: "b", patch: "@@ -1 +1 @@", ...extra })
+const run = (id: number, name: string, conclusion: string | null, status = "completed") => ({ id, name, status, conclusion, html_url: `https://ci.test/${id}` })
+
+function fakeGitHub(overrides: Record<string, () => Response> = {}) {
+  const calls: { userId?: string; path: string; accept?: string }[] = []
+  const github: Pick<GitHubAccess, "apiRequest"> = {
+    async apiRequest(userId, path, options) {
+      calls.push({ userId, path, accept: options.headers?.accept })
+      const resource = path.replace(/^\/repos\/example\/project\//, "")
+      const override = overrides[resource.split("?")[0]!]
+      if (override) return override()
+      switch (resource) {
+        case "pulls/7": return Response.json(pull)
+        case "pulls/7/files?per_page=100&page=1": return Response.json(Array.from({ length: 100 }, (_, i) => file(`src/${i}.ts`)))
+        case "pulls/7/files?per_page=100&page=2": return Response.json([
+          file("new.png", { previous_filename: "old.png", status: "renamed", patch: undefined }),
+        ])
+        case "pulls/7/reviews?per_page=100&page=1": return Response.json([{ user: { login: "reviewer" }, state: "APPROVED" }])
+        case `commits/${sha}/check-runs?per_page=100`: return Response.json({ check_runs: [run(1, "verify", "success")] })
+        case `commits/${sha}/status`: return Response.json({ state: "pending", statuses: [] })
+        default: throw new Error(`Unexpected GitHub request: ${path}`)
+      }
+    },
+  }
+  return { github, calls }
+}
+
+it("reads a pull request with every page of files and GitHub's rendered description", async () => {
+  const { github, calls } = fakeGitHub()
+  const details = await pullRequestDetails(github, "user-1", { repository: "example/project", number: 7 })
+  assert.equal(details.repository, "Example/project")
+  assert.equal(details.bodyHtml, "<p>Why</p>")
+  assert.equal(details.files.length, 101)
+  assert.deepEqual(details.files.at(-1), { path: "new.png", from: "old.png", status: "renamed", additions: 1, deletions: 0, sha: "b" })
+  assert.deepEqual(details.checks, [{ name: "verify", state: "passed", url: "https://ci.test/1" }])
+  assert.deepEqual(details.reviews, [{ author: "reviewer", state: "approved" }])
+  assert.equal(calls[0]!.accept, "application/vnd.github.full+json")
+  assert.ok(calls.every(call => call.userId === "user-1"))
+})
+
+it("reports unavailable checks and reviews as unknown, not as passing", async () => {
+  const denied = () => Response.json({ message: "Resource not accessible" }, { status: 403 })
+  const { github } = fakeGitHub({ [`commits/${sha}/check-runs`]: denied, "pulls/7/reviews": denied })
+  const details = await pullRequestDetails(github, "user-1", { repository: "example/project", number: 7 })
+  assert.equal(details.checks, null)
+  assert.equal(details.reviews, null)
+})
+
+it("does not pass GitHub's 401 on, which the web app reads as signed out", async () => {
+  const { github } = fakeGitHub({ "pulls/7": () => Response.json({ message: "Bad credentials" }, { status: 401 }) })
+  await assert.rejects(pullRequestDetails(github, "user-1", { repository: "example/project", number: 7 }), { statusCode: 403, message: /Reconnect/ })
+})
+
+it("keeps only the newest run of a check, including a queued rerun", () => {
+  const snapshot = (...runs: ReturnType<typeof run>[]) => ({
+    checkRuns: runs.map(({ html_url, ...rest }) => ({ ...rest, htmlUrl: html_url, startedAt: null, completedAt: null })), commitStatuses: [],
+  })
+  assert.deepEqual(latestChecks(snapshot(run(2, "verify", "success"), run(1, "verify", "cancelled"))).map(check => check.state), ["passed"])
+  assert.deepEqual(latestChecks(snapshot(run(1, "verify", "success"), run(3, "verify", null, "queued"))).map(check => check.state), ["pending"])
+})
+
+it("keeps a verdict through later comments and drops it when dismissed", () => {
+  const review = (login: string, state: string) => ({ user: { login }, state })
+  assert.deepEqual(latestReviews([
+    review("a", "CHANGES_REQUESTED"), review("a", "APPROVED"), review("a", "COMMENTED"),
+    review("b", "APPROVED"), review("b", "DISMISSED"),
+  ]), [{ author: "a", state: "approved" }])
+})
+
+it("serves only the owner's own pull requests from that session", async t => {
+  const store = new MemoryStore()
+  const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
+  const server = await createServer({ config, store, sandboxes: new WarmEndpointPoolProvider([]) })
+  t.after(server.close)
+  const { github, calls } = fakeGitHub()
+  const app = Fastify()
+  t.after(() => app.close())
+  registerSessionRoutes(app, config, store, server.orchestrator, {} as never, async () => null, undefined, undefined, github)
+  const mine = await server.orchestrator.createSession({ userId: "user-dev", title: "Mine" })
+  const other = await server.orchestrator.createSession({ userId: "user-dev", title: "Other" })
+  const theirs = await server.orchestrator.createSession({ userId: "someone-else", title: "Theirs" })
+  const track = (sessionId: string, repository: string, prNumber: number) =>
+    store.upsertSessionPullRequest({ repository, prNumber, sessionId, branch: "b", headSha: sha, status: "open" })
+  await track(mine.id, "example/project", 7)
+  await track(theirs.id, "example/project", 8)
+  await track(mine.id, "gitlab.test/group/project", 9)
+  const get = (id: string, repository: string, number: number) =>
+    app.inject(`/api/sessions/${id}/pull-request?${new URLSearchParams({ repository, number: String(number) })}`)
+
+  assert.equal((await get(other.id, "example/project", 7)).statusCode, 404)
+  assert.equal((await get(theirs.id, "example/project", 8)).statusCode, 404)
+  assert.equal((await get(mine.id, "gitlab.test/group/project", 9)).statusCode, 400)
+  assert.equal(calls.length, 0, "refusals never reach GitHub")
+  const response = await get(mine.id, "example/project", 7)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(response.json().title, "Fix the slider")
+  assert.equal(response.headers["cache-control"], "private, no-store")
+})
