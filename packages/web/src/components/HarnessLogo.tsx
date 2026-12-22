@@ -29,6 +29,15 @@ const opencode = (
   </g>
 )
 
+// Pi's logomark, from pi.dev/favicon.svg, scaled to this viewBox.
+const pi = (
+  <g fill="currentColor">
+    <path d="M16.5 12H12V7.5H3V3H16.5V12Z" />
+    <path d="M21 21H16.5V12H21V21Z" />
+    <path d="M7.5 21H3V7.5H7.5V12H12V16.5H7.5V21Z" />
+  </g>
+)
+
 // Generic terminal-in-a-box fallback for custom or unknown harnesses.
 const generic = (
   <g fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -44,6 +53,7 @@ const marks: Record<string, ReactElement> = {
   hermes,
   antigravity,
   opencode,
+  pi,
 }
 
 export function HarnessLogo({ harnessId, label, size = 16 }: {

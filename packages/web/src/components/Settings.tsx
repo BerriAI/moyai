@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -11,6 +11,7 @@ import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
 import { KnowledgeSettings } from "./KnowledgeSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
+import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
@@ -61,10 +62,10 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
     ["usage", "Usage", BarChart3],
+    ...(directory ? [["telemetry", "Telemetry", Activity] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ["gateway", "AI Gateway", Server],
-    ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
-    ["session-defaults", "Session defaults", SlidersHorizontal],
+    ["harnesses", "Harnesses", Blocks],
     ["sandboxes", "Sandboxes", Box],
     ["runtime", "Runtime", Cpu],
     ["memory", "Memory", Brain],
@@ -100,6 +101,8 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && account?.personalGateway && <PersonalGateway accountId={account.id} />}
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "profile" && account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
+          harnesses={harnesses} models={models} profiles={profiles} />}
         {active === "knowledge" && <KnowledgeSettings key={account?.id} />}
         {active === "secrets" && <>
           <PersonalSecrets />
@@ -130,10 +133,10 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
               </section>
         )}
-        {active === "harnesses" && admin && <HarnessSettings onChanged={onCatalogChange} />}
-        {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
-          modelsError={modelsError} onSave={onCatalogChange} />}
+        {active === "harnesses" && admin && <HarnessSettings directory={directory} onChanged={onCatalogChange}
+          defaults={<SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />} />}
         {active === "sandboxes" && admin && <SandboxesSettings />}
+        {active === "telemetry" && admin && <TelemetrySettings />}
         {active === "runtime" && admin && <RuntimeSettings />}
         {active === "memory" && admin && <HindsightSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
@@ -537,15 +540,24 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
   </ManagementDialog>
 }
 
-function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
+function HarnessSettings({ directory, defaults, onChanged }: { directory: boolean; defaults: React.ReactNode; onChanged: () => Promise<void> }) {
+  return <section className="settings-section">
+    <PanelHeader title="Coding harnesses"
+      description="Choose what new sessions start with, which harnesses people can use, and how each one is configured." />
+    {defaults}
+    {directory && <HarnessAvailability onChanged={onChanged} />}
+  </section>
+}
+
+function HarnessAvailability({ onChanged }: { onChanged: () => Promise<void> }) {
   const { data, error } = useLoad(api.listTeams)
   const [teamId, setTeamId] = React.useState("")
   const [role, setRole] = React.useState<UserRole>("member")
   const scope = React.useMemo(() => teamId ? { teamId, role } : undefined, [teamId, role])
 
-  return <section className="settings-section">
-    <PanelHeader title="Harnesses"
-      description="Choose which harnesses people can use globally or restrict them further for a role on a team, and give a harness deployment-wide settings. Settings merge into the harness's own config in every sandbox before it starts — for Claude Code, the workspace .claude/settings.json (for example extraKnownMarketplaces). At least one harness stays enabled." />
+  return <div className="settings-section-group">
+    <h3 className="settings-subheading">Harness configuration</h3>
+    <p className="management-muted">Enable harnesses globally or restrict them for a role on a team. Settings merge into the harness's own config in every sandbox before it starts — for Claude Code, the workspace .claude/settings.json (for example extraKnownMarketplaces). At least one harness stays enabled.</p>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {!!data?.teams.length && <div className="settings-person">
       <Field label="Team">
@@ -561,7 +573,7 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
       </Field>}
     </div>}
     <HarnessToggles key={JSON.stringify(scope)} scope={scope} onChanged={onChanged} />
-  </section>
+  </div>
 }
 
 function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChanged: () => Promise<void> }) {
@@ -734,6 +746,32 @@ function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: P
   </tr>
 }
 
+function TelemetrySettings() {
+  const { data, setData, error } = useLoad(api.telemetrySettings)
+  const [busy, setBusy] = React.useState(false)
+  const [saveError, setSaveError] = React.useState("")
+
+  async function toggle(enabled: boolean) {
+    setBusy(true); setSaveError("")
+    try { setData(await api.saveTelemetrySettings(enabled)) } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  return <section className="settings-section">
+    <PanelHeader title="Telemetry"
+      description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
+    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
+    {!data && !error && <p role="status">Loading telemetry settings…</p>}
+    {data && <div className="settings-card">
+      <label className="management-check">
+        <input type="checkbox" checked={data.enabled} disabled={busy} aria-label="Send anonymous usage telemetry"
+          onChange={event => void toggle(event.target.checked)} />
+        {!data.enabled ? "Telemetry is off" : data.available ? "Sending anonymous usage telemetry" : "Telemetry is on"}
+      </label>
+      {!data.available && <p className="management-muted">This deployment doesn't send telemetry because Moyai isn't using its own database (DATABASE_URL).</p>}
+    </div>}
+  </section>
+}
+
 function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
   harnesses: HarnessEntry[]
   models: ModelItem[]
@@ -769,12 +807,12 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     modelOptions.push({ value: data.modelId, label: data.modelId + " (unavailable)" })
   }
 
-  return <section className="settings-section">
-    <PanelHeader title="Session defaults" />
+  return <div className="settings-section-group">
+    <h3 className="settings-subheading">Session defaults</h3>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
       <div className="settings-card-body">
-        <p className="management-muted">Choose the default harness and model for new sessions. Each person’s last model pick starts their own new web and Slack sessions while the AI Gateway still offers it.</p>
+        <p className="management-muted">Choose the organization’s default harness and model for new sessions. Personal defaults and available recent model picks can override these settings.</p>
         {modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
         <div className="settings-form-grid">
           <Field label="Default harness">
@@ -797,7 +835,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
           onClick={() => void save({ harnessId: null, modelId: null })}>Reset to deployment defaults</Button>
       </footer>
     </form>}
-  </section>
+  </div>
 }
 
 const FEEDBACK_STATUS_LABEL: Record<FeedbackStatus, string> = { new: "New", triaged: "Triaged", exported: "Exported", resolved: "Resolved" }

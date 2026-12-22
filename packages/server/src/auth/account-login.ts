@@ -134,6 +134,23 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return login.resolveRunRevision(userId, runRevision)
   }
 
+  async sharedMcpDiscoveryScope(userId: string, revision: string): Promise<string | undefined> {
+    // Only replay regular request paths whose credentials can be verified
+    // locally. Personal keys and token-exchange connectors go upstream.
+    if (!revision) return
+    const connection = await this.gateway?.current()
+    if (this.gateway && (connection?.method !== "service-account" || !connection.token)) return
+    const password = await this.passwordAccount(userId, revision, "request", connection)
+    if (!password) {
+      const identity = await (await this.provider.current())?.freshRequestIdentity?.(userId, revision)
+      if (!identity) return
+      await this.assertActive(identity)
+    } else if (!connection && (!this.gatewayRoot || !this.config.litellmApiKey)) {
+      return
+    }
+    return connection?.revision ?? ""
+  }
+
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook): Promise<Response> {
     // Validate and dispatch against one gateway snapshot, even if the admin
     // switches authentication methods while the account is being loaded.

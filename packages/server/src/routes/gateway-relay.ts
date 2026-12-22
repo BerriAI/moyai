@@ -24,6 +24,7 @@ import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { withUpstreamRequest } from "../gateway/upstream.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
+import { recordGatewayUse } from "../telemetry/usage.js"
 
 interface RunAccess extends LoginRef {
   connectorId?: string
@@ -36,6 +37,23 @@ interface RunAccess extends LoginRef {
   runId: string
   traceparent: string
   expires: number
+}
+
+// Harnesses re-run tools/list discovery on every MCP handshake. A short
+// freshness window serves the already filtered envelope again without another
+// gateway round-trip. Only stateless, cursor-free discovery results are
+// stored — never tool executions, auth failures, or MCP session envelopes —
+// and every request is fully authorized before the cache is consulted.
+const MCP_TOOL_LIST_FRESH_MS = 60_000
+const MCP_TOOL_LIST_CACHE_LIMIT = 256
+
+// LiteLLM's /mcp rejects date-based protocol versions newer than the revision
+// it implements with HTTP 400, which harnesses then retry. Clamp newer
+// versions to the newest supported revision; older versions pass through.
+const MCP_MAX_PROTOCOL_VERSION = "2025-11-25"
+export function clampMcpProtocolVersion(version: string) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(version) && version > MCP_MAX_PROTOCOL_VERSION
+    ? MCP_MAX_PROTOCOL_VERSION : version
 }
 
 const imagesPath = "/v1/images/generations"
@@ -159,6 +177,19 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
   const configuredTimeout = Number(process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS)
   const idleTimeoutMs = Number.isInteger(configuredTimeout) && configuredTimeout > 0 && configuredTimeout <= 2 ** 31 - 1
     ? configuredTimeout : 120_000
+  const toolLists = new Map<string, { until: number; message: { result: unknown } }>()
+  const readToolList = (key: string) => {
+    const entry = toolLists.get(key)
+    if (entry && entry.until > Date.now()) return entry.message
+    if (entry) toolLists.delete(key)
+    return undefined
+  }
+  const storeToolList = (key: string, message: { result: unknown }) => {
+    if (toolLists.size >= MCP_TOOL_LIST_CACHE_LIMIT && !toolLists.has(key)) {
+      toolLists.delete(toolLists.keys().next().value!)
+    }
+    toolLists.set(key, { until: Date.now() + MCP_TOOL_LIST_FRESH_MS, message })
+  }
   // LiteLLM authenticates the multipart upload by its reserved upload ID, not the MCP user's login.
   registerArtifactUploadRelay(app, gateway)
   // Stream replies on the originating POST. A standalone notification stream
@@ -291,6 +322,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             return gateway.skills.list(access.userId, input.query, input.offset, access.revision)
           }
           const archive = await gateway.skills.archive(access, input.skill)
+          recordGatewayUse(store, "skills")
           return reply.type("application/zip").send(archive)
         }
 
@@ -332,6 +364,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             jsonrpc: "2.0", id: rpc.id, result: { tools: [] },
           })
         }
+        if (rpc?.method === "tools/call") recordGatewayUse(store, "mcp")
         const relaySpan = getTracer().startSpan(
           spanName,
           {
@@ -472,7 +505,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             : ["anthropic-version", "anthropic-beta", "openai-beta", "accept"]
           for (const name of allowedHeaders) {
             const value = request.headers[name]
-            if (typeof value === "string") headers.set(name, value)
+            if (typeof value === "string") {
+              headers.set(name, name === "mcp-protocol-version" ? clampMcpProtocolVersion(value) : value)
+            }
           }
           // A stateful MCP session can only be reused by the run that initialized it.
           const mcpSession = request.headers["mcp-session-id"]
@@ -563,6 +598,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
           })
           let response: Response
+          let toolListKey: string | undefined
+          let closeNewSession: (() => void) | undefined
           if (mcp) {
             if (!closing) {
               abort.signal.throwIfAborted()
@@ -571,18 +608,52 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             // A connector continuation has only the newly authorized server, with the owner's grant.
             if (servers) headers.set("x-mcp-servers", servers)
             else if (access.connectorId) headers.set("x-mcp-servers", access.connectorId)
+            const revision = access.runRevision
+              ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
+            if (revision === null) throw new SignInRequired()
+            // Only stateless, cursor-free discovery is cacheable: a request
+            // bound to an MCP session or paging a cursor always goes upstream.
+            // The key carries the credential revision, the effective server
+            // scope, the bot's tool selection and the forwarded (clamped)
+            // protocol version, so a rotation or scope change never serves a
+            // stale catalog.
+            const replayScope = !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
+              mcpSession === undefined && rpc.params?.cursor === undefined && !access.perUser && !access.connectorId
+              ? await login.sharedMcpDiscoveryScope(access.userId, revision) : undefined
+            toolListKey = replayScope !== undefined
+              ? JSON.stringify([access.userId, revision, replayScope, headers.get("x-mcp-servers"), manual ?? null,
+                headers.get("mcp-protocol-version")])
+              : undefined
+            const fresh = toolListKey ? readToolList(toolListKey) : undefined
+            if (fresh) {
+              relaySpan.setAttribute("http.response.status_code", 200)
+              relaySpan.setStatus({ code: SpanStatusCode.OK })
+              endSpan()
+              return reply.header("cache-control", "no-store").send({ ...fresh, id: rpc!.id })
+            }
             const sendMcp = access.perUser ? login.connectorRequest.bind(login)
               : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
-            response = await context.with(relayCtx, async () => {
-              const revision = access.runRevision
-                ? await login.resolveRunRevision(access.userId, access.runRevision) : access.revision
-              if (revision === null) throw new SignInRequired()
-              return sendMcp(access.userId, path, {
+            response = await context.with(relayCtx, async () =>
+              sendMcp(access.userId, path, {
                 method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
                 // Give MCP DELETE a bounded chance to finish even after disconnect.
                 signal: closing ? AbortSignal.timeout(4000) : abort.signal,
-              }, revision)
-            })
+              }, revision))
+            const newSessionId = response.headers.get("mcp-session-id")
+            if (rpc?.method === "tools/list" && mcpSession === undefined && newSessionId) {
+              closeNewSession = () => {
+                closeNewSession = undefined
+                const sessionHeaders = new Headers(headers)
+                sessionHeaders.set("mcp-session-id", newSessionId)
+                void sendMcp(access.userId, path, {
+                  method: "DELETE", headers: sessionHeaders, signal: AbortSignal.timeout(4000),
+                }, revision).then(response => response.body?.cancel()).catch(() => {})
+              }
+              if (!response.ok || abort.signal.aborted) closeNewSession()
+              else reply.raw.once("close", () => {
+                if (!reply.raw.writableFinished) closeNewSession?.()
+              })
+            }
           } else if (access.service) {
             response = await sendModel(access.revision, async () => {})
           } else {
@@ -612,7 +683,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             endSpan()
             if (reply.raw.headersSent) return streamError(safeMessage)
             if (mcp) {
-              return reply.code(status).send({ error: fallback })
+              return reply.code(status).header("cache-control", "no-store").send({ error: fallback })
             }
             if (path.startsWith("/v1/messages")) {
               return reply.code(status).send({
@@ -647,7 +718,17 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             return reply.send(message)
           }
           if (rpc?.method === "tools/list" && (manual || rpc.id !== undefined)) {
-            const message = await selectedToolList(response, manual, rpc.id)
+            const message = await selectedToolList(response, manual, rpc.id).catch(error => {
+              if (closeNewSession) {
+                closeNewSession()
+                reply.removeHeader("mcp-session-id")
+              }
+              throw error
+            })
+            if (toolListKey && response.status === 200 && !response.headers.has("mcp-session-id") &&
+                !("error" in message) && !("nextCursor" in message.result)) {
+              storeToolList(toolListKey, message)
+            }
             endSpan()
             return reply.send(message)
           }

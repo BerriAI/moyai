@@ -13,8 +13,8 @@ import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 
 type BotView = "work" | "needs-you" | "settings"
 const workPageSize = 30
-const settingsTabs = ["General", "Tools", "Slack", "Automations"] as const
-const settingsIcons = { General: Settings, Tools: Wrench, Slack, Automations: CalendarClock }
+const settingsTabs = ["General", "Tools", "Slack", "Triggers"] as const
+const settingsIcons = { General: Settings, Tools: Wrench, Slack, Triggers: CalendarClock }
 const visibilityLabels = { private: "Private", team: "My team", organization: "Everyone in this workspace" } as const
 function returningFromSlack(search: string) {
   const query = new URLSearchParams(search)
@@ -32,10 +32,10 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
   const [view, setView] = React.useState<BotView | null>(null)
   const interacted = React.useRef(false)
   const request = React.useRef(0)
+  const botRequest = React.useRef(0)
   const workPages = React.useRef(1)
   const previousWorkCount = React.useRef<number>(undefined)
   const loadedWorkCount = React.useRef(0)
-  const select = (next: BotView | null) => { interacted.current = true; setView(next) }
   React.useEffect(() => {
     if (!botId || !returningFromSlack(search)) return
     interacted.current = true
@@ -74,16 +74,35 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
   }, [botId])
   const loadBot = React.useCallback(async () => {
     if (!botId) return
+    const id = ++botRequest.current
     try {
       const result = await api.listBots()
+      if (botRequest.current !== id) return
       const found = result.bots.find(item => item.id === botId)
       if (!found) throw new Error("Bot not found.")
       setBot(found)
       setCanShareWithTeam(result.canShareWithTeam === true)
       setBotError("")
-    } catch (cause) { setBot(undefined); setBotError(errorMessage(cause)) }
+    } catch (cause) {
+      if (botRequest.current === id) {
+        setBot(undefined)
+        setBotError(errorMessage(cause))
+      }
+    }
   }, [botId])
-  React.useEffect(() => { void loadBot() }, [loadBot])
+  const select = (next: BotView | null) => {
+    interacted.current = true
+    if (next === "settings") {
+      setBot(undefined)
+      setBotError("")
+      void loadBot()
+    }
+    setView(next)
+  }
+  React.useEffect(() => {
+    void loadBot()
+    return () => { botRequest.current++ }
+  }, [loadBot])
   React.useEffect(() => {
     if (!botId) return
     void refresh()

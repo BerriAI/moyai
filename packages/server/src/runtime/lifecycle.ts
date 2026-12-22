@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
+import type { ChatSurfaceId } from "../agentchat/types.js"
 import { context, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
@@ -48,7 +49,7 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
+import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
@@ -102,7 +103,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
-  initiator?: { source: "web" | "slack"; userId: string | null }
+  initiator?: { source: "web" | ChatSurfaceId; userId: string | null }
   uploads?: string[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
@@ -205,7 +206,7 @@ function isUnusableSandbox(error: unknown): boolean {
 }
 
 const transcriptKinds: readonly SessionEventKind[] = [
-  "generated_image", "gateway_artifact",
+  "generated_image", "shared_file", "gateway_artifact",
   "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
@@ -367,6 +368,8 @@ export class SessionOrchestrator {
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
+  /** Set by the Slack integration to mark merged PRs in their session's thread. */
+  onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
   readonly goals: GoalManager
@@ -395,6 +398,7 @@ export class SessionOrchestrator {
     this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
     this.pullRequestEvents = new PullRequestEvents(store, this.github, {
       notify: event => this.wakes.notify(event),
+      onMerged: async pr => this.onPullRequestMerged?.(pr),
     })
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
@@ -847,7 +851,7 @@ export class SessionOrchestrator {
     return evt
   }
 
-  async publishWorkspaceItem(run: Run, kind: "artifact_published" | "preview_published", payload: Record<string, unknown>) {
+  async publishWorkspaceItem(run: Run, kind: "artifact_published" | "preview_published" | "shared_file", payload: Record<string, unknown>) {
     return this.emitEvent(run.sessionId, run.id, kind, payload)
   }
 
@@ -2781,7 +2785,7 @@ export class SessionOrchestrator {
             }
             throw new Error("Runner stream ended without a terminal result")
           }),
-          { kind: SpanKind.CLIENT },
+          { kind: SpanKind.CLIENT, earlyParent: true },
         )
         if (handoff) throw handoff.error
       } catch (error) {
@@ -2875,7 +2879,7 @@ export class SessionOrchestrator {
         this.dispatchTaskFollowup(followup)
         if (reapAfterTurn) void this.reapAfterTurn(sessionId)
       }
-    }), { parentContext })
+    }), { parentContext, earlyParent: true })
     if (handoff) throw handoff.error
   }
 
@@ -3501,7 +3505,7 @@ export class SessionOrchestrator {
       return bot
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
-      message: `Switched agent from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
+      message: `Switched harness from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
       botChatPreviousHarness: current.harnessId,
     })
     if (changingRuntime && source.sandboxId) {
@@ -3520,7 +3524,7 @@ export class SessionOrchestrator {
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (changingRuntime) {
           if (!current.latestCheckpointKey && current.writerEpoch > 0) {
-            throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+            throw taskError(409, "Cannot switch harnesses: the source workspace is unavailable and has no checkpoint.")
           }
           await publish(store, current)
         }

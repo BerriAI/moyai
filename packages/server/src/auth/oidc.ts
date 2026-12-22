@@ -105,6 +105,14 @@ function needsSignIn(grant: OidcGrant): boolean {
   return signInReason(grant) !== undefined
 }
 
+function gatewayRejected(tokens: OidcTokenState, rejectedBearer?: string): boolean {
+  return tokens.rejectedByGateway === true || (rejectedBearer !== undefined && tokens.bearerToken === rejectedBearer)
+}
+
+function needsRenewal(tokens: OidcTokenState, checkGateway: boolean, rejectedBearer?: string): boolean {
+  return tokens.renewAt <= Date.now() || (checkGateway && gatewayRejected(tokens, rejectedBearer))
+}
+
 type GrantRejection = NonNullable<ReturnType<typeof signInReason>> |
   "grant_missing" | "grant_unusable" | "revision_mismatch" | "revision_mismatch_other_subject" | "refresh_rejected"
 
@@ -689,10 +697,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
     if (!current) throw rejectedGrant("grant_missing")
     const reason = rejection(current)
     if (reason) throw rejectedGrant(reason)
-    const gatewayRejected = (tokens: OidcTokenState) =>
-      tokens.rejectedByGateway || (rejectedBearer !== undefined && tokens.bearerToken === rejectedBearer)
     const shouldRenew = (tokens: OidcTokenState) =>
-      tokens.renewAt <= Date.now() || (scope !== "browser" && gatewayRejected(tokens))
+      needsRenewal(tokens, scope !== "browser", rejectedBearer)
     if (!current.tokens || !shouldRenew(current.tokens)) return current
 
     const firstAttempt = await this.claimRefresh(userId, current, shouldRenew)
@@ -754,7 +760,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
           return null
         }
         const nextTokens = this.buildTokenState(tokenRes, idExp, saved.tokens)
-        if (gatewayRejected(saved.tokens) && nextTokens.bearerToken === saved.tokens.bearerToken) {
+        if (gatewayRejected(saved.tokens, rejectedBearer) && nextTokens.bearerToken === saved.tokens.bearerToken) {
           throw new ReauthenticationRequired()
         }
         refreshed = { ...saved, tokens: nextTokens, refreshingAt: undefined }
@@ -769,7 +775,7 @@ export class OidcLogin implements DelegatedGatewayLogin {
           })
         }
         if (error instanceof SignInRequired) return null
-        if (gatewayRejected(saved.tokens)) {
+        if (gatewayRejected(saved.tokens, rejectedBearer)) {
           unavailable = true
           return this.seal(purpose, {
             ...saved, refreshingAt: firstAttempt ? undefined : saved.refreshingAt,
@@ -794,6 +800,13 @@ export class OidcLogin implements DelegatedGatewayLogin {
     const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
     return Boolean(current && matchesGrant(current, userId, expectedRevision, scope) &&
       (scope === "binding" || !needsSignIn(current)))
+  }
+
+  async freshRequestIdentity(userId: string, revision: string): Promise<AuthUser | undefined> {
+    const current = this.open<OidcGrant>(`oidc-grant:${userId}`, await this.store.getGatewayGrant(userId))
+    if (!current || !matchesGrant(current, userId, revision) || needsSignIn(current)) return
+    if (current.tokens ? needsRenewal(current.tokens, true) : this.hasGatewayExchange) return
+    return current.user
   }
 
   async grantStatus(userId: string): Promise<GrantStatus | undefined> {

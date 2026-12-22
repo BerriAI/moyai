@@ -166,6 +166,8 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   account(userId: string, expectedRevision?: string, scope?: AccountScope): Promise<{ user: AuthUser; revision: string; senderRevision?: string; runRevision?: string; queuedRevision?: string }>
   /** Resolve a sealed, active run's OIDC session. Null means waiting for a fresh sign-in. */
   resolveRunRevision?(userId: string, runRevision: string): Promise<string | null>
+  /** Return the request identity only when the current grant needs no renewal. */
+  freshRequestIdentity?(userId: string, revision: string): Promise<AuthUser | undefined>
   /** Check without renewal. "binding" checks only the sender identity, never permission to work. */
   hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean>
   /** Why this account cannot work right now, for a sign-in prompt that explains itself. */
@@ -519,6 +521,13 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     const current = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
     return Boolean(current && matchesGrant(current, userId, expectedRevision, scope) &&
       (scope === "binding" || !current.awaitingSignIn))
+  }
+
+  async freshRequestIdentity(userId: string, revision: string): Promise<AuthUser | undefined> {
+    const current = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    if (current && matchesGrant(current, userId, revision) && !current.awaitingSignIn && current.renewAt > Date.now()) {
+      return current.user
+    }
   }
 
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook) {
