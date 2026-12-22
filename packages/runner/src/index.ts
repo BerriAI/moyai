@@ -45,6 +45,7 @@ import { registerImages } from "./images.js"
 import { publicationsPath, registerPublications } from "./publications.js"
 import { registerRunnerPreview } from "./preview.js"
 import { registerOnePassword } from "./onepassword.js"
+import { registerSecretProxy } from "./secret-proxy.js"
 import { registerBackgroundWait } from "./background-wait.js"
 import { registerComputer } from "./computer/routes.js"
 import { prepareInputs, uploadReader, type ReadCapture } from "./attachments.js"
@@ -131,6 +132,7 @@ function collectTurnSecrets(req: {
   knowledge?: { token?: string }
   sessionLookup?: { token?: string }
   onePasswordGrant?: string
+  secretProxy?: { token: string }
   orchestration?: { token?: string }
   hindsight?: { token?: string }
   acpPeerToken?: string
@@ -166,6 +168,7 @@ function collectTurnSecrets(req: {
   if (req.knowledge?.token) secrets.push(req.knowledge.token)
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
+  if (req.secretProxy) secrets.push(req.secretProxy.token)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
   if (req.hindsight?.token) secrets.push(req.hindsight.token)
   if (req.acpPeerToken) secrets.push(req.acpPeerToken)
@@ -262,7 +265,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
-  const onePassword = registerOnePassword(app)
+  const secretProxy = registerSecretProxy(app)
+  const onePassword = registerOnePassword(app, undefined, secretProxy.exchange)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
@@ -351,6 +355,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(publicKey && { supportsWorkspacePreparation: true }),
       ...(isRestorePending() ? { needsRestore: true } : {}),
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
+      ...(secretProxy.fingerprint && { secretProxyCa: secretProxy.fingerprint }),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
       ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
       // A checkpoint or restore is mutating the bound workspace: report it so the
@@ -1143,6 +1148,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               AbortSignal.any([controller.signal, resumePreparation.signal])).catch(() => {})
             : undefined
           const additionalServers: Record<string, { url: string; token: string }> = {}
+          secretProxy.begin(parsed.secretProxy, controller.signal, parsed.gatewayBaseUrl)
+          delete parsed.secretProxy
           if (parsed.onePasswordGrant) {
             const local = onePassword.begin(parsed.onePasswordGrant, controller.signal, AsyncLocalStorage.bind((value: string) => {
               // A command can print the field into the adapter's private transcript
@@ -1210,6 +1217,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       .finally(() => images.end())
       .finally(() => publications.end())
       .finally(() => onePassword.end())
+      .finally(() => secretProxy.end())
       .finally(() => workloadIdentity.end())
       .finally(() => waits.end())
       .finally(async () => {

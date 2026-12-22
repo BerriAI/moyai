@@ -1,6 +1,6 @@
 import { Readable } from "node:stream"
 import { trace } from "@opentelemetry/api"
-import { OnePasswordRequest } from "@moyai/shared"
+import { OnePasswordRequest, SECRET_PROXY_HEADER, SecretHosts, SecretType } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { getRequestUser, usesDirectory } from "../auth/auth.js"
@@ -41,7 +41,9 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
       const parsed = OnePasswordRequest.safeParse(request.body)
       if (!parsed.success) return reply.code(400).send()
       try {
-        const result = await broker.onePassword.request(auth.slice(7), parsed.data)
+        const token = request.headers[SECRET_PROXY_HEADER]
+        const result = await broker.onePassword.request(auth.slice(7), parsed.data,
+          { secrets: broker.secretProxy, token: typeof token === "string" ? token : undefined })
         if (!result) return reply.code(403).send()
         if ("missing" in result) return reply.code(404).send()
         return result
@@ -51,20 +53,29 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     })
   }
 
+  broker.secretProxy.registerConfig(app)
+
   const path = "/api/settings/secrets"
   app.get(path, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send()
     reply.header("cache-control", "no-store")
-    return { names: Object.keys(await broker.personalSecrets.read(user.id)).sort() }
+    const secrets = await broker.personalSecrets.list(user.id)
+    return {
+      names: secrets.map(({ name }) => name),
+      ...(broker.secretProxy.enabled ? { secrets: secrets.map(({ name, type, hosts }) => ({ name, type, hosts })) } : {}),
+    }
   })
   app.put(path, { bodyLimit: 32_768 }, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.code(401).send()
-    const parsed = z.object({ name: SecretName, value: z.string().min(1).max(8192).refine(value => !value.includes("\0")).nullable() })
-      .strict().safeParse(request.body)
+    const parsed = z.object({ name: SecretName, value: z.string().min(1).max(8192).refine(value => !value.includes("\0")).nullable().optional(),
+      type: SecretType.optional(), hosts: SecretHosts.optional() })
+      .strict().refine(({ value, type, hosts }) => value !== undefined || type || hosts).safeParse(request.body)
     if (!parsed.success) return reply.code(400).send({ error: "Invalid secret name or value." })
-    await broker.personalSecrets.change(user.id, parsed.data.name, parsed.data.value)
+    const { name, value, type, hosts } = parsed.data
+    const settings = type || hosts ? { ...(type && { type }), ...(hosts && { hosts }) } : undefined
+    if (!await broker.personalSecrets.change(user.id, name, value, settings)) return reply.code(404).send({ error: "Secret not found." })
     return { ok: true }
   })
 

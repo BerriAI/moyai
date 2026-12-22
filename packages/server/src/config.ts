@@ -1,3 +1,4 @@
+import { createPrivateKey, X509Certificate } from "node:crypto"
 import pg from "pg"
 import { z } from "zod"
 import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
@@ -120,6 +121,17 @@ const ConfigSchema = z.object({
   openSandboxDomain: z.string().optional(),
   openSandboxApiKey: z.string().optional(),
   runnerBindPrivateKey: z.string().optional(),
+  // Iron Proxy, which swaps secret placeholders for real values outside the sandbox.
+  secretProxy: z.object({
+    url: z.string().url().refine(url => /^https?:/.test(url), "Expected an HTTP or HTTPS URL"),
+    token: z.string().min(32),
+    signingKey: z.string().refine(pem => {
+      try { return createPrivateKey(pem).asymmetricKeyType === "ed25519" } catch { return false }
+    }, "Expected an Ed25519 private key"),
+    caCertificate: z.string().refine(pem => {
+      try { return new X509Certificate(pem).ca } catch { return false }
+    }, "Expected a CA certificate"),
+  }).optional(),
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
   openSandboxReadyTimeoutSeconds: z.coerce.number().int().positive().default(180),
   openSandboxRequireRunnerSandboxId: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
@@ -288,6 +300,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxDomain: env.OPENSANDBOX_DOMAIN,
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
     runnerBindPrivateKey: env.MOYAI_RUNNER_BIND_PRIVATE_KEY,
+    secretProxy: env.MOYAI_SECRET_PROXY_URL?.trim() ? {
+      url: env.MOYAI_SECRET_PROXY_URL.trim(), token: env.MOYAI_SECRET_PROXY_TOKEN,
+      signingKey: env.MOYAI_SECRET_PROXY_SIGNING_KEY, caCertificate: env.MOYAI_SECRET_PROXY_CA_CERTIFICATE,
+    } : undefined,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
     openSandboxRequireRunnerSandboxId: env.MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,

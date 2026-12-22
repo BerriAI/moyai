@@ -127,6 +127,7 @@ export function registerProxyApiAuthentication(
     if (request.method === "POST" && path === "/api/internal/uploads") return
     if (request.method === "POST" && ["/api/internal/publications/:runId", "/api/internal/publications/:runId/media"].includes(path)) return
     if (request.method === "POST" && path === "/api/internal/onepassword") return
+    if (request.method === "POST" && path === "/api/internal/secret-proxy/config") return
     // These MCP handlers authenticate their own run-scoped tokens.
     if (request.method === "POST" && path === "/api/internal/knowledge/:runId") return
     if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return

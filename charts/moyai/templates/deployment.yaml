@@ -161,6 +161,18 @@ spec:
                   name: {{ .Values.runnerBind.existingSecret | quote }}
                   key: {{ required "runnerBind.secretKey is required with runnerBind.existingSecret" .Values.runnerBind.secretKey | quote }}
             {{- end }}
+            {{- if .Values.secretProxy.enabled }}
+            {{- $secretName := include "moyai.secretProxyKeys" . }}
+            - name: MOYAI_SECRET_PROXY_URL
+              value: "http://{{ include "moyai.secretProxyName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8080"
+            {{- range $env, $key := dict "MOYAI_SECRET_PROXY_TOKEN" "token" "MOYAI_SECRET_PROXY_SIGNING_KEY" "signing.key" "MOYAI_SECRET_PROXY_CA_CERTIFICATE" "ca.crt" }}
+            - name: {{ $env }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName | quote }}
+                  key: {{ $key }}
+            {{- end }}
+            {{- end }}
             - name: MOYAI_RUNTIME_PROFILE
               value: {{ .Values.runtimeProfile | quote }}
             - name: MOYAI_HTTP_DRAIN_SECONDS

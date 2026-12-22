@@ -25,6 +25,7 @@ import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
 import { configuredRelay, configuredServer } from "./relay.js"
+import { secretProxyEnvironment } from "./secret-proxy.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
 import { readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
@@ -634,7 +635,7 @@ function spawnEnvironment(
   // where it changes build and dependency behavior; only an explicit override sets it.
   const inherited = { ...process.env }
   delete inherited.NODE_ENV
-  const env = { ...inherited, ...overrides }
+  const env = { ...inherited, ...secretProxyEnvironment(), ...overrides }
   const spawnEnv: NodeJS.ProcessEnv = {
     ...env,
     ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env),

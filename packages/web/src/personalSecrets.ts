@@ -1,6 +1,24 @@
+import { parseSecretHosts, type SavedSecret, type SecretType } from "@moyai/shared"
+
+/** `secrets` is present when this deployment keeps real values out of the sandbox. */
+export type SecretList = { names: string[]; secrets?: SavedSecret[] }
+
+export const SECRET_TYPE_LABEL: Record<SecretType, string> = {
+  token: "API key or token", database: "Database login", private_key: "SSH or private key",
+  aws: "AWS key", password: "Website password", other: "Something else",
+}
+
+/** Reads the type and hosts from a form. An unset type lets the server work it out. */
+export function secretSettings(data: FormData) {
+  const hosts = parseSecretHosts(String(data.get("hosts") ?? ""))
+  if (!hosts) throw new Error("Enter hosts like api.example.com or *.example.com, separated by commas.")
+  const type = String(data.get("type") ?? "")
+  return { hosts, ...(type ? { type: type as SecretType } : {}) }
+}
+
 export function personalSecretNamesLoader(
-  load: () => Promise<{ names: string[] }>,
-  update: (names: string[]) => void,
+  load: () => Promise<SecretList>,
+  update: (list: SecretList) => void,
   failed: () => void,
 ) {
   let revision = 0
@@ -9,8 +27,8 @@ export function personalSecretNamesLoader(
     async reload() {
       const request = ++revision
       try {
-        const { names } = await load()
-        if (request === revision) update(names)
+        const list = await load()
+        if (request === revision) update(list)
       } catch {
         if (request === revision) failed()
       }
@@ -19,13 +37,11 @@ export function personalSecretNamesLoader(
 }
 
 export async function savePersonalSecret(
-  changeSecret: (name: string, value: string | null) => Promise<unknown>,
-  name: string,
-  value: string | null,
+  change: () => Promise<unknown>,
   reset?: () => void,
   reload?: () => Promise<void>,
 ) {
-  await changeSecret(name, value)
+  await change()
   reset?.()
   await reload?.()
 }

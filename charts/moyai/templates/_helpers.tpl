@@ -71,3 +71,12 @@ imagePullSecrets:
 {{- .Values.replicaCount -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "moyai.secretProxyName" -}}
+{{- /* Leaves room for "-keys", because a Job name is limited to 63 characters. */ -}}
+{{- printf "%s-secret-proxy" (include "moyai.fullname" . | trunc 45 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "moyai.secretProxyKeys" -}}
+{{- .Values.secretProxy.existingSecret | default (printf "%s-keys" (include "moyai.secretProxyName" .)) -}}
+{{- end -}}
