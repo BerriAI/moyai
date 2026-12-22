@@ -10,7 +10,9 @@ import { GitHubAccessError } from "../github.js"
 import { WorkspaceError } from "../workspace/messages.js"
 
 const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
-const GitRepository = z.string().max(520).regex(/^(?:[a-z\d-]+\/[\w.-]+|[a-z\d-]+(?:\.[a-z\d-]+)+(?::\d{1,5})?(?:\/[\w.-]+){2,21})\.git$/i)
+// Git hosts serve a repository with or without the .git suffix, so accept both.
+const GitRepository = z.string().max(520).regex(/^(?:[a-z\d-]+\/[\w.-]+|[a-z\d-]+(?:\.[a-z\d-]+)+(?::\d{1,5})?(?:\/[\w.-]+){2,21})$/i)
+  .transform(path => path.replace(/\.git$/i, ""))
 
 export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig, broker: CredentialBroker) {
   if (usesDirectory(config)) {
@@ -100,7 +102,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
       let failureClass = "relay_internal"
       try {
         const signal = AbortSignal.timeout(120_000)
-        const repo = repository.data.slice(0, -4)
+        const repo = repository.data
         const response = receive ? await broker.github.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal,
           kind => { failureClass = kind })
           : await broker.github.gitRead(token.slice(7), repo, method === "GET" ? "info/refs" : "git-upload-pack", {

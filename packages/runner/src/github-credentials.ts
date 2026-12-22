@@ -77,12 +77,14 @@ export function withoutGitHubCredentials<T extends NodeJS.ProcessEnv>(baseEnv: T
 export function gitIdentity(turnEnv: Record<string, string | undefined>): GitIdentity | undefined {
   const raw = turnEnv[identityKey]
   if (!raw) return
-  let parsed: unknown
   try {
-    parsed = JSON.parse(raw)
+    return validIdentity(JSON.parse(raw))
   } catch {
     return
   }
+}
+
+function validIdentity(parsed: unknown): GitIdentity | undefined {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
   const { name, email } = parsed as Record<string, unknown>
   if (typeof name !== "string" || typeof email !== "string") return
@@ -142,7 +144,7 @@ class SessionGitDefaults {
   begin(turnEnv: Record<string, string>): void {
     excludeWorkspaceGitConfig(this.workspaceRoot)
     const identity = gitIdentity(turnEnv)
-    const relay = turnEnv[gitRelayKey] && JSON.parse(turnEnv[gitRelayKey]) as { baseUrl: string; token: string; hosts?: unknown }
+    const relay = turnEnv[gitRelayKey] && JSON.parse(turnEnv[gitRelayKey]) as { baseUrl: string; token: string; hosts?: unknown; identities?: Record<string, unknown> }
     let entries = identity ? gitIdentityConfig(identity) : ""
     if (relay) {
       const url = new URL(relay.baseUrl)
@@ -155,6 +157,14 @@ class SessionGitDefaults {
       entries += `[url ${configValue(url.href)}]\n\tinsteadOf = https://github.com/\n`
       // Other providers keep their host in the relay path: https://gitlab.example.com/a/b -> <relay>gitlab.example.com/a/b
       for (const host of hosts as string[]) entries += `[url ${configValue(`${url.href}${host}/`)}]\n\tinsteadOf = https://${host}/\n`
+      // Commits in a checkout of another provider use that provider's account, not the GitHub one above.
+      for (const [index, host] of (hosts as string[]).entries()) {
+        const hostIdentity = validIdentity(relay.identities?.[host])
+        if (!hostIdentity) continue
+        const path = `${this.identityConfig}-${index}`
+        writeFileSync(path, gitIdentityConfig(hostIdentity), { mode: agentFileMode })
+        entries += `[includeIf ${configValue(`hasconfig:remote.*.url:https://${host}/**`)}]\n\tpath = ${configValue(path)}\n`
+      }
       entries += `[http ${configValue(url.href)}]\n\textraHeader = Authorization: Bearer ${relay.token}\n\tfollowRedirects = false\n`
     }
     if (entries) writeFileSync(this.identityConfig, entries, { mode: agentFileMode })

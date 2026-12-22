@@ -27,7 +27,8 @@ function bitbucket(): GitProvider {
   const repo = (path: string): RepoRef => ({ provider: id, host: HOST, path })
   return {
     id, label: "Bitbucket", changeNoun: "pull request", host: HOST,
-    credentials: { readToken: async () => "read", writeToken: async () => "write", botLogin: async () => "moyai-bot" },
+    credentials: { readToken: async () => "read", writeToken: async () => "write", botLogin: async () => "moyai-bot",
+      commitIdentity: async userId => ({ name: userId ?? "moyai-bot", email: `${userId ?? "moyai-bot"}@bitbucket.example` }) },
     repositories: {
       catalog: async () => ({
         organization: HOST,
@@ -119,6 +120,9 @@ describe("a new Git provider plugs in without engine changes", () => {
     const { store, router, session, run } = await fixture()
     const config = loadConfig({ MOYAI_SESSION_SECRET: randomBytes(32).toString("hex") })
     const broker = new CredentialBroker(config, store, githubAccess(), {} as never, undefined, router.registry)
+    const gitIdentities = { [HOST]: { name: "alice", email: "alice@bitbucket.example" } }
+    const { env } = broker.github.workspaceEnv(session, run, { ...emptyWorkspace(), repositories: [KEY], gitIdentities })
+    assert.deepEqual(JSON.parse(env.MOYAI_GIT_READ_RELAY!).identities, gitIdentities)
     const relay = broker.github.gitRelay(session, run, [KEY, "org/repo", `${HOST}/too/many/parts`])!
     assert.deepEqual(relay.hosts, [HOST])
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
@@ -141,6 +145,9 @@ describe("a new Git provider plugs in without engine changes", () => {
     assert.deepEqual([names(both), both.repositories, both.env], [["org/repo", KEY], ["org/repo", KEY], { A: "1" }])
     assert.match(both.promptPrefix, /^github\n\n\[Bitbucket repositories\]/)
     assert.deepEqual(names(await repositoryWorkspace(Promise.reject(new Error("no GitHub")), [bitbucket()], "alice")), [KEY])
+
+    assert.deepEqual(both.gitIdentities, { [HOST]: { name: "alice", email: "alice@bitbucket.example" } })
+    assert.match(both.promptPrefix, /Co-Authored-By: moyai-bot <moyai-bot@bitbucket\.example>/)
 
     // GitHub alone is passed through untouched, including its errors and when another provider is down.
     const down = bitbucket()

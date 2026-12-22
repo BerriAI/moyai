@@ -1,5 +1,5 @@
 import type { RepositoryWorkspaceContext } from "../github.js"
-import type { GitProvider, GitRepository } from "./types.js"
+import type { GitIdentity, GitProvider, GitRepository } from "./types.js"
 
 const catalogPath = ".moyai/repositories.json"
 
@@ -7,11 +7,12 @@ export const emptyWorkspace = (): RepositoryWorkspaceContext => ({
   promptPrefix: "", workspaceFiles: { [catalogPath]: '{"organization":null,"repositories":[]}\n' }, env: {},
 })
 
-const instructions = ({ label, host, changeNoun }: GitProvider) => [
+const instructions = ({ label, host, changeNoun }: GitProvider, bot?: GitIdentity) => [
   `[${label} repositories]`,
   `${label} (${host}) repositories are listed in .moyai/repositories.json with a fullName that starts with "${host}/".`,
   "Clone only what you need from the catalog HTTPS URL into repositories/<parent>/<name>, using the last two parts of the fullName; Moyai supplies credentials.",
   `To open a ${changeNoun}, commit on a feature branch and call open_pull_request with repository set to that fullName. The github_* tools do not work on these repositories.`,
+  ...(bot ? [`In these repositories, end commit messages with "Co-Authored-By: ${bot.name} <${bot.email}>" instead of any other co-author line.`] : []),
   `[/${label} repositories]`,
 ].join("\n")
 
@@ -32,11 +33,17 @@ export async function repositoryWorkspace(github: Promise<RepositoryWorkspaceCon
   // Someone without GitHub access still gets a workspace for their other repositories.
   const context = "context" in base ? base.context : emptyWorkspace()
   const catalog = JSON.parse(context.workspaceFiles[catalogPath] ?? "{}") as { organization?: string | null; repositories?: unknown[] }
+  const identified = await Promise.all(found.map(async ({ provider }) => {
+    const identity = (user?: string) => provider.credentials.commitIdentity?.(user).catch(() => undefined)
+    const [author, bot] = await Promise.all([identity(userId), identity()])
+    return { provider, author, bot }
+  }))
   const added = found.flatMap(item => item.repositories)
   return {
     ...context,
-    promptPrefix: [context.promptPrefix, ...found.map(item => instructions(item.provider))].filter(Boolean).join("\n\n"),
+    promptPrefix: [context.promptPrefix, ...identified.map(item => instructions(item.provider, item.bot))].filter(Boolean).join("\n\n"),
     repositories: [...(context.repositories ?? []), ...added.map(repository => repository.fullName)],
+    gitIdentities: Object.fromEntries(identified.flatMap(({ provider, author }) => author ? [[provider.host, author]] : [])),
     workspaceFiles: {
       ...context.workspaceFiles,
       [catalogPath]: `${JSON.stringify({

@@ -144,6 +144,15 @@ describe("GitLab provider", () => {
     assert.equal(await gitlab.credentials.botLogin(), "moyai-bot")
   })
 
+  it("commits as the linked account, or the bot for unlinked users", async () => {
+    const { gitlab, link } = gitlabFixture({ bot: true })
+    const bot = { name: "moyai-bot", email: `99-moyai-bot@users.noreply.${HOST}` }
+    assert.deepEqual(await gitlab.credentials.commitIdentity!("alice"), bot)
+    await link()
+    assert.deepEqual(await gitlab.credentials.commitIdentity!("alice"), { name: "Alice.Dev", email: `1-Alice.Dev@users.noreply.${HOST}` })
+    assert.deepEqual(await gitlab.credentials.commitIdentity!(), bot)
+  })
+
   it("lists projects as host-qualified repository keys that the shared schema accepts", async () => {
     const { gitlab, link } = gitlabFixture()
     assert.deepEqual((await gitlab.repositories.catalog("alice")).repositories, [])
@@ -427,8 +436,11 @@ describe("GitLab through the git relay", () => {
     })
     assert.equal((await get(`${KEY}.git`)).statusCode, 200)
     assert.equal((await get("org/repo.git")).statusCode, 200)
+    assert.equal((await get(KEY)).statusCode, 200)
+    assert.equal((await get("org/repo")).statusCode, 200)
+    assert.equal((await get(`${HOST}/a`)).statusCode, 400)
     assert.equal((await get(`${HOST}/a.git`)).statusCode, 400)
     assert.equal((await get(`${HOST}/a/../b.git`)).statusCode, 400)
-    assert.deepEqual(reads, [KEY, "org/repo"])
+    assert.deepEqual(reads, [KEY, "org/repo", KEY, "org/repo"])
   })
 })

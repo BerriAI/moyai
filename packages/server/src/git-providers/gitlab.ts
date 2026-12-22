@@ -34,6 +34,7 @@ const TokenResponse = z.object({
   expires_in: z.number().int().positive().optional(),
 })
 const UserResponse = z.object({ id: z.number().int(), username: z.string().min(1) })
+type Account = z.infer<typeof UserResponse>
 const access = z.object({ access_level: z.number().int() }).nullable().optional()
 const ProjectResponse = z.object({
   id: z.number().int(),
@@ -198,7 +199,7 @@ export class GitLabProvider implements GitProvider {
   readonly webhooks: WebhookFacet
   readonly account: AccountFacet
   private readonly box: SecretBox
-  private botLoginCache?: Promise<string | null>
+  private botAccountCache?: Promise<Account | null>
 
   static fromConfig(config: AppConfig, store: Store, fetcher: typeof fetch = fetch, now: () => number = Date.now) {
     return config.gitlabUrl && (config.gitlabClientId || config.gitlabBotToken)
@@ -223,7 +224,13 @@ export class GitLabProvider implements GitProvider {
         const project = await this.project(repo, token)
         return project.archived || project.default_branch === branch || !writable(project) ? undefined : token
       },
-      botLogin: () => this.botLogin(),
+      botLogin: async () => (await this.botAccount())?.username ?? null,
+      commitIdentity: async userId => {
+        const link = userId ? await this.storedLink(userId) : undefined
+        const account = link ? { id: link.gitlabUserId, username: link.username } : await this.botAccount()
+        // GitLab links commits with this private address to the account, whatever its public email is.
+        return account ? { name: account.username, email: `${account.id}-${account.username}@users.noreply.${new URL(this.origin).hostname}` } : undefined
+      },
     }
     this.account = {
       status: userId => this.status(userId),
@@ -346,13 +353,12 @@ export class GitLabProvider implements GitProvider {
     throw new GitAccessError("Connect your GitLab account in Settings first.", 403, "gitlab_not_connected")
   }
 
-  private botLogin(): Promise<string | null> {
+  private botAccount(): Promise<Account | null> {
     if (!this.config.gitlabBotToken) return Promise.resolve(null)
-    return this.botLoginCache ??= this.api("/user", this.config.gitlabBotToken)
-      .then(async response => UserResponse.safeParse(response.ok ? await response.json() : null))
-      .then(parsed => parsed.success ? parsed.data.username : null)
+    return this.botAccountCache ??= this.api("/user", this.config.gitlabBotToken)
+      .then(async response => UserResponse.parse(response.ok ? await response.json() : null))
       .catch(() => {
-        this.botLoginCache = undefined
+        this.botAccountCache = undefined
         return null
       })
   }

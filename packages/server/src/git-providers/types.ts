@@ -56,6 +56,8 @@ export type GitEvent =
     changes: number[]
   }
 
+export interface GitIdentity { name: string; email: string }
+
 export interface CredentialFacet {
   /** Short-lived token that can clone or fetch the repository. */
   readToken(userId: string | undefined, repo: RepoRef): Promise<string>
@@ -63,6 +65,9 @@ export interface CredentialFacet {
   writeToken(userId: string | undefined, repo: RepoRef, branch: string, mode?: WriteMode): Promise<string | undefined>
   /** Login the bot identity comments and commits as, so its own events can be ignored. */
   botLogin(): Promise<string | null>
+  /** Commit author for this user on this provider, falling back to the bot. Without a user, the bot itself.
+   *  Absent on GitHub, whose identity comes with its workspace context. */
+  commitIdentity?(userId?: string): Promise<GitIdentity | undefined>
 }
 
 export interface RepositoryFacet {

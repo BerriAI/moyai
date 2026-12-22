@@ -46,7 +46,7 @@ export class GitHubCredentials {
     return {
       env: {
         ...(committer ? { MOYAI_GIT_COMMITTER: committer } : {}),
-        ...(relay ? { MOYAI_GIT_READ_RELAY: JSON.stringify(relay) } : {}),
+        ...(relay ? { MOYAI_GIT_READ_RELAY: JSON.stringify({ ...relay, identities: context.gitIdentities }) } : {}),
         ...(apiRelay ? { MOYAI_GITHUB_API_RELAY: JSON.stringify(apiRelay) } : {}),
       },
       redactions: [
