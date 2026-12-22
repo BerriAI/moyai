@@ -127,7 +127,7 @@ interface TurnInput {
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: AuthoredMessage
-  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean }
+  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean; agentStarted?: boolean }
   followup?: boolean
   background?: boolean
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
@@ -1134,6 +1134,8 @@ export class SessionOrchestrator {
         ...(input.parentSessionId && { taskOrigin: {
           ...(delegateMcp && { delegateMcp: true }),
           ...(input.prepared && { firstMessageKey: input.operationKey }),
+          // Only a turn's own tool call passes its run; a person's task gets the open turn below.
+          ...(input.parentRunId && { agentStarted: true }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
       }, undefined, undefined, automation ? { source: "automation", userId: automation.ownerId } : undefined).catch(async error => {
@@ -3064,7 +3066,7 @@ export class SessionOrchestrator {
     const uploads = prompt?.uploads ? Upload.array().parse(prompt.uploads) : undefined
     const origin = prompt?.taskOrigin as TurnInput["taskOrigin"]
     return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined, delegateMcp: origin?.delegateMcp === true,
-      agentStarted: !!origin?.parentRunId }
+      agentStarted: origin?.agentStarted === true }
   }
 
   async deleteSession(sessionId: string) {
