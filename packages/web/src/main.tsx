@@ -21,10 +21,9 @@ import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
-  AutomationsPanel,
   BotsPanel,
   IntegrationsPanel,
-  OutcomesPanel,
+  OutcomeDetailPanel,
 } from "./components/Panels"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
@@ -1098,44 +1097,28 @@ function App({ account, onAccountChange }: {
             <EmptyState title="Skills unavailable" description="Skills aren’t enabled for this account." />
           </div></div>
         )}
-        {route.tab === "bots" && (
+        {route.tab === "bots" && route.outcomeId && (
+          <OutcomeDetailPanel
+            id={route.outcomeId}
+            onBack={() => navigate({ ...route, outcomeId: null })}
+            onOpenSession={(id) => {
+              navigateSession(id)
+              void refreshSessions().catch(() => {})
+            }}
+          />
+        )}
+        {route.tab === "bots" && !route.outcomeId && (
           <BotsPanel
             accountId={accountId}
             toolsEnabled={account?.skillsEnabled}
             openError={botsOpenError}
             search={route.q}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
+            onSelectOutcome={outcomeId => navigate({ ...route, outcomeId })}
+            archived={route.archived}
+            onArchivedChange={(archived, q = route.q) => navigate({ ...route, archived, q }, { replace: true })}
             onOpenSession={(id) => {
               setSessionsCollapsed(false)
-              navigateSession(id)
-              void refreshSessions().catch(() => {})
-            }}
-          />
-        )}
-        {route.tab === "outcomes" && (
-          <OutcomesPanel
-            outcomeId={route.outcomeId}
-            onSelect={outcomeId => navigate({ tab: "outcomes", outcomeId })}
-            onOpenSession={(id) => {
-              navigateSession(id)
-              void refreshSessions().catch(() => {})
-            }}
-          />
-        )}
-        {route.tab === "automations" && (
-          <AutomationsPanel
-            search={route.q}
-            filter={route.filter}
-            onSearchChange={q => navigate({ ...route, q }, { replace: true })}
-            onFilterChange={filter => navigate({ ...route, filter })}
-            onClearFilters={() => {
-              const current = routeRef.current
-              if (current.tab === "automations") {
-                navigate({ ...current, q: "", filter: "all" }, { replace: current.filter === "all" })
-              }
-            }}
-            onStartChat={() => navigateSession(null)}
-            onOpenSession={(id) => {
               navigateSession(id)
               void refreshSessions().catch(() => {})
             }}
