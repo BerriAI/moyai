@@ -1,4 +1,4 @@
-import { slackMessageUrl } from "@moyai/shared"
+import { slackMessageUrl, slackThreadUrl } from "@moyai/shared"
 import React from "react"
 import { Slack } from "lucide-react"
 import { Attachment } from "./Attachment"
@@ -88,7 +88,11 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
   [current?.page])
   const destination = current?.page?.webMessages
     ? current.page.channel.startsWith("D") ? "your Slack DM" : "the Slack thread" : undefined
-  return { project, changed, failed: current?.failed, retry, destination }
+  const page = current?.page
+  const heading = React.useMemo(() => page && {
+    url: slackThreadUrl(page), botUserId: page.botUserId, users: page.users,
+  }, [page])
+  return { project, changed, failed: current?.failed, retry, destination, heading }
 }
 
 export function SlackMessage({ message, sessionId }: { message: SlackMessageView; sessionId: string }) {

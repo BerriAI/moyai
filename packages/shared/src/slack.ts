@@ -1,5 +1,6 @@
 import { z } from "zod"
 import type { Session } from "./sessions.js"
+import { displayTitle } from "./session-title.js"
 
 export const slackToolNames = {
   listChannels: "list_channels",
@@ -271,6 +272,23 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
     .replace(/<@([A-Z0-9]+)>/g, (_, id: string) => `@${users?.[id] ?? id}`)
     .replace(/<#\w+\|([^<>]+)>/g, "#$1")
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
+}
+
+/** A session title as the web app shows it, with Slack mentions named when the thread page has loaded their names. */
+export function sessionTitle(session: Pick<Session, "title" | "titleEdited" | "lastUserMessage">, slack: boolean, page?: Pick<SlackThreadPage, "botUserId" | "users">) {
+  if (session.titleEdited) return session.title
+  const users = slack ? page?.users : undefined
+  const named = (id: string) => id !== page?.botUserId ? users?.[id] : undefined
+  // Unnamed mentions, including the bot's, are left for displayTitle to drop.
+  const title = users ? session.title.replace(/<@([UW][A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id: string) => named(id) ? `@${named(id)}` : tag) : session.title
+  // The last-message preview already shows mentions as plain @U… IDs.
+  const preview = session.lastUserMessage?.text ?? ""
+  return displayTitle(title, slack, users ? preview.replace(/@([UW][A-Z0-9]{2,})\b/g, (tag, id: string) => named(id) ? `@${named(id)}` : tag) : preview)
+}
+
+/** The Slack link for a session's thread, or its DM when there is no thread. */
+export function slackThreadUrl(page: Pick<SlackThreadPage, "channel" | "threadTs">) {
+  return page.threadTs ? slackMessageUrl(page.channel, page.threadTs) : `https://slack.com/archives/${encodeURIComponent(page.channel)}`
 }
 
 export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal"] as const

@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, LoaderCircle, Route, Slack, Square, WifiOff } from "lucide-react"
-import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, feedbackCommand, sessionTitle } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -43,6 +43,8 @@ const PromptInput = React.lazy(() => import("./PromptInput"))
 interface SessionViewProps {
   session: Session | null
   slackDestination?: string
+  /** The linked Slack thread, once its history loads. */
+  slackHeading?: { url: string; botUserId: string; users?: Record<string, string> }
   sessions: Session[]
   timeline: SessionTimeline
   approvals: Approval[]
@@ -90,9 +92,15 @@ interface SessionViewProps {
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
 
+/** The open session's detail can lack the last message the sidebar's list has, which titles fall back to. */
+function withLastMessage(session: Session, sessions: Session[]) {
+  return session.lastUserMessage ? session : { ...session, lastUserMessage: sessions.find(item => item.id === session.id)?.lastUserMessage }
+}
+
 export function SessionView({
   session,
   slackDestination,
+  slackHeading,
   sessions,
   timeline,
   approvals,
@@ -246,9 +254,10 @@ export function SessionView({
     finally { setBusy(false) }
   }
 
+  const slackSession = Boolean(session && slack.has(session.id))
   React.useEffect(() => {
-    document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
-  }, [session])
+    document.title = session ? `${sessionTitle(withLastMessage(session, sessions), slackSession, slackHeading)} · Moyai` : "New session · Moyai"
+  }, [session, sessions, slackSession, slackHeading])
 
   React.useEffect(() => {
     setPanel(null)
@@ -456,19 +465,24 @@ export function SessionView({
     setDetailsOpen(!showDetails)
   }
   const isSlack = slack.has(session.id)
+  const title = botChat.bot?.name ?? sessionTitle(withLastMessage(session, sessions), isSlack, slackHeading)
+  const parentTitle = parent && sessionTitle(parent, slack.has(parent.id))
   return (
     <div className="conversation">
       <header className="topbar">
         <div className="session-heading">
           {parent && !session.taskKey && <>
-            <button type="button" className="parent-crumb" title={`Open parent session: ${parent.title}`}
-              onClick={() => onSelectSession(parent.id)}>{parent.title}</button>
+            <button type="button" className="parent-crumb" title={`Open parent session: ${parentTitle}`}
+              onClick={() => onSelectSession(parent.id)}>{parentTitle}</button>
             <ChevronRight size={13} className="crumb-separator" aria-hidden />
           </>}
-          <h1 title={session.title}>
-            {isSlack && <Slack size={15} aria-label="Slack" />}
-            {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
-        </h1>
+          <h1 title={slackHeading && isSlack ? undefined : title}>
+            {isSlack && slackHeading
+              ? <a className="session-slack-link" href={slackHeading.url} target="_blank" rel="noreferrer" title={`Open in Slack: ${title}`}>
+                  <Slack size={15} aria-label="Slack" />{title}
+                </a>
+              : <>{isSlack && <Slack size={15} aria-label="Slack" />}{title}</>}
+          </h1>
           {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&
             <SessionStatus status={isQueued ? "queued" : session.status} />}

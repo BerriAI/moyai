@@ -40,6 +40,8 @@ export function readableTitle(text: string, max = SESSION_TITLE_MAX_CHARS): stri
     .replace(/&(amp|lt|gt|quot|#39);/g, entity => entities[entity])
     .replace(/<([^<>|\s]+)\|([^<>]+)>/g, (_, target: string, label: string) => target.startsWith("@") ? "" : target.startsWith("#") ? `#${label}` : label)
     .replace(/<[@!#][^<>]*>/g, "")
+    // Older titles could also be cut mid-mention or mid-channel.
+    .replace(/<(?:@[UW]|#[CG]|!)[\w^|.@-]*$/, "")
     // Older titles were cut mid-link, so the closing bracket may be missing.
     .replace(/<?(https?:\/\/[^\s<>|]+)>?/g, (_, url: string) => {
       // Punctuation after a link, such as the ")" closing a Markdown link, is not part of it.
@@ -58,4 +60,13 @@ export function readableTitle(text: string, max = SESSION_TITLE_MAX_CHARS): stri
   const cut = chars.slice(0, max - 1)
   const space = cut.lastIndexOf(" ")
   return `${(space > max / 2 ? cut.slice(0, space) : cut).join("").replace(/[\s,.;:!?-]+$/, "")}…`
+}
+
+/** A session title for display: older automatic titles still hold raw Slack markup, URLs or a Slack author prefix. */
+export function displayTitle(title: string, slack: boolean, preview: string) {
+  const stripped = slack ? title.replace(/^Slack · /, "").replace(/^\*[^*]+\*\s*\[\d{1,2}:\d{2}\s*[AP]M\]\s*/i, "") : title
+  const clean = readableTitle(stripped, 200)
+  const message = preview && readableTitle(preview, 200)
+  if (message && /^(hi|hey|hello|can (we|you) fix this|why did that fail)[?!. ]*$/i.test(clean)) return message
+  return clean || message || "Untitled session"
 }

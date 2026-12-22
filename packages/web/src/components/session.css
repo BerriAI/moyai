@@ -30,6 +30,9 @@
 .session-heading .crumb-separator { flex: none; margin-inline: -6px; color: var(--ui-muted); opacity: .7; }
 .session-heading h1 { font-size: 14px; line-height: 1.5; font-weight: 500; letter-spacing: -.01em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .session-heading h1 svg { margin-right: 7px; color: var(--ui-muted); vertical-align: -2px; }
+.session-slack-link { color: inherit; text-decoration: none; }
+.session-slack-link:hover, .session-slack-link:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+.session-slack-link:hover svg, .session-slack-link:focus-visible svg { color: var(--ui-foreground); }
 .session-heading .session-status { flex: none; }
 .session-heading [data-status=idle] { display: none; }
 .stream-status {
