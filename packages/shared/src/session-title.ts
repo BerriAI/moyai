@@ -48,8 +48,8 @@ export function readableTitle(text: string, max = SESSION_TITLE_MAX_CHARS): stri
       return shortLink(url.slice(0, end)) + url.slice(end)
     })
     .replace(/(^|\s):[a-z0-9][a-z0-9_+-]*:(?=\s|$)/gi, "$1")
-    // Emphasis markers only; a lone "*" in a glob or product stays.
-    .replace(/(^|\s)\*([^*\s](?:[^*]*[^*\s])?)\*(?=$|[\s.,;:!?)])/g, "$1$2")
+    // Unwrap *emphasis*, **bold** and ***both*** around words; globs like *.py* and "2 * 3" stay.
+    .replace(/(?<![\p{L}\p{N}*])(\*{1,3})([\p{L}\p{N}](?:[^*]*?[^*\s])?)\1(?![\p{L}\p{N}*])/gu, "$2")
     .replace(/`/g, "")
     .replace(/\s+/g, " ")
     .trim()

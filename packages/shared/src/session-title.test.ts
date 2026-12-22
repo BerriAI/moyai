@@ -21,6 +21,8 @@ describe("readableTitle", () => {
     assert.equal(readableTitle("&lt;https://github.com/BerriAI/moyai/issues/3&gt; *please* fix `this`"), "BerriAI/moyai#3 please fix this")
     assert.equal(readableTitle("meet at 10:30 tomorrow"), "meet at 10:30 tomorrow")
     assert.equal(readableTitle("<#C123> delete *.log files, 2 * 3 is *six*"), "delete *.log files, 2 * 3 is six")
+    assert.equal(readableTitle("**Fix login** and ***now*** (*please*) \"*ok*\""), "Fix login and now (please) \"ok\"")
+    assert.equal(readableTitle("list *.* files and *.py* too"), "list *.* files and *.py* too")
     assert.equal(readableTitle("see [PR](https://github.com/BerriAI/moyai/pull/12). Also https://github.com/BerriAI/moyai/issues/3, ok"),
       "see [PR](BerriAI/moyai#12). Also BerriAI/moyai#3, ok")
   })
