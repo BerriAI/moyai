@@ -9,6 +9,8 @@ export interface SlackThread {
   channel: string
   threadTs?: string
   senderId: string
+  /** The message that opened the conversation. Unset when the session began elsewhere and was synced here. */
+  openingTs?: string
 }
 
 function threadKey(installation: string, channel: string, threadTs: string) {
@@ -95,9 +97,14 @@ export class SlackThreadEvents {
       if (!invalidate || !("user" in message) || typeof message.user !== "string") return
       const sender = await this.messages.profile(installation, message.user)
       if (!sender) return
-      const conversation = threadTs === ts ? event.channel : `${event.channel}:${threadTs}`
-      const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
-      if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
+      const conversations = threadTs === ts ? [`${event.channel}:${threadTs}`, event.channel] : [`${event.channel}:${threadTs}`]
+      const seen = new Set<string>()
+      for (const conversation of conversations) {
+        const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
+        if (!session || seen.has(session.id) || session.teamId !== sender.account.teamId) continue
+        seen.add(session.id)
+        await this.store.clearSlackPreview(session.id, ts)
+      }
       return
     }
     const key = threadKey(installation, event.channel, threadTs)

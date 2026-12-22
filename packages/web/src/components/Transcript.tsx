@@ -140,6 +140,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             <FileText size={15} /><span>{item.artifact.name}</span>
           </Button>
           if (item.kind === "preview") {
+            // A preview opens the live sandbox, which stays with the session owner.
+            if (session.sharedBy) return <p key={item.id} className="management-muted">Preview · {item.preview.name}</p>
             const tab = { kind: "preview" as const, ...item.preview }
             return <Button key={item.id} asChild size="sm" variant="outline" className="publication-chip">
               <a href={tabHref(session.id, tab)} title={`Open preview · ${item.preview.name}`} onClick={event => {
@@ -163,8 +165,10 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           if (kind === "user_message" && payload.slack) return <SlackMessage key={id} sessionId={session.id} message={payload.slack as SlackMessageView} />
           if (kind === "user_message") {
             const queuedRunId = event.runId
+            const author = session.sharedBy
             const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
-            return <article key={id} className="message user-message" aria-label="You">
+            return <article key={id} className={author ? "message shared-message" : "message user-message"} aria-label={author ?? "You"}>
+              {author && <strong>{author}</strong>}
               <MessageText text={text} mentions={payload.mentions} />
               {Array.isArray(payload.uploads) && <UploadedFiles sessionId={session.id} seq={event.seq} files={payload.uploads} />}
               {queuePos >= 0 && <span className="queue-badge" role="status">

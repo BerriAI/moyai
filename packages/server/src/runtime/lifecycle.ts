@@ -115,6 +115,9 @@ export interface AuthoredMessage {
   files?: { id: string; name?: string }[]
 }
 
+/** Shared sessions in one sidebar. Each one costs an access check. */
+export const PARTICIPATED_LIMIT = 50
+
 interface TurnInput {
   initiator?: { source: "web" | ChatSurfaceId; userId: string | null }
   uploads?: string[]
@@ -612,10 +615,14 @@ export class SessionOrchestrator {
         if (state.closed || !state.viewers.size) return
         // The web client refreshes the sidebar on a frame, including folder-only edits
         // and goal-only changes (the SSE route re-attaches live goals per delivery).
+        // Sessions this person joined wake the client too. Its request checks access before listing them.
+        const joined = await this.store.participatedSessions(state.userId, PARTICIPATED_LIMIT)
+        const joinedIds = new Set(joined.map(session => session.id))
         const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
-          .filter(goal => goal.userId === state.userId)
+          .filter(goal => goal.userId === state.userId || joinedIds.has(goal.sessionId))
           .map(goal => [goal.sessionId, goal.updatedAt])
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals])
+        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals,
+          joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt])])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)
@@ -1126,7 +1133,7 @@ export class SessionOrchestrator {
           ...(input.prepared && { firstMessageKey: input.operationKey }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
-      }, undefined, undefined, automation?.ownerId).catch(async error => {
+      }, undefined, undefined, automation ? { source: "automation", userId: automation.ownerId } : undefined).catch(async error => {
         // A failed first send must release the new task key so the same upload can be retried.
         if (input.uploads && !previous && store instanceof MemoryStore) await store.deleteSession(session.id)
         throw error
@@ -1162,7 +1169,7 @@ export class SessionOrchestrator {
 
   private async enqueueTurn(
     store: Store, session: Session, params: TurnInput, recoveredFollowups?: QueuedFollowup[], queuedLoginRevision?: string,
-    automationCreatorId?: string,
+    backgroundPrincipal?: { source: "automation" | "connector"; userId: string },
   ) {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
@@ -1212,7 +1219,7 @@ export class SessionOrchestrator {
           ...(session.backlogDraft && { backlogDraft: null }),
         })
       }
-      // Only an owner-authorized timer supplies a principal on a follow-up.
+      // Only an owner-authorized timer supplies an interactive principal on a follow-up.
       const timer = params.followup && operationKey.startsWith(wakePrefix) && params.interactive
         && params.initiator?.userId === session.userId
       // A non-bot child turn that orchestration delegated keeps the owner
@@ -1223,8 +1230,8 @@ export class SessionOrchestrator {
       const run = await store.createRun({
         id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
         prompt: params.prompt, harnessId: session.harnessId, modelId, reasoningEffort,
-        initiatorUserId: automationCreatorId ?? (initiator ? initiator.userId : null),
-        initiatorSource: automationCreatorId ? "automation" : initiator ? initiator.source : "system",
+        initiatorUserId: backgroundPrincipal?.userId ?? (initiator ? initiator.userId : null),
+        initiatorSource: backgroundPrincipal?.source ?? (initiator ? initiator.source : "system"),
         sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
         traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
@@ -2059,7 +2066,7 @@ export class SessionOrchestrator {
     const inheritedMcp = !taskMcp && !allowTools && delegateMcp
       && !session.taskKey && !!session.parentSessionId && !session.botId
     const slackSource = source as { kind?: string; connectorId?: string } | undefined
-    const connectorId = !interactive && !session.botId && slackSource?.kind === "slack"
+    const connectorId = run.initiatorSource === "connector" && !interactive && !session.botId && slackSource?.kind === "slack"
       && run.operationKey.startsWith(wakePrefix) ? slackSource.connectorId : undefined
     const steeringKey = (source && !session.botId) || allowTools ? this.steeringKey(session, run.id) : undefined
     if (steeringKey) secrets.push(steeringKey)
@@ -2103,8 +2110,10 @@ export class SessionOrchestrator {
     const connectors = new Set(mentions?.flatMap(item => item.kind === "connector" ? [item.name] : []))
     const manual = Array.isArray(policy?.mcpSelection) ? policy.mcpSelection : undefined
     const gatewayMcpToken = manual?.length === 0 ? undefined : access.gatewayMcpToken
-    const gatewayMcpScope = gatewayMcpToken && manual
-      ? createHash("sha256").update(JSON.stringify(manual)).digest("hex") : undefined
+    // OAuth changes the tool catalog even when the adapter still sees the same "litellm" server.
+    const scope = connectorId ? { connectorId, runId: run.id } : manual
+    const gatewayMcpScope = gatewayMcpToken && scope
+      ? createHash("sha256").update(JSON.stringify(scope)).digest("hex") : undefined
     const selection = gatewayMcpToken && connectors.size
       ? "The user selected these LiteLLM connectors for this request: " + JSON.stringify([...connectors])
         + ". Use their MCP tools for the requested data. If unavailable, say so."
@@ -3413,8 +3422,14 @@ export class SessionOrchestrator {
     const scheduled = !wake.watch && !wake.connectorId && wake.authorized === true && personal
     const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
     if (wake.slack && !continuation) return
-    if (wake.connectorId && continuation) {
-      Object.assign(continuation.message.source, { connectorId: wake.connectorId })
+    if (wake.connectorId) {
+      if (!personal || session.botId || !wake.slack || !continuation?.ownerTools ||
+        continuation.message.source.linkId !== wake.slack.linkId || continuation.message.source.senderId !== wake.slack.senderId) {
+        // Revoked or mismatched consent must not be retried if the user links again.
+        await tx.removeWake(session.id, wake.id)
+        return
+      }
+      continuation.message.source.connectorId = wake.connectorId
     }
     const interactive = scheduled && (!wake.slack || continuation?.ownerTools === true)
     const trigger = wake.watch
@@ -3435,7 +3450,7 @@ export class SessionOrchestrator {
       initiator: interactive ? { source: wake.slack ? "slack" : "web", userId: wake.userId } : undefined,
       operationKey: wakePrefix + wake.id + ":" + (wake.pending?.[0]?.deliveryId ?? wake.dueAt),
       prompt, ...(continuation && { message: continuation.message, onQueued: continuation.onQueued }),
-    })
+    }, undefined, undefined, wake.connectorId ? { source: "connector", userId: wake.userId } : undefined)
     if (wake.goalId && !queued.deduplicated) await this.goals.bindVerificationRun(tx, queued.run)
     return () => this.dispatchTaskFollowup(queued)
   }

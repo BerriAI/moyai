@@ -71,13 +71,13 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
         {matchingPR && <a className="details-row" href={matchingPR.url} target="_blank" rel="noreferrer">
           <ExternalLink size={16} aria-hidden /><span>View pull request</span>
         </a>}
-        {action && <button type="button" className="details-row details-action" disabled={!canOpen}
+        {action && !session.sharedBy && <button type="button" className="details-row details-action" disabled={!canOpen}
           title={!canOpen && ready && !busy ? failed ? "Refresh Git status before opening a pull request"
             : branchGuard ?? "Check out a branch with at least one commit" : undefined}
           onClick={() => setDraft(repo)}>
           <GitPullRequest size={16} aria-hidden /><span>{action}</span>
         </button>}
-        {action && branchGuard && !failed && <p className="session-git-note" role="note">{branchGuard}</p>}
+        {action && !session.sharedBy && branchGuard && !failed && <p className="session-git-note" role="note">{branchGuard}</p>}
       </>
     )}
     {draft && <DraftPullRequest id={id} repo={draftRepo ?? draft} disabled={!ready || busy || failed || !draftRepo}

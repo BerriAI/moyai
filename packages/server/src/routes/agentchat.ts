@@ -29,6 +29,7 @@ const signIn = z.object({ token: z.string().max(1024).regex(/^[\w-]+$/) }).stric
  *
  * - `POST /hooks/<id>/messages`: the platform webhook, authenticated by the surface.
  * - `GET  /api/integrations/<id>`: whether the signed-in user is linked.
+ * - `GET  /api/integrations/<id>/sessions/<session>`: whether the owner's web messages are shared there now.
  * - `POST /api/integrations/<id>/link`: confirms the private code the bot sent in a DM.
  * - `POST /api/integrations/<id>/sign-in`: confirms a "sign in to Moyai again" prompt.
  */
@@ -68,6 +69,12 @@ export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig,
         const current = await surface.currentInstallation()
         if (!current) return { available: false, linked: false }
         return { available: true, linked: await surface.messages.isLinked(current, user.id) }
+      })
+      routes.get(`/api/integrations/${id}/sessions/:session`, async request => {
+        const user = getRequestUser(request, config)!
+        const { session } = request.params as { session: string }
+        // Conversation bindings are looked up by owner, so another person's session is never shared.
+        return { shared: await surfaces.sharesWebMessages(surface, { id: session, userId: user.id, teamId: user.teamId }) }
       })
       routes.post(`/api/integrations/${id}/link`, { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
         const parsed = link.safeParse(request.body)

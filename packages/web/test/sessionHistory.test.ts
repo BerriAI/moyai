@@ -198,3 +198,16 @@ test("pull requests show as a count and history is one recent list", () => {
   assert.equal(markup.match(/<summary>/g)?.length, 1)
   assert.match(markup, /<summary>Recent<small>2<\/small>/)
 })
+
+test("a teammate's session names who started it and offers no owner actions", () => {
+  const shared = { ...first, id: "shared", title: "Fix billing", sharedBy: "Olivia Owner" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([shared], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /<summary>Recent/)
+  assert.match(markup, /Started by Olivia Owner</)
+  assert.match(markup, /From Slack/)
+  // They can pin it for themselves, but not rename, move or delete it.
+  assert.match(markup, /Pin session: Fix billing/)
+  assert.doesNotMatch(markup, /Actions for/)
+})
