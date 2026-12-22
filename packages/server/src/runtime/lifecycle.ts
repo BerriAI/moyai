@@ -52,6 +52,7 @@ import {
   WORKSPACE_PREPARATION_TTL_MS,
   workspacePreparationPayload,
   type Mention,
+  type WorkloadIdentityDenial,
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
@@ -2193,19 +2194,25 @@ export class SessionOrchestrator {
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
     secrets.push(...bundle.redactions)
     let workloadIdentity
-    let cloudAccessHint
-    if (userId === session.userId && !inheritedMcp && this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
-      const owner = await this.store.getUser(session.userId).catch(() => null)
+    let workloadIdentityDenial: WorkloadIdentityDenial | undefined
+    let cloudAccessHint: string | undefined
+    if (userId && !inheritedMcp && this.workloadIdentity && session.sandboxId && await this.workloadIdentity.enabled()) {
       // Directory deployments resolve the owner's current team so announced
       // targets match the team claim minted tokens will actually carry.
       const ownerTeamId = await this.workloadIdentity.ownerTeamId(session.userId, actor.teamId ?? session.teamId ?? undefined)
-      const grant = this.workloadIdentity.turnGrant({
-        sessionId, runId: run.id, userId: session.userId, writerEpoch: session.writerEpoch, sandboxId: session.sandboxId,
-        userEmail: owner ? this.workloadIdentity.emailClaim(owner) : undefined, teamId: ownerTeamId,
-      })
-      workloadIdentity = { ...grant, url: new URL("/api/internal/workload-identity/token", this.config.internalUrl).toString() }
-      secrets.push(grant.capability)
-      cloudAccessHint = workloadAccessPrompt(await this.workloadIdentity.targetsFor(ownerTeamId))
+      const targets = await this.workloadIdentity.targetsFor(ownerTeamId)
+      if (userId === session.userId) {
+        const owner = await this.store.getUser(session.userId).catch(() => null)
+        const grant = this.workloadIdentity.turnGrant({
+          sessionId, runId: run.id, userId: session.userId, writerEpoch: session.writerEpoch, sandboxId: session.sandboxId,
+          userEmail: owner ? this.workloadIdentity.emailClaim(owner) : undefined, teamId: ownerTeamId,
+        })
+        workloadIdentity = { ...grant, url: new URL("/api/internal/workload-identity/token", this.config.internalUrl).toString() }
+        secrets.push(grant.capability)
+      } else if (targets.length) {
+        workloadIdentityDenial = "not_session_owner"
+      }
+      cloudAccessHint = workloadAccessPrompt(targets, workloadIdentityDenial)
     }
     const body = JSON.stringify({
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
@@ -2241,7 +2248,7 @@ export class SessionOrchestrator {
       progressDeadline: (run.initiatorSource === "web" || (run.initiatorSource === "slack" && reply?.streamMessages))
         && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
         ? Date.parse(run.startedAt) + TOOL_FIRST_PROGRESS_DELAY_MS : undefined,
-      workloadIdentity,
+      workloadIdentity, workloadIdentityDenial,
       gatewayModelMetadata,
       gatewayMcpScope, attribution, restoreUrl,
       workspaceFiles: { ...handoff.workspaceFiles, ...bundle.workspaceFiles },
