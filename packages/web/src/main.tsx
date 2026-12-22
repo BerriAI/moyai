@@ -181,6 +181,7 @@ function App({ account, onAccountChange }: {
   // the catalog fails or an older server omits the field, so the composer
   // submits and lets the server decide instead of silently refusing.
   const [queuesFollowUps, setQueuesFollowUps] = React.useState<boolean | undefined>(undefined)
+  const [yoloAllowed, setYoloAllowed] = React.useState(true)
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
@@ -190,6 +191,7 @@ function App({ account, onAccountChange }: {
   const refreshHarnessCatalog = React.useMemo(() => createCatalogRefresher(api.harnesses, result => {
     setHarnesses(result.harnesses)
     setQueuesFollowUps(typeof result.queuesFollowUps === "boolean" ? result.queuesFollowUps : undefined)
+    setYoloAllowed(result.yoloAllowed !== false)
     setDefaults(result.defaults)
     setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
   }), [])
@@ -336,7 +338,7 @@ function App({ account, onAccountChange }: {
     if (current.tab === "board") navigate({ ...current, scope })
   }
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
-  const openGitHubSettings = () => openSettings("github")
+  const openGitHubSettings = () => openSettings("git")
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
@@ -924,6 +926,7 @@ function App({ account, onAccountChange }: {
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
+            yoloAllowed={yoloAllowed}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             runningRunId={interruptibleRunId(runs, activeSessionId)}
             compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
@@ -980,8 +983,8 @@ function App({ account, onAccountChange }: {
             onSwitchHarness={async (harnessId) => {
               await switchSessionHarness(harnessId)
             }}
-            onDecideApproval={async (approvalId, approved) => {
-              await api.decideApproval(approvalId, approved)
+            onDecideApproval={async (approvalId, approved, always) => {
+              await api.decideApproval(approvalId, approved, always)
               dismissApproval(approvalId)
             }}
             onGoalChange={goal => activeSessionId && handleGoalChange(activeSessionId, goal ?? null)}

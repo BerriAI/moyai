@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitHubRepoName, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
+import { GitRepoName, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
   type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
-import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
@@ -172,7 +171,6 @@ export function registerOrchestration(
   config: AppConfig,
   store: Store,
   orchestrator: SessionOrchestrator,
-  connections: GitHubConnections,
   automations?: AutomationService,
   outcomes?: OutcomeService,
 ) {
@@ -242,7 +240,7 @@ export function registerOrchestration(
       return { delegateMcp: true, initiator: { source, userId: principal } }
     }
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
-    const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(connections))
+    const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(orchestrator.git))
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: [
@@ -410,9 +408,9 @@ export function registerOrchestration(
     }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
 
     registerTool("watch", {
-      description: "Wake this session on comments from registered Moyai collaborators or completed CI suites on an accessible GitHub PR. Like schedule_task, this watch survives sandbox restarts, unlike turn-local shell monitors. Use schedule_task to check external review bots. Requires GitHub webhook delivery.",
+      description: "Wake this session on comments from registered Moyai collaborators or completed CI suites on an accessible GitHub PR or GitLab MR. Like schedule_task, this watch survives sandbox restarts, unlike turn-local shell monitors. Use schedule_task to check external review bots. Requires that provider's webhook delivery.",
       inputSchema: {
-        repository: GitHubRepoName,
+        repository: GitRepoName,
         prNumber: z.number().int().positive(),
         event: z.enum(["pr_comment", "ci_completed"]),
         checkName: z.string().trim().min(1).optional().describe("CI only. Watch an exact check run name instead of whole check suites."),
@@ -420,8 +418,9 @@ export function registerOrchestration(
         prompt: wakePrompt,
       },
     }, async ({ prompt, ...watch }) => scheduled(async () => {
-      if (!await connections.webhookSecret()) {
-        throw new SessionWakeError("orchestration.webhook_unconfigured", "Configure the GitHub webhook before adding watches.")
+      const { provider } = orchestrator.git.registry.route(watch.repository)
+      if (!await provider.webhookSecret()) {
+        throw new SessionWakeError("orchestration.webhook_unconfigured", `Configure the ${provider.label} webhook before adding watches.`)
       }
       return wakes.watch(caller, run, prompt, watch)
     }))

@@ -617,7 +617,11 @@ export class SlackWorkspace extends AgentChatSurface {
     const binding = bindings.find(b => b.sessionId === sessionId && !b.conversationId.startsWith("bot-"))
     if (!binding) return null
     const [channel, threadTs] = binding.conversationId.split(":")
-    return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
+    const openingTs = binding.openingMessageId?.split(":")[1]
+    return {
+      installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId,
+      ...(openingTs && { openingTs }),
+    }
   }
 
   /** The Slack thread a managed bot's session was opened from, if it belongs to this workspace. */
@@ -914,18 +918,21 @@ export class SlackWorkspace extends AgentChatSurface {
     return slackClient(token)
   }
 
-  /** Marks a merged session PR with a check mark on the Slack thread the session runs in. */
+  /** Marks a merged session PR with a check mark on the Slack message that started the session. */
   async reactToMerge(sessionId: string) {
     const session = await this.store.getSession(sessionId)
     if (!session || session.status === "archived") return
     const thread = await this.threadFor(session)
     if (!thread?.threadTs) return
+    // Moyai can be tagged partway down a thread. Sessions started elsewhere and synced here use the root.
+    const timestamp = thread.openingTs ?? thread.threadTs
     const bot = await this.botClient(thread.installation)
     try {
-      await bot.reactions.add({ channel: thread.channel, timestamp: thread.threadTs, name: "white_check_mark" })
+      await bot.reactions.add({ channel: thread.channel, timestamp, name: "white_check_mark" })
     } catch (error) {
-      // Redeliveries (already_reacted) and installs predating reactions:write stay silent.
       if (!(error instanceof WebAPIPlatformError)) throw error
+      // Name the reason, such as missing_scope on installs predating reactions:write.
+      if (error.data.error !== "already_reacted") console.warn(`Slack refused the merged PR reaction: ${error.data.error}`)
     }
   }
 
@@ -1274,7 +1281,12 @@ export class SlackWorkspace extends AgentChatSurface {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
       const profile = await this.profiles.get(sender.account.userId, click.name)
       if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`!profile\` for a fresh list.`)
-      return respond(await this.commands.applyProfile(request, click.userId, session, profile, sender.account.revision))
+      const applied = await this.commands.applyProfile(request, sender, session, profile, async () => {
+        const latest = await this.pickerOwner(installation, click)
+        return (await this.current())?.installation !== installation || typeof latest === "string"
+          || latest.session.id !== session.id || latest.sender.linkId !== sender.linkId
+      })
+      return applied ? respond(applied) : undefined
     }
     if (click.kind === "agent") {
       if (!click.harnessId) return respond("Pick a harness from the dropdown first, then tap Save.")
@@ -1334,7 +1346,7 @@ export class SlackWorkspace extends AgentChatSurface {
     if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return filter("aside")
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
-    const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
+    const threadTs = eventThreadTs ?? ts
     // Keep the addressed bot’s identity for bare greetings and prefer any attached files.
     const greeting = managedBotId ? `<@${botUserId}>` : "@Moyai"
     const text = stripBotMention(rawText, botUserId)
@@ -1606,8 +1618,9 @@ export class SlackWorkspace extends AgentChatSurface {
       : undefined
     // Account links, approval requests and failure notices belong only to the requester.
     // Slack only shows threaded ephemerals in active threads.
-    const replyTarget = request.command && threadTs === ts ? { channel, senderId: userId } : target
-    const reply = (response: string | WorkspaceReply) => this.notifyRequester(settings.installation, replyTarget, response)
+    let refused = false
+    const reply = (response: string | WorkspaceReply) => this.notifyRequester(settings.installation,
+      (request.command || refused) && threadTs === ts ? { channel, senderId: userId } : target, response)
     const context: WorkspaceContext = {
       source: {
         kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
@@ -1622,6 +1635,9 @@ export class SlackWorkspace extends AgentChatSurface {
       route: direct ? async sender => ({ owner: sender, ...this.commands.prepare(request, sender, admission?.current) })
         : threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current, onDecision) : undefined,
       anonymousRoute: !direct && threadTs ? () => this.steering.anonymousRoute(request, settings.workspaceId!) : undefined,
+      // A command only changes settings, so there is no turn to check.
+      turnProblem: request.command ? undefined : (owner, session) => this.commands.turnProblem(owner, session, !!threadTs),
+      onRefused: () => { refused = true },
       promptAnonymousLink: async () => { await this.offerProfileLink(settings.workspaceId!, request) },
       onQueued,
       notifyTurn: async (runId, notice) => {
