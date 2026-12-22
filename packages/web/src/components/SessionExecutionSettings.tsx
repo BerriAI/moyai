@@ -128,56 +128,131 @@ export function SessionExecutionSettings() {
   const hasLoadedRef = React.useRef(false)
   const hasRuntimeRef = React.useRef(false)
   const runtimeQueueRef = React.useRef<Promise<unknown>>(Promise.resolve())
+  const seqRef = React.useRef(0)
+  const sandboxesAppliedRef = React.useRef(0)
+  const poolsAppliedRef = React.useRef(0)
+  const poolsReadStartedRef = React.useRef(0)
+  const poolsRevisionRef = React.useRef<string | null | undefined>(undefined)
+  const runtimeAppliedRef = React.useRef(0)
+  const runtimeReadStartedRef = React.useRef(0)
+  const loadErrorsRef = React.useRef<Partial<Record<"sandboxes" | "pools" | "runtime", { message?: string; at: number }>>>({})
+
+  const setResourceError = React.useCallback((key: "sandboxes" | "pools" | "runtime", at: number, message?: string) => {
+    const current = loadErrorsRef.current[key]
+    if (current && at < current.at) return
+    loadErrorsRef.current[key] = { message, at }
+    setLoadError(Object.values(loadErrorsRef.current).map(entry => entry?.message).filter(Boolean).join(" · "))
+  }, [])
+
+  const applySandboxes = React.useCallback((startedAt: number, next: React.SetStateAction<SandboxPlugin[] | null>, clearError = false) => {
+    if (startedAt < sandboxesAppliedRef.current) return false
+    sandboxesAppliedRef.current = startedAt
+    setSandboxes(next)
+    if (clearError) setResourceError("sandboxes", startedAt, undefined)
+    return true
+  }, [setResourceError])
+
+  const applyPoolSettings = React.useCallback((startedAt: number, next: SandboxPoolsView) => {
+    if (startedAt < poolsAppliedRef.current) return false
+    poolsAppliedRef.current = startedAt
+    poolsRevisionRef.current = next.revision
+    setPoolSettings(next)
+    setResourceError("pools", startedAt, undefined)
+    return true
+  }, [setResourceError])
+
+  const applyRuntimeSettings = React.useCallback((startedAt: number, next: RuntimeSettingsView) => {
+    if (startedAt < runtimeAppliedRef.current) return false
+    runtimeAppliedRef.current = startedAt
+    hasRuntimeRef.current = true
+    setRuntimeSettings(next)
+    setResourceError("runtime", startedAt, undefined)
+    return true
+  }, [setResourceError])
+
+  const reloadPools = React.useCallback(async () => {
+    const startedAt = ++seqRef.current
+    poolsReadStartedRef.current = startedAt
+    const next = await api.getSandboxPools()
+    applyPoolSettings(startedAt, next)
+  }, [applyPoolSettings])
+
+  const reloadRuntime = React.useCallback(async () => {
+    const startedAt = ++seqRef.current
+    runtimeReadStartedRef.current = startedAt
+    const next = await api.runtimeSettings()
+    applyRuntimeSettings(startedAt, next)
+  }, [applyRuntimeSettings])
+
+  const savePools = React.useCallback(async (input: SandboxPoolsConfig & { revision: string | null }): Promise<SandboxPoolsView> => {
+    const startedAt = ++seqRef.current
+    const next = await api.updateSandboxPools(input)
+    if (poolsReadStartedRef.current > startedAt) {
+      if (poolsAppliedRef.current < startedAt || (poolsRevisionRef.current === input.revision && next.revision !== input.revision)) {
+        applyPoolSettings(++seqRef.current, next)
+      }
+      void reloadPools().catch(() => {})
+    } else {
+      applyPoolSettings(startedAt, next)
+    }
+    return next
+  }, [applyPoolSettings, reloadPools])
 
   const saveRuntime = React.useCallback((input: RuntimeSettingsInput): Promise<RuntimeSettingsView> => {
     const run = runtimeQueueRef.current.then(async () => {
+      const startedAt = ++seqRef.current
       const next = await api.saveRuntimeSettings(input)
-      hasRuntimeRef.current = true
-      setRuntimeSettings(next)
+      if (runtimeReadStartedRef.current > startedAt) {
+        if (runtimeAppliedRef.current < startedAt) {
+          applyRuntimeSettings(++seqRef.current, next)
+        }
+        void reloadRuntime().catch(() => {})
+      } else {
+        applyRuntimeSettings(startedAt, next)
+      }
       return next
     })
     runtimeQueueRef.current = run.catch(() => {})
     return run
-  }, [])
+  }, [applyRuntimeSettings, reloadRuntime])
 
   const refresh = React.useCallback(async (options?: { preserveRuntime?: boolean }) => {
     if (!hasLoadedRef.current) setLoading(true)
-    setLoadError("")
+    const startedAt = ++seqRef.current
     const skipRuntime = Boolean(options?.preserveRuntime && hasRuntimeRef.current)
+    poolsReadStartedRef.current = startedAt
+    if (!skipRuntime) runtimeReadStartedRef.current = startedAt
     try {
       const [sandboxesRes, poolsRes, runtimeRes] = await Promise.allSettled([
         api.listSandboxes(),
         api.getSandboxPools(),
         skipRuntime ? Promise.resolve(undefined) : api.runtimeSettings(),
       ])
-      const errors: string[] = []
       if (sandboxesRes.status === "fulfilled") {
-        setSandboxes(sandboxesRes.value.sandboxes)
-      } else {
-        errors.push(`Plugins: ${errorMessage(sandboxesRes.reason)}`)
+        applySandboxes(startedAt, sandboxesRes.value.sandboxes, true)
+      } else if (startedAt >= sandboxesAppliedRef.current) {
+        setResourceError("sandboxes", startedAt, `Plugins: ${errorMessage(sandboxesRes.reason)}`)
       }
       if (poolsRes.status === "fulfilled") {
-        setPoolSettings(poolsRes.value)
-      } else {
-        errors.push(`Sandbox pools: ${errorMessage(poolsRes.reason)}`)
+        applyPoolSettings(startedAt, poolsRes.value)
+      } else if (startedAt >= poolsAppliedRef.current) {
+        setResourceError("pools", startedAt, `Sandbox pools: ${errorMessage(poolsRes.reason)}`)
       }
       if (runtimeRes.status === "fulfilled") {
         if (runtimeRes.value) {
-          hasRuntimeRef.current = true
-          setRuntimeSettings(runtimeRes.value)
+          applyRuntimeSettings(startedAt, runtimeRes.value)
         }
-      } else {
-        errors.push(`Runtime settings: ${errorMessage(runtimeRes.reason)}`)
+      } else if (startedAt >= runtimeAppliedRef.current) {
+        setResourceError("runtime", startedAt, `Runtime settings: ${errorMessage(runtimeRes.reason)}`)
       }
       if (sandboxesRes.status === "fulfilled" || poolsRes.status === "fulfilled" || runtimeRes.status === "fulfilled") {
         hasLoadedRef.current = true
       }
-      if (errors.length > 0) setLoadError(errors.join(" · "))
-      return { poolsOk: poolsRes.status === "fulfilled" }
+      return { poolsOk: poolsRes.status === "fulfilled" || poolsAppliedRef.current > startedAt }
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [applyPoolSettings, applyRuntimeSettings, applySandboxes, setResourceError])
 
   React.useEffect(() => { void refresh() }, [refresh])
 
@@ -185,8 +260,8 @@ export function SessionExecutionSettings() {
     setBusyId(plugin.id); setActionError(""); setNotice("")
     try {
       const { sandbox } = await api.syncGitSandbox(plugin.id)
-      setSandboxes(prev => prev ? prev.map(p => (p.id === sandbox.id ? sandbox : p)) : prev)
-      setPoolSettings(await api.getSandboxPools())
+      applySandboxes(++seqRef.current, prev => prev ? prev.map(p => (p.id === sandbox.id ? sandbox : p)) : prev)
+      await reloadPools()
       setNotice(`Synced ${sandbox.name} (${sandbox.commitSha?.slice(0, 7) ?? "latest"}).`)
     } catch (err) {
       setActionError(errorMessage(err))
@@ -211,8 +286,8 @@ export function SessionExecutionSettings() {
     setBusyId(plugin.id); setActionError(""); setNotice("")
     try {
       await api.deleteSandbox(plugin.id)
-      setSandboxes(prev => prev ? prev.filter(p => p.id !== plugin.id) : prev)
-      setPoolSettings(await api.getSandboxPools())
+      applySandboxes(++seqRef.current, prev => prev ? prev.filter(p => p.id !== plugin.id) : prev)
+      await reloadPools()
       setNotice(`Deleted sandbox plugin "${plugin.name}".`)
     } catch (err) {
       setActionError(errorMessage(err))
@@ -227,7 +302,7 @@ export function SessionExecutionSettings() {
     setPoolSaveError("")
     setNotice("")
     try {
-      setPoolSettings(await api.updateSandboxPools({ ...next, revision: poolEditor.settings.revision }))
+      await savePools({ ...next, revision: poolEditor.settings.revision })
       setPoolEditor(undefined)
       setNotice("Sandbox pool settings saved.")
     } catch (err) {
@@ -410,6 +485,7 @@ export function SessionExecutionSettings() {
       open={installOpen}
       onClose={() => setInstallOpen(false)}
       onInstalled={sandbox => {
+        applySandboxes(++seqRef.current, prev => prev ? [...prev.filter(p => p.id !== sandbox.id), sandbox] : prev)
         void refresh({ preserveRuntime: true })
         setNotice(`Installed "${sandbox.name}" from ${sandbox.repoUrl} (${sandbox.commitSha?.slice(0, 7) ?? "HEAD"}).`)
       }}
@@ -420,6 +496,7 @@ export function SessionExecutionSettings() {
       templates={builtins}
       onClose={() => setCreateOpen(false)}
       onCreated={sandbox => {
+        applySandboxes(++seqRef.current, prev => prev ? [...prev.filter(p => p.id !== sandbox.id), sandbox] : prev)
         void refresh({ preserveRuntime: true })
         setNotice(`Created sandbox plugin "${sandbox.name}".`)
       }}
@@ -448,11 +525,9 @@ export function SessionExecutionSettings() {
           ? `${base} Reloaded latest pools; reopen the editor to apply your changes.`
           : `${base} Could not reload latest pools; refresh the page before retrying.`)
       }}
-      onPoolsUpdated={nextPools => setPoolSettings(nextPools)}
+      onSavePools={savePools}
       onSaveRuntime={saveRuntime}
-      onSaved={(nextPools, nextRuntime, message) => {
-        if (nextPools) setPoolSettings(nextPools)
-        if (nextRuntime) setRuntimeSettings(nextRuntime)
+      onSaved={message => {
         setBlueprintEditor(undefined)
         setNotice(message)
       }}
@@ -876,7 +951,7 @@ function BlueprintConfigDialog({
   poolSettings,
   onClose,
   onPoolConflict,
-  onPoolsUpdated,
+  onSavePools,
   onSaveRuntime,
   onSaved,
 }: {
@@ -886,9 +961,9 @@ function BlueprintConfigDialog({
   poolSettings: SandboxPoolsView
   onClose: () => void
   onPoolConflict: (message?: string) => Promise<void>
-  onPoolsUpdated: (nextPools: SandboxPoolsView) => void
+  onSavePools: (input: SandboxPoolsConfig & { revision: string | null }) => Promise<SandboxPoolsView>
   onSaveRuntime: (input: RuntimeSettingsInput) => Promise<RuntimeSettingsView>
-  onSaved: (nextPools: SandboxPoolsView | undefined, nextRuntime: RuntimeSettingsView | undefined, message: string) => void
+  onSaved: (message: string) => void
 }) {
   const [currentPools, setCurrentPools] = React.useState(poolSettings)
   const [runtimeBlueprint, setRuntimeBlueprint] = React.useState(initialRuntimeBlueprint)
@@ -972,7 +1047,6 @@ function BlueprintConfigDialog({
     setBusy(true)
     try {
       const runtimePatch = buildRuntimePatch()
-      let nextPools: SandboxPoolsView | undefined
       let nextRuntime: RuntimeSettingsView | undefined
 
       // Save runtime settings first so server-side resource validation errors never partially mutate pool placement.
@@ -993,13 +1067,12 @@ function BlueprintConfigDialog({
           delete blueprintOverrides[blueprint.id]
         }
         try {
-          nextPools = await api.updateSandboxPools({
+          const nextPools = await onSavePools({
             pools: currentPools.pools,
             blueprintOverrides,
             revision: currentPools.revision,
           })
           setCurrentPools(nextPools)
-          onPoolsUpdated(nextPools)
         } catch (err) {
           if (err instanceof ApiError && err.status === 409) {
             await onPoolConflict(nextRuntime
@@ -1014,7 +1087,7 @@ function BlueprintConfigDialog({
         }
       }
 
-      onSaved(nextPools, nextRuntime, `Saved configuration for ${blueprint.name}.`)
+      onSaved(`Saved configuration for ${blueprint.name}.`)
     } catch (err) {
       setError(errorMessage(err))
     } finally {
@@ -1027,7 +1100,6 @@ function BlueprintConfigDialog({
     setError("")
     setBusy(true)
     try {
-      let nextPools: SandboxPoolsView | undefined
       let nextRuntime: RuntimeSettingsView | undefined
 
       if (hasBlueprintRuntimeOverride(runtimeBlueprint)) {
@@ -1047,13 +1119,12 @@ function BlueprintConfigDialog({
         const blueprintOverrides = { ...currentPools.blueprintOverrides }
         delete blueprintOverrides[blueprint.id]
         try {
-          nextPools = await api.updateSandboxPools({
+          const nextPools = await onSavePools({
             pools: currentPools.pools,
             blueprintOverrides,
             revision: currentPools.revision,
           })
           setCurrentPools(nextPools)
-          onPoolsUpdated(nextPools)
         } catch (err) {
           if (err instanceof ApiError && err.status === 409) {
             await onPoolConflict(nextRuntime
@@ -1068,7 +1139,7 @@ function BlueprintConfigDialog({
         }
       }
 
-      onSaved(nextPools, nextRuntime, `Reset ${blueprint.name} to inherited defaults.`)
+      onSaved(`Reset ${blueprint.name} to inherited defaults.`)
     } catch (err) {
       setError(errorMessage(err))
     } finally {
