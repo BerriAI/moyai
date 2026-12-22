@@ -2243,7 +2243,10 @@ export class SessionOrchestrator {
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     await store.expirePendingApprovals(run.id)
     // The next turn may run in a fresh native session that sees only the unanswered prompt, so tell it this turn died.
-    const workspaceRestartNotice = failed && submitted
+    // Skip it when a later turn already completed, e.g. an older workflow's failure landing late.
+    const superseded = failed && submitted && (await store.listRuns(sessionId)).some(other =>
+      other.id !== run.id && other.status === "completed" && other.startedAt > run.startedAt)
+    const workspaceRestartNotice = failed && submitted && !superseded
       ? failedTurnNotice(text, (await store.getSession(sessionId))?.workspaceRestartNotice)
       : undefined
     if (!preserveSessionStatus || workspaceRestartNotice) {
@@ -3845,7 +3848,11 @@ function lostWorkspace(session: Session, workspaceRestartNotice?: string):
     sandboxBootId: null,
     nativeSessionId: session.latestCheckpointKey ? session.checkpointNativeSessionId ?? null : null,
     ...(workspaceRestartNotice && {
-      workspaceRestartNotice: [...failedTurnNotices(session.workspaceRestartNotice), workspaceRestartNotice].join("\n\n"),
+      // Keep pending notices; the newest loss notice goes last.
+      workspaceRestartNotice: [
+        ...(session.workspaceRestartNotice?.split("\n\n") ?? []).filter(part => part !== workspaceRestartNotice),
+        workspaceRestartNotice,
+      ].join("\n\n"),
     }),
   }
 }
@@ -3870,10 +3877,6 @@ function failedTurnNotice(failure: string, existing?: string | null): string {
   // Keep restart notices, but only the latest failed-turn notice.
   const kept = existing?.split("\n\n").filter(part => !part.startsWith(failedTurnPrefix)) ?? []
   return [...kept, notice].join("\n\n")
-}
-
-function failedTurnNotices(existing?: string | null): string[] {
-  return existing?.split("\n\n").filter(part => part.startsWith(failedTurnPrefix)) ?? []
 }
 
 function sandboxReleasedMessage(session: Session): string {
