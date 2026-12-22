@@ -1225,49 +1225,52 @@ createInterface({ input: process.stdin }).on("line", line => {
         method: "POST", url: "/checkpoint", headers,
         payload: { sessionId: "session", writerEpoch: 1, uploadUrl },
       })
-      const deadline = performance.now() + 5_000
-      while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
-      await access(started)
+      let finished: Awaited<typeof checkpoint>
+      try {
+        const deadline = performance.now() + 5_000
+        while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
+        await access(started)
 
-      // The activity probe tells the server up front that no turn can be admitted.
-      const activity = (await app.inject("/activity")).json()
-      assert.equal(activity.resetting, true)
-      assert.equal(activity.canStartTurn, false)
-      assert.equal(activity.canRelease, true)
-      assert.match(activity.reason, /busy/i)
-      assert.equal(activity.turnAdmissionScope, scope)
+        // The activity probe tells the server up front that no turn can be admitted.
+        const activity = (await app.inject("/activity")).json()
+        assert.equal(activity.resetting, true)
+        assert.equal(activity.canStartTurn, false)
+        assert.equal(activity.canRelease, true)
+        assert.match(activity.reason, /busy/i)
+        assert.equal(activity.turnAdmissionScope, scope)
 
-      // A submission holding the current reservation gets a typed, retryable busy
-      // conflict that proves nothing was admitted…
-      const busy = await app.inject({ method: "POST", url: "/turns", headers, payload: turnPayload })
-      assert.equal(busy.statusCode, 409)
-      assert.equal(busy.json().code, "RUNNER_BUSY")
-      assert.equal(busy.json().reason, "resetting")
+        // A submission holding the current reservation gets a typed, retryable busy
+        // conflict that proves nothing was admitted…
+        const busy = await app.inject({ method: "POST", url: "/turns", headers, payload: turnPayload })
+        assert.equal(busy.statusCode, 409)
+        assert.equal(busy.json().code, "RUNNER_BUSY")
+        assert.equal(busy.json().reason, "resetting")
 
-      // …while scope and legacy fencing keep their hard stale-writer conflicts.
-      const stale = await app.inject({
-        method: "POST", url: "/turns", headers: { [RUNNER_TURN_SCOPE_HEADER]: randomUUID() }, payload: turnPayload,
-      })
-      assert.equal(stale.statusCode, 409)
-      assert.equal(stale.json().code, "STALE_WRITER")
-      assert.match(stale.json().error, /admission scope changed/)
-      const legacy = await app.inject({ method: "POST", url: "/turns", payload: turnPayload })
-      assert.equal(legacy.statusCode, 409)
-      assert.equal(legacy.json().code, "STALE_WRITER")
+        // …while scope and legacy fencing keep their hard stale-writer conflicts.
+        const stale = await app.inject({
+          method: "POST", url: "/turns", headers: { [RUNNER_TURN_SCOPE_HEADER]: randomUUID() }, payload: turnPayload,
+        })
+        assert.equal(stale.statusCode, 409)
+        assert.equal(stale.json().code, "STALE_WRITER")
+        assert.match(stale.json().error, /admission scope changed/)
+        const legacy = await app.inject({ method: "POST", url: "/turns", payload: turnPayload })
+        assert.equal(legacy.statusCode, 409)
+        assert.equal(legacy.json().code, "STALE_WRITER")
 
-      // Recovery journal reads with the reservation report busy instead of the
-      // ambiguous 404 that would trigger zero-cursor resubmission mid-mutation.
-      const replay = "/turns/busy-run/events?sessionId=session&epoch=1&after=0"
-      const busyReplay = await app.inject({ url: replay, headers })
-      assert.equal(busyReplay.statusCode, 409)
-      assert.equal(busyReplay.json().code, "RUNNER_BUSY")
-      assert.equal((await app.inject(replay)).statusCode, 404)
-      const staleReplay = await app.inject({ url: replay, headers: { [RUNNER_TURN_SCOPE_HEADER]: randomUUID() } })
-      assert.equal(staleReplay.statusCode, 409)
-      assert.equal(staleReplay.json().code, "STALE_WRITER")
-
-      await writeFile(release, "1")
-      const finished = await checkpoint
+        // Recovery journal reads with the reservation report busy instead of the
+        // ambiguous 404 that would trigger zero-cursor resubmission mid-mutation.
+        const replay = "/turns/busy-run/events?sessionId=session&epoch=1&after=0"
+        const busyReplay = await app.inject({ url: replay, headers })
+        assert.equal(busyReplay.statusCode, 409)
+        assert.equal(busyReplay.json().code, "RUNNER_BUSY")
+        assert.equal((await app.inject(replay)).statusCode, 404)
+        const staleReplay = await app.inject({ url: replay, headers: { [RUNNER_TURN_SCOPE_HEADER]: randomUUID() } })
+        assert.equal(staleReplay.statusCode, 409)
+        assert.equal(staleReplay.json().code, "STALE_WRITER")
+      } finally {
+        await writeFile(release, "1")
+        finished = await checkpoint
+      }
       assert.equal(finished.statusCode, 200, finished.body)
 
       // The reservation survived the busy window: the identical submission is
