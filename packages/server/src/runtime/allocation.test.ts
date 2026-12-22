@@ -95,6 +95,10 @@ for (const [scenario, expected] of [
     scenario === "unconfirmed exit 137" ? 1 : 0)
   const errors = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "error")
   assert.deepEqual(errors.map(event => event.payload.message), [failed?.error])
+  // The next turn's prompt tells the agent the killed turn never finished.
+  const notice = (await store.getSession(session.id))?.workspaceRestartNotice ?? ""
+  assert.match(notice, /previous turn stopped before it finished/i)
+  assert.ok(notice.includes(failed!.error!))
   assert.equal(status.mock.callCount(), staleOnReattach ? 3 : scenario === "confirmed on disconnect" ? 1 : 2)
   assert.equal(requests.filter(url => url === endpoint + "/turns").length, 1)
   if (staleOnReattach) {
