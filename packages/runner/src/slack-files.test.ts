@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
+import { link, mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { buffer } from "node:stream/consumers"
@@ -58,7 +58,12 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const api = Fastify()
   const runner = Fastify()
   const shared: [string, string, string | undefined][] = []
-  const files = registerSlackFiles(runner, workspace, undefined, async (path, requestKey, text) => {
+  const captures = new Map<string, { path: string; size: number }>()
+  const files = registerSlackFiles(runner, workspace, async name => {
+    const capture = captures.get(name)
+    if (!capture) return undefined
+    return { handle: await open(capture.path, "r"), size: capture.size }
+  }, async (path, requestKey, text) => {
     shared.push([path, requestKey, text])
     return { ok: true, kind: "image" }
   })
@@ -185,15 +190,26 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   // Reject before consuming the file, then reuse the same runner and descriptor source.
   status = 403
   assert.equal((await send()).isError, true)
+  // Denials only a person can clear come back as a plain outcome, not a tool
+  // error, so the agent reports the next step instead of retrying the call.
   for (const [reason, guidance] of [
     ["invalid_grant", "start a new Slack turn"],
     ["turn_inactive", "no longer has an active Slack upload grant"],
     ["access_denied", "check their Slack link and permissions"],
-    ["destination_mismatch", "omit channel and threadTs"],
     ["channel_access_denied", "have access to the Slack channel"],
     ["bot_not_in_channel", "add it to the channel"],
     ["bot_update_required", "select Update app"],
     ["thread_paused", "Wait for the user to resume replies"],
+  ]) {
+    denial = reason
+    const refused = await send()
+    assert.equal(refused.isError, false)
+    assert.ok(JSON.stringify(refused).includes(`[${reason}]`))
+    assert.ok(JSON.stringify(refused).includes("No file was shared."))
+    assert.ok(JSON.stringify(refused).includes(guidance))
+  }
+  for (const [reason, guidance] of [
+    ["destination_mismatch", "omit channel and threadTs"],
     ["upload_url_rejected", "No file was shared"],
   ]) {
     denial = reason
@@ -216,7 +232,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   for (const [reason, guidance] of [
     ["invalid_framing", "saved and readable"],
     ["invalid_metadata", "Check the filename, destination, and file comment"],
-    ["invalid_destination", "Choose an accessible Slack channel"],
+    ["invalid_destination", "Pick an accessible Slack channel with list_channels"],
     ["request_id_conflict", "already used for a different upload"],
     ["slack_rejected", "Slack rejected the upload"],
   ]) {
@@ -229,7 +245,31 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   }
   denial = "private diagnostic"
   assert.doesNotMatch(JSON.stringify(await send()), /private diagnostic/)
+  // A 400 without a recognizable reason (for example Fastify's own
+  // content-length mismatch error) must not read as a Slack transfer failure.
+  denial = undefined
+  const bare = await send()
+  assert.equal(bare.isError, true)
+  assert.match((bare.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_invalid_metadata\n/)
+  assert.match(JSON.stringify(bare), /No file was shared/)
   status = 200
+  // A capture that grew past its recorded size still sends exactly the bytes
+  // that were measured, keeping the stream in step with content-length.
+  const grown = join(workspace, "..", "grown-capture.bin")
+  await writeFile(grown, Buffer.concat([bytes, Buffer.alloc(64, 7)]))
+  captures.set(grown, { path: grown, size: bytes.length })
+  const capped = await call("send_file", { path: grown, text: "Capture" })
+  assert.equal(capped.isError, false)
+  assert.match(JSON.stringify(capped), /F2/)
+  // A file that shrank below its recorded size fails clearly instead of
+  // stalling on a short request body.
+  const shrunk = join(workspace, "..", "shrunk-capture.bin")
+  await writeFile(shrunk, bytes.subarray(0, 1024))
+  captures.set(shrunk, { path: shrunk, size: bytes.length })
+  const short = await call("send_file", { path: shrunk, text: "Capture" })
+  assert.equal(short.isError, true)
+  assert.match((short.content as { text: string }[])[0].text, /^Moyai tool error: slack\.file_unreadable\n/)
+  assert.match(JSON.stringify(short), /shrank while it was being sent/)
   const comment = "工具".repeat(4_000)
   assert.equal((await call("send_file", { path, text: comment })).isError, false)
   assert.equal((calls.at(-1) as { text: string }).text, comment)

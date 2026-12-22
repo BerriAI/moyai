@@ -105,7 +105,7 @@ export class ManagedApps {
     const app = await this.get(installation, botId)
     if (!app?.botToken) return
     const bot = await this.store.getBot(botId)
-    return { token: app.botToken, author: this.authorship(installation, bot, app) }
+    return { token: app.botToken, author: this.authorship(installation, bot, app), filesEnabled: !!app.filesEnabled }
   }
 
   async avatar(botId: string, signature: unknown) {

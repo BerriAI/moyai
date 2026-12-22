@@ -278,6 +278,10 @@ export class SlackToolAccess {
     const { installation } = this.binding
     const app = this.grant.botId ? await this.workspace.managed.delivery(installation, this.grant.botId) : undefined
     if (!app) return { client: await this.workspace.botClient(installation), managed: false, check: async () => {} }
+    // Known-missing file scopes fail here, before any Slack round trip.
+    if (!app.filesEnabled) {
+      throw new SlackAccessDenied("bot_update_required", "Update this bot in Slack before sharing files.")
+    }
     const client = slackClient(app.token)
     return { client, author: app.author, managed: true, check: async () => {
       if (!/^[CG]/.test(channel)) return
