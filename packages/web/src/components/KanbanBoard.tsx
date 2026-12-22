@@ -292,7 +292,7 @@ function KanbanCard({
 
       <div className="kanban-card-content">
         <button className="kanban-card-title" onClick={() => onOpen(session.id)} title={title}>
-          <UnseenDot id={session.id} />{title}
+          <span>{title}</span><UnseenDot id={session.id} />
         </button>
         {!!session.pullRequests?.length && <div className="kanban-prs">{session.pullRequests.map(pr => {
           const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")

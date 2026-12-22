@@ -46,11 +46,21 @@ test("the desktop app never loads the identity provider in its own window", () =
   assert.equal(straightToSso(options, "", true), false)
 })
 
-test("unread counts sessions once and only clears viewed, archived or removed sessions", () => {
-  const current = new Map([["a", "idle"], ["b", "waiting_approval"], ["c", "archived"]] as const)
+test("unread counts only unseen completions, once per session", () => {
+  const current = new Map([["a", "idle"], ["b", "idle"], ["c", "archived"]] as const)
   const unread = updateUnseen(new Set(["b", "c", "removed"]), current, [{ id: "a" }, { id: "b" }], null)
   assert.deepEqual(unread, new Set(["a", "b"]))
   assert.equal(updateUnseen(unread, current, [], null), unread)
   assert.deepEqual(updateUnseen(unread, current, [], "a"), new Set(["b"]))
   assert.deepEqual(updateUnseen(unread, current, [{ id: "b" }], "b"), new Set(["a"]))
+})
+
+test("activity, failures and approval prompts never count as unseen finishes", () => {
+  const current = new Map([["a", "running"], ["b", "waiting_approval"], ["c", "failed"], ["d", "idle"]] as const)
+  const alerts = [{ id: "b" }, { id: "c" }, { id: "d" }]
+  const unseen = updateUnseen(new Set(["a"]), current, alerts, null)
+  assert.deepEqual(unseen, new Set(["d"]))
+  const seen = updateUnseen(unseen, current, [], "d")
+  assert.deepEqual(updateUnseen(seen, current, [], null), new Set())
+  assert.deepEqual(updateUnseen(seen, current, alerts, null), new Set(["d"]))
 })

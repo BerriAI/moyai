@@ -61,9 +61,12 @@ export function updateUnseen(
   alerts: { id: string }[], viewed: string | null,
 ): ReadonlySet<string> {
   const next = new Set(previous)
-  for (const { id } of alerts) next.add(id)
+  // Failures and approval requests still get native alerts, not completion dots.
+  for (const { id } of alerts) if (current.get(id) === "idle") next.add(id)
   for (const id of next) {
-    if (id === viewed || !current.has(id) || current.get(id) === "archived") next.delete(id)
+    const status = current.get(id)
+    // Automatic sandbox suspension doesn't start a new turn.
+    if (id === viewed || (status !== "idle" && status !== "checkpointing" && status !== "paused")) next.delete(id)
   }
   return next.size === previous.size && [...next].every(id => previous.has(id)) ? previous : next
 }
