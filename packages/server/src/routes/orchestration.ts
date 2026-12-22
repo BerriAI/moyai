@@ -11,7 +11,7 @@ import { activeCredentialGrant } from "../credentials/grants.js"
 import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
-import { PARENT_FILE_LIMITS, parentFilePaths, shareParentFiles, withParentFilesNote } from "../runtime/parent-files.js"
+import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
@@ -391,15 +391,14 @@ export function registerOrchestration(
       }
       if (paths && !brief) return textResult({ error: "files requires a prompt." }, "orchestration.operation_failed")
       const prompt = brief && paths ? withParentFilesNote(brief, paths) : brief
-      // Copy the files once. A retry that already started the turn reuses its attachments.
-      const shareFiles = async (started: () => Promise<boolean>) => {
-        if (!paths || await started()) return undefined
-        const parent = (await store.getSession(caller.id)) ?? caller
-        return shareParentFiles(paths, path => orchestrator.sharedWorkspaceFile(parent, path),
-          (file, bytes) => store.attachments.draft({ id: caller.userId, teamId: caller.teamId }, file, bytes))
+      const owner = { id: caller.userId, teamId: caller.teamId }
+      const parentFiles: ParentFileStore = {
+        read: async path => orchestrator.sharedWorkspaceFile((await store.getSession(caller.id)) ?? caller, path),
+        draft: (file, bytes) => store.attachments.draft(owner, file, bytes, { staged: true }),
+        discard: id => store.attachments.discard(owner, id),
       }
       const settings = {
-        title: title ?? (prompt ? prompt.slice(0, 80) : "Child session"),
+        title: title ?? (brief ? brief.slice(0, 80) : "Child session"),
         harnessId: harnessId ?? caller.harnessId,
         blueprintId: blueprintId ?? caller.blueprintId,
         modelId: modelId ?? caller.modelId,
@@ -415,16 +414,16 @@ export function registerOrchestration(
             const prepared = await orchestrator.prepareBotChild(caller, bot, settings, operationKey)
             return textResult({ session: summarizeSession(prepared), run: null })
           }
-          const uploads = await shareFiles(async () => {
+          const delegation = await ownerTask()
+          const started = await startWithParentFiles(paths, parentFiles, async () => {
             if (!operationKey) return false
             const key = botChildKey(caller.id, operationKey)
             const previous = await store.findTask(key)
             return !!previous && !!(await store.findRunByOperationKey(previous.id, key))
-          })
-          const started = await orchestrator.startTask({
+          }, uploads => orchestrator.startTask({
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
-            bot, child: settings, prompt, operationKey, ...await ownerTask(), ...(uploads && { uploads }),
-          })
+            bot, child: settings, prompt, operationKey, ...delegation, ...(uploads && { uploads }),
+          }))
           if (!started) return textResult({ error: "This bot has reached its background task limit." }, "orchestration.task_limit")
           return textResult({
             session: summarizeSession(started.session), run: { id: started.run.id, status: started.run.status },
@@ -459,18 +458,19 @@ export function registerOrchestration(
         if (prompt) {
           const turnKey = operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`
           const created = child
-          const uploads = await shareFiles(async () => !!operationKey && !!(await store.findRunByOperationKey(created.id, turnKey)))
-          const started = await orchestrator.startWebTurn({
-            sessionId: child.id,
-            prompt,
-            ...(uploads && { uploads }),
-            modelId: child.modelId,
-            operationKey: turnKey,
-            userId: caller.userId,
-            teamId: caller.teamId,
-            interactive: !restricted, background,
-            ...childGrant(!!child.botId),
-          })
+          const started = await startWithParentFiles(paths, parentFiles,
+            async () => !!operationKey && !!(await store.findRunByOperationKey(created.id, turnKey)),
+            uploads => orchestrator.startWebTurn({
+              sessionId: created.id,
+              prompt,
+              ...(uploads && { uploads }),
+              modelId: created.modelId,
+              operationKey: turnKey,
+              userId: caller.userId,
+              teamId: caller.teamId,
+              interactive: !restricted, background,
+              ...childGrant(!!created.botId),
+            }))
           if (started) {
             if (operationKey && started.deduplicated && started.run.prompt !== prompt) {
               return textResult({

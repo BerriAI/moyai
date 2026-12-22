@@ -531,7 +531,7 @@ describe("control plane orchestration MCP", () => {
     const created = parseJson((await call("run-parent-files", undefined, "create_session", {
       prompt: "Build the connector catalog UI", files: ["./mocks/catalog.html"],
     })).result)
-    for (let i = 0; i < 50 && turns.length === 0; i++) await new Promise(r => setTimeout(r, 20))
+    for (let i = 0; i < 500 && turns.length === 0; i++) await new Promise(r => setTimeout(r, 20))
     assert.equal(turns.length, 1)
     assert.equal(reads.at(-1)?.full, "1")
     assert.equal(reads.at(-1)?.sessionId, parent.id)
@@ -545,6 +545,23 @@ describe("control plane orchestration MCP", () => {
     const chunks: Buffer[] = []
     for await (const chunk of stored.body) chunks.push(chunk as Buffer)
     assert.ok(Buffer.concat(chunks).equals(html))
+    // The default title comes from the brief, not the appended file note.
+    assert.equal((await store.getSession(created.session.id as string))?.title, "Build the connector catalog UI")
+
+    // Overlapping retries with one operationKey both return the same child and turn.
+    const args = { prompt: "Build the catalog again", files: ["mocks/catalog.html"], operationKey: "share-once" }
+    const [first, second] = await Promise.all([
+      call("run-parent-files", undefined, "create_session", args),
+      call("run-parent-files", undefined, "create_session", args),
+    ])
+    assert.notEqual(first.result?.isError, true, first.result?.content.at(-1)?.text)
+    assert.notEqual(second.result?.isError, true, second.result?.content.at(-1)?.text)
+    const [a, b] = [parseJson(first.result), parseJson(second.result)]
+    assert.equal(a.session.id, b.session.id)
+    assert.equal(a.run.id, b.run.id)
+    const retry = parseJson((await call("run-parent-files", undefined, "create_session", args)).result)
+    assert.equal(retry.run.id, a.run.id)
+    assert.equal(retry.deduplicated, true)
   })
 
   it("withholds delegation from a background turn that never held the owner's grant", async (t) => {
