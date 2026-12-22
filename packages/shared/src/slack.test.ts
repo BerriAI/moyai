@@ -103,7 +103,7 @@ test("new apps get the same OAuth + Events API requirements and malformed sectio
 })
 
 test("manifest review flags missing or mismatched Options Load URLs even when the Request URL is correct", () => {
-  const app = { display_information: { name: "Commit" } }
+  const app = { display_information: { name: "Moyai" } }
   for (const optionsUrl of [undefined, "https://example.test/other", urls.interactiveUrl]) {
     const input = {
       ...app,

@@ -252,7 +252,7 @@ export function SessionView({
   const slackSession = Boolean(session && slack.has(session.id))
   React.useEffect(() => {
     const title = session && (slackSession && !session.titleEdited ? slackTitle(session.title, slackHeading) : session.title)
-    document.title = session ? `${title} · Commit` : "New session · Commit"
+    document.title = session ? `${title} · Moyai` : "New session · Moyai"
   }, [session, slackSession, slackHeading])
 
   React.useEffect(() => {
