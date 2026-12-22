@@ -1,6 +1,8 @@
 import { workspaceOutput } from "./workspace/output.js"
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
+import { context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
@@ -396,6 +398,34 @@ describe("built web delivery", () => {
     } finally {
       await reader.cancel()
     }
+  })
+
+  it("records the approval ID on the SSE request span when the event is written", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    await server.store.appendEvent(session.id, null, "approval_request", { approvalId: "approval-sse", input: "private input" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const response = await fetch(`${address}/api/sessions/${session.id}/events`, { signal: AbortSignal.timeout(5000) })
+    const reader = response.body!.getReader()
+    try {
+      const { value } = await reader.read()
+      assert.match(Buffer.from(value!).toString(), /approval-sse/)
+    } finally {
+      await reader.cancel()
+    }
+    const requestSpan = () => exporter.getFinishedSpans().find(span => span.name === "GET /api/sessions/:id/events")
+    for (let i = 0; i < 100 && !requestSpan(); i++) await delay(10)
+    assert.deepEqual(requestSpan()?.events.map(event => [event.name, event.attributes]), [
+      ["approval_request", { "moyai.approval_id": "approval-sse" }],
+    ])
   })
 })
 
