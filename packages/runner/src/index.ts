@@ -14,11 +14,13 @@ import {
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
   RunnerGitRebase,
+  type RunnerGitCheckoutMismatch,
   type RunnerGitPushConflictReason,
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
   RunnerTurnRequestSchema,
   RUNNER_BOOT_ID_HEADER,
+  RUNNER_BUSY_CODE,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_RESET_TTL_MS,
   RUNNER_SANDBOX_ID_HEADER,
@@ -82,6 +84,7 @@ export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
 export interface ComputerHandle {
   readonly busy: boolean
   readonly hasHumanControl: boolean
+  helperPids(): Iterable<number>
   readCapture: ReadCapture
   reset(): Promise<void>
   begin(req: RunnerTurnRequest, signal: AbortSignal): { url: string; token: string } | undefined
@@ -239,6 +242,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
       protectUid: agentIsolation ? runnerUid : undefined,
       harnessPids: () => bridge.harnessPids(),
+      protectedPids: () => computer?.helperPids() ?? [],
       kill: ({ pgid, uid }) => {
         if (uid === runnerUid) {
           process.kill(-pgid, "SIGKILL")
@@ -348,6 +352,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
       ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
+      // A checkpoint or restore is mutating the bound workspace: report it so the
+      // server gates admission up front instead of discovering an ambiguous 409 on
+      // submit. Only while bound — the warm pool kills unbound sandboxes (e.g. mid
+      // prewarm) that report themselves not admission-ready.
+      ...(resetting && state.sessionId !== null
+        ? { resetting: true, canStartTurn: false, reason: "The workspace is busy with a checkpoint or restore" }
+        : {}),
     }
   }
 
@@ -615,8 +626,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     } catch (error) {
       if (error instanceof GitPushError) {
         recordGitFailure("push", error.reason ?? "invalid_relay", "GitPushError", error.checkoutMismatch)
-        return reply.status(error.statusCode).send({ error: error.message, reason: error.statusCode === 409 ? error.reason : undefined })
+        const mismatch = error.checkoutMismatch
+        const checkoutMismatch: RunnerGitCheckoutMismatch | undefined = mismatch && mismatch !== "unresolved"
+          ? mismatch === "repository" ? "checkout_origin" : `checkout_${mismatch}`
+          : undefined
+        return reply.status(error.statusCode).send({
+          error: error.message, reason: error.statusCode === 409 ? error.reason : undefined, checkoutMismatch,
+        })
       }
+      trace.getActiveSpan()?.setAttribute("moyai.git.push.error_class", "runner_internal")
       recordGitFailure("push", "unexpected_error", "Error")
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
     } finally {
@@ -858,6 +876,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       throw new StaleWriterError("Runner turn admission scope changed")
     }
     if (!turn || turn.runId !== runId || turn.sessionId !== sessionId || turn.epoch !== Number(epoch)) {
+      // While a checkpoint or restore holds the workspace, "no matching turn" is not
+      // authoritative evidence that the turn was never admitted elsewhere in time: a
+      // scoped caller gets a retryable busy conflict instead of an ambiguous 404 that
+      // would send its recovery into the zero-cursor resubmission path mid-mutation.
+      if (resetting && scope !== undefined) {
+        return reply.status(409).send({
+          error: "The workspace is busy with a checkpoint or restore. Retry once it completes.",
+          code: RUNNER_BUSY_CODE, reason: "resetting",
+        })
+      }
       return reply.status(404).send({ error: "Turn unavailable" })
     }
     turn.attach(reply.raw, Number(after))
@@ -868,8 +896,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const parsed = RunnerTurnRequestSchema.parse(request.body)
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
-    if (resetting || ((scoped || scope !== undefined) && scope !== turnAdmissionScope)) {
+    if ((scoped || scope !== undefined) && scope !== turnAdmissionScope) {
       throw new StaleWriterError("Runner turn admission scope changed")
+    }
+    if (resetting) {
+      // Rejected before any admission bookkeeping: nothing was claimed and nothing ran.
+      // A caller that proved the current reservation gets a typed busy conflict it may
+      // retry verbatim; an unscoped legacy caller keeps the opaque stale-writer 409.
+      if (scope === undefined) throw new StaleWriterError("Workspace busy")
+      return reply.status(409).send({
+        error: "The workspace is busy with a checkpoint or restore. Retry once it completes.",
+        code: RUNNER_BUSY_CODE, reason: "resetting",
+      })
     }
     if (scope && turn?.runId === parsed.runId && turn.sessionId === parsed.sessionId && turn.epoch === parsed.writerEpoch) {
       const state = activity.getActivity()
@@ -954,6 +992,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     const emit = (event: RunnerStreamEvent) => {
       if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
+      // Chat replies need every complete message. A personal-secret turn withholds
+      // its deltas, so a complete message (redacted as a whole) is the only way
+      // the transcript can place narration between that turn's tool calls.
+      if (event.type === "message" && !parsed.streamMessages) {
+        if (hasPersonalSecrets) stream.emit(event, secrets)
+        return
+      }
       if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
       if (event.type === "tool_call" && event.name === "Compact conversation") {
         reportLongWait("I’m compacting the conversation so I can continue.")

@@ -68,27 +68,30 @@ export type OomVictim = { pgid: number; uid: number; pid: number; comm: string; 
 export type VictimFilter = {
   /** Live harness adapters. They and their direct children (the agent CLI and its stdio servers) are kept. */
   harnessPids?: Iterable<number>
+  /** Live runner services whose process groups must be kept. */
+  protectedPids?: Iterable<number>
   /** Keep every process running as this UID. */
   protectUid?: number
-  /** Groups a previous kill attempt could not signal. */
+  /** Groups still cooling down after a failed signal. */
   skipGroups?: ReadonlySet<number>
 }
 
 /**
  * Pick the process group with the most resident memory that does not contain
- * init, the runner, its ancestors, a harness adapter, or an adapter's direct
- * children. Other runner children, such as workspace preparation, stay eligible.
+ * init, the runner, its ancestors, a protected service, a harness adapter, or an
+ * adapter's direct children. Other runner children, such as workspace preparation, stay eligible.
  */
 export function chooseOomVictim(
-  processes: ProcessInfo[], runnerPid: number, { harnessPids = [], protectUid, skipGroups }: VictimFilter = {},
+  processes: ProcessInfo[], runnerPid: number, { harnessPids = [], protectedPids = [], protectUid, skipGroups }: VictimFilter = {},
 ): OomVictim | undefined {
   const byPid = new Map(processes.map(p => [p.pid, p]))
-  const protectedPids = new Set([1, runnerPid])
-  for (let p = byPid.get(runnerPid); p && p.ppid > 0 && !protectedPids.has(p.ppid); p = byPid.get(p.ppid)) protectedPids.add(p.ppid)
+  const keepPids = new Set([1, runnerPid])
+  for (let p = byPid.get(runnerPid); p && p.ppid > 0 && !keepPids.has(p.ppid); p = byPid.get(p.ppid)) keepPids.add(p.ppid)
+  for (const pid of protectedPids) keepPids.add(pid)
   const adapters = new Set(harnessPids)
-  for (const p of processes) if (adapters.has(p.pid) || adapters.has(p.ppid)) protectedPids.add(p.pid)
+  for (const p of processes) if (adapters.has(p.pid) || adapters.has(p.ppid)) keepPids.add(p.pid)
   const protectedGroups = new Set<number>()
-  for (const pid of protectedPids) {
+  for (const pid of keepPids) {
     const p = byPid.get(pid)
     if (p) protectedGroups.add(p.pgid)
   }
@@ -124,6 +127,7 @@ type OomGuardOptions = {
   runnerPid?: number
   protectUid?: number
   harnessPids?: () => Iterable<number>
+  protectedPids?: () => Iterable<number>
   /** Fraction of memory.max that unreclaimable memory may reach before the guard acts. */
   ratio?: number
   intervalMs?: number
@@ -134,19 +138,22 @@ type OomGuardOptions = {
 }
 
 export function startOomGuard({
-  logger, kill, runnerPid = process.pid, protectUid, harnessPids = () => [], ratio = 0.9, intervalMs = 1_000, settleMs = 3_000,
-  cgroupDir, procDir,
+  logger, kill, runnerPid = process.pid, protectUid, harnessPids = () => [], protectedPids = () => [],
+  ratio = 0.9, intervalMs = 1_000, settleMs = 3_000, cgroupDir, procDir,
 }: OomGuardOptions) {
+  const retryDelayMs = Math.max(3_000, 2 * intervalMs)
   let quietUntil = -Infinity
-  const skipGroups = new Set<number>()
+  const retryAfter = new Map<number, number>()
   const timer = setInterval(() => {
-    if (Date.now() < quietUntil) return
+    const now = Date.now()
+    if (now < quietUntil) return
     const memory = readUnreclaimableMemory(cgroupDir)
     if (!memory || memory.unreclaimable < memory.max * ratio) return
     const processes = readProcesses(procDir)
     const live = new Set(processes.map(p => p.pgid))
-    for (const pgid of skipGroups) if (!live.has(pgid)) skipGroups.delete(pgid)
-    const victim = chooseOomVictim(processes, runnerPid, { harnessPids: harnessPids(), protectUid, skipGroups })
+    for (const [pgid, deadline] of retryAfter) if (now >= deadline || !live.has(pgid)) retryAfter.delete(pgid)
+    const skipGroups = new Set(retryAfter.keys())
+    const victim = chooseOomVictim(processes, runnerPid, { harnessPids: harnessPids(), protectedPids: protectedPids(), protectUid, skipGroups })
     if (!victim) return
     const fields = { unreclaimableMiB: memory.unreclaimable / MiB, limitMiB: memory.max / MiB, ...victim }
     let killed = false
@@ -154,8 +161,7 @@ export function startOomGuard({
       killed = kill(victim)
     } catch {}
     if (!killed) {
-      // Leave this group alone so the next tick can reach the next largest one.
-      skipGroups.add(victim.pgid)
+      retryAfter.set(victim.pgid, Date.now() + retryDelayMs)
       logger.warn(fields, "Could not kill the largest process group under memory pressure")
       return
     }

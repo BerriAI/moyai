@@ -1,17 +1,19 @@
 import React from "react"
 import { Dialog } from "radix-ui"
-import { AlertCircle, Check, Copy, Search, X, type LucideIcon } from "lucide-react"
+import { AlertCircle, Check, ChevronDown, Copy, Search, X, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import "./management.css"
 
-export function ManagementDialog({ open, onOpenChange, title, description, children, footer, wide = false, onEscapeKeyDown, onOpenAutoFocus }: {
+export function ManagementDialog({ open, onOpenChange, title, description, icon, titleAction, children, footer, wide = false, onEscapeKeyDown, onOpenAutoFocus }: {
   open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: string;
+  icon?: React.ReactNode; titleAction?: React.ReactNode;
   children: React.ReactNode; footer?: React.ReactNode; wide?: boolean;
   onEscapeKeyDown?: React.ComponentProps<typeof Dialog.Content>["onEscapeKeyDown"];
   onOpenAutoFocus?: React.ComponentProps<typeof Dialog.Content>["onOpenAutoFocus"];
 }) {
   const descriptionId = React.useId()
   const returnFocus = React.useRef<HTMLElement | null>(null)
+  const close = React.useRef<HTMLButtonElement>(null)
   React.useLayoutEffect(() => {
     if (open) returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
   }, [open])
@@ -20,11 +22,18 @@ export function ManagementDialog({ open, onOpenChange, title, description, child
       <Dialog.Overlay className="management-overlay" />
       <Dialog.Content className={`management-dialog ${wide ? "management-dialog-wide" : ""}`}
         aria-describedby={description ? descriptionId : undefined}
-        onEscapeKeyDown={onEscapeKeyDown} onOpenAutoFocus={onOpenAutoFocus}
+        onEscapeKeyDown={onEscapeKeyDown}
+        onOpenAutoFocus={event => {
+          onOpenAutoFocus?.(event)
+          if (!event.defaultPrevented) { event.preventDefault(); close.current?.focus() }
+        }}
         onCloseAutoFocus={(event) => { event.preventDefault(); returnFocus.current?.focus() }}>
         <header className="management-dialog-header">
-          <div><Dialog.Title>{title}</Dialog.Title>{description && <Dialog.Description id={descriptionId}>{description}</Dialog.Description>}</div>
-          <Dialog.Close asChild><Button variant="ghost" size="icon" aria-label="Close dialog"><X size={18} /></Button></Dialog.Close>
+          <div className="management-dialog-heading">{icon}
+            <div><Dialog.Title>{title}</Dialog.Title>{description && <Dialog.Description id={descriptionId}>{description}</Dialog.Description>}</div>
+            {titleAction}
+          </div>
+          <Dialog.Close asChild><Button ref={close} variant="ghost" size="icon" aria-label="Close dialog"><X size={18} /></Button></Dialog.Close>
         </header>
         <div className="management-dialog-body">{children}</div>
         {footer && <footer className="management-dialog-footer">{footer}</footer>}
@@ -60,6 +69,13 @@ export function SearchField({ value, onChange, placeholder = "Search" }: {
 
 export function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return <label className="management-field"><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>
+}
+
+export function Select(props: React.ComponentProps<"select">) {
+  return <span className="management-select">
+    <select className="management-input" {...props} />
+    <ChevronDown size={16} aria-hidden="true" />
+  </span>
 }
 
 export function errorMessage(error: unknown) { return error instanceof Error ? error.message : "Something went wrong. Please try again." }

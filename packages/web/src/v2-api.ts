@@ -7,6 +7,7 @@ import type {
   Blueprint,
   Bot,
   BotActivity,
+  BotChatAccessChange,
   BotSlackAccess,
   BotSlackDirectory,
   BotSlackOption,
@@ -15,6 +16,7 @@ import type {
   Connection,
   ComputerAction,
   ComputerState,
+  CatalogConnector,
   GatewayMcpServer,
   GatewayOptionsInput,
   GatewayOptionsView,
@@ -426,7 +428,8 @@ export const api = {
       { method: "POST" },
     ),
 
-  botSlack: (id: string, checkOnly = false) => req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`),
+  botSlack: (id: string, checkOnly = false, signal?: AbortSignal) =>
+    req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`, { signal }),
   addBotToSlack: (id: string, setup: BotSlackSetup) => req<{ url: string } | { name: string; appId: string }>(
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify(setup) }),
   botSlackChoices: (id: string, kind: BotSlackDirectory) =>
@@ -440,7 +443,7 @@ export const api = {
     req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
-  updateBot: (bot: Bot, body: Partial<Bot>) =>
+  updateBot: (bot: Bot, body: Partial<Bot> & { chatAccess?: BotChatAccessChange; expectedWorkspaceEdit?: string }) =>
     req<{ bot: Bot }>(`/api/bots/${encodeURIComponent(bot.id)}`, {
       method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: bot.updatedAt }),
     }),
@@ -462,12 +465,12 @@ export const api = {
   runOutcome: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/outcomes/${encodeURIComponent(id)}/run`, { method: "POST" }),
 
-  listAutomations: () => req<{
+  listAutomations: (signal?: AbortSignal) => req<{
     automations: Automation[]
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
-  }>("/api/automations"),
+  }>("/api/automations", { signal }),
   createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
@@ -543,7 +546,7 @@ export const api = {
       method: "POST", body: JSON.stringify({ token, allowTools }),
     }).then(slackChanged),
   listGatewayMcps: (signal?: AbortSignal, botId?: string) =>
-    req<{ mcps: GatewayMcpServer[]; dashboardUrl?: string; connectUrl?: string }>(
+    req<{ mcps: GatewayMcpServer[]; catalog?: CatalogConnector[]; dashboardUrl?: string; connectUrl?: string }>(
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
