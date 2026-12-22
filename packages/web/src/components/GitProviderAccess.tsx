@@ -21,9 +21,13 @@ export const gitProviders: GitProviderInfo[] = [{
   webhookEvents: ["Merge request events", "Comments", "Pipeline events", "Job events"],
 }]
 
+function canViewProjects(status: GitProviderStatus | null, workspace: boolean) {
+  return status?.configured === true && (workspace ? status.bot && !status.connected : status.connected)
+}
+
 /** Account linking, repositories and webhook details for a Git provider other than GitHub. */
-export function GitProviderAccess({ provider, admin, result, returnError }: {
-  provider: GitProviderInfo; admin: boolean; result?: string | null; returnError?: string | null
+export function GitProviderAccess({ provider, workspace, result, returnError }: {
+  provider: GitProviderInfo; workspace: boolean; result?: string | null; returnError?: string | null
 }) {
   const { id: providerId, label, icon: Icon, changeNoun, repositoryNoun, envPrefix } = provider
   const [status, setStatus] = React.useState<GitProviderStatus | null>(null)
@@ -44,13 +48,13 @@ export function GitProviderAccess({ provider, admin, result, returnError }: {
       const next = await api.gitProviderStatus(providerId)
       if (id !== requestId.current) return
       setStatus(next)
-      if (next.configured && (next.connected || next.bot)) {
+      if (canViewProjects(next, workspace)) {
         const catalog = await api.gitProviderRepositories(providerId)
         if (id === requestId.current) setRepos(catalog.repositories)
       } else setRepos([])
     } catch (e) { if (id === requestId.current) { setError(errorMessage(e)); setRepos([]) } }
     finally { if (id === requestId.current) setLoading(false) }
-  }, [providerId])
+  }, [providerId, workspace])
   React.useEffect(() => {
     if (!returnError) return
     setActionError(returnError)
@@ -75,6 +79,7 @@ export function GitProviderAccess({ provider, admin, result, returnError }: {
   const host = configured ? status.host : ""
   const description = loading && !status ? `Checking ${label} access…`
     : !configured ? `${label} is not configured on this deployment. An admin can set ${envPrefix}_URL, ${envPrefix}_CLIENT_ID and ${envPrefix}_CLIENT_SECRET.`
+    : workspace ? `${label} is configured on ${host}. Manage the app credentials on this deployment.`
     : status.connected ? `Linked as @${status.username} on ${host}. Moyai pushes and opens ${changeNoun}s as you.`
     : status.oauth ? `Link your ${host} account so Moyai can clone, push and open ${changeNoun}s as you.`
     : `Moyai uses the deployment's ${label} bot on ${host}. Account linking is not configured.`
@@ -87,18 +92,19 @@ export function GitProviderAccess({ provider, admin, result, returnError }: {
       <div className="management-row-copy"><h2>{label}</h2><p>{description}</p></div>
       <div className="management-actions">
         {error ? <Button variant="outline" disabled={loading} onClick={() => void refresh()}>Retry</Button>
-          : configured && (status.connected || status.bot) && <Button variant="outline" onClick={() => { setOpen(true); setSearch("") }}>View {repositoryNoun}s</Button>}
-        {configured && status.oauth && !status.connected && <Button variant="outline" asChild>
+          : canViewProjects(status, workspace) &&
+            <Button variant="outline" onClick={() => { setOpen(true); setSearch("") }}>View {repositoryNoun}s</Button>}
+        {!workspace && configured && status.oauth && !status.connected && <Button variant="outline" asChild>
           <a href={`/api/${providerId}/oauth/start`}>Link account</a>
         </Button>}
-        {error && configured && status.connected && <Button variant="ghost" onClick={() => setConfirm(true)}>Disconnect</Button>}
+        {!workspace && configured && status.connected && <Button variant="ghost" onClick={() => setConfirm(true)}>Disconnect</Button>}
       </div>
     </div>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {!confirm && actionError && <ErrorNotice>{actionError}</ErrorNotice>}
     {result === "connected" && configured && status.connected &&
       <p className="management-status active" role="status">{label} account linked.</p>}
-    {admin && configured && <div className="management-row integration-access">
+    {workspace && configured && <div className="management-row integration-access">
       <Webhook size={21} aria-hidden />
       <div className="management-row-copy">
         <h2>{label} webhooks</h2>

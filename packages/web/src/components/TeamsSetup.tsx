@@ -140,22 +140,3 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
     </ManagementDialog>}
   </>
 }
-
-/** The Integrations entry point for admins: shown while Teams isn't connected and this server can add it. */
-export function TeamsSetupRow({ onConnected }: { onConnected: () => void }) {
-  const [status, setStatus] = React.useState<TeamsStatus>()
-  React.useEffect(() => {
-    let active = true
-    void api.teamsStatus().then(s => { if (active) setStatus(s) }).catch(() => {})
-    return () => { active = false }
-  }, [])
-  if (!status?.oneClick || status.revision || status.deployment) return null
-  return <section className="management-row integration-access" aria-label="Microsoft Teams">
-    <TeamsLogo size={21} />
-    <div className="management-row-copy">
-      <h2>Microsoft Teams</h2>
-      <p>Sign in with Microsoft to add Moyai to your organization’s Teams.</p>
-    </div>
-    <AddToTeams revision={null} onConnected={onConnected} />
-  </section>
-}

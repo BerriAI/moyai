@@ -18,13 +18,14 @@ import { goalStateLabel, type OrganizationAction } from "./components/SessionHis
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { ArtifactLibrary } from "./components/Artifacts"
 import { SkillsPanel } from "./components/Skills"
+import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
   BotsPanel,
-  IntegrationsPanel,
+  ConnectorsPanel,
   OutcomeDetailPanel,
 } from "./components/Panels"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
@@ -330,8 +331,9 @@ function App({ account, onAccountChange }: {
   function openSettings(section: SettingsSection) {
     navigate({ tab: "settings", section })
   }
-  function openConnection(provider?: ConnectionProvider) {
-    navigate({ tab: "settings", section: "connections", ...(provider ? { provider } : {}) })
+  function openConnection(provider?: ConnectionProvider, workspace?: true) {
+    setMobileOpen(false)
+    navigate({ tab: "settings", section: "connections", provider, workspace })
   }
   const replaceSettingsSection = React.useCallback((section: SettingsSection) => {
     if (routeRef.current.tab === "settings") navigate({ tab: "settings", section }, { replace: true })
@@ -340,8 +342,8 @@ function App({ account, onAccountChange }: {
     const current = routeRef.current
     if (current.tab === "board") navigate({ ...current, scope })
   }
-  const openSlackSettings = isAdmin ? () => openConnection("slack") : undefined
-  const openGitHubSettings = () => openConnection("github")
+  const openSlackSettings = isAdmin ? () => openConnection("slack", true) : undefined
+  const openGitHubSettings = () => openConnection("github", isAdmin ? true : undefined)
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
@@ -849,6 +851,7 @@ function App({ account, onAccountChange }: {
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
+        onOpenSlackConnection={workspace => openConnection("slack", workspace && isAdmin ? true : undefined)}
         folders={folders}
         onOrganized={() => refreshSessions().catch(() => {})}
         sessions={sessions}
@@ -1094,26 +1097,20 @@ function App({ account, onAccountChange }: {
             }}
           />
         )}
-        {route.tab === "integrations" && (
-          <IntegrationsPanel
+        {route.tab === "connectors" && (
+          <ConnectorsPanel
             query={route.q}
-            category={route.category}
             onQueryChange={q => navigate({ ...route, q }, { replace: true })}
-            onCategoryChange={(category, options) => navigate(
-              { ...route, category, q: options?.clearQuery ? "" : route.q },
-              { replace: category === route.category },
-            )}
-            onOpenSlackSettings={openSlackSettings}
-            onOpenGitHubSettings={openGitHubSettings}
-            gatewaySignIn={Boolean(account?.gatewaySignIn)}
-            teamsAdmin={account?.role === "admin"}
           />
         )}
         {route.tab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} onSelectSection={openSettings}
-              connectionProvider={route.section === "connections" ? route.provider : undefined} onSelectConnection={openConnection}
               onReplaceSection={replaceSettingsSection}
+              connections={route.section === "connections" && <Connections provider={route.provider} workspace={route.workspace}
+                admin={isAdmin} allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
+                githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
+                gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}
               harnesses={harnesses} models={models} modelsError={modelError}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
@@ -1130,9 +1127,6 @@ function App({ account, onAccountChange }: {
                   skillsHubUrl: settings.url + "/ui/skills",
                 })
               }}
-              githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
-              gitLabReturn={gitLabReturn}
-              slackError={slackError} onSlackReturnHandled={clearSlackError}
               collapsed={settingsCollapsed} onCollapse={() => setSettingsCollapsed(true)} />
           </React.Suspense>
         )}

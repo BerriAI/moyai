@@ -43,7 +43,7 @@ export function useAppRoute(isAdmin: boolean): AppNavigation {
     }
     if (parsed.gitlab.result !== null || parsed.gitlab.error !== null) {
       setGitLabReturn(parsed.gitlab)
-    } else if (parsed.route.tab !== "settings" || parsed.route.section !== "connections" || parsed.route.provider !== "gitlab") {
+    } else if (parsed.route.tab !== "settings" || parsed.route.section !== "connections" || parsed.route.provider !== "gitlab" || parsed.route.workspace) {
       setGitLabReturn(emptyGitLabReturn)
     }
     if (parsed.slackError !== null) {
@@ -58,7 +58,7 @@ export function useAppRoute(isAdmin: boolean): AppNavigation {
 
   const clearSlackError = React.useCallback(() => {
     const current = routeRef.current
-    if (current.tab === "settings" && current.section === "connections" && current.provider === "slack") {
+    if (current.tab === "settings" && current.section === "connections" && current.provider === "slack" && current.workspace) {
       const next = appRouteUrl(current, locationRef.current, ["slack_error"])
       const cur = locationRef.current.pathname + locationRef.current.search + locationRef.current.hash
       if (next !== cur) routerNavigate(next, { replace: true })
