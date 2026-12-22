@@ -67,7 +67,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
   }
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
-    model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
+    model: params?.value ?? params?.modelId, mode: params?.modeId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
     managedDir: process.env.HERMES_MANAGED_DIR, openCodeConfig: process.env.OPENCODE_CONFIG_CONTENT,
     piAgentDir: process.env.PI_CODING_AGENT_DIR,
     piConfig: process.env.PI_CODING_AGENT_DIR && method === "session/new" ? Object.fromEntries(["models.json", "settings.json", "mcp.json"]
@@ -236,6 +236,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32602, message: "Hermes rejected model selection" } })
       return
     }
+    reply({})
+  } else if (method === "session/set_mode") {
     reply({})
   } else if (method === "moyai/health") {
     const flag = join(process.cwd(), "hang-when-probed")
@@ -668,7 +670,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mode?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
   }
 
   function request() {
@@ -2618,6 +2620,39 @@ describe("ACP process reuse", () => {
     // The adapter still gets a one-time grant, never a persistent rule.
     assert.deepEqual((await messages()).filter(line => line.method === "permission_result").at(-1)?.result,
       { outcome: { outcome: "selected", optionId: "yes" } })
+  })
+
+  it("takes Claude Code out of auto mode only when the turn must ask", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = request()
+    const before = (await messages()).length
+    const nativeSessionId = await turn(bridge, req)
+    assert.ok(!(await messages()).slice(before).some(line => line.method === "session/set_mode"))
+    // The same live process must switch before the next prompt.
+    await turn(bridge, { ...req, runId: randomUUID(), nativeSessionId, permissionMode: "ask" })
+    const lines = (await messages()).filter(line => ["session/set_mode", "session/prompt"].includes(line.method))
+    assert.deepEqual(lines.slice(-2).map(line => [line.method, line.mode]), [["session/set_mode", "default"], ["session/prompt", undefined]])
+  })
+
+  it("starts OpenCode with approval rules only when the turn must ask", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "opencode")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const log = join(root, "opencode-ask.log")
+    const req = { ...request(), harness, env: { ACP_TEST_LOG: log } }
+    const nativeSessionId = await turn(bridge, req)
+    await turn(bridge, { ...req, runId: randomUUID(), nativeSessionId, permissionMode: "ask" })
+    const starts = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+      .filter(line => line.method === "initialize").map(line => JSON.parse(line.openCodeConfig).permissions)
+    assert.equal(starts.length, 2)
+    assert.equal(starts[0], undefined)
+    assert.deepEqual(starts[1][0], { action: "*", resource: "*", effect: "ask" })
+    assert.ok(!starts[1].some((rule: { action: string; effect: string }) =>
+      ["*", "shell", "edit"].includes(rule.action) && rule.effect === "allow"))
   })
 
   it("previews a sparse Codex shell approval using the matching redacted tool call", async t => {

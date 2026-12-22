@@ -626,9 +626,13 @@ function codexContextConfig(configJson: string | undefined, model: string) {
   })
 }
 
+function asksPermission(req: Pick<AcpTurn, "harness" | "permissionMode">) {
+  return (req.permissionMode ?? harnessDefaults(req.harness.id).permissionMode) === "ask"
+}
+
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
-  gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean,
+  gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean, ask = false,
 ): NodeJS.ProcessEnv {
   // The runner's own NODE_ENV (production in deployments) must not reach workloads,
   // where it changes build and dependency behavior; only an explicit override sets it.
@@ -650,7 +654,7 @@ function spawnEnvironment(
     // OpenCode runs on one gateway provider with exactly the selected model;
     // a caller-supplied config still takes precedence.
     ...(harness.command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
-      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model) } : {}),
+      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model, ask) } : {}),
   }
   if (harness.command === "codex-acp" && moyaiGateway) {
     spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
@@ -674,7 +678,15 @@ function openCodeModelId(model: string) {
   return `${OPENCODE_PROVIDER}/${model}`
 }
 
-function openCodeConfig(model: string) {
+// OpenCode allows shell commands and edits by default, so ask mode has to require approval.
+// Later rules win: everything asks except reading and searching non-secret files.
+const OPENCODE_ASK_PERMISSIONS = [
+  { action: "*", resource: "*", effect: "ask" },
+  ...["read", "glob", "grep", "skill"].map(action => ({ action, resource: "*", effect: "allow" })),
+  ...["*.env", "*.env.*"].map(resource => ({ action: "read", resource, effect: "ask" })),
+]
+
+function openCodeConfig(model: string, ask: boolean) {
   return JSON.stringify({
     $schema: "https://opencode.ai/config.json",
     autoupdate: false,
@@ -688,6 +700,7 @@ function openCodeConfig(model: string) {
       },
     },
     model: openCodeModelId(model),
+    ...(ask ? { permissions: OPENCODE_ASK_PERMISSIONS } : {}),
     policies: [
       { action: "provider.use", resource: "*", effect: "deny" },
       { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
@@ -776,10 +789,11 @@ function generatedPiAgentDirectory(env: NodeJS.ProcessEnv) {
 
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, relay: AcpRelaySession,
+  ask = false,
 ): NodeJS.ProcessEnv {
   const gateway = relay.gatewayUrl
   const env = spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
-    gateway.slice(0, -3), "<RUNNER_RELAY>", true)
+    gateway.slice(0, -3), "<RUNNER_RELAY>", true, ask)
   env.MOYAI_LITELLM_BASE_URL = new URL("/v1", gateway).href
   env.MOYAI_LITELLM_API_KEY = relay.scriptKey
   if (harness.command === "agy") env.GOOGLE_GEMINI_BASE_URL = gateway.slice(0, -3)
@@ -1470,6 +1484,7 @@ export class AcpBridge {
         const expectedEnvironment = () => {
           const expected = withoutGitHubCredentials(relaySpawnEnvironment(
             req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
+            asksPermission(req),
           ))
           if (req.harness.command === "codex-acp") {
             expected.CODEX_CONFIG = codexContextConfig(expected.CODEX_CONFIG, req.modelId)
@@ -1789,9 +1804,9 @@ export class AcpBridge {
         const environment = (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => {
           const env = {
             ...(useGatewayRelay
-              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!)
+              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req))
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
-                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway)),
+                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req))),
             MOYAI_SESSION_ID: req.sessionId,
             ...personalEnv,
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
@@ -1810,6 +1825,8 @@ export class AcpBridge {
           // Harnesses cache MCP discovery for the lifetime of a process.
           upstreamMcp.map(server => server.name), req.gatewayMcpScope, req.slackScope, leaseGit,
           turnScoped ? req.runId : undefined,
+          // OpenCode reads its permission rules at startup.
+          req.harness.command === "opencode" && asksPermission(req),
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
         let prewarmRejection: PrewarmRejection | undefined
@@ -2419,6 +2436,11 @@ export class AcpBridge {
                 entry.preparedSession = undefined
                 entry.sessionId = sessionId
                 entry.cwd = cwd
+              }
+              // Claude's auto mode decides on its own without sending a permission request. A failure here
+              // ends the turn, so tools never run unasked.
+              if (req.harness.command === "claude-code-acp" && permissionMode === "ask") {
+                await agent.request(methods.agent.session.setMode, { sessionId: sessionId!, modeId: "default" })
               }
               if (req.replyServer && (!receivesHttpMcp(entry) || !upstreamMcp.some(server => server.name === req.replyServer))) {
                 emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })
