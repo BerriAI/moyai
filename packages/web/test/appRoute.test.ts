@@ -37,7 +37,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
-    "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
+    "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "microsoft-teams", "github",
     "cloud-access", "gateway", "harnesses", "profiles", "feedback",
   ]) {
     const path = "/settings/" + section

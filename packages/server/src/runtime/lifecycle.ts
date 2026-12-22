@@ -39,6 +39,7 @@ import {
   type SessionEventKind,
   Mentions,
   Upload,
+  readableTitle,
   RunnerActivitySchema,
   RUNNER_BOOT_ID_HEADER,
   RUNNER_BUSY_CODE,
@@ -84,6 +85,8 @@ import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession extends HarnessSubject {
   title?: string
+  /** The title was chosen by the person, not derived from a prompt. */
+  titleEdited?: boolean
   harnessId?: string
   blueprintId?: string
   modelId?: string
@@ -945,6 +948,7 @@ export class SessionOrchestrator {
     return {
       id: `sess-${randomUUID()}`,
       title: params.title?.trim() || "New session",
+      ...(params.titleEdited && params.title?.trim() && { titleEdited: true }),
       userId: params.userId,
       teamId: params.teamId ?? null,
       isBotChat: params.isBotChat ?? false,
@@ -1060,9 +1064,7 @@ export class SessionOrchestrator {
           ?? await store.createSession(this.newSession(await this.resolveNewSession({ ...settings, userId, teamId }, store)))
         parentSessionId = chat.id
       }
-      const promptTitle = input.prompt.trim().replace(/\s+/g, " ")
-      const boundary = promptTitle.lastIndexOf(" ", 48)
-      const summary = promptTitle.length > 48 ? `${boundary > 0 ? promptTitle.slice(0, boundary) : "Task"}…` : promptTitle
+      const summary = readableTitle(input.prompt, 48) || "Task"
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id, automationId: automation?.id,
@@ -3471,6 +3473,7 @@ export class SessionOrchestrator {
     const linked = this.newSession({
       ...resolved,
       title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
+      titleEdited: source.titleEdited,
       folderId: source.folderId,
       linkedFromSessionId: source.id,
     })

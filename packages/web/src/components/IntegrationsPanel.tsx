@@ -9,6 +9,8 @@ import type { IntegrationCategory } from "../appRoute"
 import { ConnectorIcon } from "./Mention"
 import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import "./integrations.css"
+
+const TeamsSetupRow = React.lazy(() => import("./TeamsSetup").then(module => ({ default: module.TeamsSetupRow })))
 import { SlackAccess } from "./SlackAccount"
 import { CatalogDetail, CatalogSection, authLabel, useCatalogInstall } from "./ConnectorCatalog"
 import { connectorKey } from "@moyai/shared"
@@ -42,10 +44,12 @@ interface IntegrationsPanelProps {
   onOpenGitHubSettings: () => void
   gatewaySignIn?: boolean
   onOpenSlackSettings?: () => void
+  /** Admins can add Moyai to Microsoft Teams from here. */
+  teamsAdmin?: boolean
 }
 
 export function IntegrationsPanel({
-  query, category, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onOpenSlackSettings,
+  query, category, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onOpenSlackSettings, teamsAdmin,
 }: IntegrationsPanelProps) {
   const actions = useGatewayActions()?.mcp
   const [dialog, show] = React.useState<"add" | "edit" | "requests">()
@@ -181,7 +185,8 @@ export function IntegrationsPanel({
           <ChevronRight size={16} />
         </button>
         <SlackAccess allowToolChoice={gatewaySignIn} onSetup={onOpenSlackSettings} />
-        <ChatSurfaceAccess surface="teams" name="Microsoft Teams" allowToolChoice={gatewaySignIn} />
+        <ChatSurfaceAccess surface="teams" name="Microsoft Teams" allowToolChoice={gatewaySignIn}
+          setup={teamsAdmin ? done => <React.Suspense fallback={null}><TeamsSetupRow onConnected={done} /></React.Suspense> : undefined} />
       </div>
       <div className="management-filters" role="group" aria-label="Integration type">
         <button aria-pressed={connectors} onClick={() => onCategoryChange("connectors")}>Connectors</button>
