@@ -48,7 +48,7 @@ rm -f "$OUT/demo.mov"
 xcrun simctl io "$UDID" recordVideo --codec h264 --force "$OUT/demo.mov" &
 RECORDER=$!
 sleep 2
-TEST_RUNNER_MOYAI_VARIANT="${MOYAI_VARIANT:-}" TEST_RUNNER_MOYAI_TEST_SERVER_ADDRESS="http://localhost:$PORT" xcodebuild test-without-building -project Moyai.xcodeproj -scheme Moyai \
+TEST_RUNNER_MOYAI_TEST_SERVER_ADDRESS="http://localhost:$PORT" xcodebuild test-without-building -project Moyai.xcodeproj -scheme Moyai \
   -destination "$DESTINATION" -derivedDataPath "$OUT/DerivedData" -only-testing:MoyaiUITests -resultBundlePath "$OUT/ui.xcresult" \
   || STATUS=$?
 sleep 1

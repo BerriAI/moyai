@@ -5,29 +5,28 @@ import WebKit
 /// the server's pages load in the app, sign-in and connect flows that leave it open in a sheet, and the rest go to the browser.
 @MainActor
 final class WebController: NSObject {
-  let webView: WKWebView
+  /// Made on first use, once the app has a window. A web view made at launch, before any window exists,
+  /// never joins UIKit's gesture graph, and the first touch on it crashes the app (seen on iOS 18).
+  private(set) lazy var webView: WKWebView = makeWebView()
   private(set) var commandsReady = false
   weak var model: AppModel?
   private var observations: [NSKeyValueObservation] = []
 
-  override init() {
+  private func makeWebView() -> WKWebView {
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = .default()
     configuration.allowsInlineMediaPlayback = true
     configuration.userContentController.addUserScript(Bridge.script)
-    if Variant.name != "defaults" { configuration.userContentController.addUserScript(Bridge.viewport) }
-    webView = WKWebView(frame: .zero, configuration: configuration)
-    super.init()
+    configuration.userContentController.addUserScript(Bridge.viewport)
+    let webView = WKWebView(frame: .zero, configuration: configuration)
     configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: Bridge.handlerName)
     webView.navigationDelegate = self
     webView.uiDelegate = self
-    if Variant.name != "defaults" {
-      webView.allowsLinkPreview = false
-      webView.isOpaque = false
-      webView.backgroundColor = .clear
-      webView.scrollView.bounces = false
-      webView.scrollView.contentInsetAdjustmentBehavior = .never
-    }
+    webView.allowsLinkPreview = false
+    webView.isOpaque = false
+    webView.backgroundColor = .clear
+    webView.scrollView.bounces = false
+    webView.scrollView.contentInsetAdjustmentBehavior = .never
     webView.accessibilityIdentifier = "moyai-web"
     #if DEBUG
     webView.isInspectable = true
@@ -44,6 +43,7 @@ final class WebController: NSObject {
         MainActor.assumeIsolated { self?.model?.remember(webView.url) }
       },
     ]
+    return webView
   }
 
   func load(_ url: URL) {

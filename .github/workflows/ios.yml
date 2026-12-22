@@ -20,10 +20,6 @@ jobs:
   simulator:
     runs-on: macos-15
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [current, minimal, defaults, buttons-first]
     permissions:
       contents: write
     steps:
@@ -37,17 +33,16 @@ jobs:
       - run: npm run build
       - run: brew install xcodegen
       - run: packages/ios/scripts/simulator-test.sh
-        env:
-          MOYAI_VARIANT: ${{ matrix.variant }}
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: moyai-ios-simulator-${{ matrix.variant }}
+          name: moyai-ios-simulator
           path: |
             packages/ios/build/demo.mov
             packages/ios/build/*.xcresult
             packages/ios/build/server.log
             packages/ios/build/crashes
+            packages/ios/build/app.log
           retention-days: 7
       # TEMPORARY: publish the recording to a scratch branch for review. Removed before merge.
       - if: always()
@@ -62,4 +57,4 @@ jobs:
           done
           cd /tmp/pub && git init -q && git checkout -qb pub && git add -A
           git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "iOS CI artifacts ${{ github.run_id }}"
-          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD:refs/heads/tmp/ios-ci-artifacts-${{ matrix.variant }}
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD:refs/heads/tmp/ios-ci-artifacts

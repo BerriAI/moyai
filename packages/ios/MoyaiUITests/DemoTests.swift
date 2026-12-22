@@ -6,13 +6,11 @@ import XCTest
 final class DemoTests: XCTestCase {
   private var app: XCUIApplication!
   private var web: XCUIElement { app.webViews.firstMatch }
-  private let variant = ProcessInfo.processInfo.environment["MOYAI_VARIANT"] ?? ""
 
   override func setUp() async throws {
     continueAfterFailure = false
     app = XCUIApplication()
     app.launchArguments = ["-reset"]
-    app.launchEnvironment["MOYAI_VARIANT"] = variant
   }
 
   func testConnectAndUseMoyai() throws {
@@ -36,14 +34,6 @@ final class DemoTests: XCTestCase {
       allow.tap()
     }
     pause(1.5)
-
-    if variant == "buttons-first" {
-      for destination in ["Board", "All Bots"] {
-        openSidebar()
-        element(destination, types: [.button]).tap()
-        pause(2.2)
-      }
-    }
 
     // Write a task in the composer.
     let message = element("Message", types: [.textView, .textField])

@@ -20,25 +20,14 @@ struct MoyaiApp: App {
   }
 }
 
-// TEMPORARY: CI runs variants side by side to find a crash. Removed before merge.
-enum Variant { static let name = ProcessInfo.processInfo.environment["MOYAI_VARIANT"] ?? "" }
-
 struct RootView: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
-    if Variant.name == "minimal" && model.screen == .web {
-      WebView(webView: model.web.webView).ignoresSafeArea()
-    } else {
-      full
-    }
-  }
-
-  @ViewBuilder private var full: some View {
     @Bindable var model = model
     ZStack {
       model.background.ignoresSafeArea()
-      WebView(webView: model.web.webView).ignoresSafeArea()
+      WebView(web: model.web).ignoresSafeArea()
       if model.screen != .web && model.screen != .starting {
         ShellView().transition(.opacity)
       }
@@ -73,12 +62,12 @@ struct AppCommands: Commands {
   }
 }
 
-/// Hosts the app's one web view. SwiftUI owns the container, so the web view keeps its state and its own gestures
-/// when SwiftUI rebuilds the hierarchy. Handing the web view itself to SwiftUI crashed in UIKit's gesture graph on iOS 18.
+/// Hosts the app's one web view. SwiftUI owns the container, so the web view keeps its state when SwiftUI rebuilds the hierarchy.
 struct WebView: UIViewControllerRepresentable {
-  let webView: WKWebView
+  let web: WebController
 
   func makeUIViewController(context: Context) -> UIViewController {
+    let webView = web.webView
     let controller = UIViewController()
     controller.view.backgroundColor = .clear
     webView.removeFromSuperview()
