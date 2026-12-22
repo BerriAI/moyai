@@ -33,7 +33,7 @@ const DeviceCode = z.object({
 const Tokens = z.object({ access_token: z.string(), id_token: z.string() })
 const TokenError = z.object({ error: z.string(), error_codes: z.array(z.number()).optional() })
 const Created = z.object({ id: z.string(), appId: z.string() })
-const Attempt = z.object({ deviceCode: z.string(), userId: z.string(), expires: z.number(), revision: z.string().nullable() })
+const Attempt = z.object({ deviceCode: z.string(), userId: z.string(), expires: z.number(), revision: z.string() })
 
 export const EntraFinishInput = z.object({ attempt: z.string().min(1).max(8192) })
 
@@ -54,7 +54,7 @@ export class EntraSetup {
   private readonly box: SecretBox
 
   constructor(
-    config: AppConfig, private readonly sso: Pick<SsoConfiguration, "callbackUrl" | "save" | "view">,
+    config: AppConfig, private readonly sso: Pick<SsoConfiguration, "callbackUrl" | "save" | "revision">,
     /** Whether people call LiteLLM with their own token, which needs a second app for LiteLLM. */
     private readonly tokenExchange: () => Promise<boolean>,
     private readonly fetcher: typeof fetch = (...args) => fetch(...args),
@@ -64,7 +64,7 @@ export class EntraSetup {
   }
 
   async start(userId: string): Promise<EntraConnectStart> {
-    const { updatedAt: revision } = await this.sso.view()
+    const revision = await this.sso.revision()
     const response = await this.form("/devicecode", { client_id: SETUP_CLIENT_ID, scope: SETUP_SCOPES })
     if (!response.ok) throw new AccountError("Microsoft did not start the sign-in. Try again.", 502)
     const code = DeviceCode.parse(await response.json())
@@ -100,7 +100,7 @@ export class EntraSetup {
     return this.connect(tokens.access_token, tenantOf(tokens.id_token), attempt.data.revision, signal)
   }
 
-  private async connect(token: string, tenantId: string, revision: string | null, signal: AbortSignal): Promise<EntraConnectResult> {
+  private async connect(token: string, tenantId: string, revision: string, signal: AbortSignal): Promise<EntraConnectResult> {
     const created: string[] = []
     try {
       const api = await this.tokenExchange() ? await this.createApi(token, created, signal) : undefined

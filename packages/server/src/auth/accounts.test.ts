@@ -1136,18 +1136,27 @@ describe("accounts, roles and settings", () => {
     const details = { assignUrl: "https://entra.example.test/assign", secretExpiresAt: "2028-12-22T00:00:00Z" }
     const signal = new AbortController().signal
 
-    await assert.rejects(sso.save(input, { details, revision: null, signal: AbortSignal.abort() }), /cancelled/)
+    const revision = await sso.revision()
+    await assert.rejects(sso.save(input, { details, revision, signal: AbortSignal.abort() }), /cancelled/)
     assert.equal((await sso.view()).configured, false)
-    const { updatedAt: revision } = await sso.save(input, { details, revision: null, signal })
+    await sso.save(input, { details, revision, signal })
     assert.deepEqual((await sso.view()).entra, details)
-    await assert.rejects(sso.save({ ...input, clientId: "late-app" }, { details, revision: null, signal }), /changed while Entra was connecting/)
+    await assert.rejects(sso.save({ ...input, clientId: "late-app" }, { details, revision, signal }), /changed while Entra was connecting/)
     assert.equal((await sso.view()).clientId, "entra-app")
 
     assert.equal((await sso.save({ issuer: idpIssuer, clientId: "entra-app" })).entra?.secretExpiresAt, details.secretExpiresAt)
     const { entra } = await sso.save({ ...input, clientSecret: "second-value" })
     assert.deepEqual([entra?.assignUrl, entra?.secretExpiresAt], [details.assignUrl, undefined])
     assert.equal((await sso.save({ ...input, clientId: "by-hand" })).entra, undefined)
-    await assert.rejects(sso.save(input, { details, revision, signal }), /changed while Entra was connecting/)
+
+    const store = new MemoryStore()
+    const other = new SsoConfiguration(config, store)
+    await new Accounts(config, store).setup({ name: "Ada", email: "ada@example.test", password: adminPassword })
+    const whileOff = await other.revision()
+    await other.save(input)
+    await other.clear()
+    await assert.rejects(other.save(input, { details, revision: whileOff, signal }), /changed while Entra was connecting/)
+    assert.equal((await other.view()).configured, false)
   })
 
   it("starts a deployment with SSO from Helm values, no setup screen, and the first sign-in as admin", async (t) => {

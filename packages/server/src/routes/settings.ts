@@ -208,6 +208,7 @@ export function registerSettingsRoutes(
       const admin = (request: FastifyRequest) => getRequestUser(request, config)!.id
       routes.post("/api/admin/sso/entra/start", async request => entra.start(admin(request)))
       routes.post("/api/admin/sso/entra/finish", async (request, reply) => {
+        // A proxy timeout cancels too: that admin sees an error, so SSO must not turn on behind it.
         const abort = new AbortController()
         reply.raw.once("close", () => abort.abort())
         return entra.finish(admin(request), EntraFinishInput.parse(request.body).attempt, abort.signal)

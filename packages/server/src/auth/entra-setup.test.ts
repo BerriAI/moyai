@@ -47,7 +47,7 @@ function microsoft({ tokenExchange = false, token = {} as object, saveFails = fa
   }
   const sso = {
     callbackUrl,
-    async view() { return { updatedAt: "revision-1" } as SsoSettingsView },
+    async revision() { return "revision-1" },
     async save(input: SsoInput, setup?: EntraSave) {
       if (saveFails) throw new Error("save failed")
       saved.push(input)

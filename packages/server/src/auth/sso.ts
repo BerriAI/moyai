@@ -10,6 +10,8 @@ import type { GatewaySettings } from "../gateway/settings.js"
 
 const SETTING_KEY = SSO_SETTING_KEY
 const SEED_KEY = "sso_seed"
+/** Written when SSO is turned off, which deletes the settings and their timestamp. */
+const CLEARED_KEY = "sso_cleared"
 
 /** Identifies a set of deployment values without depending on the session secret or revealing the client secret. */
 function seedFingerprint({ clientSecret, ...values }: SsoSeed, salt = randomBytes(16).toString("base64url")) {
@@ -72,8 +74,8 @@ export type SsoInput = z.infer<typeof SsoInput>
 /** A save by automatic Entra setup, which must not land after the admin leaves or changes SSO another way. */
 export interface EntraSave {
   details: EntraAppDetails
-  /** `updatedAt` of the settings when setup started. */
-  revision: string | null
+  /** `SsoConfiguration.revision()` when setup started. */
+  revision: string
   signal: AbortSignal
 }
 
@@ -104,6 +106,12 @@ export class SsoConfiguration {
     const login = stored ? this.restore(stored.value, connection) : null
     this.cached = { login, revision, gatewayRevision, until: Date.now() + CACHE_MS }
     return login
+  }
+
+  /** Changes whenever SSO is saved or turned off. */
+  async revision(store = this.store): Promise<string> {
+    const [saved, cleared] = await Promise.all([store.getSetting(SETTING_KEY), store.getSetting(CLEARED_KEY)])
+    return `${saved?.updatedAt ?? ""}/${cleared?.updatedAt ?? ""}`
   }
 
   async view(): Promise<SsoSettingsView> {
@@ -163,8 +171,7 @@ export class SsoConfiguration {
     await this.store.withDirectoryLock(async store => {
       if (replacesIssuer) await requirePasswordAdmin(store, switchMessage)
       if (setup) {
-        const latest = (await store.getSetting(SETTING_KEY))?.updatedAt ?? null
-        if (latest !== setup.revision) throw new AccountError("Single sign-on changed while Entra was connecting. Check the current settings, then try again.", 409)
+        if (await this.revision(store) !== setup.revision) throw new AccountError("Single sign-on changed while Entra was connecting. Check the current settings, then try again.", 409)
         if (setup.signal.aborted) throw new AccountError("Entra setup was cancelled.", 409)
       }
       await store.putSetting(SETTING_KEY, { ...settings, clientSecret: this.encrypt(clientSecret) } satisfies StoredSso)
@@ -223,6 +230,7 @@ export class SsoConfiguration {
     await this.store.withDirectoryLock(async store => {
       await requirePasswordAdmin(store, "Add an admin who signs in with a password before turning off single sign-on.")
       await store.putSetting(SETTING_KEY, null)
+      await store.putSetting(CLEARED_KEY, {})
     })
     this.cached = undefined
     return this.view()
