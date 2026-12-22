@@ -31,7 +31,9 @@ An authorized member can DM the bot or @mention it in a channel. Replies in the 
 
 Moyai sets managed apps' Events API URL to `https://<moyai-host>/hooks/slack/events?bot=<botId>`. The managed app uses its own signing secret. Keep this endpoint and the signed PNG route under `/hooks/slack/events/avatar/` reachable without interactive sign-in.
 
-For an existing workspace app, update its manifest with the permissions below before reauthorizing. Moyai checks the delivery URL for older managed apps when their owner opens the bot's Slack settings and migrates it using the owner's manager grant. If Moyai shows **Authorize**, follow the prompt using the linked Slack account. A workspace admin may need to approve the permissions. While waiting, you can still remove members or choose **Only me**. After approval, retry **Update app**. Slack messages posted by a managed bot use its Moyai avatar automatically via `chat:write.customize`.
+For an existing workspace app, update its manifest with the permissions below before reauthorizing. Moyai checks the delivery URL for older managed apps when their owner opens the bot's Slack settings and migrates it using the owner's manager grant. If Moyai shows **Authorize**, follow the prompt using the linked Slack account. A workspace admin may need to approve the permissions. While waiting, you can still remove members or choose **Only me**. After approval, retry **Update app**. Slack messages posted by a managed bot use its Moyai avatar automatically via `chat:write.customize`. Files it shares show the Slack app's own name and icon, because Slack does not let an upload set an avatar.
+
+A managed bot also shares files and posts new channel messages through its own app, so it must be in the channel. Bots added before file sharing need their owner to open the bot's Slack settings and select **Update app** once. Until then their messages still work, but file uploads stop with a request to update. Moyai never posts them under its own name instead.
 
 ## Permissions and events
 
@@ -69,6 +71,8 @@ Moyai uses the workspace app's user OAuth grant for these app configuration oper
 - `channels:history` — Receive replies in public channels the bot has joined.
 - `groups:history` — Receive replies in private channels the bot has joined.
 - `channels:join` — Join public channels the owner allows.
+- `files:read` — Confirm that a file this bot shared reached its conversation.
+- `files:write` — Share files as this bot.
 
 ### Workspace bot events
 

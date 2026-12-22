@@ -379,9 +379,10 @@ type CheckoutMismatch = "path" | "repository" | "branch" | "head" | "unresolved"
 
 export class GitPushError extends Error {
   constructor(message: string, statusCode: 409, reason?: RunnerGitPushConflictReason, checkoutMismatch?: CheckoutMismatch)
-  constructor(message: string, statusCode: 403 | 404 | 413 | 502, reason: "relay_authentication" | "relay_not_found" | "relay_denied" | "request_body_limit" | "git_failed")
+  constructor(message: string, statusCode: 413, reason: "request_body_limit")
+  constructor(message: string, statusCode: 403 | 404 | 502, reason: "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed")
   constructor(message: string, readonly statusCode: number,
-    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "request_body_limit" | "git_failed",
+    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed" | "request_body_limit",
     readonly checkoutMismatch?: CheckoutMismatch) { super(message) }
 }
 
@@ -434,6 +435,50 @@ export async function pushWorkspaceBranch(root: string, input: z.infer<typeof Ru
   if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", "path")
 }
 
+function gitRelayEnv(isolatedEnv: NodeJS.ProcessEnv, url: URL, capability: string) {
+  const headers = injectRunnerTraceHeaders()
+  const env = { ...isolatedEnv, GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
+    GIT_CONFIG_COUNT: String(1 + Object.keys(headers).length), GIT_CONFIG_KEY_0: "http.extraHeader",
+    GIT_CONFIG_VALUE_0: `Authorization: Bearer ${capability}` }
+  Object.entries(headers).forEach(([name, value], index) => {
+    Object.assign(env, { [`GIT_CONFIG_KEY_${index + 1}`]: "http.extraHeader", [`GIT_CONFIG_VALUE_${index + 1}`]: `${name}: ${value}` })
+  })
+  return env
+}
+
+async function prefetchPushTips(bare: string, isolatedEnv: NodeJS.ProcessEnv, url: URL, input: z.infer<typeof RunnerGitPush>) {
+  if (!input.readCapability) return
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.pushPrefetchMs)
+  try {
+    const env = gitRelayEnv(isolatedEnv, url, input.readCapability)
+    const target = `refs/heads/${input.branch}`
+    const remoteGit = (args: string[]) => git(bare, [
+      "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", ...args,
+    ], env, SESSION_GIT_TIMEOUTS.pushPrefetchMs, signal, true)
+    const localGit = (args: string[]) => git(bare, args, isolatedEnv, undefined, signal, true)
+    const advertised = await remoteGit(["ls-remote", "--", url.href, "HEAD", target])
+    const tips = new Map(advertised.trim().split("\n").flatMap(line => {
+      const [oid, ref] = line.split("\t")
+      return /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(oid) && (ref === "HEAD" || ref === target) ? [[ref, oid] as const] : []
+    }))
+    const missing = (await Promise.all([...tips].map(async ([ref, oid]) => {
+      const type = await localGit(["cat-file", "-t", oid]).catch(() => "")
+      return type.trim() === "commit" ? undefined : ref
+    }))).filter(ref => ref !== undefined)
+    if (!missing.length) return
+    const shallow = (await localGit(["rev-parse", "--is-shallow-repository"])).trim() === "true"
+    await localGit(["update-ref", "refs/moyai/local", input.commit])
+    await remoteGit(["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+      ...(shallow ? ["--depth=1"] : []), "--", url.href,
+      ...missing.map(ref => `${ref}:refs/moyai/${ref === "HEAD" ? "default" : "destination"}`),
+    ])
+  } catch {
+    const errorClass = signal.aborted ? "timeout" : "git_failed"
+    trace.getActiveSpan()?.setAttribute("moyai.git.push.prefetch_error_class", errorClass)
+    console.warn(JSON.stringify({ level: "warn", msg: "Git push prefetch failed", errorClass }))
+  }
+}
+
 /** What Git and the remote said about a failed push, without the relay's address or credential. */
 function pushFailureDetail(stderr: string, stdout: string, relay: { url: string; capability: string }) {
   const lines = `${stderr}\n${stdout}`.replaceAll(relay.url, "the remote").replaceAll(relay.capability, "[redacted]")
@@ -447,13 +492,8 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
   await verifyCheckoutHead(root, cwd, input, signal)
   const url = validateRelayUrl(input.relay.url, input.repository)
   await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
-    const headers = injectRunnerTraceHeaders()
-    const env = { ...isolatedEnv, GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
-      GIT_CONFIG_COUNT: String(1 + Object.keys(headers).length), GIT_CONFIG_KEY_0: "http.extraHeader",
-      GIT_CONFIG_VALUE_0: `Authorization: Bearer ${input.relay.capability}` }
-    Object.entries(headers).forEach(([name, value], index) => {
-      Object.assign(env, { [`GIT_CONFIG_KEY_${index + 1}`]: "http.extraHeader", [`GIT_CONFIG_VALUE_${index + 1}`]: `${name}: ${value}` })
-    })
+    await prefetchPushTips(bare, isolatedEnv, url, input)
+    const env = gitRelayEnv(isolatedEnv, url, input.relay.capability)
     // GitHub may no longer advertise a shallow checkout's base. Without negotiation, Git would then send the whole tree.
     await git(bare, [
       "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true", "push", "--porcelain", "--",
@@ -486,7 +526,7 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
           : /failed to connect|could not resolve|connection reset|timed out|early EOF|unexpected disconnect|remote end hung up/i.test(output)
             ? "relay_transport" : "git_exit")
       if (relayStatus === "413") {
-        throw new GitPushError("The push is too large for the Git relay (HTTP 413). If this checkout is shallow, its base may be out of date: fetch the latest base branch, rebase your commits onto it, and try again. Otherwise, remove large files from your commits.", 413, "request_body_limit")
+        throw new GitPushError("The push is too large for Moyai's Git relay (64 MiB limit). If your checkout is stale, fetch the latest base branch; if it is still out of date, rebase your commits before retrying. If your commits contain large files, remove them from the commits being pushed or share a patch instead.", 413, "request_body_limit")
       }
       const reason = error.killed && error.signal === "SIGTERM"
         ? `The push did not finish within ${SESSION_GIT_TIMEOUTS.pushMs / 1000} seconds.` : ""
