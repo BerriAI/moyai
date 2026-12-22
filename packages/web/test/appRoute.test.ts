@@ -24,9 +24,10 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/skills", { tab: "skills", skillName: null, q: "" }],
     ["/skills?q=helper", { tab: "skills", skillName: null, q: "helper" }],
     ["/skills/v1.0-helper%2F%E2%9C%A8", { tab: "skills", skillName: "v1.0-helper/✨", q: "" }],
-    ["/integrations", { tab: "integrations", category: "connectors", q: "" }],
-    ["/integrations?q=tickets", { tab: "integrations", category: "connectors", q: "tickets" }],
-    ["/integrations?tab=triggers&q=webhook", { tab: "integrations", category: "triggers", q: "webhook" }],
+    ["/integrations", { tab: "integrations", category: "connectors", q: "", filter: {} }],
+    ["/integrations?q=tickets", { tab: "integrations", category: "connectors", q: "tickets", filter: {} }],
+    ["/integrations?tab=triggers&q=webhook", { tab: "integrations", category: "triggers", q: "webhook", filter: {} }],
+    ["/integrations?state=requestable&auth=oauth2&category=Dev+tools", { tab: "integrations", category: "connectors", q: "", filter: { state: "requestable", auth: "oauth2", category: "Dev tools" } }],
     ["/settings", { tab: "settings", section: "profile" }],
   ]
   for (const [path, state] of routes) {

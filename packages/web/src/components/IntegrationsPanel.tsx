@@ -10,9 +10,9 @@ import { ConnectorIcon } from "./Mention"
 import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import "./integrations.css"
 import { SlackAccess } from "./SlackAccount"
-import { CatalogDetail, CatalogSection, authLabel, useCatalogInstall } from "./ConnectorCatalog"
+import { CatalogDetail, CatalogSection, CatalogUnavailable, ConnectorFilterBar, authLabel, useCatalogInstall } from "./ConnectorCatalog"
 import { connectorKey } from "@moyai/shared"
-import { filterInstalled } from "../connectorCatalog"
+import { connectorFacets, effectiveFilter, filterCatalog, filterInstalled, type ConnectorFilter } from "../connectorCatalog"
 import { ChatSurfaceAccess } from "./ChatSurfaceAccount"
 
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
@@ -37,6 +37,8 @@ function endpointHost(value?: string): string {
 interface IntegrationsPanelProps {
   query: string
   category: IntegrationCategory
+  filter: ConnectorFilter
+  onFilterChange: (filter: ConnectorFilter, query?: string) => void
   onQueryChange: (query: string) => void
   onCategoryChange: (category: IntegrationCategory, options?: { clearQuery: boolean }) => void
   onOpenGitHubSettings: () => void
@@ -45,7 +47,7 @@ interface IntegrationsPanelProps {
 }
 
 export function IntegrationsPanel({
-  query, category, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onOpenSlackSettings,
+  query, category, filter: storedFilter, onFilterChange, onQueryChange, onCategoryChange, onOpenGitHubSettings, gatewaySignIn, onOpenSlackSettings,
 }: IntegrationsPanelProps) {
   const actions = useGatewayActions()?.mcp
   const [dialog, show] = React.useState<"add" | "edit" | "requests">()
@@ -151,7 +153,13 @@ export function IntegrationsPanel({
   }, [mcps, refreshTools])
 
   const search = query.trim().toLowerCase()
-  const visibleServers = filterInstalled(mcps, search, endpointHost)
+  const facets = connectorFacets(mcps, catalog)
+  const filter = effectiveFilter(storedFilter, facets)
+  const visibleServers = filterInstalled(mcps, search, endpointHost, filter)
+  const visibleCatalog = catalog ? filterCatalog(catalog, search, filter, actions) : []
+  const catalogUnavailable = !catalog && !toolsLoading && !toolsError
+  const totalConnectors = mcps.length + (catalog?.filter(entry => !entry.installed).length ?? 0)
+  const clearFilters = () => onFilterChange({}, "")
   const catalogEntry = catalogName ? catalog?.find(entry => connectorKey(entry.name) === connectorKey(catalogName)) : undefined
   const trigger = TRIGGERS.find((item) => item.provider === selectedTrigger)
   const matchingAutomations = automations.filter((item) => item.triggerType === "webhook" && item.webhookProvider === selectedTrigger)
@@ -197,6 +205,8 @@ export function IntegrationsPanel({
           <SearchField value={query} onChange={onQueryChange} placeholder="Search connectors" />
           <span className="management-muted">Type @ in chat</span>
         </div>
+        <ConnectorFilterBar filter={filter} onChange={next => onFilterChange(next)} facets={facets} catalogAvailable={Boolean(catalog)}
+          shown={visibleServers.length + visibleCatalog.length} total={totalConnectors} clear={clearFilters} />
         {catalog && <h2 className="connector-heading">Your connectors <span className="management-muted">{visibleServers.length}</span></h2>}
         <section aria-label="Connectors" className="integration-grid" style={catalog ? { marginTop: 0 } : undefined}>
           {visibleServers.map(server => <div key={server.id} className="integration-card">
@@ -211,10 +221,12 @@ export function IntegrationsPanel({
               : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
           </div>)}
           {!visibleServers.length && !problem && <p className="management-muted" role="status">
-            {toolsLoading ? "Loading connectors…" : search ? "No matching connectors." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
+            {toolsLoading ? "Loading connectors…" : search || filter.state || filter.auth || filter.category ? "No matching connectors." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
           </p>}
         </section>
-        {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} installer={installer} done={installed} />}
+        {catalog && filter.state !== "installed" && <CatalogSection entries={visibleCatalog} narrowed={Boolean(search || filter.state || filter.auth || filter.category)}
+          actions={actions} open={setCatalogName} installer={installer} done={installed} clear={clearFilters} />}
+        {catalogUnavailable && <CatalogUnavailable />}
       </> : <section aria-label="Automation triggers">
         {TRIGGERS.map(({ provider, name, description, icon: Icon }) => {
           const count = automations.filter(a => a.enabled && a.triggerType === "webhook" && a.webhookProvider === provider).length

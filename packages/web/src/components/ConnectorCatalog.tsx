@@ -2,11 +2,11 @@ import React from "react"
 import { ExternalLink } from "lucide-react"
 import type { CatalogConnector } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { actionLabel, catalogCategories, connectorCardState, connectorTitle, filterCatalog } from "../connectorCatalog"
+import { actionLabel, connectorCardState, connectorTitle, hasFilter, type ConnectorFacets, type ConnectorFilter, type ConnectorState } from "../connectorCatalog"
 import { installCatalogConnector } from "./ConnectorManagement"
 import { useGatewayTask } from "./gatewayActions"
 import { ConnectorIcon } from "./Mention"
-import { ErrorNotice, ManagementDialog } from "./ManagementUI"
+import { ErrorNotice, ManagementDialog, Select } from "./ManagementUI"
 
 const AUTH_LABELS: Record<string, string> = {
   none: "None", oauth2: "OAuth", oauth: "OAuth", api_key: "API key", bearer_token: "Bearer token", basic: "Basic",
@@ -35,24 +35,51 @@ export function useCatalogInstall(actions: readonly string[] | undefined) {
 }
 type Installer = ReturnType<typeof useCatalogInstall>
 
-/** Gateway catalog: search, category chips and one card per connector still to install. */
-export function CatalogSection({ catalog, search, actions, open, installer, done }: {
-  catalog: CatalogConnector[]; search: string; actions: readonly string[] | undefined
-  open: (name: string) => void; installer: Installer; done: Done
+const STATE_LABELS: Record<ConnectorState, string> = { installed: "Installed", available: "Available", requestable: "Requestable" }
+
+/**
+ * Search-adjacent filters for every connector on the page: state, auth type and category,
+ * with a result count and a way back to everything. The URL holds the values.
+ */
+export function ConnectorFilterBar({ filter, onChange, facets, catalogAvailable, shown, total, clear }: {
+  filter: ConnectorFilter; onChange: (filter: ConnectorFilter) => void; facets: ConnectorFacets
+  catalogAvailable: boolean; shown: number; total: number; clear: () => void
 }) {
-  const [category, setCategory] = React.useState<string>()
+  const set = (patch: Partial<ConnectorFilter>) => onChange({ ...filter, ...patch })
+  return <div className="connector-filters">
+    <div className="management-filters" role="group" aria-label="Connector state">
+      <button aria-pressed={!filter.state} onClick={() => set({ state: undefined })}>All</button>
+      {(Object.keys(STATE_LABELS) as ConnectorState[]).map(state => {
+        const unavailable = !catalogAvailable && state !== "installed"
+        return <button key={state} aria-pressed={filter.state === state} disabled={unavailable}
+          title={unavailable ? "The gateway's catalog isn't available" : undefined}
+          onClick={() => set({ state })}>{STATE_LABELS[state]}</button>
+      })}
+      <Select aria-label="Auth type" value={filter.auth ?? ""} onChange={event => set({ auth: event.target.value || undefined })}>
+        <option value="">Any auth</option>
+        {facets.auths.map(item => <option key={item.name} value={item.name}>{authLabel(item.name === "unspecified" ? undefined : item.name)} ({item.count})</option>)}
+      </Select>
+    </div>
+    {facets.categories.length > 0 && <div className="management-filters" role="group" aria-label="Connector category">
+      <button aria-pressed={!filter.category} onClick={() => set({ category: undefined })}>All categories</button>
+      {facets.categories.map(item => <button key={item.name} aria-pressed={filter.category === item.name} onClick={() => set({ category: item.name })}>
+        {item.name} <span>{item.count}</span></button>)}
+    </div>}
+    <div className="connector-filter-summary">
+      <span className="management-muted" role="status">{shown === total ? `${total} connectors` : `${shown} of ${total} connectors`}</span>
+      {hasFilter(filter) && <Button variant="ghost" size="sm" onClick={clear}>Clear filters</Button>}
+    </div>
+  </div>
+}
+
+/** Gateway catalog: one card per connector still to install, already narrowed by the filter bar. */
+export function CatalogSection({ entries, narrowed, actions, open, installer, done, clear }: {
+  entries: CatalogConnector[]; narrowed: boolean; actions: readonly string[] | undefined
+  open: (name: string) => void; installer: Installer; done: Done; clear: () => void
+}) {
   const { busy, error, pending, install } = installer
-  const categories = catalogCategories(catalog)
-  // A category that emptied out after an install must not leave an empty page.
-  const active = categories.some(item => item.name === category) ? category : undefined
-  const entries = filterCatalog(catalog, search, active)
   return <section aria-label="Catalog" className="connector-catalog">
     <h2 className="connector-heading">Catalog <span className="management-muted">{entries.length}</span></h2>
-    <div className="management-filters" role="group" aria-label="Catalog category">
-      <button aria-pressed={!active} onClick={() => setCategory(undefined)}>All</button>
-      {categories.map(item => <button key={item.name} aria-pressed={active === item.name} onClick={() => setCategory(item.name)}>
-        {item.name} <span>{item.count}</span></button>)}
-    </div>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     <div className="integration-grid">
       {entries.map(entry => {
@@ -69,8 +96,8 @@ export function CatalogSection({ catalog, search, actions, open, installer, done
         </div>
       })}
       {!entries.length && <p className="management-muted" role="status">
-        {search.trim() || active ? "No matching connectors in the catalog."
-          : catalog.length ? "Every catalog connector is already installed." : "The gateway's catalog is empty."}
+        {narrowed ? <>No matching connectors in the catalog. <Button variant="link" onClick={clear}>Clear filters</Button></>
+          : "Every catalog connector is already installed."}
       </p>}
     </div>
   </section>
@@ -107,4 +134,15 @@ export function CatalogDetail({ connector, actions, installer, close, done }: {
       </div>
     </div>
   </ManagementDialog>
+}
+
+/** Shown in place of the catalog when the gateway can't provide one, so its absence isn't silent. */
+export function CatalogUnavailable() {
+  return <section aria-label="Catalog" className="connector-catalog">
+    <h2 className="connector-heading">Catalog</h2>
+    <p className="management-muted" role="status">
+      The connector catalog isn't available. Your gateway may not support it yet, or it isn't shared with this account.
+      Installed connectors are listed above; ask an admin or add one on the gateway.
+    </p>
+  </section>
 }
