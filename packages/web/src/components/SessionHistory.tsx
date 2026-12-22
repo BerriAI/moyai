@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitPullRequest, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
-import { canSyncToSlack, slackTitle, type Session, type SessionFolder } from "@moyai/shared"
+import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
@@ -62,9 +62,12 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
 }
 
 function displayTitle(title: string, slack: boolean, preview: string) {
-  const clean = slack ? slackTitle(title).replace(/^\*[^*]+\*\s*\[\d{1,2}:\d{2}\s*[AP]M\]\s*/i, "") : title
-  if (preview && /^(hi|hey|hello|can (we|you) fix this|why did that fail)[?!. ]*$/i.test(clean)) return preview
-  return clean.trim() || preview || title
+  const stripped = slack ? title.replace(/^Slack · /, "").replace(/^\*[^*]+\*\s*\[\d{1,2}:\d{2}\s*[AP]M\]\s*/i, "") : title
+  // Older automatic titles still hold raw Slack markup and URLs.
+  const clean = readableTitle(stripped, 200)
+  const message = preview && readableTitle(preview, 200)
+  if (message && /^(hi|hey|hello|can (we|you) fix this|why did that fail)[?!. ]*$/i.test(clean)) return message
+  return clean || message || title
 }
 
 export const goalStateLabel = { active: "Working", verifying: "Verifying", paused: "Paused", blocked: "Needs attention" } as const
@@ -85,7 +88,8 @@ export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
     const text = message?.text ?? ""
     const title = session.titleEdited ? session.title : displayTitle(session.title, isSlack, text)
     // An automatic title is usually just the beginning of the first message.
-    const preview = text.startsWith(title.replace(/\s+/g, " ").trim()) ? "" : text
+    const shown = title.replace(/…$/, "").replace(/\s+/g, " ").trim()
+    const preview = text.startsWith(shown) || readableTitle(text, 200).startsWith(shown) ? "" : text
     return { session, isSlack, title, preview, sent, day: date.format(sent), clock: time.format(sent) }
   }).sort((a, b) => b.sent.getTime() - a.sent.getTime() || a.session.id.localeCompare(b.session.id))
 }
