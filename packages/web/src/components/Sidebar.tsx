@@ -20,7 +20,7 @@ import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
 const destinations = [
-  ["sessions", "Home", House],
+  ["sessions", "Sessions", House],
   ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
   ["skills", "Skills", BookOpen],
@@ -279,7 +279,7 @@ export function Sidebar({
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session
       </button>
-      <button className="new-folder" title="New folder" aria-label="New folder" onClick={() => setAction({ kind: "New folder" })}>
+      <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New project" })}>
         <FolderPlus size={16} />
       </button></div>}>
       <label className="sidebar-link sidebar-search">
@@ -302,7 +302,7 @@ export function Sidebar({
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
         onSetup={() => { clearAction(); onSelectTab("integrations") }} />
-      : activeAction && <OrganizeDialog action={activeAction} folders={folders} entity={activeTab === "board" ? "project" : "folder"} onClose={clearAction}
+      : activeAction && <OrganizeDialog action={activeAction} folders={folders} onClose={clearAction}
         onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}
       title="Delete session?" footer={<>
@@ -328,24 +328,19 @@ export function Sidebar({
   </aside>
 }
 
-function OrganizeDialog({ action, folders, entity = "folder", onClose, onSaved }: {
-  action: OrganizationAction; folders: SessionFolder[]; entity?: "folder" | "project"; onClose(): void; onSaved(): Promise<void>
+function OrganizeDialog({ action, folders, onClose, onSaved }: {
+  action: OrganizationAction; folders: SessionFolder[]; onClose(): void; onSaved(): Promise<void>
 }) {
   const [name, setName] = React.useState("folder" in action ? action.folder.name :
     action.kind === "Rename session" ? action.session.title : "")
-  const current = action.kind === "Move to folder" ? action.session.folderId : null
+  const current = action.kind === "Move to project" ? action.session.folderId : null
   const [destination, setDestination] = React.useState(current ?? (folders.length ? "" : "new"))
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
-  const deleting = action.kind === "Delete folder"
-  const moving = action.kind === "Move to folder"
+  const deleting = action.kind === "Delete project"
+  const moving = action.kind === "Move to project"
   const needsName = !deleting && (!moving || destination === "new")
   const disabled = busy || (needsName ? !name.trim() : moving && destination === (current ?? ""))
-  const label = entity === "project" ? "project" : "folder"
-  const Label = entity === "project" ? "Project" : "Folder"
-  const dialogTitle = action.kind === "Rename session"
-    ? (entity === "project" ? "Rename task" : "Rename session")
-    : action.kind.replace("folder", label)
 
   async function save(event: React.FormEvent) {
     event.preventDefault()
@@ -354,17 +349,17 @@ function OrganizeDialog({ action, folders, entity = "folder", onClose, onSaved }
     setError("")
     try {
       switch (action.kind) {
-        case "New folder":
-        case "Rename folder":
+        case "New project":
+        case "Rename project":
           await api.saveFolder(name.trim(), "folder" in action ? action.folder.id : undefined)
           break
-        case "Delete folder":
+        case "Delete project":
           await api.deleteFolder(action.folder.id)
           break
         case "Rename session":
           await api.editSession(action.session.id, { title: name.trim() })
           break
-        case "Move to folder": {
+        case "Move to project": {
           let folderId = destination || null
           if (destination === "new") {
             folderId = (await api.saveFolder(name.trim())).folder.id
@@ -383,23 +378,23 @@ function OrganizeDialog({ action, folders, entity = "folder", onClose, onSaved }
     }
   }
 
-  return <ManagementDialog open title={dialogTitle} onOpenChange={open => { if (!open && !busy) onClose() }}
+  return <ManagementDialog open title={action.kind} onOpenChange={open => { if (!open && !busy) onClose() }}
     footer={<>
       <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
       <Button form="organize-session" type="submit" variant={deleting ? "destructive" : "default"} disabled={disabled}>
-        {busy ? "Saving…" : deleting ? `Delete ${label}` : moving ? "Move" : action.kind === "New folder" ? "Create" : "Save"}
+        {busy ? "Saving…" : deleting ? "Delete project" : moving ? "Move" : action.kind === "New project" ? "Create" : "Save"}
       </Button>
     </>}>
     <form id="organize-session" onSubmit={save}>
-      {deleting && <p>Delete “{action.folder.name}”? Its tasks will remain in your board and session list.</p>}
-      {moving && <Field label="Destination">
+      {deleting && <p>Delete “{action.folder.name}”? Its sessions won’t be deleted.</p>}
+      {moving && <Field label="Project">
         <select className="management-input" value={destination} disabled={busy} onChange={event => setDestination(event.target.value)}>
-          <option value="">No {label}</option>
+          <option value="">No project</option>
           {folders.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
-          <option value="new">New {label}…</option>
+          <option value="new">New project…</option>
         </select>
       </Field>}
-      {needsName && <Field label={action.kind === "Rename session" ? (entity === "project" ? "Task name" : "Session name") : `${Label} name`}>
+      {needsName && <Field label={action.kind === "Rename session" ? "Session name" : "Project name"}>
         <input autoFocus onFocus={event => event.target.select()} value={name} disabled={busy}
           maxLength={action.kind === "Rename session" ? 200 : 80} onChange={event => setName(event.target.value)} />
       </Field>}
