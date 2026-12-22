@@ -31,6 +31,50 @@ const req = RunnerTurnRequestSchema.parse({
   attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "session", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
 })
 
+it("tracks desktop helper PIDs during startup and removes them on close or failed startup", {
+  skip: process.platform !== "linux", timeout: 5000,
+}, async t => {
+  const bin = await mkdtemp(join(tmpdir(), "moyai-desktop-helpers-"))
+  const path = process.env.PATH
+  process.env.PATH = path ? `${bin}:${path}` : bin
+  t.after(async () => {
+    if (path === undefined) delete process.env.PATH
+    else process.env.PATH = path
+    await rm(bin, { recursive: true, force: true })
+  })
+  await writeFile(join(bin, "xauth"), "#!/bin/sh\nread -r line\n", { mode: 0o700 })
+  for (const name of ["Xvfb", "dbus-daemon", "openbox"]) {
+    await writeFile(join(bin, name), "#!/bin/sh\nexec /bin/sleep 60\n", { mode: 0o700 })
+  }
+
+  for (const fail of [false, true]) {
+    await t.test(fail ? "failed startup" : "normal startup and close", async t => {
+      const computer = new Computer()
+      t.after(() => computer.close())
+      assert.deepEqual([...computer.helperPids()], [])
+      let pids: number[] = []
+      t.mock.method(Display.prototype, "run", async () => "")
+      t.mock.method(Display.prototype, "page", async () => {
+        pids = [...computer.helperPids()]
+        if (fail) throw new Error("browser startup failed")
+      })
+      const opening = computer.action({ action: "open" })
+      if (fail) {
+        await assert.rejects(opening, /browser startup failed/)
+        assert.equal((await computer.state()).running, false)
+      } else {
+        assert.equal((await opening).running, true)
+        assert.deepEqual([...computer.helperPids()], pids)
+        for (const pid of pids) assert.doesNotThrow(() => process.kill(pid, 0))
+        await computer.close()
+      }
+      assert.equal(new Set(pids).size, 3)
+      assert.deepEqual([...computer.helperPids()], [])
+      for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+    })
+  }
+})
+
 it("allows MCP discovery only inside the current turn and never starts a desktop for discovery", async t => {
   const app = Fastify()
   const computer = registerComputer(app)
