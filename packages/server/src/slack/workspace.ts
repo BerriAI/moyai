@@ -3,11 +3,11 @@ import { setTimeout as delay } from "node:timers/promises"
 import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
-import { slackifyMarkdown } from "slackify-markdown"
 import { slackClient } from "./client.js"
 import { definitelyRejected, deliverOnce, digestOf, slackDeliveryPolicy, type Receipt } from "./delivery.js"
 import { dmSessionMetadata, dmSessionTag } from "./dm-metadata.js"
 import { slackAccessErrors, SlackInstallationError } from "./errors.js"
+import { formatSlackBody, formatSlackReply, slackTableBlocks, withSessionLink, withTableBlocks } from "./format.js"
 import { canSyncTo, postSessionThread, postWebMessage, slackConversationId, slackDestinationUrl, syncChannels, unthreadedDM, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps, managedConversation } from "./managed.js"
 import { firstNonEmpty, safeHttpsUrl, withSlackAuthorship, type SlackAuthorship } from "./avatar.js"
@@ -173,27 +173,6 @@ export interface SlackTarget {
   senderId: string
 }
 
-function formatSlackBody(text: string) {
-  try {
-    return slackifyMarkdown(text).trimEnd() || text
-  } catch {
-    // An unparseable link must not prevent delivery of the reply.
-    return text
-  }
-}
-
-function withSessionLink(body: string, link?: string) {
-  if (!link) return body
-  body = body.trimEnd()
-  // Slack strips zero-width characters on chat.postMessage, so an
-  // invisible-only body would deliver as a bare link. Send just the link.
-  return hasVisibleText(body) ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
-}
-
-export function formatSlackReply(text: string, link?: string) {
-  return withSessionLink(formatSlackBody(text), link)
-}
-
 export async function deliverSlackReply(
   botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[], author?: SlackAuthorship,
   sessionId?: string,
@@ -203,16 +182,21 @@ export async function deliverSlackReply(
   if (!blocks && !hasVisibleText(text)) return
   const client = slackClient(botToken)
   const body = formatSlackBody(text)
-  const sent = await withSlackAuthorship(author, identity => client.chat.postMessage({
-    channel: target.channel,
-    ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text: withSessionLink(body, link),
-    ...(blocks && { blocks }),
-    ...dmSessionTag(target.channel, target.threadTs, sessionId),
-    ...identity,
-    unfurl_links: false, unfurl_media: false,
-  }))
-  slackPostDelivered(sent.channel ?? target.channel, sent.ts, body, Boolean(link), Boolean(blocks?.length))
+  let hasBlocks = false
+  const post = (blocks?: KnownBlock[]) => {
+    hasBlocks = Boolean(blocks?.length)
+    return withSlackAuthorship(author, identity => client.chat.postMessage({
+      channel: target.channel,
+      ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+      text: withSessionLink(body, link),
+      ...(blocks && { blocks }),
+      ...dmSessionTag(target.channel, target.threadTs, sessionId),
+      ...identity,
+      unfurl_links: false, unfurl_media: false,
+    }))
+  }
+  const sent = await (blocks ? post(blocks) : withTableBlocks(slackTableBlocks(text, link), post))
+  slackPostDelivered(sent.channel ?? target.channel, sent.ts, body, Boolean(link), hasBlocks)
   return sent.ts
 }
 

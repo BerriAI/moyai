@@ -22,7 +22,8 @@ import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
 import { SlackInbox } from "./inbox.js"
 import { slackCommandHelp, type SlackEffortCatalog, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
+import { formatSlackReply, slackTableBlocks } from "./format.js"
+import { deliverSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents, threadMessage } from "./thread.js"
 
@@ -243,6 +244,56 @@ test("outbound Slack messages render agent Markdown as mrkdwn", async t => {
   await deliverSlackReply("bot-oauth-token", target, malformedLink)
   const fallback = (calls.mock.calls[1].arguments as unknown[])[1]
   assert.deepEqual(fallback, { channel: "C1", thread_ts: "1700.100", text: malformedLink, unfurl_links: false, unfurl_media: false })
+})
+
+const table = "| Approach | Who |\n| --- | --- |\n| A **Kubernetes** operator | ToolHive |"
+
+test("Slack replies show tables as tables and keep the rest as mrkdwn", async t => {
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true }))
+  const target = { channel: "C1", threadTs: "1700.100", senderId: "U1" }
+  const link = "<https://example.com/sessions/sess-1|[↗︎]>"
+  const reply = `<@U2> **How others do it:**\n\n- See [the docs][1]\n\n${table}\n\nI'd hold off.\n\n[1]: https://example.com/docs`
+  await deliverSlackReply("bot-oauth-token", target, reply, link)
+  const payload = (calls.mock.calls[0].arguments as unknown[])[1] as { text: string; blocks: unknown[] }
+  const section = (text: string) => ({ type: "section", text: { type: "mrkdwn", text }, expand: true })
+  assert.deepEqual(payload.blocks, [
+    section("<@U2> \u200b*How others do it:*\u200b\n\n•   See <https://example.com/docs|the docs>"),
+    { type: "markdown", text: `${table}\n\n[1]: https://example.com/docs` },
+    section(`I'd hold off. ${link}`),
+  ])
+  // Notifications and thread readers still get the whole reply.
+  assert.equal(payload.text, formatSlackReply(reply, link))
+})
+
+test("Slack sends a table reply as text when blocks cannot hold it or Slack refuses them", async t => {
+  const sent: Record<string, unknown>[] = []
+  t.mock.method(console, "warn", () => {})
+  t.mock.method(WebClient.prototype, "apiCall", async (_method: string, args: Record<string, unknown>) => {
+    sent.push(args)
+    if (args.blocks) throw new WebAPIPlatformError({ ok: false, error: "invalid_blocks" })
+    return { ok: true, ts: "1700.101" }
+  })
+  const target = { channel: "C1", senderId: "U1" }
+  assert.equal(await deliverSlackReply("bot-oauth-token", target, table), "1700.101")
+  assert.deepEqual(sent.map(args => Boolean(args.blocks)), [true, false])
+  assert.equal(sent[1].text, formatSlackReply(table))
+  assert.equal(slackTableBlocks(`${table}\n\n${"x".repeat(3_001)}`), undefined)
+  assert.equal(slackTableBlocks(`${table}\n| ${"x".repeat(12_000)} | y |`), undefined)
+  assert.equal(slackTableBlocks(`\`\`\`\n${table}\n\`\`\``), undefined)
+})
+
+test("Slack table blocks apply the caller's sanitizer to prose and cells", () => {
+  const blocks = slackTableBlocks("<!here> Done\n\n| Alert |\n| --- |\n| <!here> |", undefined, text => text.replaceAll("<!here>", "&lt;!here&gt;"))
+  assert.ok(blocks)
+  assert.doesNotMatch(JSON.stringify(blocks), /<!here>/)
+})
+
+test("Slack does not resend a table reply after an uncertain failure", async t => {
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async () => {
+    throw new WebAPIPlatformError({ ok: false, error: "internal_error" })
+  })
+  await assert.rejects(deliverSlackReply("bot-oauth-token", { channel: "C1", senderId: "U1" }, table))
+  assert.equal(calls.mock.callCount(), 1)
 })
 
 test("Slack puts the session link after a multiline reply without changing artifact links or mentions", async t => {

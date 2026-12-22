@@ -1,5 +1,5 @@
 import { definitelyRejected, deliverOnce, digestOf, type Receipt } from "./delivery.js"
-import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
+import type { ConversationsInfoResponse, KnownBlock, WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import { z } from "zod"
 import { wakePrefix } from "../runtime/tasks.js"
@@ -11,6 +11,7 @@ import { activeCredentialGrant } from "../credentials/grants.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
+import { withTableBlocks } from "./format.js"
 import { checkMembership, localTeammate } from "./thread.js"
 import type { SlackWorkspace } from "./workspace.js"
 
@@ -448,7 +449,7 @@ export class SlackToolAccess {
   // the requester. The bot's own post never dispatches a Slack event (the
   // bot_author guard), so the session is started directly; the dispatch
   // deduplicates on the posted message, so a replay cannot start a second one.
-  async startThread(requestId: string | number, channel: string, text: string, requestTs?: string) {
+  async startThread(requestId: string | number, channel: string, text: string, requestTs?: string, tableBlocks?: KnownBlock[]) {
     if (this.wake) throw originOnly()
     if (!this.fromSlack || !this.nativeReply || this.steered) throw denied()
     const { bot } = await this.clients()
@@ -462,7 +463,9 @@ export class SlackToolAccess {
     let receipt: Receipt
     try {
       receipt = await this.once(requestId, payload, async () => {
-        const sent = await bot.chat.postMessage({ channel, text, unfurl_links: false, unfurl_media: false })
+        const sent = await withTableBlocks(tableBlocks, blocks => bot.chat.postMessage({
+          channel, text, ...(blocks && { blocks }), unfurl_links: false, unfurl_media: false,
+        }))
         if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
         return { channel, ts: sent.ts }
       }, () => this.checkPost(bot, channel, requestTs))

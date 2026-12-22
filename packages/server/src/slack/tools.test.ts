@@ -2012,6 +2012,21 @@ test("a leading here alert accepts sentence punctuation without rewriting longer
   }
 })
 
+test("Slack tools post tables as tables", async t => {
+  const { start, call, sends, controls } = await fixture(t)
+  controls.question = "Post the results here and start a thread in <#C5>"
+  await start()
+  const table = "| Suite | Result |\n| --- | --- |\n| Unit | OK |"
+  const blocks = [
+    { type: "section", text: { type: "mrkdwn", text: "Results" }, expand: true },
+    { type: "markdown", text: table },
+  ]
+  const text = `Results\n\n${table}`
+  assert.equal((await call(1, "send_message", { channel: "C1", text })).isError, undefined)
+  assert.equal((await call(2, "start_thread", { channel: "C5", text })).isError, undefined)
+  assert.deepEqual(sends.map(sent => sent.blocks), [blocks, blocks])
+})
+
 test("shared turns can post locally but cannot redirect to another channel or DM", async t => {
   const { start, join, call, sends, store } = await fixture(t)
   const { runId, sessionId } = await start()
