@@ -351,6 +351,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
   registerCredentialRoutes(app, config, orchestrator.credentials)
+  orchestrator.credentials.secretProxy.relayTunnels(app.server, trackUpgrade)
   registerUploads(app, config, store)
   registerPublications(app, config, store, orchestrator)
   registerPreviewLink(app, config, store)

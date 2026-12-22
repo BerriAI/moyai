@@ -71,3 +71,11 @@ imagePullSecrets:
 {{- .Values.replicaCount -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "moyai.secretProxyName" -}}
+{{- printf "%s-secret-proxy" (include "moyai.fullname" . | trunc 50 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "moyai.secretProxyKeys" -}}
+{{- .Values.secretProxy.existingSecret | default (printf "%s-keys" (include "moyai.secretProxyName" .)) -}}
+{{- end -}}

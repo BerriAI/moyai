@@ -2,6 +2,7 @@ import { z } from "zod"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
 import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
+import { SecretProxyGrant } from "./secrets.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -168,6 +169,8 @@ export const RunnerTurnRequestSchema = z.object({
   workspaceFiles: z.record(z.string()).default({}),
   env: z.record(z.string()).default({}),
   personalSecrets: z.record(z.string()).optional(),
+  // Present when this turn's secrets include placeholders that Moyai swaps for real values outside the sandbox.
+  secretProxy: SecretProxyGrant.optional(),
   callbackUrl: z.string().optional(),
   computerKey: z.string().optional(),
   steeringKey: z.string().min(1).optional(),
@@ -186,6 +189,8 @@ export function workspacePreparationPayload(
 }
 
 export const RUNNER_SANDBOX_ID_HEADER = "x-moyai-runner-sandbox-id"
+// The runner returns its current grant so a 1Password placeholder can be added to it.
+export const SECRET_PROXY_HEADER = "x-moyai-secret-proxy"
 export const RUNNER_BOOT_ID_HEADER = "x-moyai-runner-boot-id"
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
@@ -238,6 +243,8 @@ export const RunnerActivitySchema = z.object({
   turnAdmissionScope: z.string().uuid().optional(),
   supportsWorkspacePreparation: z.boolean().optional(),
   supportsPreparedMcpAttach: z.boolean().optional(),
+  // Fingerprint of the proxy certificate this sandbox's harnesses trust. Absent when they cannot use placeholders.
+  secretProxyCa: z.string().optional(),
 })
 export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 

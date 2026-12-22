@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { execFile, execFileSync } from "node:child_process"
+import { createPrivateKey, createPublicKey, X509Certificate } from "node:crypto"
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { createServer as createTlsServer } from "node:https"
@@ -65,6 +66,67 @@ it("references an existing runner bind signing Secret only when configured", () 
   assert.doesNotMatch(renderDeployment([]), /MOYAI_RUNNER_BIND_PRIVATE_KEY/)
   assert.match(renderDeployment(["runnerBind.existingSecret=runner-bind", "runnerBind.secretKey=signing.pem"]),
     /MOYAI_RUNNER_BIND_PRIVATE_KEY\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "runner-bind"\n\s+key: "signing.pem"/)
+})
+
+it("renders the secret proxy only when enabled, reachable only by the server", () => {
+  assert.doesNotMatch(renderTemplate(""), /secret-proxy|MOYAI_SECRET_PROXY/i)
+  const sets = ["secretProxy.enabled=true", "secretProxy.existingSecret=proxy-keys"]
+  const deployment = renderDeployment(sets)
+  assert.match(deployment, /MOYAI_SECRET_PROXY_URL\n\s+value: "http:\/\/moyai-secret-proxy\.default\.svc\.cluster\.local:8080"/)
+  for (const key of ["token", "signing.key", "ca.crt"]) assert.match(deployment, new RegExp(`name: "proxy-keys"\\n\\s+key: ${key.replace(".", "\\.")}\\n`))
+  // The server signs turns but never needs the certificate's private key.
+  assert.doesNotMatch(deployment, /ca\.key/)
+  const proxy = renderTemplate("secret-proxy", sets)
+  assert.match(proxy, /url: http:\/\/moyai\.default\.svc\.cluster\.local:8787\/api\/internal\/secret-proxy\/config/)
+  assert.match(proxy, /- 169\.254\.0\.0\/16/)
+  assert.match(proxy, /policyTypes: \[Ingress\]\n {2}ingress:\n {4}- from:\n {8}- podSelector:\n {12}matchLabels:\n(?: {14}.*\n)*? {14}app\.kubernetes\.io\/component: server/)
+  assert.doesNotMatch(proxy, /signing\.key/)
+})
+
+it("creates the secret proxy's keys once, with one setting, and never replaces them", async () => {
+  const sets = ["secretProxy.enabled=true"]
+  assert.match(renderDeployment(sets), /name: "moyai-secret-proxy-keys"\n\s+key: signing\.key/)
+  assert.throws(() => renderTemplate("secret-proxy-keys", [...sets, "secretProxy.existingSecret=mine"]), /could not find template/)
+  const job = renderTemplate("secret-proxy-keys", sets)
+  assert.equal(job.match(/helm\.sh\/hook: pre-install,pre-upgrade/g).length, 4)
+  const script = job.match(/args:\n\s+- \|\n([\s\S]*?)\n {10}env:/)[1].replace(/^ {14}/gm, "")
+
+  const account = mkdtempSync(join(tmpdir(), "moyai-keys-"))
+  writeFileSync(join(account, "token"), "service-account-token")
+  writeFileSync(join(account, "ca.crt"), "")
+  const created = []
+  let status = 404
+  const api = createServer((request, response) => {
+    assert.equal(request.headers.authorization, "Bearer service-account-token")
+    let body = ""
+    request.on("data", chunk => { body += chunk }).on("end", () => {
+      if (request.method === "POST") created.push([request.url, JSON.parse(body)])
+      response.writeHead(request.method === "POST" ? 201 : status).end()
+    })
+  })
+  await new Promise(resolve => api.listen(0, "127.0.0.1", resolve))
+  const run = () => promisify(execFile)("bash", ["-c", script], { env: {
+    PATH: process.env.PATH, ACCOUNT_DIR: account, API_SERVER: `http://127.0.0.1:${api.address().port}`,
+    NAMESPACE: "moyai", SECRET_NAME: "moyai-secret-proxy-keys",
+  } })
+  try {
+    assert.match((await run()).stdout, /Created the keys/)
+    const [url, secret] = created[0]
+    assert.equal(url, "/api/v1/namespaces/moyai/secrets")
+    assert.equal(secret.metadata.name, "moyai-secret-proxy-keys")
+    const read = key => Buffer.from(secret.data[key], "base64").toString()
+    assert.ok(new X509Certificate(read("ca.crt")).ca)
+    assert.ok(new X509Certificate(read("ca.crt")).checkPrivateKey(createPrivateKey(read("ca.key"))))
+    assert.equal(createPublicKey(read("signing.key")).export({ type: "spki", format: "pem" }), read("signing.pub"))
+    assert.match(read("token"), /^[0-9a-f]{64}$/)
+    status = 200
+    assert.match((await run()).stdout, /already exist/)
+    status = 403
+    await assert.rejects(run(), /HTTP 403/)
+    assert.equal(created.length, 1)
+  } finally {
+    api.close()
+  }
 })
 
 it("renders the database pool environment value only when configured", () => {

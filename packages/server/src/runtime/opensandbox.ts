@@ -639,6 +639,12 @@ export class OpenSandboxProvider implements SandboxProvider {
         MOYAI_INTERNAL_URL: this.config.internalUrl || this.config.publicUrl,
         MOYAI_ALLOWED_CHECKPOINT_ORIGINS: origins.join(","),
         MOYAI_RUNNER_BIND_PUBLIC_KEY: this.bindPublicKey ?? "",
+        ...(this.config.secretProxy ? {
+          MOYAI_PLACEHOLDER_CA: this.config.secretProxy.caCertificate,
+          // Moyai, the gateway and checkpoint storage never need a user's secret.
+          MOYAI_PLACEHOLDER_BYPASS: [this.config.internalUrl, this.config.publicUrl, this.config.litellmApiUrl ?? this.config.litellmApiBase, ...origins]
+            .flatMap(url => extractHostTarget(url) ?? []).join(","),
+        } : {}),
         MOYAI_RUNNER_REQUIRE_SANDBOX_ID: String(this.config.openSandboxRequireRunnerSandboxId),
         ...(this.prewarmsAcp ? { MOYAI_ACP_PREWARM: "true" } : {}),
       },

@@ -1,11 +1,11 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, Github, Slack, KeyRound, MessageSquareWarning, MessagesSquare, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
+import { SecretType, type FeedbackStatus, type GatewayAuthMethod, type GatewaySettingsInput, type GatewaySettingsView, type HarnessEntry, type MoyaiUser, type SavedSecret, type SessionProfiles, type TeamSummary, type TeamView, type UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
@@ -23,7 +23,7 @@ import { SsoSettings } from "./SsoSettings"
 import { SandboxesSettings } from "./SandboxesSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
-import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
+import { personalSecretNamesLoader, savePersonalSecret, SECRET_TYPE_LABEL, secretSettings, type SecretList } from "../personalSecrets"
 import { resolveSettingsSection, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
@@ -229,47 +229,99 @@ function OnePasswordSettings() {
   </section>
 }
 
+function SecretFields({ secret, disabled }: { secret?: SavedSecret; disabled: boolean }) {
+  return <>
+    <Field label="What is this?" hint="API keys and tokens stay out of the sandbox. The other types have to be used there, so the agent gets the real value.">
+      <Select name="type" defaultValue={secret?.type ?? ""} disabled={disabled}>
+        {!secret && <option value="">Detect automatically</option>}
+        {SecretType.options.map(type => <option key={type} value={type}>{SECRET_TYPE_LABEL[type]}</option>)}
+      </Select>
+    </Field>
+    <Field label="Allowed hosts (recommended)" hint="Where an API key or token can be sent, such as api.example.com. Leave blank to allow any public site.">
+      <input name="hosts" defaultValue={secret?.hosts.join(", ")} placeholder="api.example.com, *.example.com" maxLength={5200} autoComplete="off" disabled={disabled} />
+    </Field>
+  </>
+}
+
 function PersonalSecrets() {
-  const [names, setNames] = React.useState<string[]>([])
+  const [list, setList] = React.useState<SecretList>({ names: [] })
   const [error, setError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
-  const [loader] = React.useState(() => personalSecretNamesLoader(api.secretNames, setNames, () => {
+  const [editing, setEditing] = React.useState<SavedSecret | null>(null)
+  const [editError, setEditError] = React.useState("")
+  const [loader] = React.useState(() => personalSecretNamesLoader(api.secrets, setList, () => {
     setError("Could not load secrets.")
   }))
   React.useEffect(() => {
     void loader.reload()
     return loader.invalidate
   }, [loader])
-  async function save(name: string, value: string | null, reset?: () => void) {
-    setError("")
+  const { names, secrets } = list
+  async function save(change: () => Promise<unknown>, reset?: () => void, fail = setError) {
+    fail("")
     setBusy(true)
     try {
-      await savePersonalSecret(api.changeSecret, name, value, reset, loader.reload)
-    } catch {
-      setError("Could not update the secret.")
+      await savePersonalSecret(change, reset, loader.reload)
+    } catch (err) {
+      fail(err instanceof Error && err.message.startsWith("Enter hosts") ? err.message : "Could not update the secret.")
     } finally {
       setBusy(false)
     }
   }
+  function edit(secret: SavedSecret | null) {
+    setEditError("")
+    setEditing(secret)
+  }
   return <section className="settings-section">
-    <PanelHeader title="Secrets" description="Your secrets are available only in turns you start, as MOYAI_SECRET_<NAME>. Saved values cannot be viewed." />
+    <PanelHeader title="Secrets" description={secrets
+      ? "Your secrets are available only in turns you start, as MOYAI_SECRET_<NAME>. API keys and tokens reach the agent as placeholders, and Moyai adds the real value to its HTTPS requests. Saved values cannot be viewed."
+      : "Your secrets are available only in turns you start, as MOYAI_SECRET_<NAME>. Saved values cannot be viewed."} />
     {error && <p role="alert">{error}</p>}
     {names.length > 0 && <div className="settings-card"><table className="settings-table">
-      <thead><tr><th>Name</th><th>Action</th></tr></thead>
-      <tbody>{names.map(name => <tr key={name}><td><code>{name}</code></td><td>
-        <Button type="button" variant="outline" disabled={busy} onClick={() => void save(name, null)}>Remove</Button>
-      </td></tr>)}</tbody>
+      <thead><tr><th>Name</th>{secrets && <><th>Agent gets</th><th>Allowed hosts</th></>}<th>Action</th></tr></thead>
+      <tbody>{names.map(name => {
+        const secret = secrets?.find(entry => entry.name === name)
+        return <tr key={name}><td><code>{name}</code></td>
+          {secret && <>
+            <td>{secret.type === "token" ? "Placeholder" : `Real value (${SECRET_TYPE_LABEL[secret.type]})`}</td>
+            <td>{secret.type !== "token" ? "Not limited" : secret.hosts.join(", ") || "Any public site"}</td>
+          </>}
+          <td>
+            {secret && <Button type="button" variant="outline" disabled={busy} aria-label={`Edit ${name}`} onClick={() => edit(secret)}>Edit</Button>}{" "}
+            <Button type="button" variant="outline" disabled={busy} aria-label={`Remove ${name}`} onClick={() => void save(() => api.changeSecret(name, { value: null }))}>Remove</Button>
+          </td></tr>
+      })}</tbody>
     </table></div>}
     <form className="settings-card" onSubmit={event => {
       event.preventDefault()
       const form = event.currentTarget
       const data = new FormData(form)
-      void save(String(data.get("name")), String(data.get("value")), () => form.reset())
+      void save(async () => {
+        const { hosts, type } = secretSettings(data)
+        // Saving a new value under an existing name keeps its limits unless the form sets new ones.
+        await api.changeSecret(String(data.get("name")), { value: String(data.get("value")), type, ...(hosts.length ? { hosts } : {}) })
+      }, () => form.reset())
     }}>
       <Field label="Name"><input name="name" required pattern="[A-Z][A-Z0-9_]{0,63}" maxLength={64} autoComplete="off" disabled={busy} /></Field>
       <Field label="Value"><input name="value" required type="password" maxLength={8192} autoComplete="new-password" disabled={busy} /></Field>
+      {secrets && <SecretFields disabled={busy} />}
       <footer className="settings-card-footer"><Button type="submit" disabled={busy}>Save secret</Button></footer>
     </form>
+    {editing && <ManagementDialog open onOpenChange={open => { if (!open && !busy) edit(null) }}
+      title={`Edit ${editing.name}`} description="Changes apply to requests the agent makes from now on. The saved value stays the same."
+      footer={<>
+        <Button variant="outline" disabled={busy} onClick={() => edit(null)}>Cancel</Button>
+        <Button type="submit" form="edit-secret" disabled={busy}>{busy ? "Saving…" : "Save"}</Button>
+      </>}>
+      <form id="edit-secret" className="management-form" onSubmit={event => {
+        event.preventDefault()
+        const data = new FormData(event.currentTarget)
+        void save(async () => { await api.changeSecret(editing.name, secretSettings(data)) }, () => edit(null), setEditError)
+      }}>
+        <SecretFields secret={editing} disabled={busy} />
+        {editError && <ErrorNotice>{editError}</ErrorNotice>}
+      </form>
+    </ManagementDialog>}
   </section>
 }
 

@@ -86,6 +86,42 @@ runnerBind:
   existingSecret: ""
   secretKey: ""
 
+# Keep API keys and tokens out of sandboxes. The agent gets placeholders, and Iron
+# Proxy swaps in the real values as requests leave. This one setting installs Iron
+# Proxy, creates its keys and turns the feature on. See docs/secret-proxy.md.
+secretProxy:
+  enabled: false
+  # Optional Secret in the release namespace with ca.crt, ca.key, signing.key,
+  # signing.pub and token. When empty, a Job creates one before the first install.
+  existingSecret: ""
+  image: docker.io/ironsh/iron-proxy:0.61.0
+  replicas: 2
+  # Addresses the proxy must never dial, so a sandbox cannot reach internal services through it.
+  denyCidrs:
+    - 0.0.0.0/8
+    - 10.0.0.0/8
+    - 100.64.0.0/10
+    - 127.0.0.0/8
+    - 169.254.0.0/16
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - ::/128
+    - ::1/128
+    - fc00::/7
+    - fe80::/10
+  # The proxy needs the same internet access as sandboxes. If your server's egress is
+  # restricted, use these to place it where it can reach the sites agents call.
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  podLabels: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
 # Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
 sandboxImagePrepull:
   enabled: false

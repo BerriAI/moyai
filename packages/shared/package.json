@@ -14,6 +14,10 @@
       "types": "./dist/mcp-http.d.ts",
       "import": "./dist/mcp-http.js"
     },
+    "./connect-tunnel": {
+      "types": "./dist/connect-tunnel.d.ts",
+      "import": "./dist/connect-tunnel.js"
+    },
     "./skill-archive": {
       "types": "./dist/skill-archive.d.ts",
       "import": "./dist/skill-archive.js"

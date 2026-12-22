@@ -2099,15 +2099,22 @@ export class SessionOrchestrator {
     const commands = repositories.promptPrefix ? this.prepareCommands(blueprint) : []
     let admissionScope = admission.scope
     let workspacePreparation
+    const recordSkipped = async (message: string) => {
+      await this.writeRun(run, recovery, async store => {
+        const events = await store.listEvents(sessionId)
+        if (!events.some(event => event.runId === run.id && event.kind === "status" && event.payload.message === message)) {
+          await this.record(store, sessionId, run.id, "status", { message })
+        }
+      })
+    }
+    let secretProxyCa = admission.activity?.secretProxyCa
+    if (this.credentials.secretProxy.enabled && userId && !admission.activity) {
+      const probed = await admission.probe()
+      admission.activity = probed.activity
+      restoreUrl = probed.restoreUrl
+      secretProxyCa = probed.activity.secretProxyCa
+    }
     if (commands.length) {
-      const recordSkipped = async (message: string) => {
-        await this.writeRun(run, recovery, async store => {
-          const events = await store.listEvents(sessionId)
-          if (!events.some(event => event.runId === run.id && event.kind === "status" && event.payload.message === message)) {
-            await this.record(store, sessionId, run.id, "status", { message })
-          }
-        })
-      }
       if (!this.preparationKey) {
         await recordSkipped("Setup skipped: workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
       } else {
@@ -2172,7 +2179,11 @@ export class SessionOrchestrator {
     if (hindsight) secrets.push(hindsight.token)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.hasMemory ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
-    const bundle = await this.credentials.turnBundle(session, run, harness.id, repositories, access, workspace, gatewayMcpToken)
+    const bundle = await this.credentials.turnBundle(session, run, harness.id, repositories, access, workspace, gatewayMcpToken,
+      { trusted: this.credentials.secretProxy.trustedBy(secretProxyCa), fields: Boolean(onePasswordGrant) })
+    if (bundle.withheldSecrets.length) {
+      await recordSkipped("Some saved secrets were not sent because this sandbox cannot use the secret proxy. Start a new session to use them.")
+    }
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
     secrets.push(...bundle.redactions)
     let workloadIdentity
@@ -2206,7 +2217,7 @@ export class SessionOrchestrator {
           && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
           ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
           : undefined,
-        cloudAccessHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
+        cloudAccessHint, placeholderPrompt(bundle.placeholders), pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
@@ -3951,6 +3962,13 @@ function sandboxReleasedMessage(session: Session): string {
 function redactTokens(value: string, ...tokens: string[]): string {
   for (const token of tokens) if (token) value = value.replaceAll(token, "[REDACTED]")
   return value
+}
+
+function placeholderPrompt(placeholders: { name: string; hosts: string[] }[]) {
+  if (!placeholders.length) return
+  const list = placeholders.map(({ name, hosts }) => `MOYAI_SECRET_${name} (${hosts.length ? hosts.join(", ") : "any public host"})`).join("; ")
+  return `These variables hold placeholders, not real values: ${list}. Use them as usual. Moyai swaps in the real value when one is sent in an HTTPS request header to a listed host. `
+    + "They do not work in URLs, request bodies, local signing, SSH or database connections. If one is rejected, tell the user its type or allowed hosts may need changing in Settings → Secrets."
 }
 
 async function* runnerEvents(body: ReadableStream<Uint8Array>, secrets: string[]) {
