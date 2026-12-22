@@ -551,6 +551,10 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
 function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary, "id" | "alias">) => void }) {
   const { data, setData, error, refresh } = useLoad(api.listTeams)
   const teams = data?.teams ?? []
+  // Saves update the row from their own response, so a slow reload cannot put older text back.
+  const patch = (saved: Pick<TeamSummary, "id"> & Partial<TeamSummary>) => setData(current => current && {
+    teams: current.teams.map(team => team.id === saved.id ? { ...team, ...saved } : team),
+  })
   return <section className="settings-section">
     <PanelHeader as="h2" title="Teams"
       description="Give each team a readable alias. People see the alias wherever Moyai shows their team; the team ID stays the identifier." />
@@ -562,17 +566,15 @@ function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary
         <thead><tr><th>Alias</th><th>Team ID</th><th>Members</th></tr></thead>
         <tbody>{teams.map(team => <TeamAliasRow key={team.id} team={team} onSaved={saved => {
           onAliasSaved(saved)
-          return refresh()
+          patch(saved)
         }} />)}</tbody>
       </table>
     </div>}
-    <TeamInstructions teams={teams} onSaved={saved => setData(current => current && {
-      teams: current.teams.map(team => team.id === saved.id ? { ...team, instructions: saved.instructions } : team),
-    })} />
+    <TeamInstructions teams={teams} onSaved={patch} />
   </section>
 }
 
-function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: Pick<TeamSummary, "id" | "alias">) => Promise<void> }) {
+function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: Pick<TeamSummary, "id" | "alias">) => void }) {
   const [alias, setAlias] = React.useState(team.alias ?? "")
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
