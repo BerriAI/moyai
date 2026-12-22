@@ -1140,7 +1140,11 @@ export class SlackWorkspace extends AgentChatSurface {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
       const profile = await this.profiles.get(sender.account.userId, click.name)
       if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`!profile\` for a fresh list.`)
-      const applied = await this.commands.applyProfile(request, sender, session, profile)
+      const applied = await this.commands.applyProfile(request, sender, session, profile, async () => {
+        const latest = await this.pickerOwner(installation, click)
+        return (await this.current())?.installation !== installation || typeof latest === "string"
+          || latest.session.id !== session.id || latest.sender.linkId !== sender.linkId
+      })
       return applied ? respond(applied) : undefined
     }
     if (click.kind === "agent") {

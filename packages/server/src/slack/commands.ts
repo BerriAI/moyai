@@ -619,7 +619,6 @@ export class SlackSessionCommands {
       return this.disabledRefusal(catalog, profile.harnessId)
         ?? `This profile uses the harness \`${profile.harnessId}\`, which isn’t available anymore.`
     }
-    if (target.id === session.harnessId && profile.modelId === session.modelId) return this.setModel(session, profile.modelId)
     const model = await this.resolveModel(sender, profile.modelId, session.modelId)
     if (await stale?.()) return null
     if ("problem" in model) return model.problem

@@ -5377,12 +5377,57 @@ test("a saved profile whose model is gone is refused when picked", async t => {
   const { send, reply, store, starts } = await sharedThread(t, async () => ids.map(id => ({ id, provider: "litellm" })))
   const { sessionId } = starts[0]
   await send(reply("1700.101", "!profile save fast", "U2"))
-  await send(reply("1700.102", "!model gpt-5", "U2"))
   ids = ["openai/gpt-5"]
   const missing = /couldn’t find model `anthropic\/claude-fable-5` in your catalog/
+  // Also refused when the session already runs that model.
+  assert.match((await send(reply("1700.1015", "!profile fast", "U2")))!, missing)
+  await send(reply("1700.102", "!model gpt-5", "U2"))
   assert.match((await send(reply("1700.103", "!profile fast", "U2")))!, missing)
   assert.equal((await store.getSession(sessionId))!.modelId, "openai/gpt-5")
   const before = (await store.listSessions()).length
   assert.match((await send(slackEvent("!profile fast", "channel", "U2", { ts: "1800.500" })))!, missing)
   assert.equal((await store.listSessions()).length, before)
+})
+
+test("a message steered into a running turn doesn't wait for the model catalog", async t => {
+  let loads = 0
+  const { send, reply, turns, starts } = await sharedThread(t, async () => {
+    loads++
+    return [{ id: config.defaultModel, provider: "litellm" }]
+  })
+  loads = 0
+  turns.steerTurn = async () => "injected"
+  await send(reply("1700.101", "use the other file", "U2"))
+  assert.equal(loads, 0)
+  assert.equal(starts.length, 1)
+  turns.steerTurn = async () => "promptRequired"
+  await send(reply("1700.102", "next task", "U2"))
+  assert.equal(loads, 1)
+  assert.equal(starts.length, 2)
+})
+
+test("a profile Save is dropped when the owner unlinks Slack while the catalog loads", async t => {
+  let duringLoad: (() => Promise<unknown>) | undefined
+  const { send, reply, store, starts, workspace, responses, installation, root } = await sharedThread(t, async () => {
+    await duringLoad?.()
+    return [config.defaultModel, "openai/gpt-5"].map(id => ({ id, provider: "litellm" }))
+  })
+  const { sessionId } = starts[0]
+  await send(reply("1700.101", "!profile save fast", "U2"))
+  await send(reply("1700.102", "!model gpt-5", "U2"))
+  let unlinked = false
+  duringLoad = async () => {
+    unlinked = true
+    await send(slackEvent("unlink", "im", "U2"))
+    assert.equal(await workspace.messages.profile(installation, "U2"), undefined)
+  }
+  await workspace.handleInteraction({
+    type: "block_actions", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
+    response_url: "https://hooks.slack.com/actions/T1/123/abc",
+    actions: [{ type: "button", block_id: `moyai_profile:${root}`, action_id: "save", action_ts: "1700.900" }],
+    state: { values: { [`moyai_profile:${root}`]: { pick_profile: { selected_option: { value: "fast" } } } } },
+  })
+  assert.equal(unlinked, true)
+  assert.equal((await store.getSession(sessionId))!.modelId, "openai/gpt-5")
+  assert.equal(responses.length, 0)
 })

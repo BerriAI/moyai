@@ -1059,12 +1059,6 @@ export class WorkspaceMessages {
           }
           if (!configure && session.status === "archived") throw new SessionBusy()
           try {
-            // Checked once per setting while a busy session is retried, and before
-            // the access checks below because loading the catalog takes time.
-            const settings = JSON.stringify([session.id, session.harnessId, session.modelId])
-            if (context.turnProblem && checked?.settings !== settings) {
-              checked = { settings, problem: await context.turnProblem(owner, session) }
-            }
             const allowed = await route.allowed?.()
             if (allowed === "admission_blocked") return
             if (allowed === false) return context.onDecision?.("not_allowed_to_steer", "ignored")
@@ -1115,6 +1109,12 @@ export class WorkspaceMessages {
               if (outcome === "uncertain") return "I couldn’t confirm this direction. Check the session before sending it again."
             }
             // A message steered into a running turn above needs no new model or harness.
+            // Loading the catalog takes time, so go around once more to repeat the access checks.
+            const settings = JSON.stringify([session.id, session.harnessId, session.modelId])
+            if (context.turnProblem && checked?.settings !== settings) {
+              checked = { settings, problem: await context.turnProblem(owner, session) }
+              continue
+            }
             if (checked?.problem) {
               context.onRefused?.()
               return checked.problem
