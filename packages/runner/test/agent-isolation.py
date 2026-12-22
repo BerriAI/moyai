@@ -57,7 +57,7 @@ const exec = promisify(execFile)
 Display.prototype.page = async () => {}
 const desktop = await Display.start()
 try {
-  const mousepad = await desktop.launchAgentApp("mousepad", ["--disable-server"], "inherit")
+  const mousepad = await desktop.launchAgentApp("/bin/sh", ["-c", "exec mousepad --disable-server 1>&2"], "inherit")
   const search = new AbortController()
   const exited = (code, signal) => new Error(`Mousepad exited before opening a window (${signal ?? `exit ${code}`})`)
   let window
@@ -67,7 +67,31 @@ try {
       once(mousepad, "exit", { signal: search.signal }).then(([code, signal]) => { throw exited(code, signal) }),
       exec("xdotool", ["search", "--sync", "--limit", "1", "--onlyvisible", "--class", "mousepad"], {
         env: desktop.env, timeout: 30_000, signal: search.signal,
-      }).catch(error => {
+      }).catch(async error => {
+        if (error.killed) {
+          console.error(`DISPLAY=${desktop.env.DISPLAY}; Mousepad process=${mousepad.pid}`)
+          const probes = [
+            ["X window tree", "xwininfo", ["-root", "-tree"]],
+            ["X window manager", "xprop", ["-root", "_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST"]],
+            ["Visible Mousepad windows", "xdotool", ["search", "--onlyvisible", "--class", "mousepad"]],
+            ["All Mousepad windows", "xdotool", ["search", "--class", "mousepad"]],
+            ["Desktop process state", "ps", ["-C", "mousepad,Xvfb,openbox,dbus-daemon", "-o", "pid,ppid,uid,stat,wchan:32,comm"]],
+          ]
+          await Promise.all([
+            ...probes.map(async ([name, cmd, args]) => {
+              const output = await exec(cmd, args, { env: desktop.env, timeout: 2000, maxBuffer: 16384 })
+                .then(({ stdout, stderr }) => ({ stdout, stderr }), ({ code, signal, stdout, stderr }) => ({ code, signal, stdout, stderr }))
+              console.error(name, output)
+            }),
+            ...["DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS"].map(async name => {
+              const address = desktop.env[name]
+              const status = address ? await exec("dbus-send", ["--bus=" + address, "--print-reply", "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus", "org.freedesktop.DBus.GetId"], { env: desktop.env, timeout: 2000 })
+                .then(() => "reachable", ({ code, signal }) => `unreachable (${signal ?? code})`) : "not configured"
+              console.error(`${name}: ${status}`)
+            }),
+          ])
+        }
         throw new Error(error.killed ? "Mousepad did not open a window within 30 seconds" : "Could not look up the Mousepad window", { cause: error })
       }),
     ])
