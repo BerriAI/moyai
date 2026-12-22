@@ -74,11 +74,49 @@ function VisiblePreview({ item, cache, width }: CoverProps & { width: number }) 
     return () => ctl.abort()
   }, [cache, key, item.artifact_id, page])
   if (page === null) return <div className="artifact-cover-placeholder"><FileText size={24} /></div>
-  if (!page) return null
+  return page ? <PageCover page={page} width={width} /> : null
+}
+
+function PageCover({ page, width }: { page: Page; width: number }) {
   if (page.source.format === "html") return <HtmlCover page={page} width={width} />
   return <div className="artifact-cover-paper"><article className="artifact-cover-sheet">
     <Markdown text={page.source.content.slice(0, 2400)} urlTransform={artifactUrl} />
   </article></div>
+}
+
+/** A page shown in the conversation. It loads once scrolled into view and opens the full viewer. */
+export function InlineArtifact({ id, selected, open }: { id: string; selected: boolean; open: () => void }) {
+  const cover = React.useRef<HTMLSpanElement>(null)
+  const [visible, setVisible] = React.useState(false)
+  const [width, setWidth] = React.useState(0)
+  const [page, setPage] = React.useState<Page | null>()
+  React.useEffect(() => {
+    const element = cover.current
+    if (!element) return
+    const size = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
+    const viewport = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) setVisible(true) })
+    size.observe(element)
+    viewport.observe(element)
+    return () => { size.disconnect(); viewport.disconnect() }
+  }, [])
+  React.useEffect(() => {
+    if (!visible) return
+    const ctl = new AbortController()
+    api.artifact<Page>("/" + encodeURIComponent(id), { signal: ctl.signal }).then(result => {
+      if (!ctl.signal.aborted) setPage(result)
+    }, () => { if (!ctl.signal.aborted) setPage(null) })
+    return () => ctl.abort()
+  }, [id, visible])
+  const title = page?.title || "Artifact"
+  return <div className="inline-artifact" data-selected={selected || undefined}>
+    {page !== null && <span className="artifact-cover" ref={cover} aria-hidden="true" inert>
+      {page && width > 0 && <PageCover page={page} width={width} />}
+    </span>}
+    <button type="button" aria-label={`Open artifact: ${title}`} aria-expanded={selected} onClick={open}>
+      <FileText size={15} aria-hidden /><strong>{title}</strong>
+      <small>{page === null ? "Preview unavailable" : page ? "Open" : "Loading…"}</small>
+    </button>
+  </div>
 }
 
 function LibraryResults({ query, open }: { query: string; open: (id: string) => void }) {

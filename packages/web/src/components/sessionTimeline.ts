@@ -31,6 +31,7 @@ type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string
   | { kind: "media"; id: string; sessionId: string; file: SharedFile }
   | { kind: "artifact"; id: string; artifact: ArtifactPublication }
   | { kind: "preview"; id: string; preview: PreviewPublication }
+  | { kind: "page"; id: string; artifactId: string }
 interface Turn {
   activities: string[]
   messages: Message[]
@@ -73,6 +74,7 @@ function toolDetails(value: unknown) {
 
 const messageKey = (id: string) => `message:${id}`
 const activityKey = (id: string) => `activity:${id}`
+const pageKey = (id: string) => `page:${id}`
 
 function planEntries(value: unknown): PlanEntry[] | undefined {
   if (!Array.isArray(value) || value.length > PLAN_LIMITS.entries) return undefined
@@ -217,7 +219,9 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     for (const text of parts) {
       for (const match of text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi)) {
         const id = match[1].toLowerCase()
-        if (!artifacts.has(id) && !mentioned.has(id)) mentioned.set(id, event.id)
+        if (artifacts.has(id) || mentioned.has(id)) continue
+        mentioned.set(id, event.id)
+        insert(pageKey(id), { kind: "page", id: event.id, artifactId: id })
       }
     }
   }
@@ -233,7 +237,6 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     const streamed = turn.messages.map(message => message.text)
     while (streamed.length && !streamed.at(-1)!.trim()) streamed.pop()
     const parts = finalParts(event, messages, atTail, streamed)
-    collectLinks(parts, event)
     const slots = messageSlots(parts, messages)
     const { segments } = event.payload
     const hasAnswer = Boolean(event.payload.text) || (Array.isArray(segments) && Boolean(segments.at(-1)))
@@ -252,6 +255,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       if (previous) items.set(messageKey(id), pieces)
       else insert(messageKey(id), pieces[0])
     }
+    collectLinks(parts, event)
     turn.messages = []
   }
 
@@ -302,6 +306,9 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       mentioned.delete(id)
       artifacts.delete(id)
       artifacts.set(id, event.id)
+      // A republished page moves to its newest place in the conversation.
+      items.delete(pageKey(id))
+      insert(pageKey(id), { kind: "page", id: event.id, artifactId: id })
       return true
     }
     if (kind === "generated_image") {

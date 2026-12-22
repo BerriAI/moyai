@@ -13,6 +13,7 @@ import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { ErrorNotice } from "./ManagementUI"
 import { Button } from "@/components/ui/button"
 import { tabHref, type ArtifactTab } from "./artifactTabs"
+import { InlineArtifact } from "./Artifacts"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -89,9 +90,11 @@ interface TranscriptProps {
   yoloAllowed?: boolean
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
   onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => void
+  openArtifact?: string
+  onOpenArtifact: (id: string) => void
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, yoloAllowed = true }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, yoloAllowed = true }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
@@ -127,7 +130,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       <div className="transcript-body" onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
-        {items.map(item => {
+        {items.map((item, index) => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
             reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
@@ -139,6 +142,16 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             className="publication-chip" title={item.artifact.name} onClick={event => onOpenTab({ kind: "artifact", ...item.artifact }, event.currentTarget)}>
             <FileText size={15} /><span>{item.artifact.name}</span>
           </Button>
+          if (item.kind === "page") {
+            // Pages next to each other share one grid, drawn by the first.
+            if (items[index - 1]?.kind === "page") return null
+            const end = items.findIndex((next, at) => at > index && next.kind !== "page")
+            const pages = items.slice(index, end < 0 ? undefined : end).filter(next => next.kind === "page")
+            return <div key={`pages-${item.artifactId}`} className="inline-artifacts">
+              {pages.map(page => <InlineArtifact key={page.artifactId + page.id} id={page.artifactId}
+                selected={page.artifactId === openArtifact} open={() => onOpenArtifact(page.artifactId)} />)}
+            </div>
+          }
           if (item.kind === "preview") {
             // A preview opens the live sandbox, which stays with the session owner.
             if (session.sharedBy) return <p key={item.id} className="management-muted">Preview · {item.preview.name}</p>

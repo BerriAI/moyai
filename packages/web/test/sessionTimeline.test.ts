@@ -42,6 +42,8 @@ test("shows gateway pages from older replies and promotes republished pages with
   assert.deepEqual(timeline.snapshot().artifacts[0], [second, publish.id])
   timeline.append(refresh)
   assert.deepEqual(timeline.snapshot().artifacts, [[first, refresh.id], [second, publish.id], [linked, reply.id]])
+  assert.deepEqual(timeline.snapshot().items.map(item => item.kind === "page" ? item.artifactId : item.kind),
+    ["message", "message", second, "message", linked, first])
 })
 
 test("keeps links from visible streamed text after interruption or failure", () => {
@@ -227,7 +229,7 @@ test("keeps a commandless read label when the result adds execution diagnostics"
 function rows(events: SessionEvent[]) {
   return sessionTimeline(events).map(item => item.kind === "activity"
     ? item.tools.map(step => step.name) : item.kind === "message" ? item.text
-      : item.kind === "artifact" ? item.artifact.name : item.kind === "preview" ? item.preview.name : item.kind === "media" ? item.file.filename : item.name)
+      : item.kind === "artifact" ? item.artifact.name : item.kind === "preview" ? item.preview.name : item.kind === "page" ? item.artifactId : item.kind === "media" ? item.file.filename : item.name)
 }
 
 test("progress stays between the tools that prompted it and the answer appears once", () => {
