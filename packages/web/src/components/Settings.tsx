@@ -129,14 +129,14 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
           <Tabs.List aria-label="People & access" className="settings-people-tabs">
             {peopleTabs.map(({ id, label }) => <Tabs.Trigger key={id} value={id}>{label}</Tabs.Trigger>)}
           </Tabs.List>
-          {peopleTabs.map(({ id: tab }) => <Tabs.Content key={tab} value={tab} className="settings-people-panel">
+          {peopleTabs.map(({ id: tab }) => tab === "sso" ? <SsoTab key={tab} selected={selectedPeopleTab === tab} />
+            : <Tabs.Content key={tab} value={tab} className="settings-people-panel">
             {tab === "users" && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
             {tab === "team-members" && <TeamSettings />}
             {tab === "teams" && <TeamsSettings onAliasSaved={({ id, alias }) => {
               if (id === account?.teamId) onAccountChange({ teamAlias: alias })
             }} />}
             {tab === "roles" && <RolesSettings />}
-            {tab === "sso" && <SsoSettings />}
           </Tabs.Content>)}
         </Tabs.Root>}
         {active === "gateway" && admin && (
@@ -164,6 +164,16 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
       </div>
     </div>
   </div>
+}
+
+function SsoTab({ selected }: { selected: boolean }) {
+  const [visited, setVisited] = React.useState(selected)
+  React.useEffect(() => {
+    if (selected) setVisited(true)
+  }, [selected])
+  return <Tabs.Content value="sso" className="settings-people-panel" forceMount={visited || undefined} hidden={!selected}>
+    <SsoSettings active={selected} />
+  </Tabs.Content>
 }
 
 function OnePasswordSettings() {
