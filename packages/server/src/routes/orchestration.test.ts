@@ -182,6 +182,17 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await call("run-auth", "wrong", "list_sessions")).statusCode, 401)
     assert.equal((await call("run-missing", undefined, "list_sessions")).statusCode, 403)
     assert.equal((await call("run-auth", undefined, "list_sessions")).statusCode, 200)
+
+    // moyai_api acts as the owner's directory account, with that account's role.
+    const now = new Date().toISOString()
+    const member = { id: "alex", email: "alex@example.test", name: "Alex", role: "member" as const, teamId: null, passwordHash: null,
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null }
+    await store.ensureUser(member)
+    await store.appendEvent(session.id, "run-auth", "user_message", { text: "list bots" })
+    const bots = parseJson((await call("run-auth", undefined, "moyai_api", { method: "GET", path: "/api/bots" })).result)
+    assert.equal(bots.status, 200)
+    const admin = parseJson((await call("run-auth", undefined, "moyai_api", { method: "GET", path: "/api/admin/workload-identity" })).result)
+    assert.equal(admin.status, 403)
   })
 
   it("uses saved GitHub webhook settings for discovery and delivery without restarting", async t => {
@@ -1208,5 +1219,49 @@ describe("platform tools catalog and conversational automations", () => {
     const deleted = parseJson((await call("run-alice", undefined, "delete_automation", { id: created.automation.id })).result)
     assert.equal(deleted.deleted, true)
     assert.equal(parseJson((await call("run-alice", undefined, "list_automations")).result).automations.length, 0)
+  })
+
+  it("lets the owner's own turn call the web API as the owner, and nobody else", async (t) => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const alice = await orchestrator.createSession({ userId: "alice", title: "Alice chat" })
+    await activeRun(store, alice.id, "run-alice")
+    await store.appendEvent(alice.id, "run-alice", "user_message", { text: "make a bot" })
+    const call = toolCaller(app, config, store)
+
+    const routes = parseJson((await call("run-alice", undefined, "moyai_api_routes")).result).routes as string[]
+    assert.ok(routes.some(route => route.includes("POST") && route.endsWith(" /api/bots")))
+    assert.ok(!routes.some(route => route.includes("/api/internal") || route.includes("/decide")))
+
+    const created = parseJson((await call("run-alice", undefined, "moyai_api", {
+      method: "POST", path: "/api/bots",
+      body: { name: "stampbot", description: "Approves low risk PRs", systemPrompt: "Approve low risk PRs.", modelId: "example", harnessId: "claude-code" },
+    })).result)
+    assert.equal(created.status, 201)
+    assert.equal(created.body.bot.ownerId, "alice")
+    assert.equal((await store.getBot(created.body.bot.id))?.name, "stampbot")
+    const mine = parseJson((await call("run-alice", undefined, "moyai_api", { method: "GET", path: "/api/bots?scope=mine" })).result)
+    assert.deepEqual(mine.body.bots.map((bot: { name: string }) => bot.name), ["stampbot"])
+
+    for (const [method, path] of [
+      ["POST", "/api/internal/orchestration/run-alice"], ["POST", "/api/../api/internal/uploads"],
+      ["POST", "/api/approvals/a1/decide"], ["GET", "/api/sessions/stream"], ["POST", "/api/auth/logout"],
+      ["PUT", "/api/integrations/mcps/m1/credential"], ["GET", "https://example.com/api/bots"], ["GET", "/api/x%2f..%2finternal"],
+    ] as const) {
+      const denied = await call("run-alice", undefined, "moyai_api", { method, path })
+      assert.equal(denied.result?.isError, true, path)
+      assert.match(parseJson(denied.result).error, /isn't available|must/, path)
+    }
+
+    const child = await orchestrator.createSession({ userId: "alice", parentSessionId: alice.id })
+    await activeRun(store, child.id, "run-child")
+    await store.appendEvent(child.id, "run-child", "user_message", { text: "make a bot" })
+    const background = await orchestrator.createSession({ userId: "alice", title: "Background" })
+    await activeRun(store, background.id, "run-bg")
+    await store.appendEvent(background.id, "run-bg", "user_message", { text: "make a bot", background: true })
+    for (const runId of ["run-child", "run-bg"]) {
+      const result = await call(runId, undefined, "moyai_api", { method: "GET", path: "/api/bots" })
+      assert.ok(!result.result || result.result.isError, runId)
+    }
   })
 })

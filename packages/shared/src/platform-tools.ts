@@ -7,7 +7,7 @@ export type PlatformCallerRole = z.infer<typeof PlatformCallerRoleSchema>
 export const PlatformToolAccessSchema = z.enum(["read", "write"])
 export type PlatformToolAccess = z.infer<typeof PlatformToolAccessSchema>
 
-export const PlatformFeatureIdSchema = z.enum(["automations", "schedules", "sessions", "bots", "outcomes"])
+export const PlatformFeatureIdSchema = z.enum(["automations", "schedules", "sessions", "bots", "outcomes", "api"])
 export type PlatformFeatureId = z.infer<typeof PlatformFeatureIdSchema>
 
 export const PlatformToolSpecSchema = z.object({
@@ -34,6 +34,7 @@ export const PlatformToolCatalogSchema = z.object({
     sessions: PlatformFeatureSpecSchema,
     bots: PlatformFeatureSpecSchema,
     outcomes: PlatformFeatureSpecSchema,
+    api: PlatformFeatureSpecSchema,
   }),
 })
 export type PlatformToolCatalog = z.infer<typeof PlatformToolCatalogSchema>
