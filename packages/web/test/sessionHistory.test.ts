@@ -139,3 +139,17 @@ test("the goals list keeps only sessions still working toward a goal, latest pro
   const none = { ...first, id: "none" }
   assert.deepEqual(goalSessions([active, done, none, blocked, verifying]).map(s => s.id), ["verifying", "blocked", "active"])
 })
+
+test("large child families collapse behind a toggle and page when expanded", () => {
+  const parent = { ...first, id: "parent", title: "Fan out" }
+  const kids = Array.from({ length: 200 }, (_, i) => ({ ...first, id: `kid-${i}`, title: `Kid ${i}`, parentSessionId: "parent" }))
+  const props = { rows: historyRows([parent, ...kids], new Set()), onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {} }
+  const collapsed = renderToStaticMarkup(createElement(SessionHistory, { ...props, selected: null }))
+  assert.match(collapsed, /aria-expanded="false"[^>]*>.*200 child sessions/s)
+  assert.doesNotMatch(collapsed, /Kid \d/)
+  // Opening a child auto-expands its family and keeps it visible even past the first page.
+  const active = renderToStaticMarkup(createElement(SessionHistory, { ...props, selected: "kid-150" }))
+  assert.match(active, /aria-expanded="true"/)
+  assert.match(active, /Show/)
+  assert.ok((active.match(/class="sidebar-session"/g) ?? []).length < 200)
+})

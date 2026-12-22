@@ -1,9 +1,45 @@
 import assert from "node:assert/strict"
+import Fastify from "fastify"
 import { zipSync } from "fflate"
 import { it } from "node:test"
 import { readSkillArchive } from "@moyai/shared/skill-archive"
 import { skillActions, skillOperation } from "@moyai/shared"
 import { skillRequest } from "./skill-management.js"
+import { manageGateway } from "./management.js"
+
+it("offers direct uploads and imports without a scanner and never forwards draft scans", async t => {
+  const app = Fastify()
+  t.after(() => app.close())
+  const paths: string[] = []
+  app.post("/management", (request, reply) => manageGateway(request.body, async path => {
+    paths.push(path)
+    if (path === "/user/info?admin_mcp=true") return Response.json({ user_info: { user_role: "internal_user", user_id: "alice" } })
+    if (path === "/skill-hub/skills/scan") return Response.json({ detail: "Security scanning is not configured" }, { status: 503 })
+    return Response.json({ status: "pending_review" })
+  }, reply, async () => true, { enabled: false, team: false, personalKey: false, tools: async () => [] }))
+  const call = (payload: object) => app.inject({ method: "POST", url: "/management", payload })
+  const discover = await call({ group: "discover" })
+  assert.equal(discover.statusCode, 200)
+  assert.ok(discover.json().skills.includes("upload"))
+  assert.ok(discover.json().skills.includes("import"))
+  assert.ok(!discover.json().skills.includes("scan_archive"))
+  assert.ok(!discover.json().skills.includes("scan_source"))
+  const archive = { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." }
+  const source = { url: "https://github.com/example/skills" }
+  for (const operation of [{ action: "scan_archive", archive }, { action: "scan_source", source }]) {
+    const response = await call({ group: "skills", operation })
+    assert.equal(response.statusCode, 403)
+    assert.match(response.json().detail, /upload.*import/i)
+  }
+  for (const operation of [{ action: "upload", archive }, { action: "import", source }]) {
+    const response = await call({ group: "skills", operation })
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.json().status, "pending_review")
+  }
+  assert.deepEqual(paths.filter(path => path.startsWith("/skill-hub/")), [
+    "/skill-hub/skills/upload", "/skill-hub/skills/import",
+  ])
+})
 
 it("packages a portable archive and keeps review and version preconditions", async () => {
   const archive = { markdown: "---\nname: notes\ndescription: Notes\n---\nRead guide.md.", files: [{ path: "guide.md", text: "A guide" }] }

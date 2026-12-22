@@ -1,6 +1,23 @@
 import { z } from "zod"
 import type { Session } from "./sessions.js"
 
+export const slackToolNames = {
+  listChannels: "list_channels",
+  findUser: "find_user",
+  readChannelHistory: "read_channel_history",
+  readThread: "read_thread",
+  sendMessage: "send_message",
+  startThread: "start_thread",
+  requestConnectorAuth: "request_connector_auth",
+  searchMessages: "search_messages",
+} as const
+
+export const slackToolErrorClasses = [
+  "slack.access_denied", "slack.request_rejected", "slack.missing_scope", "slack.rate_limited",
+  "slack.delivery_unconfirmed", "slack.delivery_rejected", "slack.unavailable",
+] as const
+export type SlackToolErrorClass = typeof slackToolErrorClasses[number]
+
 export const managerCallback = "/api/integrations/slack/bots/callback"
 export const slackManifestReadScope = "app_configurations:read"
 export const slackManagerScopes = ["app_configurations:write", "managed_apps:install", slackManifestReadScope]
@@ -47,10 +64,10 @@ export function slackBotRedirectUrl(redirectUrl: string) {
 }
 const messageScopes = ["app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history"] as const
 const channelScopes = ["channels:read", "groups:read"] as const
+export const slackCustomizeScope = "chat:write.customize"
 export const slackBotScopes = [...messageScopes, "users:read"]
 // Existing installations can still handle mentions without membership or file access.
-export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write"]
-export const slackCustomizeScope = "chat:write.customize"
+export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write", slackCustomizeScope]
 export const slackManagedBotScopes = [...messageScopes, ...channelScopes, "channels:join", slackCustomizeScope] as const
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
 export const slackAppHome = { messages_tab_enabled: true, messages_tab_read_only_enabled: false }
@@ -242,6 +259,10 @@ export function slackCredentialFormState(status: Pick<SlackStatus, "clientId" | 
   }
 }
 
+export function stripBotMention(text: string, botUserId: string): string {
+  return text.replace(/<@([A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id) => id === botUserId ? "" : tag).trim()
+}
+
 export function slackVisibleText(text: string, botUserId?: string, users?: Record<string, string>) {
   return (botUserId ? text.replaceAll(`<@${botUserId}>`, "@Moyai") : text)
     .replace(/<https?:\/\/[^<>|]+\|([^<>]+)>/g, "$1")
@@ -250,7 +271,7 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
   "Slack thread commands work as a thread reply, sent bare (`!model`) or tagged (`@Moyai !model`); the `!` prefix avoids Slack's own slash commands, and `/`-prefixed text goes to the coding harness as a prompt: " +
@@ -258,6 +279,8 @@ export const SLACK_COMMANDS_SUMMARY =
   "`!model <model-id>` (switch model from the next turn), " +
   "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
   "`!harness <harness> [model-id]` (switch harnesses in a linked session), " +
+  "`!effort` (show this session’s reasoning effort, with a dropdown plus Save button when the model supports levels), " +
+  "`!effort <level>` (set the reasoning effort from the next turn; `!effort default` returns to the model’s default), " +
   "`!profile` (saved harness × model profiles, applied with a dropdown plus Save button; alias `!profiles`), " +
   "`!profile save <name>`, `!profile <name>`, and `!profile delete <name>` (save, apply, or delete a profile), " +
   "`!allow @teammate` and `!revoke @teammate` (change who can steer), " +
