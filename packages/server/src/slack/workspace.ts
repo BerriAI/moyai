@@ -452,11 +452,13 @@ export class SlackWorkspace extends AgentChatSurface {
   }
 
   /** Someone else's channel session, for a linked member of that channel who may steer it from Slack. */
-  async participant(viewer: Pick<AuthUser, "id" | "teamId">, session: Pick<Session, "id" | "userId" | "teamId">) {
+  async participant(
+    viewer: Pick<AuthUser, "id" | "teamId">, session: Pick<Session, "id" | "userId" | "teamId">, options?: { fresh?: boolean },
+  ) {
     const thread = await this.threadFor(session)
     if (!thread?.threadTs) return
     const sender = await this.messages.storedLinkedSender(thread.installation, { userId: viewer.id, teamId: viewer.teamId })
-    if (!sender || !await this.steering.mayJoin(thread, session, sender)) return
+    if (!sender || !await this.steering.mayJoin(thread, session, sender, options)) return
     return { thread: { ...thread, threadTs: thread.threadTs }, sender }
   }
 
@@ -495,7 +497,8 @@ export class SlackWorkspace extends AgentChatSurface {
   ) {
     const key = `slack:web-reply:${digestOf([session.id, viewer.id, operationKey])}`
     if (await this.store.hasWebhookDelivery(key)) return
-    const access = await this.participant(viewer, session)
+    // Nobody posts under their name in a channel they have just left.
+    const access = await this.participant(viewer, session, { fresh: true })
     if (!access) throw new WorkspaceError("Session not found", 404)
     const { thread: { installation, workspaceId, channel, threadTs }, sender: { senderId, linkId } } = access
     if (parseSlackCommand(text) || this.commands.isChatCommand(text)) {
@@ -506,11 +509,20 @@ export class SlackWorkspace extends AgentChatSurface {
     }
     const bot = await this.botClient(installation)
     const target = { channel, threadTs, senderId }
-    const { ts } = await deliverOnce(this.store, this.box, key, { target, text }, async () => {
+    let finished = false
+    const sent = await deliverOnce(this.store, this.box, key, { target, text }, async () => {
       const sent = await postWebMessage(bot, target, text, session.id)
       if (!sent.ts) throw new Error("Missing Slack message receipt")
       return sent
+    }, async () => {
+      // An overlapping retry can claim the key after the first request released it. The marker is written before that.
+      finished = await this.store.hasWebhookDelivery(key)
+      if (finished) throw new WorkspaceError("Already sent.", 409)
+    }).catch(error => {
+      if (!finished) throw error
     })
+    if (!sent) return
+    const { ts } = sent
     if (!ts) throw new WorkspaceError("Slack did not confirm your message.", 502)
     await this.inbox.receive({
       installation, channel, ts, threadTs, userId: senderId, direct: false, isMention: true, isChannelReply: false,
