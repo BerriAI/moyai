@@ -9,7 +9,7 @@ Every session can coordinate work within its permissions. Bot sessions manage th
 
 ## Tools (\`orchestration\` MCP server)
 
-- \`create_session\`: Spawn a child session with its own sandbox. Inherits your harness, blueprint, and model by default. Bot children also follow the bot’s instructions and automatically report the result of their first task to the parent. Pass \`prompt\` to start its first turn immediately.
+- \`create_session\`: Spawn a child session with its own sandbox. Inherits your harness, blueprint, and model by default. Bot children also follow the bot’s instructions and automatically report the result of their first task to the parent. Pass \`prompt\` to start its first turn immediately. Pass \`files\` (workspace-relative paths) to copy mocks, screenshots or specs from your workspace into the child; it cannot read your sandbox otherwise.
 - \`list_sessions\`: List sessions in your scope (\`scope: "children" | "descendants" | "all"\`).
 - \`get_session\`: Inspect a session's status, active run, children, and sandbox-to-sandbox \`acp\` endpoint (\`url\`, \`eventsUrl\`, \`token\`) when its sandbox is active.
 - \`send_message\`: Send instructions to another session. When the target is actively running a turn, \`steerIfRunning: true\` (default) injects the message mid-turn; otherwise it starts a new turn.

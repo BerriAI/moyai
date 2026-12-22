@@ -59,6 +59,9 @@ it("reads a text file, flags binary content and truncates long files", async t =
   assert.equal(long.truncated, true)
   assert.equal(long.size, 300 * 1024)
   assert.equal(Buffer.from(long.content, "base64").byteLength, 256 * 1024)
+  const whole = await readWorkspaceFile(root, "big.txt", 1024 * 1024)
+  assert.equal(whole.truncated, false)
+  assert.equal(Buffer.from(whole.content, "base64").byteLength, 300 * 1024)
 })
 
 it("rejects a reader-less named pipe without blocking", async t => {

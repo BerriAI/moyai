@@ -10,7 +10,8 @@ import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
-import { sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { PARENT_FILE_LIMITS, parentFilePaths, shareParentFiles, withParentFilesNote } from "../runtime/parent-files.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
@@ -370,7 +371,7 @@ export function registerOrchestration(
 
     registerTool("create_session", {
       title: "Create child session",
-      description: "Create an isolated child session. Include a self-contained prompt to start it immediately.",
+      description: "Create an isolated child session. Include a self-contained prompt to start it immediately. Pass files to give the child copies of files from your workspace (mocks, screenshots, specs); its sandbox cannot read yours.",
       inputSchema: {
         title: z.string().trim().min(1).max(200).optional().describe("Short title for the child session."),
         prompt: z.string().trim().min(1).optional().describe("Initial prompt to start immediately in the child session."),
@@ -378,8 +379,25 @@ export function registerOrchestration(
         blueprintId: z.string().trim().min(1).optional().describe("Blueprint override. Defaults to this session's blueprint."),
         modelId: z.string().trim().min(1).optional().describe("Model override. Defaults to this session's model."),
         operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key so retries reuse the same child session and initial turn instead of creating duplicates."),
+        files: z.array(z.string().trim().min(1).max(1024)).min(1).max(PARENT_FILE_LIMITS.files).optional()
+          .describe(`Paths relative to your workspace root to copy into the child as attachments of its first message. Requires prompt. Up to ${PARENT_FILE_LIMITS.files} image, PDF, ZIP, text or source files, ${PARENT_FILE_LIMITS.fileBytes / 1024 / 1024} MiB each and ${PARENT_FILE_LIMITS.totalBytes / 1024 / 1024} MiB in total.`),
       },
-    }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
+    }, async ({ title, prompt: brief, harnessId, blueprintId, modelId, operationKey, files }) => {
+      let paths: string[] | undefined
+      try {
+        paths = files && parentFilePaths(files)
+      } catch (error) {
+        return textResult({ error: (error as Error).message }, "orchestration.operation_failed")
+      }
+      if (paths && !brief) return textResult({ error: "files requires a prompt." }, "orchestration.operation_failed")
+      const prompt = brief && paths ? withParentFilesNote(brief, paths) : brief
+      // Copy the files once. A retry that already started the turn reuses its attachments.
+      const shareFiles = async (started: () => Promise<boolean>) => {
+        if (!paths || await started()) return undefined
+        const parent = (await store.getSession(caller.id)) ?? caller
+        return shareParentFiles(paths, path => orchestrator.sharedWorkspaceFile(parent, path),
+          (file, bytes) => store.attachments.draft({ id: caller.userId, teamId: caller.teamId }, file, bytes))
+      }
       const settings = {
         title: title ?? (prompt ? prompt.slice(0, 80) : "Child session"),
         harnessId: harnessId ?? caller.harnessId,
@@ -397,9 +415,15 @@ export function registerOrchestration(
             const prepared = await orchestrator.prepareBotChild(caller, bot, settings, operationKey)
             return textResult({ session: summarizeSession(prepared), run: null })
           }
+          const uploads = await shareFiles(async () => {
+            if (!operationKey) return false
+            const key = botChildKey(caller.id, operationKey)
+            const previous = await store.findTask(key)
+            return !!previous && !!(await store.findRunByOperationKey(previous.id, key))
+          })
           const started = await orchestrator.startTask({
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
-            bot, child: settings, prompt, operationKey, ...await ownerTask(),
+            bot, child: settings, prompt, operationKey, ...await ownerTask(), ...(uploads && { uploads }),
           })
           if (!started) return textResult({ error: "This bot has reached its background task limit." }, "orchestration.task_limit")
           return textResult({
@@ -433,11 +457,15 @@ export function registerOrchestration(
         let initialRun: { id: string; status: string } | null = null
         let deduplicated = false
         if (prompt) {
+          const turnKey = operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`
+          const created = child
+          const uploads = await shareFiles(async () => !!operationKey && !!(await store.findRunByOperationKey(created.id, turnKey)))
           const started = await orchestrator.startWebTurn({
             sessionId: child.id,
             prompt,
+            ...(uploads && { uploads }),
             modelId: child.modelId,
-            operationKey: operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`,
+            operationKey: turnKey,
             userId: caller.userId,
             teamId: caller.teamId,
             interactive: !restricted, background,
