@@ -1,10 +1,11 @@
 import React from "react"
 import { api } from "../v2-api"
-import { ArrowLeft, ArrowUpRight, Check, ChevronLeft, ChevronRight, FileText, Link, RefreshCw, X } from "lucide-react"
+import { ArrowLeft, ArrowUpRight, Check, ChevronLeft, ChevronRight, FileDown, FileText, Link, RefreshCw, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Markdown } from "./Markdown"
 import { hasStaticMarkup } from "./artifactPreview"
+import { policy, printArtifact, printableMarkup } from "./artifactPrint"
 import "./artifacts.css"
 
 type Item = { artifact_id: string; title: string; updated_at: string | null; visibility: string; can_edit: boolean }
@@ -174,9 +175,6 @@ function Sharing({ page, close, saved }: { page: Page; close: () => void; saved:
   </ManagementDialog>
 }
 
-// The sandbox isolates scripts from Moyai and blocks top navigation and forms.
-// The policy restricts resource loads. Markdown never renders raw HTML.
-const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'">`
 // Fragment links in srcdoc otherwise resolve against the embedding app URL.
 const sectionLinks = `<script>
 document.addEventListener("click", event => {
@@ -201,6 +199,8 @@ export function ArtifactViewer({ id, close, items, select }: {
   const [attempt, reload] = React.useReducer(n => n + 1, 0)
   const [sharing, setSharing] = React.useState(false)
   const [copied, setCopied] = React.useState(false)
+  const article = React.useRef<HTMLElement>(null)
+  const printing = React.useRef<() => void>(undefined)
   const path = "/artifacts/" + encodeURIComponent(id)
   const index = items?.indexOf(id) ?? -1
   React.useEffect(() => {
@@ -212,6 +212,14 @@ export function ArtifactViewer({ id, close, items, select }: {
       .catch(e => { if (!ctl.signal.aborted) setError(errorMessage(e)) })
     return () => ctl.abort()
   }, [id, attempt])
+  React.useEffect(() => () => printing.current?.(), [])
+  function downloadPdf() {
+    if (!page) return
+    const content = page.source.format === "html" ? page.source.content : article.current && printableMarkup(article.current)
+    if (content == null) return
+    printing.current?.()
+    printing.current = printArtifact(page.title, page.source.format, content)
+  }
   React.useEffect(() => {
     if (!copied) return
     const timer = setTimeout(() => setCopied(false), 2000)
@@ -230,6 +238,7 @@ export function ArtifactViewer({ id, close, items, select }: {
         <Button variant="ghost" size="icon" title={copied ? "Copied" : "Copy link"} aria-label="Copy artifact link"
           onClick={() => void navigator.clipboard.writeText(location.origin + path).then(() => setCopied(true), () => setError("Couldn’t copy link."))}>
           {copied ? <Check /> : <Link />}</Button>
+        <Button variant="ghost" size="icon" title="Download PDF" aria-label="Download PDF" onClick={downloadPdf}><FileDown /></Button>
         {page.can_edit && page.updated_at && <Button variant="outline" size="sm" onClick={() => setSharing(true)}>Share</Button>}
         {items && <Button asChild variant="ghost" size="icon"><a href={path} target="_blank" rel="noreferrer" aria-label="Open artifact in new tab"><ArrowUpRight /></a></Button>}
       </>}
@@ -239,7 +248,7 @@ export function ArtifactViewer({ id, close, items, select }: {
     {!page && !error && <p role="status">Loading artifact…</p>}
     {page && (page.source.format === "html"
       ? <iframe title={page.title} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={policy + sectionLinks + page.source.content} />
-      : <article onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
+      : <article ref={article} onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
     {page && sharing && <Sharing page={page} close={() => setSharing(false)} saved={() => { setSharing(false); reload() }} />}
   </aside>
 }
