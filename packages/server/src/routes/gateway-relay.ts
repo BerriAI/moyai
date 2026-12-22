@@ -19,10 +19,11 @@ import { gatewayRoot } from "../gateway/url.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
-import { extractTraceContext, getTracer, injectTraceHeaders } from "../telemetry.js"
+import { extractTraceContext, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
+import { recordGatewayUse } from "../telemetry/usage.js"
 
 interface RunAccess extends LoginRef {
   connectorId?: string
@@ -431,6 +432,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             return gateway.skills.list(access.userId, input.query, input.offset, access.revision)
           }
           const archive = await gateway.skills.archive(access, input.skill)
+          recordGatewayUse(store, "skills")
           return reply.type("application/zip").send(archive)
         }
 
@@ -472,6 +474,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             jsonrpc: "2.0", id: rpc.id, result: { tools: [] },
           })
         }
+        if (rpc?.method === "tools/call") recordGatewayUse(store, "mcp")
         const relaySpan = getTracer().startSpan(
           spanName,
           {
@@ -638,9 +641,16 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               }
               relaySpan.setAttribute("gen_ai.request.model", modelId)
             }
+            const runReasoningEffort = !script && modelId === run.modelId ? run.reasoningEffort : undefined
             const policy = path === "/v1/messages/count_tokens" ? undefined
-              : await gateway.modelPolicy(modelId, access.service ? null : access.userId, access.service ? undefined : revision,
-                !script && modelId === run.modelId ? run.reasoningEffort : undefined)
+              : await withSpan("moyai.gateway.model_policy", {
+                  "moyai.session_id": session.id,
+                  "moyai.run_id": run.id,
+                  "gen_ai.request.model": modelId,
+                }, () => gateway.modelPolicy(
+                  modelId, access.service ? null : access.userId, access.service ? undefined : revision,
+                  runReasoningEffort, { waitForMetadata: Boolean(runReasoningEffort) },
+                ))
             if (script) {
               await checkOwner() // Discovery can outlast the turn.
               await checkScriptTeam()

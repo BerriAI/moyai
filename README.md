@@ -1,6 +1,6 @@
 # Commit
 
-Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
+Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, Pi, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
 **Installing Commit?** [Deploy Commit](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
@@ -321,6 +321,12 @@ If a mention starts a session in an existing thread, Moyai includes a bounded ex
 
 For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and Slack must be able to POST to `/hooks/slack/events` without interactive proxy authentication. PostgreSQL and a persistent `MOYAI_SESSION_SECRET` are required for encrypted storage. To supply an app ahead of time, optionally set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the server. No Slack environment variables are needed when setting up an app in Moyai.
 
+### Microsoft Teams (preview)
+
+Moyai can also run as a Microsoft Teams bot. Register an Azure Bot, set its messaging endpoint to `https://<moyai>/hooks/teams/messages`, and set `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD` on the server. For a single-tenant bot, also set `TEAMS_TENANT_ID`. Only that tenant is accepted unless `TEAMS_ALLOWED_TENANTS` lists others. Teams needs PostgreSQL and `MOYAI_SESSION_SECRET` too.
+
+In Teams, mention Moyai in a channel or chat, or DM it. Moyai replies in the same chat or reply chain. Send `link` to the bot in a DM to get a private code, then open **Integrations → Link Microsoft Teams** in Moyai and paste it. Send `unlink` to remove it. If your Moyai sign-in lapses, the bot sends a button that signs you back in. Approval requests link back to Moyai.
+
 ## Accounts, roles, and single sign-on
 
 See [Connect Okta](docs/connect-okta.md) for single sign-on and [Add users and teams](docs/users-and-teams.md).
@@ -338,6 +344,8 @@ On a new install, the first visitor sees **Set up Moyai** and creates the platfo
 **Settings → Single sign-on** connects an OIDC identity provider such as Okta. Create an OIDC app with the redirect URI shown on the page (`/auth/oidc/callback`), then enter the issuer URL, client ID, and client secret. Moyai checks the issuer's discovery document before saving and stores the client secret encrypted in PostgreSQL. From then on, anyone who opens Moyai goes straight to the identity provider. The password form stays at `/?local` for admins. Moyai uses Authorization Code with S256 PKCE and `nonce`, and verifies ID tokens against `jwks_uri`. Configure your identity provider to include the team claim (default `groups`) in the ID token with the LiteLLM team ID. If discovery advertises a scope with the same name as the claim, Moyai requests it automatically.
 
 **Settings → Users** lists everyone who can sign in. People who sign in with SSO for the first time join as members of the team in their claim. Admins can add password accounts, change roles, reset passwords, and disable or remove people. Moyai always keeps at least one active admin. Every user can see their team and its members under **Settings → Members**, and **Settings → Roles & permissions** lists what admins and members can do.
+
+**Settings → Telemetry** controls anonymous usage telemetry, which is on by default. Once a day, starting 24 hours after install, Moyai sends one event with counts of AI gateway, MCP gateway and skills usage. It sends no personal data and no prompts. See [packages/server/src/telemetry/README.md](packages/server/src/telemetry/README.md) for the exact payload.
 
 Roles come only from Moyai's user directory, in every sign-in mode. In `litellm` and `proxy` modes, new people also join as members, and the first person to complete setup becomes the admin.
 

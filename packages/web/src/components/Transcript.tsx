@@ -55,15 +55,20 @@ function CompactionBanner({ startedAt }: { startedAt: string }) {
   )
 }
 
-function GeneratedImage({ sessionId, name }: { sessionId: string; name: string }) {
+// An image or video the agent showed in chat: a relay-generated image, or a file shared with send_file.
+function SharedMedia({ url, kind, filename, text, label = filename }: {
+  url: string; kind: "image" | "video"; filename: string; text?: string; label?: string
+}) {
   const [failed, setFailed] = React.useState(false)
-  const url = `/api/sessions/${encodeURIComponent(sessionId)}/images/${name}`
-  if (failed) return <span className="management-muted">Image unavailable</span>
+  if (failed) return <span className="management-muted">{kind === "video" ? "Video" : "Image"} unavailable</span>
   return <figure className="generated-image">
-    <a href={url} target="_blank" rel="noreferrer" aria-label="Open full-size image">
-      <img src={url} alt="Generated image" loading="lazy" onError={() => setFailed(true)} />
-    </a>
-    <a href={url} download={name} className="copy-response"><Download size={15} />Download</a>
+    {kind === "video"
+      ? <video src={url} controls preload="metadata" playsInline aria-label={label} onError={() => setFailed(true)} />
+      : <a href={url} target="_blank" rel="noreferrer" aria-label="Open full-size image">
+        <img src={url} alt={label} loading="lazy" onError={() => setFailed(true)} />
+      </a>}
+    {text && <figcaption>{text}</figcaption>}
+    <a href={url} download={filename} className="copy-response"><Download size={15} />Download</a>
   </figure>
 }
 
@@ -125,7 +130,10 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
             reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
-          if (item.kind === "image") return <GeneratedImage key={item.id} sessionId={item.sessionId} name={item.name} />
+          if (item.kind === "image") return <SharedMedia key={item.id} kind="image" filename={item.name} label="Generated image"
+            url={`/api/sessions/${encodeURIComponent(item.sessionId)}/images/${item.name}`} />
+          if (item.kind === "media") return <SharedMedia key={item.id} kind={item.file.kind} filename={item.file.filename}
+            text={item.file.text} url={`/api/sessions/${encodeURIComponent(item.sessionId)}/media/${item.file.name}`} />
           if (item.kind === "artifact") return <Button key={item.id} type="button" size="sm" variant="outline"
             className="publication-chip" title={item.artifact.name} onClick={event => onOpenTab({ kind: "artifact", ...item.artifact }, event.currentTarget)}>
             <FileText size={15} /><span>{item.artifact.name}</span>

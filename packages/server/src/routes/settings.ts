@@ -15,6 +15,7 @@ import {
 } from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
+import { readTelemetryEnabled, writeTelemetryEnabled } from "../telemetry/index.js"
 
 const Role = z.enum(["admin", "member"])
 const TeamId = z.string().trim().max(255).transform(value => value || null).nullable()
@@ -28,6 +29,7 @@ const UserChange = z.object({
 }).strict()
 const Profile = z.object({ name: DisplayName })
 const PasswordChange = z.object({ currentPassword: z.string().max(256), password: Password })
+const TelemetryInput = z.object({ enabled: z.boolean() }).strict()
 const HarnessScopeQuery = z.object({}).strict().transform(() => null).or(HarnessRoleScope)
 
 export function registerSessionDefaultsRoutes(
@@ -63,6 +65,8 @@ export function registerSessionDefaultsRoutes(
 export function registerSettingsRoutes(
   app: FastifyInstance, config: AppConfig, accounts: Accounts, store: Store, sso?: SsoConfiguration,
   gateway?: GatewaySettings, gatewayLogin?: Pick<AccountLogin, "exchange">,
+  /** Whether this server runs the daily heartbeat (it needs the server's own Postgres pool). */
+  telemetryAvailable = false,
 ): void {
   app.register(async routes => {
     routes.addHook("onRequest", async (request, reply) => {
@@ -71,6 +75,14 @@ export function registerSettingsRoutes(
       if (request.routeOptions.url?.startsWith("/api/admin/") && user.role !== "admin") {
         return reply.code(403).send({ error: "Only admins can manage users and sign-in settings." })
       }
+    })
+
+    const telemetryPath = "/api/admin/settings/telemetry"
+    routes.get(telemetryPath, async () => ({ enabled: await readTelemetryEnabled(store), available: telemetryAvailable }))
+    routes.put(telemetryPath, async request => {
+      const { enabled } = TelemetryInput.parse(request.body)
+      await writeTelemetryEnabled(store, enabled)
+      return { enabled, available: telemetryAvailable }
     })
 
     const harnessesPath = "/api/admin/settings/harnesses"

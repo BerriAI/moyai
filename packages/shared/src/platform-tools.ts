@@ -40,6 +40,14 @@ export type PlatformToolCatalog = z.infer<typeof PlatformToolCatalogSchema>
 
 export const PLATFORM_TOOLS_CATALOG: PlatformToolCatalog = PlatformToolCatalogSchema.parse(rawCatalog)
 
+export const orchestrationToolErrorClasses = [
+  "orchestration.turn_ended", "orchestration.scope_denied", "orchestration.invalid_schedule",
+  "orchestration.webhook_unconfigured", "orchestration.pr_access_unverified", "orchestration.pr_closed",
+  "orchestration.not_found_or_inaccessible", "orchestration.invalid_target", "orchestration.task_limit",
+  "orchestration.operation_conflict", "orchestration.operation_failed",
+] as const
+export type OrchestrationToolErrorClass = typeof orchestrationToolErrorClasses[number]
+
 export interface ResolvedPlatformFeatures {
   version: string
   role: PlatformCallerRole
