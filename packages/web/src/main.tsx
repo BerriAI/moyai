@@ -675,6 +675,13 @@ function App({ account, onAccountChange }: {
       setFeedbackNotice(`!${command.keyword} manages Slack threads — send it as a reply in a Slack thread.`)
       return
     }
+    if (command.action === "pin") {
+      if (!activeSessionId) throw new Error("Open a session first, then pin it there.")
+      await api.setSessionPinned(activeSessionId, command.pinned)
+      await refreshSessions().catch(() => {})
+      setFeedbackNotice(command.pinned ? "Pinned to your sidebar." : "Unpinned. It’s still in your sidebar.")
+      return
+    }
     const current = activeSessionId
       ? `This session runs ${harnessName(selectedHarness)} with model ${selectedModel}.`
       : `New sessions start with ${harnessName(selectedHarness)} and model ${selectedModel}.`
@@ -751,7 +758,8 @@ function App({ account, onAccountChange }: {
     }
     // !model, !agent and !help act on this session instead of starting a turn.
     const shared = Boolean(activeSession?.id === activeSessionId && activeSession?.sharedBy)
-    const command = shared ? undefined : composerCommand(prompt, mentions, harnesses)
+    const parsed = composerCommand(prompt, mentions, harnesses)
+    const command = shared && parsed?.action !== "pin" ? undefined : parsed
     if (command) {
       await runComposerCommand(command)
       return

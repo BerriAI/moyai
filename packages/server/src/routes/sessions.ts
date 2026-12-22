@@ -76,6 +76,8 @@ const participantRoutes = new Set([
   "GET /api/sessions/:id/workspace/files",
   "GET /api/sessions/:id/workspace/file",
   "GET /api/sessions/:id/workspace/image",
+  // Only their own pin; the handler refuses every other change.
+  "PATCH /api/sessions/:id",
   "POST /api/sessions/:id/messages",
   "POST /api/sessions/:id/feedback",
 ])
@@ -106,7 +108,7 @@ export function registerSessionRoutes(
   async function sharedFields(session: Session): Promise<Partial<Session>> {
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
-      folderId: null, pinned: false, boardStage: null, backlogDraft: null }
+      folderId: null, boardStage: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
   async function sharedSessions(user: AuthUser): Promise<Session[]> {
@@ -202,6 +204,14 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
+    const target = await store.getSession(id)
+    if (target?.userId !== user.id) {
+      const pin = z.object({ pinned: z.boolean() }).strict().safeParse(request.body)
+      if (!target || !pin.success || !await store.pinSession(id, user.id, pin.data.pinned)) {
+        return reply.code(404).send({ error: "Session not found" })
+      }
+      return { ok: true, session: { ...target, sandboxEndpoint: null, ...await sharedFields(target), pinned: pin.data.pinned } }
+    }
     const input = z.union([
       z.object({ title: z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f]+$/) }).strict(),
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
@@ -415,7 +425,7 @@ export function registerSessionRoutes(
     const shared = session.userId !== user.id
     return {
       session: { ...session, sandboxEndpoint: null, botPersonalTools: policy?.isPrivateChat, goal: goalSummary(goal),
-        ...(shared && await sharedFields(session)) },
+        ...(shared && { ...await sharedFields(session), pinned: undefined }) },
       // Only the owner can decide an approval.
       events, approvals: shared ? [] : approvals, runs,
     }

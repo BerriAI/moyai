@@ -14,6 +14,8 @@ Anyone who can steer a channel session by replying in its thread can also open i
 
 Once they send a message, from Slack or the web, the session appears under **Recent** in their sidebar as **Started by** its owner for as long as they can open it.
 
+Send `!pin` or `!unpin` in the thread or the web chat to pin the session in your own sidebar (`/pin` and `/unpin` also work in the web chat, or in Slack when you tag Moyai). Pinning a teammate's session also adds it to your sidebar if you have not messaged it yet.
+
 Their web messages are posted in the Slack thread under their name and handled like a mention there. Settings, approvals, previews, Computer, and stopping or deleting the session stay with the owner. DM sessions and individual bot sessions are never shared this way.
 
 ## Install an individual bot

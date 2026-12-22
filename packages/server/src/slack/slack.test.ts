@@ -5477,3 +5477,45 @@ test("the session list includes a teammate's session once this person has messag
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   assert.deepEqual(await list(guest), [])
 })
+
+test("!pin pins the session for whoever sent it, from Slack or the web, and starts no turn", async t => {
+  const { id, guest, owner, send, reply, starts, posts, store, workspace, installation, controls } = await sharedWeb(t)
+  const pins = async (person: typeof guest) => ((await person("GET", null)).json().sessions as Session[]).map(session => Boolean(session.pinned))
+  assert.deepEqual(await pins(guest), [])
+  // A bare command works without a mention, and pinning joins a session this person never messaged.
+  assert.equal(await send(reply("1700.110", "!pin", "U3", "message")), "Pinned in your Moyai sidebar.")
+  assert.deepEqual(await pins(guest), [true])
+  assert.deepEqual(await pins(owner), [false])
+  assert.equal(await send(reply("1700.111", "/unpin")), "Unpinned. It’s still in your Moyai sidebar.")
+  assert.deepEqual(await pins(guest), [false])
+  assert.equal(await send(reply("1700.112", "/pin", "U2")), "Pinned in your Moyai sidebar.")
+  assert.deepEqual([await pins(owner), await pins(guest)], [[true], [false]])
+  const pinned = await guest("PATCH", "", { pinned: true })
+  assert.equal(pinned.statusCode, 200)
+  assert.equal(pinned.json().session.sharedBy, "a teammate")
+  assert.deepEqual(await pins(guest), [true])
+  assert.equal((await guest("POST", "/messages", { content: "!unpin" })).statusCode, 202)
+  assert.deepEqual([await pins(guest), await pins(owner)], [[false], [true]])
+  for (const body of [{ title: "Mine" }, { pinned: true, title: "Mine" }, { boardStage: "done" }]) {
+    assert.equal((await guest("PATCH", "", body)).statusCode, 404)
+  }
+  assert.notEqual((await store.getSession(id))!.title, "Mine")
+  assert.equal(starts.length, 1)
+  assert.equal(posts.length, 0)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.match((await send(reply("1700.113", "!pin")))!, /can’t steer/)
+  assert.equal((await guest("PATCH", "", { pinned: true })).statusCode, 404)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: true })
+  controls.member = false
+  assert.match((await send(reply("1700.114", "!pin")))!, /can’t steer/)
+})
+
+test("!pin works in a DM session and asks for a session when there is none", async t => {
+  const { send, store, starts } = await sharedThread(t)
+  assert.match((await send(slackEvent("!pin", "im", "U2")))!, /Send me a task first/)
+  await send(slackEvent("start here", "im", "U2"))
+  assert.equal(await send(slackEvent("!pin", "im", "U2")), "Pinned in your Moyai sidebar.")
+  assert.equal((await store.getSession(starts.at(-1)!.sessionId))!.pinned, true)
+  assert.equal((await store.getSession(starts[0].sessionId))!.pinned, undefined)
+  assert.equal(starts.length, 2)
+})

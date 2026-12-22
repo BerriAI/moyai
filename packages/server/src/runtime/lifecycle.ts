@@ -609,7 +609,7 @@ export class SessionOrchestrator {
           .map(goal => [goal.sessionId, goal.updatedAt])
         // Sessions this person joined wake the client too. Its request checks access before listing them.
         const joined = (await this.store.participatedSessions(state.userId, PARTICIPATED_LIMIT))
-          .map(({ id, title, status, updatedAt }) => [id, title, status, updatedAt])
+          .map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt])
         const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals, joined])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
