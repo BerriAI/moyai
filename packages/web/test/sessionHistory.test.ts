@@ -3,7 +3,7 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema } from "@moyai/shared"
-import { filterHistoryRows, goalSessions, historyRows, SessionHistory } from "../src/components/SessionHistory"
+import { filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -36,9 +36,8 @@ test("nests child sessions under their parent; orphans stay top-level", () => {
   assert.match(markup, /aria-label="Child sessions of Build the dashboard"/)
   assert.match(markup, /session-children[^>]*>.*Write the API layer/s)
   assert.doesNotMatch(markup, /lucide-(message-square|git-branch)|(?:Commit|Child)</)
-  assert.match(markup, /class="session-title">Build the dashboard<\/span><time dateTime="2026-11-22T12:00:00Z"/i)
-  assert.match(markup, /class="session-title">Write the API layer<\/span><time dateTime="2026-11-24T12:00:00Z"/i)
-  assert.match(markup, /data-status="running">Running/)
+  assert.match(markup, /class="session-title">Build the dashboard<\/span>.*?<time[^>]*dateTime="2026-11-22T12:00:00Z"/is)
+  assert.match(markup, /session-spinner.*class="session-title">Write the API layer<\/span>.*?<time[^>]*data-tone="working"[^>]*>Working/is)
   // Only the parent and the orphan appear as top-level rows (child is newer but must not lead).
   const topLevel = markup.split('class="session-children"')[0]
   assert.match(topLevel, /Build the dashboard/)
@@ -83,9 +82,9 @@ test("keeps Slack formatting out of the title and avoids repeating an automatic 
     rows, selected: session.id, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   assert.match(markup, /aria-current="page"/)
-  assert.match(markup, /lucide-slack.*<\/svg>Slack/)
-  assert.match(markup, /data-status="waiting_approval">Needs approval/)
-  assert.match(markup, /<time dateTime="2026-11-24T12:00:00Z"/i)
+  assert.match(markup, /aria-label="From Slack"/)
+  assert.match(markup, /data-tone="attention"[^>]*>Needs approval/)
+  assert.match(markup, /<time[^>]*dateTime="2026-11-24T12:00:00Z"/i)
   assert.doesNotMatch(markup, /class="session-preview"/)
 })
 
@@ -152,4 +151,38 @@ test("large child families collapse behind a toggle and page when expanded", () 
   assert.match(active, /aria-expanded="true"/)
   assert.match(active, /Show/)
   assert.ok((active.match(/class="sidebar-session"/g) ?? []).length < 200)
+})
+
+test("rows say whether work is in progress, needs you, or just finished", () => {
+  const now = Date.parse("2026-11-25T13:00:00Z")
+  const sent = new Date(original)
+  const state = (patch: Partial<typeof first>) => rowState({ ...first, ...patch }, sent, now)
+  assert.deepEqual(state({ status: "running" }), { tone: "working", label: "Working" })
+  assert.deepEqual(state({ status: "waiting_approval" }), { tone: "attention", label: "Needs approval" })
+  assert.deepEqual(state({ status: "failed" }), { tone: "failed", label: "Failed" })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 4 }), { tone: "finished", label: "Finished" })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 4, lastUserMessage: undefined }), { tone: "finished", label: "Finished" })
+  assert.deepEqual(state({ status: "archived" }), { tone: "quiet", label: "Archived" })
+  const goal = { objective: "Ship", criteria: [], state: "paused" as const, note: "", ticks: 1, maxTicks: null, expiresAt: null, updatedAt: original }
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 4, goal }), { tone: "quiet", label: "Goal paused" })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 4, lastActiveAt: "2026-11-24T12:00:00Z" }), { tone: "quiet", label: timeAgo(sent, now) })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 0 }), { tone: "quiet", label: timeAgo(sent, now) })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 1, linkedFromSessionId: "source", lastUserMessage: undefined }), { tone: "quiet", label: timeAgo(sent, now) })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 9, linkedFromSessionId: "source" }), { tone: "finished", label: "Finished" })
+  assert.equal(timeAgo(new Date(now - 3 * 60_000), now), "3 minutes ago")
+  assert.equal(timeAgo(new Date(now - 2 * 3600_000), now), "2 hours ago")
+})
+
+test("pull requests show as a count and history is one recent list", () => {
+  const withPrs = { ...first, pullRequests: [
+    { repository: "o/r", prNumber: 1, branch: "a", status: "open" },
+    { repository: "o/r", prNumber: 2, branch: "b", status: "merged" },
+  ] }
+  const older = { ...first, id: "older", createdAt: "2026-10-01T12:00:00Z", lastUserMessage: { at: "2026-10-01T12:00:00Z", text: "Old" } }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([withPrs, older], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(markup, /aria-label="2 pull requests"/)
+  assert.equal(markup.match(/<summary>/g)?.length, 1)
+  assert.match(markup, /<summary>Recent<small>2<\/small>/)
 })

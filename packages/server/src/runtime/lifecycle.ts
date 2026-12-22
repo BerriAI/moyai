@@ -52,7 +52,7 @@ import type { AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { currentTracestate, extractTraceContext, getMoyaiMetrics, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
@@ -127,8 +127,9 @@ interface TurnInput {
 }
 
 type QueuedFollowup = { run: Run; actor?: TurnActor; event?: SessionEvent }
+const terminalRunOutcomes = { completed: "success", failed: "failure", interrupted: "cancelled" } as const
 type RunFinalization = [
-  run: Run, status: "completed" | "interrupted" | "failed", text: string,
+  run: Run, status: keyof typeof terminalRunOutcomes, text: string,
   options?: {
     preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[]
     /** The turn ended on an intentionally blank (invisible-only) reply, so no stored segment is the answer. */
@@ -1152,8 +1153,8 @@ export class SessionOrchestrator {
     // Check under the same session row lock that commits the queued run.
     if (!this.durable) {
       if (recoveredFollowups && store instanceof PostgresStore) {
-        await store.recoverAbandonedRuns(session.id, async (tx, current, runIds) => {
-          const followup = await this.reportRecoveredTask(tx, current, runIds)
+        await store.recoverAbandonedRuns(session.id, async (tx, current, runs) => {
+          const followup = await this.reportRecoveredTask(tx, current, runs)
           if (followup) recoveredFollowups.push(followup)
         })
       }
@@ -1423,8 +1424,8 @@ export class SessionOrchestrator {
   async recoverAbandonedRuns() {
     if (this.durable || !(this.store instanceof PostgresStore)) return
     const followups: QueuedFollowup[] = []
-    await this.store.recoverAbandonedRuns(undefined, async (tx, session, runIds) => {
-      const parentFollowup = await this.reportRecoveredTask(tx, session, runIds)
+    await this.store.recoverAbandonedRuns(undefined, async (tx, session, runs) => {
+      const parentFollowup = await this.reportRecoveredTask(tx, session, runs)
       if (parentFollowup) followups.push(parentFollowup)
       const followup = await this.enqueueTaskFollowup(tx, session)
       if (followup) followups.push(followup)
@@ -1433,10 +1434,11 @@ export class SessionOrchestrator {
     for (const followup of await this.store.abandonedQueuedTaskFollowups()) this.dispatchTaskFollowup(followup)
   }
 
-  private async reportRecoveredTask(store: PostgresStore, task: Session, runIds: string[]) {
+  private async reportRecoveredTask(store: PostgresStore, task: Session, runs: Pick<Run, "id" | "harnessId">[]) {
+    for (const run of runs) this.recordRunOutcome(store, run, "failed")
     if (!task.taskKey) return
     const run = await store.findRunByOperationKey(task.id, task.taskKey)
-    if (!run || !runIds.includes(run.id)) return
+    if (!run || !runs.some(recovered => recovered.id === run.id)) return
     const reason = run.error ?? "Interrupted by server restart"
     if (task.automationId) {
       await store.recordAutomationOutcome(task.automationId, {
@@ -2228,12 +2230,22 @@ export class SessionOrchestrator {
     return result
   }
 
+  private recordRunOutcome(store: Store, run: Pick<Run, "harnessId">, status: RunFinalization[1]) {
+    const record = () => {
+      const harness = run.harnessId
+      const moyaiMetrics = getMoyaiMetrics()
+      moyaiMetrics.runOutcomes.add(1, { harness, outcome: terminalRunOutcomes[status] })
+      if (status === "failed") moyaiMetrics.runFailures.add(1, { harness })
+    }
+    if (store instanceof PostgresStore) store.afterCommit(record)
+    else record()
+  }
+
   private async finishRun(store: Store, ...[run, status, text, {
     preserveSessionStatus, usage, submitted, segments, blankFinal,
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
-    if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
@@ -2262,6 +2274,7 @@ export class SessionOrchestrator {
       if (report) this.bus.emit(`session:${report.sessionId}`, report)
     }
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
+    this.recordRunOutcome(store, run, status)
     return queued
   }
 
@@ -2291,6 +2304,7 @@ export class SessionOrchestrator {
       ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
       : undefined
     let handoff: { error: unknown } | undefined
+    const workerShuttingDown = () => recovery?.signal.reason?.message === "WORKER_SHUTDOWN"
     const withHandoff = (fn: (span: Span, traceparent: string) => Promise<void>) =>
       async (span: Span, traceparent: string) => {
         try {
@@ -2298,6 +2312,7 @@ export class SessionOrchestrator {
         } catch (error) {
           if (!recovery?.signal.aborted) throw error
           span.setAttribute("moyai.run.handoff", true)
+          if (workerShuttingDown()) span.setAttribute("moyai.run.attempt_outcome", "requeued")
           span.setStatus({ code: SpanStatusCode.OK })
           handoff = { error }
         }
@@ -2333,7 +2348,6 @@ export class SessionOrchestrator {
       }
       let response: Response | undefined
       let cancelPreparedMcp: (() => Promise<boolean>) | undefined
-      const workerShuttingDown = () => recovery?.signal.reason?.message === "WORKER_SHUTDOWN"
       const cancelOnAbort = () => {
         if (!workerShuttingDown()) void cancelPreparedMcp?.()
       }
@@ -2722,7 +2736,8 @@ export class SessionOrchestrator {
                     span.addEvent("first_token")
                     turnSpan.addEvent("first_token")
                   }
-                  const ttfr = resumedStream ? moyaiMetrics.resumedTimeToFirstOutputMs : moyaiMetrics.timeToFirstOutputMs
+                  const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
+                  const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
                   ttfr.record(Date.now() - startedAt, {
                     harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
                   })
@@ -3252,7 +3267,7 @@ export class SessionOrchestrator {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
           throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
         }
-        moyaiMetrics.checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
+        getMoyaiMetrics().checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
           harness: harness.id,
           profile: session.runtimeProfile,
         })

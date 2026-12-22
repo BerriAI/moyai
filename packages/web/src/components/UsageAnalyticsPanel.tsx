@@ -80,10 +80,37 @@ function formatPercent(value: number | null | undefined): string {
   return `${Math.round(value * 100)}%`
 }
 
+const VIEWER_TIME_ZONE = (() => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
+  } catch {
+    return "UTC"
+  }
+})()
+
+/** Formats a YYYY-MM-DD calendar key (already bucketed in the viewer's zone by the server). */
 function formatShortDate(isoDate: string): string {
   const parsed = new Date(`${isoDate.slice(0, 10)}T00:00:00Z`)
   if (Number.isNaN(parsed.getTime())) return isoDate
   return parsed.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
+}
+
+/** Formats an ISO timestamp as a calendar date in the viewer's local zone. */
+function formatLocalDate(timestamp: string): string {
+  const parsed = new Date(timestamp)
+  if (Number.isNaN(parsed.getTime())) return timestamp
+  return parsed.toLocaleDateString("en-US", { month: "short", day: "numeric" })
+}
+
+function timeZoneLabel(timeZone: string): string {
+  try {
+    const part = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "short" })
+      .formatToParts(new Date())
+      .find(p => p.type === "timeZoneName")
+    return part?.value || timeZone
+  } catch {
+    return timeZone
+  }
 }
 
 function formatDelta(current: number, previous: number | null): { text: string; tone: "up" | "down" | "flat" } | null {
@@ -389,6 +416,7 @@ export default function UsageAnalyticsPanel({
         feature: feature || undefined,
         teamId: teamId || undefined,
         harnessId: harnessId || undefined,
+        timeZone: VIEWER_TIME_ZONE,
         refresh: forceRefresh,
       }, controller.signal)
       if (seq !== requestSeqRef.current) return
@@ -580,7 +608,7 @@ export default function UsageAnalyticsPanel({
 
           {data && (
             <span className="an-range-label">
-              {formatShortDate(data.range.startDate)} - {formatShortDate(data.range.endDate)} (UTC)
+              {formatShortDate(data.range.startDate)} - {formatShortDate(data.range.endDate)} ({timeZoneLabel(data.range.timeZone ?? "UTC")})
             </span>
           )}
         </div>
@@ -931,7 +959,7 @@ export default function UsageAnalyticsPanel({
                             <td className="num strong">{formatUsd(session.spendUsd)}</td>
                             <td className="num">{formatUsd(session.costPerPrUsd)}</td>
                             <td className="num strong">{formatUsd(session.costPerMergedPrUsd)}</td>
-                            <td className="num">{formatShortDate(session.createdAt)}</td>
+                            <td className="num">{formatLocalDate(session.createdAt)}</td>
                           </tr>
                         ))}
                       </tbody>
