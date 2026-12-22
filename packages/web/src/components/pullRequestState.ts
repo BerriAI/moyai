@@ -68,13 +68,27 @@ export function filesByFolder(files: PullRequestFile[]) {
   return [...folders].map(([folder, items]) => ({ folder, files: items }))
 }
 
-/** A file counts as viewed only while its contents are the ones that were viewed. */
+function textHash(text: string) {
+  let hash = 0
+  for (let index = 0; index < text.length; index++) hash = Math.imul(hash, 31) + text.charCodeAt(index) | 0
+  return hash
+}
+
+/** A file counts as viewed only while its diff is the one that was viewed. A new base branch can change it too. */
 export type ViewedFiles = Record<string, string>
-export const viewMark = (file: PullRequestFile) => `${file.status}:${file.sha ?? ""}`
+export const viewMark = (file: PullRequestFile) => [file.status, file.from ?? "", file.sha ?? "", textHash(file.patch ?? "")].join(":")
 export const isViewed = (viewed: ViewedFiles, file: PullRequestFile) => viewed[file.path] === viewMark(file)
 
 export const mergeLabels: Record<PullRequestMergeMethod, string> = {
   squash: "Squash and merge", merge: "Create a merge commit", rebase: "Rebase and merge",
+}
+
+/** Why Close, Reopen and Merge are off, whatever state the pull request is in. */
+export const accessNotes: Record<PullRequestDetails["access"], string | undefined> = {
+  write: undefined,
+  read: "You need write access to change this pull request",
+  not_connected: "Connect your GitHub account in Integrations to change this pull request",
+  unavailable: "Your GitHub access couldn’t be checked. Refresh to try again",
 }
 
 /** What the footer says, and whether Merge is offered. GitHub's verdict decides; checks and reviews only explain it. */
@@ -93,11 +107,13 @@ export function mergeStatus(details: Pick<PullRequestDetails, "mergeState" | "me
         : running ? "Checks are still running" : "GitHub’s branch rules aren’t met, often a missing approval")
     }
   }
-  if (details.access === "not_connected") return { value: "Ready to merge", detail: "Connect your GitHub account in Integrations to merge here", tone: "muted", canMerge: false }
-  if (details.access === "unavailable") return { value: "Can’t merge yet", detail: "Your GitHub access couldn’t be checked. Refresh to try again", tone: "muted", canMerge: false }
-  if (details.access === "read" || !details.mergeMethods.length) return { value: "Ready to merge", detail: "You need write access to merge", tone: "muted", canMerge: false }
-  if (details.mergeState === "unstable") {
-    return { value: "Can merge", detail: failed ? `${failed} failed, but isn’t required` : "Some optional checks haven’t finished", tone: "warning", canMerge: true }
+  const canMerge = details.access === "write" && Boolean(details.mergeMethods?.length)
+  if (!details.mergeMethods && details.access === "write") {
+    return { value: "Can’t merge yet", detail: "The repository’s merge settings couldn’t be loaded. Refresh to try again", tone: "muted", canMerge }
   }
-  return { value: "Ready to merge", detail: "GitHub’s merge rules are met", tone: "success", canMerge: true }
+  if (!details.mergeMethods?.length && details.access === "write") return blocked("The repository’s rules allow no merge method")
+  if (details.mergeState === "unstable") {
+    return { value: "Can merge", detail: failed ? `${failed} failed, but isn’t required` : "Some optional checks haven’t finished", tone: "warning", canMerge }
+  }
+  return { value: "Ready to merge", detail: "GitHub’s merge rules are met", tone: "success", canMerge }
 }

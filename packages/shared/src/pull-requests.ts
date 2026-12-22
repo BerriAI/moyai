@@ -71,7 +71,8 @@ export interface PullRequestDetails {
   checks: PullRequestCheck[] | null
   reviews: PullRequestReview[] | null
   mergeState: PullRequestMergeState
-  mergeMethods: PullRequestMergeMethod[]
+  /** Null when the repository's merge settings could not be read. */
+  mergeMethods: PullRequestMergeMethod[] | null
   /** Whether the viewer's own linked GitHub account can change this pull request. */
   access: "write" | "read" | "not_connected" | "unavailable"
 }

@@ -31,12 +31,14 @@ function fakeGitHub(overrides: Record<string, () => Response> = {}) {
       switch (resource) {
         case "": return Response.json({ allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: true })
         case "pulls/7": return Response.json(pull)
+        case "rules/branches/main?per_page=100": return Response.json([])
         case "pulls/7/merge": return Response.json({ merged: true })
         case "pulls/7/files?per_page=100&page=1": return Response.json(Array.from({ length: 100 }, (_, i) => file(`src/${i}.ts`)))
         case "pulls/7/files?per_page=100&page=2": return Response.json([
           file("new.png", { previous_filename: "old.png", status: "renamed", patch: undefined }),
         ])
         case "pulls/7/reviews?per_page=100&page=1": return Response.json([{ user: { login: "reviewer" }, state: "APPROVED" }])
+        case `actions/runs?head_sha=${sha}&per_page=100&page=1`: return Response.json({ workflow_runs: [] })
         case `commits/${sha}/check-runs?per_page=100&page=1`: return Response.json({ check_runs: [run(1, "verify", "success")] })
         case `commits/${sha}/status?per_page=100&page=1`: return Response.json({ state: "pending", statuses: [] })
         default: throw new Error(`Unexpected GitHub request: ${path}`)
@@ -111,18 +113,46 @@ it("closes and reopens as the linked account", async () => {
   ])
 })
 
+it("offers only the merge methods the base branch's rules allow", async () => {
+  const methods = async (rules: unknown, settings = { allow_squash_merge: false, allow_merge_commit: true, allow_rebase_merge: true }) =>
+    (await pullRequestDetails(fakeGitHub({ "": () => Response.json(settings), "rules/branches/main": () => Response.json(rules) }).github,
+      "user-1", { repository: "example/project", number: 7 })).mergeMethods
+  assert.deepEqual(await methods([]), ["merge", "rebase"])
+  assert.deepEqual(await methods([{ type: "required_linear_history" }]), ["rebase"])
+  assert.deepEqual(await methods([{ type: "pull_request", parameters: { allowed_merge_methods: ["merge"] } }]), ["merge"])
+  assert.deepEqual(await methods([{ type: "deletion" }, { type: "pull_request", parameters: {} }]), ["merge", "rebase"])
+  assert.equal(await methods([], {} as never), null)
+})
+
 it("still shows the pull request when merge settings cannot be read", async () => {
   const { github } = fakeGitHub({ "": () => Response.json({}, { status: 503 }) })
   github.linkedUserPermissions = async () => { throw new GitHubAccessError("down") }
   const details = await pullRequestDetails(github, "user-1", { repository: "example/project", number: 7 })
   assert.equal(details.access, "unavailable")
-  assert.deepEqual(details.mergeMethods, [])
+  assert.equal(details.mergeMethods, null)
 })
 
 it("keeps only the newest run of a check, including a queued rerun", () => {
-  const states = (...runs: ReturnType<typeof run>[]) => latestChecks(runs, []).map(check => check.state)
-  assert.deepEqual(states(run(2, "verify", "success"), run(1, "verify", "cancelled")), ["passed"])
-  assert.deepEqual(states(run(1, "verify", "success"), run(3, "verify", null, "queued")), ["pending"])
+  const actions = (suite: number, ...args: Parameters<typeof run>) => ({ ...run(...args), app: { id: 15368 }, check_suite: { id: suite } })
+  const workflow = (check_suite_id: number, workflow_id: number, event = "pull_request") => ({ check_suite_id, workflow_id, event })
+  const states = (runs: Parameters<typeof latestChecks>[0], workflows: Parameters<typeof latestChecks>[2] = null) =>
+    latestChecks(runs, [], workflows).map(check => check.state)
+  const rerun = [actions(20, 2, "verify", "success"), actions(10, 1, "verify", "cancelled")]
+  assert.deepEqual(states(rerun, [workflow(10, 5), workflow(20, 5)]), ["passed"])
+  assert.deepEqual(states([actions(10, 1, "verify", "success"), actions(20, 3, "verify", null, "queued")], [workflow(10, 5), workflow(20, 5)]), ["pending"])
+  // Same job name in another workflow, another event, or a workflow GitHub did not list.
+  for (const workflows of [[workflow(10, 5), workflow(20, 6)], [workflow(10, 5, "push"), workflow(20, 5)], null]) {
+    assert.deepEqual(states(rerun, workflows).sort(), ["failed", "passed"])
+  }
+  const app = (id: number, ...args: Parameters<typeof run>) => ({ ...run(...args), app: { id } })
+  assert.deepEqual(states([app(1, 1, "lint", "failure"), app(2, 2, "lint", "success")]), ["failed", "passed"])
+  assert.deepEqual(states([app(1, 1, "lint", "failure"), app(1, 2, "lint", "success")]), ["passed"])
+})
+
+it("treats a list too long to read as unknown", async () => {
+  const full = () => Response.json(Array.from({ length: 100 }, () => ({ user: { login: "reviewer" }, state: "APPROVED" })))
+  const details = await pullRequestDetails(fakeGitHub({ "pulls/7/reviews": full }).github, "user-1", { repository: "example/project", number: 7 })
+  assert.equal(details.reviews, null)
 })
 
 it("finds a failed check beyond GitHub's first page", async () => {

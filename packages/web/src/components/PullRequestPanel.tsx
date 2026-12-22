@@ -65,16 +65,26 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
   const pollMs = details?.state !== "open" ? 0 : details.mergeState === "checking" ? VERDICT_POLL_MS
     : details.checks?.some(check => check.state === "pending") ? CHECK_POLL_MS : 0
   React.useEffect(() => {
-    if (!pollMs) return
+    // A poll would cancel a load still in flight, so a slow one could never finish.
+    if (!pollMs || loading) return
     const timer = window.setInterval(() => { if (!document.hidden) setRefresh(value => value + 1) }, pollMs)
     return () => window.clearInterval(timer)
-  }, [pollMs])
+  }, [pollMs, loading])
 
   const openFile = (file?: string) => {
     setPath(file)
     setTab("files")
   }
-  return <aside className="workspace-panel pull-request-panel" aria-label="Pull request">
+  // The whole panel takes the shortcuts, since expanding it or switching tabs leaves focus in the toolbar.
+  const shortcuts = React.useRef<(key: string) => boolean>(null)
+  const onKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    const target = event.target as HTMLElement
+    // Menus and dialogs render elsewhere in the page but still bubble through React.
+    if (event.metaKey || event.ctrlKey || event.altKey || !event.currentTarget.contains(target)
+      || target.closest("input:not([type=checkbox]), dialog")) return
+    if (shortcuts.current?.(event.key.toLowerCase())) event.preventDefault()
+  }
+  return <aside className="workspace-panel pull-request-panel" aria-label="Pull request" onKeyDown={onKeyDown}>
     <div className="workspace-toolbar">
       {pullRequests.length > 1
         ? <SearchSelect compact label="Pull request" value={key}
@@ -103,7 +113,7 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
     </p>}
     {!details ? !error && <p className="workspace-note" role="status"><LoaderCircle size={14} className="spinning" aria-hidden /> Loading pull request…</p>
       : tab === "overview" ? <Overview details={details} onOpenFile={openFile} />
-        : <Files key={key} details={details} path={path} onSelect={setPath} />}
+        : <Files key={key} details={details} path={path} onSelect={setPath} shortcuts={shortcuts} />}
     {details && <PullRequestActions key={`actions-${key}`} sessionId={sessionId} pullRequest={current} details={details}
       onChanged={() => setRefresh(value => value + 1)} />}
   </aside>
@@ -150,7 +160,7 @@ function Overview({ details, onOpenFile }: { details: PullRequestDetails; onOpen
     </dl>
     {failed.length > 0 && <section aria-label="Failed checks">
       <h3>Failed checks</h3>
-      <ul className="pull-request-files">{failed.map(check => <li key={check.name}>
+      <ul className="pull-request-files">{failed.map((check, index) => <li key={`${index}:${check.name}`}>
         {check.url ? <a href={check.url} target="_blank" rel="noreferrer"><X size={14} className="diff-removed" aria-hidden /><span>{check.name}</span><ExternalLink size={14} aria-hidden /></a>
           : <span className="pull-request-check"><X size={14} className="diff-removed" aria-hidden />{check.name}</span>}
       </li>)}</ul>
@@ -204,28 +214,37 @@ function useViewedFiles(details: PullRequestDetails) {
   return { viewed, toggle }
 }
 
-function Files({ details, path, onSelect }: { details: PullRequestDetails; path?: string; onSelect: (path: string) => void }) {
+function Files({ details, path, onSelect, shortcuts }: {
+  details: PullRequestDetails; path?: string; onSelect: (path: string) => void; shortcuts: React.RefObject<((key: string) => boolean) | null>
+}) {
   const { viewed, toggle } = useViewedFiles(details)
   const [filter, setFilter] = React.useState("")
+  const review = React.useRef<HTMLDivElement>(null)
   const body = React.useRef<HTMLDivElement>(null)
   const { files } = details
   const index = Math.max(0, files.findIndex(file => file.path === path))
   const file = files[index]
   const diff = React.useMemo(() => file?.patch === undefined ? undefined : parseUnifiedDiff(file.patch), [file?.patch])
+  // Opening a file from Overview removes the focused row, which would leave the panel without focus.
+  React.useEffect(() => { review.current?.focus({ preventScroll: true }) }, [])
   React.useEffect(() => { body.current?.scrollTo({ top: 0 }) }, [file?.path])
-  if (!file) return <p className="workspace-note">{details.changedFiles ? "GitHub returned no files for this pull request." : "This pull request changes no files."}</p>
   const step = (delta: number) => {
     const next = files[index + delta]
     if (next) onSelect(next.path)
   }
-  const onKeyDown = (event: React.KeyboardEvent) => {
-    if (event.metaKey || event.ctrlKey || event.altKey || (event.target as HTMLElement).closest("input, [role=dialog]")) return
-    const action = { j: () => step(1), k: () => step(-1), v: () => toggle(file) }[event.key.toLowerCase()]
-    if (action) { event.preventDefault(); action() }
-  }
+  React.useEffect(() => {
+    shortcuts.current = key => {
+      if (!file || !["j", "k", "v"].includes(key)) return false
+      if (key === "v") toggle(file)
+      else step(key === "j" ? 1 : -1)
+      return true
+    }
+    return () => { shortcuts.current = null }
+  })
+  if (!file) return <p className="workspace-note">{details.changedFiles ? "GitHub returned no files for this pull request." : "This pull request changes no files."}</p>
   const query = filter.trim().toLowerCase()
   const shown = filesByFolder(query ? files.filter(item => item.path.toLowerCase().includes(query)) : files)
-  return <div className="pull-request-review" tabIndex={-1} onKeyDown={onKeyDown}>
+  return <div ref={review} className="pull-request-review" tabIndex={-1}>
     <nav className="pull-request-tree" aria-label="Changed files">
       <input type="search" value={filter} onChange={event => setFilter(event.target.value)} placeholder="Filter files" aria-label="Filter files" />
       <p>{files.filter(item => isViewed(viewed, item)).length} of {files.length} viewed</p>
