@@ -504,6 +504,53 @@ describe("built web delivery", () => {
       ["approval_request", { "moyai.approval_id": "approval-sse" }],
     ])
   })
+
+  it("records only the first live visible reply across Web SSE subscribers", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const run = await server.store.createRun({
+      id: "web-live-ttfr", sessionId: session.id, operationKey: "web-live-ttfr", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      startedAt: new Date().toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    await server.store.appendEvent(session.id, run.id, "assistant_delta", { text: "\u200b" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const url = `${address}/api/sessions/${session.id}/events`
+    const streams = await Promise.all([fetch(url), fetch(url)].map(async response => {
+      const stream = await response
+      assert.equal(stream.status, 200)
+      return stream
+    }))
+    const readers = streams.map(response => response.body!.getReader())
+    try {
+      await server.orchestrator["emitEvent"](session.id, run.id, "status", { code: "long_wait", message: "I’m reading files." })
+      await server.orchestrator["emitEvent"](session.id, run.id, "assistant_message", { text: "Done." })
+      for (const reader of readers) {
+        let sse = ""
+        while (!sse.includes("Done.")) {
+          const { value, done } = await reader.read()
+          assert.equal(done, false)
+          sse += Buffer.from(value!).toString()
+        }
+        assert.match(sse, /long_wait.+reading files/)
+      }
+      const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+      assert.equal(spans.length, 1)
+      assert.equal(spans[0].attributes["moyai.reply.surface"], "web")
+      assert.equal(spans[0].attributes["moyai.reply.kind"], "progress")
+      assert.equal(spans[0].attributes["moyai.run_id"], run.id)
+    } finally {
+      await Promise.all(readers.map(reader => reader.cancel()))
+    }
+  })
 })
 
 it("allows Git status during a turn but rejects a checkpointing workspace", async t => {
