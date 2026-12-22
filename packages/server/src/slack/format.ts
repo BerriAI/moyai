@@ -12,13 +12,24 @@ const blockLimit = 50
 
 const parser = unified().use(remarkParse).use(remarkGfm)
 
-export function formatSlackBody(text: string) {
+function toMrkdwn(text: string) {
   try {
-    return slackifyMarkdown(text).trimEnd() || text
+    return slackifyMarkdown(text).trimEnd()
   } catch {
     // An unparseable link must not prevent delivery of the reply.
     return text
   }
+}
+
+export function formatSlackBody(text: string) {
+  return toMrkdwn(text) || text
+}
+
+// Slack's own <target|label> syntax would split a table cell at its pipe.
+function unpipeSlackLinks(table: string) {
+  return table
+    .replace(/<((?:https?:\/\/|mailto:)[^<>|\s]+)\|([^<>|\n]+)>/g, "[$2]($1)")
+    .replace(/<([@#!][^<>|\s]+)\|[^<>|\n]*>/g, "<$1>")
 }
 
 export function withSessionLink(body: string, link?: string) {
@@ -50,10 +61,10 @@ export function slackTableBlocks(text: string, link?: string, sanitize = (value:
   for (const node of children) {
     if (node.type === "definition") continue
     if (node.type === "table") {
-      parts.push({ table: true, text: sanitize(withDefinitions(source(node))) })
+      parts.push({ table: true, text: sanitize(withDefinitions(unpipeSlackLinks(source(node)))) })
       continue
     }
-    const prose = sanitize(formatSlackBody(withDefinitions(source(node))))
+    const prose = sanitize(toMrkdwn(withDefinitions(source(node))))
     if (!hasVisibleText(prose)) continue
     const last = parts.at(-1)
     if (last && !last.table && last.text.length + prose.length + 2 <= sectionLimit) last.text += `\n\n${prose}`

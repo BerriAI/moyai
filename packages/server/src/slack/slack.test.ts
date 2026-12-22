@@ -282,6 +282,12 @@ test("Slack sends a table reply as text when blocks cannot hold it or Slack refu
   assert.equal(slackTableBlocks(`\`\`\`\n${table}\n\`\`\``), undefined)
 })
 
+test("Slack table cells keep Slack links and mentions in one column, and hidden comments stay hidden", () => {
+  assert.deepEqual(slackTableBlocks(
+    "<!-- note -->\n\n| PR | Owner |\n| --- | --- |\n| <https://example.com/1|Fix> | <@U1|sam> in <#C1|eng> |",
+  ), [{ type: "markdown", text: "| PR | Owner |\n| --- | --- |\n| [Fix](https://example.com/1) | <@U1> in <#C1> |" }])
+})
+
 test("Slack table blocks apply the caller's sanitizer to prose and cells", () => {
   const blocks = slackTableBlocks("<!here> Done\n\n| Alert |\n| --- |\n| <!here> |", undefined, text => text.replaceAll("<!here>", "&lt;!here&gt;"))
   assert.ok(blocks)
