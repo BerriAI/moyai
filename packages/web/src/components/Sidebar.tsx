@@ -36,7 +36,6 @@ interface SidebarProps {
   onCloseMobile: () => void
   activeTab: NavTab
   onSelectTab: (tab: NavTab) => void
-  onOpenBots: () => void
   folders: SessionFolder[]
   onOrganized(): Promise<void>
   sessions: Session[]
@@ -183,7 +182,7 @@ export function SidebarPane({ title, className, style, onCollapse, header, child
 }
 
 export function Sidebar({
-  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenBots,
+  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
   boardScope, onSelectBoardScope, onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
@@ -245,7 +244,6 @@ export function Sidebar({
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
                 if (id === "sessions") return open(null)
-                if (id === "bots") { setSearch(""); return onOpenBots() }
                 onSelectTab(id)
               }}>
               <Icon size={18} />
