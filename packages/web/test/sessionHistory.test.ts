@@ -167,6 +167,8 @@ test("rows say whether work is in progress, needs you, or just finished", () => 
   assert.deepEqual(state({ status: "idle", latestEventSeq: 4, goal }), { tone: "quiet", label: "Goal paused" })
   assert.deepEqual(state({ status: "idle", latestEventSeq: 4, lastActiveAt: "2026-11-24T12:00:00Z" }), { tone: "quiet", label: timeAgo(sent, now) })
   assert.deepEqual(state({ status: "idle", latestEventSeq: 0 }), { tone: "quiet", label: timeAgo(sent, now) })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 1, linkedFromSessionId: "source", lastUserMessage: undefined }), { tone: "quiet", label: timeAgo(sent, now) })
+  assert.deepEqual(state({ status: "idle", latestEventSeq: 9, linkedFromSessionId: "source" }), { tone: "finished", label: "Finished" })
   assert.equal(timeAgo(new Date(now - 3 * 60_000), now), "3 minutes ago")
   assert.equal(timeAgo(new Date(now - 2 * 3600_000), now), "2 hours ago")
 })

@@ -54,8 +54,10 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
   if (goal === "active" || goal === "verifying") return { tone: "working", label: goalStateLabel[goal] }
   if (goal === "paused") return { tone: "quiet", label: "Goal paused" }
   const lastActive = Date.parse(session.lastActiveAt)
-  // A session with no recorded events never ran, so it has nothing to have finished.
-  if (session.status === "idle" && session.latestEventSeq > 0 && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
+  // No recorded events means it never ran. A harness-switch fork records a status event on creation,
+  // so it only counts once someone has prompted it.
+  const ran = session.latestEventSeq > 0 && !(session.linkedFromSessionId && !session.lastUserMessage)
+  if (session.status === "idle" && ran && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
   return { tone: "quiet", label: timeAgo(sent, now) }
 }
 
