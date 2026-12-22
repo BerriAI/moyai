@@ -3557,7 +3557,6 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.ok(turn.prompt.includes("Check the docs"))
   // The owner's own turn in the bot's thread gets their Slack tools, like their other Slack threads.
   assert.ok(turn.slackToken)
-  assert.equal(turn.hindsight, undefined)
   const thread = (await store.getSession(turn.sessionId))!
   const original = (await store.getRun(turn.runId))!
   await sessions.wakes.schedule(thread, original, "Check again in this thread.", { delaySeconds: 60 })
@@ -3579,7 +3578,6 @@ test("managed bot installation and signed mentions keep public threads separate 
   for (const request of turns) {
     assert.equal(request.sessionLookup, undefined)
     assert.equal(request.computerKey, undefined)
-    assert.equal(request.hindsight, undefined)
   }
   // A worker has no Slack conversation of its own and gets no Slack tools.
   assert.equal(turns[1].slackToken, undefined)
@@ -3657,7 +3655,6 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.equal(scheduled.sessionId, thread.id)
   assert.ok(scheduled.prompt.includes("Check again in this thread."))
   assert.ok(scheduled.prompt.includes("shared thread"))
-  assert.equal(scheduled.hindsight, undefined)
   assert.equal(scheduled.slackToken, undefined)
   for (let i = 0; i < 100 && !(await store.getRun(scheduled.runId))?.finishedAt; i++) await delay(5)
   await workspace.recover()
@@ -3905,7 +3902,6 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   assert.ok(turns[0].prompt.includes("direct message"))
   assert.ok(turns[0].prompt.includes(bot.systemPrompt))
   assert.equal(turns[0].slackToken, undefined)
-  assert.equal(turns[0].hindsight, undefined)
   const revoked = await managed.saveAccess(owner, bot.id, { ...shared, audience: "owner" })
   await complete()
   await workspace.recover()

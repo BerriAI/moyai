@@ -32,7 +32,7 @@ const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_r
 const ORCHESTRATION_INSTRUCTIONS = [
   "You have access to Moyai platform-level tools filtered by this session's allowed features.",
   "Use list_automations, create_automation, update_automation, run_automation, and delete_automation (when available) to manage standalone scheduled or event-driven automations. Prefer create_automation over schedule_task for recurring or standalone automations, confirm the IANA timezone if unclear, and offer or run run_automation after creating to verify it works.",
-  "You can manage child sessions. Bot children inherit their bot’s instructions and report their first result back automatically.",
+  "You can manage child sessions. A turn you start in a child reports its result back to this session automatically when it finishes, so you can end your turn and resume then. Bot children inherit their bot’s instructions and report their first result.",
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested short-lived follow-up in this session. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
@@ -418,7 +418,7 @@ export function registerOrchestration(
         prompt: wakePrompt,
       },
     }, async ({ prompt, ...watch }) => scheduled(async () => {
-      const { provider } = orchestrator.git.registry.route(watch.repository)
+      const { provider } = await orchestrator.git.registry.route(watch.repository)
       if (!await provider.webhookSecret()) {
         throw new SessionWakeError("orchestration.webhook_unconfigured", `Configure the ${provider.label} webhook before adding watches.`)
       }
@@ -579,6 +579,7 @@ export function registerOrchestration(
               userId: caller.userId,
               teamId: caller.teamId,
               interactive: !restricted, background,
+              reportToParent: { parentRunId: run.id },
               ...childGrant(!!created.botId),
             }))
           if (started) {
@@ -739,6 +740,8 @@ export function registerOrchestration(
           userId: caller.userId,
           teamId: caller.teamId,
           interactive, background,
+          // A turn started in a plain direct child reports its result back here.
+          ...(target.parentSessionId === caller.id && !target.botId && !target.taskKey && { reportToParent: { parentRunId: run.id } }),
           // Only sessions in the caller's own subtree inherit its grant.
           ...(collectDescendantIds(caller.id, owned).has(target.id) ? childGrant(!!target.botId) : {}),
           // A worker the owner's thread prepared starts with the same grant as one started immediately.

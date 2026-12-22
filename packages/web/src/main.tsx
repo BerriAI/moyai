@@ -2,7 +2,7 @@ import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
 import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
-import type { Approval, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
+import type { Approval, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
 import "./desktop.css"
@@ -17,14 +17,17 @@ import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { ArtifactLibrary } from "./components/Artifacts"
+import { KnowledgePanel } from "./components/KnowledgeSettings"
+import { Customizations } from "./components/Customizations"
 import { SkillsPanel } from "./components/Skills"
+import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
   BotsPanel,
-  IntegrationsPanel,
+  ConnectorsPanel,
   OutcomeDetailPanel,
 } from "./components/Panels"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
@@ -33,13 +36,14 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
+import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
+import type { ConnectionProvider } from "./appRoute"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
-import { createCatalogRefresher } from "./catalogRefresh"
+import { harnessCatalogAllowsYolo, useScopedCatalog } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
@@ -60,6 +64,7 @@ function App({ account, onAccountChange }: {
     route,
     githubReturn,
     setGitHubReturn,
+    gitLabReturn,
     slackError,
     clearSlackError,
     navigate: navigateRoute,
@@ -70,14 +75,14 @@ function App({ account, onAccountChange }: {
   const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
   const lastBoardScope = React.useRef(boardScope)
   const lastBoardLayout = React.useRef(route.tab === "board" ? route.layout : "board")
-  const lastSettingsSection = React.useRef<SettingsSection>(route.tab === "settings" ? route.section : "profile")
-  const lastSkillQuery = React.useRef(route.tab === "skills" ? route.q : "")
+  const lastSettingsRoute = React.useRef<SettingsRoute>({ tab: "settings", section: "profile" })
+  const lastSkillQuery = React.useRef(route.tab === "customizations" && route.section === "skills" ? route.q : "")
   if (route.tab === "board") {
     lastBoardScope.current = route.scope
     lastBoardLayout.current = route.layout
   }
-  if (route.tab === "settings") lastSettingsSection.current = route.section
-  if (route.tab === "skills" && !route.skillName) lastSkillQuery.current = route.q
+  if (route.tab === "settings") lastSettingsRoute.current = { tab: "settings", section: route.section, peopleTab: route.peopleTab }
+  if (route.tab === "customizations" && route.section === "skills" && !route.skillName) lastSkillQuery.current = route.q
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
   const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
@@ -179,33 +184,30 @@ function App({ account, onAccountChange }: {
     decidedApprovals.current.add(id)
     setApprovals(current => current.filter(a => a.id !== id))
   }, [])
-  const [harnesses, setHarnesses] = React.useState<HarnessEntry[]>([])
+  const [models, setModels] = React.useState<ModelItem[]>([])
+  const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
+  const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
+  const accountId = account?.id
+  const onHarnessCatalogLoaded = React.useCallback((result: Awaited<ReturnType<typeof api.harnesses>>) => {
+    setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
+  }, [])
+  const { catalog: harnessCatalog, failed: harnessCatalogFailed, refresh: refreshHarnessCatalog, markFailed: markHarnessCatalogFailed } =
+    useScopedCatalog(api.harnesses, onHarnessCatalogLoaded, accountId)
+  const harnesses = harnessCatalog?.harnesses ?? []
+  const defaults = harnessCatalog?.defaults
   // Undefined until /api/harnesses reports the capability; stays undefined when
   // the catalog fails or an older server omits the field, so the composer
   // submits and lets the server decide instead of silently refusing.
-  const [queuesFollowUps, setQueuesFollowUps] = React.useState<boolean | undefined>(undefined)
-  const [yoloAllowed, setYoloAllowed] = React.useState(true)
-  const [models, setModels] = React.useState<ModelItem[]>([])
-  const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
-
-  const [defaults, setDefaults] = React.useState<SessionDefaults>()
-  const [harnessCatalogFailed, setHarnessCatalogFailed] = React.useState(false)
-  const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
-  const refreshHarnessCatalog = React.useMemo(() => createCatalogRefresher(api.harnesses, result => {
-    setHarnesses(result.harnesses)
-    setQueuesFollowUps(typeof result.queuesFollowUps === "boolean" ? result.queuesFollowUps : undefined)
-    setYoloAllowed(result.yoloAllowed !== false)
-    setDefaults(result.defaults)
-    setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
-  }), [])
+  const queuesFollowUps = typeof harnessCatalog?.queuesFollowUps === "boolean" ? harnessCatalog.queuesFollowUps : undefined
+  const yoloAllowed = harnessCatalogAllowsYolo(harnessCatalog)
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
-  const accountId = account?.id
   const [profileState, setProfileState] = React.useState<{ owner?: string; profiles: SessionProfiles }>()
   const [appliedProfile, setAppliedProfile] = React.useState<AppliedProfile>()
   const profileApplyRequests = React.useRef(new Map<string, symbol>())
-  const [profileError, setProfileError] = React.useState("")
+  const [profileFailure, setProfileFailure] = React.useState<{ owner: string; message: string }>()
   const profileRequest = React.useRef(0)
   const profiles = profileState?.owner === accountId ? profileState?.profiles : undefined
+  const profileError = profileFailure?.owner === accountId ? profileFailure?.message ?? "" : ""
   const personalDefaults = defaults && resolveSessionPreference(account?.sessionPreference, defaults,
     id => harnesses.some(harness => harness.id === id), models, profiles)
   const composerDefaults = personalDefaults ?? defaults
@@ -215,12 +217,12 @@ function App({ account, onAccountChange }: {
   const refreshProfiles = React.useCallback(async () => {
     if (!accountId) return
     const request = ++profileRequest.current
-    setProfileError("")
+    setProfileFailure(undefined)
     try {
       const { profiles } = await api.profiles()
       if (request === profileRequest.current) setProfileState({ owner: accountId, profiles })
     } catch (err) {
-      if (request === profileRequest.current) setProfileError(errorMessage(err))
+      if (request === profileRequest.current) setProfileFailure({ owner: accountId, message: errorMessage(err) })
     }
   }, [accountId])
   React.useEffect(() => {
@@ -234,7 +236,7 @@ function App({ account, onAccountChange }: {
   const onProfilesChange = (profiles: SessionProfiles) => {
     ++profileRequest.current
     setProfileState({ owner: accountId, profiles })
-    setProfileError("")
+    setProfileFailure(undefined)
   }
   const transcriptCache = React.useMemo(() => new SessionTranscriptCache(), [accountId])
   const [sessionError, setSessionError] = React.useState("")
@@ -245,6 +247,7 @@ function App({ account, onAccountChange }: {
   const [recentSessionsError, setRecentSessionsError] = React.useState("")
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
+  const [modelLoadFailed, setModelLoadFailed] = React.useState(false)
   const [modelsLoading, setModelsLoading] = React.useState(true)
   const awaitingPersonalProfile = account?.sessionPreference?.kind === "profile" && !profiles && !profileError
   const personalDefaultStatus = draftPreferenceCatalogStatus(account?.sessionPreference, undefined, defaults, harnessCatalogFailed, awaitingPersonalProfile)
@@ -316,8 +319,8 @@ function App({ account, onAccountChange }: {
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     if (routeRef.current.tab === tab) return
-    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", agent: null })
-    else if (tab === "settings") navigate({ tab, section: lastSettingsSection.current })
+    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", harnessId: null })
+    else if (tab === "settings") navigate(lastSettingsRoute.current)
     else navigate(defaultRoute(tab))
   }
 
@@ -325,8 +328,12 @@ function App({ account, onAccountChange }: {
     navigateSession(id)
   }
 
-  function openSettings(section: SettingsSection) {
-    navigate({ tab: "settings", section })
+  function openSettings(section: SettingsSection, peopleTab?: SettingsRoute["peopleTab"]) {
+    navigate({ tab: "settings", section, peopleTab })
+  }
+  function openConnection(provider?: ConnectionProvider, workspace?: true) {
+    setMobileOpen(false)
+    navigate({ tab: "settings", section: "connections", provider, workspace })
   }
   const replaceSettingsSection = React.useCallback((section: SettingsSection) => {
     if (routeRef.current.tab === "settings") navigate({ tab: "settings", section }, { replace: true })
@@ -335,8 +342,8 @@ function App({ account, onAccountChange }: {
     const current = routeRef.current
     if (current.tab === "board") navigate({ ...current, scope })
   }
-  const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
-  const openGitHubSettings = () => openSettings("git")
+  const openSlackSettings = isAdmin ? () => openConnection("slack", true) : undefined
+  const openGitHubSettings = () => openConnection("github", isAdmin ? true : undefined)
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
@@ -367,14 +374,14 @@ function App({ account, onAccountChange }: {
   React.useEffect(() => {
     let cancelled = false
     setModelError("")
+    setModelLoadFailed(false)
     setModelsLoading(true)
-    setHarnessCatalogFailed(false)
     const failed = (error: unknown) => {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
     }
     const catalog = Promise.all([
       refreshHarnessCatalog(() => !cancelled).catch(error => {
-        if (!cancelled) setHarnessCatalogFailed(true)
+        if (!cancelled) markHarnessCatalogFailed()
         failed(error)
       }),
       api.models().then((r) => {
@@ -392,6 +399,7 @@ function App({ account, onAccountChange }: {
       refreshSessions(() => !cancelled),
       (error) => {
         if (cancelled) return
+        setModelLoadFailed(true)
         setModelsLoading(false)
         setModels([])
         failed(error)
@@ -442,7 +450,7 @@ function App({ account, onAccountChange }: {
       clearRetry()
       unsubscribeSessions?.()
     }
-  }, [refreshSessions, refreshHarnessCatalog, accountId, gatewayRevision])
+  }, [refreshSessions, refreshHarnessCatalog, markHarnessCatalogFailed, accountId, gatewayRevision])
 
   React.useEffect(() => {
     appliedSessionRevision.current = ++sessionRefreshRef.current
@@ -669,7 +677,7 @@ function App({ account, onAccountChange }: {
     return match.id
   }
 
-  // Executes a !model / !agent / !help composer command instead of starting a turn.
+  // Executes a !model / !harness / !help composer command instead of starting a turn.
   const runComposerCommand = async (command: ComposerCommand) => {
     setFeedbackNotice("")
     if (command.action === "help") {
@@ -748,7 +756,7 @@ function App({ account, onAccountChange }: {
     )
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => {
-    // !flag files a report about this session instead of starting a turn.
+    // !flag sends feedback instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
       setFeedbackNotice("")
@@ -758,10 +766,10 @@ function App({ account, onAccountChange }: {
         throw new Error(`Keep feedback to ${FEEDBACK_EXPECTATIONS_MAX} characters or fewer.`)
       }
       await api.sendSessionFeedback(activeSessionId, expectations)
-      setFeedbackNotice("Thanks — this session is flagged for admin review.")
+      setFeedbackNotice("Thanks for your feedback.")
       return
     }
-    // !model, !agent and !help act on this session instead of starting a turn.
+    // !model, !harness and !help act on this session instead of starting a turn.
     const shared = Boolean(activeSession?.id === activeSessionId && activeSession?.sharedBy)
     const parsed = composerCommand(prompt, mentions, harnesses)
     const command = shared && parsed?.action !== "pin" ? undefined : parsed
@@ -844,6 +852,7 @@ function App({ account, onAccountChange }: {
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
+        onOpenSlackConnection={workspace => openConnection("slack", workspace && isAdmin ? true : undefined)}
         folders={folders}
         onOrganized={() => refreshSessions().catch(() => {})}
         sessions={sessions}
@@ -873,7 +882,7 @@ function App({ account, onAccountChange }: {
             await api.editSession(sessionId, { folderId })
             await refreshSessions()
           } catch (error) {
-            setSessionError(error instanceof Error ? error.message : "Could not move this task.")
+            setSessionError(error instanceof Error ? error.message : "Could not move this session.")
           }
         }}
         externalAction={boardAction}
@@ -898,7 +907,7 @@ function App({ account, onAccountChange }: {
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
-            {modelError && <div className="action-toast" role="alert">{modelError}{account?.personalGateway && <button onClick={() => openSettings("profile")}>Virtual key</button>}<button onClick={() => location.reload()}>Retry</button></div>}
+            {modelError && <div className="action-toast" role="alert">{modelError}{account?.personalGateway && <button onClick={() => openSettings("personal-credentials")}>Virtual key</button>}<button onClick={() => location.reload()}>Retry</button></div>}
             {feedbackNotice && <div className="action-toast" role="status">
               <span style={{ whiteSpace: "pre-line" }}>{feedbackNotice}</span>
               <button onClick={() => setFeedbackNotice("")}>Dismiss</button>
@@ -956,6 +965,8 @@ function App({ account, onAccountChange }: {
             onSkillInserted={() => setPendingSkillState(null)}
             mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.sharedBy && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
+            isAdmin={account?.role === "admin"}
+            onOpenGatewaySettings={() => openSettings("gateway")}
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
@@ -1030,12 +1041,12 @@ function App({ account, onAccountChange }: {
             sidebarCollapsed={boardCollapsed}
             onSelectScope={selectBoardScope}
             search={route.q}
-            harnessFilter={route.agent}
+            harnessFilter={route.harnessId}
             layout={route.layout}
             onLayoutChange={layout => navigate({ ...route, layout })}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
-            onHarnessFilterChange={agent => navigate({ ...route, agent })}
-            onClearFilters={() => navigate({ ...route, q: "", agent: null }, { replace: !route.agent })}
+            onHarnessFilterChange={harnessId => navigate({ ...route, harnessId })}
+            onClearFilters={() => navigate({ ...route, q: "", harnessId: null }, { replace: !route.harnessId })}
             onOpenSession={(id) => {
               navigateSession(id)
               void refreshSessions().catch(() => {})
@@ -1052,16 +1063,23 @@ function App({ account, onAccountChange }: {
         {route.tab === "artifacts" && <ArtifactLibrary id={route.artifactId} query={route.q}
           open={artifactId => navigate({ ...route, artifactId })}
           search={q => navigate({ ...route, q }, { replace: true })} />}
-        {route.tab === "skills" && account?.skillsEnabled && (
-          <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}
-            onQueryChange={q => navigate({ ...route, q }, { replace: true })}
-            onPreviewChange={skillName => navigate({ tab: "skills", skillName, q: skillName ? "" : lastSkillQuery.current })} />
-        )}
-        {route.tab === "skills" && !account?.skillsEnabled && (
-          <div className="management-panel skills-panel"><div className="panel-content">
-            <PanelHeader title="Skills" />
-            <EmptyState title="Skills unavailable" description="Skills aren’t enabled for this account." />
-          </div></div>
+        {route.tab === "customizations" && (
+          <Customizations section={route.section} skillsEnabled={account?.skillsEnabled}>
+            {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
+              onQueryChange={q => navigate({ ...route, q }, { replace: true })}
+              isAdmin={account.role === "admin"}
+              onOpenGatewaySettings={() => openSettings("gateway")} />}
+            {route.section === "skills" && (account?.skillsEnabled
+              ? <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}
+                  onQueryChange={q => navigate({ ...route, q }, { replace: true })}
+                  onPreviewChange={skillName => navigate({ ...route, skillName, q: skillName ? "" : lastSkillQuery.current })} />
+              : <div className="management-panel skills-panel"><div className="panel-content">
+                  <PanelHeader title="Skills" />
+                  <EmptyState title="Skills unavailable" description="Skills aren’t enabled for this account." />
+                </div></div>)}
+            {route.section === "mcp" && <ConnectorsPanel query={route.q}
+              onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
+          </Customizations>
         )}
         {route.tab === "bots" && route.outcomeId && (
           <OutcomeDetailPanel
@@ -1089,26 +1107,18 @@ function App({ account, onAccountChange }: {
             }}
           />
         )}
-        {route.tab === "integrations" && (
-          <IntegrationsPanel
-            query={route.q}
-            category={route.category}
-            onQueryChange={q => navigate({ ...route, q }, { replace: true })}
-            onCategoryChange={(category, options) => navigate(
-              { ...route, category, q: options?.clearQuery ? "" : route.q },
-              { replace: category === route.category },
-            )}
-            onOpenSlackSettings={openSlackSettings}
-            onOpenGitHubSettings={openGitHubSettings}
-            gatewaySignIn={Boolean(account?.gatewaySignIn)}
-            teamsAdmin={account?.role === "admin"}
-          />
-        )}
         {route.tab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
-            <Settings account={account} onAccountChange={onAccountChange} section={route.section} onSelectSection={openSettings}
+            <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
-              harnesses={harnesses} models={models} modelsError={modelError}
+              connections={route.section === "connections" && <Connections provider={route.provider} workspace={route.workspace}
+                admin={isAdmin} allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
+                githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
+                gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}
+              harnesses={harnesses} defaults={defaults}
+              defaultLoading={modelsLoading || (!harnessCatalog && !harnessCatalogFailed) || awaitingPersonalProfile}
+              defaultError={harnessCatalogFailed}
+              models={models} modelsError={modelError} modelLoadFailed={modelLoadFailed}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
               onOpenSession={(id) => {
@@ -1124,8 +1134,6 @@ function App({ account, onAccountChange }: {
                   skillsHubUrl: settings.url + "/ui/skills",
                 })
               }}
-              githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
-              slackError={slackError} onSlackReturnHandled={clearSlackError}
               collapsed={settingsCollapsed} onCollapse={() => setSettingsCollapsed(true)} />
           </React.Suspense>
         )}

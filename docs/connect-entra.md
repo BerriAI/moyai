@@ -5,10 +5,10 @@ Set up single sign-on so your team signs in to Moyai with Microsoft Entra ID (fo
 ## Connect
 
 1. Make sure one Moyai admin can sign in with a password. If people should call LiteLLM with their own access, choose **Token exchange** in **Settings → AI Gateway** first.
-2. Open **Settings → Single sign-on** and choose **Microsoft Entra ID**.
+2. Open **Settings → People & access → Single sign-on** and choose **Microsoft Entra ID**.
 3. Choose **Copy code and open Microsoft**, paste the code, sign in and approve. Microsoft shows **Microsoft Graph Command Line Tools**, its own setup app.
 4. Back in Moyai, choose **Assign groups** and assign one group per Moyai team. Nobody can sign in with Microsoft until you do. With token exchange, assign the same groups to the LiteLLM app and add the **LiteLLM environment** and **LiteLLM config** values to LiteLLM.
-5. Use each group's object ID as its team ID in LiteLLM. To show a readable name in Moyai, set an alias in **Settings → Teams**.
+5. Use each group's object ID as its team ID in LiteLLM. To show a readable name in Moyai, set an alias in **Settings → People & access → Teams**.
 6. Open Moyai in a private window and sign in. For password sign-in, open `/?local`.
 
 Moyai creates a single-tenant app with its redirect URI, groups claim, client secret and admin consent. It asks for `Application.ReadWrite.All` and `DelegatedPermissionGrant.ReadWrite.All` to do that. It uses the approval once and does not store it. If a step fails or you leave the page before it finishes, it removes what it created.
@@ -32,7 +32,7 @@ Use two apps for token exchange. With one app acting as both client and API, sig
 
 ### 1. Register Moyai
 
-1. As the Moyai admin, open **Settings → Single sign-on**, choose **Microsoft Entra ID**, then **Enter details by hand**, and copy the **Redirect URI**. It ends in `/auth/oidc/callback`. Keep the page open.
+1. As the Moyai admin, open **Settings → People & access → Single sign-on**, choose **Microsoft Entra ID**, then **Enter details by hand**, and copy the **Redirect URI**. It ends in `/auth/oidc/callback`. Keep the page open.
 2. In the [Entra admin center](https://entra.microsoft.com), open **App registrations → New registration**. Name it `Moyai` and choose **Accounts in this organizational directory only**. Under **Redirect URI**, choose **Web** (not single-page application) and paste the URI.
 3. From **Overview**, copy the **Application (client) ID** and **Directory (tenant) ID**.
 4. Under **Certificates & secrets**, add a client secret and copy its **Value**. Note when it expires. Sign-in stops on that date unless you save a new secret in Moyai first.
@@ -43,7 +43,7 @@ Use two apps for token exchange. With one app acting as both client and API, sig
 2. On the same page, choose **Add optional claim → ID → email**.
 3. Open **Enterprise apps → Moyai → Properties** and set **Assignment required** to **Yes**. Under **Users and groups**, assign one group per Moyai team.
 
-Entra sends each group's **object ID**, not its name. Use that object ID as the team ID in LiteLLM. To show a readable name in Moyai, set an alias in **Settings → Teams**.
+Entra sends each group's **object ID**, not its name. Use that object ID as the team ID in LiteLLM. To show a readable name in Moyai, set an alias in **Settings → People & access → Teams**.
 
 - Assign people to groups directly. Entra does not count nested groups for this option.
 - Put each person in one assigned group. Moyai uses one team per sign-in and picks the first ID alphabetically.
@@ -91,7 +91,7 @@ Make sure one admin can sign in with a password. On the same page, enter:
 
 Moyai builds the issuer and scopes from these. One Moyai connects to one tenant.
 
-Choose **Enable SSO**. Then choose the matching method in **Settings → AI Gateway**. Open Moyai in a separate browser session and check that Microsoft signs you in, your team appears under **Settings → Team members**, and the model picker loads. For password sign-in, open `/?local`.
+Choose **Enable SSO**. Then choose the matching method in **Settings → AI Gateway**. Open Moyai in a separate browser session and check that Microsoft signs you in, your team appears under **Settings → People & access → Team members**, and the model picker loads. For password sign-in, open `/?local`.
 
 ## Configure at install time
 

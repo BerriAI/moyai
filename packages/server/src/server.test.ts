@@ -411,6 +411,7 @@ describe("built web delivery", () => {
     const { server, html } = await fixture(t)
     for (const url of [
       "/board?view=attention", "/bots", "/automations?filter=paused", "/skills", "/integrations?tab=triggers",
+      "/connectors?q=tickets", "/settings/automation-triggers", "/connections", "/settings/connections?provider=github&view=account",
       "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz",
     ]) {
       const response = await server.app.inject({ url })

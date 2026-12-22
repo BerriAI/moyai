@@ -29,7 +29,7 @@ export const composerCommandHelp = [
   "!model — show the session’s harness and model · !model <model-id> — use another model from the next turn",
   "!harness — show the current harness and alternatives · !harness <harness> [model-id] — switch harnesses",
   "!pin and !unpin — pin this session in your sidebar, or remove the pin",
-  "!flag <what you expected> — flag this session for admin review",
+  "!flag <what you expected> — send feedback to PostHog",
   "!profile, !allow and !revoke manage Slack threads — send them in a Slack thread instead.",
 ].join("\n")
 

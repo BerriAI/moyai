@@ -4,10 +4,8 @@ import { slackBotRedirectUrl, slackManagerScopes, reviewSlackManifest, slackCred
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
-import { SlackAccess } from "./SlackAccount"
 
-export default function WorkspaceIntegrations({ allowToolChoice, returnError, onReturnHandled }: {
-  allowToolChoice?: boolean
+export default function WorkspaceIntegrations({ returnError, onReturnHandled }: {
   returnError: string | null
   onReturnHandled: () => void
 }) {
@@ -71,7 +69,6 @@ export default function WorkspaceIntegrations({ allowToolChoice, returnError, on
         }}>{installing ? "Redirecting…" : status.state === "pending" ? "Authorize in Slack" : "Connect Slack"}</Button>}
       </div>
     </div>}
-    {status?.state === "running" && <SlackAccess key={status.revision} allowToolChoice={allowToolChoice} />}
     {status && dialog && <SlackDialog status={status} disconnect={dialog === "disconnect"} onClose={() => setDialog(null)}
       onSaved={next => { setStatus(next); setError(""); setDialog(null) }}
       onInstall={installToSlack} installing={installing} />}

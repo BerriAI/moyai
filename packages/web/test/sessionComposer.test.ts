@@ -7,6 +7,8 @@ import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
+import type { PersonalSessionDefaults } from "../src/components/PersonalSessionDefaults"
+import type Settings from "../src/components/Settings"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
@@ -26,7 +28,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   })
   const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
     Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
-    Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
+    Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver, FormData: window.FormData,
     requestAnimationFrame: (callback: FrameRequestCallback) => window.setTimeout(() => callback(performance.now()), 0),
     cancelAnimationFrame: window.clearTimeout.bind(window),
     getComputedStyle: window.getComputedStyle.bind(window),
@@ -42,7 +44,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
-  const { SandboxesSettings } = await server.ssrLoadModule("/components/SandboxesSettings.tsx") as typeof import("../src/components/SandboxesSettings")
+  const { SessionExecutionSettings } = await server.ssrLoadModule("/components/SessionExecutionSettings.tsx") as typeof import("../src/components/SessionExecutionSettings")
   const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
   const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
   const { timeoutManager } = await import("@tanstack/react-query")
@@ -81,8 +83,58 @@ async function sessionView(t: TestContext, initialPath = "/") {
       profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,
     }),
   ))
-  const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
-  const renderSandboxes = () => act(() => root.render(React.createElement(SandboxesSettings)))
+  type PersonalDefaultsProps = React.ComponentProps<typeof PersonalSessionDefaults>
+  const renderPersonalDefault = async (props: PersonalDefaultsProps) => {
+    const { PersonalSessionDefaults } = await server.ssrLoadModule("/components/PersonalSessionDefaults.tsx") as typeof import("../src/components/PersonalSessionDefaults")
+    await act(() => root.render(React.createElement(PersonalSessionDefaults, props)))
+  }
+  const renderScopedPersonalDefault = async (load: () => Promise<{ harnesses: HarnessEntry[]; defaults: NonNullable<PersonalDefaultsProps["defaults"]>; yoloAllowed?: boolean }>) => {
+    const { harnessCatalogAllowsYolo, useScopedCatalog } = await server.ssrLoadModule("/catalogRefresh.ts") as typeof import("../src/catalogRefresh")
+    const { ApprovalRequest } = await server.ssrLoadModule("/components/ApprovalRequest.tsx") as typeof import("../src/components/ApprovalRequest")
+    const { PersonalSessionDefaults } = await server.ssrLoadModule("/components/PersonalSessionDefaults.tsx") as typeof import("../src/components/PersonalSessionDefaults")
+    const onLoad = () => {}
+    function ScopedDefault({ account, models, gatewayRevision, approval }: Pick<PersonalDefaultsProps, "account" | "models"> & {
+      gatewayRevision?: string; approval?: React.ComponentProps<typeof ApprovalRequest>["approval"]
+    }) {
+      const { catalog, failed, refresh, markFailed } = useScopedCatalog(load, onLoad, account.id)
+      React.useEffect(() => { void refresh().catch(markFailed) }, [refresh, markFailed, gatewayRevision])
+      return React.createElement(React.Fragment, null,
+        React.createElement(PersonalSessionDefaults, {
+          account, models, onAccountChange: noop, harnesses: catalog?.harnesses ?? [], defaults: catalog?.defaults,
+          defaultLoading: !catalog && !failed, defaultError: failed,
+        }),
+        approval && React.createElement(ApprovalRequest, { approval, yoloAllowed: harnessCatalogAllowsYolo(catalog), onDecide: async () => {} }),
+      )
+    }
+    return (props: React.ComponentProps<typeof ScopedDefault>) => act(() => root.render(React.createElement(ScopedDefault, props)))
+  }
+  const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { workspace: true })))
+  const renderGitLab = async (workspace: boolean) => {
+    const { GitProviderAccess, gitProviders } = await server.ssrLoadModule("/components/GitProviderAccess.tsx") as typeof import("../src/components/GitProviderAccess")
+    await act(() => root.render(React.createElement(GitProviderAccess, { provider: gitProviders[0], workspace })))
+  }
+  const renderTeams = async (key = "teams") => {
+    const { default: MicrosoftTeams } = await server.ssrLoadModule("/components/MicrosoftTeams.tsx") as typeof import("../src/components/MicrosoftTeams")
+    await act(() => root.render(React.createElement(MicrosoftTeams, { key })))
+  }
+  const renderSandboxes = () => act(() => root.render(React.createElement(SessionExecutionSettings)))
+  const renderSidebar = async (props: Pick<React.ComponentProps<typeof import("../src/components/Sidebar").Sidebar>, "account" | "activeTab" | "onSelectTab">) => {
+    const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
+    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
+      collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
+      folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop,
+      onDeleteSession: async () => {}, onTogglePinSession: async () => {}, boardScope: { kind: "all" },
+      onSelectBoardScope: noop, onMoveSessionToFolder: async () => {}, ...props,
+    }))))
+  }
+  const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "section" | "peopleTab" | "onSelectSection">) => {
+    const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
+    await act(() => root.render(React.createElement(Settings, {
+      onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
+      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onOpenSession: noop,
+      collapsed: false, onCollapse: noop, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
+    })))
+  }
   const renderBoard = async (props: Partial<React.ComponentProps<typeof KanbanBoard>>) => {
     const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(KanbanBoard, {
@@ -93,8 +145,28 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderSandboxes, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderBoard, submit, startBacklog, createSessionTimeline }
 }
+
+test("Customizations opens from directly below the sidebar theme toggle, not the main navigation", async t => {
+  const { container, renderSidebar } = await sessionView(t)
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
+  const onSelectTab = t.mock.fn()
+  await renderSidebar({ account, activeTab: "sessions", onSelectTab })
+
+  const main = container.querySelector('nav[aria-label="Main navigation"]')!
+  assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
+    ["Sessions", "Board", "All Bots"])
+  const theme = container.querySelector('footer button[aria-label="Light mode"]')
+  assert.ok(theme)
+  const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')
+  assert.ok(entry)
+  assert.equal(theme.nextElementSibling, entry)
+  await act(async () => entry.click())
+  assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["customizations"]])
+  await renderSidebar({ account, activeTab: "customizations", onSelectTab })
+  assert.equal(entry.getAttribute("aria-current"), "page")
+})
 
 test("a board task waits for the personal profile and submits its harness and model", async t => {
   const requests: object[] = []
@@ -219,26 +291,203 @@ test("a published artifact card opens the viewer and keeps the running tool live
   assert.ok(container.querySelector('.artifact-viewer[aria-label="Artifact preview"]'))
 })
 
-test("Profiles settings show empty and deletion feedback and allow creating more than ten profiles", async t => {
+test("Session presets show empty and deletion feedback and allow creating more than ten presets", async t => {
   const fetchProfile = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Profile not found." }, { status: 404 }))
   const { renderProfiles, container } = await sessionView(t)
   const button = (name: string, scope: ParentNode = container) => Array.from(scope.querySelectorAll("button"))
     .find(button => button.getAttribute("aria-label") === name || button.textContent?.trim() === name)!
   await renderProfiles()
-  assert.match(container.textContent!, /No profiles yet/)
-  assert.equal(button("New profile").disabled, false)
+  assert.match(container.textContent!, /No presets yet/)
+  assert.equal(button("New preset").disabled, false)
   const item = { harnessId: "codex", modelId: "provider/model" }
   await renderProfiles({ profiles: { "saved-0": item } })
-  assert.equal(container.querySelector("p.management-muted")?.textContent, "1 profile")
+  assert.equal(container.querySelector("p.management-muted")?.textContent, "1 preset")
   const profiles = Object.fromEntries(Array.from({ length: 11 }, (_, index) => [`saved-${index}`, item]))
   await renderProfiles({ profiles })
-  assert.match(container.textContent!, /11 profiles/)
+  assert.match(container.textContent!, /11 presets/)
   assert.match(container.textContent!, /provider\/model/)
-  assert.equal(button("New profile").disabled, false)
+  assert.equal(button("New preset").disabled, false)
   await act(() => button("Delete saved-0").click())
-  await act(async () => button("Delete profile", document).click())
+  await act(async () => button("Delete preset", document).click())
   assert.match(document.body.textContent!, /Profile not found/)
   assert.equal(fetchProfile.mock.callCount(), 1)
+})
+
+test("Session preferences show the effective default and its source without counting unsaved choices", async t => {
+  const { container, renderPersonalDefault } = await sessionView(t)
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
+  const personalAccount = { ...account, sessionPreference: { kind: "profile", id: "fast" } as const }
+  const props = {
+    account, defaultLoading: false, onAccountChange: () => {},
+    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
+    defaults: { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" },
+    models: [{ id: "anthropic/claude-fable-5", provider: "anthropic" }, { id: "openai/gpt-5.4", provider: "openai" }],
+    profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4" } },
+  }
+  const status = () => container.querySelector('[role="status"]')?.textContent
+
+  await renderPersonalDefault(props)
+  assert.equal(status(), "Effective default: claude-code · anthropic/claude-fable-5 — Workspace default")
+  await clickButton(container, "No personal default")
+  await clickButton(document.body, "Preset: fast")
+  assert.equal(status(), "Effective default: claude-code · anthropic/claude-fable-5 — Workspace default")
+
+  await renderPersonalDefault({ ...props, account: personalAccount })
+  assert.equal(status(), "Effective default: codex · openai/gpt-5.4 — Your personal default")
+  await renderPersonalDefault({ ...props, account: personalAccount, models: props.models.slice(0, 1) })
+  assert.equal(status(), "Effective default: claude-code · anthropic/claude-fable-5 — Workspace default (Your personal default is unavailable.)")
+  await renderPersonalDefault({ ...props, defaultLoading: true, defaults: undefined })
+  assert.equal(status(), "Loading effective default…")
+  await renderPersonalDefault({ ...props, models: [] })
+  assert.equal(status(), "No effective default is available.")
+})
+
+test("Session preferences don’t report a fallback when the saved preset could not be loaded", async t => {
+  const { container, renderPersonalDefault } = await sessionView(t)
+  const props = {
+    account: {
+      id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev",
+      sessionPreference: { kind: "profile", id: "fast" },
+    } as const,
+    defaultLoading: false, onAccountChange: () => {},
+    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
+    defaults: { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" },
+    models: [{ id: "anthropic/claude-fable-5", provider: "anthropic" }, { id: "openai/gpt-5.4", provider: "openai" }],
+  }
+  const status = () => container.querySelector('[role="status"]')?.textContent
+  await renderPersonalDefault({ ...props, profileError: "Request failed" })
+  assert.equal(status(), "Couldn’t verify the effective default because presets couldn’t be loaded.")
+  assert.equal(container.querySelector("button.search-select")?.textContent, "Preset: fast")
+
+  await renderPersonalDefault({ ...props, defaultLoading: true })
+  assert.equal(status(), "Loading effective default…")
+  await renderPersonalDefault({ ...props, profiles: {} })
+  assert.match(status()!, /Workspace default \(Your personal default is unavailable\.\)/)
+  await renderPersonalDefault({ ...props, profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4" } } })
+  assert.equal(status(), "Effective default: codex · openai/gpt-5.4 — Your personal default")
+})
+
+test("Session preferences distinguish a failed model request from an empty model catalog", async t => {
+  const { container, renderPersonalDefault } = await sessionView(t)
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
+  const props = {
+    account, onAccountChange: () => {}, defaultLoading: false,
+    harnesses: [computerHarness("codex")], defaults: { harnessId: "codex", modelId: "openai/gpt-5.4" }, models: [],
+  }
+  const status = () => container.querySelector('[role="status"]')?.textContent
+  await renderPersonalDefault(props)
+  assert.equal(status(), "No effective default is available.")
+  await renderPersonalDefault({ ...props, modelLoadFailed: true })
+  assert.equal(status(), "Couldn’t verify the effective default because models couldn’t be loaded.")
+  await renderPersonalDefault({ ...props, modelLoadFailed: true, defaultError: true })
+  assert.equal(status(), "Couldn’t verify the effective default because harnesses couldn’t be loaded.")
+})
+
+test("Session preferences wait for the current account’s harness catalog and ignore stale results", async t => {
+  const { container, renderScopedPersonalDefault } = await sessionView(t)
+  const catalog = {
+    harnesses: [computerHarness("codex")],
+    defaults: { harnessId: "codex", modelId: "openai/gpt-5.4" },
+  }
+  let resolveObsolete!: (value: typeof catalog) => void
+  let rejectCurrent!: (error: Error) => void
+  const obsolete = new Promise<typeof catalog>(resolve => { resolveObsolete = resolve })
+  const current = new Promise<typeof catalog>((_, reject) => { rejectCurrent = reject })
+  const requests = [Promise.resolve(catalog), obsolete, current]
+  const render = await renderScopedPersonalDefault(() => requests.shift()!)
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
+  const models = [{ id: "openai/gpt-5.4", provider: "openai" }]
+  const status = () => container.querySelector('[role="status"]')?.textContent
+
+  await render({ account, models })
+  assert.equal(status(), "Effective default: codex · openai/gpt-5.4 — Workspace default")
+  await render({ account: { ...account, id: "bea" }, models })
+  assert.equal(status(), "Loading effective default…")
+  await render({ account: { ...account, id: "chris" }, models })
+  await act(() => resolveObsolete(catalog))
+  assert.equal(status(), "Loading effective default…")
+  await act(() => rejectCurrent(new Error("Request failed")))
+  assert.equal(status(), "Couldn’t verify the effective default because harnesses couldn’t be loaded.")
+})
+
+test("A failed gateway refresh retains the account’s catalog and never enables extra approvals without permission", async t => {
+  const { container, renderScopedPersonalDefault } = await sessionView(t)
+  const catalog = {
+    harnesses: [computerHarness("codex")],
+    defaults: { harnessId: "codex", modelId: "openai/gpt-5.4" },
+  }
+  let rejectRefresh!: (error: Error) => void
+  let rejectNewAccount!: (error: Error) => void
+  const refresh = new Promise<typeof catalog>((_, reject) => { rejectRefresh = reject })
+  const newAccount = new Promise<typeof catalog>((_, reject) => { rejectNewAccount = reject })
+  const requests = [Promise.resolve({ ...catalog, yoloAllowed: false }), refresh, newAccount,
+    Promise.resolve(catalog), Promise.resolve({ ...catalog, yoloAllowed: true })]
+  const render = await renderScopedPersonalDefault(() => requests.shift()!)
+  const props = {
+    account: { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const,
+    models: [{ id: "openai/gpt-5.4", provider: "openai" }],
+    approval: ApprovalSchema.parse({
+      id: "ask", sessionId: "session", runId: "run", toolName: "Review", summary: "Confirm this step", createdAt: "2025-01-01T00:00:00Z",
+    }),
+  }
+  const status = () => container.querySelector('[role="status"]')?.textContent
+  const extraApprovals = () => container.querySelector('[aria-label="More allow options"]')
+  const workspaceDefault = "Effective default: codex · openai/gpt-5.4 — Workspace default"
+  await render(props)
+  assert.equal(status(), workspaceDefault)
+  assert.equal(extraApprovals(), null)
+  await render({ ...props, gatewayRevision: "saved" })
+  assert.equal(status(), workspaceDefault)
+  assert.equal(extraApprovals(), null)
+  await act(() => rejectRefresh(new Error("Request failed")))
+  assert.equal(status(), workspaceDefault)
+  assert.equal(extraApprovals(), null)
+
+  const next = { ...props, account: { ...props.account, id: "bea" } }
+  await render(next)
+  assert.equal(status(), "Loading effective default…")
+  assert.equal(extraApprovals(), null)
+  await act(() => rejectNewAccount(new Error("Request failed")))
+  assert.equal(status(), "Couldn’t verify the effective default because harnesses couldn’t be loaded.")
+  assert.equal(extraApprovals(), null)
+  await render({ ...next, gatewayRevision: "no-policy" })
+  assert.equal(status(), workspaceDefault)
+  assert.equal(extraApprovals(), null)
+  await render({ ...next, gatewayRevision: "allowed" })
+  assert.ok(extraApprovals())
+})
+
+test("Session preferences discard an unsaved default when its preset is deleted", async t => {
+  const { container, renderPersonalDefault } = await sessionView(t)
+  const props = {
+    account: {
+      id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev",
+      sessionPreference: { kind: "harness", id: "claude-code" },
+    } as const,
+    defaultLoading: false, onAccountChange: () => {},
+    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
+    models: [{ id: "openai/gpt-5.4", provider: "openai" }],
+    profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4" } },
+  }
+  const picker = () => container.querySelector<HTMLButtonElement>("button.search-select")!
+  const save = () => container.querySelector<HTMLButtonElement>('button[type="submit"]')!
+  await renderPersonalDefault(props)
+  await clickButton(container, "Harness: claude-code")
+  await clickButton(document.body, "Preset: fast")
+  assert.equal(picker().textContent, "Preset: fast")
+  assert.equal(save().disabled, false)
+
+  await renderPersonalDefault({ ...props, profiles: {} })
+  assert.equal(picker().textContent, "Harness: claude-code")
+  assert.equal(save().disabled, true)
+
+  await renderPersonalDefault(props)
+  assert.equal(picker().textContent, "Harness: claude-code")
+  assert.equal(save().disabled, true)
+  await clickButton(container, "Harness: claude-code")
+  await clickButton(document.body, "No personal default")
+  assert.equal(picker().textContent, "No personal default")
+  assert.equal(save().disabled, false)
 })
 
 test("Sandbox settings refresh and close a stale editor rather than retrying the save", async t => {
@@ -247,6 +496,20 @@ test("Sandbox settings refresh and close a stale editor rather than retrying the
   const submissions: Array<{ revision: string }> = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
     if (path === "/api/sandboxes") return Response.json({ sandboxes: [] })
+    if (path === "/api/admin/settings/runtime") {
+      return Response.json({
+        sandboxIdleTimeoutSeconds: 900,
+        releaseTaskSandboxesAfterTurn: false,
+        openSandboxWarmPoolMin: 2,
+        openSandboxWarmPoolMax: 10,
+        openSandboxWarmPoolMaxConcurrentCreates: 3,
+        openSandboxWarmPoolOverflow: "queue",
+        openSandboxReadyTimeoutSeconds: 180,
+        checkpointMaxBytes: 1024 ** 3,
+        blueprints: [],
+        updatedAt: null,
+      })
+    }
     assert.equal(path, "/api/admin/sandboxes/pools")
     const updated = submissions.length > 0
     if (init?.method === "PUT") {
@@ -277,6 +540,159 @@ test("Sandbox settings refresh and close a stale editor rather than retrying the
   await click("Edit")
   await click("Save")
   assert.deepEqual(submissions.map(submission => submission.revision), [initialRevision, newRevision])
+})
+
+test("Session execution settings support per-section save/reset and unified blueprint configuration", async t => {
+  const revision = crypto.randomUUID()
+  const runtimePuts: Array<Record<string, unknown>> = []
+  const poolPuts: Array<Record<string, unknown>> = []
+  let warmPoolMin = 2
+  let warmPoolMinOverride: number | null = null
+  let bpPoolId: string | undefined = "general"
+  let bpCpu = "1"
+  let bpCpuOverride: string | null = null
+
+  const runtimeView = () => ({
+    sandboxIdleTimeoutSeconds: 900,
+    releaseTaskSandboxesAfterTurn: false,
+    openSandboxWarmPoolMin: warmPoolMin,
+    openSandboxWarmPoolMax: 10,
+    openSandboxWarmPoolMaxConcurrentCreates: 3,
+    openSandboxWarmPoolOverflow: "queue",
+    openSandboxReadyTimeoutSeconds: 180,
+    checkpointMaxBytes: 1024 ** 3,
+    defaults: {
+      sandboxIdleTimeoutSeconds: 900,
+      releaseTaskSandboxesAfterTurn: false,
+      openSandboxWarmPoolMin: 2,
+      openSandboxWarmPoolMax: 10,
+      openSandboxWarmPoolMaxConcurrentCreates: 3,
+      openSandboxWarmPoolOverflow: "queue",
+      openSandboxReadyTimeoutSeconds: 180,
+      checkpointMaxBytes: 1024 ** 3,
+    },
+    overrides: {
+      sandboxIdleTimeoutSeconds: null,
+      releaseTaskSandboxesAfterTurn: null,
+      openSandboxWarmPoolMin: warmPoolMinOverride,
+      openSandboxWarmPoolMax: null,
+      openSandboxWarmPoolMaxConcurrentCreates: null,
+      openSandboxWarmPoolOverflow: null,
+      openSandboxReadyTimeoutSeconds: null,
+      checkpointMaxBytes: null,
+    },
+    blueprints: [{
+      id: "portable-default",
+      name: "Portable Kubernetes (Default)",
+      description: "Warm Pod pool",
+      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: null, idleTimeoutSeconds: null, prepareCommands: null },
+      effective: { cpu: bpCpu, cpuRequest: "500m", memory: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+    }],
+    updatedAt: warmPoolMinOverride !== null || bpCpuOverride !== null ? "2026-12-22T00:00:00.000Z" : null,
+  })
+
+  const poolsView = () => ({
+    revision,
+    pools: [
+      { id: "general", name: "General pool", nodePool: "sandboxes-general" },
+      { id: "gpu", name: "GPU pool", nodePool: "sandboxes-gpu", runtimeClassName: "gvisor" },
+    ],
+    blueprintOverrides: bpPoolId ? { "portable-default": { poolId: bpPoolId } } : {},
+    blueprints: [{
+      id: "portable-default",
+      name: "Portable Kubernetes (Default)",
+      defaultImageRef: "moyai-sandbox:v2",
+      imageRef: "moyai-sandbox:v2",
+      nodePool: bpPoolId === "gpu" ? "sandboxes-gpu" : bpPoolId === "general" ? "sandboxes-general" : undefined,
+    }],
+  })
+
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sandboxes") return Response.json({ sandboxes: [] })
+    if (path === "/api/admin/sandboxes/pools") {
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { blueprintOverrides?: Record<string, { poolId?: string }> }
+        poolPuts.push(body)
+        bpPoolId = body.blueprintOverrides?.["portable-default"]?.poolId
+      }
+      return Response.json(poolsView())
+    }
+    if (path === "/api/admin/settings/runtime") {
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        runtimePuts.push(body)
+        if ("openSandboxWarmPoolMin" in body) {
+          warmPoolMinOverride = body.openSandboxWarmPoolMin as number | null
+          warmPoolMin = warmPoolMinOverride ?? 2
+        }
+        const bps = body.blueprints as Record<string, { cpu?: string | null } | null> | undefined
+        if (bps && "portable-default" in bps) {
+          const patch = bps["portable-default"]
+          bpCpuOverride = patch === null ? null : (patch?.cpu ?? bpCpuOverride)
+          bpCpu = bpCpuOverride ?? "1"
+        }
+      }
+      return Response.json(runtimeView())
+    }
+    throw new Error(`Unexpected fetch: ${path}`)
+  })
+
+  const { window, renderSandboxes } = await sessionView(t)
+  const setInput = async (input: HTMLInputElement, value: string) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!
+    await act(async () => {
+      setter.call(input, value)
+      input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    })
+  }
+  const click = async (name: string) => {
+    const button = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.trim() === name)
+    assert.ok(button, `Missing button: ${name}`)
+    await act(async () => button.click())
+  }
+
+  await renderSandboxes()
+  assert.match(document.body.textContent!, /Session execution/)
+  assert.match(document.body.textContent!, /1 blueprint/)
+  assert.match(document.body.textContent!, /No blueprints/)
+  assert.match(document.body.textContent!, /Global fallback: Warm pool/)
+  assert.match(document.body.textContent!, /Global fallback: Lifecycle & checkpoints/)
+
+  // Per-section warm pool save & reset sends only warm pool fields.
+  const minInput = Array.from(document.querySelectorAll("label"))
+    .find(l => l.textContent?.includes("Warm pool min"))?.querySelector("input")
+  assert.ok(minInput)
+  await setInput(minInput, "4")
+  await click("Save warm pool")
+  assert.deepEqual(runtimePuts[0], { openSandboxWarmPoolMin: 4 })
+  assert.match(document.body.textContent!, /Warm pool defaults saved/)
+
+  await click("Reset warm pool")
+  assert.deepEqual(runtimePuts[1], {
+    openSandboxWarmPoolMin: null,
+    openSandboxWarmPoolMax: null,
+    openSandboxWarmPoolMaxConcurrentCreates: null,
+    openSandboxWarmPoolOverflow: null,
+  })
+
+  // Unified blueprint dialog edits both placement and CPU resources in one save.
+  await click("Configure")
+  assert.match(document.body.textContent!, /Configure Portable Kubernetes \(Default\)/)
+  const poolSelect = document.querySelector<HTMLSelectElement>("[role=dialog] select")
+  assert.ok(poolSelect)
+  await act(async () => {
+    poolSelect.value = "gpu"
+    poolSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  const cpuInput = Array.from(document.querySelectorAll("[role=dialog] label"))
+    .find(l => l.textContent?.includes("CPU limit"))?.querySelector("input")
+  assert.ok(cpuInput)
+  await setInput(cpuInput, "4")
+  await click("Save")
+  assert.equal(poolPuts.length, 1)
+  assert.equal(bpPoolId, "gpu")
+  assert.deepEqual(runtimePuts[2], { blueprints: { "portable-default": { cpu: "4", cpuRequest: "500m" } } })
 })
 
 test("generates and rotates a webhook secret without displaying it after dismissal", async t => {
@@ -318,6 +734,34 @@ test("generates and rotates a webhook secret without displaying it after dismiss
   assert.ok(generated !== previous && secret()?.value === generated)
   await click("Close dialog")
   assert.equal(secret(), null)
+})
+
+test("GitHub workspace setup does not attribute personal repositories to the app", async t => {
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path.endsWith("/github/status")) return Response.json({
+      configured: true, managedApp: true, installed: true, suspended: false, linkedAccount: "octocat", organizations: ["Example"],
+    })
+    if (path.endsWith("/github/repositories")) return Response.json({ repositories: [{ id: 1, fullName: "octocat/personal" }] })
+    return Response.json({ configured: false, url: "https://moyai.example.test/hooks/github" })
+  })
+  const { container, renderGitHub } = await sessionView(t)
+  await renderGitHub()
+  assert.equal(container.querySelector(".integration-access p")?.textContent, "Moyai GitHub App · Example")
+  assert.ok([...container.querySelectorAll("button")].some(button => button.textContent === "View your repositories"))
+})
+
+test("GitLab bot-only projects are available from workspace setup, not from personal account setup", async t => {
+  const fetched = t.mock.method(globalThis, "fetch", async (path: string) => path.endsWith("/gitlab/status")
+    ? Response.json({ configured: true, host: "gitlab.example.test", oauth: false, bot: true, connected: false })
+    : Response.json({ repositories: [] }))
+  const { container, renderGitLab } = await sessionView(t)
+  const hasProjects = () => [...container.querySelectorAll("button")].some(button => button.textContent === "View projects")
+  await renderGitLab(true)
+  assert.ok(hasProjects())
+  assert.equal(fetched.mock.calls.filter(call => String(call.arguments[0]).endsWith("/gitlab/repositories")).length, 1)
+  await renderGitLab(false)
+  assert.ok(!hasProjects())
+  assert.equal(fetched.mock.calls.filter(call => String(call.arguments[0]).endsWith("/gitlab/repositories")).length, 1)
 })
 
 test("files stay local until Send and a retry uploads only the failed file", async t => {
@@ -616,6 +1060,126 @@ function clickButton(container: ParentNode, text: string) {
   assert.ok(button, `Expected a button labeled "${text}"`)
   return act(async () => button.click())
 }
+
+test("Teams settings guide manual connection, then offer install, edit and disconnect", async t => {
+  const endpoint = "https://moyai.example.test/hooks/teams/messages"
+  const base = { endpoint, deployment: false, oneClick: false }
+  let status: { revision: string | null; clientId?: string; tenantId?: string } = { revision: null }
+  const clientId = "264fd1c5-f80a-487b-9328-6b48db2d5550"
+  const tenantId = "23c50c94-ab2a-4f50-afc4-f5ad09262444"
+  const clientSecret = randomBytes(24).toString("hex")
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/integrations/teams") return Response.json({ available: !!status.revision, linked: false })
+    assert.equal(path, "/api/admin/integrations/teams")
+    if (init?.method === "PUT") {
+      assert.deepEqual(JSON.parse(String(init.body)), { revision: null, clientId, tenantId, clientSecret })
+      status = { revision: "saved", clientId, tenantId }
+    } else if (init?.method === "DELETE") {
+      assert.deepEqual(JSON.parse(String(init.body)), { revision: "saved" })
+      status = { revision: null }
+    }
+    return Response.json({ ...base, ...status })
+  })
+  const { window, container, renderTeams } = await sessionView(t)
+  await renderTeams()
+  assert.match(container.textContent, /Not connected/)
+  await clickButton(container, "Connect Microsoft Teams")
+  const dialog = () => document.querySelector('[role="dialog"]')!
+  assert.equal(dialog().querySelectorAll("ol li").length, 3)
+  assert.match(dialog().textContent, /Create an Azure Bot/)
+  assert.equal(dialog().querySelector<HTMLInputElement>('[aria-label="Messaging endpoint"]')?.value, endpoint)
+  for (const [name, value] of Object.entries({ clientId, tenantId, clientSecret })) {
+    dialog().querySelector<HTMLInputElement>(`[name="${name}"]`)!.value = value
+  }
+  const submitCredentials = () => act(async () => {
+    dialog().querySelector("form")!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }))
+  })
+  assert.ok([...dialog().querySelectorAll("button")].some(button => button.textContent === "Verify & connect"))
+  await submitCredentials()
+  assert.match(container.textContent, /Connected/)
+  assert.match(container.textContent, new RegExp(clientId))
+  await clickButton(container, "Install in Teams")
+  assert.equal(dialog().querySelector("a[download]")?.getAttribute("href"), "/api/admin/integrations/teams/package")
+  await act(async () => dialog().querySelector<HTMLButtonElement>('[aria-label="Close dialog"]')!.click())
+  await clickButton(container, "Edit credentials")
+  assert.equal(dialog().querySelector<HTMLInputElement>('[name="clientId"]')?.value, clientId)
+  assert.equal(dialog().querySelector<HTMLInputElement>('[name="clientSecret"]')?.value, "")
+  await clickButton(dialog(), "Cancel")
+  await clickButton(container, "Disconnect")
+  assert.match(dialog().textContent, /If your deployment provides a Teams bot, Moyai will use it instead/)
+  await submitCredentials()
+  assert.match(container.textContent, /Not connected/)
+})
+
+test("Teams settings offer Microsoft sign-in and an existing bot when available, and explain the HTTPS prerequisite", async t => {
+  let oneClick = true
+  let deployment = false
+  const statusPath = "/api/admin/integrations/teams"
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === statusPath) return Response.json({
+      revision: null, deployment, oneClick, endpoint: `${oneClick ? "HTTPS" : "http"}://moyai.example.test/hooks/teams/messages`,
+    })
+    if (path === "/api/integrations/teams") return Response.json({ available: true, linked: false })
+    if (path === `${statusPath}/setup/setup` && init?.method === "DELETE") return new Response(null, { status: 204 })
+    assert.equal(path, `${statusPath}/setup`)
+    assert.equal(init?.method, "POST")
+    return Response.json({ id: "setup", state: "sign_in", userCode: "CODE", verificationUri: "https://microsoft.com/devicelogin" })
+  })
+  const { container, renderTeams } = await sessionView(t)
+  await renderTeams()
+  await clickButton(container, "Use an existing Azure Bot")
+  const manual = document.querySelector('[role="dialog"]')!
+  assert.equal(manual.querySelectorAll("ol li").length, 3)
+  assert.ok(manual.querySelector('input[name="clientSecret"]'))
+  await clickButton(manual, "Cancel")
+  await clickButton(container, "Connect Microsoft Teams")
+  const dialog = document.querySelector('[role="dialog"]')!
+  assert.match(dialog.textContent, /Copy code & open Microsoft sign-in/)
+  assert.equal(dialog.querySelector('input[name="clientSecret"]'), null)
+  await act(async () => dialog.querySelector<HTMLButtonElement>('[aria-label="Close dialog"]')!.click())
+  oneClick = false
+  await renderTeams("http")
+  assert.match(container.textContent, /Make Moyai reachable over HTTPS/)
+  assert.doesNotMatch(container.textContent, /Connect Microsoft Teams/)
+  assert.doesNotMatch(container.textContent, /Use an existing Azure Bot/)
+  assert.match(container.textContent, /Check again/)
+  deployment = true
+  await renderTeams("deployment")
+  assert.match(container.textContent, /Connection needs attention/)
+  assert.match(container.textContent, /Make Moyai reachable over HTTPS/)
+  assert.match(container.textContent, /so your Teams bot can receive messages/)
+  assert.match(container.textContent, /Check again/)
+})
+
+test("Teams settings retain a status refresh failure after closing dialogs and recover on retry", async t => {
+  let failing = false
+  let endpoint = "not a URL"
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/integrations/teams") return Response.json({ available: false, linked: false })
+    assert.equal(path, "/api/admin/integrations/teams")
+    if (failing) return Response.json({ error: "Teams status unavailable" }, { status: 503 })
+    return Response.json({ revision: "saved", deployment: false, oneClick: false, endpoint })
+  })
+  const { container, renderTeams } = await sessionView(t)
+  await renderTeams()
+  assert.match(container.textContent, /Connection needs attention/)
+  failing = true
+  await clickButton(container, "Check again")
+  assert.match(container.textContent, /Teams status unavailable/)
+  await clickButton(container, "Install in Teams")
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] [aria-label="Close dialog"]')!.click())
+  assert.match(container.textContent, /Teams status unavailable/)
+  await clickButton(container, "Retry")
+  assert.match(container.textContent, /Teams status unavailable/)
+  await clickButton(container, "Edit credentials")
+  await clickButton(document.querySelector('[role="dialog"]')!, "Cancel")
+  assert.match(container.textContent, /Teams status unavailable/)
+  failing = false
+  endpoint = "HTTPS://moyai.example.test/hooks/teams/messages"
+  await clickButton(container, "Retry")
+  assert.doesNotMatch(container.textContent, /Teams status unavailable|Connection needs attention/)
+  assert.match(container.textContent, /Connected/)
+})
 
 test("reopening bot settings shows instructions saved during chat", async t => {
   const { bot, chat } = botChat()
@@ -1062,7 +1626,8 @@ test("bot chat identifies the owner without exposing an account ID or offering a
 })
 
 test("All Bots separates the owner's bots from bots shared with them", async t => {
-  const { bot } = botChat()
+  const { bot: original } = botChat()
+  const bot = { ...original, blueprintId: "custom-blueprint" }
   t.mock.method(globalThis, "fetch", async () => Response.json({
     bots: [bot, { ...bot, id: "shared", ownerId: "sam", name: "Shared reviewer", visibility: "organization" }],
   }))
@@ -1072,34 +1637,91 @@ test("All Bots separates the owner's bots from bots shared with them", async t =
   assert.doesNotMatch(container.querySelector('[aria-label="Mine"]')!.textContent, /Shared reviewer/)
   assert.match(container.querySelector('[aria-label="Shared with me"]')!.textContent, /Shared reviewer/)
   assert.doesNotMatch(container.textContent, /org-visible|Show all/)
+  assert.doesNotMatch(container.textContent, /custom-blueprint/)
 })
 
-test("the Product Engineer template defaults to the portable sandbox", async t => {
+test("New bot opens a blank form and browsing templates keeps the draft", async t => {
   const { bot } = botChat()
-  const created: string[] = []
+  const created: Record<string, unknown>[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
     if (path === "/api/bots" && init?.method === "POST") {
-      created.push(JSON.parse(String(init.body)).blueprintId)
+      created.push(JSON.parse(String(init.body)))
+      return Response.json({ bot })
+    }
+    return Response.json({ bots: [] })
+  })
+  const { window, container, renderCatalog } = await sessionView(t)
+  await renderCatalog()
+  await clickButton(container, "New bot")
+  const form = () => document.querySelector<HTMLFormElement>("#bot-editor")!
+  const name = () => form().querySelector<HTMLInputElement>("input")!
+  const submit = () => document.querySelector<HTMLButtonElement>('button[form="bot-editor"]')!
+  assert.equal(name().value, "")
+  assert.equal(document.activeElement, name())
+  assert.equal(submit().disabled, true)
+  assert.equal(document.querySelector('[aria-label="Product Engineer"]'), null)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(name(), "Support helper")
+    name().dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await clickButton(document, "Start from template")
+  await clickButton(document, "Back to form")
+  assert.equal(name().value, "Support helper")
+  assert.equal(submit().disabled, false)
+  await act(async () => { form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  assert.deepEqual(created.map(({ name, description, systemPrompt }) => [name, description, systemPrompt]),
+    [["Support helper", "", ""]])
+})
+
+test("creating a bot from a template leaves the blueprint to the server", async t => {
+  const { bot } = botChat()
+  const created: Record<string, unknown>[] = []
+  let blueprintRequests = 0
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots" && init?.method === "POST") {
+      created.push(JSON.parse(String(init.body)))
       return Response.json({ bot })
     }
     if (path === "/api/bots") return Response.json({ bots: [] })
-    if (path === "/api/blueprints") return Response.json({ blueprints: [
-      { id: "ubuntu-dev", name: "Ubuntu Dev", security: { allowSudo: true } },
-      { id: "portable-default", name: "Portable Kubernetes (Default)" },
-    ] })
+    if (path === "/api/blueprints") blueprintRequests++
     return Response.json({})
   })
   const { window, container, renderCatalog } = await sessionView(t)
   await renderCatalog()
   await clickButton(container, "New bot")
+  await clickButton(document, "Start from template")
   await clickButton(document.querySelector('[aria-label="Product Engineer"]')!, "Use template")
   const form = document.querySelector<HTMLFormElement>("#bot-editor")!
-  const sandbox = form.querySelector<HTMLSelectElement>("select")!
-  assert.equal(sandbox.value, "portable-default")
-  assert.equal(sandbox.selectedOptions[0]?.textContent, "Portable Kubernetes (Default)")
-  assert.equal(sandbox.querySelector('option[value="ubuntu-dev"]')?.textContent, "Ubuntu Dev (sudo)")
+  assert.equal(form.querySelector<HTMLInputElement>("input")!.value, "Product Engineer")
+  assert.doesNotMatch(form.textContent, /Sandbox|portable-default/)
   await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
-  assert.deepEqual(created, ["portable-default"])
+  assert.deepEqual(created.map(body => [body.name, "blueprintId" in body]), [["Product Engineer", false]])
+  assert.equal(blueprintRequests, 0)
+})
+
+test("an owner can edit a bot without exposing or replacing its saved blueprint", async t => {
+  const { bot: original, chat } = botChat()
+  const bot = { ...original, blueprintId: "custom-blueprint" }
+  const patches: Record<string, unknown>[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/bots/scout" && init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body))
+      patches.push(body)
+      return Response.json({ bot: { ...bot, ...body } })
+    }
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat("alex"))
+  await clickButton(container, "Settings")
+  await clickButton(document, "Edit general settings")
+  const form = document.querySelector<HTMLFormElement>("#bot-editor")!
+  assert.doesNotMatch(form.textContent, /Sandbox|custom-blueprint/)
+  await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  assert.deepEqual(patches.map(body => [body.name, body.expectedUpdatedAt, "blueprintId" in body]),
+    [[bot.name, bot.updatedAt, false]])
+  assert.equal(document.querySelector("#bot-editor"), null)
 })
 
 test("a failed MCP lookup preserves selected tools until the owner clears Manual", async t => {
@@ -1113,7 +1735,6 @@ test("a failed MCP lookup preserves selected tools until the owner clears Manual
   const { container, renderCatalog } = await sessionView(t)
   await renderCatalog()
   await clickButton(container, "New bot")
-  await clickButton(document, "Start from scratch")
   await clickButton(document, "Manual")
   const dialog = document.querySelector('[role="dialog"]')!
   const toggle = () => act(async () => dialog.querySelector<HTMLButtonElement>(".bot-connector-heading")!.click())
@@ -1287,7 +1908,7 @@ test("hiding details preserves the repository, PR draft and newly opened PR", as
   assert.equal(container.querySelector(".session-details a")?.getAttribute("href"), url)
 })
 
-test("Profiles settings label the runtime as a harness", async t => {
+test("Session presets label the runtime as a harness", async t => {
   const { renderProfiles, container } = await sessionView(t)
   await renderProfiles()
   assert.match(container.textContent!, /Save a harness and model together/)
@@ -1296,4 +1917,15 @@ test("Profiles settings label the runtime as a harness", async t => {
   assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
   await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
   assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
+})
+
+test("clicking the current People & access sidebar item leaves the tab open", async t => {
+  const { renderSettings, container } = await sessionView(t)
+  const onSelectSection = t.mock.fn()
+  await renderSettings({ section: "people-and-access", peopleTab: "roles", onSelectSection })
+  assert.equal(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent, "Roles & permissions")
+  await clickButton(container, "People & access")
+  assert.equal(onSelectSection.mock.callCount(), 0)
+  await clickButton(container, "Profile")
+  assert.deepEqual(onSelectSection.mock.calls.map(call => call.arguments), [["profile"]])
 })

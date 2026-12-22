@@ -332,7 +332,7 @@ export class SlackSteering {
         installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
       )
       if (!session) return "Start a session in this thread first."
-      return this.sessionCommands.recordFeedback(session, command.expectations, request)
+      return this.sessionCommands.sendFeedback(session, command.expectations, sender, request)
     }
     if (command?.action === "pin") {
       // Anyone who may open this session can keep it in their own sidebar.
