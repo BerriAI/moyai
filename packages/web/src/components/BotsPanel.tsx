@@ -21,7 +21,7 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
   open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
 }) {
   const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
-  const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "ubuntu-dev")
+  const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "portable-default")
   const [sandboxes, setSandboxes] = React.useState<SandboxPlugin[]>([])
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
