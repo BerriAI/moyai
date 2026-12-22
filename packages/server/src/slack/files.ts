@@ -258,7 +258,7 @@ async function upload(
 ) {
   const input = await readMetadata(stream, length)
   const { filename, requestId, text, ...target } = input
-  const { bot, channel, threadTs } = await access.resolve(target)
+  const { bot, channel, threadTs, check } = await access.fileTarget(target)
   const span = trace.getActiveSpan()
   span?.setAttributes({ "moyai.session_id": access.sessionId, "moyai.run_id": access.runId })
   const receipt = await access.once("file:" + requestId, { channel, threadTs, filename, size, text }, async () => {
@@ -288,7 +288,12 @@ async function upload(
     // The staging upload is private until completeUploadExternal. Recheck
     // membership, the current run, and the installation before publishing.
     span?.setAttribute("moyai.slack.upload_stage", "permission_recheck")
-    const current = await access.resolve({ channel, threadTs }).catch(error => {
+    const recheck = async () => {
+      const current = await access.fileTarget(target)
+      await current.check?.()
+      return current
+    }
+    const current = await recheck().catch(error => {
       if (definitelyRejected(error)) throw error
       throw new SlackUploadError("permission_check_failed")
     })
@@ -311,7 +316,7 @@ async function upload(
       span?.setAttribute("moyai.slack.completion_uncertain", true)
     }
     return { channel, fileId: ticket.file_id }
-  })
+  }, check)
 
   // A file ID proves staging only. Verify the actual destination on every
   // attempt, including replays while Slack is still processing the upload.

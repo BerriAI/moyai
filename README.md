@@ -323,7 +323,26 @@ For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and
 
 ### Microsoft Teams (preview)
 
-Moyai can also run as a Microsoft Teams bot. Register an Azure Bot, set its messaging endpoint to `https://<moyai>/hooks/teams/messages`, and set `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD` on the server. For a single-tenant bot, also set `TEAMS_TENANT_ID`. Only that tenant is accepted unless `TEAMS_ALLOWED_TENANTS` lists others. Teams needs PostgreSQL and `MOYAI_SESSION_SECRET` too.
+Moyai can also run as a Microsoft Teams bot. Teams needs PostgreSQL, `MOYAI_SESSION_SECRET`, and Moyai on a public HTTPS URL.
+
+**Add to Microsoft Teams.** An admin opens **Settings → Microsoft Teams** (or **Integrations**) and chooses **Add to Microsoft Teams**. Moyai shows a code; the admin copies it, signs in at microsoft.com/devicelogin, and approves Moyai for the organization. Moyai then, with that sign-in:
+
+1. creates a single-tenant Entra app for the bot, a client secret and its service principal (Microsoft Graph);
+2. registers a free (F0) Azure Bot in a `moyai` resource group, with the messaging endpoint `https://<moyai>/hooks/teams/messages`, and turns on its Microsoft Teams channel (Azure Resource Manager). If the admin has more than one Azure subscription, Moyai asks which to use;
+3. adds the Moyai app to the organization's Teams app catalog;
+4. checks the bot with Microsoft, stores its credentials encrypted, and starts answering without a restart.
+
+It ends with **Open in Teams**. The admin needs to be able to consent for the organization and create app registrations (Global Administrator, or Cloud Application Administrator with Teams Administrator), and Contributor on an Azure subscription. Without Teams admin rights, the bot is still connected and Moyai offers the app package to upload instead. If a step fails, Moyai removes what it created and saves nothing. Tenants whose Conditional Access blocks the device code flow need the manual setup below.
+
+Sign-in uses BerriAI's multi-tenant public client app, because each self-hosted Moyai has its own URL and can't have a redirect URI registered for it. A deployment can use its own app instead with `MOYAI_TEAMS_SETUP_CLIENT_ID`. That app needs:
+
+- Supported account types: **Accounts in any organizational directory (multitenant)**.
+- Authentication → **Allow public client flows: Yes** (device code flow). No redirect URI or client secret.
+- API permissions, all **delegated**: Microsoft Graph `Application.ReadWrite.All`, `AppCatalog.ReadWrite.All`, `offline_access`; Azure Service Management `user_impersonation`. Each customer's admin consents to them during sign-in.
+
+**Use an existing Azure Bot.** Under **Advanced**, an admin can instead create a single-tenant Azure Bot with the Microsoft Teams channel, copy the messaging endpoint into it, and enter the Microsoft app ID, tenant ID and client secret value. Choose **App package** to download the Teams app and upload it as a custom app.
+
+Enter a new secret for the same app and tenant to rotate it. Changing the app or tenant ID means everyone links again. Instead of the in-app setup, a deployment can set `TEAMS_APP_ID`, `TEAMS_APP_PASSWORD`, and optionally `TEAMS_TENANT_ID` and `TEAMS_ALLOWED_TENANTS` on the server; settings saved in Moyai take precedence.
 
 In Teams, mention Moyai in a channel or chat, or DM it. Moyai replies in the same chat or reply chain. Send `link` to the bot in a DM to get a private code, then open **Integrations → Link Microsoft Teams** in Moyai and paste it. Send `unlink` to remove it. If your Moyai sign-in lapses, the bot sends a button that signs you back in. Approval requests link back to Moyai.
 

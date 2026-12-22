@@ -27,6 +27,7 @@ import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecret
 import { resolveSettingsSection, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
+const MicrosoftTeams = React.lazy(() => import("./MicrosoftTeams"))
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
@@ -72,6 +73,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["memory", "Memory", Brain],
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
+    ["microsoft-teams", "Microsoft Teams", MessagesSquare],
     ["github", "GitHub", Github],
     ["cloud-access", "Cloud access", Cloud],
   ]
@@ -149,6 +151,9 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
               <PanelHeader title="Slack" />
               <SlackAccess allowToolChoice={account?.gatewaySignIn} />
             </section>)}
+        {active === "microsoft-teams" && admin && <React.Suspense fallback={<p role="status">Loading Teams settings…</p>}>
+          <MicrosoftTeams allowToolChoice={account?.gatewaySignIn} />
+        </React.Suspense>}
         {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
         {active === "github" && <section className="settings-section">
           <PanelHeader title="GitHub" />
@@ -390,7 +395,7 @@ const PERMISSIONS: Array<[string, boolean]> = [
   ["Add, edit, disable, and remove users", false],
   ["Change anyone’s role", false],
   ["Configure single sign-on", false],
-  ["Connect the Slack workspace", false],
+  ["Connect Slack and Microsoft Teams workspace bots", false],
 ]
 
 function RolesSettings() {

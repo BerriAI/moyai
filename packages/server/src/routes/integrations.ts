@@ -1,7 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
-import { ConnectionSchema, IntegrationProviderSchema, McpServerId, type Automation, type IntegrationProvider } from "@moyai/shared"
+import { ConnectionSchema, IntegrationProviderSchema, McpServerId, annotateInstalled, mergeConnectorCatalog, type Automation, type IntegrationProvider } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { ConnectorOAuthError, type ConnectorOAuth } from "../gateway/connector-oauth.js"
@@ -132,11 +132,20 @@ export function registerIntegrationRoutes(
       const bot = botId ? await store.getBot(botId) : undefined
       if (botId && bot?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found." })
       const selection = bot?.mcpAccess
-      const servers = await gateway.listMcpServers(user.id)
-      const mcps = Array.isArray(selection)
+      const [servers, entries] = await Promise.all([
+        gateway.listMcpServers(user.id),
+        // A bot's tool picker only needs installed servers.
+        botId ? undefined : gateway.listMcpCatalog(user.id),
+      ])
+      const installed = Array.isArray(selection)
         ? servers.filter(server => selection.some(entry => entry.serverId === server.id)) : servers
-      if (connectorFlow) await connectorFlow.decorateAuthStatus(user.id, mcps)
-      return { mcps, ...await gateway.endpoints() }
+      if (connectorFlow) await connectorFlow.decorateAuthStatus(user.id, installed)
+      // `catalog` is absent (not empty) when the gateway has no catalog, so the page shows installed servers only.
+      const mcps = entries ? annotateInstalled(installed, entries) : installed
+      return {
+        mcps, ...(entries && { catalog: mergeConnectorCatalog(entries, installed) }),
+        ...await gateway.endpoints(),
+      }
     } catch (error) {
       if (error instanceof SignInRequired || error instanceof AccountError) throw error
       return reply.status(502).send({

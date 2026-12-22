@@ -14,6 +14,7 @@ import {
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
   RunnerGitRebase,
+  type RunnerGitCheckoutMismatch,
   type RunnerGitPushConflictReason,
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
@@ -625,8 +626,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     } catch (error) {
       if (error instanceof GitPushError) {
         recordGitFailure("push", error.reason ?? "invalid_relay", "GitPushError", error.checkoutMismatch)
-        return reply.status(error.statusCode).send({ error: error.message, reason: error.statusCode === 409 ? error.reason : undefined })
+        const mismatch = error.checkoutMismatch
+        const checkoutMismatch: RunnerGitCheckoutMismatch | undefined = mismatch && mismatch !== "unresolved"
+          ? mismatch === "repository" ? "checkout_origin" : `checkout_${mismatch}`
+          : undefined
+        return reply.status(error.statusCode).send({
+          error: error.message, reason: error.statusCode === 409 ? error.reason : undefined, checkoutMismatch,
+        })
       }
+      trace.getActiveSpan()?.setAttribute("moyai.git.push.error_class", "runner_internal")
       recordGitFailure("push", "unexpected_error", "Error")
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
     } finally {
@@ -984,6 +992,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     const emit = (event: RunnerStreamEvent) => {
       if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
+      // Chat replies need every complete message. A personal-secret turn withholds
+      // its deltas, so a complete message (redacted as a whole) is the only way
+      // the transcript can place narration between that turn's tool calls.
+      if (event.type === "message" && !parsed.streamMessages) {
+        if (hasPersonalSecrets) stream.emit(event, secrets)
+        return
+      }
       if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
       if (event.type === "tool_call" && event.name === "Compact conversation") {
         reportLongWait("I’m compacting the conversation so I can continue.")

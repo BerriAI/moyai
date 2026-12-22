@@ -16,6 +16,7 @@ Every session can coordinate work within its permissions. Bot sessions manage th
 - \`read_session\`: Read bounded conversation messages (\`limit\`, \`beforeSeq\`) from a session in your scope.
 - \`interrupt_session\`: Stop an active turn in another session.
 - \`delete_session\`: Remove an idle session you no longer need.
+- \`set_session_title\`: Name this session in the sidebar with 2 to 6 words that say what the work is. Call it once after you understand the task, for example after reading a linked issue. A title the user chose is kept.
 - \`list_bots\` / \`delegate_to_bot\`: Discover enabled bots and delegate background tasks whose results report back to your session.
 - \`list_automations\` / \`create_automation\` / \`update_automation\` / \`delete_automation\` / \`run_automation\`: Manage standalone scheduled (five-field \`cronExpression\` + IANA \`timezone\`) and webhook/Slack automations that spawn a fresh session on each run. Prefer these over \`schedule_task\` for any recurring or standalone automation so it appears in the Live Automations view and runs in a clean sandbox. After creating one, offer or call \`run_automation\` to verify it works immediately.
 
