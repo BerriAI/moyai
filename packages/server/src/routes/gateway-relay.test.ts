@@ -554,16 +554,17 @@ async function mcpRelay(t: TestContext) {
   const begun = await login.begin()
   const cookie = await login.finish(begun.flow, new URL(begun.url).searchParams.get("state"), "code")
   const user = await login.identify(cookie)
-  const caller = async (runId: string) => {
+  const caller = async (runId: string, connectorId?: string) => {
     const session = await server.orchestrator.createSession({ userId: user.id })
     await store.updateSession(session.id, { sandboxId: "mcp-shared-sandbox" })
     const run = await store.createRun({
       id: runId, sessionId: session.id, operationKey: "mcp-shared-op", status: "running", prompt: "list tools",
-      initiatorUserId: user.id, initiatorSource: "web",
+      initiatorUserId: user.id, initiatorSource: connectorId ? "connector" : "web",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: "mcp-shared-sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
-    const access = await gateway.runnerAccess(user.id, run.id, "mcp-shared-trace", true)
+    const access = await new GatewayCredentials(store, gateway).forTurn(run, session, "mcp-shared-trace",
+      !connectorId, undefined, undefined, connectorId ? { connectorId } : undefined)
     return (payload: object, headers: Record<string, string> = {}) => app.inject({
       method: "POST", url: "/api/internal/gateway/mcp",
       headers: { authorization: `Bearer ${access.gatewayMcpToken}`, ...headers }, payload,
@@ -572,6 +573,29 @@ async function mcpRelay(t: TestContext) {
   const runId = "mcp-shared-run"
   return { send: await caller(runId), runId, caller, login, relayLogin, store, user }
 }
+
+it("discovers and calls the authorized connector without replaying the pre-consent catalog", async t => {
+  const scopes: Array<string | null> = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    const { id, method } = JSON.parse(String(init?.body))
+    const scope = new Headers(init?.headers).get("x-mcp-servers")
+    scopes.push(scope)
+    const tools = scope ? [{ name: "linear-read", inputSchema: { type: "object" } }] : []
+    return Response.json({ jsonrpc: "2.0", id, result: method === "tools/list" ? { tools } : { content: [] } })
+  })
+  const { send, caller } = await mcpRelay(t)
+  const list = { jsonrpc: "2.0", id: 1, method: "tools/list" }
+  assert.deepEqual((await send(list)).json().result.tools, [])
+  const resume = await caller("consent-run", "linear")
+  const response = await resume(list)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(response.json().result.tools[0].name, "linear-read")
+  assert.equal((await resume({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "linear-read" } })).statusCode, 200)
+  assert.deepEqual(scopes, [null, "linear", "linear"])
+})
 
 it("lowers only newer date-based MCP protocol versions to the supported revision", () => {
   assert.equal(clampMcpProtocolVersion("2026-07-28"), "2025-11-25")

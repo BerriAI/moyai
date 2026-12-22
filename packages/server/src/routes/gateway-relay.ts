@@ -248,7 +248,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             runId: run.id, sessionId: session.id, userId: grantPrincipal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
           })) return refuseInactive("grant_inactive")
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
-        if (access.service && inlineMcp) return refuseInactive("service_inline_mcp")
+        if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
         if (automation && !access.service &&
           (!mcp || !access.task || (await automationMcpCreator(store, run, session))?.teamId !== access.teamId || access.teamId === undefined)) {
           return refuseInactive("automation_access")
