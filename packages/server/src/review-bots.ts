@@ -1,6 +1,6 @@
 import type { PullRequestBotReview } from "@moyai/shared"
 
-interface CheckRun { id: number; name: string; status: string; conclusion: string | null; html_url?: string | null }
+interface CheckRun { id: number; name: string; status: string; conclusion: string | null; html_url?: string | null; app?: { slug?: string } | null }
 interface Comment { user: { login: string } | null; body: string | null; html_url: string }
 interface Review { user: { login: string } | null }
 
@@ -9,8 +9,10 @@ const checkBots = [
   { name: "Bugbot", check: "Cursor Bugbot", login: "cursor[bot]" },
   { name: "Veria", check: "Veria AI - PR Review", login: "veria-ai[bot]" },
 ]
-const checkNames = new Set(checkBots.map(bot => bot.check))
-export const isReviewBotCheck = (name: string) => checkNames.has(name)
+type CheckSource = Pick<CheckRun, "name" | "app">
+/** Any app can use a bot's check name, so match the app that posted it too. An app's login is its slug. */
+const postedBy = (run: CheckSource, bot: typeof checkBots[number]) => run.name === bot.check && `${run.app?.slug}[bot]` === bot.login
+export const isReviewBotCheck = (run: CheckSource) => checkBots.some(bot => postedBy(run, bot))
 
 const GREPTILE = "greptile-apps[bot]"
 
@@ -35,8 +37,9 @@ export function reviewBots(input: { headSha: string; checkRuns: CheckRun[]; comm
   return [
     // Greptile was here but left no summary we recognize. Don't let the other bots pass without it.
     ...greptile ? [greptile] : seen.has(GREPTILE) ? [{ name: "Greptile", state: "outdated" as const }] : [],
-    ...checkBots.flatMap(({ name, check, login }): PullRequestBotReview[] => {
-      const run = input.checkRuns.filter(item => item.name === check).sort((a, b) => b.id - a.id)[0]
+    ...checkBots.flatMap((bot): PullRequestBotReview[] => {
+      const { name, login } = bot
+      const run = input.checkRuns.filter(item => postedBy(item, bot)).sort((a, b) => b.id - a.id)[0]
       if (!run) return seen.has(login) ? [{ name, state: "outdated" }] : []
       return [{
         name, ...(run.html_url && { url: run.html_url }),

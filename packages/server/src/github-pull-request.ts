@@ -60,7 +60,7 @@ function checkState(status: string, conclusion: string | null): PullRequestCheck
 const CheckRunsSchema = z.object({
   check_runs: z.object({
     id: z.number(), name: z.string(), status: z.string(), conclusion: z.string().nullable(), html_url: z.string().nullish(),
-    app: z.object({ id: z.number() }).nullish(), check_suite: z.object({ id: z.number() }).nullish(),
+    app: z.object({ id: z.number(), slug: z.string().optional() }).nullish(), check_suite: z.object({ id: z.number() }).nullish(),
   }).array(),
 }).transform(page => page.check_runs)
 const WorkflowRunsSchema = z.object({
@@ -94,7 +94,7 @@ export function latestChecks(checkRuns: z.output<typeof CheckRunsSchema>, status
     ...[...runs.values()].map(run => ({
       name: run.name,
       // Bugbot reports findings as neutral.
-      state: isReviewBotCheck(run.name) && run.conclusion === "neutral" ? "failed" as const : checkState(run.status, run.conclusion),
+      state: isReviewBotCheck(run) && run.conclusion === "neutral" ? "failed" as const : checkState(run.status, run.conclusion),
       ...(run.html_url && { url: run.html_url }),
     })),
     ...statuses.map(status => ({
@@ -227,7 +227,7 @@ export async function pullRequestDetails(github: PullRequestGitHub, userId: stri
       ...(file.patch !== undefined && { patch: file.patch }),
     })),
     // A bot's run moves to its own list. Without that list it stays here, so its failure still shows.
-    checks: checkResults && latestChecks(bots ? checkResults.runs.filter(run => !isReviewBotCheck(run.name)) : checkResults.runs,
+    checks: checkResults && latestChecks(bots ? checkResults.runs.filter(run => !isReviewBotCheck(run)) : checkResults.runs,
       checkResults.statuses, checkResults.workflows),
     bots,
     reviews: reviews && latestReviews(reviews),

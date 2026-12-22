@@ -89,7 +89,7 @@ function Confirm({ sessionId, pullRequest, action, details, onClose, onDone }: {
     </header>
     <p className="pull-request-confirm-route">
       <code>{details.branch}</code><ArrowRight size={13} aria-label="into" /><code>{details.baseBranch}</code>
-      <span>{files} <span className="diff-added">+{details.additions}</span> <span className="diff-removed">−{details.deletions}</span></span>
+      <span>{files}{details.additions !== null && details.deletions !== null && <> <span className="diff-added">+{details.additions}</span> <span className="diff-removed">−{details.deletions}</span></>}</span>
     </p>
     {action === "merge" ? <>
       <p className="pull-request-confirm-status" data-tone={status.tone}><StatusIcon size={14} aria-hidden /><strong>{status.value}</strong><span>{status.detail}</span></p>

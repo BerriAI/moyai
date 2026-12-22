@@ -137,7 +137,7 @@ it("still shows the pull request when merge settings cannot be read", async () =
 })
 
 it("lists review bots apart from checks, and as unknown when comments cannot be read", async () => {
-  const checks = { [`commits/${sha}/check-runs`]: () => Response.json({ check_runs: [run(1, "verify", "success"), run(2, "Cursor Bugbot", "neutral")] }) }
+  const checks = { [`commits/${sha}/check-runs`]: () => Response.json({ check_runs: [run(1, "verify", "success"), { ...run(2, "Cursor Bugbot", "neutral"), app: { id: 1210556, slug: "cursor" } }] }) }
   const ref = { repository: "example/project", number: 7 }
   const details = await pullRequestDetails(fakeGitHub(checks).github, "user-1", ref)
   assert.deepEqual(details.checks!.map(check => check.name), ["verify"])

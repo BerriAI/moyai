@@ -79,8 +79,9 @@ export function jobState(job: Pick<z.infer<typeof Job>, "status" | "allow_failur
     case "success": return "passed"
     case "failed": return job.allow_failure ? "skipped" : "failed"
     case "canceled": return "failed"
-    case "skipped":
-    case "manual": return "skipped"
+    case "skipped": return "skipped"
+    // Without allow_failure the pipeline waits for someone to start it.
+    case "manual": return job.allow_failure ? "skipped" : "pending"
     default: return "pending"
   }
 }
@@ -138,13 +139,19 @@ export async function gitlabMergeRequestDetails(client: GitLabClient, tokens: { 
     return diffs.slice(0, MAX_FILES)
   }
   const readChecks = async (): Promise<PullRequestCheck[]> => {
-    const pipelines = parse(Pipeline.array(), (await get(`${base}/pipelines`)).data)
-    const pipeline = pipelines.find(item => item.sha === headSha)
+    // Newest first. A missing page could hide the head commit's pipeline, or a failed job behind a pass.
+    const tooMany = () => new GitAccessError("GitLab returned too many results to read them all.", 502)
+    let pipeline: z.infer<typeof Pipeline> | undefined
+    for (let page: string | null = "1", count = 0; page && !pipeline; count++) {
+      if (count >= MAX_PAGES) throw tooMany()
+      const result = await get(`${base}/pipelines?per_page=${PAGE}&page=${page}`)
+      pipeline = parse(Pipeline.array(), result.data).find(item => item.sha === headSha)
+      page = result.next
+    }
     if (!pipeline) return []
     const jobs: z.infer<typeof Job>[] = []
     for (let page: string | null = "1", count = 0; page; count++) {
-      // A missing page could hide a failure behind a pass.
-      if (count >= MAX_PAGES) throw new GitAccessError("GitLab returned too many jobs to read them all.", 502)
+      if (count >= MAX_PAGES) throw tooMany()
       const result = await get(`${project}/pipelines/${pipeline.id}/jobs?per_page=${PAGE}&page=${page}`)
       jobs.push(...parse(Job.array(), result.data))
       page = result.next
@@ -168,18 +175,23 @@ export async function gitlabMergeRequestDetails(client: GitLabClient, tokens: { 
     render().catch(() => ""),
   ])
   const files: PullRequestFile[] = diffs.map(diff => {
-    const patch = diff.too_large || diff.collapsed || !diff.diff ? undefined : diff.diff
+    const omitted = Boolean(diff.too_large || diff.collapsed)
+    const patch = omitted || !diff.diff ? undefined : diff.diff
     return {
       path: diff.new_path,
       ...(diff.renamed_file && { from: diff.old_path }),
       status: diff.new_file ? "added" : diff.deleted_file ? "deleted" : diff.renamed_file ? "renamed" : "modified",
-      ...diffCounts(diff.diff),
-      // GitLab gives no blob per file, so a viewed mark keys on the patch alone.
-      sha: null,
+      ...omitted ? { additions: null, deletions: null } : diffCounts(diff.diff),
+      // GitLab gives no blob per file. A viewed mark keys on the patch, or on the commit when there is none.
+      sha: patch === undefined ? headSha : null,
       ...(patch !== undefined && { patch }),
     }
   })
   const changed = Number.parseInt(mr.changes_count ?? "", 10)
+  // "1000+" parses to 1000, which still says some files are only on GitLab.
+  const changedFiles = Number.isFinite(changed) ? Math.max(changed, files.length) : files.length
+  const total = (key: "additions" | "deletions") => changedFiles > files.length ? null
+    : files.reduce<number | null>((sum, file) => sum === null || file[key] === null ? null : sum + file[key], 0)
   return {
     provider: "GitLab",
     noun: "merge request",
@@ -194,10 +206,9 @@ export async function gitlabMergeRequestDetails(client: GitLabClient, tokens: { 
     branch: mr.source_branch,
     baseBranch: mr.target_branch,
     headSha,
-    additions: files.reduce((sum, file) => sum + file.additions, 0),
-    deletions: files.reduce((sum, file) => sum + file.deletions, 0),
-    // "1000+" parses to 1000, which still says some files are only on GitLab.
-    changedFiles: Number.isFinite(changed) ? Math.max(changed, files.length) : files.length,
+    additions: total("additions"),
+    deletions: total("deletions"),
+    changedFiles,
     files,
     checks,
     // Review bots report on GitHub. None are recognized on GitLab yet, so none are listed.

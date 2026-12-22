@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
-import { absoluteGitLabHtml, changeGitLabMergeRequest, diffCounts, gitlabMergeRequestDetails, gitlabMergeState, type GitLabClient } from "./gitlab-merge-request.js"
+import { absoluteGitLabHtml, changeGitLabMergeRequest, diffCounts, gitlabMergeRequestDetails, gitlabMergeState, jobState, type GitLabClient } from "./gitlab-merge-request.js"
 
 const ORIGIN = "https://gitlab.example.com"
 const PROJECT = "payments/core/api"
@@ -21,7 +21,7 @@ function fakeGitLab(overrides: Record<string, unknown> = {}) {
       { old_path: "a.ts", new_path: "a.ts", diff: "@@ -1 +1,2 @@\n-x\n+y\n+z\n", new_file: false, renamed_file: false, deleted_file: false },
       { old_path: "old.ts", new_path: "new.ts", diff: "", new_file: false, renamed_file: true, deleted_file: false },
     ],
-    [`${base}/merge_requests/4/pipelines`]: [{ id: 9, sha: SHA, status: "failed" }, { id: 8, sha: "b".repeat(40), status: "success" }],
+    [`${base}/merge_requests/4/pipelines?per_page=100&page=1`]: [{ id: 9, sha: SHA, status: "failed" }, { id: 8, sha: "b".repeat(40), status: "success" }],
     [`${base}/pipelines/9/jobs?per_page=100&page=1`]: [
       { id: 1, name: "test", status: "success", web_url: `${ORIGIN}/j/1` },
       { id: 2, name: "lint", status: "failed", allow_failure: true },
@@ -40,6 +40,7 @@ function fakeGitLab(overrides: Record<string, unknown> = {}) {
       calls.push({ path, token, method, ...(init.body ? { body: JSON.parse(String(init.body)) } : {}) })
       if (method === "PUT") return Response.json({})
       const body = routes[path]
+      if (body instanceof Response) return body.clone()
       return body === undefined ? new Response("", { status: 404 }) : Response.json(body)
     },
   }
@@ -66,7 +67,7 @@ it("reads a merge request into the same shape as a GitHub pull request", async (
 })
 
 it("says unknown, never passed, when GitLab won't return the pipeline or approvals", async () => {
-  const { client } = fakeGitLab({ [`${base}/merge_requests/4/pipelines`]: undefined, [`${base}/merge_requests/4/approvals`]: undefined })
+  const { client } = fakeGitLab({ [`${base}/merge_requests/4/pipelines?per_page=100&page=1`]: undefined, [`${base}/merge_requests/4/approvals`]: undefined })
   const details = await gitlabMergeRequestDetails(client, { read: "bot-token" }, KEY, ref)
   assert.equal(details.checks, null)
   assert.equal(details.reviews, null)
@@ -99,4 +100,28 @@ it("refuses a merge GitLab is blocking", async () => {
   })
   await assert.rejects(changeGitLabMergeRequest(client, "t", ref, { repository: KEY, number: 4, action: "merge", method: "merge", headSha: SHA }), /blocking/)
   assert.ok(!calls.some(call => call.method === "PUT"))
+})
+
+it("waits for a manual job unless the pipeline may skip it", () => {
+  assert.equal(jobState({ status: "manual", allow_failure: false }), "pending")
+  assert.equal(jobState({ status: "manual", allow_failure: true }), "skipped")
+})
+
+it("finds the head commit's pipeline on a later page", async () => {
+  const { client } = fakeGitLab({
+    [`${base}/merge_requests/4/pipelines?per_page=100&page=1`]: Response.json([{ id: 8, sha: "b".repeat(40), status: "success" }], { headers: { "x-next-page": "2" } }),
+    [`${base}/merge_requests/4/pipelines?per_page=100&page=2`]: [{ id: 9, sha: SHA, status: "failed" }],
+  })
+  const details = await gitlabMergeRequestDetails(client, { read: "t" }, KEY, ref)
+  assert.equal(details.checks!.length, 3)
+})
+
+it("gives no line counts for a diff GitLab leaves out, and ties its viewed mark to the commit", async () => {
+  const { client } = fakeGitLab({ [`${base}/merge_requests/4/diffs?per_page=100&page=1`]: [
+    { old_path: "a.ts", new_path: "a.ts", diff: "@@ -1 +1 @@\n-x\n+y\n", new_file: false, renamed_file: false, deleted_file: false },
+    { old_path: "big.ts", new_path: "big.ts", diff: "", new_file: false, renamed_file: false, deleted_file: false, too_large: true },
+  ] })
+  const details = await gitlabMergeRequestDetails(client, { read: "t" }, KEY, ref)
+  assert.deepEqual(details.files.map(file => [file.additions, file.deletions, file.sha]), [[1, 1, null], [null, null, SHA]])
+  assert.deepEqual([details.additions, details.deletions], [null, null])
 })

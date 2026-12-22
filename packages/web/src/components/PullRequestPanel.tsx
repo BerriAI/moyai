@@ -127,8 +127,8 @@ function StatusRow({ label, fact }: { label: string; fact: Fact }) {
   </li>
 }
 
-const Counts = ({ additions, deletions }: Pick<PullRequestFile, "additions" | "deletions">) =>
-  <span className="pull-request-counts"><span className="diff-added">+{additions}</span> <span className="diff-removed">−{deletions}</span></span>
+const Counts = ({ additions, deletions }: Pick<PullRequestFile, "additions" | "deletions">) => additions === null || deletions === null ? null
+  : <span className="pull-request-counts"><span className="diff-added">+{additions}</span> <span className="diff-removed">−{deletions}</span></span>
 
 function FileStatus({ status }: Pick<PullRequestFile, "status">) {
   const { letter, label } = STATUS_LABELS[status]
@@ -266,6 +266,7 @@ function Files({ details, path, onSelect, shortcuts }: {
         <Button size="icon" variant="ghost" aria-label="Previous file" title="Previous file (K)" disabled={index === 0} onClick={() => step(-1)}><ChevronUp /></Button>
         <Button size="icon" variant="ghost" aria-label="Next file" title="Next file (J)" disabled={index === files.length - 1} onClick={() => step(1)}><ChevronDown /></Button>
       </div>
+      <div className="pull-request-omitted"><Omitted details={details} /></div>
       <div className="workspace-body" ref={body}>
         {diff ? <DiffView diff={diff} />
           : <p className="workspace-note"><span>{file.status === "renamed" && !file.additions && !file.deletions ? "Renamed without changes."

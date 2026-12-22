@@ -31,8 +31,9 @@ export interface PullRequestFile {
   /** The path before a rename. */
   from?: string
   status: "added" | "modified" | "deleted" | "renamed"
-  additions: number
-  deletions: number
+  /** Null when the host leaves the diff out without saying how large it is. */
+  additions: number | null
+  deletions: number | null
   /** Blob after the change, so a viewer can tell when a file changed again. */
   sha: string | null
   /** Unified hunks. Absent for binary files and diffs GitHub considers too large. */
@@ -76,8 +77,9 @@ export interface PullRequestDetails {
   branch: string
   baseBranch: string
   headSha: string
-  additions: number
-  deletions: number
+  /** Null when some files have no count. */
+  additions: number | null
+  deletions: number | null
   changedFiles: number
   files: PullRequestFile[]
   /** Null when GitHub would not return them, so the page can say so instead of implying a pass. */
