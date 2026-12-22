@@ -89,6 +89,20 @@ export type GitProviderId = "gitlab"
 export type GitProviderStatus = { configured: false } | {
   configured: true; host: string; url: string; oauth: boolean; bot: boolean; webhook: boolean; connected: boolean; username: string | null
 }
+export interface GitProviderAdminSettings {
+  configured: boolean
+  url: string | null
+  clientId: string | null
+  hasClientSecret: boolean
+  hasBotToken: boolean
+  oauthCallbackUrl: string
+}
+export interface GitProviderAdminInput {
+  url: string
+  clientId?: string | null
+  clientSecret?: string | null
+  botToken?: string | null
+}
 
 export interface ModelItem {
   id: string
@@ -291,6 +305,18 @@ export const api = {
   gitProviderStatus: (id: GitProviderId) => req<GitProviderStatus>(`/api/${id}/status`),
   gitProviderRepositories: (id: GitProviderId) => req<{ repositories: GitHubRepository[]; organization: string | null }>(`/api/${id}/repositories`),
   disconnectGitProvider: (id: GitProviderId) => req<{ ok: true }>(`/api/${id}/disconnect`, { method: "POST" }),
+  gitProviderAdminSettings: (id: GitProviderId) => req<GitProviderAdminSettings>(`/api/admin/integrations/${id}`),
+  saveGitProviderAdminSettings: (id: GitProviderId, input: GitProviderAdminInput) => req<GitProviderAdminSettings>(`/api/admin/integrations/${id}`, {
+    method: "PUT", body: JSON.stringify(input),
+  }),
+  clearGitProviderAdminSettings: (id: GitProviderId) => req<{ ok: true }>(`/api/admin/integrations/${id}`, { method: "DELETE" }),
+  gitProviderWebhookSettings: (id: GitProviderId) => req<{ configured: boolean; url: string }>(`/api/admin/integrations/${id}/webhook`),
+  generateGitProviderWebhookSecret: (id: GitProviderId) => req<{ configured: true; url: string; secret: string }>(`/api/admin/integrations/${id}/webhook`, {
+    method: "POST",
+  }),
+  saveGitProviderWebhookSecret: (id: GitProviderId, secret: string | null) => req<{ configured: boolean; url: string }>(`/api/admin/integrations/${id}/webhook`, {
+    method: "PUT", body: JSON.stringify({ secret }),
+  }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),

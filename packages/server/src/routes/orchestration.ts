@@ -418,7 +418,7 @@ export function registerOrchestration(
         prompt: wakePrompt,
       },
     }, async ({ prompt, ...watch }) => scheduled(async () => {
-      const { provider } = orchestrator.git.registry.route(watch.repository)
+      const { provider } = await orchestrator.git.registry.route(watch.repository)
       if (!await provider.webhookSecret()) {
         throw new SessionWakeError("orchestration.webhook_unconfigured", `Configure the ${provider.label} webhook before adding watches.`)
       }

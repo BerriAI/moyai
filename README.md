@@ -378,7 +378,7 @@ To start with single sign-on already connected, also set `auth.sso.issuer`, `aut
 
 ## GitHub organization access
 
-A Moyai administrator can connect an existing GitHub App from **Settings > Organization > GitHub** and approve repositories in GitHub. Users then link their GitHub accounts so their harnesses can discover the repositories they can access. See [Connect GitHub](docs/connect-github.md).
+A Moyai administrator can connect an existing GitHub App from **Settings → Connections → Workspace apps → Git providers → GitHub** and approve repositories in GitHub. Users then link their GitHub accounts so their harnesses can discover the repositories they can access. See [Connect GitHub](docs/connect-github.md).
 
 ## Workload identity (OIDC)
 
