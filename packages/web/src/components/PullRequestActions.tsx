@@ -22,7 +22,7 @@ export function PullRequestActions({ sessionId, pullRequest, details, onChanged 
   const Icon = status.tone === "success" ? Check : status.tone === "danger" ? X : Clock
   return <footer className="pull-request-actions">
     {details.state === "open" ? <>
-      <div data-tone={status.tone} role="status"><Icon size={14} aria-hidden /><span><strong>{status.value}</strong><small>{status.detail}</small>{note && <small>{note}</small>}</span></div>
+      <div data-tone={status.tone} role="status"><Icon size={14} aria-hidden /><span><strong title={status.detail}>{status.value}</strong>{status.tone !== "success" && <small>{status.detail}</small>}{note && <small>{note}</small>}</span></div>
       <Button size="sm" variant="outline" disabled={!canWrite} onClick={() => ask("close")}><GitPullRequestClosed /> Close</Button>
       <Button size="sm" disabled={!status.canMerge} onClick={() => ask("merge")}><GitMerge /> Merge</Button>
     </> : <>

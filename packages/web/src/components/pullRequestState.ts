@@ -15,12 +15,6 @@ export function trackedPullRequest(session: Pick<Session, "pullRequests">, opene
     .find(pr => pullRequestKey(pr) === pullRequestKey({ repository: opened.repository, number }))
 }
 
-/** Changed lines, not files: a one-line edit across many files is still quick to read. */
-export function pullRequestSize({ additions, deletions }: Pick<PullRequestDetails, "additions" | "deletions">) {
-  const lines = additions + deletions
-  return lines < 250 ? "Small" : lines < 1_000 ? "Medium" : "Large"
-}
-
 type Tone = "success" | "danger" | "warning" | "muted"
 export interface Fact { value: string; detail: string; tone: Tone }
 
@@ -46,7 +40,7 @@ export function reviewFact(reviews: PullRequestDetails["reviews"]): Fact {
   if (blocked) return { value: "Changes requested", detail: blocked, tone: "danger" }
   const approved = names("approved")
   return approved ? { value: "Approved", detail: approved, tone: "success" }
-    : { value: "None yet", detail: "Nobody has approved", tone: "muted" }
+    : { value: "None yet", detail: "", tone: "muted" }
 }
 
 /** Screenshots in the description. Badges are SVGs, which GitHub proxies but keeps the original address of. */

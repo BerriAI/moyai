@@ -1,5 +1,5 @@
 import React from "react"
-import { Check, ChevronDown, ChevronRight, ChevronUp, Clock, ExternalLink, GitMerge, GitPullRequest, GitPullRequestClosed, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
+import { Check, ChevronDown, ChevronRight, ChevronUp, Circle, Clock, ExternalLink, GitMerge, GitPullRequest, GitPullRequestClosed, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
 import type { PullRequestDetails, PullRequestFile, PullRequestRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -9,7 +9,7 @@ import { PullRequestActions } from "./PullRequestActions"
 import { SearchSelect } from "./SearchSelect"
 import { DiffView, STATUS_LABELS } from "./WorkspacePanel"
 import { parseUnifiedDiff } from "./diff"
-import { botsFact, botStates, checksFact, descriptionImages, filesByFolder, isViewed, pullRequestKey, pullRequestSize, reviewFact, viewMark, type Fact, type ViewedFiles } from "./pullRequestState"
+import { botsFact, botStates, checksFact, descriptionImages, filesByFolder, isViewed, pullRequestKey, reviewFact, viewMark, type Fact, type ViewedFiles } from "./pullRequestState"
 import "./workspace.css"
 import "./pull-request.css"
 
@@ -71,10 +71,6 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
     return () => window.clearInterval(timer)
   }, [pollMs, loading])
 
-  const openFile = (file?: string) => {
-    setPath(file)
-    setTab("files")
-  }
   // The whole panel takes the shortcuts, since expanding it or switching tabs leaves focus in the toolbar.
   const shortcuts = React.useRef<(key: string) => boolean>(null)
   const onKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
@@ -112,20 +108,20 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
       {details ? `Showing the last loaded version. ${error}` : error}
     </p>}
     {!details ? !error && <p className="workspace-note" role="status"><LoaderCircle size={14} className="spinning" aria-hidden /> Loading pull request…</p>
-      : tab === "overview" ? <Overview details={details} onOpenFile={openFile} />
+      : tab === "overview" ? <Overview details={details} />
         : <Files key={key} details={details} path={path} onSelect={setPath} shortcuts={shortcuts} />}
     {details && <PullRequestActions key={`actions-${key}`} sessionId={sessionId} pullRequest={current} details={details}
       onChanged={() => setRefresh(value => value + 1)} />}
   </aside>
 }
 
-function FactCell({ label, fact }: { label: string; fact: Fact }) {
-  const Icon = fact.tone === "success" ? Check : fact.tone === "danger" ? X : fact.tone === "warning" ? Clock : undefined
-  return <div className="pull-request-fact">
-    <dt>{label}</dt>
-    <dd data-tone={fact.tone}>{Icon && <Icon size={14} aria-hidden />}{fact.value}</dd>
-    <dd title={fact.detail}>{fact.detail}</dd>
-  </div>
+/** One line per question: did checks pass, did the bots pass, has anyone approved. */
+function StatusRow({ label, fact }: { label: string; fact: Fact }) {
+  const Icon = fact.tone === "success" ? Check : fact.tone === "danger" ? X : fact.tone === "warning" ? Clock : Circle
+  return <li data-tone={fact.tone}>
+    <Icon size={14} aria-hidden /><span>{label}</span>
+    <strong>{fact.value}</strong>{fact.detail && <small title={fact.detail}>{fact.detail}</small>}
+  </li>
 }
 
 const Counts = ({ additions, deletions }: Pick<PullRequestFile, "additions" | "deletions">) =>
@@ -136,7 +132,7 @@ function FileStatus({ status }: Pick<PullRequestFile, "status">) {
   return <span className={`workspace-status status-${status}`} title={label} aria-label={label}>{letter}</span>
 }
 
-function Overview({ details, onOpenFile }: { details: PullRequestDetails; onOpenFile: (path?: string) => void }) {
+function Overview({ details }: { details: PullRequestDetails }) {
   const images = React.useMemo(() => descriptionImages(details.bodyHtml), [details.bodyHtml])
   const dialog = React.useRef<HTMLDialogElement>(null)
   const [preview, setPreview] = React.useState<{ src: string; alt: string }>()
@@ -146,19 +142,13 @@ function Overview({ details, onOpenFile }: { details: PullRequestDetails; onOpen
     <h2>{details.title} <span>#{details.number}</span></h2>
     <p className="pull-request-byline">
       <span className="pull-request-state" data-state={details.state}><Icon size={13} aria-hidden /> {details.draft && details.state === "open" ? "Draft" : label}</span>
-      {" "}{details.author} · <code>{details.branch}</code> into <code>{details.baseBranch}</code>
+      {" "}<code>{details.branch}</code> into <code>{details.baseBranch}</code> · {details.changedFiles} {details.changedFiles === 1 ? "file" : "files"} <Counts {...details} />
     </p>
-    <dl className="pull-request-facts">
-      <div className="pull-request-fact">
-        <dt>Size</dt>
-        <dd>{pullRequestSize(details)}</dd>
-        <dd>{details.changedFiles} {details.changedFiles === 1 ? "file" : "files"} <Counts {...details} /></dd>
-      </div>
-      <FactCell label="Images" fact={{ value: images.length ? String(images.length) : "None", detail: images.length ? "In the description" : "Not in the description", tone: "muted" }} />
-      <FactCell label="Checks" fact={checksFact(details.checks)} />
-      <FactCell label="Review bots" fact={botsFact(details.bots)} />
-      <FactCell label="Review" fact={reviewFact(details.reviews)} />
-    </dl>
+    <ul className="pull-request-status" aria-label="Status">
+      <StatusRow label="Checks" fact={checksFact(details.checks)} />
+      <StatusRow label="Review bots" fact={botsFact(details.bots)} />
+      <StatusRow label="Approval" fact={reviewFact(details.reviews)} />
+    </ul>
     {failed.length > 0 && <section aria-label="Failed checks">
       <h3>Failed checks</h3>
       <ul className="pull-request-files">{failed.map((check, index) => <li key={`${index}:${check.name}`}>
@@ -185,19 +175,10 @@ function Overview({ details, onOpenFile }: { details: PullRequestDetails; onOpen
         <img src={image.src} alt={image.alt || `Image ${index + 1}`} loading="lazy" />
       </button>)}</div>
     </section>}
-    <section aria-label="Description">
-      <h3>Description</h3>
+    <details className="pull-request-description">
+      <summary><ChevronRight size={14} aria-hidden /> Description</summary>
       {details.bodyHtml ? <GitHubHtml html={details.bodyHtml} /> : <p className="management-muted">No description.</p>}
-    </section>
-    <section aria-label="Files changed">
-      <h3>Files changed</h3>
-      <ul className="pull-request-files">{details.files.map(file => <li key={file.path}>
-        <button type="button" onClick={() => onOpenFile(file.path)}>
-          <FileStatus status={file.status} /><code>{file.path}</code><Counts {...file} /><ChevronRight size={14} aria-hidden />
-        </button>
-      </li>)}</ul>
-      <Omitted details={details} />
-    </section>
+    </details>
     <dialog ref={dialog} aria-label="Image preview" onClose={() => setPreview(undefined)}
       onClick={event => { if (event.target === event.currentTarget) dialog.current?.close() }}>
       {preview && <>
