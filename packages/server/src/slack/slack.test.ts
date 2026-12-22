@@ -5569,3 +5569,34 @@ test("!pin works in a DM session and asks for a session when there is none", asy
   assert.equal((await store.getSession(starts[0].sessionId))!.pinned, undefined)
   assert.equal(starts.length, 2)
 })
+
+test("a slow Slack holds up neither this person's own sessions nor the finished check that follows", async t => {
+  const { guest, send, reply, workspace, controls, store, sessions, teammate } = await sharedWeb(t)
+  await send(reply("1700.150", "from Slack"))
+  await sessions.createSession({ title: "Mine", userId: teammate.id, teamId: teammate.teamId })
+  workspace.steering["recentMembers"].clear()
+  let release!: () => void
+  controls.lookup = () => new Promise(resolve => { release = resolve })
+  const list = async () => (await guest("GET", null)).json() as { sessions: Session[]; sharedPending?: boolean }
+  const started = Date.now()
+  const early = await list()
+  assert.ok(Date.now() - started < 4_000)
+  assert.deepEqual([early.sessions.map(session => session.title), early.sharedPending], [["Mine"], true])
+  release()
+  controls.lookup = async () => {}
+  const complete = await list()
+  assert.equal(complete.sessions.length, 2)
+  assert.equal(complete.sharedPending, undefined)
+  // A participant's list also wakes when the owner's goal changes, which leaves the session row alone.
+  const received: Session[][] = []
+  const stop = sessions.watchSessions(teammate.id, next => { received.push(next) }, () => {})
+  t.after(stop)
+  const settle = () => new Promise(resolve => setTimeout(resolve, 30))
+  await settle()
+  const before = received.length
+  const shared = complete.sessions.find(session => session.sharedBy)!
+  t.mock.method(store, "listGoals", async () => [{ sessionId: shared.id, userId: user.id, updatedAt: "2026-12-22T00:00:00Z" }] as never)
+  store["notifyUserSessions"](teammate.id)
+  await settle()
+  assert.equal(received.length, before + 1)
+})

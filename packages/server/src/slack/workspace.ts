@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
@@ -330,11 +331,14 @@ const ownedBy = (session: Pick<Session, "userId" | "teamId">, viewer: Pick<AuthU
 
 const listedTtlMs = 60_000
 const unlistedTtlMs = 10_000
+const listedPassMs = 5_000
+const listedDeadlineMs = 2_000
 const chunk = <T>(items: T[], size: number) =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size))
 
 export class SlackWorkspace extends AgentChatSurface {
   private readonly listed = new Map<string, { allowed: boolean; until: number }>()
+  private readonly listing = new Map<string, Promise<void>>()
   readonly managed: ManagedApps
   private readonly threads: SlackThreadEvents
   private readonly notices: SlackNotices
@@ -471,31 +475,43 @@ export class SlackWorkspace extends AgentChatSurface {
   }
 
   // The sessions this viewer may still open, for their sidebar. It refreshes often, so each answer is kept
-  // briefly. Opening a session or sending a message checks again.
-  async participating<T extends Pick<Session, "id" | "userId" | "teamId">>(viewer: Pick<AuthUser, "id" | "teamId">, sessions: T[]): Promise<T[]> {
+  // briefly. Opening a session or sending a message checks again. A slow Slack must not hold up the viewer's
+  // own sessions: past the deadline this returns what is known, and the check goes on for the next request.
+  async participating<T extends Pick<Session, "id" | "userId" | "teamId">>(viewer: Pick<AuthUser, "id" | "teamId">, sessions: T[]) {
     const now = Date.now()
     for (const [key, { until }] of this.listed) if (until < now) this.listed.delete(key)
-    const keyOf = (session: T) => JSON.stringify([viewer.id, viewer.teamId, session.id])
-    const known = new Map(sessions.map(session => [session.id, this.listed.get(keyOf(session))?.allowed]))
-    const unknown = sessions.filter(session => known.get(session.id) === undefined)
-    if (unknown.length) {
-      const settings = await this.current()
-      if (!settings?.botToken || !settings.workspaceId) return []
-      const { installation } = settings
-      const sender = await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })
-      if (!sender) return []
-      // Reading an owner's conversations is the expensive part, so read them once per owner.
-      const owners = new Map<string, ReturnType<WorkspaceMessages["conversations"]>>()
-      for (const batch of chunk(unknown, 10)) await Promise.all(batch.map(async session => {
-        const owner = JSON.stringify([session.userId, session.teamId])
-        if (!owners.has(owner)) owners.set(owner, this.messages.conversations(installation, { id: session.userId, teamId: session.teamId }))
-        const thread = this.boundThread(settings, session.id, await owners.get(owner)!)
-        const allowed = Boolean(thread && await this.steering.mayJoin(thread, session, sender).catch(() => false))
-        known.set(session.id, allowed)
-        this.listed.set(keyOf(session), { allowed, until: Date.now() + (allowed ? listedTtlMs : unlistedTtlMs) })
-      }))
+    const viewerKey = JSON.stringify([viewer.id, viewer.teamId])
+    const known = new Map(sessions.map(session => [session.id, this.listed.get(viewerKey + session.id)?.allowed]))
+    const unchecked = () => sessions.filter(session => (known.get(session.id) ?? this.listed.get(viewerKey + session.id)) === undefined)
+    let pending = false
+    if (unchecked().length) {
+      const running = this.listing.get(viewerKey)
+      const check = running ?? this.checkListed(viewer, unchecked(), viewerKey).finally(() => this.listing.delete(viewerKey))
+      if (!running) this.listing.set(viewerKey, check)
+      const late = await Promise.race([check.then(() => false), delay(listedDeadlineMs, true)])
+      // Another request's check may not have covered every session. A failed one is retried on the next refresh.
+      pending = late || Boolean(running && unchecked().length)
     }
-    return sessions.filter(session => known.get(session.id))
+    return { sessions: sessions.filter(session => known.get(session.id) ?? this.listed.get(viewerKey + session.id)?.allowed), pending }
+  }
+
+  private async checkListed(viewer: Pick<AuthUser, "id" | "teamId">, sessions: Pick<Session, "id" | "userId" | "teamId">[], viewerKey: string) {
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId) return
+    const { installation } = settings
+    const sender = await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })
+    if (!sender) return
+    // Reading an owner's conversations is the expensive part, so read them once per owner.
+    const owners = new Map<string, ReturnType<WorkspaceMessages["conversations"]>>()
+    for (const batch of chunk(sessions, 10)) await Promise.all(batch.map(async session => {
+      const owner = JSON.stringify([session.userId, session.teamId])
+      if (!owners.has(owner)) owners.set(owner, this.messages.conversations(installation, { id: session.userId, teamId: session.teamId }))
+      const thread = this.boundThread(settings, session.id, await owners.get(owner)!)
+      // Reuse a membership answer only within this pass, so the two caches never add up. An error is not an answer.
+      const allowed = thread ? await this.steering.mayJoin(thread, session, sender, { maxAgeMs: listedPassMs }).catch(() => undefined) : false
+      if (allowed === undefined) return
+      this.listed.set(viewerKey + session.id, { allowed, until: Date.now() + (allowed ? listedTtlMs : unlistedTtlMs) })
+    }))
   }
 
   // A participant's web message takes the same path as their Slack reply: post it in the thread

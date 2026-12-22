@@ -110,18 +110,18 @@ export function registerSessionRoutes(
       folderId: null, boardStage: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
-  async function sharedSessions(user: AuthUser): Promise<Session[]> {
-    if (!slack) return []
+  async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: boolean }> {
+    if (!slack) return { sessions: [], pending: false }
     try {
-      const joined = await slack.participating(user, await store.participatedSessions(user.id, PARTICIPATED_LIMIT))
+      const { sessions: joined, pending } = await slack.participating(user, await store.participatedSessions(user.id, PARTICIPATED_LIMIT))
       const owners = new Map<string, ReturnType<typeof sharedFields>>()
-      return await Promise.all(joined.map(async session => {
+      return { pending, sessions: await Promise.all(joined.map(async session => {
         if (!owners.has(session.userId)) owners.set(session.userId, sharedFields(session))
         return { ...session, ...await owners.get(session.userId) }
-      }))
+      })) }
     } catch (error) {
       console.warn("Shared sessions are missing from a session list", error)
-      return []
+      return { sessions: [], pending: false }
     }
   }
   let draining = false
@@ -231,8 +231,10 @@ export function registerSessionRoutes(
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachGoals([...owned, ...shared])
-    return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
+    const sessions = await attachGoals([...owned, ...shared.sessions])
+    return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
+      // Slack was slow. The client asks again shortly for the rest.
+      ...(shared.pending && { sharedPending: true }) }
   })
 
   app.get("/api/sessions/stream", async (request, reply) => {
