@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
+import { once } from "node:events"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
-import { request } from "node:http"
+import { createConnection } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -252,40 +253,52 @@ test("stock Git pushes small packs from stale checkouts but rejects oversized ar
   await assert.rejects(push("artifact", repository), { statusCode: 413, reason: "request_body_limit" })
 })
 
-test("the Git push relay drains a slow oversized chunked upload before closing with 413", async t => {
+test("the Git push relay sends 413 before draining or timing out an oversized chunked upload", async t => {
   const app = Fastify()
   t.after(() => app.close())
   const { broker, config } = await fixture()
   registerCredentialRoutes(app, config, broker)
-  const address = await app.listen({ port: 0, host: "127.0.0.1" })
-  const client = request(`${address}/api/internal/git/gitlab.com/org/sub/repo.git/git-receive-pack`, {
-    method: "POST",
-    headers: { "content-type": "application/x-git-receive-pack-request", "transfer-encoding": "chunked" },
-    signal: AbortSignal.timeout(10_000),
-  })
-  let uploadEnded = false
-  const response = new Promise<{ status: number | undefined; uploadEnded: boolean }>((resolve, reject) => {
-    client.once("error", reject)
-    client.once("response", res => {
-      const result = { status: res.statusCode, uploadEnded }
-      res.once("error", reject)
-      res.once("end", () => resolve(result))
-      res.resume()
+  const address = new URL(await app.listen({ port: 0, host: "127.0.0.1" }))
+  const chunk = Buffer.concat([Buffer.from("100000\r\n"), Buffer.alloc(1024 * 1024), Buffer.from("\r\n")])
+  for (const pause of [1_250, 3_250]) {
+    const signal = AbortSignal.timeout(10_000)
+    const client = createConnection(Number(address.port), address.hostname)
+    t.after(() => { client.destroy() })
+    let closed = false
+    client.once("close", () => { closed = true })
+    const closedAfterResponse = new Promise<void>(resolve => client.once("close", resolve))
+    const response = once(client, "readable", { signal }).then(async () => {
+      let headers = ""
+      while (!headers.includes("\r\n\r\n")) {
+        const data = client.read()
+        if (!data && client.readableEnded) throw new Error("Socket closed before response headers")
+        if (data) headers += data.toString()
+        else await once(client, "readable", { signal })
+      }
+      assert.match(headers, /^HTTP\/1\.1 413 /)
+      assert.match(headers, /\r\nconnection: close\r\n/i)
+      client.resume()
     })
-  })
-  const upload = async () => {
-    const chunk = Buffer.alloc(1024 * 1024)
-    for (let i = 0; i < 65; i++) {
-      await new Promise<void>((resolve, reject) => {
-        client.write(chunk, error => error ? reject(error) : resolve())
-      })
+    const upload = async () => {
+      client.write("POST /api/internal/git/gitlab.com/org/sub/repo.git/git-receive-pack HTTP/1.1\r\n" +
+        `Host: ${address.host}\r\nContent-Type: application/x-git-receive-pack-request\r\nTransfer-Encoding: chunked\r\n\r\n`)
+      for (let i = 0; i < 65; i++) {
+        await new Promise<void>((resolve, reject) => {
+          client.write(chunk, error => error ? reject(error) : resolve())
+        })
+      }
     }
-    await delay(1_250)
-    uploadEnded = true
-    client.end(chunk)
+    await Promise.all([upload(), response])
+    await delay(pause)
+    if (pause < 3_000) {
+      assert.equal(closed, false)
+      client.write(chunk)
+      client.write("0\r\n\r\n")
+    } else {
+      assert.equal(closed, true)
+    }
+    await closedAfterResponse
   }
-  const [result] = await Promise.all([response, upload()])
-  assert.deepEqual(result, { status: 413, uploadEnded: true })
 })
 
 test("the Git push relay records upstream status and safe failure classes", async t => {

@@ -101,15 +101,23 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     type Service = "info/refs" | "git-upload-pack" | "git-receive-pack"
     const uploadLimit = 4_194_304
     const receiveLimit = 64 * 1024 * 1024
-    const handleOversizedPush = async (receive: boolean, request: FastifyRequest, reply: FastifyReply, error: { code?: string }) => {
+    const recordOversizedPush = async (receive: boolean, error: { code?: string }) => {
       if (receive && error.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
         trace.getActiveSpan()?.setAttribute("moyai.git.relay.error_class", "request_body_limit")
-        if (!request.raw.complete && !request.raw.destroyed && request.headers["transfer-encoding"] === "chunked") {
-          // An immediate close can leave Git reporting a broken pipe instead of the 413.
-          reply.header("connection", "close")
-          await drainOversizedPush(request.raw)
-        }
       }
+    }
+    const handleRelayError = async (receive: boolean, request: FastifyRequest, reply: FastifyReply, error: Error & { code?: string }) => {
+      if (!receive || error.code !== "FST_ERR_CTP_BODY_TOO_LARGE" || request.raw.complete || request.raw.destroyed ||
+        request.headers["transfer-encoding"] !== "chunked") throw error
+      // Flush the status now, but keep the socket open while Git finishes uploading.
+      reply.hijack()
+      for (const [name, value] of Object.entries(reply.getHeaders())) {
+        if (value !== undefined) reply.raw.setHeader(name, value)
+      }
+      reply.raw.writeHead(413, { connection: "close", "content-length": 0 })
+      reply.raw.flushHeaders()
+      await drainOversizedPush(request.raw)
+      if (!reply.raw.destroyed) reply.raw.end()
     }
     const handle = async (request: FastifyRequest<{ Querystring: { service?: string }; Body: Buffer }>, reply: FastifyReply,
       service: Service, path: string) => {
@@ -165,7 +173,8 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     for (const [method, service] of [["GET", "info/refs"], ["POST", "git-upload-pack"], ["POST", "git-receive-pack"]] as const) {
       routes.route<{ Params: { owner: string; repo: string }; Querystring: { service?: string }; Body: Buffer }>({
         method, url: `/api/internal/git/:owner/:repo/${service}`, bodyLimit: service === "git-receive-pack" ? receiveLimit : uploadLimit,
-        onError: (request, reply, error) => handleOversizedPush(service === "git-receive-pack", request, reply, error),
+        onError: (_request, _reply, error) => recordOversizedPush(service === "git-receive-pack", error),
+        errorHandler: (error, request, reply) => handleRelayError(service === "git-receive-pack", request, reply, error),
         handler: (request, reply) => handle(request, reply, service, `${request.params.owner}/${request.params.repo}`),
       })
     }
@@ -173,7 +182,8 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     for (const method of ["GET", "POST"] as const) {
       routes.route<{ Params: { "*": string }; Querystring: { service?: string }; Body: Buffer }>({
         method, url: "/api/internal/git/*", bodyLimit: method === "GET" ? uploadLimit : receiveLimit,
-        onError: (request, reply, error) => handleOversizedPush(method === "POST" && request.params["*"].endsWith("/git-receive-pack"), request, reply, error),
+        onError: (request, _reply, error) => recordOversizedPush(method === "POST" && request.params["*"].endsWith("/git-receive-pack"), error),
+        errorHandler: (error, request, reply) => handleRelayError(method === "POST" && request.params["*"].endsWith("/git-receive-pack"), request, reply, error),
         handler: (request, reply) => {
           const path = request.params["*"]
           const service = (method === "GET" ? ["info/refs"] : ["git-upload-pack", "git-receive-pack"] as const)
