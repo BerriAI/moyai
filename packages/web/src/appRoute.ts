@@ -6,7 +6,7 @@ const settingsSections = [
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
-const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams"] as const
+const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams", "onepassword"] as const
 export type ConnectionProvider = typeof connectionProviders[number]
 const peopleAccessTabs = ["users", "team-members", "teams", "roles", "sso"] as const
 export type PeopleAccessTab = typeof peopleAccessTabs[number]
@@ -43,7 +43,7 @@ export function resolveSettingsSection(section: SettingsSection, visible: readon
 }
 
 function connectionsRoute(provider?: ConnectionProvider, workspace?: boolean): AppRoute {
-  return { tab: "settings", section: "connections", ...(provider && { provider, ...(workspace && { workspace: true }) }) }
+  return { tab: "settings", section: "connections", ...(provider && { provider, ...((workspace || provider === "onepassword") && { workspace: true }) }) }
 }
 
 function decodeSegment(segment: string | undefined): string | null {
@@ -56,7 +56,15 @@ function decodeSegment(segment: string | undefined): string | null {
   }
 }
 
-export function parseAppRoute(pathname: string, search = ""): AppRoute {
+function isOnePasswordLocator(value: string | null): boolean {
+  return /^(?:shared[-_ ]+)?(?:one|1)[-_ ]?password(?:[-_ ]+(?:vaults|connection))?$/i.test(value ?? "")
+}
+
+function hasOnePasswordHash(hash: string | undefined): boolean {
+  return isOnePasswordLocator(decodeSegment(hash?.slice(1)))
+}
+
+export function parseAppRoute(pathname: string, search = "", hash = ""): AppRoute {
   const params = new URLSearchParams(search)
   const q = params.get("q") ?? ""
   const customization = /^\/customizations(?:\/(knowledge|skills|mcp)(?:\/([^/]+))?)?\/?$/.exec(pathname)
@@ -72,6 +80,12 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       const segmentValue = decodeSegment(segment)
       if (segmentValue === "knowledge") return { tab: "customizations", section: "knowledge", q }
       if (segmentValue === "automation-triggers") return defaultRoute("bots")
+      if (isOnePasswordLocator(segmentValue) || (
+        segmentValue !== null && ["security-privacy", "secrets", "personal-credentials", "cloud-access", "telemetry"].includes(segmentValue) &&
+        (hasOnePasswordHash(hash) || [...params.keys()].some(isOnePasswordLocator) ||
+          ["provider", "tab", "section"].some(key => isOnePasswordLocator(params.get(key)))
+        )
+      )) return connectionsRoute("onepassword")
       const legacyProvider = connectionProviders.find(provider => provider === segmentValue)
       if (segmentValue === "connections" || segmentValue === "git" || legacyProvider) {
         const provider = legacyProvider ?? (segmentValue === "git" ? "github" : connectionProviders.find(value => value === params.get("provider")))
@@ -143,7 +157,7 @@ export function appRouteUrl(
       if (route.section !== "profile") path += "/" + route.section
       if (route.section === "connections" && route.provider) {
         params.set("provider", route.provider)
-        params.set("view", route.workspace ? "workspace" : "account")
+        params.set("view", route.workspace || route.provider === "onepassword" ? "workspace" : "account")
       }
       if (route.section === "people-and-access" && route.peopleTab) params.set("tab", route.peopleTab)
       break
@@ -171,10 +185,12 @@ export function appRouteUrl(
     for (const value of currentParams.getAll(name)) params.append(name, value)
   }
   const search = params.toString()
-  return path + (search ? "?" + search : "") + (current?.hash ?? "")
+  const movedOnePassword = route.tab === "settings" && route.section === "connections" &&
+    (!route.provider || route.provider === "onepassword") && hasOnePasswordHash(current?.hash)
+  return path + (search ? "?" + search : "") + (movedOnePassword ? "" : current?.hash ?? "")
 }
 
-export function readAppRoute(location: Pick<Location, "pathname" | "search">, isAdmin: boolean) {
+export function readAppRoute(location: Pick<Location, "pathname" | "search"> & Partial<Pick<Location, "hash">>, isAdmin: boolean) {
   const params = new URLSearchParams(location.search)
   const github = { result: params.get("github"), error: params.get("github_error") }
   const gitlab = { result: params.get("gitlab"), error: params.get("gitlab_error") }
@@ -190,9 +206,9 @@ export function readAppRoute(location: Pick<Location, "pathname" | "search">, is
   const provider = hasGitHubReturn ? "github" : hasGitLabReturn ? "gitlab" : slack ? "slack" : null
   const requested = provider ? connectionsRoute(provider, provider === "slack" || (provider === "github" &&
     (github.result === "installed" || (params.has("github_error") && params.get("view") === "workspace"))))
-    : parseAppRoute(location.pathname, location.search)
+    : parseAppRoute(location.pathname, location.search, location.hash)
   const route = requested.tab === "settings" && requested.section === "connections" && requested.workspace && !isAdmin
-    ? connectionsRoute(requested.provider) : requested
+    ? connectionsRoute(requested.provider === "onepassword" ? undefined : requested.provider) : requested
   return { route, github, gitlab, slackError, consumed }
 }
 
@@ -209,7 +225,7 @@ function pendingRoute(path: string): string | null {
   const base = "https://moyai.invalid"
   const url = new URL(path, base)
   if (url.origin !== base) return null
-  const canonical = appRouteUrl(parseAppRoute(url.pathname, url.search), url, ["signin", "local"])
+  const canonical = appRouteUrl(parseAppRoute(url.pathname, url.search, url.hash), url, ["signin", "local"])
   return canonical === "/" ? null : canonical
 }
 

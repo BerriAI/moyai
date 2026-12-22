@@ -156,6 +156,32 @@ test("old settings links redirect to Connections and provider navigation keeps C
   }
 })
 
+test("1Password return links replace the URL and non-admins land on the Connections overview", () => {
+  for (const path of [
+    "/settings/security-privacy#onepassword-connection",
+    "/settings/security-privacy?provider=1password",
+    "/settings/connections?provider=onepassword&view=workspace",
+    "/settings/connections?provider=onepassword&view=account",
+  ]) {
+    for (const admin of [true, false]) {
+      const harness = mountWithRouter(["/board", path], admin)
+      try {
+        assert.equal(harness.nav.pathname, "/settings/connections")
+        assert.equal(harness.nav.search, admin ? "?provider=onepassword&view=workspace" : "")
+        assert.equal(harness.nav.hash, "")
+        assert.deepEqual(harness.nav.route, {
+          tab: "settings", section: "connections",
+          ...(admin && { provider: "onepassword", workspace: true }),
+        })
+        act(() => harness.rawNavigate(-1))
+        assert.equal(harness.nav.pathname, "/board")
+      } finally {
+        harness.unmount()
+      }
+    }
+  }
+})
+
 test("GitLab OAuth notices stay on the return visit and do not replay when reopening GitLab", () => {
   for (const [param, result, error] of [
     ["gitlab=connected", "connected", null],
