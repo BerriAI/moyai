@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { createRunnerApp } from "@moyai/runner"
 import { INPUT_TRANSFER_TIMEOUT_MS, RunSchema, SessionSchema, type RunnerTurnRequest } from "@moyai/shared"
+import { WorkloadIdentity } from "../auth/workload-identity.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
@@ -15,6 +16,62 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { createSandboxProvider } from "./opensandbox.js"
 import { createCheckpointStorage } from "./storage.js"
 import { steer, steeringPending, type Direction } from "./steering.js"
+
+test("a teammate's Slack turn is told why a matching workload identity grant was withheld", async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false",
+    MOYAI_PUBLIC_URL: "https://moyai.example.test", MOYAI_SESSION_SECRET: randomUUID(),
+  })
+  const store = new MemoryStore()
+  const sandboxes = createSandboxProvider(config)
+  t.after(() => sandboxes.close())
+  t.mock.method(sandboxes, "allocate", async () => ({
+    endpoint: "https://runner.example.test", sandboxId: "sandbox", fromWarmPool: false, profile: "portable",
+  }))
+  const turns: RunnerTurnRequest[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/turns")) {
+      turns.push(JSON.parse(String(init.body)) as RunnerTurnRequest)
+      return new Response('{"type":"complete","text":"done"}\n')
+    }
+    return Response.json({ canRelease: true, ok: true })
+  })
+  const identity = new WorkloadIdentity(config, store)
+  const sessions = new SessionOrchestrator(
+    config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config), undefined, undefined, identity,
+  )
+  const session = await sessions.createSession({ userId: "owner", teamId: "team-a" })
+  const target = {
+    name: "Deployment AWS", provider: "aws" as const, audience: "sts.amazonaws.com", region: "us-west-1",
+    roleArn: "arn:aws:iam::123456789012:role/moyai-sessions",
+  }
+
+  for (const [userId, teamId, grant, denial] of [
+    ["teammate", null, false, "not_session_owner"],
+    ["teammate", "team-b", false, undefined],
+    ["owner", null, true, undefined],
+  ] as const) {
+    await identity.save({ enabled: true, targets: [{ ...target, teamId }] })
+    const { run } = await sessions.startTurn({
+      sessionId: session.id, userId: session.userId, teamId: session.teamId, prompt: "Check AWS",
+      initiator: { source: "slack", userId },
+    })
+    for (let i = 0; i < 100 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    const turn = turns.find(turn => turn.runId === run.id)!
+    assert.equal(Boolean(turn.workloadIdentity), grant)
+    assert.equal(turn.workloadIdentityDenial, denial)
+    if (denial) assert.match(turn.prompt, /session owner must start.*start your own session/i)
+    if (grant || denial) {
+      assert.match(turn.prompt, /## Cloud access/)
+      assert.match(turn.prompt, /Deployment AWS: AWS role arn:aws:iam::123456789012:role\/moyai-sessions \(us-west-1\)/)
+    } else {
+      assert.doesNotMatch(turn.prompt, /## Cloud access|Deployment AWS/)
+    }
+    if (grant) assert.match(turn.prompt, /credential_process = .*--region us-west-1.*--profile moyai-cloud/s)
+    assert.equal(turn.prompt.includes("aws-credential-process"), grant)
+  }
+})
 
 async function historyFixture(t: TestContext) {
   const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: randomUUID() })

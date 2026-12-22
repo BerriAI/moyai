@@ -4,8 +4,8 @@ import {
 } from "node:crypto"
 import { z } from "zod"
 import {
-  AWS_ROLE_ARN_PATTERN, DEFAULT_WORKLOAD_SUBJECT_KEYS, WORKLOAD_SUBJECT_KEYS, WORKLOAD_TARGET_PROVIDERS,
-  type WorkloadIdentitySettingsView, type WorkloadIdentityTarget, type WorkloadSubjectKey,
+  AWS_ROLE_ARN_PATTERN, DEFAULT_WORKLOAD_SUBJECT_KEYS, WORKLOAD_IDENTITY_DENIALS, WORKLOAD_SUBJECT_KEYS, WORKLOAD_TARGET_PROVIDERS,
+  type WorkloadIdentityDenial, type WorkloadIdentitySettingsView, type WorkloadIdentityTarget, type WorkloadSubjectKey,
 } from "@moyai/shared"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { DirectoryUser, Store } from "../db/store.js"
@@ -412,24 +412,29 @@ function plain(value: string): string {
  * Announced to the agent at the start of every turn, so cloud access works
  * without anyone writing role ARNs into prompts by hand.
  */
-export function workloadAccessPrompt(targets: readonly WorkloadIdentityTarget[]): string | undefined {
+export function workloadAccessPrompt(targets: readonly WorkloadIdentityTarget[], denial?: WorkloadIdentityDenial): string | undefined {
   if (!targets.length) return undefined
   const lines = targets.map(target => {
     const notes = target.notes ? ` ${plain(target.notes)}` : ""
     const subjectKeys = target.subjectKeys?.length ? ` --subject-keys '${target.subjectKeys.join(" ")}'` : ""
     if (target.provider === "aws") {
+      const role = `- ${plain(target.name)}: AWS role ${target.roleArn}${target.region ? ` (${target.region})` : ""}.${notes}`
+      if (denial) return role
       const flags = [`--role-arn ${target.roleArn}`, target.region && `--region ${target.region}`,
         target.audience !== "sts.amazonaws.com" && `--audience ${shellQuote(target.audience)}`]
         .filter(Boolean).join(" ") + subjectKeys
-      return `- ${plain(target.name)}: AWS role ${target.roleArn}.${notes} Mint temporary AWS credentials with \`moyai-oidc aws-credential-process ${flags}\` — use it as an AWS credential_process in ~/.aws/config, or export its JSON output as AWS env credentials.`
+      return `${role} For the target you need, add a named profile (for example, \`[profile moyai-cloud]\`) to \`~/.aws/config\` with \`credential_process = moyai-oidc aws-credential-process ${flags}\` on the next line. Use \`--profile moyai-cloud\` in AWS CLI commands. Do not print the credential process output.`
     }
     const kind = target.provider === "gcp" ? "Google Cloud workload identity federation"
       : target.provider === "vault" ? "HashiCorp Vault JWT auth" : "OIDC federation"
-    return `- ${plain(target.name)}: ${kind}, audience "${plain(target.audience)}".${notes} Mint an identity token with \`moyai-oidc token --audience ${shellQuote(target.audience)}${subjectKeys}\`.`
+    const provider = `- ${plain(target.name)}: ${kind}, audience "${plain(target.audience)}".${notes}`
+    return denial ? provider : `${provider} Mint an identity token with \`moyai-oidc token --audience ${shellQuote(target.audience)}${subjectKeys}\`.`
   })
   return [
     "## Cloud access",
-    "This session has OIDC workload identity: the `moyai-oidc` CLI (already on PATH) mints short-lived identity tokens that cloud providers exchange for temporary credentials. Tokens only work while this turn is active; no stored cloud secrets are involved. Use these targets when the task needs them:",
+    denial
+      ? `${WORKLOAD_IDENTITY_DENIALS[denial]} Do not try to use the configured cloud access targets below in this turn:`
+      : "Use the configured cloud access targets below when the task needs them. The `moyai-oidc` CLI is on PATH and exchanges the active turn's grant for short-lived identity tokens. Providers exchange these tokens for temporary credentials. Do not display tokens or credentials.",
     ...lines,
   ].join("\n")
 }

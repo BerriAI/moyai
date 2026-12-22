@@ -17,7 +17,7 @@ The issuer URL is your public URL, for example `https://moyai.example.com`. Both
 
 On the same **Settings → Cloud access** page, admins add the cloud access sessions may assume — an AWS IAM role, a Google Cloud or Vault audience, or a custom OIDC audience. Each target has a name, optional notes, an optional team restriction (only that team's sessions learn about it), the subject claims for the token's `sub`, and for AWS a role ARN and optional region. The dialog generates the matching IAM trust-policy JSON to paste into AWS.
 
-Sessions are told about their targets automatically at the start of every turn, including the exact `moyai-oidc` commands to mint credentials — nobody has to write role ARNs into prompts. Targets are announcements, not an access-control list: any audience the issuer can mint for remains mintable by an active turn, so the trust policy on the provider side stays the security boundary.
+Eligible turns learn about their targets and the exact `moyai-oidc` commands to mint credentials. A teammate who starts a turn in someone else's session cannot use the owner's workload identity. Ask the session owner to start the cloud operation, or start your own session. Targets are announcements, not an access-control list: any audience the issuer can mint for remains mintable by a turn that has a grant, so the trust policy on the provider side stays the security boundary.
 
 ## Token subjects
 
@@ -56,6 +56,8 @@ region = us-east-1
 ```
 
 After that, `aws sts get-caller-identity` works with no stored credentials: every credential request mints a fresh identity token and exchanges it with `AssumeRoleWithWebIdentity`. Options: `--audience` (default `sts.amazonaws.com`), `--session-name` (default `moyai`), `--duration-seconds` (default `3600`, capped by the role), `--region` (regional STS endpoint), `--subject-keys`.
+
+The sandbox needs outbound HTTPS to the STS endpoint to exchange its token, and to any AWS service it uses afterward. If VPC interface endpoints use private DNS, allow TCP port 443 from the sandbox to the endpoint ENI addresses or their subnets in the sandbox network policy and allow the connection in the endpoint security group. For ECR, include the API and registry endpoints; for EKS, include the API endpoint used by the workload. Keep other private destinations blocked.
 
 ## Connect other services
 
