@@ -6,8 +6,10 @@
     "@agentclientprotocol/claude-agent-acp": "0.118.0",
     "@agentclientprotocol/codex-acp": "2.16.1",
     "@anthropic-ai/claude-code": "2.1.348",
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "@openai/codex": "0.178.0",
     "@opencode/cli": "2.6.6",
-    "open-computer-use": "1.1.7"
+    "open-computer-use": "1.1.7",
+    "pi-acp": "0.0.36"
   }
 }

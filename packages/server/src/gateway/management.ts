@@ -89,11 +89,20 @@ const request = z.discriminatedUnion("group", [
   z.object({ group: z.literal("mcp"), operation: mcpOperation }).strict(),
   z.object({ group: z.literal("skills"), operation: skillOperation }).strict(),
 ])
+const draftScanRequest = z.object({
+  group: z.literal("skills"),
+  operation: z.object({ action: z.enum(["scan_archive", "scan_source"]) }),
+})
 
 export async function manageGateway(body: unknown, send: Send, reply: FastifyReply, active: () => Promise<boolean>, mcp: McpContext) {
   reply.header("cache-control", "private, no-store")
   const input = request.safeParse(body)
-  if (!input.success) return reply.code(400).send({ error: "Invalid management action." })
+  if (!input.success) {
+    if (draftScanRequest.safeParse(body).success) {
+      return reply.code(403).send({ error: "Action unavailable.", detail: "Draft scanning is not available in Moyai. Upload or import the skill directly without a draft scan." })
+    }
+    return reply.code(400).send({ error: "Invalid management action." })
+  }
   try {
     const allowed = await gatewayPermissions(send, mcp)
     if (!allowed) return reply.code(403).send({ error: "Gateway permissions unavailable." })

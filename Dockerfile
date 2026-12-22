@@ -43,19 +43,21 @@ COPY packages/server/package.json ./packages/server/
 COPY packages/web/package.json ./packages/web/
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --omit=dev --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000 \
-      -w @moyai/shared -w @moyai/runner -w @moyai/server
+      -w @moyai/shared -w @moyai/runner -w @moyai/server && \
+    cd packages/server && \
+    binary="$(node -p 'require("@temporalio/core-bridge/common.js").getPrebuiltPath()')" && \
+    target="$(dirname "$binary")" && \
+    find "$(dirname "$target")" -mindepth 1 -maxdepth 1 -type d ! -path "$target" -exec rm -rf -- {} + && \
+    node -e 'require("@temporalio/worker")'
 
 FROM node AS builder
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.base.json tsconfig.json ./
-COPY packages/shared/package.json packages/shared/tsconfig.json ./packages/shared/
-COPY packages/runner/package.json packages/runner/tsconfig.json ./packages/runner/
-COPY packages/server/package.json packages/server/tsconfig.json ./packages/server/
-COPY packages/web/package.json packages/web/tsconfig.json ./packages/web/
-RUN --mount=type=cache,target=/root/.npm \
-    npm ci --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000
 COPY packages ./packages
-RUN npm run build
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000 && \
+    npm run build && \
+    rm -rf node_modules packages/*/node_modules
 
 # Agent CLIs install from the committed lockfile in tools/agent-clis without
 # running install scripts. Only the two packages that place their native binary
@@ -81,7 +83,7 @@ RUN --mount=type=bind,from=agent-clis,source=/opt/agent-clis/node_modules,target
     apt-get update && apt-get install -y --no-install-recommends ca-certificates patch && \
     cp -a /tmp/agent-clis/. /usr/local/lib/node_modules/ && \
     for bin in claude-agent-acp codex-acp claude codex opencode opencode2 \
-        ocu open-computer-use open-computer-use-mcp open-codex-computer-use-mcp; do \
+        ocu open-computer-use open-computer-use-mcp open-codex-computer-use-mcp pi pi-acp; do \
       target="$(readlink "/usr/local/lib/node_modules/.bin/$bin")" && [ -n "$target" ] && \
       ln -s "../lib/node_modules/${target#../}" "/usr/local/bin/$bin" || exit 1; \
     done && \

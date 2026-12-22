@@ -1,4 +1,4 @@
-import { profileLimit, profileNamePattern, SessionProfileSchema, type HarnessEntry } from "@moyai/shared"
+import { profileNamePattern, SessionProfileSchema, type HarnessEntry } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
@@ -24,12 +24,11 @@ export function registerProfileRoutes(
     const name = profileParams.safeParse(request.params)
     if (!name.success) return reply.code(400).send({ error: name.error.issues[0].message })
     const profile = SessionProfileSchema.safeParse(request.body)
-    if (!profile.success) return reply.code(400).send({ error: "Provide a valid agent and model." })
+    if (!profile.success) return reply.code(400).send({ error: "Provide a valid harness and model." })
     if (!listHarnesses().some(harness => harness.id === profile.data.harnessId)) {
-      return reply.code(400).send({ error: "Choose a known agent." })
+      return reply.code(400).send({ error: "Choose a known harness." })
     }
     const saved = await profiles.save(user.id, name.data.name, profile.data)
-    if (!saved) return reply.code(409).send({ error: `You already have ${profileLimit} profiles. Delete one first.` })
     return { profiles: saved }
   })
 
