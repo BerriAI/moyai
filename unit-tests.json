@@ -1,0 +1,132 @@
+{
+  "devices" : [
+    {
+      "architecture" : "arm64",
+      "deviceId" : "8D480244-9FA9-4171-AC1D-AF5BB496C7F2",
+      "deviceName" : "iPhone 16 Pro",
+      "modelName" : "iPhone 16 Pro",
+      "osBuildNumber" : "23C54",
+      "osVersion" : "26.2",
+      "platform" : "iOS Simulator"
+    }
+  ],
+  "testNodes" : [
+    {
+      "children" : [
+        {
+          "children" : [
+            {
+              "children" : [
+                {
+                  "duration" : "0.43s",
+                  "durationInSeconds" : 0.4250260591506958,
+                  "name" : "testServerSendsTheSignInToTheApp()",
+                  "nodeIdentifier" : "ServerProtocolTests/testServerSendsTheSignInToTheApp()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/ServerProtocolTests/testServerSendsTheSignInToTheApp",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                }
+              ],
+              "name" : "ServerProtocolTests",
+              "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/ServerProtocolTests",
+              "nodeType" : "Test Suite",
+              "result" : "Passed"
+            },
+            {
+              "children" : [
+                {
+                  "duration" : "0.00063s",
+                  "durationInSeconds" : 0.0006250143051147461,
+                  "name" : "testBridgeMessagesAreValidated()",
+                  "nodeIdentifier" : "ServerURLTests/testBridgeMessagesAreValidated()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/ServerURLTests/testBridgeMessagesAreValidated",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                },
+                {
+                  "duration" : "0.0062s",
+                  "durationInSeconds" : 0.006206989288330078,
+                  "name" : "testPathsAndLinksNeverLeaveTheServer()",
+                  "nodeIdentifier" : "ServerURLTests/testPathsAndLinksNeverLeaveTheServer()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/ServerURLTests/testPathsAndLinksNeverLeaveTheServer",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                },
+                {
+                  "duration" : "0.0014s",
+                  "durationInSeconds" : 0.0014199018478393555,
+                  "name" : "testServerAddressesNeedHTTPSUnlessOnThisDevice()",
+                  "nodeIdentifier" : "ServerURLTests/testServerAddressesNeedHTTPSUnlessOnThisDevice()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/ServerURLTests/testServerAddressesNeedHTTPSUnlessOnThisDevice",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                }
+              ],
+              "name" : "ServerURLTests",
+              "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/ServerURLTests",
+              "nodeType" : "Test Suite",
+              "result" : "Passed"
+            },
+            {
+              "children" : [
+                {
+                  "duration" : "0.0015s",
+                  "durationInSeconds" : 0.001484990119934082,
+                  "name" : "testClosingEndsTheAttempt()",
+                  "nodeIdentifier" : "SignInTests/testClosingEndsTheAttempt()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/SignInTests/testClosingEndsTheAttempt",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                },
+                {
+                  "duration" : "0.027s",
+                  "durationInSeconds" : 0.02655196189880371,
+                  "name" : "testLoopbackAcceptsOnlyItsOwnReply()",
+                  "nodeIdentifier" : "SignInTests/testLoopbackAcceptsOnlyItsOwnReply()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/SignInTests/testLoopbackAcceptsOnlyItsOwnReply",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                },
+                {
+                  "duration" : "0.0058s",
+                  "durationInSeconds" : 0.005805015563964844,
+                  "name" : "testOpensWhatTheServerSeals()",
+                  "nodeIdentifier" : "SignInTests/testOpensWhatTheServerSeals()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/SignInTests/testOpensWhatTheServerSeals",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                },
+                {
+                  "duration" : "0.022s",
+                  "durationInSeconds" : 0.02191293239593506,
+                  "name" : "testPublicKeyIsTheShapeTheServerAccepts()",
+                  "nodeIdentifier" : "SignInTests/testPublicKeyIsTheShapeTheServerAccepts()",
+                  "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/SignInTests/testPublicKeyIsTheShapeTheServerAccepts",
+                  "nodeType" : "Test Case",
+                  "result" : "Passed"
+                }
+              ],
+              "name" : "SignInTests",
+              "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests/SignInTests",
+              "nodeType" : "Test Suite",
+              "result" : "Passed"
+            }
+          ],
+          "name" : "MoyaiTests",
+          "nodeIdentifierURL" : "test://com.apple.xcode/Moyai/MoyaiTests",
+          "nodeType" : "Unit test bundle",
+          "result" : "Passed"
+        }
+      ],
+      "name" : "Moyai",
+      "nodeType" : "Test Plan",
+      "result" : "Passed"
+    }
+  ],
+  "testPlanConfigurations" : [
+    {
+      "configurationId" : "1",
+      "configurationName" : "Test Scheme Action"
+    }
+  ]
+}
