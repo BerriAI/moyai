@@ -9,6 +9,7 @@ import { createServer } from "vite"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
 import type { PersonalSessionDefaults } from "../src/components/PersonalSessionDefaults"
 import type Settings from "../src/components/Settings"
+import type { Sidebar } from "../src/components/Sidebar"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
@@ -123,7 +124,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(MemoryRouter, null,
       React.createElement(Customizations, { section: "knowledge", hasAccount, children }))))
   }
-  const renderSidebar = async (props: Pick<React.ComponentProps<typeof import("../src/components/Sidebar").Sidebar>, "account" | "activeTab" | "onSelectTab">) => {
+  const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
+    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen">>) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
       collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
@@ -137,7 +139,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(Settings, {
       onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
       onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onOpenSession: noop,
-      collapsed: false, onCollapse: noop, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
+      collapsed: false, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
     })))
   }
   const renderBoard = async (props: Partial<React.ComponentProps<typeof KanbanBoard>>) => {
@@ -184,6 +186,39 @@ test("Customizations opens from directly below the sidebar theme toggle, not the
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["customizations"]])
   await renderSidebar({ account, activeTab: "customizations", onSelectTab })
   assert.equal(entry.getAttribute("aria-current"), "page")
+})
+
+test("the same rail logo collapses and expands the session pane without navigating", async t => {
+  const { container, renderSidebar } = await sessionView(t)
+  const onToggle = t.mock.fn()
+  const onSelectSession = t.mock.fn()
+  const props = { activeTab: "sessions", onSelectTab() {}, onToggle, onSelectSession } as const
+  const pane = () => container.querySelector('nav[aria-label="Sessions"]')
+  await renderSidebar({ ...props, collapsed: false })
+  const logo = container.querySelector<HTMLButtonElement>('.sidebar-rail button[aria-label="Collapse sidebar"]')
+  assert.ok(logo)
+  assert.ok(logo.querySelector("img"))
+  assert.equal(logo.getAttribute("aria-expanded"), "true")
+  assert.ok(pane())
+  await act(async () => logo.click())
+
+  await renderSidebar({ ...props, collapsed: true })
+  assert.equal(container.querySelector('.sidebar-rail button[aria-label="Expand sidebar"]'), logo)
+  assert.equal(logo.getAttribute("aria-expanded"), "false")
+  assert.equal(pane(), null)
+  await act(async () => logo.click())
+  assert.equal(onToggle.mock.callCount(), 2)
+  assert.equal(onSelectSession.mock.callCount(), 0)
+})
+
+test("the mobile drawer's logo includes its visible brand in the accessible name", async t => {
+  const { window, renderSidebar } = await sessionView(t)
+  await renderSidebar({ activeTab: "sessions", onSelectTab() {}, mobileOpen: true })
+
+  const logo = window.document.querySelector('.mobile-sidebar button[aria-label="Moyai: Collapse sidebar"]')
+  assert.ok(logo)
+  assert.equal(logo.textContent, "Moyai")
+  assert.equal(logo.getAttribute("aria-expanded"), "true")
 })
 
 test("a board task waits for the personal profile and submits its harness and model", async t => {

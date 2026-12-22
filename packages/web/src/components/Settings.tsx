@@ -30,7 +30,7 @@ const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" 
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onCollapse, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -48,7 +48,6 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   onCatalogChange: () => Promise<void>
   onOpenSession: (sessionId: string) => void
   collapsed: boolean
-  onCollapse: () => void
   section: SettingsSection
   peopleTab?: PeopleAccessTab
   onSelectSection: (section: SettingsSection, peopleTab?: PeopleAccessTab) => void
@@ -88,7 +87,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
       (active === "people-and-access" && peopleTab && selectedPeopleTab !== peopleTab)) onReplaceSection(active)
   }, [active, onReplaceSection, peopleTab, section, selectedPeopleTab])
   return <div className="settings-layout">
-    <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} onCollapse={onCollapse}>
+    <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} header={<h2>Settings</h2>}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
         {groups.length > 1 && <h3>{group.label}</h3>}
         {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => {
