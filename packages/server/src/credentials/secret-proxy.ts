@@ -15,13 +15,15 @@ import type { PersonalSecrets } from "./personal-secrets.js"
 const purpose = "secret-proxy-turn"
 // Iron Proxy refuses a token that expires more than 24 hours ahead.
 const TOKEN_TTL_MS = 24 * 60 * 60_000 - 60_000
-// The token travels in one request header, which Node caps at 16 KB.
-const MAX_FIELDS = 40
+const MAX_FIELDS = 200
+// One row per session, replaced by the next run that uses 1Password.
+const fieldsKey = (sessionId: string) => `secret-proxy-fields:${sessionId}`
 export const SECRET_PROXY_CONFIG_PATH = "/api/internal/secret-proxy/config"
 
 /** A 1Password field a turn asked for. The value itself is never stored. */
 export type FieldReference = { connectionId: string; vault: string; item: string; field: string }
-type TurnGrant = CredentialGrant & { personal: boolean; fields: FieldReference[] }
+type TurnGrant = CredentialGrant & { personal: boolean; fields: boolean }
+type TurnFields = { runId: string; fields: FieldReference[] }
 type ReadField = (reference: FieldReference) => Promise<{ value: string; hosts: string[] } | undefined>
 
 export function certificateFingerprint(pem: string) {
@@ -98,7 +100,7 @@ export class SecretProxy {
     if (!tokens.length && !options.fields) return { values, placeholders: [] }
     const token = this.issue({
       runId: run.id, sessionId: session.id, userId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
-      expires: Date.now() + TOKEN_TTL_MS, personal: options.personal, fields: [],
+      expires: Date.now() + TOKEN_TTL_MS, personal: options.personal, fields: options.fields,
     })
     const grant: SecretProxyGrant = { token, hosts: [...new Set(tokens.flatMap(secret => anyHost(secret.hosts)))] }
     return {
@@ -107,14 +109,32 @@ export class SecretProxy {
     }
   }
 
-  /** Extends a turn's grant with one 1Password field and returns the field's placeholder. */
-  addField(token: string | undefined, runId: string, reference: FieldReference, hosts: string[]) {
+  private async fields(sessionId: string, runId: string) {
+    const key = fieldsKey(sessionId)
+    const saved = this.box.open<TurnFields>(key, await this.store.getGatewayGrant(key))
+    return saved?.runId === runId ? saved.fields : []
+  }
+
+  /**
+   * Adds one 1Password field to a turn and returns the field's placeholder.
+   * Tunnels that are already open see it when Iron Proxy next refreshes their
+   * config. New ones use a new token, which has no older config to wait out.
+   */
+  async addField(token: string | undefined, runId: string, reference: FieldReference, hosts: string[]) {
     const grant = this.open(token)
-    if (!this.settings || !grant || grant.runId !== runId) return
-    const others = grant.fields.filter(field => JSON.stringify(field) !== JSON.stringify(reference))
-    if (others.length >= MAX_FIELDS) return
-    const next = this.issue({ ...grant, fields: [...others, reference] })
-    return { value: this.fieldPlaceholder(runId, reference), secretProxy: { token: next, hosts: anyHost(hosts) } }
+    if (!this.settings || !grant?.fields || grant.runId !== runId) return
+    const key = fieldsKey(grant.sessionId)
+    let added = false
+    await this.store.updateGatewayGrant(key, async raw => {
+      const saved = this.box.open<TurnFields>(key, raw)
+      const fields = (saved?.runId === runId ? saved.fields : [])
+        .filter(field => JSON.stringify(field) !== JSON.stringify(reference))
+      if (fields.length >= MAX_FIELDS) return raw
+      added = true
+      return this.box.seal(key, { runId, fields: [...fields, reference] } satisfies TurnFields)
+    })
+    if (!added) return
+    return { value: this.fieldPlaceholder(runId, reference), secretProxy: { token: this.issue(grant), hosts: anyHost(hosts) } }
   }
 
   private fieldPlaceholder(runId: string, { vault, item, field }: FieldReference) {
@@ -132,7 +152,7 @@ export class SecretProxy {
         entries.push({ placeholder: this.placeholder(grant.runId, "personal", secret.name), value: secret.value, hosts: anyHost(secret.hosts) })
       }
     }
-    for (const reference of grant.fields) {
+    for (const reference of grant.fields ? await this.fields(grant.sessionId, grant.runId) : []) {
       // Read the hosts again too, so an admin who tightens them also limits a running turn.
       const secret = await this.readField(reference)
       if (secret) entries.push({ placeholder: this.fieldPlaceholder(grant.runId, reference), value: secret.value, hosts: anyHost(secret.hosts) })

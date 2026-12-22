@@ -197,7 +197,7 @@ export class OnePasswordSecrets {
     const policy = fieldPolicy(detail, { title: field.title, value, fieldType: field.fieldType })
     if (!policy.placeholder) return { value }
     // Without a turn token this sandbox cannot use a placeholder, and it must not get the value instead.
-    return proxy.secrets.addField(proxy.token, grant.runId, {
+    return await proxy.secrets.addField(proxy.token, grant.runId, {
       connectionId: connection.id, vault, item, field: field.id,
     }, policy.hosts)
   }

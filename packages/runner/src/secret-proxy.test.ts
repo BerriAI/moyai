@@ -78,8 +78,8 @@ test("only a host that may need a secret goes through Moyai, and only during its
     assert.equal(token, "turn-token")
     return { secretProxy: { token: "wider-token", hosts: ["*"] } }
   })
-  // A connection opened with the old token cannot carry the new placeholder.
-  assert.equal(before.socket.destroyed || (await once(before.socket, "close")).length === 1, true)
+  // A request already waiting on an open connection is not cut off.
+  assert.equal(before.socket.destroyed, false)
   await open("elsewhere.example:443")
   await open(local)
   await open("moyai.example:443")
@@ -89,16 +89,13 @@ test("only a host that may need a secret goes through Moyai, and only during its
   assert.equal(moyai.seen.length, 2)
 })
 
-test("concurrent exchanges build on each other's token, and a failed one changes nothing", async t => {
-  const { proxy } = await fixture(t)
-  proxy.begin({ token: "0", hosts: [] }, new AbortController().signal)
-  const extend = async (token: string | undefined) => {
-    await new Promise(resolve => setImmediate(resolve))
-    return { secretProxy: { token: String(Number(token) + 1), hosts: [] } }
-  }
-  const failed = proxy.exchange(async () => { throw new Error("refused") })
-  const results = await Promise.all([proxy.exchange(extend), proxy.exchange(extend), assert.rejects(failed, /refused/)])
-  assert.deepEqual(results.slice(0, 2), [{ secretProxy: { token: "1", hosts: [] } }, { secretProxy: { token: "2", hosts: [] } }])
+test("a refused exchange changes nothing, and none carries a token after the turn", async t => {
+  const { moyai, open, proxy } = await fixture(t)
+  proxy.begin({ token: "first", hosts: ["one.example"] }, new AbortController().signal)
+  await assert.rejects(proxy.exchange(async () => { throw new Error("refused") }), /refused/)
+  await Promise.all(["two", "three"].map(name => proxy.exchange(async () => ({ secretProxy: { token: name, hosts: [`${name}.example`] } }))))
+  for (const name of ["one", "two", "three"]) await open(`${name}.example:443`)
+  assert.deepEqual(moyai.seen.map(({ url }) => url), ["one.example:443", "two.example:443", "three.example:443"])
   proxy.end()
   await proxy.exchange(async token => { assert.equal(token, undefined); return {} })
 })

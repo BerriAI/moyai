@@ -208,6 +208,8 @@ test("a 1Password field becomes a placeholder that survives alongside others and
   const config = (await ask(second.secretProxy.token)).json<ProxyConfig>()
   assert.deepEqual(config.secrets.map(secret => [secret.replace.proxy_value, secret.source.value, secret.rules.map(rule => rule.host)]),
     [[first.value, "real-item-key", ["api.example.com"]], [second.value, "real-second", ["api.example.com"]]])
+  // A connection that was open before the second field was requested picks it up too.
+  assert.deepEqual((await ask(grant!.token)).json(), (await ask(second.secretProxy.token)).json())
   const before = reads()
   await ask(second.secretProxy.token)
   assert.equal(reads(), before)
@@ -227,6 +229,9 @@ test("a 1Password field becomes a placeholder that survives alongside others and
   const other = await turn("other")
   const foreign = (await secretProxy.forTurn(session, other, { personal: true, fields: true }))!.grant!
   assert.equal((await use("key", foreign.token)).statusCode, 403)
+  assert.deepEqual((await ask(foreign.token)).json<ProxyConfig>().secrets, [])
+  const withoutFields = (await secretProxy.forTurn(session, run, { personal: true, fields: false }))!
+  assert.equal(withoutFields.grant, undefined)
   await onePassword.change(null)
   assert.deepEqual((await ask(second.secretProxy.token)).json<ProxyConfig>().secrets, [])
   await app.close()

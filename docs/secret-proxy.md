@@ -65,4 +65,5 @@ A rotated value can take a minute to reach a running turn.
 - A tool that ignores `HTTPS_PROXY` sends the placeholder and is rejected. A tool with its own certificate list cannot connect to hosts that go through the proxy.
 - An allowed host that repeats request headers in its response shows the agent the real value. Moyai hides personal secrets in the transcript when that happens, but not 1Password values.
 - An agent can still use a token on an allowed host. Give keys narrow permissions.
+- A program that stays connected to a site while the agent requests a 1Password field may need a few seconds, or a new connection, before the field works there.
 - Restarting a Moyai or Iron Proxy pod drops the connections going through it.
