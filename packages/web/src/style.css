@@ -62,6 +62,12 @@
 @media (max-width: 720px) {
   .app { grid-template-columns: minmax(0, 1fr); }
 }
+/* iOS Safari zooms the page when a focused field is under 16px and does not zoom back out. */
+@media (pointer: coarse), (max-width: 720px) {
+  input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"]), textarea, select, [contenteditable="true"] {
+    font-size: max(16px, 1em) !important;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
