@@ -17,6 +17,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, layout: "board", q: "", harnessId: null }],
     ["/board?project=folder%2F1&layout=list", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, layout: "list", q: "", harnessId: null }],
     ["/settings/knowledge", { tab: "settings", section: "knowledge" }],
+    ["/settings/connections?provider=microsoft-teams", { tab: "settings", section: "connections", provider: "microsoft-teams" }],
     ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
     ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
     ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
@@ -37,7 +38,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
-    "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "microsoft-teams", "git",
+    "secrets", "usage", "team", "roles", "members", "teams", "sso", "connections",
     "cloud-access", "gateway", "harnesses", "profiles", "feedback",
   ]) {
     const path = "/settings/" + section
@@ -62,25 +63,28 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/skills/%E0%A4%A?q=check", "/skills?q=check"], ["/skills/name/?q=list-only", "/skills/name"],
     ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"],
     ["/settings/session-defaults", "/settings/harnesses"],
+    ["/settings/connections?provider=unknown", "/settings/connections"],
     ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
   ]) {
     const { pathname, search } = new URL(path, base)
     assert.equal(appRouteUrl(parseAppRoute(pathname, search)), canonical, path)
   }
   assert.deepEqual(parseAppRoute("/made-up"), defaultRoute("sessions"))
-  for (const legacy of ["/settings/github", "/settings/gitlab"]) {
-    assert.deepEqual(parseAppRoute(legacy), { tab: "settings", section: "git" }, legacy)
+  for (const legacy of ["/settings/github", "/settings/gitlab", "/settings/git", "/settings/slack", "/settings/microsoft-teams"]) {
+    assert.deepEqual(parseAppRoute(legacy), { tab: "settings", section: "connections" }, legacy)
   }
 })
 
 test("OAuth returns choose settings and strip only consumed parameters", () => {
   for (const [path, isAdmin, canonical] of [
-    ["/?github=connected", true, "/settings/git"],
-    ["/?github_error=denied", false, "/settings/git"],
-    ["/?github=connected&slack_error=denied", true, "/settings/git"],
-    ["/?slack=connected", true, "/settings/slack"],
-    ["/?slack_error=", true, "/settings/slack"],
-    ["/?slack_error=denied", true, "/settings/slack?slack_error=denied"],
+    ["/?github=connected", true, "/settings/connections?provider=github"],
+    ["/?github_error=denied", false, "/settings/connections?provider=github"],
+    ["/?github=connected&slack_error=denied", true, "/settings/connections?provider=github"],
+    ["/settings/git?gitlab=connected", true, "/settings/connections?provider=gitlab"],
+    ["/settings/git?gitlab_error=denied", false, "/settings/connections?provider=gitlab"],
+    ["/?slack=connected", true, "/settings/connections?provider=slack"],
+    ["/?slack_error=", true, "/settings/connections?provider=slack"],
+    ["/?slack_error=denied", true, "/settings/connections?provider=slack&slack_error=denied"],
     ["/?slack_error=denied", false, "/?slack_error=denied"],
     ["/sessions/bot.1/?bot_slack_error=cancelled#top", false, "/sessions/bot.1?bot_slack_error=cancelled#top"],
     ["/sessions/bot.1/?bot_slack=connected", false, "/sessions/bot.1?bot_slack=connected"],
@@ -92,6 +96,7 @@ test("OAuth returns choose settings and strip only consumed parameters", () => {
     assert.equal(appRouteUrl(route, location, consumed), canonical, path)
   }
   assert.deepEqual(readAppRoute(new URL("/?github_error=denied", base), false).github, { result: null, error: "denied" })
+  assert.deepEqual(readAppRoute(new URL("/settings/git?gitlab_error=denied", base), false).gitlab, { result: null, error: "denied" })
   assert.equal(readAppRoute(new URL("/?slack_error=denied", base), true).slackError, "denied")
   assert.equal(readAppRoute(new URL("/?slack_error=denied", base), false).slackError, null)
 })
@@ -101,9 +106,9 @@ test("Slack OAuth errors survive a reload until settings handles them", () => {
   const { route, consumed } = readAppRoute(initial, true)
   const reloaded = new URL(appRouteUrl(route, initial, consumed), base)
   const restored = readAppRoute(reloaded, true)
-  assert.deepEqual(restored.route, { tab: "settings", section: "slack" })
+  assert.deepEqual(restored.route, { tab: "settings", section: "connections", provider: "slack" })
   assert.equal(restored.slackError, "denied")
-  assert.equal(appRouteUrl(restored.route, reloaded, ["slack_error"]), "/settings/slack")
+  assert.equal(appRouteUrl(restored.route, reloaded, ["slack_error"]), "/settings/connections?provider=slack")
 })
 
 test("a missing board project canonicalizes only after folders load and keeps filters", () => {

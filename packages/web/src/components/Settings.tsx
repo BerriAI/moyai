@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, GitBranch, Slack, KeyRound, MessageSquareWarning, MessagesSquare, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plug, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -13,29 +13,25 @@ import { KnowledgeSettings } from "./KnowledgeSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { SearchSelect } from "./SearchSelect"
-import { GitHubAccess } from "./GitHubAccess"
-import { GitProviderAccess, gitProviders } from "./GitProviderAccess"
+import { Connections } from "./Connections"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { RuntimeSettings } from "./RuntimeSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
 import { HindsightSettings } from "./HindsightSettings"
-import { SlackAccess } from "./SlackAccount"
 import { SsoSettings } from "./SsoSettings"
 import { SandboxesSettings } from "./SandboxesSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
-import { resolveSettingsSection, type SettingsSection } from "../appRoute"
+import { resolveSettingsSection, type ConnectionProvider, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
-const MicrosoftTeams = React.lazy(() => import("./MicrosoftTeams"))
-const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, connectionProvider, onSelectConnection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, gitLabReturn, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -53,8 +49,11 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   section: SettingsSection
   onSelectSection: (section: SettingsSection) => void
   onReplaceSection: (section: SettingsSection) => void
+  connectionProvider?: ConnectionProvider
+  onSelectConnection: (provider?: ConnectionProvider) => void
   githubReturn: { result: string | null; error: string | null }
   onGitHubReturnHandled: () => void
+  gitLabReturn: { result: string | null; error: string | null }
   slackError: string | null
   onSlackReturnHandled: () => void
 }) {
@@ -73,28 +72,23 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["runtime", "Runtime", Cpu],
     ["memory", "Memory", Brain],
     ["feedback", "Feedback", MessageSquareWarning],
-    ["slack", "Slack", Slack],
-    ["microsoft-teams", "Microsoft Teams", MessagesSquare],
-    ["git", "Git", GitBranch],
+    ["connections", "Connections", Plug],
     ["cloud-access", "Cloud access", Cloud],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: [
       ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
       ["knowledge", "Knowledge", BookOpenText],
-      ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["git", "Git", GitBranch]] as Array<[SettingsSection, string, LucideIcon]> : []),
+      ...(!admin ? [["usage", "Usage", BarChart3], ["connections", "Connections", Plug]] as Array<[SettingsSection, string, LucideIcon]> : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
   const active = resolveSettingsSection(section, visible)
-  // Read a provider's OAuth return once, then drop it from the URL so a reload does not show it again.
-  const [gitReturn] = React.useState(() => new URLSearchParams(window.location.search))
-  const hasGitReturn = gitProviders.some(provider => gitReturn.has(provider.id) || gitReturn.has(`${provider.id}_error`))
   React.useLayoutEffect(() => {
-    if (active !== section || (hasGitReturn && active === "git")) onReplaceSection(active)
-  }, [active, hasGitReturn, onReplaceSection, section])
+    if (active !== section) onReplaceSection(active)
+  }, [active, onReplaceSection, section])
   return <div className="settings-layout">
     <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} onCollapse={onCollapse}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
@@ -147,26 +141,11 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "runtime" && admin && <RuntimeSettings />}
         {active === "memory" && admin && <HindsightSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
-        {active === "slack" && (admin
-          ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
-              <WorkspaceIntegrations allowToolChoice={account?.gatewaySignIn} returnError={slackError} onReturnHandled={onSlackReturnHandled} />
-            </React.Suspense>
-          : <section className="settings-section">
-              <PanelHeader title="Slack" />
-              <SlackAccess allowToolChoice={account?.gatewaySignIn} />
-            </section>)}
-        {active === "microsoft-teams" && admin && <React.Suspense fallback={<p role="status">Loading Teams settings…</p>}>
-          <MicrosoftTeams allowToolChoice={account?.gatewaySignIn} />
-        </React.Suspense>}
+        {active === "connections" && <Connections admin={admin} allowToolChoice={account?.gatewaySignIn}
+          provider={connectionProvider} onSelect={onSelectConnection}
+          githubReturn={githubReturn} onGitHubReturnHandled={onGitHubReturnHandled} gitLabReturn={gitLabReturn}
+          slackError={slackError} onSlackReturnHandled={onSlackReturnHandled} />}
         {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
-        {active === "git" && <section className="settings-section">
-          <PanelHeader title="Git" />
-          <div className="git-providers">
-            <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
-            {gitProviders.map(provider => <GitProviderAccess key={provider.id} provider={provider} admin={admin}
-              result={gitReturn.get(provider.id)} returnError={gitReturn.get(`${provider.id}_error`)} />)}
-          </div>
-        </section>}
       </div>
     </div>
   </div>

@@ -1,11 +1,13 @@
 import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
-  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "slack", "microsoft-teams", "git",
+  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "connections",
   "cloud-access", "gateway", "harnesses", "sandboxes", "runtime", "memory", "feedback", "telemetry",
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
+const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams"] as const
+export type ConnectionProvider = typeof connectionProviders[number]
 export type IntegrationCategory = "connectors" | "triggers"
 
 export type AppRoute =
@@ -15,7 +17,7 @@ export type AppRoute =
   | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
   | { tab: "integrations"; category: IntegrationCategory; q: string }
-  | { tab: "settings"; section: SettingsSection }
+  | { tab: "settings"; section: SettingsSection; provider?: ConnectionProvider }
 
 export type NavTab = AppRoute["tab"]
 
@@ -53,10 +55,13 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
     case "settings": {
       const segmentValue = decodeSegment(segment)
-      // Keep old links working: session defaults moved onto the Harnesses page, GitHub and GitLab share one Git page.
       const requested = segmentValue === "session-defaults" ? "harnesses"
-        : segmentValue === "github" || segmentValue === "gitlab" ? "git" : segmentValue
+        : segmentValue === "git" || connectionProviders.some(provider => provider === segmentValue) ? "connections" : segmentValue
       const section = settingsSections.find(value => value === requested) ?? "profile"
+      if (section === "connections") {
+        const provider = connectionProviders.find(value => value === params.get("provider"))
+        return provider ? { tab: page, section, provider } : { tab: page, section }
+      }
       return { tab: page, section }
     }
     case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
@@ -97,7 +102,10 @@ export function appRouteUrl(
   const params = new URLSearchParams()
   switch (route.tab) {
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
-    case "settings": if (route.section !== "profile") path += "/" + route.section; break
+    case "settings":
+      if (route.section !== "profile") path += "/" + route.section
+      if (route.section === "connections" && route.provider) params.set("provider", route.provider)
+      break
     case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
     case "bots":
       if (route.archived) params.set("view", "archived")
@@ -126,18 +134,20 @@ export function appRouteUrl(
 export function readAppRoute(location: Pick<Location, "pathname" | "search">, isAdmin: boolean) {
   const params = new URLSearchParams(location.search)
   const github = { result: params.get("github"), error: params.get("github_error") }
+  const gitlab = { result: params.get("gitlab"), error: params.get("gitlab_error") }
   const hasGitHubReturn = params.has("github") || params.has("github_error")
+  const hasGitLabReturn = params.has("gitlab") || params.has("gitlab_error")
   const slack = isAdmin && (params.has("slack") || params.has("slack_error"))
-  const slackError = slack && !hasGitHubReturn ? params.get("slack_error") || null : null
-  const consumed: ReturnParam[] = ["github", "github_error"]
+  const slackError = slack && !hasGitHubReturn && !hasGitLabReturn ? params.get("slack_error") || null : null
+  const consumed: ReturnParam[] = ["github", "github_error", "gitlab", "gitlab_error"]
   if (slack) {
     consumed.push("slack")
     if (!slackError) consumed.push("slack_error")
   }
-  const route: AppRoute = hasGitHubReturn ? { tab: "settings", section: "git" }
-    : slack ? { tab: "settings", section: "slack" }
+  const provider = hasGitHubReturn ? "github" : hasGitLabReturn ? "gitlab" : slack ? "slack" : null
+  const route: AppRoute = provider ? { tab: "settings", section: "connections", provider }
     : parseAppRoute(location.pathname, location.search)
-  return { route, github, slackError, consumed }
+  return { route, github, gitlab, slackError, consumed }
 }
 
 const PENDING_ROUTE_KEY = "moyai:sign-in-route"
