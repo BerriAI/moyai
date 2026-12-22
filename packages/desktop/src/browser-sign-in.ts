@@ -20,7 +20,8 @@ export async function startSignIn(origin: string): Promise<SignInAttempt> {
   const keys = desktopKeyPair()
   const state = randomBytes(32).toString("base64url")
   const { promise, resolve } = Promise.withResolvers<SignInCookies | null>()
-  const server = createServer((request, response) => {
+  // The session arrives in the URL, and three full-size cookies outgrow Node's 16 KB default.
+  const server = createServer({ maxHeaderSize: 64 * 1024 }, (request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1")
     const reply = (status: number, message: string) => response.writeHead(status, {
       "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", connection: "close",
@@ -39,13 +40,14 @@ export async function startSignIn(origin: string): Promise<SignInAttempt> {
       reply(400, "Sign-in failed. Start again from the Moyai app.")
     }
   })
-  const timer = setTimeout(() => finish(null), ATTEMPT_MS)
+  let timer: NodeJS.Timeout | undefined
   function finish(cookies: SignInCookies | null) {
     clearTimeout(timer)
     server.close()
     resolve(cookies)
   }
   await new Promise<void>((ready, failed) => server.once("error", failed).listen(0, "127.0.0.1", ready))
+  timer = setTimeout(() => finish(null), ATTEMPT_MS)
   const url = new URL(DESKTOP_SIGN_IN_PATH, origin)
   url.search = new URLSearchParams({ key: keys.publicKey, port: String((server.address() as AddressInfo).port), state }).toString()
   return { url: url.href, cookies: promise, close: () => finish(null) }

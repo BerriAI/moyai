@@ -7,13 +7,21 @@ import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
 /** Shown in the system browser, where the person is already signed in, to pass that sign-in to the desktop app. */
-export function DesktopSignIn({ request, account, onDone }: {
-  request: DesktopSignInRequest; account?: string; onDone: () => void
+export function DesktopSignIn({ request, expires, account, onDone }: {
+  request: DesktopSignInRequest; expires: number; account?: string; onDone: () => void
 }) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
+  const [expired, setExpired] = React.useState(false)
+
+  React.useEffect(() => {
+    const timer = setTimeout(() => setExpired(true), Math.max(0, expires - Date.now()))
+    return () => clearTimeout(timer)
+  }, [expires])
 
   async function approve() {
+    // Timers pause while a computer sleeps.
+    if (Date.now() >= expires) return setExpired(true)
     setBusy(true)
     setError("")
     try {
@@ -34,10 +42,12 @@ export function DesktopSignIn({ request, account, onDone }: {
         {account && <p className="muted">{account}</p>}
       </div>
       {error && <ErrorNotice>{error}</ErrorNotice>}
-      <p>Continue only if you just chose to sign in from the Moyai app on this computer.</p>
+      <p role={expired ? "alert" : undefined}>{expired
+        ? "This sign-in request expired. Start again from the Moyai app."
+        : "Continue only if you just chose to sign in from the Moyai app on this computer."}</p>
       <div className="slack-confirm-actions">
-        <Button variant="ghost" disabled={busy} onClick={() => { clearDesktopRequest(); onDone() }}>Cancel</Button>
-        <Button disabled={busy} onClick={() => void approve()}>{busy ? "Signing in…" : "Continue"}</Button>
+        <Button variant="ghost" disabled={busy} onClick={() => { clearDesktopRequest(); onDone() }}>{expired ? "Open Moyai here" : "Cancel"}</Button>
+        {!expired && <Button disabled={busy} onClick={() => void approve()}>{busy ? "Signing in…" : "Continue"}</Button>}
       </div>
     </section>
   </main>

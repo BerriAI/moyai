@@ -10,7 +10,8 @@ declare global {
 export const desktop = typeof window === "undefined" ? undefined : window.moyaiDesktop
 
 const REQUEST_KEY = "moyai:desktop-sign-in"
-const REQUEST_MS = 10 * 60_000
+// Shorter than the ten minutes the app listens, so a tab never approves a sign-in the app gave up on.
+const REQUEST_MS = 9 * 60_000
 type RequestStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
 
 function defaultStorage(): RequestStorage | null {
@@ -20,15 +21,16 @@ function defaultStorage(): RequestStorage | null {
 /** A desktop sign-in stays in this tab through the identity provider redirect, until it finishes or expires. */
 export function readDesktopRequest(
   page: Pick<Location, "pathname" | "search">, storage = defaultStorage(), now = Date.now(),
-): DesktopSignInRequest | null {
+): { request: DesktopSignInRequest; expires: number } | null {
   try {
     if (page.pathname === DESKTOP_SIGN_IN_PATH) {
       const request = DesktopSignInRequest.parse(Object.fromEntries(new URLSearchParams(page.search)))
-      storage?.setItem(REQUEST_KEY, JSON.stringify({ request, expires: now + REQUEST_MS }))
-      return request
+      const pending = { request, expires: now + REQUEST_MS }
+      storage?.setItem(REQUEST_KEY, JSON.stringify(pending))
+      return pending
     }
     const saved = JSON.parse(storage?.getItem(REQUEST_KEY) ?? "null") as { request: unknown; expires: number } | null
-    if (saved && saved.expires > now) return DesktopSignInRequest.parse(saved.request)
+    if (saved && saved.expires > now) return { request: DesktopSignInRequest.parse(saved.request), expires: saved.expires }
   } catch { /* An invalid link opens Moyai as usual. */ }
   clearDesktopRequest(storage)
   return null
@@ -85,6 +87,9 @@ export function useDesktopApp(sessions: Session[], activeSessionId: string | nul
     window.addEventListener("focus", markSeen)
     return () => window.removeEventListener("focus", markSeen)
   }, [markSeen])
+
+  // Signing out unmounts the workspace without leaving the page.
+  React.useEffect(() => () => desktop?.setBadge(0), [])
 
   React.useEffect(() => desktop?.onCommand(command => {
     // The sessions pane may only appear after the next render.

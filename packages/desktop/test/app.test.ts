@@ -59,7 +59,12 @@ test("connects once, then remembers the server", async t => {
   const server = await fakeServer(t)
   const first = await launch(t)
   await connect(first.page, "http://moyai.example.com")
-  await first.page.waitForSelector("[role=alert]:not([hidden])")
+  await first.page.waitForSelector("text=Enter your Moyai address")
+  const other = createServer((_request, response) => response.end("<h1>Something else</h1>"))
+  await new Promise<void>(ready => other.listen(0, "127.0.0.1", ready))
+  t.after(() => { other.close(); other.closeAllConnections() })
+  await connect(first.page, `http://127.0.0.1:${(other.address() as AddressInfo).port}`)
+  await first.page.waitForSelector("text=isn’t a Moyai server")
   await connect(first.page, server.origin)
   await first.page.waitForSelector("text=Moyai UI")
   assert.deepEqual(await first.page.evaluate(() => [typeof (window as any).moyaiDesktop, typeof (window as any).moyaiShell, typeof (window as any).require]),
@@ -67,6 +72,22 @@ test("connects once, then remembers the server", async t => {
   await first.app.close()
   const second = await launch(t, first.directory)
   await second.page.waitForSelector("text=Moyai UI")
+})
+
+test("follows an address that redirects to the main one, and keeps an early link", async t => {
+  const server = await fakeServer(t)
+  const alias = createServer((request, response) => response.writeHead(301, { location: server.origin + request.url }).end())
+  await new Promise<void>(ready => alias.listen(0, "127.0.0.1", ready))
+  t.after(() => { alias.close(); alias.closeAllConnections() })
+  const { app, page } = await launch(t)
+  await page.waitForSelector("#address")
+  await Promise.all([
+    page.waitForEvent("load"),
+    app.evaluate(({ app }) => { app.emit("open-url", { preventDefault() {} }, "moyai://sessions/early") }),
+  ])
+  await connect(page, `http://127.0.0.1:${(alias.address() as AddressInfo).port}`)
+  await page.waitForSelector("text=Moyai UI")
+  assert.equal(page.url(), `${server.origin}/sessions/early`)
 })
 
 test("signs in through the browser when an access proxy blocks the app", async t => {
@@ -80,7 +101,7 @@ test("signs in through the browser when an access proxy blocks the app", async t
   assert.equal(link.origin + link.pathname, `${server.origin}/desktop/sign-in`)
   const { key, port, state } = Object.fromEntries(link.searchParams)
   const callback = (state: string, session: string) => fetch(`http://127.0.0.1:${port}/signed-in?${new URLSearchParams({ state, session })}`)
-  const session = sealSignIn([{ name: "CF_Authorization", value: "token" }, { name: "planted", value: "no" }], key, state)
+  const session = sealSignIn([{ name: "CF_Authorization", value: "token" }, { name: "planted", value: "x".repeat(14_000) }], key, state)
   assert.equal((await callback("wrong", session)).status, 404)
   assert.equal((await callback(state, "junk.junk")).status, 400)
   assert.equal((await callback(state, session)).status, 200)

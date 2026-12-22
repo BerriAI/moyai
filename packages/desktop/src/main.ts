@@ -38,8 +38,8 @@ function showShell(view: ShellView) {
 
 function load(path = resumePath) {
   clearInterval(retryTimer)
-  if (!origin) return showShell("connect")
   resumePath = path
+  if (!origin) return showShell("connect")
   // did-fail-load handles failures.
   void win?.loadURL(origin + path).catch(() => {})
 }
@@ -92,17 +92,41 @@ async function clearSignIn() {
   if (origin) await Promise.all(SIGN_IN_COOKIES.map(name => session.defaultSession.cookies.remove(origin!, name)))
 }
 
+/** Like `net.fetch`, but reports where redirects ended. Electron leaves `response.url` empty. */
+function getJson(url: string): Promise<{ url: string; body: unknown }> {
+  return new Promise((resolve, reject) => {
+    const request = net.request({ url, useSessionCookies: true })
+    const timer = setTimeout(() => { request.abort(); reject(new Error("Timed out")) }, 10_000)
+    const settle = (done: () => void) => { clearTimeout(timer); done() }
+    request.on("redirect", (_status, _method, next) => { url = next })
+    request.on("error", error => settle(() => reject(error)))
+    request.on("response", response => {
+      const chunks: Buffer[] = []
+      response.on("data", chunk => chunks.push(chunk))
+      response.on("error", (error: Error) => settle(() => reject(error)))
+      response.on("end", () => settle(() => {
+        let body: unknown = null
+        try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")) } catch { /* Not JSON. */ }
+        resolve({ url, body })
+      }))
+    })
+    request.end()
+  })
+}
+
 async function connect(address: unknown): Promise<string | null> {
   const next = typeof address === "string" ? serverOrigin(address) : null
   if (!next) return "Enter your Moyai address, for example moyai.example.com."
-  const response = await net.fetch(`${next}/api/auth/config`, { signal: AbortSignal.timeout(10_000) }).catch(() => null)
+  const response = await getJson(`${next}/api/auth/config`).catch(() => null)
   if (!response) return "Couldn’t reach that address. Check it and your connection."
-  // An access proxy answers from its own sign-in page until the person signs in.
-  const config = hasOrigin(response.url, next) ? await response.json().catch(() => null) as { mode?: unknown } | null : { mode: "proxy" }
-  if (typeof config?.mode !== "string") return "That address isn’t a Moyai server."
-  origin = next
+  const config = response.body as { mode?: unknown } | null
+  const isMoyai = typeof config?.mode === "string"
+  // Off this address, only Moyai itself or an access proxy's sign-in page can have answered.
+  if (!isMoyai && hasOrigin(response.url, next)) return "That address isn’t a Moyai server."
+  // An address can redirect to the deployment's main one. Everything after this compares origins, so keep that one.
+  origin = (isMoyai && serverOrigin(response.url)) || next
   state.update({ origin })
-  load("/")
+  load()
   return null
 }
 
@@ -177,7 +201,12 @@ function createWindow() {
   handleNewWindows(contents)
   contents.on("will-navigate", event => leaveApp(event, event.url))
   contents.on("will-redirect", event => { if (event.isMainFrame) leaveApp(event, event.url) })
-  contents.on("did-start-navigation", event => { if (event.isMainFrame && !event.isSameDocument) commandsReady = false })
+  contents.on("did-start-navigation", event => {
+    if (!event.isMainFrame || event.isSameDocument) return
+    commandsReady = false
+    // The count belongs to the page that is going away.
+    app.setBadgeCount(0)
+  })
   contents.on("did-fail-load", (_event, code, _description, _url, isMainFrame) => {
     // -3 is a navigation we or the page cancelled.
     if (isMainFrame && code !== -3) showShell("offline")

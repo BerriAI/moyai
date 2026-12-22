@@ -17,8 +17,9 @@ function memory() {
 
 test("a desktop sign-in survives the identity provider redirect, then expires", () => {
   const storage = memory()
-  assert.deepEqual(readDesktopRequest(link, storage, 0), request)
-  assert.deepEqual(readDesktopRequest({ pathname: "/", search: "" }, storage, 60_000), request)
+  const pending = { request, expires: 9 * 60_000 }
+  assert.deepEqual(readDesktopRequest(link, storage, 0), pending)
+  assert.deepEqual(readDesktopRequest({ pathname: "/", search: "" }, storage, 60_000), pending)
   assert.equal(readDesktopRequest({ pathname: "/", search: "" }, storage, 11 * 60_000), null)
   assert.equal(readDesktopRequest({ pathname: "/", search: "" }, storage, 0), null)
 })

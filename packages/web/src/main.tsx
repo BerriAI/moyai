@@ -815,7 +815,10 @@ function App({ account, onAccountChange }: {
     newSession: () => navigateSession(null),
     showSessions: () => {
       setSessionsCollapsed(false)
-      if (activeTab !== "sessions") navigateSession(activeSessionId)
+      // A bot chat replaces the sessions pane with its bot's.
+      const current = sessions.find(session => session.id === activeSessionId)
+      if (current?.botId && (current.isBotChat || current.taskKey)) navigateSession(null)
+      else if (activeTab !== "sessions") navigateSession(activeSessionId)
     },
   })
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
@@ -1126,7 +1129,7 @@ function Root({ initialSlack, initialDesktop }: {
   const [slack, setSlack] = React.useState(initialSlack)
   const [desktopRequest, setDesktopRequest] = React.useState(initialDesktop)
   return <GatewaySignIn>{(account, update) => {
-    if (desktopRequest) return <DesktopSignIn request={desktopRequest} account={account?.email || account?.name} onDone={() => setDesktopRequest(null)} />
+    if (desktopRequest) return <DesktopSignIn {...desktopRequest} account={account?.email || account?.name} onDone={() => setDesktopRequest(null)} />
     if (!slack) return <AccountQueries><App account={account} onAccountChange={update} /></AccountQueries>
     const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
     return slack.signIn ? <SlackSignIn {...props} surface={slack.surface} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
