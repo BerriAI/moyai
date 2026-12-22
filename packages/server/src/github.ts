@@ -633,7 +633,8 @@ export class GitHubAccess {
     const { link, repoPath, token, prUrl } = await this.repositoryCredential(userId, input.repository, "open-pr", mode)
     // The relay resolves the same user/mode, so name the identity GitHub judged when it denies the push.
     const push = (credential: string) => pushBranch(credential).catch((error: unknown) => {
-      if (!(error instanceof GitHubAccessError) || error.statusCode !== 403) throw error
+      // Only push denials from the runner; turn-expiry or rebase-fetch 403s didn't push as anyone.
+      if (!(error instanceof GitHubAccessError) || error.statusCode !== 403 || !error.message.startsWith("GitHub denied the push")) throw error
       const identity = link ? `GitHub user ${link.login}` : "the GitHub App installation"
       throw new GitHubAccessError(`${error.message} (pushed to ${input.repository} as ${identity})`, 403, error.reason)
     })

@@ -52,6 +52,8 @@ it("names the GitHub identity used when the push is denied", async () => {
     { statusCode: 403, message: "GitHub denied the push: the branch is protected. (pushed to Example/project as the GitHub App installation)" })
   const conflict = new GitHubAccessError("The remote branch has newer commits.", 409, "non_fast_forward")
   await assert.rejects(github.openSessionPullRequest(user.id, input, async () => { throw conflict }), error => error === conflict)
+  const inactive = new GitHubAccessError("This turn is no longer active.", 403, "turn_inactive")
+  await assert.rejects(github.openSessionPullRequest(user.id, input, async () => { throw inactive }), error => error === inactive)
 })
 
 it("falls back to the GitHub App for Git writes when unlinked and never grants writes to the default branch", async () => {
