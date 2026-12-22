@@ -3404,6 +3404,14 @@ test("managed bot installation and signed mentions keep public threads separate 
   await store.upsertBot({ ...bot, enabled: false })
   assert.equal((await app.inject({ method: "GET", url: image.pathname + image.search })).statusCode, 404)
   await store.upsertBot(bot)
+  // Setting commands get an answer from the bot, never a turn or a changed model.
+  const answered = controls.ephemeralAuthors.length
+  const started = turns.length
+  assert.equal(await send("app_mention", undefined, undefined, "1700.126", "<@U42> !model gpt-6"), 200)
+  for (let i = 0; i < 100 && controls.ephemeralAuthors.length === answered; i++) await delay(5)
+  assert.equal(controls.ephemeralAuthors.length, answered + 1)
+  assert.equal(turns.length, started)
+  assert.equal((await store.getSession(turn.sessionId))!.modelId, thread.modelId)
   // After the Slack turn ends, a private message cannot start a task that
   // silently loses its destination or publishes to a past thread.
   await assert.rejects(sessions.startWebTurn({
