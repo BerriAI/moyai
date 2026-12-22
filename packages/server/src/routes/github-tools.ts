@@ -228,6 +228,49 @@ async function requireReviewThread(
   throw new GitHubAccessError("Review thread does not belong to this pull request.", 403)
 }
 
+/**
+ * GitHub access that acts as the Moyai GitHub App for a bot owner. Reads use the
+ * App's installation token. Writes also require the owner's own write access to
+ * the repository, so the App never does more than the owner could.
+ */
+// Owner write checks, shared across the separate tool calls of one run. Each
+// entry expires so a changed GitHub permission takes effect within minutes.
+const OWNER_WRITE_TTL_MS = 5 * 60_000
+const ownerWriteChecks = new Map<string, { expires: number; allowed: Promise<boolean> }>()
+
+export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: string): GitHubAccess {
+  const canWrite = (repository: string) => {
+    const now = Date.now()
+    for (const [key, entry] of ownerWriteChecks) if (entry.expires <= now) ownerWriteChecks.delete(key)
+    const key = JSON.stringify([runId, ownerId, repository.toLowerCase()])
+    const cached = ownerWriteChecks.get(key)
+    if (cached) return cached.allowed
+    // Cache a definite answer only. A failed lookup denies every caller waiting
+    // on it, then drops out of the cache so the next call retries.
+    const entry = { expires: now + OWNER_WRITE_TTL_MS, allowed: Promise.resolve(false) }
+    entry.allowed = github.linkedUserPermissions(ownerId, repository)
+      .then(permissions => permissions?.push === true || permissions?.maintain === true || permissions?.admin === true, () => {
+        if (ownerWriteChecks.get(key) === entry) ownerWriteChecks.delete(key)
+        return false
+      })
+    ownerWriteChecks.set(key, entry)
+    return entry.allowed
+  }
+  const apiRequest: GitHubAccess["apiRequest"] = async (_userId, path, options) => {
+    const method = (options.method ?? "GET").toUpperCase()
+    const write = path === "/graphql" ? !!options.graphqlMutation : method !== "GET" && method !== "HEAD"
+    if (write && !await canWrite(options.repository)) {
+      throw new GitHubAccessError("The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App.", 403)
+    }
+    return github.apiRequest(undefined, path, options)
+  }
+  return new Proxy(github, {
+    get(target, property, receiver) {
+      return property === "apiRequest" ? apiRequest : Reflect.get(target, property, receiver)
+    },
+  })
+}
+
 export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
   const wrap = <T>(fn: (input: T) => Promise<unknown>, action?: ClassifiedAction) => async (input: T) => {

@@ -2171,7 +2171,26 @@ export class SessionOrchestrator {
         ...toolBinding, repositories: repositories.repositories ?? [],
         ...(canRequestHandoff && !repositories.repositories?.length ? { handoffOnly: true } : {}),
       }) : undefined
-    if (delegationPayload) secrets.push(delegationPayload.token)
+    // The admitted automation task turn of a bot set to the Moyai GitHub App
+    // identity has no human principal, so it gets GitHub tools that act as the
+    // App, limited to repositories the bot owner can see. Writes also need the
+    // owner's own write access (checked per call in the delegation route).
+    const appGitHub = !delegationPayload && automation && taskMcp && session.sandboxId && bot?.githubIdentity === "app"
+      && run.initiatorUserId && run.initiatorUserId === session.userId && policy?.isOwnedBy(run.initiatorUserId)
+      ? await this.credentials.github.appRepositories(run.initiatorUserId).catch(async (error: unknown) => {
+        // Keep the turn running, but say why its GitHub tools are missing.
+        const reason = error instanceof Error ? error.message : "unknown error"
+        await this.writeRun(run, recovery, store => this.record(store, sessionId, run.id, "status", {
+          message: `GitHub tools unavailable: the Moyai GitHub App repository list could not be loaded (${reason}).`,
+        })).catch(() => undefined)
+        return []
+      })
+      : undefined
+    const delegation = delegationPayload ?? (appGitHub?.length ? internalMcpAccess(this.config, "delegation", {
+      sessionId, runId: run.id, userId: run.initiatorUserId ?? null, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      repositories: appGitHub, githubApp: true,
+    }) : undefined)
+    if (delegation) secrets.push(delegation.token)
     const sessionLookup = allowTools && toolBinding && (!policy || policy.canSearchSessions) ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
     const onePasswordGrant = allowTools ? await this.credentials.onePassword.forTurn(session, run) : undefined
     if (onePasswordGrant) secrets.push(onePasswordGrant)
@@ -2221,7 +2240,7 @@ export class SessionOrchestrator {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
       workspacePreparation,
-      delegation: delegationPayload, sessionLookup, knowledge, onePasswordGrant, orchestration, hindsight, acpPeerToken: peerAcp,
+      delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [
