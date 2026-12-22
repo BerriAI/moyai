@@ -112,7 +112,6 @@
 .pull-request-methods { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--ui-secondary); }
 .pull-request-methods button { flex: 1; height: 28px; border-radius: 6px; color: var(--ui-muted); font-size: 12px; font-weight: 500; }
 .pull-request-methods button[aria-checked="true"] { background: var(--ui-canvas); color: var(--ui-foreground); box-shadow: 0 1px 2px rgb(0 0 0 / 10%); }
-.pull-request-confirm-note { font-size: 12px; color: var(--ui-muted); }
 .pull-request-confirm-title { display: grid; gap: 4px; }
 .pull-request-confirm-title span { font-size: 12px; font-weight: 500; color: var(--ui-muted); }
 .pull-request-confirm-title input { height: 34px; padding: 0 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius); background: var(--ui-background); color: inherit; font: inherit; }

@@ -30,7 +30,7 @@ export function PullRequestActions({ sessionId, pullRequest, details, onChanged 
       <Button size="sm" variant="outline" disabled={!canWrite} onClick={() => ask("close")}><GitPullRequestClosed /> Close</Button>
       <Button size="sm" disabled={!status.canMerge} onClick={() => ask("merge")}><GitMerge /> Merge</Button>
     </> : <>
-      <div role="status"><span><strong>Closed</strong><small>It was closed without merging</small>{note && <small>{note}</small>}</span></div>
+      <div role="status"><span><strong>Closed</strong>{note && <small>{note}</small>}</span></div>
       <Button size="sm" variant="outline" disabled={!canWrite} onClick={() => ask("reopen")}><GitPullRequest /> Reopen</Button>
     </>}
   </footer>
@@ -38,11 +38,6 @@ export function PullRequestActions({ sessionId, pullRequest, details, onChanged 
 
 const icons = { merge: GitMerge, close: GitPullRequestClosed, reopen: GitPullRequest }
 const methodNames: Record<PullRequestMergeMethod, string> = { squash: "Squash", merge: "Merge commit", rebase: "Rebase" }
-const methodHints: Record<PullRequestMergeMethod, string> = {
-  squash: "Combines every commit into one on the base branch.",
-  merge: "Keeps every commit and adds a merge commit.",
-  rebase: "Replays each commit onto the base branch, with no merge commit.",
-}
 
 /**
  * Asks in place, as GitHub's merge box does: the card replaces the footer and says
@@ -102,12 +97,9 @@ function Confirm({ sessionId, pullRequest, action, details, onClose, onDone }: {
         {methods.map(item => <button key={item} type="button" role="radio" aria-checked={method === item} disabled={busy}
           onClick={() => setMethod(item)}>{methodNames[item]}</button>)}
       </div>}
-      <p className="pull-request-confirm-note">{methodHints[method]} Merges as your {details.provider} account.</p>
       {hasTitle && <label className="pull-request-confirm-title"><span>Commit title</span>
         <input required maxLength={256} value={commitTitle} disabled={busy} onChange={event => setCommitTitle(event.target.value)} /></label>}
-    </> : <p className="pull-request-confirm-note">{action === "close"
-      ? "It won’t be merged. The branch stays, and you can reopen it later."
-      : `It goes back to open on ${details.provider}.`}</p>}
+    </> : null}
     {error && <ErrorNotice>{error}</ErrorNotice>}
     <div className="pull-request-confirm-buttons">
       <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>

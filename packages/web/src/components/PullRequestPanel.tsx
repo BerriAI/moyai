@@ -234,7 +234,7 @@ function Files({ details, path, onSelect, shortcuts }: {
     }
     return () => { shortcuts.current = null }
   })
-  if (!file) return <p className="workspace-note">{details.changedFiles ? `${details.provider} returned no files for this ${details.noun}.` : `This ${details.noun} changes no files.`}</p>
+  if (!file) return <p className="workspace-note">{details.changedFiles ? `No files returned` : `No files changed`}</p>
   const query = filter.trim().toLowerCase()
   const shown = filesByFolder(query ? files.filter(item => item.path.toLowerCase().includes(query)) : files)
   return <div ref={review} className="pull-request-review" tabIndex={-1}>

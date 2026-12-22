@@ -95,7 +95,7 @@ export function accessNote({ access, provider = "GitHub", noun = "pull request" 
     write: undefined,
     read: `You need write access to change this ${noun}`,
     not_connected: `Connect your ${provider} account in Integrations to change this ${noun}`,
-    unavailable: `Your ${provider} access couldn’t be checked. Refresh to try again`,
+    unavailable: `Couldn’t check ${provider} access`,
   }[access]
 }
 
@@ -106,10 +106,10 @@ export function mergeStatus(details: Pick<PullRequestDetails, "mergeState" | "me
   const failed = details.checks?.filter(check => check.state === "failed").map(check => check.name).join(", ")
   const running = details.checks?.some(check => check.state === "pending")
   switch (details.mergeState) {
-    case "draft": return { value: "Draft", detail: `Mark it ready on ${host} before merging`, tone: "muted", canMerge: false }
+    case "draft": return { value: "Draft", detail: `Mark ready on ${host} to merge`, tone: "muted", canMerge: false }
     case "checking": return { value: "Checking", detail: `${host} is working out whether it can merge`, tone: "warning", canMerge: false }
     case "conflicts": return blocked(`Conflicts with ${details.baseBranch}`)
-    case "behind": return blocked(`The branch is behind ${details.baseBranch}`)
+    case "behind": return blocked(`Behind ${details.baseBranch}`)
     case "blocked": {
       const changes = details.reviews?.filter(review => review.state === "changes_requested").map(review => review.author).join(", ")
       return blocked(changes ? `${changes} requested changes` : failed ? `${failed} failed`
@@ -118,11 +118,11 @@ export function mergeStatus(details: Pick<PullRequestDetails, "mergeState" | "me
   }
   const canMerge = details.access === "write" && Boolean(details.mergeMethods?.length)
   if (!details.mergeMethods && details.access === "write") {
-    return { value: "Can’t merge yet", detail: "The repository’s merge settings couldn’t be loaded. Refresh to try again", tone: "muted", canMerge }
+    return { value: "Can’t merge yet", detail: "Couldn’t load merge settings", tone: "muted", canMerge }
   }
-  if (!details.mergeMethods?.length && details.access === "write") return blocked("The repository’s rules allow no merge method")
+  if (!details.mergeMethods?.length && details.access === "write") return blocked("No merge method allowed")
   if (details.mergeState === "unstable") {
-    return { value: "Can merge", detail: failed ? `${failed} failed, but isn’t required` : "Some optional checks haven’t finished", tone: "warning", canMerge }
+    return { value: "Can merge", detail: failed ? `${failed} failed (optional)` : "Optional checks running", tone: "warning", canMerge }
   }
   return { value: "Ready to merge", detail: `${host}’s merge rules are met`, tone: "success", canMerge }
 }
@@ -141,7 +141,7 @@ export function botsFact(bots: PullRequestDetails["bots"], host = "GitHub"): Fac
 }
 
 export const botStates: Record<PullRequestBotReview["state"], string> = {
-  passed: "Passed", findings: "Found issues", running: "Reviewing", outdated: "Hasn’t reviewed the latest commit",
+  passed: "Passed", findings: "Found issues", running: "Reviewing", outdated: "Outdated",
 }
 
 /**
@@ -161,8 +161,8 @@ export function reviewStatus(details: Parameters<typeof mergeStatus>[0] & Pick<P
   const waiting = [...checks.filter(check => check.state === "pending"), ...bots.filter(bot => bot.state !== "passed")]
   if (waiting.length) return status("In progress", `Waiting on ${names(waiting)}`, "warning")
   if (reviews.some(review => review.state === "approved" && !isBot(review))) return merge
-  if (!checks.some(check => check.state === "passed")) return status("In progress", "No checks have reported on the latest commit", "warning")
-  if (!bots.length) return status("Checks passed", "No review bot has looked at this yet", "muted")
+  if (!checks.some(check => check.state === "passed")) return status("In progress", "No checks yet", "warning")
+  if (!bots.length) return status("Checks passed", "No review bots yet", "muted")
   const passed = new Intl.ListFormat("en-GB").format(["Checks", ...bots.map(bot => bot.name)])
   return status("Ready for review", `${passed} passed on the latest commit`, "success")
 }

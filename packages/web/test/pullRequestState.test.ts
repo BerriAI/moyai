@@ -73,10 +73,10 @@ test("GitHub's verdict decides whether Merge is offered", () => {
   const failed = [{ name: "lint", state: "failed" as const }]
   assert.equal(mergeStatus(base).canMerge, true)
   assert.deepEqual(mergeStatus({ ...base, mergeState: "unstable", checks: failed }),
-    { value: "Can merge", detail: "lint failed, but isn’t required", tone: "warning", canMerge: true })
+    { value: "Can merge", detail: "lint failed (optional)", tone: "warning", canMerge: true })
   assert.equal(mergeStatus({ ...base, mergeState: "blocked", checks: failed }).detail, "lint failed")
   assert.match(mergeStatus({ ...base, mergeState: "blocked" }).detail, /branch rules/)
-  assert.deepEqual([mergeStatus({ ...base, mergeMethods: null })].map(({ detail, canMerge }) => [/couldn’t be loaded/.test(detail), canMerge]), [[true, false]])
+  assert.deepEqual([mergeStatus({ ...base, mergeMethods: null })].map(({ detail, canMerge }) => [/Couldn’t load/.test(detail), canMerge]), [[true, false]])
   assert.equal(mergeStatus({ ...base, mergeMethods: [] }).canMerge, false)
   for (const change of [{ mergeState: "draft" }, { mergeState: "checking" }, { mergeState: "conflicts" }, { mergeState: "behind" }, { mergeState: "blocked" },
     { access: "read" }, { access: "not_connected" }, { access: "unavailable" }] as const) {
