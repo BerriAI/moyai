@@ -560,6 +560,14 @@ test("tool discovery preserves the live opening and final answer across recovery
 })
 
 test("a long wait posts a live status after a silent tool and private narration, without replacing the final answer", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    await provider.shutdown()
+    trace.disable()
+    context.disable()
+  })
   const { store, controls, start, complete, workspace, notices } = await fixture(t)
   let stream!: ReadableStreamDefaultController<Uint8Array>
   controls.body = new ReadableStream({ start(controller) { stream = controller } })
@@ -586,6 +594,11 @@ test("a long wait posts a live status after a silent tool and private narration,
   await complete()
   await workspace.recover()
   assert.deepEqual(notices, [message, "Done."])
+  const timings = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+  assert.equal(timings.length, 1)
+  assert.equal(timings[0].attributes["moyai.reply.surface"], "slack")
+  assert.equal(timings[0].attributes["moyai.reply.kind"], "progress")
+  assert.equal(timings[0].attributes["moyai.run_id"], runId)
 })
 
 test("a rejected long-wait status retries once without marking the final reply unavailable", async t => {

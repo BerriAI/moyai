@@ -20,7 +20,7 @@ import { gatewayRoot } from "../gateway/url.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
-import { extractTraceContext, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
+import { extractTraceContext, getTracer, injectTraceHeaders, recordRunTiming, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
@@ -399,7 +399,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           firstTokenSpan = undefined
         }
         const abortFirstToken = () => endFirstToken(SpanStatusCode.ERROR)
-        const onFirstToken = (kind: string, receivedAt: number) => endFirstToken(SpanStatusCode.OK, kind, receivedAt)
+        const onFirstToken = (kind: string, receivedAt: number) => {
+          if (firstTokenSpan && !script) recordRunTiming(store, run, "model", kind, receivedAt, relayCtx)
+          endFirstToken(SpanStatusCode.OK, kind, receivedAt)
+        }
         let spanEnded = false
         const endSpan = (err?: unknown) => {
           if (spanEnded) return
@@ -584,16 +587,18 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               body = JSON.stringify(forwarded)
             }
             const init = { method: script ? request.method : "POST", headers, body, signal: abort.signal }
-            firstTokenSpan = getTracer().startSpan("moyai.gateway.first_token", {
-              attributes: {
-                "moyai.session_id": session.id,
-                "moyai.run_id": run.id,
-                "moyai.harness_id": run.harnessId,
-                "gen_ai.request.model": modelId,
-                "url.path": path,
-              },
-            }, relayCtx)
-            abort.signal.addEventListener("abort", abortFirstToken, { once: true })
+            if (path !== "/v1/messages/count_tokens") {
+              firstTokenSpan = getTracer().startSpan("moyai.gateway.first_token", {
+                attributes: {
+                  "moyai.session_id": session.id,
+                  "moyai.run_id": run.id,
+                  "moyai.harness_id": run.harnessId,
+                  "gen_ai.request.model": modelId,
+                  "url.path": path,
+                },
+              }, relayCtx)
+              abort.signal.addEventListener("abort", abortFirstToken, { once: true })
+            }
             try {
               const result = await (access.service ? gateway.serviceModelRequest(upstream, init)
                 : script ? login.scriptRequest(access.userId, path + search, init, revision) : login.request(access.userId, upstream, init, revision))
@@ -736,7 +741,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
           const source = Readable.fromWeb(response.body)
-          const stream = mcp ? source
+          const stream = !firstTokenSpan ? source
             : path === "/v1/messages" && isEventStream ? observeAnthropicSse(source, relaySpan, onFirstToken)
             : observeFirstChunk(source, onFirstToken)
           stream.once("end", () => {
