@@ -869,4 +869,10 @@ test("narration from a turn without deltas stays between its tool calls", () => 
     event("assistant_segment", { text: "Found it." }), tool("b"),
     event("assistant_segment", { text: "Done." }), done(segments),
   ]), ["Checking.", "activity", "Found it.", "activity", "Done."])
+  // Identical narration separated by a tool call is a new message, not a duplicate.
+  assert.deepEqual(shape([
+    event("assistant_segment", { text: "Checking." }), tool("a"),
+    event("assistant_segment", { text: "Checking." }), tool("b"),
+    event("assistant_segment", { text: "Done." }), done(["Checking.", "Checking.", "Done."]),
+  ]), ["Checking.", "activity", "Checking.", "activity", "Done."])
 })
