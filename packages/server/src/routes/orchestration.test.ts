@@ -152,12 +152,13 @@ describe("control plane orchestration MCP", () => {
 
       const listed = await request("tools/list", {})
       assert.equal(listed.statusCode, 200)
-      const names = listed.json<{ result: { tools: { name: string }[] } }>().result.tools.map(tool => tool.name)
+      const tools = listed.json<{ result: { tools: { name: string; description: string }[] } }>().result.tools
+      const names = tools.map(tool => tool.name)
       assert.equal(names.includes("watch"), configured)
       assert.ok(names.includes("schedule_task"))
+      assert.match(tools.find(tool => tool.name === "get_session")!.description, /not_found_or_inaccessible result is final; do not retry or poll/)
       if (configured) {
-        const watch = listed.json<{ result: { tools: { name: string; description: string }[] } }>()
-          .result.tools.find(tool => tool.name === "watch")!
+        const watch = tools.find(tool => tool.name === "watch")!
         assert.match(watch.description, /registered Moyai collaborators/)
         assert.match(watch.description, /Use schedule_task to check external review bots/)
       }
@@ -299,13 +300,33 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await deliver(rotated)).statusCode, 503)
   })
 
+  it("returns a terminal get_session result for missing and inaccessible targets", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const caller = await orchestrator.createSession({ userId: "alex" })
+    const foreign = await orchestrator.createSession({ userId: "sam" })
+    await activeRun(store, caller.id, "run-lookup")
+    const call = toolCaller(app, config, store)
+
+    const missing = await call("run-lookup", undefined, "get_session", { sessionId: "missing-session" })
+    const inaccessible = await call("run-lookup", undefined, "get_session", { sessionId: foreign.id })
+    assert.equal(missing.statusCode, 200)
+    assert.deepEqual(inaccessible, missing)
+    assert.notEqual(missing.result?.isError, true)
+    assert.equal(missing.result?.content.length, 1)
+    assert.deepEqual(parseJson(missing.result), {
+      code: "not_found_or_inaccessible",
+      retryable: false,
+      message: "Session not found or inaccessible. Do not retry or poll this session ID.",
+    })
+  })
+
   it("supports session CRUD, ACP endpoint discovery, ownership scoping, and bot delegation", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
     const call = toolCaller(app, config, store)
 
     const parent = await orchestrator.createSession({ userId: "alex", title: "Orchestrator" })
-    const foreign = await orchestrator.createSession({ userId: "sam", title: "Foreign" })
     await activeRun(store, parent.id, "run-parent")
 
     // create_session without prompt
@@ -320,16 +341,6 @@ describe("control plane orchestration MCP", () => {
     // list_sessions scoped to children vs all
     const listedChildren = parseJson((await call("run-parent", undefined, "list_sessions", { scope: "children" })).result)
     assert.deepEqual(listedChildren.sessions.map((s: { id: string }) => s.id), [childId])
-
-    // Cross-user isolation
-    const foreignRead = await call("run-parent", undefined, "get_session", { sessionId: foreign.id })
-    assert.equal(foreignRead.result?.isError, true)
-    assert.match(JSON.stringify(foreignRead.result), /Moyai tool error: orchestration\.not_found_or_inaccessible/)
-    const missingRead = await call("run-parent", undefined, "get_session", { sessionId: "missing-session" })
-    assert.deepEqual(missingRead.result, foreignRead.result)
-    assert.match(missingRead.result?.content.map(block => block.text.trimEnd()).join("\n") ?? "",
-      /^Moyai tool error: orchestration\.not_found_or_inaccessible\n\{/)
-    assert.deepEqual(parseJson(missingRead.result), { error: "Session not found." })
 
     // get_session returns peer ACP endpoint & matching token when sandbox is bound
     await store.updateSession(childId, { sandboxId: "child-sandbox", sandboxEndpoint: "http://10.0.0.42:8788", writerEpoch: 3 })
@@ -403,7 +414,7 @@ describe("control plane orchestration MCP", () => {
     assert.equal(botChildRes.session.botId, "bot-enabled")
     await activeRun(store, botChildRes.session.id, "run-bot-child")
     const escapedRead = await call("run-bot-child", undefined, "get_session", { sessionId: parent.id })
-    assert.equal(escapedRead.result?.isError, true)
+    assert.equal(parseJson(escapedRead.result).code, "not_found_or_inaccessible")
   })
 
   it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {
@@ -988,7 +999,7 @@ describe("session scheduling tools", () => {
       assert.equal(turns[0].orchestration !== undefined, personal)
       const wakeRun = turns[0].runId
       const lookup = await call(wakeRun, undefined, "get_session", { sessionId: other.id })
-      if (personal) assert.equal(lookup.result?.isError, true)
+      if (personal) assert.equal(parseJson(lookup.result).code, "not_found_or_inaccessible")
       else {
         assert.equal(lookup.statusCode, 403)
         assert.equal((await call(wakeRun, undefined, "create_session", { prompt: "Check the patch" })).statusCode, 403)
