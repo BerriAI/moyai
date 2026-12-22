@@ -264,7 +264,7 @@ describe("accounts, roles and settings", () => {
 
     const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
     for (const [method, url] of [["GET", "/api/admin/users"], ["POST", "/api/admin/users"], ["GET", "/api/admin/sso"],
-      ["PUT", "/api/admin/sso"], ["PATCH", `/api/admin/users/${grace.id}`], ["DELETE", `/api/admin/users/${grace.id}`],
+      ["PUT", "/api/admin/sso"], ["POST", "/api/admin/sso/entra/start"], ["POST", "/api/admin/sso/entra/finish"], ["PATCH", `/api/admin/users/${grace.id}`], ["DELETE", `/api/admin/users/${grace.id}`],
       ["GET", "/api/admin/integrations/slack"]] as const) {
       assert.equal((await call(method, url, member, method === "GET" || method === "DELETE" ? undefined : { role: "admin" })).statusCode, 403, `${method} ${url}`)
     }
@@ -1171,6 +1171,36 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("GET", "/api/auth/config")).json().ssoSignIn, false)
     await call("PUT", "/api/admin/sso", admin, { issuer: idpIssuer, clientId: "moyai-web" })
     assert.equal((await call("GET", "/api/me", beforeReconnect)).statusCode, 401)
+  })
+
+  it("keeps Entra setup details, and drops a setup that was abandoned or overtaken", async (t) => {
+    identityProvider(t)
+    const sso = new SsoConfiguration(config, new MemoryStore())
+    const input = { issuer: idpIssuer, clientId: "entra-app", clientSecret: "first-value" }
+    const details = { assignUrl: "https://entra.example.test/assign", secretExpiresAt: "2028-12-22T00:00:00Z" }
+    const signal = new AbortController().signal
+
+    const revision = await sso.revision()
+    await assert.rejects(sso.save(input, { details, revision, signal: AbortSignal.abort() }), /cancelled/)
+    assert.equal((await sso.view()).configured, false)
+    await sso.save(input, { details, revision, signal })
+    assert.deepEqual((await sso.view()).entra, details)
+    await assert.rejects(sso.save({ ...input, clientId: "late-app" }, { details, revision, signal }), /changed while Entra was connecting/)
+    assert.equal((await sso.view()).clientId, "entra-app")
+
+    assert.equal((await sso.save({ issuer: idpIssuer, clientId: "entra-app" })).entra?.secretExpiresAt, details.secretExpiresAt)
+    const { entra } = await sso.save({ ...input, clientSecret: "second-value" })
+    assert.deepEqual([entra?.assignUrl, entra?.secretExpiresAt], [details.assignUrl, undefined])
+    assert.equal((await sso.save({ ...input, clientId: "by-hand" })).entra, undefined)
+
+    const store = new MemoryStore()
+    const other = new SsoConfiguration(config, store)
+    await new Accounts(config, store).setup({ name: "Ada", email: "ada@example.test", password: adminPassword })
+    const whileOff = await other.revision()
+    await other.save(input)
+    await other.clear()
+    await assert.rejects(other.save(input, { details, revision: whileOff, signal }), /changed while Entra was connecting/)
+    assert.equal((await other.view()).configured, false)
   })
 
   it("starts a deployment with SSO from Helm values, no setup screen, and the first sign-in as admin", async (t) => {

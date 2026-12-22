@@ -205,19 +205,19 @@ export interface RepositoryWorkspaceContext {
   credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[]; refreshGrant?: RefreshGrant }>
 }
 
-export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Commit](https://github.com/BerriAI/commit)"
+export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
 
 /**
- * Published pull requests credit Commit, whichever coding harness wrote the
- * description: harness attribution footers are replaced and the Commit footer
+ * Published pull requests credit Moyai, whichever coding harness wrote the
+ * description: harness attribution footers are replaced and the Moyai footer
  * is appended when missing. Harness footers are matched only as standalone
  * lines, so prose mentioning a harness is left alone.
  */
 export function withMoyaiPrAttribution(body: string): string {
-  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes|opencode)[.!]?\s*$/i
-  const commitFooter = /^\s*(?:🤖\s*)?generated with (?:\[commit\]\(https:\/\/github\.com\/BerriAI\/commit\)|commit)[.!]?\s*$/i
-  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || commitFooter.test(line)).join("\n").trimEnd()
-  if (kept.split("\n").some(line => commitFooter.test(line))) return kept
+  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes|opencode|commit)[.!]?\s*$/i
+  const moyaiFooter = /^\s*(?:🤖\s*)?generated with (?:\[moyai\]\(https:\/\/github\.com\/BerriAI\/moyai\)|moyai)[.!]?\s*$/i
+  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || moyaiFooter.test(line)).join("\n").trimEnd()
+  if (kept.split("\n").some(line => moyaiFooter.test(line))) return kept
   return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
 }
 
@@ -431,11 +431,16 @@ export class GitHubAccess {
       const installed = await this.request(`${repoPath}/installation`, this.appJwt(app!))
       if (!installed.ok) throw await pullRequestLookupError(installed)
       const installation = InstallationSchema.safeParse(await this.readJson(installed))
-      if (!installation.success || installation.data.suspended_at ||
+      if (!installation.success) {
+        throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
+          404, "invalid_github_response", { errorClass: "invalid_response", statusCode: installed.status })
+      }
+      if (installation.data.suspended_at ||
           String(installation.data.app_id) !== app!.id ||
           installation.data.account.login.toLowerCase() !== owner!.toLowerCase() ||
           (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installation.data.id))) {
-        throw pullRequestError(404)
+        throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
+          404, "installation_not_authorized")
       }
       return this.createInstallationToken(app!, installation.data.id, {
         repositories: [name!], permissions: repositoryPermissions(installation.data, access),
@@ -556,7 +561,7 @@ export class GitHubAccess {
     if (base !== undefined) query.set("base", base)
     const response = await this.request(`${repoPath}/pulls?${query}`, token)
     if (!response.ok) throw pullRequestError(response.status)
-    return this.readJson(response)
+    return response
   }
 
   async sessionPullRequestStatus(userId: string, repository: string, branch: string) {
@@ -581,11 +586,12 @@ export class GitHubAccess {
   private async findSessionPullRequest(
     repoPath: string, token: string, owner: string, branch: string, prUrl: (number: number) => { url: string },
   ) {
+    const response = await this.openPullRequestsForHead(repoPath, token, owner, branch)
     const parsed = z.object({
       number: z.number().int().positive(),
       base: z.object({ ref: z.string() }),
       head: z.object({ sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) }),
-    }).array().safeParse(await this.openPullRequestsForHead(repoPath, token, owner, branch))
+    }).array().safeParse(await this.readJson(response))
     if (!parsed.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
     const pr = parsed.data[0]
     if (pr) return { ...prUrl(pr.number), baseBranch: pr.base.ref, commit: pr.head.sha }
@@ -638,9 +644,13 @@ export class GitHubAccess {
     if (!response.ok) throw pullRequestError(response.status)
     const parsedRepo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })
       .safeParse(await this.readJson(response))
-    if (!parsedRepo.success) throw new GitHubAccessError("GitHub returned invalid repository details.", 502, "invalid_github_response")
+    if (!parsedRepo.success) throw new GitHubAccessError("GitHub returned invalid repository details.", 502, "invalid_github_response",
+      { errorClass: "invalid_response", statusCode: response.status })
     const repo = parsedRepo.data
-    if (`${repo.owner.login}/${repo.name}`.toLowerCase() !== input.repository.toLowerCase()) throw pullRequestError(404)
+    if (`${repo.owner.login}/${repo.name}`.toLowerCase() !== input.repository.toLowerCase()) {
+      throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
+        404, "github_repository_mismatch", { errorClass: "identity_mismatch", statusCode: response.status })
+    }
     if (repo.archived) {
       throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403, "repo_archived")
     }
@@ -654,8 +664,10 @@ export class GitHubAccess {
     const prSchema = z.object({ number: z.number().int().positive(), base: z.object({ ref: z.string() }) })
     const body = withMoyaiPrAttribution(input.body)
     const findOpenPullRequest = async (baseFilter?: string) => {
-      const existing = prSchema.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter))
-      if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.", 502, "invalid_github_response")
+      const response = await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter)
+      const existing = prSchema.array().safeParse(await this.readJson(response))
+      if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.", 502, "invalid_github_response",
+        { errorClass: "invalid_response", statusCode: response.status })
       return existing.data[0]
     }
     if (input.updateExisting) {
@@ -678,14 +690,17 @@ export class GitHubAccess {
       }
     }
     if (input.baseBranch !== undefined) {
-      const missingBase = () => new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422, "base_branch_not_found")
+      const missingBase = (statusCode?: number) => new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422,
+        "base_branch_not_found", statusCode === undefined ? undefined : { errorClass: "http", statusCode })
       if (base === "." || base === "..") throw missingBase()
       const branch = await this.request(`${repoPath}/branches/${encodeURIComponent(base)}`, token)
-      if (branch.status === 404) throw missingBase()
+      if (branch.status === 404) throw missingBase(branch.status)
       if (!branch.ok) throw pullRequestError(branch.status)
       const parsedBranch = z.object({ name: z.string() }).safeParse(await this.readJson(branch))
-      if (!parsedBranch.success) throw new GitHubAccessError("GitHub returned invalid branch details.", 502, "invalid_github_response")
-      if (parsedBranch.data.name !== base) throw missingBase()
+      if (!parsedBranch.success) throw new GitHubAccessError("GitHub returned invalid branch details.", 502, "invalid_github_response",
+        { errorClass: "invalid_response", statusCode: branch.status })
+      if (parsedBranch.data.name !== base) throw new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422,
+        "base_branch_not_found", { errorClass: "identity_mismatch", statusCode: branch.status })
     }
     await push(token)
     await assertActive?.()
@@ -712,7 +727,8 @@ export class GitHubAccess {
     }
     if (!created.ok) throw pullRequestError(created.status)
     const result = z.object({ number: z.number().int().positive() }).safeParse(await this.readJson(created))
-    if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.", 502, "invalid_github_response")
+    if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.", 502, "invalid_github_response",
+      { errorClass: "invalid_response", statusCode: created.status })
     return prUrl(result.data.number)
   }
 
@@ -936,7 +952,7 @@ export class GitHubAccess {
         "Questions and reviews are read-only. When the current requester asks for code or docs changes, open or update a PR by default using their linked GitHub account.",
         "Use a task branch off the requested base or the default branch. Before publishing an existing branch, fetch it and bring any remote commits into your local branch without force-pushing. Commit locally, then call the open_pull_request tool on the moyai MCP server with the repository, branch name, current HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
-        `Attribute the work to Commit, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
+        `Attribute the work to Moyai, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
@@ -1109,8 +1125,10 @@ export class GitHubAccess {
         this.evictToken(token)
       }
       return response
-    } catch {
-      throw new GitHubAccessError("GitHub could not be reached. Try again shortly.")
+    } catch (error) {
+      const timeout = error instanceof DOMException && error.name === "TimeoutError"
+      throw new GitHubAccessError("GitHub could not be reached. Try again shortly.", 502, timeout ? "github_timeout" : "github_transport_error",
+        { errorClass: timeout ? "timeout" : "transport" })
     }
   }
 
@@ -1256,10 +1274,12 @@ export class GitHubAccess {
   }): Promise<{ token: string; expires: number }> {
     return withSpan("moyai.github.create_installation_token", { "moyai.github.installation_id": installationId }, async () => {
       const response = await this.request(`/app/installations/${installationId}/access_tokens`, this.appJwt(app), "POST", JSON.stringify(scope))
-      if (!response.ok) throw new GitHubAccessError(`GitHub repository credentials could not be issued (${response.status}). Ask your organization administrator to check the app installation.`)
+      if (!response.ok) throw new GitHubAccessError(`GitHub repository credentials could not be issued (${response.status}). Ask your organization administrator to check the app installation.`,
+        502, "github_installation_token_failed", { errorClass: "http", statusCode: response.status })
       const parsed = z.object({ token: z.string().min(1), expires_at: z.string().datetime() }).safeParse(await this.readJson(response))
       if (!parsed.success || Date.parse(parsed.data.expires_at) <= this.now()) {
-        throw new GitHubAccessError("GitHub returned invalid repository credentials. Try again shortly.")
+        throw new GitHubAccessError("GitHub returned invalid repository credentials. Try again shortly.", 502, "invalid_github_response",
+          { errorClass: "invalid_response", statusCode: response.status })
       }
       return { token: parsed.data.token, expires: Date.parse(parsed.data.expires_at) }
     })
@@ -1364,7 +1384,8 @@ export class GitHubAccess {
     try {
       return await response.json()
     } catch {
-      throw new GitHubAccessError("GitHub returned an unreadable response. Try again shortly.")
+      throw new GitHubAccessError("GitHub returned an unreadable response. Try again shortly.", 502, "invalid_github_response",
+        { errorClass: "invalid_response", statusCode: response.status })
     }
   }
 }
@@ -1375,26 +1396,28 @@ async function pullRequestLookupError(response: Response) {
     const { headers } = response
     const limited = headers.get("x-ratelimit-remaining") === "0" || headers.has("retry-after") ||
       /rate limit|abuse detection/i.test(await response.text().catch(() => ""))
-    if (limited) return new GitHubAccessError("GitHub rate limit reached. Try again shortly.", 429)
+    if (limited) return new GitHubAccessError("GitHub rate limit reached. Try again shortly.", 429, "github_rate_limited",
+      { errorClass: "http", statusCode: response.status })
   }
   return pullRequestError(response.status)
 }
 
 function pullRequestError(status: number, validation = "") {
+  const upstream = { errorClass: "http" as const, statusCode: status }
   switch (status) {
-    case 401: return new GitHubAccessError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403, "github_auth_expired")
-    case 403: return new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "github_access_denied")
-    case 404: return new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404, "repo_not_found")
+    case 401: return new GitHubAccessError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403, "github_auth_expired", upstream)
+    case 403: return new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "github_access_denied", upstream)
+    case 404: return new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404, "repo_not_found", upstream)
     case 422: {
       if (/no commits between/i.test(validation)) {
-        return new GitHubAccessError("There are no commits to open a pull request with. Commit changes on your branch first.", 422, "no_commits")
+        return new GitHubAccessError("There are no commits to open a pull request with. Commit changes on your branch first.", 422, "no_commits", upstream)
       }
       if (/pull request already exists/i.test(validation)) {
-        return new GitHubAccessError("A pull request is already open for this branch on GitHub.", 422, "pr_already_exists")
+        return new GitHubAccessError("A pull request is already open for this branch on GitHub.", 422, "pr_already_exists", upstream)
       }
-      return new GitHubAccessError("GitHub could not open the pull request. Check the branch, its commits, and the pull request title.", 422, "github_validation_failed")
+      return new GitHubAccessError("GitHub could not open the pull request. Check the branch, its commits, and the pull request title.", 422, "github_validation_failed", upstream)
     }
-    default: return new GitHubAccessError("GitHub could not complete the pull request request. Try again shortly.", 502, "github_api_error")
+    default: return new GitHubAccessError("GitHub could not complete the pull request request. Try again shortly.", 502, "github_api_error", upstream)
   }
 }
 

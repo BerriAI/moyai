@@ -2,6 +2,10 @@
 
 Moyai runs on Kubernetes next to Temporal and OpenSandbox, and stores its data in PostgreSQL.
 
+During a rolling upgrade, any replica can serve fingerprinted web assets published by another replica using the same PostgreSQL database. Replicas publish their build before serving traffic and keep it available for seven days after its last renewal. HTML is revalidated and remains local to each replica.
+
+For the first upgrade from a version without shared asset support, roll out the new server with the exact currently deployed web build on all replicas before introducing a different web build. Older servers cannot look up assets published by newer ones.
+
 ```mermaid
 flowchart LR
   users([Users]) --> ingress[Ingress]
@@ -49,7 +53,7 @@ OpenSandbox installs cluster-wide CRDs, so a cluster holds one install; the scri
 
 Once Moyai is running, connect each app from **Settings**:
 
-- [Connect Okta](connect-okta.md) for single sign-on
+- Connect [Microsoft Entra ID](connect-entra.md) or [Okta](connect-okta.md) for single sign-on
 - [Connect LiteLLM](connect-litellm.md) for models and MCP tools
 - [Connect GitHub](connect-github.md)
 - [Connect Slack](connect-slack.md)

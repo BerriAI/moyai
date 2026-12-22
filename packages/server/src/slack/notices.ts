@@ -4,6 +4,7 @@ import { watchTurn } from "./turn-watch.js"
 import { approvalReference, type Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice, WorkspaceReply } from "../workspace/messages.js"
+import { unthreadedDM } from "./sync.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
 import type { SlackClick } from "./profiles.js"
 import type { SlackWorkspaceSessions } from "./commands.js"
@@ -16,7 +17,6 @@ interface Watch extends Destination {
 }
 
 const leaseMs = 60_000
-const unthreadedDM = "0.0"
 
 const messages = {
   failed: "The task failed. Open the session in Moyai for details.",
@@ -29,7 +29,7 @@ export class SlackNotices {
     private store: Store,
     private box: SecretBox,
     private workspace: SlackWorkspace,
-    private deliver: (installation: string, target: SlackTarget, text: string | WorkspaceReply, sessionId: string, managedBotId?: string) => Promise<void | "deferred">,
+    private deliver: (installation: string, target: SlackTarget, text: string | WorkspaceReply, sessionId: string, managedBotId?: string, approvalId?: string) => Promise<void | "deferred">,
     private sessions: SlackWorkspaceSessions,
   ) {}
 
@@ -138,7 +138,8 @@ export class SlackNotices {
       }
       return
     }
-    const notify = (text: string | WorkspaceReply) => this.deliver(watch.installation, watch.target, text, session.id, watch.managedBotId)
+    const notify = (text: string | WorkspaceReply, approvalId?: string) =>
+      this.deliver(watch.installation, watch.target, text, session.id, watch.managedBotId, approvalId)
     if (notice === "completed" || notice === "message") {
       if (run.status === "interrupted" || run.status === "failed") return
       if (!watch.nativeReply) return
@@ -160,7 +161,7 @@ export class SlackNotices {
       const preface = followUpSenderId ? followUp + " " : ""
       // ACP supplies toolName from the tool call title, which can include private arguments.
       if (watch.webMessages || watch.managedBotId || !this.sessions.decideApproval || approval.sessionId !== session.id) {
-        return notify(preface + "Review the pending approval in Moyai.")
+        return notify(preface + "Review the pending approval in Moyai.", approval.id)
       }
       const prompt = `${preface}${approvalReference(approval.id)} needs your approval.`
       const link = this.workspace.sessionLink(session.id)
@@ -174,7 +175,7 @@ export class SlackNotices {
             { type: "button", action_id: "deny", value: approval.id, style: "danger", text: { type: "plain_text", text: "Deny" } },
           ] },
         ],
-      })
+      }, approval.id)
     } else {
       return notify(messages[notice])
     }

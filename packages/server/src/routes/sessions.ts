@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
@@ -9,6 +10,7 @@ import {
   ManualBoardStageSchema,
   OpenSessionPullRequest,
   ReasoningEffortSchema,
+  readableTitle,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
@@ -48,8 +50,6 @@ function goalSummary(goal: Goal | null): SessionGoal | null {
   }
 }
 
-const AUTO_TITLE_MAX_UNITS = 64
-
 const SessionGitPatchQuery = z.object({
   path: z.string().min(1).max(512),
   file: z.string().min(1).max(1024),
@@ -59,15 +59,6 @@ const SessionGitPatchQuery = z.object({
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
-
-function autoTitle(prompt: string): string {
-  const title = prompt.slice(0, AUTO_TITLE_MAX_UNITS)
-  if (prompt.length <= AUTO_TITLE_MAX_UNITS) return title
-  const last = title.charCodeAt(title.length - 1)
-  const next = prompt.charCodeAt(AUTO_TITLE_MAX_UNITS)
-  const splits = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
-  return splits ? title.slice(0, -1) : title
-}
 
 export function registerSessionRoutes(
   app: FastifyInstance,
@@ -320,7 +311,8 @@ export function registerSessionRoutes(
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
-      title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
+      title: input.title ?? (input.prompt === undefined ? undefined : readableTitle(input.prompt)),
+      titleEdited: input.title !== undefined,
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,
@@ -535,7 +527,7 @@ export function registerSessionRoutes(
     const shared = await slack?.webMessage({ id, userId: user.id, teamId: user.teamId })
     const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
-      modelId: input.modelId, onQueued: shared?.onQueued,
+      modelId: input.modelId, reasoningEffort: input.reasoningEffort, onQueued: shared?.onQueued,
     })
     if (steered) {
       if (steered.outcome === "injected") {
@@ -656,13 +648,14 @@ export function registerSessionRoutes(
       return reply
     }
     eventStreams.add(reply.raw)
-    const sendSse = (seq: number, data: unknown) => {
-      if (!reply.raw.writableEnded) {
-        reply.raw.write(`id: ${seq}\ndata: ${JSON.stringify(data)}\n\n`)
+    const span = trace.getActiveSpan()
+    const unsubscribe = orchestrator.watchEvents(id, afterSeq, evt => {
+      if (reply.raw.writableEnded || reply.raw.destroyed) return
+      reply.raw.write(`id: ${evt.seq}\ndata: ${JSON.stringify(evt)}\n\n`)
+      if (evt.kind === "approval_request" && typeof evt.payload.approvalId === "string") {
+        span?.addEvent("approval_request", { "moyai.approval_id": evt.payload.approvalId })
       }
-    }
-
-    const unsubscribe = orchestrator.watchEvents(id, afterSeq, evt => sendSse(evt.seq, evt), () => {
+    }, () => {
       reply.raw.end() // EventSource reconnects with its last committed cursor.
     })
 

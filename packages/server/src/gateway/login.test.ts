@@ -933,7 +933,7 @@ describe("delegated LiteLLM sign-in", () => {
     }
     assert.equal((await post({ model: "vision" }, key, primary)).statusCode, 401)
     assert.equal((await post({ model: "vision", api_base: "https://example.test" })).statusCode, 400)
-    assert.equal((await post({})).statusCode, 400)
+    assert.equal((await post({ model: 1 })).statusCode, 400)
     assert.equal((await post({ model: "blocked" })).statusCode, 403)
     assert.equal(calls.length, 0)
     const input = [{ role: "user", content: ["one", "two"].map(image_url => ({ type: "input_image", image_url })) }]

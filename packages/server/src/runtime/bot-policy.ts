@@ -1,4 +1,4 @@
-import type { Bot, Session } from "@moyai/shared"
+import { sharedBot, type Bot, type Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "./bot-access.js"
 
@@ -58,7 +58,8 @@ export class BotPolicy {
     if (isRoot) return owned ? new BotPolicy(bot, "owner-thread") : undefined
     const origin = await BotPolicy.originOf(store, session)
     if (!origin) return
-    return new BotPolicy(bot, BotPolicy.classify(origin, owned))
+    // Another member's chat runs the text the workspace saved for a public bot.
+    return new BotPolicy(owned ? bot : sharedBot(bot), BotPolicy.classify(origin, owned))
   }
 
   /** The bot's own private chat with its owner. */

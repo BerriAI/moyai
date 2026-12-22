@@ -75,6 +75,7 @@ import { AgentChatRegistry } from "./agentchat/registry.js"
 import { isChatSurfaceId } from "./agentchat/types.js"
 import { registerAgentChatRoutes } from "./routes/agentchat.js"
 import { TeamsChat } from "./teams/index.js"
+import { registerTeamsRoutes } from "./routes/teams.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { dispatchIssue } from "./github-issues.js"
@@ -82,6 +83,7 @@ import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
+import { PostgresWebAssets } from "./db/web-assets.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
 } from "./auth/auth.js"
@@ -395,14 +397,16 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   // Every chat surface starts and stops through the AgentChat registry.
   // Webhook surfaces also get the shared /hooks/<id>/messages and linking routes.
   if (slack) chats.register(slack)
-  // Microsoft Teams runs only with a bot registration and encrypted storage.
-  if (config.databaseUrl && config.teams) {
-    chats.register(new TeamsChat(config.teams, store, config, orchestrator, {
+  // Microsoft Teams needs encrypted storage. An admin connects the bot in Settings; TEAMS_* values are the fallback.
+  const teams = config.databaseUrl
+    ? new TeamsChat(config.teams, store, config, orchestrator, {
       login: slackLogin?.senderLogin,
       isActive: accounts && (id => accounts.isActive(id)),
       listModels: (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
-    }))
-  }
+    })
+    : undefined
+  if (teams) chats.register(teams)
+  registerTeamsRoutes(app, config, teams)
   registerAgentChatRoutes(app, config, chats)
   app.addHook("onReady", async () => chats.start())
   app.addHook("onClose", async () => chats.close())
@@ -465,7 +469,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
-    await registerStaticWeb(app, staticDir, config.previewDomain)
+    await registerStaticWeb(app, staticDir, config.previewDomain, mainPool && new PostgresWebAssets(mainPool))
   }
 
   let closing: Promise<void> | undefined

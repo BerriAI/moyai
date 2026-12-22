@@ -151,6 +151,36 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.equal(await begin("openid profile"), "openid profile")
   })
 
+  it("renews an expired token when a model request has a query string", async t => {
+    const key = makeKeyPair("ES256", "query-renewal")
+    let nonce = ""
+    let refreshes = 0
+    const sent: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/token`) {
+        const refresh = (init?.body as URLSearchParams).get("grant_type") === "refresh_token"
+        if (refresh) refreshes++
+        const claims = baseClaims(nonce, Math.floor(Date.now() / 1000), refresh ? { nonce: undefined } : {})
+        return Response.json({ id_token: signJwt(key, claims), refresh_token: "example-refresh" })
+      }
+      sent.push(url)
+      return refreshes ? Response.json({ id: "done" })
+        : Response.json({ error: { message: "Token Expired", type: "auth_error" } }, { status: 401 })
+    })
+    const login = new OidcLogin(oidcWithGatewayConfig, new MemoryStore())
+    const { url, flow } = await login.begin()
+    const params = new URL(url).searchParams
+    nonce = params.get("nonce")!
+    const user = await login.identify(await login.finish(flow, params.get("state"), "code"))
+    const path = "/v1/chat/completions?user=a"
+    const response = await login.request(user.id, path, { method: "POST", body: "{}" })
+    assert.equal(response.status, 200)
+    assert.equal(refreshes, 1)
+    assert.deepEqual(sent, [gatewayUrl + path, gatewayUrl + path])
+  })
+
   it("warns with the requested scopes when a verified sign-in has no usable team claim", async (t) => {
     const key = makeKeyPair("ES256", "missing-team")
     let nonce = ""

@@ -1853,7 +1853,8 @@ export class AcpBridge {
           const finishSegment = () => {
             if (hasVisibleText(currentSegment)) {
               segments.push(currentSegment)
-              if (req.streamMessages) emit({ type: "message", text: currentSegment })
+              // The turn decides whether to forward it (see the runner's emit).
+              emit({ type: "message", text: currentSegment })
             }
             currentSegment = ""
             messageId = undefined

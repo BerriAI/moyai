@@ -14,8 +14,10 @@ interface Viewer {
 
 interface Handoff {
   request: NonNullable<ComputerState["request"]>
-  answer: (confirmed: boolean) => void
+  finishWaiting: (outcome: HandoffOutcome) => void
 }
+
+type HandoffOutcome = "confirmed" | "cancelled" | "timed_out"
 
 const desktopConflicts = {
   "computer.desktop_busy": "A person is using the computer. Wait for control to return.",
@@ -40,6 +42,7 @@ function busy(message: string): never {
 // the same boundary so an in-flight click cannot land after a human takes over.
 export class Computer {
   private display?: Display
+  private readonly helpers = new Set<number>()
   private capture?: Capture
   private queue = Promise.resolve()
   private readonly viewers = new Set<Viewer>()
@@ -71,6 +74,7 @@ export class Computer {
 
   readMedia(id: string) { return this.capture?.files.read(id) }
   readCapture(path: string) { return this.capture?.files.readPath(path) }
+  helperPids(): Iterable<number> { return this.helpers.values() }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     this.pending++
@@ -84,7 +88,7 @@ export class Computer {
 
   private async open() {
     if (!this.display) {
-      this.display = await Display.start()
+      this.display = await Display.start(this.helpers)
       this.capture = new Capture(this.display, work => { void this.serial(work).catch(() => {}) })
     }
     return { display: this.display, capture: this.capture! }
@@ -99,12 +103,13 @@ export class Computer {
       const { display, capture } = await this.open()
       signal.throwIfAborted()
       const result = await action(display, capture)
+      signal.throwIfAborted()
       if (observe && !result.isError) this.observeFirst = false
       return result
     })
   }
 
-  async request(reason: string, signIn: boolean, signal: AbortSignal) {
+  async request(reason: string, signIn: boolean, signal: AbortSignal, timeoutMs?: number) {
     // Never hold the queue while waiting for a human.
     const { result } = await this.serial(async () => {
       signal.throwIfAborted()
@@ -116,12 +121,22 @@ export class Computer {
         signal.throwIfAborted()
       }
       const request = { id: randomUUID(), reason, signIn }
-      const cancel = () => { void this.serial(() => this.answer(request.id, false)).catch(() => {}) }
-      const result = new Promise<boolean>(resolve => {
+      const settle = (outcome: "cancelled" | "timed_out") => {
+        void this.serial(async () => {
+          const handoff = this.handoff
+          if (handoff?.request.id !== request.id) return
+          if (signIn) handoff.finishWaiting(outcome)
+          else await this.answer(request.id, outcome)
+        }).catch(() => {})
+      }
+      const cancel = () => settle("cancelled")
+      const result = new Promise<HandoffOutcome>(resolve => {
         signal.addEventListener("abort", cancel, { once: true })
-        this.handoff = { request, answer: confirmed => {
+        const timer = timeoutMs === undefined ? undefined : setTimeout(() => settle("timed_out"), timeoutMs)
+        this.handoff = { request, finishWaiting: outcome => {
+          clearTimeout(timer)
           signal.removeEventListener("abort", cancel)
-          resolve(confirmed)
+          resolve(outcome)
         } }
       })
       return { result }
@@ -129,16 +144,19 @@ export class Computer {
     return result
   }
 
-  private async answer(id: string, confirmed: boolean) {
+  private async answer(id: string, outcome: HandoffOutcome) {
     if (this.handoff?.request.id !== id) busy("That request has already been answered.")
-    const { answer } = this.handoff
+    const { finishWaiting } = this.handoff
     // Keep the request pending until recording has resumed or stopped. Never
     // resume a cancelled handoff while the private form might still be visible.
-    if (!confirmed) await this.capture?.endPause("stop")
-    else if (!this.owner) await this.capture?.endPause("resume")
-    this.handoff = undefined
-    this.observeFirst = true
-    answer(confirmed)
+    try {
+      if (outcome !== "confirmed") await this.capture?.endPause("stop")
+      else if (!this.owner) await this.capture?.endPause("resume")
+    } finally {
+      this.handoff = undefined
+      this.observeFirst = true
+      finishWaiting(outcome)
+    }
   }
 
   private async disconnect(view: Viewer) {
@@ -184,7 +202,7 @@ export class Computer {
         if (this.owner && this.owner.clientId !== command.clientId) busy("Another tab has control.")
         if ("requestId" in command && this.handoff?.request.id !== command.requestId) busy("Request expired.")
         if (this.owner) await this.disconnect(this.owner)
-        if ("requestId" in command) await this.answer(command.requestId, command.action === "confirm")
+        if ("requestId" in command) await this.answer(command.requestId, command.action === "confirm" ? "confirmed" : "cancelled")
       } else {
         const { capture } = await this.open()
         if (command.action !== "open" && (this.owner || this.handoff)) busy("Capture is paused during handoff.")
@@ -208,7 +226,7 @@ export class Computer {
   async close() {
     this.closed = true
     await this.queue
-    this.handoff?.answer(false)
+    this.handoff?.finishWaiting("cancelled")
     await Promise.all([...this.viewers].map(view => this.disconnect(view)))
     await this.capture?.pause()
     await this.display?.close()
