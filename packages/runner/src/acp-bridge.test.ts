@@ -49,6 +49,7 @@ let approval
 let codexModels = []
 let codexProvider
 let geminiAuthenticated = false
+let openCodeRejections = Number(process.env.ACP_TEST_OPENCODE_REJECTIONS ?? 0)
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line)
   if (id === "approve") {
@@ -148,7 +149,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
       : undefined
     if (basename(process.argv[1]) === "opencode" && process.env.OPENCODE_CONFIG_CONTENT) {
       const currentValue = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).model
-      configOptions = [{ id: "model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] }]
+      // Before OpenCode loads the config it lists built-in models, which can include the bare model ID.
+      const listed = process.env.ACP_TEST_OPENCODE_REJECTIONS ? currentValue.replace("moyai/", "") : currentValue
+      configOptions = [{ id: "model", category: "model", type: "select", currentValue: listed, options: [{ value: listed, name: listed }] }]
     }
     if (basename(process.argv[1]) === "pi-acp" && process.env.PI_CODING_AGENT_DIR) {
       const settings = JSON.parse(fs.readFileSync(join(process.env.PI_CODING_AGENT_DIR, "settings.json"), "utf8"))
@@ -210,6 +213,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (gatewayStatus !== 403 || process.env.GH_TOKEN || fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE)) process.exit(1)
     reply({ knownModels: [], knownCandidates: [] })
   } else if (method === "session/set_config_option") {
+    if (basename(process.argv[1]) === "opencode" && openCodeRejections-- > 0) {
+      send({ id, error: { code: -32602, message: "Invalid params: model not found: " + params.value } })
+      return
+    }
     if (process.env.ACP_TEST_CODEX_CATALOG === "1" && !codexModels.includes(params.value)) {
       send({ id, error: { code: -32602, message: "Model is not in the catalog" } })
       return
@@ -790,6 +797,31 @@ describe("ACP process reuse", () => {
       { action: "provider.use", resource: "moyai", effect: "allow" },
     ])
     assert.ok(!lines.some(line => line.method === "session/set_model" || line.method === "session/set_config_option"))
+  })
+
+  for (const { name, rejections, error } of [
+    { name: "waits for OpenCode to load the selected model before prompting", rejections: "1" },
+    { name: "fails without prompting when OpenCode never loads the selected model", rejections: "Infinity",
+      error: /OpenCode started without loading the selected model 'openai\/gpt-5\.1'/ },
+  ]) it(name, async t => {
+    const bridge = new AcpBridge({ setupTimeoutMs: 4000 })
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "opencode")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const log = join(root, `opencode-late-${rejections}.log`)
+    const result = turn(bridge, { ...request(), harness, modelId: "openai/gpt-5.1",
+      env: { ACP_TEST_LOG: log, ACP_TEST_OPENCODE_REJECTIONS: rejections } })
+    if (error) await assert.rejects(result, error)
+    else await result
+    const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+    const switches = lines.filter(line => line.method === "session/set_config_option")
+    assert.ok(switches.length > 1)
+    // The bare ID would select OpenCode's own provider, which the policy blocks.
+    assert.ok(switches.every(line => line.model === "moyai/openai/gpt-5.1"))
+    assert.ok(!lines.some(line => line.method === "session/set_model"))
+    assert.equal(lines.filter(line => line.method === "session/prompt").length, error ? 0 : 1)
   })
 
   it("routes Pi through a generated gateway-only agent directory without a redundant model switch", async t => {

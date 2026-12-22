@@ -5,6 +5,7 @@ import { access, constants, lstat, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
+import { setTimeout as delay } from "node:timers/promises"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util"
 import { context, SpanKind, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api"
@@ -648,7 +649,7 @@ function spawnEnvironment(
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
     // OpenCode runs on one gateway provider with exactly the selected model;
     // a caller-supplied config still takes precedence.
-    ...(harness.command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
+    ...(usesOpenCodeConfig(harness.command, overrides)
       ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model) } : {}),
     // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
     // uniformly for all claude-code turns so prewarm and claim envs always match.
@@ -677,6 +678,32 @@ const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 const OPENCODE_PROVIDER = "moyai"
 function openCodeModelId(model: string) {
   return `${OPENCODE_PROVIDER}/${model}`
+}
+
+// A supplied config replaces ours and may not define the selected model.
+function usesOpenCodeConfig(command: string, overrides: NodeJS.ProcessEnv) {
+  return command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
+}
+
+// On a busy CPU OpenCode can answer session setup before it loads our config, listing only its
+// built-in models. Those can include the bare model ID, so only the full ID is safe to select.
+async function selectOpenCodeModel(
+  agent: LiveProcess["connection"]["agent"], sessionId: string, model: string, limitMs: number, signal: AbortSignal,
+) {
+  const value = openCodeModelId(model)
+  const deadline = Date.now() + limitMs
+  let cause: unknown
+  do {
+    try {
+      const { configOptions } = await agent.request(methods.agent.session.setConfigOption, { sessionId, configId: "model", value })
+      const selected = configOptions.find(option => option.category === "model")
+      if (selected?.type === "select" && selected.currentValue === value) return
+    } catch (error) {
+      cause = error
+    }
+    await delay(250, undefined, { signal })
+  } while (Date.now() < deadline)
+  throw new Error(`OpenCode started without loading the selected model '${model}'. Try again.`, { cause })
 }
 
 function openCodeConfig(model: string) {
@@ -2376,18 +2403,22 @@ export class AcpBridge {
                 const modelInOptions = Boolean(
                   model?.type === "select" && model.options.some(option => "value" in option && option.value === req.modelId),
                 )
+                const openCodeConfigured = usesOpenCodeConfig(req.harness.command, req.env)
                 const modelAlreadySelected =
                   !useCodexCatalog && model?.type === "select" && (hermesGatewayModel
                     ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&
                       entry.hermesRelayProfile?.gatewayUrl === modelBaseUrl && model.currentValue === entry.hermesRelayProfile.selection
-                    : model.currentValue === req.modelId ||
+                    : (model.currentValue === req.modelId && !openCodeConfigured) ||
                       (req.harness.command === "opencode" && model.currentValue === openCodeModelId(req.modelId)) ||
                       (req.harness.command === "pi-acp" && model.currentValue === piModelId(req.modelId)) ||
                       (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
                 if (!modelAlreadySelected) {
                   try {
                     await withRunnerSpan("moyai.runner.acp.set_model", { "moyai.model_id": req.modelId }, async () => {
-                      if (useCodexCatalog) {
+                      if (openCodeConfigured) {
+                        await selectOpenCodeModel(agent, sessionId!, req.modelId, this.setupTimeoutMs / 4,
+                          AbortSignal.any([signal, entry.connection.signal]))
+                      } else if (useCodexCatalog) {
                         await agent.request(methods.agent.session.setConfigOption, {
                           sessionId: sessionId!, configId: "model", value: req.modelId,
                         })
