@@ -1678,7 +1678,7 @@ export class AcpBridge {
       async (span) => {
         await this.runGatewayDirect(req, signal, emit, span)
       },
-      { kind: SpanKind.CLIENT },
+      { kind: SpanKind.CLIENT, earlyParent: true },
     )
   }
 
@@ -2458,6 +2458,7 @@ export class AcpBridge {
                   })
                   try { return await result } finally { await req.steering?.disconnect() }
                 },
+                { earlyParent: true },
               )
               reusable = true
               signal.throwIfAborted()
@@ -2570,6 +2571,7 @@ export class AcpBridge {
           }
         }
       },
+      { earlyParent: true },
     )
   }
 
