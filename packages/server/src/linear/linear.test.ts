@@ -1,0 +1,239 @@
+import assert from "node:assert/strict"
+import { createHmac } from "node:crypto"
+import { describe, it } from "node:test"
+import { BotSchema, SessionSchema, type SessionEvent } from "@moyai/shared"
+import { MemoryStore } from "../db/store.js"
+import { SessionBusy } from "../runtime/lifecycle.js"
+import { LinearAgent, type LinearOrchestrator } from "./agent.js"
+import { LinearApi } from "./api.js"
+import { parseLinearAgentEvent, verifyLinearWebhook } from "./webhook.js"
+
+const app = { clientId: "client", clientSecret: "client-secret", webhookSecret: "hook-secret" }
+const SECRET = "session-secret-for-tests-only-0123456789"
+
+function signed(body: object, secret = app.webhookSecret) {
+  const raw = Buffer.from(JSON.stringify(body))
+  return { raw, signature: createHmac("sha256", secret).update(raw).digest("hex") }
+}
+
+const issue = { id: "issue-1", identifier: "ENG-7", title: "Fix the flaky login test", url: "https://linear.app/acme/issue/ENG-7" }
+
+function createdBody(agentSessionId = "as-1") {
+  return {
+    type: "AgentSessionEvent", action: "created", organizationId: "org-1", webhookTimestamp: Date.now(),
+    agentSession: { id: agentSessionId, issue, creator: { name: "Dana" }, comment: { body: "@moyai please fix" } },
+    promptContext: "<issue>Fix the flaky login test</issue>",
+  }
+}
+
+describe("Linear webhooks", () => {
+  it("accepts only a correct, fresh signature", () => {
+    const body = { type: "AgentSessionEvent", webhookTimestamp: Date.now() }
+    const { raw, signature } = signed(body)
+    assert.equal(verifyLinearWebhook(raw, signature, app.webhookSecret), true)
+    assert.equal(verifyLinearWebhook(raw, signed(body, "other").signature, app.webhookSecret), false)
+    assert.equal(verifyLinearWebhook(raw, undefined, app.webhookSecret), false)
+    assert.equal(verifyLinearWebhook(raw, "zz", app.webhookSecret), false)
+    assert.equal(verifyLinearWebhook(raw, signature, app.webhookSecret, Date.now() + 120_000), false)
+  })
+
+  it("parses created, prompted and stop events", () => {
+    const created = parseLinearAgentEvent(createdBody())
+    assert.deepEqual(created, {
+      kind: "created", organizationId: "org-1", agentSessionId: "as-1", issue, requester: "Dana",
+      promptContext: "<issue>Fix the flaky login test</issue>",
+    })
+    const prompted = parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1", issue }, agentActivity: { id: "act-2", content: { type: "prompt", body: "also add a test" }, user: { name: "Lee" } },
+    })
+    assert.equal(prompted?.kind, "prompted")
+    assert.equal(prompted?.kind === "prompted" && prompted.body, "also add a test")
+    assert.equal(prompted?.requester, "Lee")
+    const stop = parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1" }, agentActivity: { id: "act-3", signal: "stop", content: { type: "prompt", body: "" } },
+    })
+    assert.equal(stop?.kind, "stop")
+    assert.equal(parseLinearAgentEvent({ type: "Issue", action: "create" }), undefined)
+  })
+})
+
+/** Records Linear GraphQL calls and answers them like Linear does. */
+function fakeLinear() {
+  const calls: { query: string; variables: Record<string, unknown>; token: string }[] = []
+  const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+    if (String(url).endsWith("/oauth/token")) {
+      return Response.json({ access_token: "access-1", refresh_token: "refresh-1", expires_in: 86_400 })
+    }
+    if (String(url).endsWith("/oauth/revoke")) return new Response(null, { status: 200 })
+    const body = JSON.parse(String(init?.body)) as { query: string; variables: Record<string, unknown> }
+    const token = String((init?.headers as Record<string, string>).authorization).replace("Bearer ", "")
+    calls.push({ ...body, token })
+    if (body.query.includes("MoyaiViewer")) {
+      return Response.json({ data: { viewer: { id: "app-user" }, organization: { id: "org-1", name: "Acme" } } })
+    }
+    return Response.json({ data: { ok: { success: true } } })
+  }) as typeof fetch
+  const activities = () => calls.filter(call => call.query.includes("agentActivityCreate"))
+    .map(call => (call.variables.input as { content: Record<string, unknown>; ephemeral?: boolean }))
+  return { api: new LinearApi(app, fetchImpl), calls, activities }
+}
+
+/** A minimal orchestrator: tasks create a session, and tests push session events by hand. */
+function fakeOrchestrator(store: MemoryStore) {
+  const listeners = new Map<string, (event: SessionEvent) => void>()
+  const tasks: { prompt: string; operationKey?: string; userId: string }[] = []
+  const turns: { sessionId: string; prompt: string }[] = []
+  const interrupted: string[] = []
+  let busy = 0
+  let seq = 0
+  const orchestrator: LinearOrchestrator = {
+    async startTask(input) {
+      tasks.push({ prompt: input.prompt, operationKey: input.operationKey, userId: input.userId })
+      const session = await store.createSession(SessionSchema.parse({
+        id: `sess-${tasks.length}`, title: "Linear", userId: input.userId, botId: input.bot?.id ?? null,
+        harnessId: "claude-code", blueprintId: "portable-default", modelId: "model", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastActiveAt: new Date().toISOString(),
+      }))
+      return { session, run: { id: `run-${tasks.length}` }, deduplicated: false } as never
+    },
+    async startTurn(input) {
+      if (busy > 0) {
+        busy--
+        throw new SessionBusy()
+      }
+      turns.push({ sessionId: input.sessionId, prompt: input.prompt })
+      return { run: { id: `turn-${turns.length}` } } as never
+    },
+    watchEvents(sessionId, _after, receive) {
+      listeners.set(sessionId, receive)
+      return () => listeners.delete(sessionId)
+    },
+    async interruptSession(sessionId) {
+      interrupted.push(sessionId)
+      return true
+    },
+  }
+  const emit = (sessionId: string, runId: string, kind: SessionEvent["kind"], payload: Record<string, unknown>) =>
+    listeners.get(sessionId)?.({ id: `e${++seq}`, sessionId, runId, seq, kind, payload, createdAt: new Date().toISOString() })
+  return { orchestrator, tasks, turns, interrupted, emit, listeners, makeBusy: (times: number) => { busy = times } }
+}
+
+async function until(check: () => boolean, label: string) {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.ok(check(), `timed out waiting for ${label}`)
+}
+
+async function setup() {
+  const store = new MemoryStore()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-1", name: "Fixer", ownerId: "owner-1", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  }))
+  const linear = fakeLinear()
+  const sessions = fakeOrchestrator(store)
+  const agent = new LinearAgent({ app, publicUrl: "https://moyai.example/", sessionSecret: SECRET, api: linear.api, busyPollMs: 1 }, store, sessions.orchestrator)
+  await agent.completeInstall("code-1", "admin-1", bot.id)
+  return { store, bot, linear, sessions, agent }
+}
+
+describe("LinearAgent", () => {
+  it("signs install state for one admin and bot, and rejects tampering or expiry", () => {
+    const agent = new LinearAgent({ app, publicUrl: "https://moyai.example", sessionSecret: SECRET }, new MemoryStore(), {} as LinearOrchestrator)
+    const state = agent.installState("admin-1", "bot-1")
+    assert.deepEqual(agent.readInstallState(state), { userId: "admin-1", botId: "bot-1" })
+    assert.equal(agent.readInstallState(`${state}x`), undefined)
+    assert.equal(agent.readInstallState(state, Date.now() + 16 * 60_000), undefined)
+    const url = new URL(agent.api.authorizeUrl(agent.redirectUri, state))
+    assert.equal(url.searchParams.get("actor"), "app")
+    assert.equal(url.searchParams.get("scope"), "read,write,app:assignable,app:mentionable")
+    assert.equal(url.searchParams.get("redirect_uri"), "https://moyai.example/auth/linear/callback")
+  })
+
+  it("stores the installation encrypted", async () => {
+    const { store, agent } = await setup()
+    const [installation] = await agent.listInstallations()
+    assert.equal(installation.organizationName, "Acme")
+    assert.equal(installation.botId, "bot-1")
+    const raw = await store.getGatewayGrant("linear:installation:org-1")
+    assert.ok(raw && !raw.includes("access-1"))
+  })
+
+  it("acknowledges, runs the bot, mirrors progress and posts the answer once", async () => {
+    const { linear, sessions, agent } = await setup()
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+
+    const [ack] = linear.activities()
+    assert.deepEqual(ack.content, { type: "thought", body: "Fixer is picking this up in Moyai." })
+    assert.equal(sessions.tasks.length, 1)
+    assert.equal(sessions.tasks[0].userId, "owner-1")
+    assert.equal(sessions.tasks[0].operationKey, "linear:as-1")
+    assert.match(sessions.tasks[0].prompt, /ENG-7 "Fix the flaky login test"/)
+    assert.match(sessions.tasks[0].prompt, /<linear-context>\n<issue>Fix the flaky login test<\/issue>\n<\/linear-context>/)
+    const link = linear.calls.find(call => call.query.includes("agentSessionUpdate"))
+    assert.deepEqual((link?.variables.input as { addedExternalUrls: unknown }).addedExternalUrls,
+      [{ label: "Moyai session", url: "https://moyai.example/sessions/sess-1" }])
+
+    sessions.emit("sess-1", "run-1", "tool_call", { name: "Bash", input: { command: "npm test" } })
+    sessions.emit("sess-1", "other-run", "assistant_message", { text: "not this run" })
+    sessions.emit("sess-1", "run-1", "assistant_message", { text: "Fixed in #12." })
+    sessions.emit("sess-1", "run-1", "assistant_message", { text: "duplicate" })
+    await until(() => linear.activities().some(item => item.content.type === "response"), "final response")
+
+    const posted = linear.activities().slice(1)
+    assert.deepEqual(posted.map(item => item.content), [
+      { type: "action", action: "Bash", parameter: "npm test" },
+      { type: "response", body: "Fixed in #12." },
+    ])
+    assert.equal(posted[0].ephemeral, true)
+    await until(() => !sessions.listeners.has("sess-1"), "watch to stop")
+  })
+
+  it("continues the issue's session on a follow-up, waiting while it is busy", async () => {
+    const { linear, sessions, agent } = await setup()
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    sessions.emit("sess-1", "run-1", "assistant_message", { text: "first" })
+    sessions.makeBusy(2)
+    await agent.handle(parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1", issue }, agentActivity: { id: "act-2", content: { body: "also add a test" } },
+    })!)
+    assert.equal(sessions.tasks.length, 1)
+    assert.equal(sessions.turns.length, 1)
+    assert.equal(sessions.turns[0].sessionId, "sess-1")
+    assert.match(sessions.turns[0].prompt, /also add a test/)
+    assert.equal(linear.activities().filter(item => String(item.content.body).startsWith("Queued.")).length, 1)
+
+    // A new delegation on the same issue (a fresh Linear agent session) also continues it.
+    await agent.handle(parseLinearAgentEvent(createdBody("as-2"))!)
+    assert.equal(sessions.tasks.length, 1)
+    assert.equal(sessions.turns.length, 2)
+  })
+
+  it("stops the running turn", async () => {
+    const { linear, sessions, agent } = await setup()
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    await agent.handle(parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1" }, agentActivity: { id: "act-3", signal: "stop" },
+    })!)
+    assert.deepEqual(sessions.interrupted, ["sess-1"])
+    assert.match(String(linear.activities().at(-1)?.content.body), /^Stopped\./)
+  })
+
+  it("reports an unavailable bot in Linear instead of failing silently", async () => {
+    const { store, bot, linear, sessions, agent } = await setup()
+    await store.upsertBot({ ...bot, enabled: false })
+    await agent.handle(parseLinearAgentEvent(createdBody())!)
+    assert.equal(sessions.tasks.length, 0)
+    const [error] = linear.activities()
+    assert.equal(error.content.type, "error")
+    assert.match(String(error.content.body), /bot is unavailable/)
+  })
+
+  it("ignores events from workspaces that never installed it", async () => {
+    const { linear, sessions, agent } = await setup()
+    await agent.handle({ ...parseLinearAgentEvent(createdBody())!, organizationId: "org-2" })
+    assert.equal(sessions.tasks.length, 0)
+    assert.equal(linear.activities().length, 0)
+  })
+})

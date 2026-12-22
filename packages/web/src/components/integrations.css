@@ -1,4 +1,7 @@
 .integration-access > svg { width: 23px; height: 23px; color: var(--ui-foreground); }
+.linear-installation { padding-block: 6px 12px; }
+.linear-installation > span:first-child { width: 23px; flex: none; }
+.linear-installation small { display: block; margin-top: 3px; color: var(--ui-muted); font-size: 13px; }
 .integration-link {
   text-align: left; padding-inline: 12px; margin-inline: -12px;
   width: calc(100% + 24px); border-radius: 10px;

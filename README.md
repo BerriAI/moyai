@@ -327,6 +327,10 @@ Moyai can also run as a Microsoft Teams bot. Register an Azure Bot, set its mess
 
 In Teams, mention Moyai in a channel or chat, or DM it. Moyai replies in the same chat or reply chain. Send `link` to the bot in a DM to get a private code, then open **Integrations → Link Microsoft Teams** in Moyai and paste it. Send `unlink` to remove it. If your Moyai sign-in lapses, the bot sends a button that signs you back in. Approval requests link back to Moyai.
 
+### Linear (preview)
+
+Moyai can run as an agent in Linear. People assign an issue to Moyai or @mention it in a comment, and the bot an admin picked works the issue in one Moyai session. Progress, questions and the final answer show in the issue's agent panel, with a link to the session. See [Connect Linear](docs/connect-linear.md).
+
 ## Accounts, roles, and single sign-on
 
 See [Connect Okta](docs/connect-okta.md) for single sign-on and [Add users and teams](docs/users-and-teams.md).

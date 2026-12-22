@@ -82,6 +82,8 @@ import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
+import { LinearAgent } from "./linear/agent.js"
+import { registerLinearRoutes } from "./routes/linear.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
 } from "./auth/auth.js"
@@ -404,6 +406,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }))
   }
   registerAgentChatRoutes(app, config, chats)
+  // Linear agent app: off unless the OAuth app's secrets are set. Tokens are stored encrypted, so it needs PostgreSQL.
+  if (config.databaseUrl && config.linear) {
+    const linear = new LinearAgent({ app: config.linear, publicUrl: config.publicUrl, sessionSecret: config.sessionSecret }, store, orchestrator)
+    registerLinearRoutes(app, config, store, linear)
+    app.addHook("onReady", async () => linear.start())
+    app.addHook("onClose", async () => linear.close())
+  }
   app.addHook("onReady", async () => chats.start())
   app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)
