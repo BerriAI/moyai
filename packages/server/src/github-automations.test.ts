@@ -77,7 +77,10 @@ test("Events the Moyai GitHub App caused never start automations", async () => {
   const { value, started } = deps([automation()])
   const own = { ...review, sender: { login: "Moyai-Test[bot]" } }
   assert.deepEqual(await dispatchGitHubAutomations(value, "pull_request_review", own), [])
-  assert.equal(started.length, 0)
+  // Without the App's login its own events cannot be recognised, so nothing runs.
+  const unknown = deps([automation()], { appLogin: async () => { throw new Error("settings unavailable") } })
+  assert.deepEqual(await dispatchGitHubAutomations(unknown.value, "pull_request_review", review), [])
+  assert.equal(started.length + unknown.started.length, 0)
 })
 
 test("One failing automation or access check does not stop the others", async () => {

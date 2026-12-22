@@ -77,8 +77,9 @@ export async function dispatchGitHubAutomations(deps: GitHubAutomationDeps, even
   const matching = (await deps.store.listAutomations()).filter(auto => matchesGitHubTrigger(auto, event, body))
   if (!matching.length) return []
   const sender = text(record(body.sender)?.login)?.toLowerCase()
+  // Fail closed: without the App's login, its own events cannot be told apart.
   const app = (await deps.appLogin().catch(() => null))?.toLowerCase()
-  if (sender && app && sender === app) return []
+  if (!app || sender === app) return []
 
   const context = githubEventContext(event, body)
   const visible = new Map<string, Promise<boolean>>()

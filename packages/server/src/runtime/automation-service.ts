@@ -37,6 +37,8 @@ export type CreateAutomationInput = {
 
 export type UpdateAutomationInput = Partial<CreateAutomationInput>
 
+const GITHUB_BOT_REQUIRED = "GitHub event triggers need a bot whose GitHub identity is the Moyai GitHub App."
+
 function serviceError(statusCode: number, message: string): Error & { statusCode: number } {
   return Object.assign(new Error(message), { statusCode })
 }
@@ -81,6 +83,10 @@ export class AutomationService {
 
   private save(auto: Automation, previous?: Automation, pauseOnly = false): Promise<Automation | null> {
     const botId = auto.botId
+    // A GitHub event run has no human principal, so only a bot acting as the
+    // Moyai GitHub App gets GitHub tools. Refuse triggers that could never act.
+    const github = auto.triggerType === "webhook" && auto.webhookProvider === "github"
+    if (github && !pauseOnly && !botId) throw serviceError(400, GITHUB_BOT_REQUIRED)
     if (!botId && !previous) return this.store.upsertAutomation(auto)
     return this.store.withTaskLock(botId ?? null, previous ? auto.id : null, async (tx) => {
       // The legacy timezone repair preserves the revision for pending
@@ -92,6 +98,7 @@ export class AutomationService {
         if (auto.enabled && !bot.enabled) {
           throw serviceError(400, "Choose an available bot.")
         }
+        if (github && bot.githubIdentity !== "app") throw serviceError(400, GITHUB_BOT_REQUIRED)
       }
       return tx.upsertAutomation(auto, previous?.updatedAt)
     })
@@ -191,10 +198,14 @@ export class AutomationService {
     }
     const revision = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString()
     const pauseOnly = parsed.data.enabled === false && Object.keys(parsed.data).length === 1
+    // A GitHub filter, or a filter sent with a new trigger kind, replaces the old one
+    // outright so a cleared event list or another trigger's filter cannot linger.
+    const provider = parsed.data.webhookProvider === undefined ? current.webhookProvider : parsed.data.webhookProvider
+    const replaceFilter = provider === "github" || provider !== current.webhookProvider
     const triggerFilter = parsed.data.triggerFilter === undefined
-      ? current.triggerFilter
-      : parsed.data.triggerFilter === null
-        ? null
+      ? (provider === current.webhookProvider ? current.triggerFilter : null)
+      : parsed.data.triggerFilter === null || replaceFilter
+        ? parsed.data.triggerFilter
         : { ...(current.triggerFilter ?? {}), ...parsed.data.triggerFilter }
     const merged: Automation = { ...current, ...parsed.data, triggerFilter, updatedAt: revision }
     const needsToken = merged.triggerType === "webhook" && merged.webhookProvider === "webhook"

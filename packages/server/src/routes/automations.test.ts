@@ -62,6 +62,36 @@ describe("automation management", () => {
     }
   })
 
+  it("requires an App-identity bot for GitHub triggers and replaces their filters on edit", async t => {
+    const { app, store, close } = setup()
+    t.after(close)
+    const bot = (id: string, githubIdentity: "owner" | "app") => store.upsertBot(BotSchema.parse({
+      id, name: id, ownerId: "user-dev", harnessId: "codex", modelId: "selected-model", blueprintId: "portable-default",
+      githubIdentity, createdAt: timestamp, updatedAt: timestamp,
+    }))
+    await bot("bot-owner", "owner")
+    await bot("bot-app", "app")
+    const create = (payload: object) => app.inject({ method: "POST", url: "/api/automations", payload: {
+      name: "Stamp", prompt: "Approve", triggerType: "webhook", webhookProvider: "github", ...payload,
+    } })
+    assert.match((await create({ triggerFilter: { repository: "example/project" } })).json().error, /Moyai GitHub App/)
+    assert.match((await create({ botId: "bot-owner", triggerFilter: { repository: "example/project" } })).json().error, /Moyai GitHub App/)
+    assert.match((await create({ botId: "bot-app" })).json().error, /owner\/name/)
+    const created = await create({ botId: "bot-app", triggerFilter: { repository: "example/project", eventType: "pull_request" } })
+    assert.equal(created.statusCode, 201)
+    const { automation: auto } = created.json()
+    assert.equal(auto.webhookToken, null)
+
+    const patch = (payload: object) => app.inject({ method: "PATCH", url: `/api/automations/${auto.id}`, payload })
+    // Clearing the event list sends only the repository; the old eventType must not linger.
+    const cleared = await patch({ triggerFilter: { repository: "example/project" } })
+    assert.deepEqual(cleared.json().automation.triggerFilter, { repository: "example/project" })
+    // Moving to a generic webhook drops the GitHub filter and issues a token once.
+    const moved = await patch({ webhookProvider: "webhook" })
+    assert.equal(moved.json().automation.triggerFilter, null)
+    assert.ok(moved.json().automation.webhookToken)
+  })
+
   it("registers instants in UTC and recurring schedules in their own zone", () => {
     const zone = "America/New_York"
     assert.deepEqual(scheduleSpec("2035-02-10T10:30:00Z", zone), {
