@@ -163,6 +163,7 @@ export class ApiError extends Error {
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
 export function requestError(body: unknown, status: number) {
+  if (status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
   const details = body && typeof body === "object" ? body : {}
   const message = "error" in details && typeof details.error === "string" ? details.error : `Request failed (${status})`
   const ids = status === 409 && "unavailableUploadIds" in details ? UploadIds.safeParse(details.unavailableUploadIds) : undefined
@@ -178,7 +179,6 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   })
-  if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
   if (!res.ok) throw requestError(await res.json().catch(() => null), res.status)
   return res.json() as Promise<T>
 }

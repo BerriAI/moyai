@@ -56,7 +56,7 @@ function DraftFile({ draft, remove, submitting }: {
     </> : <FileText aria-hidden size={19} />}
     <div className="draft-info">
       <strong title={file.name}>{file.name}</strong>
-      {error ? <span role="alert">{error} Press Send to retry.</span>
+      {error ? <span role="alert">{error}</span>
         : uploading && !src ? meter
         : <span>{submitting && !uploading ? "Sending…" : formatSize(file.size)}</span>}
     </div>
@@ -100,47 +100,62 @@ export function useComposerUploads(visible: boolean, owner?: string) {
       const result = Upload.safeParse(request.response)
       if (!result.success) throw new Error("Invalid upload response.")
       update({ id: result.data.id })
-    }).catch(error => update({ error: errorMessage(error) }))
+    }).catch(error => update({
+      error: error instanceof ApiError && error.status === 409 ? error.message : `${errorMessage(error)} Press Send to retry.`,
+    }))
     return { key, file, transfer: { request, done, loaded: 0 } }
   }
 
-  async function submit(send: (batch?: MessageFiles) => Promise<void>) {
+  async function prepare() {
     const { operationKey } = live.current
-    if (!operationKey) {
+    if (live.current.drafts.some(draft => "error" in draft.transfer)) {
+      const retried = live.current.drafts.map(draft =>
+        "error" in draft.transfer ? upload(draft.file, draft.key) : draft)
+      set(held => ({ ...held, drafts: retried }))
+    }
+    await Promise.all(live.current.drafts.map(({ transfer }) => "done" in transfer && transfer.done))
+    // Removing a file or leaving the session cancels the pending Send.
+    if (live.current.operationKey !== operationKey) return
+    const files = live.current.drafts
+    const uploadIds = files.map(({ transfer }) => "id" in transfer ? transfer.id : undefined)
+    if (!uploadIds.every(id => id !== undefined)) return
+    if (previews) {
+      for (const [id, preview] of previews) if (!preview.deref()) previews.delete(id)
+      files.forEach(({ file }, index) => {
+        if (IMAGE_EXTENSIONS.test(file.name)) previews.set(uploadIds[index], new WeakRef(file))
+      })
+    }
+    return { files, uploadIds, operationKey }
+  }
+
+  async function submit(send: (batch?: MessageFiles) => Promise<void>) {
+    if (!live.current.drafts.length) {
       await send()
       return true
     }
     const refreshed = new Set<string>()
     for (;;) {
-      const files = live.current.drafts.map(draft =>
-        "error" in draft.transfer ? upload(draft.file, draft.key) : draft)
-      set(held => ({ ...held, drafts: files }))
-      await Promise.all(files.map(({ transfer }) => "done" in transfer && transfer.done))
-      // Removing a file or leaving the session cancels the pending Send.
-      if (live.current.operationKey !== operationKey) return false
-      const ready = live.current.drafts
-      const uploadIds = ready.map(({ transfer }) => "id" in transfer ? transfer.id : undefined)
-      if (!uploadIds.every(id => id !== undefined)) return false
-      if (previews) {
-        for (const [id, preview] of previews) if (!preview.deref()) previews.delete(id)
-        ready.forEach(({ file }, index) => {
-          if (IMAGE_EXTENSIONS.test(file.name)) previews.set(uploadIds[index], new WeakRef(file))
-        })
-      }
+      const batch = await prepare()
+      if (!batch) return false
+      const { files, uploadIds, operationKey } = batch
       try {
         await send({ uploadIds, operationKey })
         return true
       } catch (error) {
         for (const id of uploadIds) previews?.delete(id)
         if (live.current.operationKey !== operationKey) {
-          ready.forEach(discard)
+          files.forEach(discard)
           throw error
         }
-        if (!(error instanceof ApiError) || error.status !== 409 || !error.unavailableUploadIds) throw error
-        const expired = ready.filter((_, index) => error.unavailableUploadIds?.includes(uploadIds[index]))
+        const missing = error instanceof ApiError && error.status === 409 && error.unavailableUploadIds
+        if (!missing) throw error
+        const expired = files.filter((_, index) => missing.includes(uploadIds[index]))
         if (!expired.length) throw error
-        set(held => ({ ...held, drafts: ready.map(draft =>
-          expired.includes(draft) ? { ...draft, transfer: { error: "Attachment expired." } } : draft) }))
+        set(held => ({
+          ...held,
+          drafts: files.map(draft => expired.includes(draft)
+            ? { ...draft, transfer: { error: "Attachment expired. Press Send to retry." } } : draft),
+        }))
         // Refreshing an evicted draft can evict another. Refresh each at most once per Send.
         if (expired.some(draft => refreshed.has(draft.key))) return false
         for (const draft of expired) refreshed.add(draft.key)
