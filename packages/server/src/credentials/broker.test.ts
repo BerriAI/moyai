@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -12,6 +12,9 @@ import { RunSchema, SessionSchema } from "@moyai/shared"
 import { pushWorkspaceBranch } from "../../../runner/src/session-git.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
+import { GitHubProvider } from "../git-providers/github.js"
+import { GitLabProvider } from "../git-providers/gitlab.js"
+import { GitProviderRegistry } from "../git-providers/registry.js"
 import type { GitHubAccess } from "../github.js"
 import { registerCredentialRoutes } from "../routes/credentials.js"
 import { registerHttpTelemetry } from "../telemetry.js"
@@ -31,10 +34,12 @@ test("a Git write accepts only one update to the granted ref and commit", () => 
   assert.equal(allowedGitPush(Buffer.from(packet(update) + packet(update) + "0000PACK"), grant), false)
 })
 
-async function fixture(github?: Partial<Pick<GitHubAccess, "gitReadAccess" | "gitWriteAccess">>) {
+async function fixture(github?: Partial<Pick<GitHubAccess, "gitReadAccess" | "gitWriteAccess">>,
+  providers?: (config: ReturnType<typeof loadConfig>, store: MemoryStore, access: GitHubAccess) => GitProviderRegistry) {
   const config = loadConfig({ MOYAI_SESSION_SECRET: randomBytes(32).toString("base64url") })
   const store = new MemoryStore()
-  const broker = new CredentialBroker(config, store, (github ?? {}) as GitHubAccess, {} as never)
+  const access = (github ?? {}) as GitHubAccess
+  const broker = new CredentialBroker(config, store, access, {} as never, undefined, providers?.(config, store, access))
   const now = new Date().toISOString()
   const session = await store.createSession(SessionSchema.parse({
     id: "thread", userId: "alice", title: "Shared thread", harnessId: "codex", modelId: "model",
@@ -176,16 +181,21 @@ test("stock Git pushes small packs from stale checkouts but rejects oversized ar
   const { broker, config, session, turn } = await fixture({
     async gitReadAccess() { return token },
     async gitWriteAccess() { return token },
+  }, (config, store, access) => {
+    const gitlab = new GitLabProvider(config, store)
+    t.mock.method(gitlab.credentials, "readToken", async () => token)
+    t.mock.method(gitlab.credentials, "writeToken", async () => token)
+    return new GitProviderRegistry([new GitHubProvider(access), gitlab])
   })
   const run = await turn("relay-prefetch", "alice")
   let receiveBytes = 0
   t.mock.method(globalThis, "fetch", async (url: URL, options: RequestInit) => {
-    assert.equal(url.origin, "https://github.com")
+    assert.ok(url.origin === "https://github.com" || url.origin === "https://gitlab.com")
     const body = Buffer.from(options.body as Uint8Array | undefined ?? [])
     if (url.pathname.endsWith("/git-receive-pack")) receiveBytes = body.length
     const output = await new Promise<Buffer>((resolve, reject) => {
       const child = spawn("git", ["http-backend"], {
-        env: { ...env, GIT_PROJECT_ROOT: root, GIT_HTTP_EXPORT_ALL: "1", PATH_INFO: url.pathname.slice("/org".length),
+        env: { ...env, GIT_PROJECT_ROOT: root, GIT_HTTP_EXPORT_ALL: "1", PATH_INFO: url.pathname.replace(/^.*\/repo\.git\//, "/repo.git/"),
           QUERY_STRING: url.search.slice(1), REQUEST_METHOD: options.method,
           CONTENT_LENGTH: String(body.length), CONTENT_TYPE: new Headers(options.headers).get("content-type") ?? "",
           HTTP_GIT_PROTOCOL: new Headers(options.headers).get("git-protocol") ?? "" },
@@ -204,10 +214,10 @@ test("stock Git pushes small packs from stale checkouts but rejects oversized ar
   })
   registerCredentialRoutes(app, config, broker)
   const address = await app.listen({ port: 0, host: "127.0.0.1" })
-  const push = (branch: string) => {
-    const input = { repository: "org/repo", path: branch, branch, commit: git("-C", branch, "rev-parse", "HEAD"),
+  const push = (branch: string, repository = "org/repo") => {
+    const input = { repository, path: branch, branch, commit: git("-C", branch, "rev-parse", "HEAD"),
       title: "Change", body: "" }
-    const url = address + "/api/internal/git/org/repo.git"
+    const url = address + `/api/internal/git/${repository}.git`
     const request = {
       ...input, sessionId: session.id, writerEpoch: session.writerEpoch,
       relay: { url, capability: broker.github.gitPushRelay(session, input, run).capability },
@@ -231,6 +241,13 @@ test("stock Git pushes small packs from stale checkouts but rejects oversized ar
   git("-C", "artifact", "add", "new")
   commit("artifact")
   await assert.rejects(push("artifact"), { statusCode: 413, reason: "request_body_limit" })
+  const repository = "gitlab.com/org/sub/repo"
+  await mkdir(join(root, ".moyai"))
+  await writeFile(join(root, ".moyai/repositories.json"), JSON.stringify({
+    repositories: [{ fullName: repository, defaultBranch: "main" }],
+  }))
+  git("-C", "artifact", "remote", "set-url", "origin", `https://${repository}.git`)
+  await assert.rejects(push("artifact", repository), { statusCode: 413, reason: "request_body_limit" })
 })
 
 test("the Git push relay records upstream status and safe failure classes", async t => {

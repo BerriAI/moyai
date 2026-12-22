@@ -1,5 +1,5 @@
 import React from "react"
-import { ExternalLink, FolderGit2, GitBranch, Github, LockKeyhole, RefreshCw, Webhook } from "lucide-react"
+import { ExternalLink, FolderGit2, GitBranch, Github, KeyRound, LockKeyhole, RefreshCw, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api, type GitHubRepository, type GitHubStatus } from "../v2-api"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
@@ -93,16 +93,16 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
   const description = loading ? "Checking access…" : error ? "Couldn’t check repository access."
     : status?.suspended ? "Installation suspended in GitHub."
     : needsCodeAccess ? "Requires repository Contents permission."
-    : available ? [status.linkedAccount ? `@${status.linkedAccount}` : "Commit GitHub App", orgs,
+    : available ? [status.linkedAccount ? `@${status.linkedAccount}` : "Moyai GitHub App", orgs,
         `${repos.length} ${repos.length === 1 ? "repository" : "repositories"}`].filter(Boolean).join(" · ")
     : admin && !status?.configured ? "Connect an existing GitHub App to choose repositories."
-    : installLink ? "Choose the repositories Commit can access."
+    : installLink ? "Choose the repositories Moyai can access."
     : status?.configured ? "Awaiting authorization." : "Ask an admin to connect GitHub."
 
   return <section aria-label="GitHub repository access">
     <div className="management-row integration-access">
       <Github size={21} />
-      <div className="management-row-copy"><h2>Repository access</h2><p>{description}</p></div>
+      <div className="management-row-copy"><h2>GitHub</h2><p>{description}</p></div>
       <div className="management-actions">
         {error ? <Button variant="outline" disabled={loading} onClick={() => void refresh(true)}>Retry</Button>
           : available ? <Button variant="outline" onClick={() => { setOpen(true); setSearch("") }}>View repositories</Button>
@@ -118,7 +118,8 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
       </div>
     </div>
     {admin && (status?.managedApp || (error && !status)) && <div className="management-row integration-access">
-      <div className="management-row-copy"><h2>GitHub App</h2></div>
+      <KeyRound size={21} aria-hidden />
+      <div className="management-row-copy"><h2>GitHub App</h2><p>Credentials Moyai uses to connect to GitHub.</p></div>
       <Button variant="outline" disabled={busy} onClick={() => configure(true)}>Update credentials</Button>
     </div>}
     {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -158,13 +159,13 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
         description={search ? "Try another name." : "Ask your organization admin to grant access in GitHub."} />}
     </ManagementDialog>
     <ManagementDialog open={confirm} onOpenChange={value => { if (!busy) setConfirm(value) }} title="Disconnect GitHub?"
-      description={`Commit will lose access through @${status?.linkedAccount}.`}
+      description={`Moyai will lose access through @${status?.linkedAccount}.`}
       footer={<><Button variant="ghost" disabled={busy} onClick={() => setConfirm(false)}>Cancel</Button>
         <Button variant="destructive" disabled={busy} onClick={() => void disconnect()}>{busy ? "Disconnecting…" : "Disconnect"}</Button></>}>
       {actionError && <ErrorNotice>{actionError}</ErrorNotice>}
     </ManagementDialog>
     <ManagementDialog open={configuring} onOpenChange={configure} title="Configure existing GitHub App"
-      description="Commit encrypts the credentials you save."
+      description="Moyai encrypts the credentials you save."
       footer={<>
         <Button variant="ghost" disabled={busy} onClick={() => configure(false)}>Cancel</Button>
         <Button type="submit" form="github-app-credentials" disabled={busy}>{busy ? "Saving…" : "Save credentials"}</Button>
@@ -223,7 +224,7 @@ function GitHubWebhookSettings() {
     finally { setBusy(false) }
   }
 
-  return <section className="github-webhook" aria-label="GitHub webhooks">
+  return <section aria-label="GitHub webhooks">
     <div className="management-row integration-access">
       <Webhook size={21} aria-hidden />
       <div className="management-row-copy">

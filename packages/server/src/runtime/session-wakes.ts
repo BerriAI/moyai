@@ -4,6 +4,7 @@ import type { OrchestrationToolErrorClass, Run, Session } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
 import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
+import { wakePrefix } from "./tasks.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export class SessionWakeError extends Error {
@@ -122,9 +123,11 @@ export class SessionWakes {
       const slack = source ? {
         linkId: source.linkId, senderId: source.senderId, channel: source.channel, threadTs: source.threadTs,
       } : false
-      // Background wakes and delegated followups may schedule timers, but only a
-      // turn the owner started can mint a timer that keeps the owner's access.
-      const authorized = !!turn && !turn.background && !turn.taskOrigin
+      // Any background turn may schedule timers, but only the owner's own turn,
+      // or a timer wake that already runs with the owner's access, can mint one
+      // that keeps it. GitHub watch wakes and delegated results never do.
+      const ownerWake = live.operationKey.startsWith(wakePrefix) && turn?.interactive === true
+      const authorized = !!turn && (!turn.background || ownerWake) && !turn.taskOrigin
         && live.initiatorUserId === current.userId && live.initiatorSource === (source ? "slack" : "web")
       const visible = rows.filter(w => {
         if (w.userId !== current.userId || w.teamId !== current.teamId) return false

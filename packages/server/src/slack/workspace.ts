@@ -7,13 +7,13 @@ import { slackClient } from "./client.js"
 import { definitelyRejected, digestOf, slackDeliveryPolicy, type Receipt } from "./delivery.js"
 import { dmSessionMetadata, dmSessionTag } from "./dm-metadata.js"
 import { slackAccessErrors, SlackInstallationError } from "./errors.js"
-import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
+import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, unthreadedDM, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps, managedConversation } from "./managed.js"
 import { firstNonEmpty, safeHttpsUrl, withSlackAuthorship, type SlackAuthorship } from "./avatar.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackMessageId, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
-import { parseSlackCommand, SlackSessionCommands, type SlackEffortCatalog, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
+import { changesSettings, parseSlackCommand, SlackSessionCommands, type SlackEffortCatalog, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
 import { ProfileStore } from "../profiles.js"
 import { SlackSteering } from "./steering.js"
@@ -322,6 +322,9 @@ function threadProgress(write: (status: ThreadStatus | undefined) => Promise<voi
  * installs, managed bot apps, interactions, steering and native thread status
  * on top of the shared chat loop.
  */
+const controlThread = ({ channel, threadTs }: Pick<SlackClick, "channel" | "threadTs">) =>
+  channel.startsWith("D") && threadTs === unthreadedDM ? undefined : threadTs
+
 export class SlackWorkspace extends AgentChatSurface {
   readonly managed: ManagedApps
   private readonly threads: SlackThreadEvents
@@ -1102,7 +1105,7 @@ export class SlackWorkspace extends AgentChatSurface {
     const sender = await this.messages.profile(installation, target.userId)
     if (!sender) return "Link your Slack profile to Moyai first, then mention me in this thread."
     const session = await this.messages.conversationSession(
-      installation, target.userId, sender.account.userId, `${target.channel}:${target.threadTs}`)
+      installation, target.userId, sender.account.userId, slackConversationId(target.channel, controlThread(target)))
     if (!session || session.teamId !== sender.account.teamId) {
       return "Only the session owner can use these controls in their own thread."
     }
@@ -1132,7 +1135,7 @@ export class SlackWorkspace extends AgentChatSurface {
     const owner = await this.pickerOwner(installation, click)
     if (typeof owner === "string") return respond(owner)
     const { sender, session } = owner
-    const request = { installation: settings.installation, channel: click.channel, threadTs: click.threadTs }
+    const request = { installation: settings.installation, channel: click.channel, threadTs: controlThread(click) }
     if (click.kind === "profile") {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
       const profile = await this.profiles.get(sender.account.userId, click.name)
@@ -1202,7 +1205,10 @@ export class SlackWorkspace extends AgentChatSurface {
     const greeting = managedBotId ? `<@${botUserId}>` : "@Moyai"
     const text = stripBotMention(rawText, botUserId)
       || (files.length ? "Shared a file" : shares.length ? "Shared a message link" : isMention && rawText.trim() ? greeting : "")
-    const command = direct || managedBotId ? undefined : parseSlackCommand(rawText, botUserId)
+    const parsed = parseSlackCommand(rawText, botUserId)
+    // An individual bot only answers setting changes, and a DM has no thread to put to sleep. The rest stay prompts.
+    const command = managedBotId ? (changesSettings(parsed) ? parsed : undefined)
+      : direct && parsed?.action === "sleep" ? undefined : parsed
     const request: SlackRequest = {
       installation: settings.installation, managedBotId, channel, ts, threadTs, userId, isMention, direct, isChannelReply, telemetry,
       ...(direct && typeof event.parent_user_id === "string" && { dmParentUserId: event.parent_user_id }),
@@ -1444,6 +1450,7 @@ export class SlackWorkspace extends AgentChatSurface {
           if (!await this.managed.admit(settings, app, bot.ownerId, owner.account.userId, userId)) {
             return isChannelReply ? undefined : "Ask the bot owner to share this bot with you in Slack settings."
           }
+          if (request.command) return "This bot’s model and harness are set by its owner."
           return { owner, openingSettings: async () => ({
             botId: id, harnessId: bot.harnessId, modelId: bot.modelId, blueprintId: bot.blueprintId,
           }) }
@@ -1478,7 +1485,8 @@ export class SlackWorkspace extends AgentChatSurface {
       profileLinkRefresh,
       admitted: admission?.admitted,
       onDecision,
-      route: !direct && threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current, onDecision) : undefined,
+      route: direct ? async sender => ({ owner: sender, ...this.commands.prepare(request, sender, admission?.current) })
+        : threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current, onDecision) : undefined,
       anonymousRoute: !direct && threadTs ? () => this.steering.anonymousRoute(request, settings.workspaceId!) : undefined,
       promptAnonymousLink: async () => { await this.offerProfileLink(settings.workspaceId!, request) },
       onQueued,

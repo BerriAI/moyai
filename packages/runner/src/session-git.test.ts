@@ -100,6 +100,19 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   git("remote", "set-url", "origin", "https://example.com/example/project.git")
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
   await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path }), { reason: "checkout_changed", checkoutMismatch: "unresolved" })
+  // Another Git host counts once the server lists the repository in the workspace catalog.
+  await mkdir(join(root, ".moyai"), { recursive: true })
+  await writeFile(join(root, ".moyai/repositories.json"), JSON.stringify({
+    repositories: [{ fullName: "example.com/group/sub/project", defaultBranch: "main" }],
+  }))
+  for (const remote of ["https://example.com/group/sub/project.git", "git@example.com:group/sub/project.git", "ssh://git@example.com/group/sub/project"]) {
+    git("remote", "set-url", "origin", remote)
+    assert.equal((await workspaceRepositories(root, path)).repositories[0]?.repository, "example.com/group/sub/project", remote)
+  }
+  for (const remote of ["https://example.com/group/sub/other.git", "https://other.example.com/group/sub/project.git"]) {
+    git("remote", "set-url", "origin", remote)
+    assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false }, remote)
+  }
 })
 
 it("reports a non-fast-forward git push as a distinct conflict", async t => {

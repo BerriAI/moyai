@@ -2981,14 +2981,18 @@ for (const origin of ["channel", "dm"] as const) {
     }
     await sessions.wakes.schedule(session, (await store.getRun(first.runId))!, "Send results to <#C6> and <@U3>", { delaySeconds: 30 })
     await complete()
-    let finish!: () => void
-    controls.body = new ReadableStream({ start(controller) {
-      finish = () => {
-        controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Done." }) + "\n"))
-        controller.close()
-      }
-    } })
+    let finish = () => {}
     t.after(() => finish())
+    const hold = () => {
+      controls.body = new ReadableStream({ start(controller) {
+        finish = () => {
+          controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Done." }) + "\n"))
+          controller.close()
+          finish = () => {}
+        }
+      } })
+    }
+    hold()
     await sessions.wakes.tick(new Date(Date.now() + 60_000))
     for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
     const wake = turns[1]
@@ -3005,6 +3009,22 @@ for (const origin of ["channel", "dm"] as const) {
     assert.ok((await post(2, "U3")).isError)
     assert.equal((await post(3, "C5")).isError, undefined)
     assert.deepEqual(sends.map(s => s.channel), ["C5"])
+
+    // A timer this wake schedules keeps the same tools and the same recipients.
+    await sessions.wakes.schedule(session, (await store.getRun(wake.runId))!, "Send results to <#C6>", { delaySeconds: 30 })
+    finish()
+    for (let i = 0; i < 200 && !(await store.getRun(wake.runId))?.finishedAt; i++) await delay(5)
+    hold()
+    await sessions.wakes.tick(new Date(Date.now() + 120_000))
+    for (let i = 0; i < 100 && turns.length < 3; i++) await delay(5)
+    const chained = turns[2]
+    assert.equal(chained.initiatorUserId, actor.userId)
+    assert.ok(chained.slackToken)
+    assert.equal(chained.slackScope, first.slackScope)
+    const send = async (id: number, channel: string) =>
+      (await rpc(id, "send_message", { channel, text: "Checked again." }, chained.slackToken)).json().result
+    assert.ok((await send(4, "C6")).isError)
+    assert.equal((await send(5, "C5")).isError, undefined)
   })
 }
 
@@ -3404,6 +3424,14 @@ test("managed bot installation and signed mentions keep public threads separate 
   await store.upsertBot({ ...bot, enabled: false })
   assert.equal((await app.inject({ method: "GET", url: image.pathname + image.search })).statusCode, 404)
   await store.upsertBot(bot)
+  // Setting commands get an answer from the bot, never a turn or a changed model.
+  const answered = controls.ephemeralAuthors.length
+  const started = turns.length
+  assert.equal(await send("app_mention", undefined, undefined, "1700.126", "<@U42> !model gpt-6"), 200)
+  for (let i = 0; i < 100 && controls.ephemeralAuthors.length === answered; i++) await delay(5)
+  assert.equal(controls.ephemeralAuthors.length, answered + 1)
+  assert.equal(turns.length, started)
+  assert.equal((await store.getSession(turn.sessionId))!.modelId, thread.modelId)
   // After the Slack turn ends, a private message cannot start a task that
   // silently loses its destination or publishes to a past thread.
   await assert.rejects(sessions.startWebTurn({

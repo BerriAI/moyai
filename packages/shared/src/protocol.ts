@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { ModelPolicySchema } from "./model-policy.js"
 import { SkillSelection } from "./skills.js"
-import { HarnessEntrySchema, PrepareCommands } from "./catalog.js"
+import { HarnessEntrySchema, PermissionModeSchema, PrepareCommands } from "./catalog.js"
 
 export const RUNNER_RESET_TTL_MS = 15_000
 /** Deadline the PostgreSQL checkpoint relay enforces on a single upload or download transfer. */
@@ -24,11 +24,6 @@ export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
   code: "credential_rejected", retryable: false,
 } as const
 export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
-// The script relay exposes only inference, never the gateway's administration API.
-export const SCRIPT_GATEWAY_PATHS = [
-  "models", "chat/completions", "responses", "messages", "embeddings",
-  "images/generations", "images/edits", "audio/transcriptions",
-]
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),
@@ -138,6 +133,8 @@ export const RunnerTurnRequestSchema = z.object({
   // config file in the workspace before the harness starts.
   harnessSettings: z.record(z.unknown()).optional(),
   modelId: z.string(),
+  // Absent means the harness default, so older control planes get the same behavior.
+  permissionMode: PermissionModeSchema.optional(),
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
   gatewayApiKey: z.string(),
@@ -244,6 +241,8 @@ export type RunnerActivity = z.infer<typeof RunnerActivitySchema>
 export const RunnerApprovalDecisionSchema = z.object({
   approvalId: z.string(),
   approved: z.boolean(),
+  // Approve this request and every later one in the turn without asking.
+  always: z.boolean().optional(),
   reason: z.string().optional(),
 })
 export type RunnerApprovalDecision = z.infer<typeof RunnerApprovalDecisionSchema>
