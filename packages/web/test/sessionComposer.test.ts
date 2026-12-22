@@ -695,6 +695,259 @@ test("Session execution settings support per-section save/reset and unified blue
   assert.deepEqual(runtimePuts[2], { blueprints: { "portable-default": { cpu: "4", cpuRequest: "500m" } } })
 })
 
+test("Session execution settings ignore stale refresh and plugin-action pool reloads", async t => {
+  const initialRevision = crypto.randomUUID()
+  const savedRevision = crypto.randomUUID()
+  const afterSyncRevision = crypto.randomUUID()
+
+  const builtinTemplate = {
+    id: "ubuntu-dev",
+    name: "Ubuntu Dev",
+    description: "Maintained Ubuntu template",
+    source: "builtin" as const,
+    resources: { cpuLimit: "2", memoryLimit: "4Gi" },
+    security: { runAsRoot: false, allowSudo: true },
+    lifecycle: { cleanupMode: "idle_timeout" as const, idleTimeoutSeconds: 900 },
+    placement: {},
+    prepareCommands: [],
+  }
+  const customPlugin = {
+    id: "custom-git",
+    name: "Custom Git Plugin",
+    description: "Installed from Git",
+    source: "custom" as const,
+    repoUrl: "https://github.com/example/sandbox",
+    commitSha: "aaaaaaa",
+    resources: { cpuLimit: "2", memoryLimit: "4Gi" },
+    security: { runAsRoot: false, allowSudo: false },
+    lifecycle: { cleanupMode: "idle_timeout" as const, idleTimeoutSeconds: 900 },
+    placement: {},
+    prepareCommands: [],
+  }
+  const createdPlugin = {
+    id: "from-template",
+    name: "From Template",
+    description: "Created from template",
+    source: "custom" as const,
+    resources: { cpuLimit: "2", memoryLimit: "4Gi" },
+    security: { runAsRoot: false, allowSudo: false },
+    lifecycle: { cleanupMode: "idle_timeout" as const, idleTimeoutSeconds: 900 },
+    placement: {},
+    prepareCommands: [],
+  }
+
+  const duringSyncRevision = crypto.randomUUID()
+  let sandboxesGetCount = 0
+  let poolsGetCount = 0
+  let syncPostCount = 0
+  let customDeleted = false
+  let latestPoolName = "Original pool"
+  let latestRevision = initialRevision
+  const deferredRefreshSandboxes: Array<() => void> = []
+  const deferredRefreshPools: Array<() => void> = []
+  const deferredSyncPools: Array<() => void> = []
+  const deferredSyncPost: Array<() => void> = []
+  const deferredPoolPut: Array<() => void> = []
+
+  const makePools = (revision: string, poolName: string, extraBlueprints: Array<{ id: string; name: string }> = [], includeCustom = true) => ({
+    revision,
+    pools: [{ id: "general", name: poolName, nodePool: "sandboxes-general" }],
+    blueprintOverrides: {},
+    blueprints: [
+      { id: "ubuntu-dev", name: "Ubuntu Dev", defaultImageRef: "moyai:v2", imageRef: "moyai:v2" },
+      ...(includeCustom ? [{ id: "custom-git", name: "Custom Git Plugin", defaultImageRef: "moyai:v2", imageRef: "moyai:v2" }] : []),
+      ...extraBlueprints.map(bp => ({ ...bp, defaultImageRef: "moyai:v2", imageRef: "moyai:v2" })),
+    ],
+  })
+
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/admin/settings/runtime") {
+      return Response.json({
+        sandboxIdleTimeoutSeconds: 900,
+        releaseTaskSandboxesAfterTurn: false,
+        openSandboxWarmPoolMin: 2,
+        openSandboxWarmPoolMax: 10,
+        openSandboxWarmPoolMaxConcurrentCreates: 3,
+        openSandboxWarmPoolOverflow: "queue",
+        openSandboxReadyTimeoutSeconds: 180,
+        checkpointMaxBytes: 1024 ** 3,
+        blueprints: [],
+        updatedAt: null,
+      })
+    }
+    if (path === "/api/sandboxes" && (!init?.method || init.method === "GET")) {
+      sandboxesGetCount++
+      if (sandboxesGetCount === 1) {
+        return Response.json({ sandboxes: [builtinTemplate, customPlugin] })
+      }
+      // Second GET is the background refresh after creating a plugin; delay it so a later delete finishes first.
+      await new Promise<void>(resolve => { deferredRefreshSandboxes.push(resolve) })
+      return Response.json({ sandboxes: [builtinTemplate, customPlugin, createdPlugin] })
+    }
+    if (path === "/api/admin/sandboxes" && init?.method === "POST") {
+      return Response.json({ sandbox: createdPlugin })
+    }
+    if (path === "/api/admin/sandboxes/custom-git/sync" && init?.method === "POST") {
+      syncPostCount++
+      if (syncPostCount === 2) {
+        // Delay the second sync so a pool save starts before sync finishes and triggers reloadPools during the save.
+        await new Promise<void>(resolve => { deferredSyncPost.push(resolve) })
+      }
+      return Response.json({ sandbox: { ...customPlugin, commitSha: syncPostCount === 1 ? "bbbbbbb" : "ccccccc" } })
+    }
+    if (path === "/api/admin/sandboxes/custom-git" && init?.method === "DELETE") {
+      customDeleted = true
+      return Response.json({ ok: true })
+    }
+    if (path === "/api/admin/sandboxes/pools") {
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { pools: Array<{ name: string }>; revision: string }
+        if (body.revision === afterSyncRevision) {
+          await new Promise<void>(resolve => { deferredPoolPut.push(resolve) })
+        }
+        const nextRev = body.revision === initialRevision
+          ? savedRevision
+          : body.revision === savedRevision
+            ? afterSyncRevision
+            : duringSyncRevision
+        latestRevision = nextRev
+        latestPoolName = body.pools[0].name
+        return Response.json(makePools(nextRev, latestPoolName, [{ id: "from-template", name: "From Template" }], !customDeleted))
+      }
+      poolsGetCount++
+      if (poolsGetCount === 1) {
+        return Response.json(makePools(initialRevision, "Original pool"))
+      }
+      if (poolsGetCount === 2) {
+        // Delayed failing pool reload from background refresh after create: must not surface a stale error after a newer pool save succeeds.
+        await new Promise<void>(resolve => { deferredRefreshPools.push(resolve) })
+        return Response.json({ error: "Transient pool reload error" }, { status: 500 })
+      }
+      if (poolsGetCount === 3) {
+        // Delayed pool reload from first syncPlugin
+        await new Promise<void>(resolve => { deferredSyncPools.push(resolve) })
+        return Response.json(makePools(savedRevision, "Renamed pool", [{ id: "from-template", name: "From Template" }]))
+      }
+      if (poolsGetCount === 4) {
+        // Pool reload triggered by second syncPlugin while the third pool PUT is still in flight: serves pre-save state.
+        return Response.json(makePools(afterSyncRevision, "Pool after sync", [{ id: "from-template", name: "From Template" }], !customDeleted))
+      }
+      return Response.json(makePools(latestRevision, latestPoolName, [{ id: "from-template", name: "From Template" }], !customDeleted))
+    }
+    throw new Error(`Unexpected fetch: ${init?.method ?? "GET"} ${path}`)
+  })
+
+  const { window, renderSandboxes } = await sessionView(t)
+  const setInput = async (input: HTMLInputElement, value: string) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!
+    await act(async () => {
+      setter.call(input, value)
+      input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    })
+  }
+  const click = async (name: string) => {
+    const button = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.trim() === name)
+    assert.ok(button, `Missing button: ${name}`)
+    await act(async () => button.click())
+  }
+
+  await renderSandboxes()
+  assert.match(document.body.textContent!, /Original pool/)
+  assert.match(document.body.textContent!, /Custom Git Plugin/)
+
+  // 1. Create a plugin from template -> triggers background refresh (delayed).
+  await click("New from template")
+  const dialogInputs = Array.from(document.querySelectorAll<HTMLInputElement>("[role=dialog] input"))
+  await setInput(dialogInputs[0], "from-template")
+  await setInput(dialogInputs[1], "From Template")
+  await click("Create plugin")
+  assert.equal(deferredRefreshSandboxes.length, 1)
+  assert.equal(deferredRefreshPools.length, 1)
+
+  // 2. While that background refresh is still in flight, rename the pool via PoolDialog.
+  await click("Edit")
+  const poolNameInput = Array.from(document.querySelectorAll("[role=dialog] label"))
+    .find(l => l.textContent?.trim() === "Name")?.querySelector("input")
+  assert.ok(poolNameInput)
+  await setInput(poolNameInput, "Renamed pool")
+  await click("Save")
+  assert.match(document.body.textContent!, /Renamed pool/)
+
+  // 3. Start syncPlugin (its GET /api/admin/sandboxes/pools is delayed).
+  await click("Sync")
+  assert.equal(deferredSyncPools.length, 1)
+
+  // 4. While syncPlugin's pool reload is in flight, rename the pool again.
+  await click("Edit")
+  const poolNameInput2 = Array.from(document.querySelectorAll("[role=dialog] label"))
+    .find(l => l.textContent?.trim() === "Name")?.querySelector("input")
+  assert.ok(poolNameInput2)
+  await setInput(poolNameInput2, "Pool after sync")
+  await click("Save")
+  assert.match(document.body.textContent!, /Pool after sync/)
+
+  // 5. Resolve syncPlugin's stale pool reload; newer "Pool after sync" must remain.
+  await act(async () => {
+    deferredSyncPools.shift()!()
+    await Promise.resolve()
+  })
+  assert.match(document.body.textContent!, /Pool after sync/)
+  assert.doesNotMatch(document.body.textContent!, /Renamed pool/)
+
+  // 5b. Reverse ordering: start syncPlugin, then start a pool save while sync is pending.
+  // Sync finishes and its reloadPools reads pre-save state BEFORE the save finishes; the save must still win.
+  await click("Sync")
+  assert.equal(deferredSyncPost.length, 1)
+  await click("Edit")
+  const poolNameInput3 = Array.from(document.querySelectorAll("[role=dialog] label"))
+    .find(l => l.textContent?.trim() === "Name")?.querySelector("input")
+  assert.ok(poolNameInput3)
+  await setInput(poolNameInput3, "Pool saved during sync")
+  await click("Save")
+  assert.equal(deferredPoolPut.length, 1)
+  await act(async () => {
+    deferredSyncPost.shift()!()
+    await Promise.resolve()
+  })
+  await act(async () => {
+    deferredPoolPut.shift()!()
+    await Promise.resolve()
+  })
+  assert.match(document.body.textContent!, /Pool saved during sync/)
+  assert.doesNotMatch(document.body.textContent!, /Pool after sync/)
+
+  // 6. Delete Custom Git Plugin while the earlier background refresh is still in flight.
+  const customRow = Array.from(document.querySelectorAll("article.management-row"))
+    .find(row => row.textContent?.includes("Custom Git Plugin"))
+  assert.ok(customRow)
+  const deleteBtn = Array.from(customRow.querySelectorAll("button")).find(b => b.textContent?.trim() === "Delete")
+  assert.ok(deleteBtn)
+  await act(async () => deleteBtn.click())
+  assert.equal(
+    Array.from(document.querySelectorAll("article.management-row")).some(row => row.textContent?.includes("Custom Git Plugin")),
+    false,
+  )
+
+  // 7. Resolve the stale background refresh; neither older pool name nor deleted plugin may return.
+  await act(async () => {
+    deferredRefreshSandboxes.shift()!()
+    deferredRefreshPools.shift()!()
+    await Promise.resolve()
+  })
+
+  assert.match(document.body.textContent!, /Pool saved during sync/)
+  assert.doesNotMatch(document.body.textContent!, /Pool after sync/)
+  assert.doesNotMatch(document.body.textContent!, /Original pool/)
+  assert.doesNotMatch(document.body.textContent!, /Renamed pool/)
+  assert.doesNotMatch(document.body.textContent!, /Transient pool reload error/)
+  assert.match(document.body.textContent!, /Custom plugins \(1\)/)
+  assert.match(document.body.textContent!, /From Template/)
+  assert.equal(
+    Array.from(document.querySelectorAll("article.management-row")).some(row => row.textContent?.includes("Custom Git Plugin")),
+    false,
+  )
+})
+
 test("generates and rotates a webhook secret without displaying it after dismissal", async t => {
   let configured = false
   let generated: string | undefined
