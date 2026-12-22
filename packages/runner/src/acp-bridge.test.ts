@@ -4179,6 +4179,8 @@ describe("ACP process reuse", () => {
 
   it("instructs agents to verify checks, browser surfaces, and background waits", () => {
     assert.match(MOYAI_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /reproduce it and capture the failure before changing code/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /say it is not verified instead of calling it fixed/)
     assert.match(MOYAI_PRODUCT_PROMPT, /use Moyai's sandbox Computer\/browser tool to open and verify every affected UI surface/)
     assert.match(MOYAI_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)
     assert.match(MOYAI_PRODUCT_PROMPT, /Capture a screenshot or screen recording of the verified surface with Computer capture and attach it to your final reply/)

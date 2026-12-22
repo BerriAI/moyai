@@ -25,7 +25,7 @@ const openPullRequestInputSchema = {
   branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
   commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
   title: z.string().trim().min(1).max(256).describe("Pull request title"),
-  body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
+  body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, an Evidence section (before and after screenshots or a recording for visible changes, otherwise the exact command and its real output before and after), and any unverified gaps."),
   baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
   draft: z.boolean().optional().describe("When true, open the pull request as a draft."),
   asOriginalRequester: z.boolean().optional().describe("Request a fresh turn from the original requester when this operation must use their GitHub account."),
