@@ -4,7 +4,6 @@ import type {
   Outcome,
   OutcomeDetail,
   OutcomeSummary,
-  Blueprint,
   Bot,
   BotActivity,
   BotChatAccessChange,
@@ -293,7 +292,6 @@ export const api = {
   disconnectGitProvider: (id: GitProviderId) => req<{ ok: true }>(`/api/${id}/disconnect`, { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
-  blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
 
