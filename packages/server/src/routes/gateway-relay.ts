@@ -8,10 +8,11 @@ import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SCRIPT_GATEWAY_PATHS, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
-import { scriptInput, scriptModels } from "../gateway/script-models.js"
+import { reservedParameter, scriptInput, scriptModels } from "../gateway/script-models.js"
+import { scriptTarget } from "../gateway/script-routes.js"
 import { generateImage, ImageError } from "../gateway/images.js"
 import { readGatewayErrorText, sanitizeGatewayError } from "../gateway/errors.js"
 import { isDirectProvider } from "../gateway/identity.js"
@@ -186,24 +187,28 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
     reply.code(405).header("allow", "POST, DELETE").send())
 
   void app.register(async scripts => {
-    scripts.addContentTypeParser<Buffer>("multipart/form-data", { parseAs: "buffer" }, (_request, body, done) => done(null, body))
-    for (const endpoint of SCRIPT_GATEWAY_PATHS) register(scripts, `/v1/${endpoint}`, true)
+    scripts.removeContentTypeParser("text/plain")
+    scripts.addContentTypeParser<Buffer>("*", { parseAs: "buffer" }, (_request, body, done) => done(null, body))
+    register(scripts, "/v1/models", true)
+    register(scripts, "/*", true)
   })
   for (const path of ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/mcp", skillsPath, managementPath, imagesPath, geminiPath]) {
     register(app, path, false)
   }
 
-  function register(routes: FastifyInstance, path: string, script: boolean) {
-    const route = script ? `/scripts${path}` : path
-    const catalog = path === "/v1/models"
-    const mcp = path === "/mcp"
-    const gemini = path === geminiPath
+  function register(routes: FastifyInstance, registered: string, script: boolean) {
+    const route = script ? `/scripts${registered}` : registered
+    const catalog = registered === "/v1/models"
+    const mcp = registered === "/mcp"
+    const gemini = registered === geminiPath
     const modelRelay = !mcp && route !== managementPath && route !== skillsPath && route !== imagesPath
     routes.route({
-      method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
+      method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : script ? ["GET", "POST", "PUT", "PATCH", "DELETE"] : "POST",
       url: `/api/internal/gateway${route}`,
       bodyLimit: GATEWAY_REQUEST_BYTES,
       async handler(request, reply) {
+        let path = registered
+        let search = ""
         if (gemini && !/^[\w./-]+:streamGenerateContent$/.test((request.params as { modelOperation: string }).modelOperation)) {
           return reply.code(404).send({ error: "Unknown Gemini operation." })
         }
@@ -271,13 +276,23 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         // Inline MCP declarations use the model credential and bypass tool filtering.
         const taskGrant = !!mcp && !!access.task && session.taskKey === run.operationKey
         if (usesMcp && session.botId && !policy?.canUseMcp(principal, taskGrant)) return refuseInactive("bot_access")
-        const requested = script && !catalog ? await scriptInput(path, request.body, request.headers["content-type"]) : undefined
-        if (script && !catalog && !requested) {
-          return reply.code(400).send({ error: "Supply one model and inference parameters only." })
+        if (script && !catalog) {
+          const target = scriptTarget(request.url)
+          if (!target) return reply.code(403).send({ error: "Moyai scripts can only call inference routes on the gateway." })
+          path = target.path
+          search = target.search
         }
+        const requested = script && !catalog ? await scriptInput(request.body, request.headers["content-type"]) : undefined
+        if (script && !catalog && (!requested || [...new URLSearchParams(search).keys()].some(reservedParameter))) {
+          return reply.code(400).send({ error: "Supply at most one model and inference parameters only." })
+        }
+        // Provider passthroughs name models their own way, and some routes, such as
+        // a video's status, name none. LiteLLM authorizes those itself.
+        const direct = script && !catalog && (!requested?.model || !path.startsWith("/v1/"))
         const modelId = requested?.model ?? run.modelId
 
-        if (path === managementPath) {
+        // A script's path is whatever it asked for, so only the registered route selects an internal handler.
+        if (route === managementPath) {
           const selection = session.botId ? (await BotPolicy.load(store, session))?.mcpSelection : undefined
           const mcpEnabled = !Array.isArray(selection)
           const permitted = async () => {
@@ -303,7 +318,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             })
         }
 
-        if (path === skillsPath) {
+        if (route === skillsPath) {
           reply.header("cache-control", "private, no-store")
           const input = skillRequest.parse(request.body)
           if (input.action === "search") {
@@ -507,12 +522,25 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             headers.set("mcp-session-id", id)
           }
-          if (!closing && (!request.body || typeof request.body !== "object" || Array.isArray(request.body))) {
+          if (!closing && !direct && (!request.body || typeof request.body !== "object" || Array.isArray(request.body))) {
             relaySpan.setAttribute("http.response.status_code", 400)
             endSpan()
             return reply.code(400).send({ error: mcp ? "Expected an MCP request." : "Expected a model request." })
           }
           const sendModel = (revision: string, checkOwner: () => Promise<void>) => context.with(relayCtx, async () => {
+            if (direct) {
+              await checkOwner()
+              await checkScriptTeam()
+              abort.signal.throwIfAborted()
+              const input = requested?.input
+              const binary = Buffer.isBuffer(input)
+              const type = binary ? request.headers["content-type"] : input && !(input instanceof FormData) ? "application/json" : undefined
+              if (type) headers.set("content-type", type)
+              return login.scriptRequest(access.userId, path + search, {
+                method: request.method, headers, signal: abort.signal,
+                body: binary ? new Uint8Array(input) : input instanceof FormData ? input : input && JSON.stringify(input),
+              }, revision)
+            }
             if (script) {
               await checkScriptTeam()
               const models = await availableModels(revision)
@@ -555,7 +583,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               }
               body = JSON.stringify(forwarded)
             }
-            const init = { method: "POST", headers, body, signal: abort.signal }
+            const init = { method: script ? request.method : "POST", headers, body, signal: abort.signal }
             firstTokenSpan = getTracer().startSpan("moyai.gateway.first_token", {
               attributes: {
                 "moyai.session_id": session.id,
@@ -568,7 +596,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             abort.signal.addEventListener("abort", abortFirstToken, { once: true })
             try {
               const result = await (access.service ? gateway.serviceModelRequest(upstream, init)
-                : script ? login.exchange(access.userId, path, init, revision) : login.request(access.userId, upstream, init, revision))
+                : script ? login.scriptRequest(access.userId, path + search, init, revision) : login.request(access.userId, upstream, init, revision))
               if (!result.ok) endFirstToken(SpanStatusCode.ERROR)
               return result
             } catch (error) {
@@ -639,7 +667,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             response = await withModelRenewal(store, login, access, run, session, expires, abort.signal, keepAlive, sendModel)
           }
           relaySpan.setAttribute("http.response.status_code", response.status)
-          if (!response.ok || (!mcp && !response.body)) {
+          if (!response.ok || (!mcp && !script && !response.body)) {
             endFirstToken(SpanStatusCode.ERROR)
             const rawError = response.ok ? "" : await readGatewayErrorText(response.body)
             if (response.ok) await response.body?.cancel()
@@ -649,7 +677,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             const fallback = `LiteLLM could not complete this ${kind} request.`
             const safeMessage = parsed.message || fallback
             console.error(
-              `[moyai-gateway] ${kind} request failed (HTTP ${status}) run=${run.id} model=${modelId} path=${path}: ${safeMessage}`,
+              `[moyai-gateway] ${kind} request failed (HTTP ${status}) run=${run.id} model=${direct ? "none" : modelId} path=${path}: ${safeMessage}`,
             )
             relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${status}: ${safeMessage}` })
             endSpan()
@@ -668,6 +696,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             })
           }
           if (!reply.raw.headersSent) reply.header("cache-control", "no-store")
+          if (script) reply.code(response.status)
           if (mcp) {
             reply.code(response.status)
             const id = response.headers.get("mcp-session-id")
