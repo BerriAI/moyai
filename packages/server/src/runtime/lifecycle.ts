@@ -128,6 +128,8 @@ interface TurnInput {
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: AuthoredMessage
   taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean }
+  /** A turn a parent session started in its plain child reports its result back to that parent. */
+  reportToParent?: { parentRunId: string | null }
   followup?: boolean
   background?: boolean
   /** Persist local delivery state in the same transaction as a newly admitted turn. */
@@ -1248,6 +1250,7 @@ export class SessionOrchestrator {
         // wake must record the grant it was admitted with.
         ...(params.followup && interactive && { interactive: true }),
         ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
+        ...(params.reportToParent && { reportToParent: params.reportToParent }),
         ...(params.mentions && { mentions: params.mentions }),
         ...(uploads && { uploads }),
         ...((params.message || params.followup) && { contextRunId: run.id }),
@@ -1481,7 +1484,18 @@ export class SessionOrchestrator {
 
   private async reportRecoveredTask(store: PostgresStore, task: Session, runs: Pick<Run, "id" | "harnessId">[]) {
     for (const run of runs) this.recordRunOutcome(store, run, "failed")
-    if (!task.taskKey) return
+    if (!task.taskKey) {
+      // A plain child reports each turn its parent started, including one a restart abandoned.
+      if (!task.parentSessionId) return
+      let followup: QueuedFollowup | undefined
+      for (const recovered of runs) {
+        const run = await store.getRun(recovered.id)
+        if (!run) continue
+        const result = await this.reportFinishedTask(store, task, run, "failed", run.error ?? "Interrupted by server restart")
+        followup ??= result.followup
+      }
+      return followup
+    }
     const run = await store.findRunByOperationKey(task.id, task.taskKey)
     if (!run || !runs.some(recovered => recovered.id === run.id)) return
     const reason = run.error ?? "Interrupted by server restart"
@@ -2391,7 +2405,11 @@ export class SessionOrchestrator {
   private async reportFinishedTask(store: Store, task: Session, run: Run, status: Run["status"], text: string) {
     let report: SessionEvent | undefined
     let followup: QueuedFollowup | undefined
-    if (task.parentSessionId && task.parentSessionId !== task.id && task.taskKey === run.operationKey) {
+    // A bot or automation task reports its admitted turn. A plain child reports each turn its parent started.
+    const reports = !!task.parentSessionId && task.parentSessionId !== task.id && (task.taskKey
+      ? task.taskKey === run.operationKey
+      : !task.botId && !!(await store.turnStart(task.id, run.id))?.reportToParent)
+    if (reports && task.parentSessionId) {
       const notify = async (tx: Store, parent: Session | null) => {
         if (!parent || parent.userId !== task.userId) return
         report = await reportTask(tx, task, parent, run, status, text)
