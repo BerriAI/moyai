@@ -522,6 +522,69 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
   })
 
+  it("caches service-account MCP discovery only while the SSO grant is valid", async t => {
+    const config = { ...accountsConfig, litellmApiUrl: undefined, litellmSeedBase: gatewayUrl, litellmApiKey: "<API_KEY>" }
+    const key = makeKeyPair("ES256", "service-discovery")
+    let nonce = ""
+    let discoveries = 0
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === idpIssuer + "/.well-known/openid-configuration") return Response.json(discoveryDoc())
+      if (url === idpIssuer + "/oauth2/jwks") return Response.json({ keys: [key.jwk] })
+      if (url === idpIssuer + "/oauth2/token") {
+        return Response.json({ id_token: signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000))) })
+      }
+      assert.equal(String(url), gatewayUrl + "/mcp")
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer " + config.litellmApiKey)
+      discoveries++
+      const { id } = JSON.parse(String(init?.body))
+      return Response.json({ jsonrpc: "2.0", id, result: { tools: [] } })
+    })
+    const server = await serverWithSso(config)
+    t.after(() => server.close())
+    const { app, store } = server
+    const settings = new GatewaySettings(config, store)
+    const sso = new SsoConfiguration(config, store, settings)
+    const oidc = (await sso.login())!
+    const login = new AccountLogin(config, store, {
+      startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: () => sso.login(),
+    }, settings)
+    const gateway = new LiteLLMGateway(config, login, settings)
+    const start = await oidc.begin()
+    const params = new URL(start.url).searchParams
+    nonce = params.get("nonce")!
+    const cookie = await oidc.finish(start.flow, params.get("state"), "example-code")
+    const { id: userId } = await oidc.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    const sandboxId = "discovery-sandbox"
+    await store.updateSession(session.id, { sandboxId })
+    const run = await store.createRun({
+      id: "service-discovery", sessionId: session.id, operationKey: "discovery", status: "running", prompt: "list tools",
+      initiatorUserId: userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true)
+    const list = (id: number) => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: "Bearer " + access.gatewayMcpToken },
+      payload: { jsonrpc: "2.0", id, method: "tools/list" },
+    })
+    for (const id of [1, 2]) {
+      const response = await list(id)
+      assert.equal(response.statusCode, 200, response.body)
+      assert.deepEqual(response.json(), { jsonrpc: "2.0", id, result: { tools: [] } })
+    }
+    assert.equal(discoveries, 1)
+    assert.equal(await oidc.freshRequestIdentity(userId, "stale-revision"), undefined)
+
+    const purpose = `oidc-grant:${userId}`
+    const grant = oidc.open<object>(purpose, await store.getGatewayGrant(userId))
+    assert.ok(grant)
+    await store.updateGatewayGrant(userId, async () => oidc.seal(purpose, { ...grant, awaitingSignIn: true }))
+    assert.equal((await list(3)).statusCode, 401)
+    assert.equal(discoveries, 1)
+  })
+
   it("binds management to the live SSO turn and rechecks the gateway role before writes", async t => {
     const key = makeKeyPair("RS256", "management")
     let nonce = ""
@@ -565,7 +628,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         selectors.push(selected)
         return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: selected.split(",").map(name => ({ name })) } })
       }
-      if (url === gatewayUrl + "/skill-hub/skills/scan") return scanResponse()
+      if (url === gatewayUrl + "/skill-hub/submissions/pending/scan") return scanResponse()
       writes.push(url.slice(gatewayUrl.length))
       if (url === gatewayUrl + "/v1/mcp/server/mail/user-credential") {
         assert.deepEqual(JSON.parse(String(init?.body)), { credential: "example-value", save: true })
@@ -662,7 +725,10 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.ok(selectors.every(value => !value.toLowerCase().includes("artifacts")))
     const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
     assert.equal((await call(upload)).json().status, "pending_review")
-    const scan = { ...upload, operation: { ...upload.operation, action: "scan_archive" } }
+    const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
+    assert.equal((await browser(remove)).statusCode, 403)
+    role = "proxy_admin"
+    const scan = { group: "skills", operation: { action: "scan_submission", submission_id: "pending" } }
     const unavailable = await call(scan)
     assert.equal(unavailable.statusCode, 503)
     assert.deepEqual(unavailable.json(), { error: "Gateway rejected the action.", detail: "Security scanning is not configured" })
@@ -674,9 +740,6 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const oversized = await call(scan)
     assert.equal(oversized.statusCode, 504)
     assert.deepEqual(oversized.json(), { error: "Gateway rejected the action." })
-    const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
-    assert.equal((await browser(remove)).statusCode, 403)
-    role = "proxy_admin"
     const admin = (await call(discovery)).json()
     assert.deepEqual((await browser(discovery)).json(), admin)
     assert.ok(admin.skills.includes("delete"))

@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto"
+import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
 import {
   CreateSessionInputSchema,
   GeneratedImageName,
+  SharedMediaName,
   ManualBoardStageSchema,
   OpenSessionPullRequest,
+  ReasoningEffortSchema,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
@@ -162,12 +165,13 @@ export function registerSessionRoutes(
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
       z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
+      z.object({ reasoningEffort: ReasoningEffortSchema.nullable() }).strict(),
     ]).parse(request.body)
     if ("title" in input) {
       if (!await store.updateSession(id, { title: input.title, titleEdited: true })) {
         return reply.code(404).send({ error: "Session not found" })
       }
-    } else if ("pinned" in input || "boardStage" in input) {
+    } else if ("pinned" in input || "boardStage" in input || "reasoningEffort" in input) {
       const session = await store.updateSession(id, input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
@@ -321,6 +325,7 @@ export function registerSessionRoutes(
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,
+      reasoningEffort: input.reasoningEffort,
       folderId,
       boardStage: input.boardStage ?? null,
       backlogDraft: backlog && input.prompt?.trim() ? { content: input.prompt, mentions: input.mentions } : undefined,
@@ -382,6 +387,38 @@ export function registerSessionRoutes(
       .header("cross-origin-resource-policy", "same-origin")
       .header("content-disposition", `inline; filename="${name}"`)
       .send(bytes)
+  })
+
+  app.route<{ Params: { id: string; name: string } }>({
+    method: ["GET", "HEAD"], url: "/api/sessions/:id/media/:name",
+    async handler(request, reply) {
+      const { id, name } = request.params
+      reply.header("cache-control", "private, no-store")
+      if (!SharedMediaName.safeParse(name).success || request.headers["sec-fetch-site"] === "cross-site") {
+        return reply.code(404).send()
+      }
+      const media = await store.media.get(id, name)
+      if (!media) return reply.code(404).send()
+      const { size, mimeType } = media
+      // The type comes from the bytes sniffed when the file was saved, never from its name.
+      reply.type(mimeType).header("accept-ranges", "bytes")
+        .header("x-content-type-options", "nosniff")
+        .header("cross-origin-resource-policy", "same-origin")
+        .header("content-disposition", `inline; filename="${name}"`)
+      if (request.method === "HEAD") return reply.header("content-length", size).send()
+      // Browsers seek to the MP4 index before playback. Serve a single range.
+      let start = 0, end = size - 1
+      const range = /^bytes=(\d*)-(\d*)$/i.exec(request.headers.range ?? "")
+      if (range && (range[1] || range[2]) && !request.headers["if-range"]) {
+        start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]))
+        end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1
+        if (start > end) return reply.code(416).header("content-range", `bytes */${size}`).send()
+        reply.code(206).header("content-range", `bytes ${start}-${end}/${size}`)
+      }
+      const body = await store.media.read(id, name, start, end)
+      if (!body) return reply.code(404).send()
+      return reply.header("content-length", end - start + 1).send(body)
+    },
   })
 
   app.delete("/api/sessions/:id", async (request, reply) => {
@@ -516,7 +553,7 @@ export function registerSessionRoutes(
       initiator: { source: "web", userId: user.id },
       onQueued: shared?.onQueued,
       ...selection,
-      modelId: input.modelId,
+      modelId: input.modelId, reasoningEffort: input.reasoningEffort,
       operationKey,
       userId: user.id,
       teamId: user.teamId,
@@ -620,13 +657,14 @@ export function registerSessionRoutes(
       return reply
     }
     eventStreams.add(reply.raw)
-    const sendSse = (seq: number, data: unknown) => {
-      if (!reply.raw.writableEnded) {
-        reply.raw.write(`id: ${seq}\ndata: ${JSON.stringify(data)}\n\n`)
+    const span = trace.getActiveSpan()
+    const unsubscribe = orchestrator.watchEvents(id, afterSeq, evt => {
+      if (reply.raw.writableEnded || reply.raw.destroyed) return
+      reply.raw.write(`id: ${evt.seq}\ndata: ${JSON.stringify(evt)}\n\n`)
+      if (evt.kind === "approval_request" && typeof evt.payload.approvalId === "string") {
+        span?.addEvent("approval_request", { "moyai.approval_id": evt.payload.approvalId })
       }
-    }
-
-    const unsubscribe = orchestrator.watchEvents(id, afterSeq, evt => sendSse(evt.seq, evt), () => {
+    }, () => {
       reply.raw.end() // EventSource reconnects with its last committed cursor.
     })
 

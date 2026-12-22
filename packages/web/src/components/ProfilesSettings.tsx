@@ -1,6 +1,6 @@
 import React from "react"
 import { Plus } from "lucide-react"
-import { profileLimit, profileNamePattern, type HarnessEntry, type SessionProfile, type SessionProfiles } from "@moyai/shared"
+import { profileNamePattern, type HarnessEntry, type SessionProfile, type SessionProfiles } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem } from "../v2-api"
 import { HarnessLogo } from "./HarnessLogo"
@@ -21,7 +21,6 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
   const [error, setError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
   const entries = Object.entries(profiles ?? {}).sort(([a], [b]) => a.localeCompare(b, "en"))
-  const atLimit = entries.length >= profileLimit
 
   async function change(action: () => Promise<{ profiles: SessionProfiles }>) {
     setBusy(true)
@@ -35,17 +34,17 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
   }
 
   return <section className="settings-section">
-    <PanelHeader title="Profiles" description="Save an agent and model together and switch to them from the composer or Slack.">
-      <Button disabled={!profiles || busy || atLimit} onClick={() => { setError(""); setEditing("") }}><Plus size={14} /> New profile</Button>
+    <PanelHeader title="Profiles" description="Save a harness and model together and switch to them from the composer or Slack.">
+      <Button disabled={!profiles || busy} onClick={() => { setError(""); setEditing("") }}><Plus size={14} /> New profile</Button>
     </PanelHeader>
     {loadError && <><ErrorNotice>{loadError}</ErrorNotice><Button variant="outline" onClick={onRetry}>Retry</Button></>}
     {!profiles && !loadError && <p role="status">Loading profiles…</p>}
     {profiles && <>
-      <p className="management-muted">{entries.length} of {profileLimit} profiles{atLimit && ". Delete a profile before creating another."}</p>
-      {entries.length === 0 ? <EmptyState title="No profiles yet" description="Create a profile to reuse your favorite agent and model." /> :
+      <p className="management-muted">{entries.length} {entries.length === 1 ? "profile" : "profiles"}</p>
+      {entries.length === 0 ? <EmptyState title="No profiles yet" description="Create a profile to reuse your favorite harness and model." /> :
         <div className="settings-card">
           <table className="settings-table">
-            <thead><tr><th>Name</th><th>Agent</th><th>Model</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Name</th><th>Harness</th><th>Model</th><th>Actions</th></tr></thead>
             <tbody>{entries.map(([name, profile]) => <tr key={name}>
               <td><strong>{name}</strong></td>
               <td><div className="settings-person"><HarnessLogo harnessId={profile.harnessId} size={15} />
@@ -105,7 +104,7 @@ function ProfileEditor({ name, profile, profiles, harnesses, models, modelsError
       return
     }
     if (!validHarness || !validModel) {
-      setValidation("Choose an available agent and model.")
+      setValidation("Choose an available harness and model.")
       return
     }
     setValidation("")
@@ -123,8 +122,8 @@ function ProfileEditor({ name, profile, profiles, harnesses, models, modelsError
         <input value={nameInput} disabled={busy || Boolean(name)} maxLength={24}
           onChange={event => { setNameInput(event.target.value); setValidation("") }} />
       </Field>
-      {overwrites && <p className="management-muted">This name already exists. Saving replaces its agent and model.</p>}
-      <Field label="Agent"><SearchSelect label="Agent" options={agentOptions} value={harnessId} disabled={busy}
+      {overwrites && <p className="management-muted">This name already exists. Saving replaces its harness and model.</p>}
+      <Field label="Harness"><SearchSelect label="Harness" options={agentOptions} value={harnessId} disabled={busy}
         onChange={id => { setHarnessId(id); setValidation("") }} /></Field>
       <Field label="Model"><SearchSelect label="Model" options={modelOptions} value={modelId} disabled={busy}
         onChange={id => { setModelId(id); setValidation("") }} /></Field>

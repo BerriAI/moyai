@@ -1,6 +1,6 @@
 import React from "react"
 import { FileCode, Terminal } from "lucide-react"
-import type { Approval } from "@moyai/shared"
+import { approvalReference, type Approval } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
@@ -79,6 +79,7 @@ export function ApprovalRequest({ approval, onDecide }: {
   const description = summary !== input.kind && summary !== toolName && summary !== "Harness requested tool permission"
   return <section className="approval-request" id={`approval-${approval.id}`} tabIndex={-1} aria-label="Approval required">
     <div>
+      <small className="management-muted">{approvalReference(approval.id)}</small>
       <h2>{title}</h2>
       {description && <p>{summary}</p>}
     </div>

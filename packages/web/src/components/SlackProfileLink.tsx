@@ -4,19 +4,27 @@ import type { SlackProfileLinkPreview } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { Initials, MoyaiBrand } from "../brand"
 import { clearSlackReturn } from "../routing"
+import type { ChatSignInSurface } from "../sessionRoute"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
-export function SlackSignIn({ token, account, onDone }: { token: string; account?: string; onDone: () => void }) {
+const chatNames: Record<ChatSignInSurface, string> = { slack: "Slack", teams: "Microsoft Teams" }
+
+/** Confirms a "sign in to Moyai again" prompt from Slack or another chat app. */
+export function SlackSignIn({ token, account, onDone, surface = "slack" }: {
+  token: string; account?: string; onDone: () => void; surface?: ChatSignInSurface
+}) {
   const [confirmed, setConfirmed] = React.useState<"resuming" | "signed_in">()
   const [error, setError] = React.useState("")
+  const name = chatNames[surface]
 
   React.useEffect(() => {
-    void api.confirmSlackSignIn(token).then(({ resuming }) => {
+    const confirm = surface === "slack" ? api.confirmSlackSignIn(token) : api.confirmChatSignIn(surface, token)
+    void confirm.then(({ resuming }) => {
       clearSlackReturn()
       setConfirmed(resuming ? "resuming" : "signed_in")
     }).catch(error => setError(errorMessage(error)))
-  }, [token])
+  }, [token, surface])
 
   function dismiss() {
     clearSlackReturn()
@@ -27,14 +35,14 @@ export function SlackSignIn({ token, account, onDone }: { token: string; account
     <section className="login slack-confirm">
       <MoyaiBrand />
       <div className="login-heading">
-        <h1>{confirmed ? "Signed in to Moyai" : "Slack sign-in"}</h1>
+        <h1>{confirmed ? "Signed in to Moyai" : `${name} sign-in`}</h1>
         {account && <p className="muted">{account}</p>}
       </div>
       {error ? <ErrorNotice>{error}</ErrorNotice> : <p role="status">{confirmed === "resuming"
-        ? "Moyai is picking up your message. Check Slack for a reply."
+        ? `Moyai is picking up your message. Check ${name} for a reply.`
         : confirmed
-          ? "Return to Slack and resend your message where you first sent it."
-          : "Checking your Slack connection…"}</p>}
+          ? `Return to ${name} and resend your message where you first sent it.`
+          : `Checking your ${name} connection…`}</p>}
       <div className="slack-confirm-actions">
         <Button onClick={dismiss}>Return to Moyai</Button>
       </div>
