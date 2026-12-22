@@ -3396,8 +3396,8 @@ export class SessionOrchestrator {
     // A timer or cron wake replays a request the owner authorized in their own
     // conversation, so it keeps that conversation's access. A GitHub watch fires
     // on untrusted external events, task sessions carry delegated authority, and
-    // timers minted by background turns or system wakes carry no owner authority,
-    // so those wakes stay restricted.
+    // timers minted by restricted background turns carry no owner authority, so
+    // those wakes stay restricted. Timers chained from an authorized wake keep it.
     const personal = !session.taskKey && !session.automationId && !session.parentSessionId
       && (session.botId ? (await BotPolicy.load(tx, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat)
     const scheduled = !wake.watch && !wake.connectorId && wake.authorized === true && personal

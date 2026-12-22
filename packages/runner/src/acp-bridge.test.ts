@@ -52,8 +52,9 @@ let codexProvider
 let geminiAuthenticated = false
 createInterface({ input: process.stdin }).on("line", async line => {
   const { id, method, params, result } = JSON.parse(line)
-  if (id === "approve") {
-    if (result?.outcome?.outcome === "selected") send({ id: approval, result: { stopReason: "end_turn" } })
+  if (id === "approve" || id === "expired-edit") {
+    fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ pid: process.pid, method: "permission/answer", outcome: result?.outcome }) + "\\n")
+    if (id === "approve" && result?.outcome?.outcome === "selected") send({ id: approval, result: { stopReason: "end_turn" } })
     return
   }
   if (id === "approve-first") {
@@ -295,7 +296,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id: "expired-edit", method: "session/request_permission", params: {
         sessionId: params.sessionId,
         toolCall: { toolCallId: "edit-approval-1", title: "Approve edit: notes.txt", kind: "edit", status: "pending" },
-        options: [{ optionId: "allow_once", name: "Allow edit", kind: "allow_once" }],
+        options: [{ optionId: "allow_once", name: "Allow edit", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }],
       } })
       update("unrelated-tool")
       update("edit-approval-1")
@@ -335,7 +337,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
       approval = id
       send({ id: "approve", method: "session/request_permission", params: {
         sessionId: params.sessionId, toolCall: { toolCallId: "tool", title: text.slice(8) },
-        options: [{ optionId: "yes", name: "Approve", kind: "allow_once" }],
+        options: [{ optionId: "yes", name: "Approve", kind: "allow_once" },
+          ...(text === "approve:no-reject" ? [] : [{ optionId: "no", name: "Deny", kind: "reject_once" }])],
       } })
       return
     }
@@ -531,6 +534,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
       reply({ stopReason: "end_turn" })
       return
     }
+    if (text.startsWith("chunk-then-fail:")) {
+      chunk(text.slice("chunk-then-fail:".length))
+      send({ id, error: { code: -32603, message: "fixture failed" } })
+      return
+    }
+    if (text.startsWith("chunk-then-cancel:")) {
+      chunk(text.slice("chunk-then-cancel:".length))
+      update({ sessionUpdate: "plan", entries: [{ content: "Cancel now", status: "in_progress", priority: "medium" }] })
+      return
+    }
     if (text.startsWith("thought-exit:")) {
       thought("Buffered thought")
       if (text.endsWith("error")) send({ id, error: { code: -32603, message: "fixture failed" } })
@@ -619,6 +632,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
     } else if (text === "silent answer") {
       chunk("Checking.", "progress")
       chunk("\u200b", "answer")
+    } else if (text.startsWith("chunks:")) {
+      for (const [value, id] of JSON.parse(text.slice("chunks:".length))) {
+        if (value === null) update({ sessionUpdate: "tool_call", toolCallId: id, title: "Tool", status: "completed" })
+        else chunk(value, id)
+      }
     } else if (text === "progress only") {
       chunk("Step 1.")
       update({ sessionUpdate: "tool_call", toolCallId: "one", title: "First step", status: "pending" })
@@ -676,7 +694,16 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; outcome?: { outcome: string; optionId?: string }; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
+  }
+
+  async function permissionAnswer(mark: number) {
+    for (let i = 0; i < 500; i++) {
+      const answer = (await messages()).slice(mark).find(line => line.method === "permission/answer")
+      if (answer) return answer.outcome
+      await delay(10)
+    }
+    assert.fail("The adapter did not receive a permission answer")
   }
 
   function request() {
@@ -1928,6 +1955,50 @@ describe("ACP process reuse", () => {
     assert.deepEqual(events.at(-1), { type: "complete", text: "Checking.", blankFinal: true, usage: undefined })
   })
 
+  it("treats Claude Code's blank-reply placeholder as a blank answer", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const run = async (chunks: [string | null, string][], harness = claude) => {
+      const events: RunnerStreamEvent[] = []
+      const req = { ...request(), harness, prompt: "chunks:" + JSON.stringify(chunks), streamMessages: true, env: { ACP_TEST_LOG: join(root, "placeholder.log") } }
+      await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+      const complete = events.at(-1)
+      assert.ok(complete?.type === "complete")
+      return {
+        deltas: events.filter(e => e.type === "delta").map(e => e.text),
+        messages: events.filter(e => e.type === "message").map(e => e.text),
+        text: complete.text, blankFinal: complete.blankFinal,
+      }
+    }
+    assert.deepEqual(await run([["\nNo resp", "a"], ["onse requested.", "a"]]),
+      { deltas: [], messages: [], text: "", blankFinal: true })
+    assert.deepEqual(await run([["Checking.", "a"], ["No response requested.", "b"]]),
+      { deltas: ["Checking."], messages: ["Checking."], text: "Checking.", blankFinal: true })
+    // A trailing tool call does not turn the earlier note into the answer.
+    assert.deepEqual(await run([["Checking.", "a"], ["No response requested.", "b"], [null, "tool"]]),
+      { deltas: ["Checking."], messages: ["Checking."], text: "Checking.", blankFinal: true })
+    // Real answers that share the opening words are kept whole.
+    assert.deepEqual(await run([["No", "a"], [" response requested.", "a"], [" CI is green.", "a"]]),
+      { deltas: ["No response requested. CI is green."], messages: ["No response requested. CI is green."],
+        text: "No response requested. CI is green.", blankFinal: false })
+    assert.deepEqual(await run([["No", "a"]]), { deltas: ["No"], messages: ["No"], text: "No", blankFinal: false })
+    // A failed or stopped turn still streams a held short answer once, but not the placeholder.
+    for (const exit of ["fail", "cancel"]) {
+      for (const [prompt, deltas] of [["No", ["No"]], ["No response requested.", []]] as const) {
+        const events: RunnerStreamEvent[] = []
+        const controller = new AbortController()
+        const req = { ...request(), prompt: `chunk-then-${exit}:${prompt}`, env: { ACP_TEST_LOG: join(root, "placeholder.log") } }
+        await assert.rejects(bridge.runTurn(req, root, controller.signal, event => {
+          events.push(event)
+          if (event.type === "plan") controller.abort()
+        }), exit === "cancel" ? { name: "AbortError" } : /fixture failed/)
+        assert.deepEqual(events.filter(e => e.type === "delta").map(e => e.text), deltas)
+      }
+    }
+    // Only Claude Code writes the placeholder.
+    assert.equal((await run([["No response requested.", "a"]], codex)).text, "No response requested.")
+  })
+
   it("completes Codex turns with only the final message, with or without a tool boundary", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -2706,6 +2777,39 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("selects the reject option when a person denies a permission request", { timeout: 10_000 }, async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const mark = (await messages()).length
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "approve:deny", permissionMode: "ask" }, root, new AbortController().signal, event => {
+      events.push(event)
+      if (event.type === "approval_request") assert.ok(bridge.resolveApproval(event.approvalId, false))
+    })
+    assert.deepEqual(await permissionAnswer(mark), { outcome: "selected", optionId: "no" })
+    assert.equal(events.at(-1)?.type, "complete")
+  })
+
+  for (const [name, prompt, deny] of [
+    ["the turn is aborted", "approve:abort", false],
+    ["a denied request has no reject option", "approve:no-reject", true],
+  ] as const) {
+    it(`cancels the permission request when ${name}`, { timeout: 10_000 }, async t => {
+      const bridge = new AcpBridge()
+      t.after(() => bridge.close())
+      const mark = (await messages()).length
+      const abort = new AbortController()
+      const running = bridge.runTurn({ ...request(), prompt, permissionMode: "ask" }, root, abort.signal, event => {
+        if (event.type !== "approval_request") return
+        if (deny) assert.ok(bridge.resolveApproval(event.approvalId, false))
+        else abort.abort()
+      }).catch(() => {})
+      assert.deepEqual(await permissionAnswer(mark), { outcome: "cancelled" })
+      abort.abort()
+      await running
+    })
+  }
+
   it("redacts the current turn's rotated credential from approval spans on a reused adapter", async t => {
     const bridge = new AcpBridge()
     const exporter = new InMemorySpanExporter()
@@ -3403,8 +3507,10 @@ describe("ACP process reuse", () => {
     provider.register()
     t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
     const events: RunnerStreamEvent[] = []
+    const mark = (await messages()).length
     await bridge.runTurn({ ...request(), harness: hermes, prompt: "expired-edit-approval", permissionMode: "ask" },
       root, new AbortController().signal, event => events.push(event))
+    assert.deepEqual(await permissionAnswer(mark), { outcome: "cancelled" })
     const requested = events.find(event => event.type === "approval_request")
     assert.ok(requested)
     assert.deepEqual(events.filter(event => event.type !== "approval_request" && "approvalId" in event),
