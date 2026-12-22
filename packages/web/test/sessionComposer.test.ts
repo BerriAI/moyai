@@ -118,6 +118,15 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(MicrosoftTeams, { key })))
   }
   const renderSandboxes = () => act(() => root.render(React.createElement(SessionExecutionSettings)))
+  const renderSidebar = async (props: Pick<React.ComponentProps<typeof import("../src/components/Sidebar").Sidebar>, "account" | "activeTab" | "onSelectTab">) => {
+    const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
+    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
+      collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
+      folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop,
+      onDeleteSession: async () => {}, onTogglePinSession: async () => {}, boardScope: { kind: "all" },
+      onSelectBoardScope: noop, onMoveSessionToFolder: async () => {}, ...props,
+    }))))
+  }
   const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
     await act(() => root.render(React.createElement(Settings, {
@@ -136,8 +145,28 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderBoard, submit, startBacklog, createSessionTimeline }
 }
+
+test("Customizations opens from directly below the sidebar theme toggle, not the main navigation", async t => {
+  const { container, renderSidebar } = await sessionView(t)
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
+  const onSelectTab = t.mock.fn()
+  await renderSidebar({ account, activeTab: "sessions", onSelectTab })
+
+  const main = container.querySelector('nav[aria-label="Main navigation"]')!
+  assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
+    ["Sessions", "Board", "All Bots"])
+  const theme = container.querySelector('footer button[aria-label="Light mode"]')
+  assert.ok(theme)
+  const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')
+  assert.ok(entry)
+  assert.equal(theme.nextElementSibling, entry)
+  await act(async () => entry.click())
+  assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["customizations"]])
+  await renderSidebar({ account, activeTab: "customizations", onSelectTab })
+  assert.equal(entry.getAttribute("aria-current"), "page")
+})
 
 test("a board task waits for the personal profile and submits its harness and model", async t => {
   const requests: object[] = []

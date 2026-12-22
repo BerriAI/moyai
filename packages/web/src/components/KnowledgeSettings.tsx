@@ -206,6 +206,12 @@ export function KnowledgePanel({
   const [shared, setShared] = React.useState(false)
 
   const query = controlledQuery !== undefined ? controlledQuery : localQuery
+  const [pageQuery, setPageQuery] = React.useState(query)
+  if (pageQuery !== query) {
+    setPageQuery(query)
+    setPage(1)
+  }
+
   const setQuery = (next: string) => {
     const trimmed = next.slice(0, 300)
     if (onQueryChange) onQueryChange(trimmed)
@@ -215,6 +221,8 @@ export function KnowledgePanel({
   const effectiveTab: Tab = scopedBot ? "agent" : tab
   const effectiveId = scopedBot ? scopedBot.id : id
   const botId = effectiveTab === "agent" ? effectiveId : undefined
+  const mounted = React.useRef(true)
+  React.useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
 
   React.useEffect(() => {
     const controller = new AbortController()
@@ -327,6 +335,9 @@ export function KnowledgePanel({
       </div>}
     </section>
     {draft && <Editor draft={draft} spaces={spaces} botId={botId} close={() => edit(undefined)}
-      done={() => { edit(undefined); setQuery(""); setPage(1); refresh() }} />}
+      done={() => {
+        if (!mounted.current) return
+        edit(undefined); setQuery(""); setPage(1); refresh()
+      }} />}
   </>)
 }

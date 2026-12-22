@@ -18,6 +18,7 @@ import { goalStateLabel, type OrganizationAction } from "./components/SessionHis
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { ArtifactLibrary } from "./components/Artifacts"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
+import { Customizations } from "./components/Customizations"
 import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
@@ -75,13 +76,13 @@ function App({ account, onAccountChange }: {
   const lastBoardScope = React.useRef(boardScope)
   const lastBoardLayout = React.useRef(route.tab === "board" ? route.layout : "board")
   const lastSettingsRoute = React.useRef<SettingsRoute>({ tab: "settings", section: "profile" })
-  const lastSkillQuery = React.useRef(route.tab === "skills" ? route.q : "")
+  const lastSkillQuery = React.useRef(route.tab === "customizations" && route.section === "skills" ? route.q : "")
   if (route.tab === "board") {
     lastBoardScope.current = route.scope
     lastBoardLayout.current = route.layout
   }
   if (route.tab === "settings") lastSettingsRoute.current = { tab: "settings", section: route.section, peopleTab: route.peopleTab }
-  if (route.tab === "skills" && !route.skillName) lastSkillQuery.current = route.q
+  if (route.tab === "customizations" && route.section === "skills" && !route.skillName) lastSkillQuery.current = route.q
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
   const [boardCollapsed, setBoardCollapsed] = React.useState(false)
   const [settingsCollapsed, setSettingsCollapsed] = React.useState(false)
@@ -1059,25 +1060,26 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
-        {route.tab === "knowledge" && account && (
-          <KnowledgePanel key={account.id} query={route.q}
-            onQueryChange={q => navigate({ ...route, q }, { replace: true })}
-            isAdmin={account.role === "admin"}
-            onOpenGatewaySettings={() => openSettings("gateway")} />
-        )}
         {route.tab === "artifacts" && <ArtifactLibrary id={route.artifactId} query={route.q}
           open={artifactId => navigate({ ...route, artifactId })}
           search={q => navigate({ ...route, q }, { replace: true })} />}
-        {route.tab === "skills" && account?.skillsEnabled && (
-          <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}
-            onQueryChange={q => navigate({ ...route, q }, { replace: true })}
-            onPreviewChange={skillName => navigate({ tab: "skills", skillName, q: skillName ? "" : lastSkillQuery.current })} />
-        )}
-        {route.tab === "skills" && !account?.skillsEnabled && (
-          <div className="management-panel skills-panel"><div className="panel-content">
-            <PanelHeader title="Skills" />
-            <EmptyState title="Skills unavailable" description="Skills aren’t enabled for this account." />
-          </div></div>
+        {route.tab === "customizations" && (
+          <Customizations section={route.section} skillsEnabled={account?.skillsEnabled}>
+            {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
+              onQueryChange={q => navigate({ ...route, q }, { replace: true })}
+              isAdmin={account.role === "admin"}
+              onOpenGatewaySettings={() => openSettings("gateway")} />}
+            {route.section === "skills" && (account?.skillsEnabled
+              ? <SkillsPanel onUse={addSkill} hubUrl={account.skillsHubUrl} query={route.q} skillName={route.skillName}
+                  onQueryChange={q => navigate({ ...route, q }, { replace: true })}
+                  onPreviewChange={skillName => navigate({ ...route, skillName, q: skillName ? "" : lastSkillQuery.current })} />
+              : <div className="management-panel skills-panel"><div className="panel-content">
+                  <PanelHeader title="Skills" />
+                  <EmptyState title="Skills unavailable" description="Skills aren’t enabled for this account." />
+                </div></div>)}
+            {route.section === "mcp" && <ConnectorsPanel query={route.q}
+              onQueryChange={q => navigate({ ...route, q }, { replace: true })} />}
+          </Customizations>
         )}
         {route.tab === "bots" && route.outcomeId && (
           <OutcomeDetailPanel
@@ -1103,12 +1105,6 @@ function App({ account, onAccountChange }: {
               navigateSession(id)
               void refreshSessions().catch(() => {})
             }}
-          />
-        )}
-        {route.tab === "connectors" && (
-          <ConnectorsPanel
-            query={route.q}
-            onQueryChange={q => navigate({ ...route, q }, { replace: true })}
           />
         )}
         {route.tab === "settings" && account && (
