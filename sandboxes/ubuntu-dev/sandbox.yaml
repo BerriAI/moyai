@@ -12,7 +12,7 @@ entrypoint:
 
 resources:
   cpuLimit: "2"
-  memoryLimit: 4Gi
+  memoryLimit: 8Gi
   runtimeProfile: portable
 
 security:

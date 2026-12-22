@@ -41,11 +41,11 @@ describe("@moyai/shared schemas", () => {
     assert.equal(DEFAULT_BLUEPRINTS[1]?.runtimeProfile, "fast-sandbox")
   })
 
-  it("allocates the portable-default sandbox a 500m CPU request, 1 CPU limit and 4Gi memory", () => {
+  it("allocates the portable-default sandbox a 500m CPU request, 1 CPU limit and 8Gi memory", () => {
     const portable = DEFAULT_BLUEPRINTS.find((b) => b.id === "portable-default")
     assert.equal(portable?.cpuLimit, "1")
     assert.equal(portable?.cpuRequest, "500m")
-    assert.equal(portable?.memoryLimit, "4Gi")
+    assert.equal(portable?.memoryLimit, "8Gi")
     const kvm = DEFAULT_BLUEPRINTS.find((b) => b.id === "fast-sandbox-kvm")
     assert.equal(kvm?.cpuRequest, undefined)
   })

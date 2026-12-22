@@ -239,7 +239,7 @@ export const DEFAULT_BLUEPRINTS: Blueprint[] = [
     runtimeProfile: "portable",
     cpuLimit: "1",
     cpuRequest: "500m",
-    memoryLimit: "4Gi",
+    memoryLimit: "8Gi",
     warmPoolMin: 1,
     warmPoolMax: 3,
     idleTimeoutSeconds: 900,

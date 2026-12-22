@@ -1471,8 +1471,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("sends the default portable memory and CPU with an OpenSandbox create request", async t => {
     const payload = await sandboxCreatePayload(t)
-    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "4Gi" })
-    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "4Gi" })
+    assert.deepEqual(payload.resourceLimits, { cpu: "1", memory: "8Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "500m", memory: "8Gi" })
   })
 
   it("leaves resourceRequests absent for blueprints without a CPU request", async t => {
@@ -1483,7 +1483,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("keeps a legacy cpu-only override requesting its explicit limit by omitting resourceRequests", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 2 } })
-    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "4Gi" })
+    assert.deepEqual(payload.resourceLimits, { cpu: "2", memory: "8Gi" })
     assert.equal("resourceRequests" in payload, false)
   })
 
@@ -1495,8 +1495,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
   it("sends an explicit cpuRequest override alongside an overridden limit", async t => {
     const payload = await sandboxCreatePayload(t, { "portable-default": { cpu: 4, cpuRequest: "1" } })
-    assert.deepEqual(payload.resourceLimits, { cpu: "4", memory: "4Gi" })
-    assert.deepEqual(payload.resourceRequests, { cpu: "1", memory: "4Gi" })
+    assert.deepEqual(payload.resourceLimits, { cpu: "4", memory: "8Gi" })
+    assert.deepEqual(payload.resourceRequests, { cpu: "1", memory: "8Gi" })
   })
 
   it("defaults to Temporal and requires Postgres for session recovery", async () => {
@@ -1552,7 +1552,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const portable = server.orchestrator.getBlueprint("portable-default")
     assert.equal(portable.cpuLimit, "1")
     assert.equal(portable.cpuRequest, "250m")
-    assert.equal(portable.memoryLimit, "4Gi")
+    assert.equal(portable.memoryLimit, "8Gi")
   })
 
   it("validates non-negative integer idle timeouts by blueprint ID via admin runtime settings", async t => {
