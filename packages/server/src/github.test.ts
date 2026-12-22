@@ -1353,6 +1353,8 @@ describe("organization GitHub App access", () => {
       assert.match(request.workspaceInstructions ?? "", /Answer like a teammate/)
       assert.match(request.workspaceInstructions ?? "", /Start every reply with the TLDR: the verdict in 15 to 25 words/)
       assert.match(request.workspaceInstructions ?? "", /one-page Markdown file in the workspace and attach it/)
+      assert.match(request.workspaceInstructions ?? "", /Most replies are the TLDR alone, with no attachment/)
+      assert.match(request.workspaceInstructions ?? "", /Attach a file only when the user needs evidence that does not fit in a few short lines/)
       assert.match(request.workspaceInstructions ?? "", /Before your first tool call on a turn, write one short sentence/)
       assert.match(request.workspaceInstructions ?? "", /Put detailed verification in the PR description or attached artifacts/)
       assert.match(request.workspaceInstructions ?? "", /attach visual proof/)
