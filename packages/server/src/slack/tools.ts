@@ -32,7 +32,7 @@ function connectorAuthBlocks(name: string, url: string) {
     },
     {
       type: "context",
-      elements: [{ type: "mrkdwn", text: "Opens your gateway's sign-in in the browser. The link is for the session owner's Commit account." }],
+      elements: [{ type: "mrkdwn", text: "Opens your gateway's sign-in in the browser. The link is for the session owner's Moyai account." }],
     },
   ]
 }

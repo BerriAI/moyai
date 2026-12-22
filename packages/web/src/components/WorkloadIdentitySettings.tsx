@@ -80,7 +80,7 @@ export function WorkloadIdentitySettings() {
             Enable workload identity
           </label>
           <p className="management-muted">
-            Commit acts as an OIDC issuer: each active turn can mint identity tokens that AWS STS, Google Cloud,
+            Moyai acts as an OIDC issuer: each active turn can mint identity tokens that AWS STS, Google Cloud,
             Vault, or your own APIs verify against this deployment’s public JWKS and exchange for temporary credentials.
           </p>
           {settings.requirement && <ErrorNotice>{settings.requirement}</ErrorNotice>}
