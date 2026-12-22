@@ -1,5 +1,5 @@
 import React from "react"
-import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search } from "lucide-react"
+import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Target } from "lucide-react"
 import type { Bot, SandboxPlugin, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
@@ -7,7 +7,7 @@ import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
-import { BotOutcomes } from "./OutcomesPanel"
+import { BotOutcomeRows, NewOutcome, useOutcomes } from "./OutcomesPanel"
 import "./bots.css"
 
 const templates = [
@@ -154,6 +154,9 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
   const [restoring, setRestoring] = React.useState<string>()
   const [restoreError, setRestoreError] = React.useState("")
   const request = React.useRef(0)
+  const outcomes = useOutcomes(accountId)
+  const [outcomeFor, setOutcomeFor] = React.useState<string>()
+  const outcomesOf = (botId: string) => outcomes.outcomes?.filter(outcome => outcome.botId === botId) ?? []
   const restore = async (bot: Bot) => {
     setRestoring(bot.id); setRestoreError("")
     try {
@@ -176,20 +179,28 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
   const filtered = bots.filter(b => b.enabled !== archived && `${b.name} ${b.description}`.toLowerCase().includes(search.trim().toLowerCase()))
   const mine = filtered.filter(bot => bot.ownerId === accountId)
   const shared = filtered.filter(bot => bot.ownerId !== accountId)
-  const rows = (items: Bot[]) => <div>{items.map(bot => <article key={bot.id} className="management-row bot-row">
-    <BotAvatar bot={bot} />
-    <div className="management-row-copy">
-      <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
-      <p>{bot.description ? `${bot.description} · ` : ""}<span className="settings-tag">{bot.blueprintId}</span></p>
-    </div>
-    <div className="management-actions">
-      {bot.enabled ? <Button variant="ghost" size="sm" disabled={Boolean(chat.opening)} onClick={() => void chat.open(bot)}>
-        {chat.opening === bot.id ? <LoaderCircle className="spinning" /> : <MessageSquare />}Open
-      </Button> : <Button variant="outline" size="sm" disabled={Boolean(restoring)} onClick={() => void restore(bot)}>
-        {restoring === bot.id ? "Restoring…" : "Restore bot"}
-      </Button>}
-    </div>
-  </article>)}</div>
+  const rows = (items: Bot[]) => <div>{items.map(bot => <div key={bot.id}>
+    <article className="management-row bot-row">
+      <BotAvatar bot={bot} />
+      <div className="management-row-copy">
+        <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
+        <p>{bot.description ? `${bot.description} · ` : ""}<span className="settings-tag">{bot.blueprintId}</span></p>
+      </div>
+      <div className="management-actions">
+        {bot.enabled && bot.ownerId === accountId && <Button variant="ghost" size="sm" onClick={() => setOutcomeFor(bot.id)}>
+          <Target />Add outcome
+        </Button>}
+        {bot.enabled ? <Button variant="ghost" size="sm" disabled={Boolean(chat.opening)} onClick={() => void chat.open(bot)}>
+          {chat.opening === bot.id ? <LoaderCircle className="spinning" /> : <MessageSquare />}Open
+        </Button> : <Button variant="outline" size="sm" disabled={Boolean(restoring)} onClick={() => void restore(bot)}>
+          {restoring === bot.id ? "Restoring…" : "Restore bot"}
+        </Button>}
+      </div>
+    </article>
+    <BotOutcomeRows outcomes={outcomesOf(bot.id)} onSelect={onSelectOutcome} />
+  </div>)}</div>
+  // Outcomes whose bot was deleted or isn't listed here still need a home.
+  const orphans = outcomes.outcomes?.filter(outcome => !bots.some(bot => bot.id === outcome.botId)) ?? []
   return <div className="management-panel"><div className="panel-content">
     <PanelHeader title="All Bots" description="Bots you create are private by default."><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
     <div className="management-toolbar">
@@ -202,6 +213,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
     {openError && !chat.error && <ErrorNotice>Couldn’t open a bot chat: {openError} Pick a bot below to try again.</ErrorNotice>}
     {error && <ErrorNotice>{error}<Button variant="outline" onClick={() => void load()}>Retry</Button></ErrorNotice>}
     {restoreError && <ErrorNotice>{restoreError}</ErrorNotice>}
+    {outcomes.error && <ErrorNotice>Couldn’t load outcomes: {outcomes.error}<Button variant="outline" onClick={() => void outcomes.reload()}>Retry</Button></ErrorNotice>}
     {chat.error && <ErrorNotice>{chat.error}{chat.retry && <Button variant="ghost" onClick={() => void chat.open(chat.retry!)}>Retry opening chat</Button>}</ErrorNotice>}
     {loading ? <p className="management-muted" role="status">Loading bots…</p>
       : error ? null
@@ -213,8 +225,12 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
             <Button onClick={() => setCreating(true)}>New bot</Button>
           </EmptyState>}</section>
         {!archived && shared.length > 0 && <section className="bot-catalog-section" aria-label="Shared with me"><h2>Shared with me</h2>{rows(shared)}</section>}
-        {!archived && !search.trim() && <BotOutcomes accountId={accountId} onSelect={onSelectOutcome} />}
+        {!archived && !search.trim() && orphans.length > 0 && <section className="bot-catalog-section" aria-label="Other outcomes">
+          <h2>Other outcomes</h2><BotOutcomeRows showBot outcomes={orphans} onSelect={onSelectOutcome} />
+        </section>}
       </>}
+    <NewOutcome open={Boolean(outcomeFor)} botId={outcomeFor} onOpenChange={open => { if (!open) setOutcomeFor(undefined) }}
+      onCreated={id => { setOutcomeFor(undefined); onSelectOutcome(id) }} />
     {creating && <BotEditor open toolsEnabled={toolsEnabled} onClose={() => setCreating(false)}
       onSaved={saved => {
         setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])
