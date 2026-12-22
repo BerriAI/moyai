@@ -1,12 +1,14 @@
 import type { PullRequestAction, PullRequestCheck, PullRequestDetails, PullRequestFile, PullRequestMergeMethod, PullRequestMergeState, PullRequestRef, PullRequestReview } from "@moyai/shared"
 import { z } from "zod"
 import { GitHubAccessError, GitHubApiError, type GitHubAccess } from "./github.js"
+import { isReviewBotCheck, reviewBots } from "./review-bots.js"
 import { readApiJson, repoPath } from "./routes/github-tools.js"
 
 const PAGE = 100
 const MAX_FILES = 300
 const MAX_REVIEWS = 1_000
 const MAX_CHECKS = 1_000
+const MAX_COMMENTS = 1_000
 const GITHUB_ACTIONS_APP = 15368
 
 const PullSchema = z.object({
@@ -39,6 +41,7 @@ const RepositorySchema = z.object({
   // GitHub leaves these out without write access.
   allow_squash_merge: z.boolean(), allow_merge_commit: z.boolean(), allow_rebase_merge: z.boolean(),
 })
+const CommentSchema = z.object({ user: z.object({ login: z.string() }).nullable(), body: z.string().nullable(), html_url: z.string() })
 const BranchRulesSchema = z.object({
   type: z.string(), parameters: z.object({ allowed_merge_methods: z.string().array().optional() }).passthrough().nullish(),
 }).array()
@@ -179,15 +182,16 @@ export async function pullRequestDetails(github: PullRequestGitHub, userId: stri
   }
   // The rendered body carries signed links, so images in private repositories load.
   const pull = parse(PullSchema, await read(`pulls/${number}`, { headers: { accept: "application/vnd.github.full+json" } }))
-  const [{ items: files }, checks, reviews, mergeMethods, permissions] = await Promise.all([
+  const [{ items: files }, checkResults, reviews, comments, mergeMethods, permissions] = await Promise.all([
     pages(`pulls/${number}/files`, FileSchema.array(), MAX_FILES),
     // Some repositories run more than one page of checks. A failure on a later page must still count.
     Promise.all([
       every(`commits/${pull.head.sha}/check-runs`, CheckRunsSchema, MAX_CHECKS),
       every(`commits/${pull.head.sha}/status`, StatusesSchema, MAX_CHECKS),
       pages("actions/runs", WorkflowRunsSchema, MAX_CHECKS, `head_sha=${pull.head.sha}&`).then(result => result.items, () => null),
-    ]).then(([runs, statuses, workflows]) => latestChecks(runs, statuses, workflows), () => null),
-    every(`pulls/${number}/reviews`, ReviewSchema.array(), MAX_REVIEWS).then(latestReviews, () => null),
+    ]).then(([runs, statuses, workflows]) => ({ runs, statuses, workflows }), () => null),
+    every(`pulls/${number}/reviews`, ReviewSchema.array(), MAX_REVIEWS).catch(() => null),
+    every(`issues/${number}/comments`, CommentSchema.array(), MAX_COMMENTS).catch(() => null),
     // Neither is needed to read the pull request, so a failure only holds back merging.
     allowedMergeMethods(read, pull.base.ref).catch(() => null),
     github.linkedUserPermissions(userId, repository).catch(() => undefined),
@@ -214,7 +218,11 @@ export async function pullRequestDetails(github: PullRequestGitHub, userId: stri
       additions: file.additions, deletions: file.deletions, sha: file.sha,
       ...(file.patch !== undefined && { patch: file.patch }),
     })),
-    checks, reviews,
+    checks: checkResults && latestChecks(checkResults.runs.filter(run => !isReviewBotCheck(run.name)), checkResults.statuses, checkResults.workflows),
+    // All three are needed to know which bots looked, so a missing one leaves the answer unknown.
+    bots: checkResults && reviews && comments
+      && reviewBots({ headSha: pull.head.sha, checkRuns: checkResults.runs, comments, reviews }),
+    reviews: reviews && latestReviews(reviews),
     mergeState: mergeState(pull),
     mergeMethods,
     access: permissions === undefined ? "unavailable" : !permissions ? "not_connected" : permissions.push ? "write" : "read",

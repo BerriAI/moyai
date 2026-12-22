@@ -4,7 +4,7 @@ import { createRequire } from "node:module"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { GitHubHtml } from "../src/components/Markdown"
-import { checksFact, descriptionImages, filesByFolder, isViewed, mergeStatus, reviewablePullRequests, reviewFact, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
+import { checksFact, descriptionImages, filesByFolder, isViewed, mergeStatus, reviewablePullRequests, reviewFact, reviewStatus, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom")
 const file = (path: string, sha = "1") => ({ path, status: "modified" as const, additions: 1, deletions: 0, sha })
@@ -78,4 +78,32 @@ test("GitHub's verdict decides whether Merge is offered", () => {
     { access: "read" }, { access: "not_connected" }, { access: "unavailable" }] as const) {
     assert.equal(mergeStatus({ ...base, ...change }).canMerge, false, JSON.stringify(change))
   }
+})
+
+test("ready for review needs checks and every bot clean on the latest commit", () => {
+  const base = {
+    mergeState: "blocked", mergeMethods: ["squash"], access: "write", baseBranch: "main", reviews: [],
+    checks: [{ name: "verify", state: "passed" }], bots: [{ name: "Greptile", state: "passed" }, { name: "Bugbot", state: "passed" }],
+  } satisfies Parameters<typeof reviewStatus>[0]
+  const value = (change: Partial<Parameters<typeof reviewStatus>[0]>) => reviewStatus({ ...base, ...change }).value
+  assert.equal(value({}), "Ready for review")
+  assert.equal(reviewStatus(base).detail, "Checks, Greptile and Bugbot passed on the latest commit")
+  assert.equal(value({ bots: [{ name: "Greptile", state: "findings" }] }), "Needs work")
+  assert.equal(value({ checks: [{ name: "verify", state: "failed" }] }), "Needs work")
+  assert.equal(value({ bots: [{ name: "Greptile", state: "outdated" }] }), "In progress")
+  assert.equal(value({ checks: [{ name: "verify", state: "pending" }] }), "In progress")
+  assert.equal(value({ checks: [] }), "In progress")
+  assert.equal(value({ bots: [] }), "Checks passed")
+  assert.equal(value({ bots: null }), "Status unknown")
+  assert.equal(value({ reviews: [{ author: "a", state: "changes_requested" }] }), "Merge blocked")
+  assert.equal(value({ mergeState: "ready", reviews: [{ author: "a", state: "approved" }] }), "Ready to merge")
+  assert.equal(value({ mergeState: "ready", reviews: [{ author: "helper[bot]", state: "approved" }] }), "Ready for review")
+  assert.equal(reviewFact([{ author: "helper[bot]", state: "approved" }]).value, "None yet")
+  assert.deepEqual([reviewStatus({ ...base, reviews: [{ author: "helper[bot]", state: "changes_requested" }] })].map(({ value, detail }) => [value, detail]), [["Needs work", "helper[bot]"]])
+})
+
+test("a finding informs but does not take Merge away when GitHub allows it", () => {
+  const status = reviewStatus({ mergeState: "ready", mergeMethods: ["squash"], access: "write", baseBranch: "main", reviews: [],
+    checks: [], bots: [{ name: "Bugbot", state: "findings" }] })
+  assert.deepEqual(status, { value: "Needs work", detail: "Bugbot", tone: "danger", canMerge: true })
 })

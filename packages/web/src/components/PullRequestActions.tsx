@@ -4,7 +4,7 @@ import type { PullRequestDetails, PullRequestMergeMethod, PullRequestRef } from 
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage, Field, ManagementDialog, Select } from "./ManagementUI"
-import { accessNotes, mergeLabels, mergeStatus } from "./pullRequestState"
+import { accessNotes, mergeLabels, reviewStatus } from "./pullRequestState"
 
 type Action = "merge" | "close" | "reopen"
 const saving = { merge: "Merging…", close: "Closing…", reopen: "Reopening…" }
@@ -18,7 +18,7 @@ export function PullRequestActions({ sessionId, pullRequest, details, onChanged 
   if (details.state === "merged") return null
   const canWrite = details.access === "write"
   const note = accessNotes[details.access]
-  const status = mergeStatus(details)
+  const status = reviewStatus(details)
   const Icon = status.tone === "success" ? Check : status.tone === "danger" ? X : Clock
   return <footer className="pull-request-actions">
     {details.state === "open" ? <>

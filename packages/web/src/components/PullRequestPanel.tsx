@@ -9,7 +9,7 @@ import { PullRequestActions } from "./PullRequestActions"
 import { SearchSelect } from "./SearchSelect"
 import { DiffView, STATUS_LABELS } from "./WorkspacePanel"
 import { parseUnifiedDiff } from "./diff"
-import { checksFact, descriptionImages, filesByFolder, isViewed, pullRequestKey, pullRequestSize, reviewFact, viewMark, type Fact, type ViewedFiles } from "./pullRequestState"
+import { botsFact, botStates, checksFact, descriptionImages, filesByFolder, isViewed, pullRequestKey, pullRequestSize, reviewFact, viewMark, type Fact, type ViewedFiles } from "./pullRequestState"
 import "./workspace.css"
 import "./pull-request.css"
 
@@ -63,7 +63,7 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
   }, [sessionId, key, completedTurn, refresh])
 
   const pollMs = details?.state !== "open" ? 0 : details.mergeState === "checking" ? VERDICT_POLL_MS
-    : details.checks?.some(check => check.state === "pending") ? CHECK_POLL_MS : 0
+    : details.checks?.some(check => check.state === "pending") || details.bots?.some(bot => bot.state === "running" || bot.state === "outdated") ? CHECK_POLL_MS : 0
   React.useEffect(() => {
     // A poll would cancel a load still in flight, so a slow one could never finish.
     if (!pollMs || loading) return
@@ -156,6 +156,7 @@ function Overview({ details, onOpenFile }: { details: PullRequestDetails; onOpen
       </div>
       <FactCell label="Images" fact={{ value: images.length ? String(images.length) : "None", detail: images.length ? "In the description" : "Not in the description", tone: "muted" }} />
       <FactCell label="Checks" fact={checksFact(details.checks)} />
+      <FactCell label="Review bots" fact={botsFact(details.bots)} />
       <FactCell label="Review" fact={reviewFact(details.reviews)} />
     </dl>
     {failed.length > 0 && <section aria-label="Failed checks">
@@ -164,6 +165,18 @@ function Overview({ details, onOpenFile }: { details: PullRequestDetails; onOpen
         {check.url ? <a href={check.url} target="_blank" rel="noreferrer"><X size={14} className="diff-removed" aria-hidden /><span>{check.name}</span><ExternalLink size={14} aria-hidden /></a>
           : <span className="pull-request-check"><X size={14} className="diff-removed" aria-hidden />{check.name}</span>}
       </li>)}</ul>
+    </section>}
+    {details.bots?.some(bot => bot.state !== "passed") && <section aria-label="Review bots">
+      <h3>Review bots</h3>
+      <ul className="pull-request-files">{details.bots.map(bot => {
+        const content = <>
+          {bot.state === "passed" ? <Check size={14} className="diff-added" aria-hidden />
+            : bot.state === "findings" ? <X size={14} className="diff-removed" aria-hidden /> : <Clock size={14} aria-hidden />}
+          <span>{bot.name}</span><small>{botStates[bot.state]}{bot.score && ` · ${bot.score}`}</small>
+        </>
+        return <li key={bot.name}>{bot.url ? <a href={bot.url} target="_blank" rel="noreferrer">{content}<ExternalLink size={14} aria-hidden /></a>
+          : <span className="pull-request-check">{content}</span>}</li>
+      })}</ul>
     </section>}
     {images.length > 0 && <section aria-label="Images">
       <h3>Images</h3>

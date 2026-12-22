@@ -1,4 +1,4 @@
-import type { PullRequestCheck, PullRequestDetails, PullRequestFile, PullRequestMergeMethod, PullRequestRef, Session, SessionPullRequestSummary } from "@moyai/shared"
+import type { PullRequestBotReview, PullRequestCheck, PullRequestDetails, PullRequestFile, PullRequestMergeMethod, PullRequestRef, Session, SessionPullRequestSummary } from "@moyai/shared"
 
 /** GitHub keys are "owner/name". Other Git hosts start with a host and keep their plain links. */
 export function reviewablePullRequests(pullRequests: SessionPullRequestSummary[] = []): PullRequestRef[] {
@@ -36,9 +36,12 @@ export function checksFact(checks: PullRequestCheck[] | null): Fact {
   return { value: "Passed", detail: `${passed} of ${counted.length}`, tone: "success" }
 }
 
+/** GitHub reserves the suffix for apps. Their approval is not a person's, though their change request still blocks. */
+const isBot = (review: { author: string }) => review.author.endsWith("[bot]")
+
 export function reviewFact(reviews: PullRequestDetails["reviews"]): Fact {
   if (!reviews) return { value: "Unavailable", detail: "GitHub didn’t return them", tone: "muted" }
-  const names = (state: string) => reviews.filter(review => review.state === state).map(review => review.author).join(", ")
+  const names = (state: string) => reviews.filter(review => review.state === state && !(state === "approved" && isBot(review))).map(review => review.author).join(", ")
   const blocked = names("changes_requested")
   if (blocked) return { value: "Changes requested", detail: blocked, tone: "danger" }
   const approved = names("approved")
@@ -116,4 +119,44 @@ export function mergeStatus(details: Pick<PullRequestDetails, "mergeState" | "me
     return { value: "Can merge", detail: failed ? `${failed} failed, but isn’t required` : "Some optional checks haven’t finished", tone: "warning", canMerge }
   }
   return { value: "Ready to merge", detail: "GitHub’s merge rules are met", tone: "success", canMerge }
+}
+
+const names = (items: { name: string }[], max = 3) =>
+  items.slice(0, max).map(item => item.name).join(", ") + (items.length > max ? ` and ${items.length - max} more` : "")
+
+export function botsFact(bots: PullRequestDetails["bots"]): Fact {
+  if (!bots) return { value: "Unavailable", detail: "GitHub didn’t return them", tone: "muted" }
+  if (!bots.length) return { value: "None", detail: "No bot has reviewed this", tone: "muted" }
+  const findings = bots.filter(bot => bot.state === "findings")
+  if (findings.length) return { value: "Found issues", detail: names(findings), tone: "danger" }
+  const waiting = bots.filter(bot => bot.state !== "passed")
+  if (waiting.length) return { value: "Waiting", detail: names(waiting), tone: "warning" }
+  return { value: "Passed", detail: names(bots), tone: "success" }
+}
+
+export const botStates: Record<PullRequestBotReview["state"], string> = {
+  passed: "Passed", findings: "Found issues", running: "Reviewing", outdated: "Hasn’t reviewed the latest commit",
+}
+
+/**
+ * The footer's status: is this ready for a person to review? It never changes whether Merge is offered.
+ * GitHub's rules decide that, so a check or bot that isn't required can't block it.
+ */
+export function reviewStatus(details: Parameters<typeof mergeStatus>[0] & Pick<PullRequestDetails, "bots">): ReturnType<typeof mergeStatus> {
+  const merge = mergeStatus(details)
+  const { checks, bots, reviews } = details
+  const status = (value: string, detail: string, tone: Fact["tone"]) => ({ value, detail, tone, canMerge: merge.canMerge })
+  // These need the author whatever the checks say.
+  if (["draft", "conflicts", "behind"].includes(details.mergeState) || reviews?.some(review => review.state === "changes_requested" && !isBot(review))) return merge
+  if (!checks || !bots || !reviews) return status("Status unknown", "GitHub didn’t return the checks or reviews. Refresh to try again", "muted")
+  const failed = [...checks.filter(check => check.state === "failed"), ...bots.filter(bot => bot.state === "findings"),
+    ...reviews.filter(review => review.state === "changes_requested").map(review => ({ name: review.author }))]
+  if (failed.length) return status("Needs work", names(failed), "danger")
+  const waiting = [...checks.filter(check => check.state === "pending"), ...bots.filter(bot => bot.state !== "passed")]
+  if (waiting.length) return status("In progress", `Waiting on ${names(waiting)}`, "warning")
+  if (reviews.some(review => review.state === "approved" && !isBot(review))) return merge
+  if (!checks.some(check => check.state === "passed")) return status("In progress", "No checks have reported on the latest commit", "warning")
+  if (!bots.length) return status("Checks passed", "No review bot has looked at this yet", "muted")
+  const passed = new Intl.ListFormat("en-GB").format(["Checks", ...bots.map(bot => bot.name)])
+  return status("Ready for review", `${passed} passed on the latest commit`, "success")
 }

@@ -45,6 +45,15 @@ export interface PullRequestCheck {
   url?: string
 }
 
+/** A review bot's result for the latest commit. "outdated" means it only reviewed an earlier one. */
+export interface PullRequestBotReview {
+  name: string
+  state: "passed" | "findings" | "running" | "outdated"
+  /** The bot's own score, when it gives one. */
+  score?: string
+  url?: string
+}
+
 export interface PullRequestReview {
   author: string
   state: "approved" | "changes_requested"
@@ -69,6 +78,8 @@ export interface PullRequestDetails {
   files: PullRequestFile[]
   /** Null when GitHub would not return them, so the page can say so instead of implying a pass. */
   checks: PullRequestCheck[] | null
+  /** Bots that have looked at this pull request. Their check runs are left out of `checks`. */
+  bots: PullRequestBotReview[] | null
   reviews: PullRequestReview[] | null
   mergeState: PullRequestMergeState
   /** Null when the repository's merge settings could not be read. */
