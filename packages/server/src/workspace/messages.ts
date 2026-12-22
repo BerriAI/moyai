@@ -1174,6 +1174,13 @@ export class WorkspaceMessages {
     }
   }
 
+  /** Reports a turn that did not come from this channel, until it ends or an hour passes. */
+  async followTurn(sessionId: string, runId: string, cursor: number, signal: AbortSignal, notifyTurn: NonNullable<WorkspaceContext["notifyTurn"]>) {
+    await notifyTurn(runId, "started").catch(() => {})
+    const notice = await this.watchRun({ signal, notifyTurn }, sessionId, runId, cursor)
+    if (notice && !signal.aborted) await notifyTurn(runId, notice)
+  }
+
   private async watchRun(
     context: Pick<WorkspaceContext, "signal" | "notifyTurn" | "progress">,
     sessionId: string,
