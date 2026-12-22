@@ -12,6 +12,10 @@ export interface CardState {
   action: CardAction
 }
 
+const unavailableNote = (connector: Pick<CatalogConnector, "url">) => connector.url
+  ? "This connector can't be added automatically with the details the gateway shared. Add it by hand."
+  : "The gateway didn't share an endpoint for this connector."
+
 /**
  * What a card offers this person. `actions` is the gateway management
  * permission list for the signed-in account (undefined when management isn't
@@ -30,12 +34,12 @@ export function connectorCardState(
   if (actions?.includes("create")) {
     return catalogInstallServer(connector)
       ? { installed: false, action: { kind: "add" } }
-      : { installed: false, action: { kind: "none", note: "The gateway didn't share an endpoint for this connector." } }
+      : { installed: false, action: { kind: "none", note: unavailableNote(connector) } }
   }
   if (actions?.includes("request")) {
     return catalogInstallServer(connector)
       ? { installed: false, action: { kind: "request" } }
-      : { installed: false, action: { kind: "none", note: "The gateway didn't share an endpoint for this connector." } }
+      : { installed: false, action: { kind: "none", note: unavailableNote(connector) } }
   }
   return { installed: false, action: { kind: "none", note: "Ask an admin to add this connector." } }
 }

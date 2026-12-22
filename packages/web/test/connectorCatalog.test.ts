@@ -27,6 +27,10 @@ test("no Add or Request when the install would be rejected or lose its auth", ()
     assert.equal(state({ url, authType: "mtls" }, actions).action.kind, "none")
   }
   assert.equal(state({ url, authType: "oauth" }, admin).action.kind, "add")
+  const blocked = state({ url, authType: "mtls" }, admin).action
+  assert.match(blocked.kind === "none" ? blocked.note ?? "" : "", /can't be added automatically/)
+  const missing = state({}, admin).action
+  assert.match(missing.kind === "none" ? missing.note ?? "" : "", /didn't share an endpoint/)
 })
 
 test("installed connectors show per-user Connect or Connected, never Add", () => {
