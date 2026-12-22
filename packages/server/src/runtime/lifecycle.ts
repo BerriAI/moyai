@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
+import type { ChatSurfaceId } from "../agentchat/types.js"
 import { context, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
@@ -102,7 +103,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
-  initiator?: { source: "web" | "slack"; userId: string | null }
+  initiator?: { source: "web" | ChatSurfaceId; userId: string | null }
   uploads?: string[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
