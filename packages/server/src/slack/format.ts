@@ -25,17 +25,32 @@ export function formatSlackBody(text: string) {
   return toMrkdwn(text) || text
 }
 
-// Slack's own <target|label> syntax would split a table row at its pipe, so write it as Markdown.
-// Matching code first leaves it as typed.
-const labeledTarget = /(`+)[\s\S]*?\1|<((?:https?:\/\/|mailto:)[^<>|\s]+?)\\?\|([^<>|\n]+)>|<([@#]\w+|!(?:here|channel|everyone|subteam\^\w+))\\?\|[^<>|\n]*>/g
-
-function unpipeSlackLinks(text: string) {
-  return text.replace(labeledTarget, (match, code?: string, url?: string, label?: string, mention?: string) => {
+// Slack's own <target|label> syntax splits a table row at its pipe, so write it without one. Inline code stays as typed.
+function unpipeRow(row: string) {
+  return row.replace(/(`[^`]*`)|<([^<>|]+?)\\?\|([^<>|]+)>/g, (match, code?: string, target = "", label = "") => {
     if (code) return match
-    if (mention) return `<${mention}>`
-    const target = url!.replace(/[()]/g, char => char === "(" ? "%28" : "%29")
-    return `[${label!.replace(/\\?([[\]])/g, "\\$1")}](${target})`
+    if (/^(?:https?:\/\/|mailto:)\S+$/.test(target)) {
+      const url = target.replaceAll("(", "%28").replaceAll(")", "%29")
+      return `[${label.replace(/\\?([[\]])/g, "\\$1")}](${url})`
+    }
+    // Slack fills in names for mentions. A date falls back to its label.
+    if (target.startsWith("!date^")) return label
+    return /^[@#!]/.test(target) ? `<${target}>` : match
   })
+}
+
+// Only table rows change. A split header row leaves its table parsed as a paragraph, so repair those too.
+function unpipeTables(text: string) {
+  for (const { type, position } of parser.parse(text).children.reverse()) {
+    if (type !== "table" && type !== "paragraph") continue
+    const [start, end] = [position!.start.offset!, position!.end.offset!]
+    const lines = text.slice(start, end).split("\n")
+    const delimiter = lines.findIndex(line => /^[\s:|-]+$/.test(line) && line.includes("|") && line.includes("-"))
+    if (delimiter < 1) continue
+    const rows = lines.map((line, index) => index < delimiter - 1 ? line : unpipeRow(line))
+    text = text.slice(0, start) + rows.join("\n") + text.slice(end)
+  }
+  return text
 }
 
 export function withSessionLink(body: string, link?: string) {
@@ -56,7 +71,7 @@ export function formatSlackReply(text: string, link?: string) {
  * Returns undefined when the reply has no table or cannot fit in blocks.
  */
 export function slackTableBlocks(text: string, link?: string, sanitize = (value: string) => value): KnownBlock[] | undefined {
-  text = unpipeSlackLinks(text)
+  text = unpipeTables(text)
   const { children } = parser.parse(text)
   if (!children.some(node => node.type === "table")) return
   const source = (node: typeof children[number]) => text.slice(node.position!.start.offset, node.position!.end.offset)
