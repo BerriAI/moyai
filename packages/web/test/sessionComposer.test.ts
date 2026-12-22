@@ -919,6 +919,34 @@ test("All Bots separates the owner's bots from bots shared with them", async t =
   assert.doesNotMatch(container.textContent, /org-visible|Show all/)
 })
 
+test("the Product Engineer template defaults to the portable sandbox", async t => {
+  const { bot } = botChat()
+  const created: string[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots" && init?.method === "POST") {
+      created.push(JSON.parse(String(init.body)).blueprintId)
+      return Response.json({ bot })
+    }
+    if (path === "/api/bots") return Response.json({ bots: [] })
+    if (path === "/api/blueprints") return Response.json({ blueprints: [
+      { id: "ubuntu-dev", name: "Ubuntu Dev", security: { allowSudo: true } },
+      { id: "portable-default", name: "Portable Kubernetes (Default)" },
+    ] })
+    return Response.json({})
+  })
+  const { window, container, renderCatalog } = await sessionView(t)
+  await renderCatalog()
+  await clickButton(container, "New bot")
+  await clickButton(document.querySelector('[aria-label="Product Engineer"]')!, "Use template")
+  const form = document.querySelector<HTMLFormElement>("#bot-editor")!
+  const sandbox = form.querySelector<HTMLSelectElement>("select")!
+  assert.equal(sandbox.value, "portable-default")
+  assert.equal(sandbox.selectedOptions[0]?.textContent, "Portable Kubernetes (Default)")
+  assert.equal(sandbox.querySelector('option[value="ubuntu-dev"]')?.textContent, "Ubuntu Dev (sudo)")
+  await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  assert.deepEqual(created, ["portable-default"])
+})
+
 test("a failed MCP lookup preserves selected tools until the owner clears Manual", async t => {
   let connected = true
   t.mock.method(globalThis, "fetch", async (path: string) => {
