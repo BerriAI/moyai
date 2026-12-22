@@ -26,7 +26,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   })
   const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
     Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
-    Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
+    Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver, FormData: window.FormData,
     requestAnimationFrame: (callback: FrameRequestCallback) => window.setTimeout(() => callback(performance.now()), 0),
     cancelAnimationFrame: window.clearTimeout.bind(window),
     getComputedStyle: window.getComputedStyle.bind(window),
@@ -86,6 +86,10 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { GitProviderAccess, gitProviders } = await server.ssrLoadModule("/components/GitProviderAccess.tsx") as typeof import("../src/components/GitProviderAccess")
     await act(() => root.render(React.createElement(GitProviderAccess, { provider: gitProviders[0], workspace })))
   }
+  const renderTeams = async (key = "teams") => {
+    const { default: MicrosoftTeams } = await server.ssrLoadModule("/components/MicrosoftTeams.tsx") as typeof import("../src/components/MicrosoftTeams")
+    await act(() => root.render(React.createElement(MicrosoftTeams, { key })))
+  }
   const renderSandboxes = () => act(() => root.render(React.createElement(SandboxesSettings)))
   const renderBoard = async (props: Partial<React.ComponentProps<typeof KanbanBoard>>) => {
     const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
@@ -97,7 +101,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderGitLab, renderSandboxes, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderBoard, submit, startBacklog, createSessionTimeline }
 }
 
 test("a board task waits for the personal profile and submits its harness and model", async t => {
@@ -648,6 +652,126 @@ function clickButton(container: ParentNode, text: string) {
   assert.ok(button, `Expected a button labeled "${text}"`)
   return act(async () => button.click())
 }
+
+test("Teams settings guide manual connection, then offer install, edit and disconnect", async t => {
+  const endpoint = "https://moyai.example.test/hooks/teams/messages"
+  const base = { endpoint, deployment: false, oneClick: false }
+  let status: { revision: string | null; clientId?: string; tenantId?: string } = { revision: null }
+  const clientId = "264fd1c5-f80a-487b-9328-6b48db2d5550"
+  const tenantId = "23c50c94-ab2a-4f50-afc4-f5ad09262444"
+  const clientSecret = randomBytes(24).toString("hex")
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/integrations/teams") return Response.json({ available: !!status.revision, linked: false })
+    assert.equal(path, "/api/admin/integrations/teams")
+    if (init?.method === "PUT") {
+      assert.deepEqual(JSON.parse(String(init.body)), { revision: null, clientId, tenantId, clientSecret })
+      status = { revision: "saved", clientId, tenantId }
+    } else if (init?.method === "DELETE") {
+      assert.deepEqual(JSON.parse(String(init.body)), { revision: "saved" })
+      status = { revision: null }
+    }
+    return Response.json({ ...base, ...status })
+  })
+  const { window, container, renderTeams } = await sessionView(t)
+  await renderTeams()
+  assert.match(container.textContent, /Not connected/)
+  await clickButton(container, "Connect Microsoft Teams")
+  const dialog = () => document.querySelector('[role="dialog"]')!
+  assert.equal(dialog().querySelectorAll("ol li").length, 3)
+  assert.match(dialog().textContent, /Create an Azure Bot/)
+  assert.equal(dialog().querySelector<HTMLInputElement>('[aria-label="Messaging endpoint"]')?.value, endpoint)
+  for (const [name, value] of Object.entries({ clientId, tenantId, clientSecret })) {
+    dialog().querySelector<HTMLInputElement>(`[name="${name}"]`)!.value = value
+  }
+  const submitCredentials = () => act(async () => {
+    dialog().querySelector("form")!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }))
+  })
+  assert.ok([...dialog().querySelectorAll("button")].some(button => button.textContent === "Verify & connect"))
+  await submitCredentials()
+  assert.match(container.textContent, /Connected/)
+  assert.match(container.textContent, new RegExp(clientId))
+  await clickButton(container, "Install in Teams")
+  assert.equal(dialog().querySelector("a[download]")?.getAttribute("href"), "/api/admin/integrations/teams/package")
+  await act(async () => dialog().querySelector<HTMLButtonElement>('[aria-label="Close dialog"]')!.click())
+  await clickButton(container, "Edit credentials")
+  assert.equal(dialog().querySelector<HTMLInputElement>('[name="clientId"]')?.value, clientId)
+  assert.equal(dialog().querySelector<HTMLInputElement>('[name="clientSecret"]')?.value, "")
+  await clickButton(dialog(), "Cancel")
+  await clickButton(container, "Disconnect")
+  assert.match(dialog().textContent, /If your deployment provides a Teams bot, Moyai will use it instead/)
+  await submitCredentials()
+  assert.match(container.textContent, /Not connected/)
+})
+
+test("Teams settings offer Microsoft sign-in and an existing bot when available, and explain the HTTPS prerequisite", async t => {
+  let oneClick = true
+  let deployment = false
+  const statusPath = "/api/admin/integrations/teams"
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === statusPath) return Response.json({
+      revision: null, deployment, oneClick, endpoint: `${oneClick ? "HTTPS" : "http"}://moyai.example.test/hooks/teams/messages`,
+    })
+    if (path === "/api/integrations/teams") return Response.json({ available: true, linked: false })
+    if (path === `${statusPath}/setup/setup` && init?.method === "DELETE") return new Response(null, { status: 204 })
+    assert.equal(path, `${statusPath}/setup`)
+    assert.equal(init?.method, "POST")
+    return Response.json({ id: "setup", state: "sign_in", userCode: "CODE", verificationUri: "https://microsoft.com/devicelogin" })
+  })
+  const { container, renderTeams } = await sessionView(t)
+  await renderTeams()
+  await clickButton(container, "Use an existing Azure Bot")
+  const manual = document.querySelector('[role="dialog"]')!
+  assert.equal(manual.querySelectorAll("ol li").length, 3)
+  assert.ok(manual.querySelector('input[name="clientSecret"]'))
+  await clickButton(manual, "Cancel")
+  await clickButton(container, "Connect Microsoft Teams")
+  const dialog = document.querySelector('[role="dialog"]')!
+  assert.match(dialog.textContent, /Copy code & open Microsoft sign-in/)
+  assert.equal(dialog.querySelector('input[name="clientSecret"]'), null)
+  await act(async () => dialog.querySelector<HTMLButtonElement>('[aria-label="Close dialog"]')!.click())
+  oneClick = false
+  await renderTeams("http")
+  assert.match(container.textContent, /Make Moyai reachable over HTTPS/)
+  assert.doesNotMatch(container.textContent, /Connect Microsoft Teams/)
+  assert.doesNotMatch(container.textContent, /Use an existing Azure Bot/)
+  assert.match(container.textContent, /Check again/)
+  deployment = true
+  await renderTeams("deployment")
+  assert.match(container.textContent, /Connection needs attention/)
+  assert.match(container.textContent, /Make Moyai reachable over HTTPS/)
+  assert.match(container.textContent, /so your Teams bot can receive messages/)
+  assert.match(container.textContent, /Check again/)
+})
+
+test("Teams settings retain a status refresh failure after closing dialogs and recover on retry", async t => {
+  let failing = false
+  let endpoint = "not a URL"
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/integrations/teams") return Response.json({ available: false, linked: false })
+    assert.equal(path, "/api/admin/integrations/teams")
+    if (failing) return Response.json({ error: "Teams status unavailable" }, { status: 503 })
+    return Response.json({ revision: "saved", deployment: false, oneClick: false, endpoint })
+  })
+  const { container, renderTeams } = await sessionView(t)
+  await renderTeams()
+  assert.match(container.textContent, /Connection needs attention/)
+  failing = true
+  await clickButton(container, "Check again")
+  assert.match(container.textContent, /Teams status unavailable/)
+  await clickButton(container, "Install in Teams")
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] [aria-label="Close dialog"]')!.click())
+  assert.match(container.textContent, /Teams status unavailable/)
+  await clickButton(container, "Retry")
+  assert.match(container.textContent, /Teams status unavailable/)
+  await clickButton(container, "Edit credentials")
+  await clickButton(document.querySelector('[role="dialog"]')!, "Cancel")
+  assert.match(container.textContent, /Teams status unavailable/)
+  failing = false
+  endpoint = "HTTPS://moyai.example.test/hooks/teams/messages"
+  await clickButton(container, "Retry")
+  assert.doesNotMatch(container.textContent, /Teams status unavailable|Connection needs attention/)
+  assert.match(container.textContent, /Connected/)
+})
 
 test("reopening bot settings shows instructions saved during chat", async t => {
   const { bot, chat } = botChat()
