@@ -2,7 +2,7 @@ import React from "react"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Target } from "lucide-react"
 import type { Blueprint, Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { api, ApiError } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
@@ -18,10 +18,25 @@ const templates = [
   [botTemplates.account, "Prepare for a customer call."],
 ] as const
 
-export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
-  open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
+// The Settings header already shows the bot's own avatar and name; another version shows its own.
+export function BotDetails({ settings, showInstructions, identity }: {
+  settings: Pick<Bot, "name" | "description" | "avatarIcon" | "avatarColor" | "systemPrompt">; showInstructions: boolean; identity?: boolean
+}) {
+  return <dl className="bot-details">
+    {identity && <><dt>Avatar</dt><dd><BotAvatar bot={settings} /></dd><dt>Name</dt><dd>{settings.name}</dd></>}
+    <dt>Description</dt><dd>{settings.description || "No description"}</dd>
+    {showInstructions && <><dt>Instructions</dt><dd className="bot-instructions-preview">{settings.systemPrompt || "No instructions"}</dd></>}
+  </dl>
+}
+
+export function BotEditor({ open, onClose, bot, owner = true, onSaved, toolsEnabled }: {
+  open: boolean; onClose: () => void; bot?: Bot; owner?: boolean; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
 }) {
   const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
+  // The version this draft replaces: the one it was opened on, or after
+  // someone else saved first, the latest one, shown beside the draft.
+  const [opened] = React.useState(bot)
+  const [latest, setLatest] = React.useState<Bot>()
   const name = React.useRef<HTMLInputElement>(null)
   const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "portable-default")
   const [blueprints, setBlueprints] = React.useState<Blueprint[]>([])
@@ -35,10 +50,16 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
     if (!draft?.name.trim() || busy) return
     setBusy(true); setError("")
     try {
-      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, blueprintId }
-      const res = bot ? await api.updateBot(bot, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess })
+      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, ...(owner && { blueprintId }) }
+      const base = latest ?? opened
+      const res = base ? await api.updateBot(base, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess })
       onSaved(res.bot); onClose()
-    } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
+    } catch (e) {
+      setError(errorMessage(e))
+      if (bot && e instanceof ApiError && e.status === 409) {
+        await api.listBots().then(({ bots }) => setLatest(bots.find(item => item.id === bot.id))).catch(() => {})
+      }
+    } finally { setBusy(false) }
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
     title={bot ? "Edit bot" : draft ? "New bot" : "Choose a template"} wide={!draft}
@@ -58,6 +79,10 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
       </article>)}
     </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
+      {latest && <details className="management-details" open>
+        <summary>Latest saved version</summary>
+        <BotDetails identity settings={latest} showInstructions />
+      </details>}
       <div className="bot-identity">
         <BotAvatar bot={draft} />
         <Field label="Name"><input ref={name} autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
@@ -68,7 +93,7 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
       <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
         <summary>Instructions and settings</summary>
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
-        <Field label="Sandbox" hint="Execution environment, privilege level, and cleanup policy for this bot.">
+        {owner && <Field label="Sandbox" hint="Execution environment, privilege level, and cleanup policy for this bot.">
           <select value={blueprintId} onChange={e => setBlueprintId(e.target.value)}>
             {blueprints.map(blueprint => <option key={blueprint.id} value={blueprint.id}>
               {blueprint.name}{blueprint.security && ` (${blueprint.security.runAsRoot ? "root" : blueprint.security.allowSudo ? "sudo" : "non-root"})`}
@@ -77,7 +102,7 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
               <option value={blueprintId}>{blueprintId}</option>
             )}
           </select>
-        </Field>
+        </Field>}
         <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
       </details>
     </form>}
@@ -187,7 +212,8 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
       <BotAvatar bot={bot} />
       <div className="management-row-copy">
         <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
-        <p>{bot.description ? `${bot.description} · ` : ""}<span className="settings-tag">{bot.blueprintId}</span></p>
+        <p>{bot.description ? `${bot.description} · ` : ""}<span className="settings-tag">{bot.blueprintId}</span>
+          {bot.visibility === "public" && <> · Public, everyone can edit</>}</p>
       </div>
       <div className="management-actions">
         {bot.enabled && bot.ownerId === accountId && <Button variant="ghost" size="sm" onClick={() => setOutcomeFor(bot.id)}>
