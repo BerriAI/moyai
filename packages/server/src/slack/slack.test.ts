@@ -5569,6 +5569,8 @@ test("a channel member opens a teammate's session but cannot change it", async t
   assert.equal(page.senderId, "U2")
   assert.equal(page.viewerId, "U3")
   assert.equal(page.channelName, "release")
+  assert.equal((await workspace.sessionThread(teammate, id, "next")).channelName, undefined)
+  assert.equal((await workspace.sessionThread(teammate, id, undefined, "1700.150")).channelName, undefined)
   assert.equal(page.webMessages, true)
   assert.equal(page.webAnswers, true)
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })

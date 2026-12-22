@@ -175,6 +175,20 @@ test("mentions resolve through the page's display names in bound and shared mess
   assert.deepEqual(slackTimeline(events, thread).map(e => e.payload.text), ["ping @Riley", "ask @Riley or @U7"])
 })
 
+test("the first page supplies the channel label across pagination and incremental updates", async () => {
+  let name = "release"
+  let latest: SlackThreadPage | undefined
+  const refresh = slackHistory(async (cursor, oldest) => cursor || oldest ? page : { ...page, channelName: name, nextCursor: "next" },
+    result => { latest = result }, new AbortController().signal)
+  await refresh()
+  assert.equal(latest?.channelName, "release")
+  await refresh("14")
+  assert.equal(latest?.channelName, "release")
+  name = "deploys"
+  await refresh()
+  assert.equal(latest?.channelName, "deploys")
+})
+
 test("thread pages accumulate mention display names across reads", async () => {
   let latest: SlackThreadPage | undefined
   const refresh = slackHistory(async (cursor): Promise<SlackThreadPage> => {

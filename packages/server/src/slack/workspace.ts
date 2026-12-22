@@ -847,7 +847,8 @@ export class SlackWorkspace extends AgentChatSurface {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
     // Direct links may be opened before the viewer has joined the sidebar.
-    const channelName = access && this.channelName(access.thread.installation, access.thread.channel, access.sender.senderId)
+    const channelName = access && !cursor && !oldest
+      ? this.channelName(access.thread.installation, access.thread.channel, access.sender.senderId) : undefined
     const page = await this.readThread(session, cursor, oldest, access?.sender.senderId).catch(error => {
       if (error instanceof WorkspaceError) throw error
       // Rate limits and transport failures can recover. Explicit access denials
