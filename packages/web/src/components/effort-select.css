@@ -133,7 +133,9 @@
 }
 
 .effort-stop:focus-visible {
-  outline: none;
+  /* The transparent outline stays invisible here but is repainted in a system
+     color under forced-colors mode, where the box shadow is dropped. */
+  outline: 2px solid transparent;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent) 70%, transparent);
 }
 
