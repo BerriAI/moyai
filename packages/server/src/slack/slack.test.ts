@@ -4626,6 +4626,22 @@ test("DM commands change the DM's session instead of prompting the agent", async
   assert.equal(starts.length, 3)
 })
 
+test("a DM thread switching harness leaves the main chat's session claimed", async t => {
+  const { send, store, starts, workspace, installation } = await sharedThread(t)
+  const { messages } = workspace
+  await send(slackEvent("start", "im", "U2", { ts: "1900.100" }))
+  const original = (await store.getSession(starts[1].sessionId))!
+  const link = async () => (await store.createSession({ ...original, id: `sess-${randomUUID()}`, linkedFromSessionId: original.id })).id
+  const [main, side] = [await link(), await link()]
+  const bind = (conversation: string, from: string | null, to: string) =>
+    messages.rebindConversation(installation, "U2", user.id, conversation, from, to)
+  assert.ok(await bind("D1", original.id, main))
+  await messages.aliasConversation(installation, "U2", { userId: user.id, teamId: user.teamId }, "D1", "D1:1900.200", main)
+  assert.ok(await bind("D1:1900.200", main, side))
+  assert.equal((await messages.conversationSession(installation, "U2", user.id, "D1"))?.id, main)
+  assert.equal(await bind("C1:1900.300", null, main), false)
+})
+
 test("a command in a DM thread changes that thread's session only", async t => {
   const { send, store, starts } = await sharedThread(t, opusCatalog)
   await send(slackEvent("main chat", "im", "U2", { ts: "1900.100" }))

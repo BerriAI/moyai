@@ -20,7 +20,7 @@ import type { GoalSummary } from "../runtime/goals.js"
 export type SlackWorkspaceSessions = WorkspaceSessions
   & Partial<Pick<SessionOrchestrator, "switchHarness" | "listHarnesses" | "listEnabledHarnesses" | "goals" | "decideApproval">>
 export type SlackModelCatalog = (
-  userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean },
+  userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean; fallback?: boolean },
 ) => ReturnType<LiteLLMGateway["listModels"]>
 export type SlackEffortCatalog = (
   modelId: string, userId: string, revision?: string,
@@ -391,7 +391,7 @@ export class SlackSessionCommands {
     sender: SenderProfile, wanted: string, currentModel = "",
   ): Promise<{ modelId: string; known: boolean } | { problem: string }> {
     if (wanted.length > modelIdMax) return { problem: "That model id is too long." }
-    const models = await this.listModels?.(sender.account.userId, sender.account.revision).catch(() => undefined)
+    const models = await this.listModels?.(sender.account.userId, sender.account.revision, { fallback: false }).catch(() => undefined)
     if (!models?.length) return { modelId: wanted, known: false }
     const matches = matchingModels([...new Set(models.map(model => model.id))], wanted, currentModel)
     if (matches.length === 1) return { modelId: matches[0], known: true }
