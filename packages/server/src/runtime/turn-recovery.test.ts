@@ -407,16 +407,22 @@ it("still fences a recovered turn whose runner reservation genuinely changed", {
   ])
 })
 
-for (const competing of [false, true]) {
-  it(`recovers a rejected admission scope ${competing ? "without retiring a competing run's binding" : "by retiring the binding for the next turn"}`, { skip: !databaseUrl }, async t => {
+for (const [scenario, competing, staleReplay] of [
+  ["by retiring the binding for the next turn", false, false],
+  ["without retiring a competing run's binding", true, false],
+  ["on the events route without resubmitting the turn", false, true],
+] as const) {
+  it(`recovers a rejected admission scope ${scenario}`, { skip: !databaseUrl }, async t => {
     const checkpoint = "checkpoints/last-success.tar.gz"
     const downloads: string[] = []
     const released: unknown[] = []
     const competingRunId = `run-${randomUUID()}`
+    const scopeMismatch = { code: "STALE_WRITER", reason: "admission_scope_mismatch" }
     const { store, sessions, session, run, turn, requests, endpoint } = await fixture(t, (req, respond) => {
       if (req.url === "/replacement/turns") return respond(200, { type: "complete", text: "Restored." })
       if (req.url?.endsWith("/interrupt")) return respond(200, { ok: true })
       if (req.method === "GET") {
+        if (staleReplay) return respond(409, scopeMismatch)
         const finish = () => respond(404, {})
         if (competing) {
           void store.withSession(session.id, tx => tx.createRun({
@@ -425,7 +431,7 @@ for (const competing of [false, true]) {
         } else finish()
         return
       }
-      respond(409, { code: "STALE_WRITER", reason: "admission_scope_mismatch" })
+      respond(409, scopeMismatch)
     }, {
       sandbox: {
         allocate: async () => ({ sandboxId: "sandbox-2", endpoint: `${endpoint}/replacement`, fromWarmPool: false, profile: session.runtimeProfile }),
@@ -442,9 +448,9 @@ for (const competing of [false, true]) {
     const failed = await store.getRun(run.id)
     assert.equal(failed?.status, "failed")
     assert.match(failed?.error ?? "", /runner result unavailable/i)
-    assert.deepEqual(requests.slice(0, 3).map(request => request.split("?")[0]), [
-      "POST /turns", `GET /turns/${run.id}/events`, "POST /turns",
-    ])
+    const rejectedRequests = ["POST /turns", `GET /turns/${run.id}/events`]
+    if (!staleReplay) rejectedRequests.push("POST /turns")
+    assert.deepEqual(requests.map(request => request.split("?")[0]), rejectedRequests)
     const current = await store.getSession(session.id)
     if (competing) {
       assert.equal((await store.getRun(competingRunId))?.status, "running")
@@ -464,7 +470,7 @@ for (const competing of [false, true]) {
     assert.equal(completed?.status, "completed")
     assert.equal(completed?.sandboxId, "sandbox-2")
     assert.deepEqual(downloads, [checkpoint])
-    assert.deepEqual(requests.slice(3), ["POST /replacement/turns"])
+    assert.deepEqual(requests.slice(rejectedRequests.length), ["POST /replacement/turns"])
   })
 }
 
