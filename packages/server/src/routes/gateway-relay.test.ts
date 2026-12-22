@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { once } from "node:events"
 import { createServer as createHttpServer } from "node:http"
 import { Readable } from "node:stream"
-import { after, before, describe, it } from "node:test"
+import { after, before, describe, it, type TestContext } from "node:test"
 import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
@@ -18,7 +18,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewayLogin } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import type { Store } from "../db/store.js"
-import { registerGatewayRelay } from "./gateway-relay.js"
+import { clampMcpProtocolVersion, registerGatewayRelay } from "./gateway-relay.js"
 import { observeAnthropicSse } from "./sse-timing.js"
 import { USAGE_KEYS } from "../telemetry/usage.js"
 
@@ -407,11 +407,137 @@ it("serves repeated stateless tools/list discovery from a short cache with the c
   }
   assert.equal(upstream.filter(request => request.method === "tools/call").length, 2, "tool execution is never cached")
 
-  now += 30_001
+  now += 60_001
   const expired = await send({ jsonrpc: "2.0", id: 12, method: "tools/list" })
   assert.equal(expired.statusCode, 200, expired.body)
   assert.deepEqual(expired.json(), { jsonrpc: "2.0", id: 12, result: { tools } })
   assert.equal(listed(), 3, "an expired discovery entry must be refreshed upstream")
+})
+
+// Shared setup for the MCP relay tests below: an authorized user, a running
+// run, and a sender bound to its MCP credential. The global fetch mock must be
+// installed before calling this, because the sign-in exchanges a token.
+async function mcpRelay(t: TestContext) {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { store } = server
+  const login = new GatewayLogin(config, store)
+  const relayLogin = delegated(login, store)
+  const gateway = new LiteLLMGateway(config, relayLogin)
+  const app = Fastify()
+  t.after(() => app.close())
+  registerGatewayRelay(app, relayLogin, store, gateway)
+  const begun = await login.begin()
+  const cookie = await login.finish(begun.flow, new URL(begun.url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  const session = await server.orchestrator.createSession({ userId: user.id })
+  await store.updateSession(session.id, { sandboxId: "mcp-shared-sandbox" })
+  const run = await store.createRun({
+    id: "mcp-shared-run", sessionId: session.id, operationKey: "mcp-shared-op", status: "running", prompt: "list tools",
+    initiatorUserId: user.id, initiatorSource: "web",
+    harnessId: session.harnessId, modelId: session.modelId, sandboxId: "mcp-shared-sandbox", writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "mcp-shared-trace", true)
+  const send = (payload: object, headers: Record<string, string> = {}) => app.inject({
+    method: "POST", url: "/api/internal/gateway/mcp",
+    headers: { authorization: `Bearer ${access.gatewayMcpToken}`, ...headers }, payload,
+  })
+  return { send }
+}
+
+it("lowers only newer date-based MCP protocol versions to the supported revision", () => {
+  assert.equal(clampMcpProtocolVersion("2026-07-28"), "2025-11-25")
+  assert.equal(clampMcpProtocolVersion("2025-11-25"), "2025-11-25")
+  assert.equal(clampMcpProtocolVersion("2025-06-18"), "2025-06-18")
+  assert.equal(clampMcpProtocolVersion("draft"), "draft")
+})
+
+it("clamps the forwarded MCP protocol version and keys discovery by the effective version", async t => {
+  const tools = [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }]
+  const protocols: Array<string | null> = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    const body = JSON.parse(String(init?.body)) as { id: number; method: string }
+    assert.equal(body.method, "tools/list")
+    protocols.push(new Headers(init?.headers).get("mcp-protocol-version"))
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools } })
+  })
+  const { send } = await mcpRelay(t)
+  const newer = await send({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { "mcp-protocol-version": "2026-07-28" })
+  assert.equal(newer.statusCode, 200, newer.body)
+  assert.deepEqual(newer.json(), { jsonrpc: "2.0", id: 1, result: { tools } })
+  assert.deepEqual(protocols, ["2025-11-25"], "a newer date version must be clamped before forwarding")
+  const alsoNewer = await send({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { "mcp-protocol-version": "2026-12-01" })
+  assert.equal(alsoNewer.statusCode, 200, alsoNewer.body)
+  assert.deepEqual(alsoNewer.json(), { jsonrpc: "2.0", id: 2, result: { tools } })
+  assert.equal(protocols.length, 1, "versions clamping to the same effective version share one cache entry")
+  const older = await send({ jsonrpc: "2.0", id: 3, method: "tools/list" }, { "mcp-protocol-version": "2025-06-18" })
+  assert.equal(older.statusCode, 200, older.body)
+  assert.deepEqual(protocols, ["2025-11-25", "2025-06-18"], "an older version is preserved and keyed separately")
+})
+
+it("coalesces concurrent equivalent tools/list calls and keeps shared failures out of the cache", async t => {
+  const tools = [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }]
+  const discovered: number[] = []
+  const gates: Array<() => void> = []
+  const releaseAll = () => { for (const gate of gates.splice(0)) gate() }
+  t.after(releaseAll)
+  let failing = false
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    const body = JSON.parse(String(init?.body)) as { id: number; method: string }
+    assert.equal(body.method, "tools/list")
+    discovered.push(body.id)
+    await new Promise<void>(resolve => gates.push(resolve))
+    if (failing) return Response.json({ error: { message: "upstream exploded" } }, { status: 500 })
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools } })
+  })
+  const { send } = await mcpRelay(t)
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const upstreamInFlight = async () => {
+    while (gates.length === 0) await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  // Both callers are in flight before the upstream replies: one upstream call,
+  // and each caller keeps its own JSON-RPC id.
+  const first = send({ jsonrpc: "2.0", id: 21, method: "tools/list" })
+  await upstreamInFlight()
+  const second = send({ jsonrpc: "2.0", id: 22, method: "tools/list" })
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(discovered.length, 1, "concurrent equivalent discovery must share one upstream call")
+  releaseAll()
+  const [replayedFirst, replayedSecond] = await Promise.all([first, second])
+  assert.equal(replayedFirst.statusCode, 200, replayedFirst.body)
+  assert.deepEqual(replayedFirst.json(), { jsonrpc: "2.0", id: 21, result: { tools } })
+  assert.equal(replayedSecond.statusCode, 200, replayedSecond.body)
+  assert.deepEqual(replayedSecond.json(), { jsonrpc: "2.0", id: 22, result: { tools } })
+  // A shared upstream failure reaches every concurrent waiter once but is
+  // never stored: the next discovery goes upstream again and succeeds.
+  now += 60_001
+  failing = true
+  const failedFirst = send({ jsonrpc: "2.0", id: 23, method: "tools/list" })
+  await upstreamInFlight()
+  const failedSecond = send({ jsonrpc: "2.0", id: 24, method: "tools/list" })
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(discovered.length, 2, "concurrent discovery coalesces even when the shared call will fail")
+  releaseAll()
+  for (const failed of await Promise.all([failedFirst, failedSecond])) {
+    assert.equal(failed.statusCode, 500, failed.body)
+    assert.deepEqual(failed.json(), { error: "LiteLLM could not complete this MCP request." })
+  }
+  failing = false
+  const retry = send({ jsonrpc: "2.0", id: 25, method: "tools/list" })
+  await upstreamInFlight()
+  releaseAll()
+  const retried = await retry
+  assert.equal(retried.statusCode, 200, retried.body)
+  assert.deepEqual(retried.json(), { jsonrpc: "2.0", id: 25, result: { tools } })
+  assert.equal(discovered.length, 3, "a failed shared result must not be served from the cache")
 })
 
 it("streams native Gemini only for the active Antigravity run and forces the run model", async t => {

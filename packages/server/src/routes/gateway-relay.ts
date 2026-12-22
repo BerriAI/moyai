@@ -43,8 +43,20 @@ interface RunAccess extends LoginRef {
 // gateway round-trip. Only stateless, cursor-free discovery results are
 // stored — never tool executions, auth failures, or MCP session envelopes —
 // and every request is fully authorized before the cache is consulted.
-const MCP_TOOL_LIST_FRESH_MS = 30_000
+const MCP_TOOL_LIST_FRESH_MS = 60_000
 const MCP_TOOL_LIST_CACHE_LIMIT = 256
+// A shared discovery call is detached from any single caller, so it needs its
+// own bound instead of a request's abort signal.
+const MCP_TOOL_LIST_UPSTREAM_TIMEOUT_MS = 30_000
+
+// LiteLLM's /mcp rejects date-based protocol versions newer than the revision
+// it implements with HTTP 400, which harnesses then retry. Clamp newer
+// versions to the newest supported revision; older versions pass through.
+const MCP_MAX_PROTOCOL_VERSION = "2025-11-25"
+export function clampMcpProtocolVersion(version: string) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(version) && version > MCP_MAX_PROTOCOL_VERSION
+    ? MCP_MAX_PROTOCOL_VERSION : version
+}
 
 const imagesPath = "/v1/images/generations"
 const managementPath = "/v1/management"
@@ -169,6 +181,14 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
     }
     toolLists.set(key, { until: Date.now() + MCP_TOOL_LIST_FRESH_MS, message })
   }
+  // Concurrent turns issuing equivalent stateless discovery share one upstream
+  // call. Each caller keeps its own JSON-RPC id and seals any MCP session id
+  // with its own run purpose; failures are shared with concurrent waiters but
+  // never stored.
+  type SharedToolList =
+    | { ok: true; message: Awaited<ReturnType<typeof selectedToolList>>; sessionId: string | null }
+    | { ok: false; status: number; safeMessage: string }
+  const pendingToolLists = new Map<string, Promise<SharedToolList>>()
   // LiteLLM authenticates the multipart upload by its reserved upload ID, not the MCP user's login.
   registerArtifactUploadRelay(app, gateway)
   // Stream replies on the originating POST. A standalone notification stream
@@ -482,7 +502,9 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             : ["anthropic-version", "anthropic-beta", "openai-beta", "accept"]
           for (const name of allowedHeaders) {
             const value = request.headers[name]
-            if (typeof value === "string") headers.set(name, value)
+            if (typeof value === "string") {
+              headers.set(name, name === "mcp-protocol-version" ? clampMcpProtocolVersion(value) : value)
+            }
           }
           // A stateful MCP session can only be reused by the run that initialized it.
           const mcpSession = request.headers["mcp-session-id"]
@@ -566,7 +588,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
           })
           let response: Response
-          let toolListKey: string | undefined
           if (mcp) {
             if (!closing) {
               abort.signal.throwIfAborted()
@@ -581,12 +602,13 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             // Only stateless, cursor-free discovery is cacheable: a request
             // bound to an MCP session or paging a cursor always goes upstream.
             // The key carries the credential revision, the effective server
-            // scope, the bot's tool selection and the protocol version, so a
-            // rotation or scope change never serves a stale catalog.
-            toolListKey = !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
+            // scope, the bot's tool selection and the forwarded (clamped)
+            // protocol version, so a rotation or scope change never serves a
+            // stale catalog.
+            const toolListKey = !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
               mcpSession === undefined && rpc.params?.cursor === undefined
               ? JSON.stringify([access.userId, revision, headers.get("x-mcp-servers"), manual ?? null,
-                request.headers["mcp-protocol-version"] ?? null, Boolean(access.perUser), access.connectorId ?? null])
+                headers.get("mcp-protocol-version"), Boolean(access.perUser), access.connectorId ?? null])
               : undefined
             const fresh = toolListKey ? readToolList(toolListKey) : undefined
             if (fresh) {
@@ -597,6 +619,53 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             const sendMcp = access.perUser ? login.connectorRequest.bind(login)
               : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
+            if (toolListKey) {
+              const key = toolListKey
+              let pending = pendingToolLists.get(key)
+              if (!pending) {
+                const body = JSON.stringify(request.body)
+                const leaderId = rpc!.id
+                pending = context.with(relayCtx, async (): Promise<SharedToolList> => {
+                  const response = await sendMcp(access.userId, path, {
+                    method: request.method, headers, body,
+                    // Detached from every caller: one request's disconnect must
+                    // not abort the discovery other waiters share.
+                    signal: AbortSignal.timeout(MCP_TOOL_LIST_UPSTREAM_TIMEOUT_MS),
+                  }, revision)
+                  if (!response.ok) {
+                    const parsed = sanitizeGatewayError(await readGatewayErrorText(response.body))
+                    return { ok: false, status: response.status, safeMessage: parsed.message || "" }
+                  }
+                  const message = await selectedToolList(response, manual, leaderId)
+                  if (!("error" in message) && (message.result as { nextCursor?: unknown }).nextCursor === undefined) {
+                    storeToolList(key, message)
+                  }
+                  return { ok: true, message, sessionId: response.headers.get("mcp-session-id") }
+                })
+                pendingToolLists.set(key, pending)
+                void pending.catch(() => undefined).finally(() => {
+                  if (pendingToolLists.get(key) === pending) pendingToolLists.delete(key)
+                })
+              }
+              const shared = await pending
+              if (!shared.ok) {
+                const fallback = "LiteLLM could not complete this MCP request."
+                const safeMessage = shared.safeMessage || fallback
+                console.error(
+                  `[moyai-gateway] MCP request failed (HTTP ${shared.status}) run=${run.id} model=${modelId} path=${path}: ${safeMessage}`,
+                )
+                relaySpan.setAttribute("http.response.status_code", shared.status)
+                relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${shared.status}: ${safeMessage}` })
+                endSpan()
+                return reply.code(shared.status).header("cache-control", "no-store").send({ error: fallback })
+              }
+              relaySpan.setAttribute("http.response.status_code", 200)
+              relaySpan.setStatus({ code: SpanStatusCode.OK })
+              endSpan()
+              reply.header("cache-control", "no-store")
+              if (shared.sessionId) reply.header("mcp-session-id", login.seal(purpose, { id: shared.sessionId }))
+              return reply.send({ ...shared.message, id: rpc!.id })
+            }
             response = await context.with(relayCtx, async () =>
               sendMcp(access.userId, path, {
                 method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
@@ -660,11 +729,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             return reply.send(message)
           }
           if (rpc?.method === "tools/list" && (manual || rpc.id !== undefined)) {
+            // Cacheable stateless discovery already returned above; only
+            // session-bound or cursor-paged listings reach here, and those are
+            // never stored.
             const message = await selectedToolList(response, manual, rpc.id)
-            if (toolListKey && !("error" in message) &&
-              (message.result as { nextCursor?: unknown }).nextCursor === undefined) {
-              storeToolList(toolListKey, message)
-            }
             endSpan()
             return reply.send(message)
           }

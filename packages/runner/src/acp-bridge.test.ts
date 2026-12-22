@@ -1620,8 +1620,8 @@ describe("ACP process reuse", () => {
       "fresh process must receive the prompt after cancel")
   })
 
-  it("waits out a slow adapter during early attach up to the ten-second deadline", { timeout: 30_000 }, async t => {
-    assert.equal(EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, 10_000)
+  it("waits out a slow adapter during early attach up to the three-second deadline", { timeout: 30_000 }, async t => {
+    assert.equal(EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, 3_000)
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const previous = process.env.ACP_TEST_LOG
@@ -1657,12 +1657,12 @@ describe("ACP process reuse", () => {
       gatewayBaseUrl: origin + "/api/internal/gateway/v1",
       slack: { url: origin + "/slack/mcp", token: "<SLACK_GRANT>" },
     })
-    // Hold the adapter's reply past the previous five-second teardown point.
-    await new Promise(resolve => setTimeout(resolve, 6_000))
+    // Hold the adapter's reply most of the way to the deadline.
+    await new Promise(resolve => setTimeout(resolve, 2_000))
     await writeFile(release, "")
     const result = await pending
-    assert.ok(Date.now() - started >= 6_000)
-    assert.equal(result.attached, true, "a reply inside the ten-second deadline must still attach")
+    assert.ok(Date.now() - started >= 2_000)
+    assert.equal(result.attached, true, "a reply inside the three-second deadline must still attach")
     assert.deepEqual(result.servers, ["slack"])
   })
 
