@@ -41,13 +41,14 @@ jobs:
             packages/ios/build/demo.mov
             packages/ios/build/*.xcresult
             packages/ios/build/server.log
+            packages/ios/build/crashes
           retention-days: 7
       # TEMPORARY: publish the recording to a scratch branch for review. Removed before merge.
       - if: always()
         working-directory: packages/ios/build
         run: |
           mkdir -p /tmp/pub
-          cp demo.mov server.log /tmp/pub/ 2>/dev/null || true
+          cp -R demo.mov server.log crashes /tmp/pub/ 2>/dev/null || true
           for r in unit ui; do
             [ -d $r.xcresult ] || continue
             xcrun xcresulttool get test-results tests --path $r.xcresult > /tmp/pub/$r-tests.json 2>&1 || true

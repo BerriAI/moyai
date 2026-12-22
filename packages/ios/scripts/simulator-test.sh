@@ -52,4 +52,7 @@ TEST_RUNNER_MOYAI_TEST_SERVER_ADDRESS="http://localhost:$PORT" xcodebuild test-w
 sleep 1
 kill -INT $RECORDER 2>/dev/null || true
 wait $RECORDER || true
+# Keep crash reports from the app for the uploaded results.
+mkdir -p "$OUT/crashes"
+find "$HOME/Library/Logs/DiagnosticReports" -name 'Moyai*' -newer "$OUT/server.log" -exec cp {} "$OUT/crashes/" \; 2>/dev/null || true
 exit $STATUS
