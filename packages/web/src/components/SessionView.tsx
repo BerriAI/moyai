@@ -43,6 +43,7 @@ const PromptInput = React.lazy(() => import("./PromptInput"))
 
 interface SessionViewProps {
   session: Session | null
+  slackChannelName?: string
   slackDestination?: string
   /** Moyai's replies are posted there too. */
   slackReplies?: boolean
@@ -96,7 +97,7 @@ interface SessionViewProps {
 
 export function SessionView({
   session,
-  slackDestination,
+  slackChannelName, slackDestination,
   slackReplies = false,
   sessions,
   timeline,
@@ -471,7 +472,7 @@ export function SessionView({
     setDetailsOpen(!showDetails)
   }
   const isSlack = shared || slack.has(session.id)
-  const channel = slack.get(session.id)
+  const channel = slack.get(session.id) ?? slackChannelName
   return (
     <div className="conversation">
       <header className="topbar">

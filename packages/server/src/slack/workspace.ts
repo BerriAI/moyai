@@ -338,7 +338,7 @@ const chunk = <T>(items: T[], size: number) =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size))
 
 export class SlackWorkspace extends AgentChatSurface {
-  private readonly listed = new Map<string, { allowed: boolean; until: number; slackChannelName?: string }>()
+  private readonly listed = new Map<string, { allowed: boolean; until: number; room?: { installation: string; channel: string; senderId: string } }>()
   private readonly listing = new Map<string, Promise<void>>()
   readonly managed: ManagedApps
   private readonly threads: SlackThreadEvents
@@ -422,7 +422,11 @@ export class SlackWorkspace extends AgentChatSurface {
       for (const [id, entry] of this.rooms) if (entry.until <= now) this.rooms.delete(id)
       this.roomLookups++
       const name = this.botClient(installation).then(bot => memberRoom(bot, channel, [senderId]))
-        .then(room => room.name).catch(() => undefined).finally(() => { this.roomLookups-- })
+        .then(room => room.name).catch(() => {
+          // Retry transient failures on a later refresh rather than keeping them for five minutes.
+          if (this.rooms.get(key) === cached) this.rooms.delete(key)
+          return undefined
+        }).finally(() => { this.roomLookups-- })
       cached = { name, until: now + 5 * 60_000 }
       this.rooms.set(key, cached)
     }
@@ -545,7 +549,20 @@ export class SlackWorkspace extends AgentChatSurface {
       if (late || running) pending = unchecked().map(session => session.id)
     }
     const joined = sessions.filter(session => known.get(session.id) ?? this.listed.get(viewerKey + session.id)?.allowed)
-    return { sessions: joined.map(session => ({ ...session, slackChannelName: this.listed.get(viewerKey + session.id)?.slackChannelName })), pending }
+    // Labels are optional. Never spend the membership check's deadline on them or
+    // cache a timeout as part of the access decision. A refresh can pick up late names.
+    const names = new Map<string, string>()
+    const remaining = Math.min(100, listedDeadlineMs - (Date.now() - now))
+    if (joined.length && remaining > 0) {
+      const labels = joined.map(async session => {
+        const room = this.listed.get(viewerKey + session.id)?.room
+        if (!room) return
+        const name = await this.channelName(room.installation, room.channel, room.senderId)
+        if (name) names.set(session.id, name)
+      })
+      await Promise.race([Promise.all(labels), delay(remaining, undefined, { ref: false })])
+    }
+    return { sessions: joined.map(session => ({ ...session, slackChannelName: names.get(session.id) })), pending }
   }
 
   private async checkListed(viewer: Pick<AuthUser, "id" | "teamId">, sessions: Pick<Session, "id" | "userId" | "teamId">[], viewerKey: string) {
@@ -563,8 +580,8 @@ export class SlackWorkspace extends AgentChatSurface {
       // Reuse a membership answer only within this pass, so the two caches never add up. An error is not an answer.
       const allowed = thread ? await this.steering.mayJoin(thread, session, sender, { maxAgeMs: listedPassMs }).catch(() => undefined) : false
       if (allowed === undefined) return
-      const slackChannelName = allowed && thread ? await this.channelName(installation, thread.channel, sender.senderId) : undefined
-      this.listed.set(viewerKey + session.id, { allowed, slackChannelName, until: Date.now() + (allowed ? listedTtlMs : unlistedTtlMs) })
+      const room = allowed && thread ? { installation, channel: thread.channel, senderId: sender.senderId } : undefined
+      this.listed.set(viewerKey + session.id, { allowed, room, until: Date.now() + (allowed ? listedTtlMs : unlistedTtlMs) })
     }))
   }
 
@@ -829,6 +846,8 @@ export class SlackWorkspace extends AgentChatSurface {
     if (!session || (!ownedBy(session, viewer) && !access)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
+    // Direct links may be opened before the viewer has joined the sidebar.
+    const channelName = access && this.channelName(access.thread.installation, access.thread.channel, access.sender.senderId)
     const page = await this.readThread(session, cursor, oldest, access?.sender.senderId).catch(error => {
       if (error instanceof WorkspaceError) throw error
       // Rate limits and transport failures can recover. Explicit access denials
@@ -847,6 +866,7 @@ export class SlackWorkspace extends AgentChatSurface {
       }
       page.turns = turns
     }
+    if (channelName) page.channelName = await channelName
     return page
   }
 

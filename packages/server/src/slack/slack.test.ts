@@ -5522,10 +5522,11 @@ async function sharedWeb(t: import("node:test").TestContext) {
   const ctx = await sharedThread(t)
   const { store, sessions, workspace, login, starts, teammate, root } = ctx
   const posts: Record<string, unknown>[] = []
-  const slack = { down: false }
+  const slack = { down: false, label: Promise.resolve() }
   const base = WebClient.prototype.apiCall as (this: WebClient, method: string, args: Record<string, unknown>) => Promise<unknown>
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (slack.down) throw new Error("Slack is unavailable")
+    if (method === "conversations.info") await slack.label
     if (method === "conversations.replies") return { ok: true, messages: [
       { ts: root, user: "U2", text: "start" }, { ts: "1700.150", user: "U3", text: "from Slack" },
     ] }
@@ -5567,6 +5568,7 @@ test("a channel member opens a teammate's session but cannot change it", async t
   const page = await workspace.sessionThread(teammate, id)
   assert.equal(page.senderId, "U2")
   assert.equal(page.viewerId, "U3")
+  assert.equal(page.channelName, "release")
   assert.equal(page.webMessages, true)
   assert.equal(page.webAnswers, true)
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
@@ -5811,6 +5813,19 @@ test("a refusal names the session the thread moved to while the catalog loaded",
   }
   assert.match((await send(reply("1700.101", "!model missing-model", "U2")))!,
     /couldn’t find model `missing-model`.*Your session stays on Codex with model `openai\/gpt-5`\./)
+})
+
+test("a slow channel label does not hide a shared session or persist a miss", async t => {
+  const { id, guest, send, reply, slack } = await sharedWeb(t)
+  await send(reply("1700.150", "from Slack"))
+  let release!: () => void
+  slack.label = new Promise<void>(resolve => { release = resolve })
+  const first = (await guest("GET", null)).json()
+  assert.equal(first.sessions[0].id, id)
+  assert.equal(first.sharedPending, undefined)
+  assert.equal(first.sessions[0].slackChannelName, undefined)
+  release()
+  assert.equal((await guest("GET", null)).json().sessions[0].slackChannelName, "release")
 })
 
 test("the session list includes a teammate's session once this person has messaged it, while they can still open it", async t => {
