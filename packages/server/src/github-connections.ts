@@ -53,7 +53,7 @@ export function needsTokenRefresh(expires: number | undefined, now: number): boo
 
 export class GitHubAccessError extends Error {
   constructor(message: string, readonly statusCode = 502, readonly reason?: string,
-    readonly upstream?: { errorClass: "http" | "timeout" | "transport" | "invalid_response"; statusCode?: number }) {
+    readonly upstream?: { errorClass: "http" | "timeout" | "transport" | "invalid_response" | "identity_mismatch"; statusCode?: number }) {
     super(message)
   }
 }

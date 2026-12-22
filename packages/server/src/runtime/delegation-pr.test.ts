@@ -14,7 +14,7 @@ import { SessionOrchestrator } from "./lifecycle.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerDelegation } from "../routes/delegation.js"
 import { internalMcpAccess } from "./delegation-access.js"
-import type { Run, Session } from "@moyai/shared"
+import type { OpenSessionPullRequest, Run, Session } from "@moyai/shared"
 import { SecretBox } from "../workspace/messages.js"
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
@@ -110,6 +110,7 @@ async function setup(options: {
   /** Simulates a concurrent creation race: first pr-list empty, POST returns 422 duplicate, recovery pr-list returns a PR. */
   concurrentRace?: boolean
   repositoryStatus?: () => number
+  repositoryName?: () => string
   createStatus?: () => number
   pushError?: { error: string; reason?: string; attempts?: number }
   rebaseResult?: { status?: number; body: Record<string, unknown> }
@@ -211,10 +212,12 @@ async function setup(options: {
           githubCalls.push("repository")
           if (options.repositoryStatus?.() === 401) return new Response(null, { status: 401 })
           return Response.json({
-            id: 7, owner: { login: "Example" }, name: "project",
+            id: 7, owner: { login: "Example" }, name: options.repositoryName?.() ?? "project",
             description: null, default_branch: "main", private: true, archived: false,
             permissions: { push: true },
           })
+        case "/repos/Example/project/branches/release":
+          return Response.json({ name: "renamed-release" })
         case "/repos/Example/project/pulls":
           if (new URL(String(resource)).searchParams.get("state") === "open") {
             githubCalls.push("pr-list")
@@ -331,10 +334,12 @@ it("traces MCP pull request failures before push and on push conflict without ch
   const pushError = "The remote branch has newer commits. Update your branch before opening a pull request."
   const reason = "non_fast_forward"
   let repositoryStatus = 200
+  let repositoryName = "project"
   let createStatus = 201
   const { config, sessions, run, store, githubCalls, pushBodies, runnerServer } = await setup({
     pushError: { error: pushError, reason },
     repositoryStatus: () => repositoryStatus,
+    repositoryName: () => repositoryName,
     createStatus: () => createStatus,
   })
   const app = Fastify()
@@ -345,7 +350,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
     runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
     sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
   })
-  const call = async (args = prInput) => {
+  const call = async (args: OpenSessionPullRequest = prInput) => {
     const response = await app.inject({
       method: "POST", url: new URL(url).pathname,
       headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
@@ -405,6 +410,22 @@ it("traces MCP pull request failures before push and on push conflict without ch
     ["GitHubAccessError", "GitHubAccessError", "GitHubAccessError", undefined, "GitHubAccessError", "GitHubAccessError"])
   assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.upstream_status_code"]), [undefined, undefined, undefined, undefined, 401, 503])
   assert.deepEqual(spans.map(span => span.attributes["moyai.pull_request.upstream_error_class"]), [undefined, undefined, undefined, undefined, "http", "http"])
+
+  repositoryName = "renamed-project"
+  assert.equal((await call()).isError, true)
+  repositoryName = "project"
+  assert.equal((await call({ ...prInput, baseBranch: "release" })).isError, true)
+  const mismatches = exporter.getFinishedSpans().filter(span => span.name === "moyai.open_pull_request").slice(spans.length)
+  assert.deepEqual(mismatches.map(({ attributes }) => [
+    attributes["moyai.pull_request.stage"],
+    attributes["moyai.pull_request.failure_reason"],
+    attributes["moyai.pull_request.status_code"],
+    attributes["moyai.pull_request.upstream_error_class"],
+    attributes["moyai.pull_request.upstream_status_code"],
+  ]), [
+    ["prepare", "github_repository_mismatch", 404, "identity_mismatch", 200],
+    ["prepare", "base_branch_not_found", 422, "identity_mismatch", 200],
+  ])
 })
 
 it("records safe failure reasons for invalid arguments, handoff-required, and pre-MCP rejections", async t => {

@@ -646,7 +646,7 @@ export class GitHubAccess {
     const repo = parsedRepo.data
     if (`${repo.owner.login}/${repo.name}`.toLowerCase() !== input.repository.toLowerCase()) {
       throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
-        404, "github_repository_mismatch", { errorClass: "invalid_response", statusCode: response.status })
+        404, "github_repository_mismatch", { errorClass: "identity_mismatch", statusCode: response.status })
     }
     if (repo.archived) {
       throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403, "repo_archived")
@@ -697,7 +697,7 @@ export class GitHubAccess {
       if (!parsedBranch.success) throw new GitHubAccessError("GitHub returned invalid branch details.", 502, "invalid_github_response",
         { errorClass: "invalid_response", statusCode: branch.status })
       if (parsedBranch.data.name !== base) throw new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422,
-        "base_branch_not_found", { errorClass: "invalid_response", statusCode: branch.status })
+        "base_branch_not_found", { errorClass: "identity_mismatch", statusCode: branch.status })
     }
     await push(token)
     await assertActive?.()
