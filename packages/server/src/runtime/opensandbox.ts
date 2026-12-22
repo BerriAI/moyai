@@ -15,7 +15,7 @@ import { RUNNER_RESET_TTL_MS, RUNNER_SANDBOX_ID_HEADER, RunnerResetSchema, type 
 import type { AppConfig } from "../config.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
 import { emptySandboxPoolsConfig, resolveSandboxBlueprint } from "./sandbox-pools.js"
-import { injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { getMoyaiMetrics, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
 import { allowedCheckpointOrigins } from "./storage.js"
 
@@ -853,7 +853,7 @@ export class OpenSandboxProvider implements SandboxProvider {
                 }
                 break warm
               }
-              moyaiMetrics.warmPoolHits.add(1, metric)
+              getMoyaiMetrics().warmPoolHits.add(1, metric)
               span.setAttribute("moyai.sandbox.id", entry.sandboxId)
               span.setAttribute("moyai.sandbox.from_warm_pool", true)
               return {
@@ -869,7 +869,7 @@ export class OpenSandboxProvider implements SandboxProvider {
         waitSignal.throwIfAborted()
         span.setAttribute("moyai.sandbox.from_warm_pool", false)
         span.setAttribute("moyai.sandbox.warm_pool_miss_reason", reason)
-        moyaiMetrics.warmPoolMisses.add(1, metric)
+        getMoyaiMetrics().warmPoolMisses.add(1, metric)
         // An enabled, started pool that warms this blueprint keeps overflow off
         // the cold-create path when the caller can queue the turn durably. A
         // ready reserve never creates per turn, so there every miss parks; a
@@ -1082,12 +1082,12 @@ export class WarmEndpointPoolProvider implements SandboxProvider {
           if (!response?.ok) continue
           const sandboxId = `sbx-${sessionId}-${Date.now().toString(36)}`
           if (!this.countBound) this.bound.set(sandboxId, endpoint)
-          moyaiMetrics.warmPoolHits.add(1, { blueprint: blueprint.id, profile: this.profile })
+          getMoyaiMetrics().warmPoolHits.add(1, { blueprint: blueprint.id, profile: this.profile })
           span.setAttribute("moyai.sandbox.id", sandboxId)
           span.setAttribute("moyai.sandbox.from_warm_pool", true)
           return { sandboxId, endpoint, fromWarmPool: true, profile: this.profile }
         }
-        moyaiMetrics.warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
+        getMoyaiMetrics().warmPoolMisses.add(1, { blueprint: blueprint.id, profile: this.profile })
         throw new Error("No free warm sandbox endpoints. Set OPENSANDBOX_DOMAIN or MOYAI_SANDBOX_ENDPOINTS.")
       },
     )
