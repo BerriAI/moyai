@@ -587,16 +587,18 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               body = JSON.stringify(forwarded)
             }
             const init = { method: script ? request.method : "POST", headers, body, signal: abort.signal }
-            firstTokenSpan = getTracer().startSpan("moyai.gateway.first_token", {
-              attributes: {
-                "moyai.session_id": session.id,
-                "moyai.run_id": run.id,
-                "moyai.harness_id": run.harnessId,
-                "gen_ai.request.model": modelId,
-                "url.path": path,
-              },
-            }, relayCtx)
-            abort.signal.addEventListener("abort", abortFirstToken, { once: true })
+            if (path !== "/v1/messages/count_tokens") {
+              firstTokenSpan = getTracer().startSpan("moyai.gateway.first_token", {
+                attributes: {
+                  "moyai.session_id": session.id,
+                  "moyai.run_id": run.id,
+                  "moyai.harness_id": run.harnessId,
+                  "gen_ai.request.model": modelId,
+                  "url.path": path,
+                },
+              }, relayCtx)
+              abort.signal.addEventListener("abort", abortFirstToken, { once: true })
+            }
             try {
               const result = await (access.service ? gateway.serviceModelRequest(upstream, init)
                 : script ? login.scriptRequest(access.userId, path + search, init, revision) : login.request(access.userId, upstream, init, revision))
@@ -739,7 +741,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           const contentType = response.headers.get("content-type") || "application/json"
           const isEventStream = contentType.split(";", 1)[0].trim().toLowerCase() === "text/event-stream"
           const source = Readable.fromWeb(response.body)
-          const stream = mcp ? source
+          const stream = !firstTokenSpan ? source
             : path === "/v1/messages" && isEventStream ? observeAnthropicSse(source, relaySpan, onFirstToken)
             : observeFirstChunk(source, onFirstToken)
           stream.once("end", () => {
