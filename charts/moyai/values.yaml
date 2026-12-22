@@ -213,6 +213,17 @@ hooks:
   # Existing Secret with key MOYAI_WEBHOOK_SECRET
   webhookSecretExistingSecret: ""
 
+# Optional Microsoft Teams bot (preview). Off unless existingSecret is set.
+# Register an Azure Bot with messaging endpoint https://<publicUrl>/hooks/teams/messages.
+# Teams also needs PostgreSQL and a session secret.
+teams:
+  # Existing Secret with keys TEAMS_APP_ID and TEAMS_APP_PASSWORD from the Azure Bot registration
+  existingSecret: ""
+  # Home tenant ID for a single-tenant bot. Only this tenant is accepted unless allowedTenants adds others.
+  tenantId: ""
+  # Additional Microsoft Entra tenant IDs allowed to message the bot
+  allowedTenants: []
+
 # Customer-owned object storage for workspace bundles & checkpoints
 storage:
   # Where runner checkpoints are kept: postgres, s3 or local. Files attached in web chat go to the bucket with s3,

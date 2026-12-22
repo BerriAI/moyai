@@ -306,6 +306,26 @@ spec:
                   name: {{ .Values.hooks.webhookSecretExistingSecret | quote }}
                   key: MOYAI_WEBHOOK_SECRET
             {{- end }}
+            {{- if .Values.teams.existingSecret }}
+            - name: TEAMS_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.teams.existingSecret | quote }}
+                  key: TEAMS_APP_ID
+            - name: TEAMS_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.teams.existingSecret | quote }}
+                  key: TEAMS_APP_PASSWORD
+            {{- if .Values.teams.tenantId }}
+            - name: TEAMS_TENANT_ID
+              value: {{ .Values.teams.tenantId | quote }}
+            {{- end }}
+            {{- if .Values.teams.allowedTenants }}
+            - name: TEAMS_ALLOWED_TENANTS
+              value: {{ join "," .Values.teams.allowedTenants | quote }}
+            {{- end }}
+            {{- end }}
             - name: MOYAI_CHECKPOINT_STORAGE
               value: {{ $backend | quote }}
             {{- if .Values.storage.s3Bucket }}

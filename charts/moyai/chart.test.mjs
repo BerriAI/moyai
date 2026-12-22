@@ -67,6 +67,22 @@ it("references an existing runner bind signing Secret only when configured", () 
     /MOYAI_RUNNER_BIND_PRIVATE_KEY\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: "runner-bind"\n\s+key: "signing.pem"/)
 })
 
+it("wires the Microsoft Teams bot from an existing Secret only when configured", () => {
+  assert.doesNotMatch(renderDeployment([]), /TEAMS_/)
+  assert.doesNotMatch(renderDeployment(["teams.tenantId=tenant-a"]), /TEAMS_/)
+  const deployment = renderDeployment([
+    "teams.existingSecret=moyai-teams", "teams.tenantId=tenant-a", "teams.allowedTenants={tenant-b,tenant-c}",
+  ])
+  for (const key of ["TEAMS_APP_ID", "TEAMS_APP_PASSWORD"]) {
+    assert.match(deployment, new RegExp(`name: ${key}\\n\\s+valueFrom:\\n\\s+secretKeyRef:\\n\\s+name: "moyai-teams"\\n\\s+key: ${key}`))
+  }
+  assert.match(deployment, /name: TEAMS_TENANT_ID\n\s+value: "tenant-a"/)
+  assert.match(deployment, /name: TEAMS_ALLOWED_TENANTS\n\s+value: "tenant-b,tenant-c"/)
+  const minimal = renderDeployment(["teams.existingSecret=moyai-teams"])
+  assert.match(minimal, /name: TEAMS_APP_PASSWORD/)
+  assert.doesNotMatch(minimal, /TEAMS_TENANT_ID|TEAMS_ALLOWED_TENANTS/)
+})
+
 it("renders the database pool environment value only when configured", () => {
   assert.match(renderDeployment(["database.poolMax=24"]), /name: MOYAI_DATABASE_POOL_MAX\n\s+value: "24"/)
   assert.doesNotMatch(renderDeployment(["database.poolMax=null"]), /MOYAI_DATABASE_POOL_MAX/)
