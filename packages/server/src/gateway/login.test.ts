@@ -807,22 +807,27 @@ describe("delegated LiteLLM sign-in", () => {
       const personal = kind === "personal session"
       assert.equal(!!resumed.gatewayImageToken, personal)
       assert.equal(!!resumed.sessionLookup, personal)
-      // A timer minted by the background wake turn itself carries no owner authority.
-      const chained = await orchestrator.wakes.schedule(
-        (await store.getSession(session.id))!, (await store.getRun(resumed.runId))!, "Check later", { delaySeconds: 60 })
-      assert.ok(chained.dueAt)
-      resumed.finish()
-      for (let i = 0; i < 400 && !(await store.getRun(resumed.runId))?.finishedAt; i++) {
-        await new Promise(resolve => setTimeout(resolve, 5))
+      // Repeated checks chain one-shot timers, so each link keeps the owner's access.
+      let previous = resumed
+      for (const count of [3, 4]) {
+        const chained = await orchestrator.wakes.schedule(
+          (await store.getSession(session.id))!, (await store.getRun(previous.runId))!, "Check later", { delaySeconds: 60 })
+        assert.ok(chained.dueAt)
+        previous.finish()
+        for (let i = 0; i < 400 && !(await store.getRun(previous.runId))?.finishedAt; i++) {
+          await new Promise(resolve => setTimeout(resolve, 5))
+        }
+        await orchestrator.wakes.tick(new Date(chained.dueAt))
+        const link = await next(count)
+        assert.ok(link.prompt.includes("keeps the access of the conversation"))
+        assert.equal(link.initiatorUserId, userId)
+        assert.ok(link.gatewayMcpToken)
+        assert.ok(link.skills?.token)
+        assert.ok(link.computerKey)
+        assert.equal(!!link.sessionLookup, personal)
+        previous = link
       }
-      await orchestrator.wakes.tick(new Date(chained.dueAt))
-      const restricted = await next(3)
-      assert.ok(restricted.prompt.includes("not new authorization"))
-      assert.equal(restricted.gatewayMcpToken, undefined)
-      assert.equal(restricted.skills, undefined)
-      assert.equal(restricted.computerKey, undefined)
-      assert.equal(restricted.sessionLookup, undefined)
-      restricted.finish()
+      previous.finish()
     })
   }
 
