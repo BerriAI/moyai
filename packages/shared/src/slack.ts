@@ -193,6 +193,8 @@ export const SlackUpload = z.object({
   filename: z.string().min(1).refine(name => !/[\\/\p{Cc}]/u.test(name) && !name.startsWith(".")),
   requestId: z.union([z.string(), z.number()]),
   text: z.string().trim().min(1).optional(),
+  topLevel: z.boolean().optional().describe("Set true only when the request asks for the file in the main channel. Posts it at the channel root instead of in this thread. Omit threadTs."),
+  requestTs: z.string().regex(/^\d+\.\d+$/).optional().describe("With topLevel, the message ts of the latest Slack request after any live follow-up."),
 }).strict()
 export const SlackFileRef = z.object({ id: z.string().regex(/^F[A-Z0-9]+$/), name: z.string().optional() })
 export type SlackFileRef = z.infer<typeof SlackFileRef>
