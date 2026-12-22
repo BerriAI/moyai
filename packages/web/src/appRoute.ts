@@ -1,7 +1,7 @@
 import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
-  "profile", "session-preferences", "personal-credentials", "knowledge", "usage", "people-and-access", "connections",
+  "profile", "session-preferences", "personal-credentials", "usage", "people-and-access", "connections",
   "security-privacy", "gateway", "harnesses", "session-execution",
 ] as const
 
@@ -17,6 +17,7 @@ export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
   | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; harnessId: string | null }
   | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
+  | { tab: "knowledge"; q: string }
   | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
   | { tab: "connectors"; q: string }
@@ -29,6 +30,7 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "sessions": return { tab, sessionId: null }
     case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", harnessId: null }
     case "bots": return { tab, q: "", outcomeId: null, archived: false }
+    case "knowledge": return { tab, q: "" }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "skills": return { tab, skillName: null, q: "" }
     case "connectors": return { tab, q: "" }
@@ -62,6 +64,8 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
     case "settings": {
       const segmentValue = decodeSegment(segment)
+      // Knowledge moved out of Account settings into Resources.
+      if (segmentValue === "knowledge") return { tab: "knowledge", q }
       if (segmentValue === "automation-triggers") return defaultRoute("bots")
       const legacyProvider = connectionProviders.find(provider => provider === segmentValue)
       if (segmentValue === "connections" || segmentValue === "git" || legacyProvider) {
@@ -104,6 +108,7 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null, archived: params.get("view") === "archived" }
     // Automations moved into each bot's settings.
     case "automations": return defaultRoute("bots")
+    case "knowledge": return { tab: page, q }
     case "connections": {
       const provider = connectionProviders.find(value => value === params.get("provider"))
       return connectionsRoute(provider, params.get("view") === "workspace")
