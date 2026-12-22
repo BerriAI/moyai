@@ -53,9 +53,13 @@ async function fixture(
     ephemeralReplies: [] as Array<{ target: Parameters<typeof deliverSlackReply>[1]; text: string }>,
     manifests: [] as unknown[],
     updatedApps: [] as unknown[],
+    manifestUpdates: [] as unknown[],
     permissionsUpdated: false,
     loseUpdateResponse: false,
     joined: [] as unknown[],
+    // The app each write went out through, and the channels a managed bot is missing from.
+    writers: [] as Array<{ method: string; token?: string }>,
+    botAbsent: new Set<string>(), botMissingScope: false,
     managedApproval: false,
     beforeExport: undefined as (() => Promise<void>) | undefined,
     beforeInstall: undefined as (() => Promise<void>) | undefined,
@@ -155,6 +159,12 @@ async function fixture(
   const apiCall = WebClient.prototype.apiCall
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (controls.unavailable) throw new Error("private Slack diagnostic")
+    const managed = this.token === "example-managed"
+    if (method.startsWith("files.") || method === "chat.postMessage") controls.writers.push({ method, token: this.token })
+    if (managed && controls.botMissingScope && method.startsWith("files.")) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
+    if (managed && method === "conversations.info" && controls.botAbsent.has(String(args.channel))) {
+      return { ok: true, channel: { id: args.channel, is_member: false } }
+    }
     switch (method) {
       case "oauth.v2.access": return { ok: true, team: { id: "T1" }, authed_user: {
         id: "U2", access_token: "example-manager", scope: "app_configurations:write,managed_apps:install,app_configurations:read",
@@ -167,6 +177,7 @@ async function fixture(
         return { ok: true, manifest: { display_information: { name: "Docs" } } }
       case "apps.manifest.update":
         controls.updatedApps.push(args.app_id)
+        controls.manifestUpdates.push(args.manifest)
         if (controls.loseUpdateResponse) throw new Error("Connection closed after Slack updated the app")
         return { ok: true, app_id: args.app_id, permissions_updated: controls.permissionsUpdated }
       case "conversations.join":
@@ -3477,7 +3488,7 @@ test("managed bot installation and signed mentions keep public threads separate 
   }
   assert.deepEqual(manifest.oauth_config.scopes.bot, [
     "app_mentions:read", "chat:write", "im:history", "channels:history", "groups:history",
-    "channels:read", "groups:read", "channels:join", "chat:write.customize",
+    "channels:read", "groups:read", "channels:join", "files:read", "files:write", "chat:write.customize",
   ])
   assert.deepEqual(manifest.settings.event_subscriptions.bot_events, ["app_mention", "message.im", "message.channels", "message.groups"])
   const events = new URL(manifest.settings.event_subscriptions.request_url)
@@ -3654,6 +3665,85 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.deepEqual(notices.slice(before), ["Done."])
 })
 
+test("a managed bot shares files and channel posts through its own app, and stops rather than posting as Moyai", async t => {
+  const { app, store, workspace, sessions, turns, controls, files, sends, rpc } = await fixture(t, undefined, "channel", undefined, true)
+  const owner = { id: actor.userId, teamId: actor.teamId }
+  const now = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-0456", name: "Docs Bot", ownerId: owner.id, harnessId: "codex", createdAt: now, updatedAt: now,
+  }))
+  const chat = await sessions.createSession({ ...actor, botId: bot.id, isBotChat: true })
+  const auth = await workspace.managed.start(owner, bot.id, chat.id)
+  assert.ok("url" in auth)
+  await workspace.managed.complete(owner, "example", new URL(auth.url).searchParams.get("state")!, auth.cookie)
+  await workspace.handleEvent({ type: "event_callback", team_id: "T1", api_app_id: "A42", event: {
+    type: "app_mention", channel_type: "channel", user: "U2", channel: "C1", ts: "1700.123", text: "<@U42> Post the result here",
+  } }, (await workspace.current())!, bot.id)
+  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+  const { slackToken } = turns[0]
+  assert.ok(slackToken)
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    await new Request(url, init).text()
+    return new Response("ok")
+  })
+  let requestId = 0
+  const upload = (target: object) => {
+    const metadata = Buffer.from(JSON.stringify({ requestId: `file-${++requestId}`, filename: "plot.png", text: "Shipped", ...target }))
+    const payload = Buffer.concat([metadata, Buffer.from("plot")])
+    return app.inject({
+      method: "POST", url: "/api/internal/slack/upload", payload,
+      headers: {
+        authorization: "Bearer " + slackToken, "content-type": "application/vnd.moyai.slack-file",
+        "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+      },
+    })
+  }
+  const post = async (id: number) =>
+    (await rpc(id, "send_message", { channel: "C1", text: "Shipped" }, slackToken)).json().result as { isError?: boolean; content: { text: string }[] }
+  const onlyBot = () => controls.writers.length > 0 && controls.writers.every(({ token }) => token === "example-managed")
+  controls.writers.length = 0
+
+  assert.equal((await post(1)).isError, undefined)
+  assert.equal(sends.at(-1)?.username, bot.name)
+  assert.ok(sends.at(-1)?.icon_url)
+  assert.equal((await upload({})).statusCode, 200)
+  assert.equal(files.posts.at(-1)?.thread_ts, "1700.123")
+  files.uploadThread = ""
+  assert.equal((await upload({ topLevel: true })).statusCode, 200)
+  assert.equal(files.posts.at(-1)?.thread_ts, undefined)
+  assert.ok(onlyBot())
+  assert.deepEqual([...new Set(controls.writers.map(({ method }) => method))].sort(), [
+    "chat.postMessage", "files.completeUploadExternal", "files.getUploadURLExternal", "files.info",
+  ])
+
+  const published = () => [files.posts.length, sends.length]
+  const before = published()
+  controls.botMissingScope = true
+  const outdated = await upload({ topLevel: true })
+  assert.equal(outdated.statusCode, 403)
+  assert.deepEqual(outdated.json(), { reason: "bot_update_required" })
+  controls.botMissingScope = false
+  controls.botAbsent.add("C1")
+  assert.deepEqual((await upload({ topLevel: true })).json(), { reason: "bot_not_in_channel" })
+  assert.deepEqual((await upload({})).json(), { reason: "bot_not_in_channel" })
+  const refused = await post(2)
+  assert.equal(refused.isError, true)
+  assert.match(refused.content[0].text, /isn’t in that Slack channel/)
+  assert.deepEqual(published(), before)
+  assert.ok(onlyBot())
+  // Adding the bot makes the same request safe to retry.
+  controls.botAbsent.clear()
+  assert.equal((await post(2)).isError, undefined)
+})
+
+test("ordinary sessions still post as Moyai", async t => {
+  const { start, call, controls, sends } = await fixture(t)
+  await start()
+  assert.equal((await call(1, "send_message", { channel: "C1", text: "Shipped" })).isError, undefined)
+  assert.equal(sends[0].username, undefined)
+  assert.ok(controls.writers.every(({ token }) => token === "example-bot"))
+})
+
 test("authorizing separately, upgrading a managed install, and joining approved channels", async t => {
   const { store, workspace, sessions, controls } = await fixture(t)
   const owner = { id: actor.userId, teamId: actor.teamId }
@@ -3682,6 +3772,18 @@ test("authorizing separately, upgrading a managed install, and joining approved 
   assert.equal((await managed.status(owner, bot.id)).needsUpdate, true)
   await managed.start(owner, bot.id, chat.id, "install")
   assert.deepEqual(controls.updatedApps, ["A42"])
+  assert.equal((await managed.status(owner, bot.id)).needsUpdate, false)
+  // Bots that already handle DMs but predate file sharing are asked to update once.
+  const { installation } = (await workspace.current())!
+  const { filesEnabled, ...older } = (await managed.get(installation, bot.id))!
+  assert.equal(filesEnabled, true)
+  assert.equal(older.messagesEnabled, true)
+  await store.updateGatewayGrant(key, async () => box.seal(key, older))
+  assert.equal((await managed.status(owner, bot.id)).needsUpdate, true)
+  assert.equal(controls.updatedApps.length, 1, "opening settings must not add permissions by itself")
+  await managed.start(owner, bot.id, chat.id, "install")
+  assert.deepEqual((controls.manifestUpdates.at(-1) as { oauth_config: { scopes: { bot: string[] } } }).oauth_config.scopes.bot
+    .filter(scope => scope.startsWith("files:")), ["files:read", "files:write"])
   assert.equal((await managed.status(owner, bot.id)).needsUpdate, false)
   assert.deepEqual(await managed.choices(owner, bot.id, "channels"), [
     { id: "C1", name: "dev", joined: true }, { id: "C3", name: "docs", joined: false },
