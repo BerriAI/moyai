@@ -1,9 +1,10 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { CalendarClock, CheckCircle2, ClipboardList, Plus, Settings, Slack, Wrench } from "lucide-react"
+import { CalendarClock, CheckCircle2, ClipboardList, Pencil, Plus, Settings, Slack, Wrench } from "lucide-react"
 import { canEditBot, type Bot, type BotActivity, type Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
+import { BotAvatar } from "./BotAvatar"
 import { BotSchedules } from "./BotSchedules"
 import { BotSharing } from "./BotSharing"
 import { BotTools } from "./BotTools"
@@ -201,7 +202,8 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
     } finally { setBusy(false) }
   }
   return <>
-    <ManagementDialog open title={`${bot?.name ?? session.title} / Settings`} wide
+    <ManagementDialog open wide title={bot?.name ?? session.title} icon={bot && <BotAvatar bot={bot} />}
+      titleAction={editable && <Button variant="ghost" size="icon" aria-label="Edit bot" title="Edit bot" disabled={busy || !!theirs} onClick={() => setEdit(true)}><Pencil size={16} /></Button>}
       onOpenChange={open => { if (!open) select(null) }} footer={<>
         <Button variant="outline" onClick={() => select(null)}>Back to bot</Button>
         {activeTab === "Tools" && <Button disabled={busy || toolDraft === undefined}
@@ -221,7 +223,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
             <p>Workspace members edited this bot. Shared chats use their version. Your chats, tasks, Slack replies and triggers use yours, shown above, until you choose one.</p>
             <details className="management-details" open>
               <summary>Workspace version</summary>
-              <BotDetails settings={theirs} showInstructions />
+              <BotDetails identity settings={theirs} showInstructions />
             </details>
             <div className="management-actions">
               <Button disabled={busy} onClick={() => { const { updatedAt: expectedWorkspaceEdit, ...settings } = theirs; void update({ ...settings, expectedWorkspaceEdit }) }}>Use the workspace version</Button>

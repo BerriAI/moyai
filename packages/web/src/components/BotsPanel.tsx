@@ -18,12 +18,12 @@ const templates = [
   [botTemplates.account, "Prepare for a customer call."],
 ] as const
 
-export function BotDetails({ settings, showInstructions }: {
-  settings: Pick<Bot, "name" | "description" | "avatarIcon" | "avatarColor" | "systemPrompt">; showInstructions: boolean
+// The Settings header already shows the bot's own avatar and name; another version shows its own.
+export function BotDetails({ settings, showInstructions, identity }: {
+  settings: Pick<Bot, "name" | "description" | "avatarIcon" | "avatarColor" | "systemPrompt">; showInstructions: boolean; identity?: boolean
 }) {
   return <dl className="bot-details">
-    <dt>Avatar</dt><dd><BotAvatar bot={settings} /></dd>
-    <dt>Name</dt><dd>{settings.name}</dd>
+    {identity && <><dt>Avatar</dt><dd><BotAvatar bot={settings} /></dd><dt>Name</dt><dd>{settings.name}</dd></>}
     <dt>Description</dt><dd>{settings.description || "No description"}</dd>
     {showInstructions && <><dt>Instructions</dt><dd className="bot-instructions-preview">{settings.systemPrompt || "No instructions"}</dd></>}
   </dl>
@@ -37,6 +37,7 @@ export function BotEditor({ open, onClose, bot, owner = true, onSaved, toolsEnab
   // someone else saved first, the latest one, shown beside the draft.
   const [opened] = React.useState(bot)
   const [latest, setLatest] = React.useState<Bot>()
+  const name = React.useRef<HTMLInputElement>(null)
   const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "portable-default")
   const [blueprints, setBlueprints] = React.useState<Blueprint[]>([])
   const [busy, setBusy] = React.useState(false)
@@ -62,6 +63,7 @@ export function BotEditor({ open, onClose, bot, owner = true, onSaved, toolsEnab
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
     title={bot ? "Edit bot" : draft ? "New bot" : "Choose a template"} wide={!draft}
+    onOpenAutoFocus={event => { if (name.current) { event.preventDefault(); name.current.focus() } }}
     footer={draft ? <>
       {!bot && <Button variant="ghost" disabled={busy} onClick={() => setDraft(null)}>Templates</Button>}
       <Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
@@ -79,11 +81,11 @@ export function BotEditor({ open, onClose, bot, owner = true, onSaved, toolsEnab
       {error && <ErrorNotice>{error}</ErrorNotice>}
       {latest && <details className="management-details" open>
         <summary>Latest saved version</summary>
-        <BotDetails settings={latest} showInstructions />
+        <BotDetails identity settings={latest} showInstructions />
       </details>}
       <div className="bot-identity">
         <BotAvatar bot={draft} />
-        <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
+        <Field label="Name"><input ref={name} autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
       </div>
       <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
       {toolsEnabled && <BotTools compact value={draft.mcpAccess ?? "all"} disabled={busy}

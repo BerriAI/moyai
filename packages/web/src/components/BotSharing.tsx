@@ -1,7 +1,7 @@
 import React from "react"
 import type { Bot, BotChatAccessChange } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { Field } from "./ManagementUI"
+import { Field, Select } from "./ManagementUI"
 
 type Visibility = NonNullable<Bot["visibility"]>
 
@@ -38,13 +38,13 @@ export function BotSharing({ bot, canShareWithTeam, busy, update, refresh }: {
 
   return <section className="bot-sharing" aria-label="Bot sharing">
     <Field label="Visibility">
-      <select className="management-input" value={pending ?? visibility} disabled={busy}
+      <Select value={pending ?? visibility} disabled={busy}
         onChange={event => select(event.target.value as Visibility)}>
         <option value="private">Private</option>
         {(canShareWithTeam || visibility === "team") && <option value="team" hidden={!canShareWithTeam}>My team · Chat only</option>}
         <option value="organization">Everyone in this workspace · Chat only</option>
         <option value="public">Public · Everyone can edit</option>
-      </select>
+      </Select>
     </Field>
     {pending ? <>
       <p role="status">{publishing && "Everyone in this workspace will be able to see and edit this bot’s instructions, name, description and avatar. You choose when to use their edits for your own runs. "}
