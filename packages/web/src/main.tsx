@@ -41,6 +41,7 @@ import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
+import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
 import { composerCommand, composerCommandHelp, findHarness, type ComposerCommand } from "./composerCommands"
 
@@ -1111,7 +1112,7 @@ function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackRetur
   React.useLayoutEffect(initializeAppearance, [])
   const [slack, setSlack] = React.useState(initialSlack)
   return <GatewaySignIn>{(account, update) => {
-    if (!slack) return <App account={account} onAccountChange={update} />
+    if (!slack) return <AccountQueries><App account={account} onAccountChange={update} /></AccountQueries>
     const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
     return slack.signIn ? <SlackSignIn {...props} surface={slack.surface} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
   }}</GatewaySignIn>

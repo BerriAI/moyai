@@ -1193,6 +1193,97 @@ createInterface({ input: process.stdin }).on("line", line => {
     })
   }
 
+  it("reports a retryable busy admission while a checkpoint is in flight and keeps scope fencing", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-busy-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const workspaceDir = join(root, "workspace")
+    await mkdir(workspaceDir, { recursive: true })
+    await writeFile(join(workspaceDir, "work.txt"), "content")
+    const uploadUrl = pathToFileURL(join(root, "checkpoint.tar.gz")).href
+    const started = join(root, "started")
+    const release = join(root, "release")
+    const realTar = execFileSync("sh", ["-c", "command -v tar"]).toString().trim()
+    // Holds the checkpoint archive in flight until the test releases it, so the
+    // admission race is deterministic instead of a timing window.
+    const gatedTar = [
+      "#!/bin/sh",
+      'echo 1 > "$(dirname "$0")/attempts"',
+      `echo "$$" > "${started}"`,
+      `while [ ! -e "${release}" ]; do sleep 0.05; done`,
+      `exec "${realTar}" "$@"`,
+    ].join("\n")
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    t.mock.method(AcpBridge.prototype, "runTurn", async (...[, , , emit]: Parameters<AcpBridge["runTurn"]>) => {
+      emit({ type: "complete", text: "admitted", blankFinal: false })
+    })
+    const scope = (await app.inject("/activity")).json().turnAdmissionScope as string
+    const headers = { [RUNNER_TURN_SCOPE_HEADER]: scope }
+    const turnPayload = { ...restoreTurnPayload("busy-run", uploadUrl), restoreUrl: undefined }
+    await withStubTar(t, gatedTar, async () => {
+      const checkpoint = app.inject({
+        method: "POST", url: "/checkpoint", headers,
+        payload: { sessionId: "session", writerEpoch: 1, uploadUrl },
+      })
+      let finished: Awaited<typeof checkpoint>
+      try {
+        const deadline = performance.now() + 5_000
+        while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
+        await access(started)
+
+        // The activity probe tells the server up front that no turn can be admitted.
+        const activity = (await app.inject("/activity")).json()
+        assert.equal(activity.resetting, true)
+        assert.equal(activity.canStartTurn, false)
+        assert.equal(activity.canRelease, true)
+        assert.match(activity.reason, /busy/i)
+        assert.equal(activity.turnAdmissionScope, scope)
+
+        // A submission holding the current reservation gets a typed, retryable busy
+        // conflict that proves nothing was admitted…
+        const busy = await app.inject({ method: "POST", url: "/turns", headers, payload: turnPayload })
+        assert.equal(busy.statusCode, 409)
+        assert.equal(busy.json().code, "RUNNER_BUSY")
+        assert.equal(busy.json().reason, "resetting")
+
+        // …while scope and legacy fencing keep their hard stale-writer conflicts.
+        const stale = await app.inject({
+          method: "POST", url: "/turns", headers: { [RUNNER_TURN_SCOPE_HEADER]: randomUUID() }, payload: turnPayload,
+        })
+        assert.equal(stale.statusCode, 409)
+        assert.equal(stale.json().code, "STALE_WRITER")
+        assert.match(stale.json().error, /admission scope changed/)
+        const legacy = await app.inject({ method: "POST", url: "/turns", payload: turnPayload })
+        assert.equal(legacy.statusCode, 409)
+        assert.equal(legacy.json().code, "STALE_WRITER")
+
+        // Recovery journal reads with the reservation report busy instead of the
+        // ambiguous 404 that would trigger zero-cursor resubmission mid-mutation.
+        const replay = "/turns/busy-run/events?sessionId=session&epoch=1&after=0"
+        const busyReplay = await app.inject({ url: replay, headers })
+        assert.equal(busyReplay.statusCode, 409)
+        assert.equal(busyReplay.json().code, "RUNNER_BUSY")
+        assert.equal((await app.inject(replay)).statusCode, 404)
+        const staleReplay = await app.inject({ url: replay, headers: { [RUNNER_TURN_SCOPE_HEADER]: randomUUID() } })
+        assert.equal(staleReplay.statusCode, 409)
+        assert.equal(staleReplay.json().code, "STALE_WRITER")
+      } finally {
+        await writeFile(release, "1")
+        finished = await checkpoint
+      }
+      assert.equal(finished.statusCode, 200, finished.body)
+
+      // The reservation survived the busy window: the identical submission is
+      // admitted with the same scope, session, and writer epoch.
+      const after = (await app.inject("/activity")).json()
+      assert.equal(after.resetting, undefined)
+      assert.equal(after.turnAdmissionScope, scope)
+      const admitted = await app.inject({ method: "POST", url: "/turns", headers, payload: turnPayload })
+      assert.equal(admitted.statusCode, 200, admitted.body)
+      assert.match(admitted.body, /"type":"complete"/)
+    })
+  })
+
   const lateWriteEnotempty = (dir: string) => Object.assign(
     new Error(`ENOTEMPTY: directory not empty, rmdir '${dir}'`),
     { code: "ENOTEMPTY", syscall: "rmdir", path: dir },
