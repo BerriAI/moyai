@@ -46,10 +46,8 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
   // session (where the new value lands only after the PATCH) stays responsive.
   const [pending, setPending] = React.useState<ReasoningEffort | null>()
   const stops = React.useRef<Array<HTMLButtonElement | null>>([])
+  const request = React.useRef(0)
   const group = React.useId()
-
-  // The session value arrives through props after the server applies it.
-  React.useEffect(() => { setPending(undefined) }, [value])
 
   React.useEffect(() => {
     setEfforts(undefined)
@@ -72,11 +70,15 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
   const at = (index: number) => `calc(16px + (100% - 32px) * ${position(index, efforts.length)})`
 
   const select = (effort: ReasoningEffort | null) => {
+    const token = ++request.current
     setPending(effort)
-    // A void onChange (the composer fires its PATCH without returning it) gives
-    // no completion signal; the pending value then clears when `value` catches
-    // up, via the effect below. A rejected promise rolls the control back.
-    Promise.resolve(onChange(effort)).catch(() => setPending(undefined))
+    // The composer resolves only once its PATCH settles, so `value` already
+    // holds the outcome when pending clears: the new level, or — after a
+    // failure — the old one, rolling the control back and allowing a retry.
+    // Only the newest request may clear, so a slow early save cannot wipe a
+    // newer selection.
+    const settle = () => { if (request.current === token) setPending(undefined) }
+    Promise.resolve(onChange(effort)).then(settle, settle)
   }
   const goTo = (index: number) => {
     if (index === selectedIndex) return
