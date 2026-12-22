@@ -467,9 +467,9 @@ export const api = {
     sessionWakes?: LiveSessionWake[]
   }>("/api/automations"),
   createAutomation: (body: Partial<Automation>) =>
-    req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
+    req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
-    req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+    req<{ automation: Automation; webhookUrl?: string | null }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteAutomation: (id: string) =>
     req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),
   cancelSessionWake: (id: string) =>
