@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import type { ChatSurfaceId } from "../agentchat/types.js"
 import { BotPolicy } from "./bot-policy.js"
 
 export interface TaskRequest {
@@ -15,11 +16,12 @@ export interface TaskRequest {
   automationAttempt?: number
   prompt: string
   userAuthored?: boolean
-  initiator?: { source: "web" | "slack"; userId: string }
+  initiator?: { source: "web" | ChatSurfaceId; userId: string }
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
   prepared?: Session
+  reasoningEffort?: Session["reasoningEffort"]
   modelId?: string
   background?: boolean
   /** The owner delegated from a private web session. */

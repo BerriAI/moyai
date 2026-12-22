@@ -71,7 +71,7 @@ export function BotSharing({ bot, canShareWithTeam, busy, update, refresh }: {
           onClick={() => void update({ chatAccess: { removeUserId: guest.userId } })}>Remove</Button>
       </li>)}</ul>
     </> : <p className="management-muted">{visibility === "public"
-      ? "Workspace members can edit general settings. Only you manage sharing, tools, Slack and automations."
+      ? "Workspace members can edit general settings. Only you manage sharing, tools, Slack and triggers."
       : "Only you can edit this bot. Each person gets a separate chat."} Your chats and work stay private.</p>}
   </section>
 }

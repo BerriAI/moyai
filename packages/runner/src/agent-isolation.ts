@@ -34,8 +34,11 @@ export function isolatedHarness(executable: string, args: string[]) {
   throw new Error("Isolated harness executable is unavailable.")
 }
 
-export function signalIsolatedHarness(group: number, signal: "SIGTERM" | "SIGKILL") {
+export function signalIsolatedHarness(group: number, signal: "SIGTERM" | "SIGKILL"): boolean {
   try {
     execFileSync(control, ["signal", String(group), signal === "SIGTERM" ? "TERM" : "KILL"], { timeout: 1_000, env: {} })
-  } catch {}
+    return true
+  } catch {
+    return false
+  }
 }

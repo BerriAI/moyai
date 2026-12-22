@@ -1,5 +1,5 @@
 import type { IncomingHttpHeaders } from "node:http"
-import type { FastifyInstance, FastifyRequest } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import {
   context,
   defaultTextMapGetter,
@@ -12,6 +12,8 @@ import {
   trace,
   type Attributes,
   type Context,
+  type Meter,
+  type MeterProvider,
   type Span,
   type Tracer,
 } from "@opentelemetry/api"
@@ -104,8 +106,6 @@ export function currentTracestate(ctx: Context = context.active()): string | und
   return injectTraceHeaders({}, ctx).tracestate
 }
 
-const meter = metrics.getMeter("moyai-server", "2.0.0")
-
 export function observePostgresPool(
   pool: { totalCount: number; idleCount: number; waitingCount: number },
   name: "main" | "checkpoint",
@@ -127,29 +127,51 @@ export function observePostgresPool(
   return () => poolMeter.removeBatchObservableCallback(collect, instruments)
 }
 
-export const moyaiMetrics = {
-  warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
-    description: "Number of sandbox allocations served from warm pool",
-  }),
-  warmPoolMisses: meter.createCounter("moyai.sandbox.warm_pool_misses", {
-    description: "Number of sandbox allocations that missed warm pool",
-  }),
-  timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
-    description: "Latency from run start to first streamed token",
-    unit: "ms",
-  }),
-  checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
-    description: "Duration of workspace + harness state checkpointing",
-    unit: "ms",
-  }),
-  runFailures: meter.createCounter("moyai.run.failures", {
-    description: "Total failed runs",
-  }),
+function createMoyaiMetrics(meter: Meter) {
+  return {
+    warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
+      description: "Number of sandbox allocations served from warm pool",
+    }),
+    warmPoolMisses: meter.createCounter("moyai.sandbox.warm_pool_misses", {
+      description: "Number of sandbox allocations that missed warm pool",
+    }),
+    timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
+      description: "Latency from run start to first streamed token",
+      unit: "ms",
+    }),
+    resumedTimeToFirstOutputMs: meter.createHistogram("moyai.run.resumed_time_to_first_output_ms", {
+      description: "Latency from run recovery to first streamed delta on a reattached runner stream",
+      unit: "ms",
+    }),
+    checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
+      description: "Duration of workspace + harness state checkpointing",
+      unit: "ms",
+    }),
+    runFailures: meter.createCounter("moyai.run.failures", {
+      description: "Total failed runs",
+    }),
+    runOutcomes: meter.createCounter("moyai.run.outcomes", {
+      description: "Finalized runs by outcome",
+    }),
+  }
+}
+
+const metricsByProvider = new WeakMap<MeterProvider, ReturnType<typeof createMoyaiMetrics>>()
+
+export function getMoyaiMetrics() {
+  const provider = metrics.getMeterProvider()
+  let instruments = metricsByProvider.get(provider)
+  if (!instruments) {
+    instruments = createMoyaiMetrics(provider.getMeter("moyai-server", "2.0.0"))
+    metricsByProvider.set(provider, instruments)
+  }
+  return instruments
 }
 
 export interface WithSpanOptions {
   kind?: SpanKind
   parentContext?: Context
+  earlyParent?: boolean
 }
 
 export async function withSpan<T>(
@@ -158,12 +180,17 @@ export async function withSpan<T>(
   fn: (span: Span, traceparent: string) => Promise<T>,
   options: WithSpanOptions = {},
 ): Promise<T> {
-  const parent = options.parentContext ?? context.active()
-  return getTracer().startActiveSpan(
-    name,
-    { kind: options.kind ?? SpanKind.INTERNAL, attributes },
-    parent,
-    async (span) => {
+  const tracer = getTracer()
+  let parent = options.parentContext ?? context.active()
+  if (options.earlyParent) {
+    const start = tracer.startSpan(`${name}.start`, { attributes }, parent)
+    start.end()
+    parent = trace.setSpan(parent, start)
+  }
+  const span = tracer.startSpan(name, { kind: options.kind ?? SpanKind.INTERNAL, attributes }, parent)
+  return context.with(
+    options.earlyParent ? parent : trace.setSpan(parent, span),
+    async () => {
       const traceparent = currentTraceparent(context.active()) ?? ""
       let statusExplicitlySet = false
       const originalSetStatus = span.setStatus.bind(span)
@@ -194,6 +221,12 @@ export async function withSpan<T>(
 export interface HttpTelemetryOptions {
   ignoredPaths?: string[]
   resolveFallbackTraceparent?: (request: FastifyRequest) => string | undefined
+}
+
+const httpErrorDetails = new WeakMap<FastifyReply, string>()
+
+export function setHttpErrorDetail(reply: FastifyReply, detail: string): void {
+  httpErrorDetails.set(reply, detail)
 }
 
 export function registerHttpTelemetry(
@@ -252,8 +285,10 @@ export function registerHttpTelemetry(
     if (span) {
       spans.delete(request)
       span.setAttribute("http.response.status_code", reply.statusCode)
+      const detail = httpErrorDetails.get(reply)
+      if (detail) span.setAttribute("moyai.gateway.error_detail", detail)
       if (reply.statusCode >= 500) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${reply.statusCode}` })
+        span.setStatus({ code: SpanStatusCode.ERROR, message: detail ? `HTTP ${reply.statusCode}: ${detail}` : `HTTP ${reply.statusCode}` })
       } else {
         span.setStatus({ code: SpanStatusCode.OK })
       }

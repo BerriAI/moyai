@@ -1,5 +1,4 @@
 import type { FastifyInstance } from "fastify"
-import websocket from "@fastify/websocket"
 import { ComputerActionSchema, ComputerStreamSchema, type RunnerTurnRequest } from "@moyai/shared"
 import { StaleWriterError } from "../activity.js"
 import { registerTurnMcp } from "../turn-mcp.js"
@@ -14,7 +13,6 @@ export function registerComputer(app: FastifyInstance) {
   let epoch: number | undefined
   let turn: AbortSignal | undefined
 
-  void app.register(websocket, { options: { maxPayload: 1024 * 1024 } })
   const mcp = registerTurnMcp(app, "/computer/mcp")
 
   void app.register(async routes => {
@@ -68,6 +66,7 @@ export function registerComputer(app: FastifyInstance) {
   return {
     get busy() { return computer.busy },
     get hasHumanControl() { return computer.hasHumanControl },
+    helperPids() { return computer.helperPids() },
     readCapture(path: string) { return turn && !turn.aborted ? computer.readCapture(path) : undefined },
     async reset() {
       ownerKey = undefined

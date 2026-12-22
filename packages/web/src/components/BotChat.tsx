@@ -14,8 +14,8 @@ import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 
 type BotView = "work" | "needs-you" | "settings"
 const workPageSize = 30
-const settingsTabs = ["General", "Tools", "Slack", "Automations"] as const
-const settingsIcons = { General: Settings, Tools: Wrench, Slack, Automations: CalendarClock }
+const settingsTabs = ["General", "Tools", "Slack", "Triggers"] as const
+const settingsIcons = { General: Settings, Tools: Wrench, Slack, Triggers: CalendarClock }
 function returningFromSlack(search: string) {
   const query = new URLSearchParams(search)
   return query.has("bot_slack") || query.has("bot_slack_error")
@@ -32,6 +32,7 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
   const [view, setView] = React.useState<BotView | null>(null)
   const interacted = React.useRef(false)
   const request = React.useRef(0)
+  const botRequest = React.useRef(0)
   const workPages = React.useRef(1)
   const previousWorkCount = React.useRef<number>(undefined)
   const loadedWorkCount = React.useRef(0)
@@ -73,22 +74,35 @@ export function useBotChatView(botId: string | undefined, revision: string, tool
   }, [botId])
   const loadBot = React.useCallback(async () => {
     if (!botId) return
+    const id = ++botRequest.current
     try {
       const result = await api.listBots()
+      if (botRequest.current !== id) return
       const found = result.bots.find(item => item.id === botId)
       if (!found) throw new Error("Bot not found.")
       setBot(found)
       setCanShareWithTeam(result.canShareWithTeam === true)
       setBotError("")
-    } catch (cause) { setBot(undefined); setBotError(errorMessage(cause)) }
+    } catch (cause) {
+      if (botRequest.current === id) {
+        setBot(undefined)
+        setBotError(errorMessage(cause))
+      }
+    }
   }, [botId])
-  React.useEffect(() => { void loadBot() }, [loadBot])
   const select = (next: BotView | null) => {
     interacted.current = true
+    if (next === "settings") {
+      setBot(undefined)
+      setBotError("")
+      void loadBot()
+    }
     setView(next)
-    // Other members can edit a public bot, so settings open on what is saved now.
-    if (next === "settings") void loadBot()
   }
+  React.useEffect(() => {
+    void loadBot()
+    return () => { botRequest.current++ }
+  }, [loadBot])
   React.useEffect(() => {
     if (!botId) return
     void refresh()
@@ -204,7 +218,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
         : activeTab === "General" ? <div className="bot-general">
           <BotDetails settings={bot} showInstructions={!!editable} />
           {theirs && <>
-            <p>Workspace members edited this bot. Shared chats use their version. Your chats, tasks, Slack replies and automations use yours, shown above, until you choose one.</p>
+            <p>Workspace members edited this bot. Shared chats use their version. Your chats, tasks, Slack replies and triggers use yours, shown above, until you choose one.</p>
             <details className="management-details" open>
               <summary>Workspace version</summary>
               <BotDetails settings={theirs} showInstructions />
@@ -214,7 +228,8 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
               <Button variant="outline" disabled={busy} onClick={() => void update({ workspaceEdit: null, expectedWorkspaceEdit: theirs.updatedAt })}>Keep my version for everyone</Button>
             </div>
           </>}
-          {owner ? <BotSharing bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update} refresh={() => void model.loadBot()} />
+          {owner ? <BotSharing bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update}
+            refresh={async () => { setBusy(true); await model.loadBot(); setBusy(false) }} />
             : <p className="management-muted">{editable ? "Everyone in this workspace can edit this public bot’s general settings."
               : "You have chat access. Only the owner can edit this bot."}</p>}
           {error && !confirm && <ErrorNotice>{error}</ErrorNotice>}

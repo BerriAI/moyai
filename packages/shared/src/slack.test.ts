@@ -74,7 +74,7 @@ test("manifest review keeps app-specific features, scopes, events and configures
   assert.deepEqual(updated.features.bot_user, existing.features.bot_user)
   assert.deepEqual(updated.features.shortcuts, existing.features.shortcuts)
   assert.deepEqual(updated.oauth_config.scopes.user, ["search:read", "app_configurations:write", "managed_apps:install", "app_configurations:read"])
-  assert.deepEqual(updated.oauth_config.scopes.bot, ["files:read", "chat:write", "app_mentions:read", "im:history", "channels:history", "groups:history", "users:read", "channels:read", "groups:read", "files:write", "reactions:write"])
+  assert.deepEqual(updated.oauth_config.scopes.bot, ["files:read", "chat:write", "app_mentions:read", "im:history", "channels:history", "groups:history", "users:read", "channels:read", "groups:read", "files:write", "reactions:write", "chat:write.customize"])
   assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl, botRedirectUrl])
   assert.deepEqual(updated.settings.event_subscriptions, {
     request_url: urls.eventsUrl,
@@ -100,6 +100,26 @@ test("new apps get the same OAuth + Events API requirements and malformed sectio
   assert.ok(reviewSlackManifest(updated, urls).checks.every(check => check.ok))
   assert.throws(() => reviewSlackManifest({}), /display_information/)
   assert.throws(() => reviewSlackManifest({ ...app, oauth_config: { scopes: { bot: "chat:write" } } }), /oauth_config.scopes.bot/)
+})
+
+test("manifest review flags missing or mismatched Options Load URLs even when the Request URL is correct", () => {
+  const app = { display_information: { name: "Commit" } }
+  for (const optionsUrl of [undefined, "https://example.test/other", urls.interactiveUrl]) {
+    const input = {
+      ...app,
+      settings: { interactivity: {
+        is_enabled: true,
+        request_url: urls.interactiveUrl,
+        message_menu_options_url: optionsUrl,
+      } },
+    }
+    const { checks, updated } = reviewSlackManifest(input, urls)
+    assert.deepEqual(checks.filter(check => ["Interactivity URL", "Options Load URL"].includes(check.label)), [
+      { label: "Interactivity URL", ok: true },
+      { label: "Options Load URL", ok: optionsUrl === urls.interactiveUrl },
+    ])
+    assert.equal(updated.settings.interactivity.message_menu_options_url, urls.interactiveUrl)
+  }
 })
 
 test("Slack permalinks identify the thread only for replies with a known root", () => {

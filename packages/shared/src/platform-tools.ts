@@ -7,7 +7,7 @@ export type PlatformCallerRole = z.infer<typeof PlatformCallerRoleSchema>
 export const PlatformToolAccessSchema = z.enum(["read", "write"])
 export type PlatformToolAccess = z.infer<typeof PlatformToolAccessSchema>
 
-export const PlatformFeatureIdSchema = z.enum(["automations", "schedules", "sessions", "bots"])
+export const PlatformFeatureIdSchema = z.enum(["automations", "schedules", "sessions", "bots", "outcomes"])
 export type PlatformFeatureId = z.infer<typeof PlatformFeatureIdSchema>
 
 export const PlatformToolSpecSchema = z.object({
@@ -33,11 +33,20 @@ export const PlatformToolCatalogSchema = z.object({
     schedules: PlatformFeatureSpecSchema,
     sessions: PlatformFeatureSpecSchema,
     bots: PlatformFeatureSpecSchema,
+    outcomes: PlatformFeatureSpecSchema,
   }),
 })
 export type PlatformToolCatalog = z.infer<typeof PlatformToolCatalogSchema>
 
 export const PLATFORM_TOOLS_CATALOG: PlatformToolCatalog = PlatformToolCatalogSchema.parse(rawCatalog)
+
+export const orchestrationToolErrorClasses = [
+  "orchestration.turn_ended", "orchestration.scope_denied", "orchestration.invalid_schedule",
+  "orchestration.webhook_unconfigured", "orchestration.pr_access_unverified", "orchestration.pr_closed",
+  "orchestration.not_found_or_inaccessible", "orchestration.invalid_target", "orchestration.task_limit",
+  "orchestration.operation_conflict", "orchestration.operation_failed",
+] as const
+export type OrchestrationToolErrorClass = typeof orchestrationToolErrorClasses[number]
 
 export interface ResolvedPlatformFeatures {
   version: string
