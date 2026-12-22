@@ -20,6 +20,22 @@ export function timeAgo(at: Date, now = Date.now()) {
   return date.format(at)
 }
 
+/** One shared minute tick so relative times and the Finished window stay current without new data. */
+const clockListeners = new Set<() => void>()
+let clockTimer: ReturnType<typeof setInterval> | undefined
+let clockNow = Date.now()
+function subscribeClock(listener: () => void) {
+  clockListeners.add(listener)
+  clockTimer ??= setInterval(() => { clockNow = Date.now(); clockListeners.forEach(notify => notify()) }, 60_000)
+  return () => {
+    clockListeners.delete(listener)
+    if (!clockListeners.size && clockTimer) { clearInterval(clockTimer); clockTimer = undefined }
+  }
+}
+function useMinuteClock() {
+  return React.useSyncExternalStore(subscribeClock, () => clockNow, () => clockNow)
+}
+
 /** A session that went quiet within this window still reads as freshly finished. */
 const FINISHED_WINDOW_MS = 6 * 3600_000
 
@@ -31,13 +47,15 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
     case "allocating": case "running": case "checkpointing": return { tone: "working", label: "Working" }
     case "waiting_approval": return { tone: "attention", label: "Needs approval" }
     case "failed": return { tone: "failed", label: "Failed" }
+    case "archived": return { tone: "quiet", label: "Archived" }
   }
   const goal = session.goal?.state
   if (goal === "blocked") return { tone: "attention", label: goalStateLabel.blocked }
   if (goal === "active" || goal === "verifying") return { tone: "working", label: goalStateLabel[goal] }
+  if (goal === "paused") return { tone: "quiet", label: "Goal paused" }
   const lastActive = Date.parse(session.lastActiveAt)
-  // A session nobody has prompted yet has nothing to have finished.
-  if (session.status === "idle" && session.lastUserMessage && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
+  // A session with no recorded events never ran, so it has nothing to have finished.
+  if (session.status === "idle" && session.latestEventSeq > 0 && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
   return { tone: "quiet", label: timeAgo(sent, now) }
 }
 
@@ -115,6 +133,7 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
   row: Row; child?: boolean
 }) {
   const showSlackSource = isSlack && !child
+  useMinuteClock() // Re-render each minute; rowState reads the current time itself.
   const { tone, label } = rowState(session, sent)
   const prs = session.pullRequests?.length ?? 0
   const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />

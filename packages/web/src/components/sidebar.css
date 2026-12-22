@@ -91,6 +91,10 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-byline > * + *::before { content: "·"; margin-right: 6px; color: var(--ui-muted); }
 .session-source { display: inline-flex; align-items: center; }
 /* Color carries the state: blue while working, amber when it needs you, red on failure, green when just finished. */
+/* At narrow widths the state label truncates instead of running under the row's action buttons. */
+.session-byline { overflow: hidden; }
+.session-byline > * { flex: none; }
+.session-byline > .session-state { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-state[data-tone="working"] { color: var(--ui-accent); }
 .session-state[data-tone="attention"] { color: var(--ui-warning); }
 .session-state[data-tone="failed"] { color: var(--ui-danger); }
