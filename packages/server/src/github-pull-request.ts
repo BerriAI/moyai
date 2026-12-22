@@ -1,6 +1,6 @@
-import type { PullRequestCheck, PullRequestDetails, PullRequestFile, PullRequestRef, PullRequestReview } from "@moyai/shared"
+import type { PullRequestAction, PullRequestCheck, PullRequestDetails, PullRequestFile, PullRequestMergeMethod, PullRequestMergeState, PullRequestRef, PullRequestReview } from "@moyai/shared"
 import { z } from "zod"
-import { GitHubAccessError, type GitHubAccess } from "./github.js"
+import { GitHubAccessError, GitHubApiError, type GitHubAccess } from "./github.js"
 import { fetchChecksSnapshot, readApiJson, repoPath } from "./routes/github-tools.js"
 
 const PAGE = 100
@@ -16,6 +16,8 @@ const PullSchema = z.object({
   state: z.enum(["open", "closed"]),
   merged: z.boolean(),
   draft: z.boolean().default(false),
+  mergeable: z.boolean().nullish(),
+  mergeable_state: z.string().default("unknown"),
   head: z.object({ ref: z.string(), sha: z.string() }),
   base: z.object({ ref: z.string(), repo: z.object({ full_name: z.string() }) }),
   additions: z.number(),
@@ -30,6 +32,9 @@ const FileSchema = z.object({
   deletions: z.number(),
   sha: z.string().nullable(),
   patch: z.string().optional(),
+})
+const RepositorySchema = z.object({
+  allow_squash_merge: z.boolean().optional(), allow_merge_commit: z.boolean().optional(), allow_rebase_merge: z.boolean().optional(),
 })
 const ReviewSchema = z.object({ user: z.object({ login: z.string() }).nullable(), state: z.string() })
 
@@ -84,16 +89,35 @@ function parse<T extends z.ZodTypeAny>(schema: T, value: unknown): z.output<T> {
   return parsed.data
 }
 
-/** Everything the pull request panel shows, read with the user's own GitHub access. */
-export async function pullRequestDetails(github: Pick<GitHubAccess, "apiRequest">, userId: string,
-  { repository, number }: PullRequestRef): Promise<PullRequestDetails> {
-  const base = repoPath(repository)
-  const read = async (path: string, headers?: Record<string, string>) => {
-    const response = await github.apiRequest(userId, `${base}/${path}`, { repository, headers })
+function mergeState(pull: z.output<typeof PullSchema>): PullRequestMergeState {
+  if (pull.draft) return "draft"
+  switch (pull.mergeable_state) {
+    case "clean":
+    case "has_hooks": return "ready"
+    case "unstable": return "unstable"
+    case "dirty": return "conflicts"
+    case "behind": return "behind"
+    // GitHub works this out in the background after a push.
+    case "unknown": return "checking"
+    default: return "blocked"
+  }
+}
+
+type PullRequestGitHub = Pick<GitHubAccess, "apiRequest" | "linkedUserPermissions">
+
+function reader(github: PullRequestGitHub, userId: string, repository: string) {
+  return async (path: string, options: { headers?: Record<string, string>; method?: string; body?: string; mode?: "linked-user" } = {}) => {
+    const response = await github.apiRequest(userId, `${repoPath(repository)}${path && `/${path}`}`, { repository, ...options })
     // A 401 from Moyai means signed out, so GitHub's must not pass through as one.
     if (response.status === 401) throw new GitHubAccessError("GitHub rejected your connection. Reconnect your GitHub account and try again.", 403)
     return readApiJson(response)
   }
+}
+
+/** Everything the pull request panel shows, read with the user's own GitHub access. */
+export async function pullRequestDetails(github: PullRequestGitHub, userId: string,
+  { repository, number }: PullRequestRef): Promise<PullRequestDetails> {
+  const read = reader(github, userId, repository)
   const pages = async <T extends z.ZodTypeAny>(path: string, item: T, max: number) => {
     const items: z.output<T>[] = []
     for (let page = 1; items.length < max; page++) {
@@ -104,12 +128,21 @@ export async function pullRequestDetails(github: Pick<GitHubAccess, "apiRequest"
     return items
   }
   // The rendered body carries signed links, so images in private repositories load.
-  const pull = parse(PullSchema, await read(`pulls/${number}`, { accept: "application/vnd.github.full+json" }))
-  const [files, checks, reviews] = await Promise.all([
+  const pull = parse(PullSchema, await read(`pulls/${number}`, { headers: { accept: "application/vnd.github.full+json" } }))
+  const [files, checks, reviews, settings, permissions] = await Promise.all([
     pages(`pulls/${number}/files`, FileSchema, MAX_FILES),
     fetchChecksSnapshot(github, userId, repository, pull.head.sha).then(latestChecks, () => null),
     pages(`pulls/${number}/reviews`, ReviewSchema, MAX_REVIEWS).then(latestReviews, () => null),
+    // Neither is needed to read the pull request, so a failure only holds back merging.
+    read("").then(value => parse(RepositorySchema, value), (): z.output<typeof RepositorySchema> => ({})),
+    github.linkedUserPermissions(userId, repository).catch(() => undefined),
   ])
+  const mergeMethods: PullRequestMergeMethod[] = [
+    // GitHub leaves these out for readers, who cannot merge anyway.
+    ...settings.allow_squash_merge ? ["squash" as const] : [],
+    ...settings.allow_merge_commit ? ["merge" as const] : [],
+    ...settings.allow_rebase_merge ? ["rebase" as const] : [],
+  ]
   return {
     repository: pull.base.repo.full_name,
     number: pull.number,
@@ -133,5 +166,36 @@ export async function pullRequestDetails(github: Pick<GitHubAccess, "apiRequest"
       ...(file.patch !== undefined && { patch: file.patch }),
     })),
     checks, reviews,
+    mergeState: mergeState(pull),
+    mergeMethods,
+    access: permissions === undefined ? "unavailable" : !permissions ? "not_connected" : permissions.push ? "write" : "read",
+  }
+}
+
+/** Merge, close or reopen as the user's own linked account, never the GitHub App. */
+export async function changePullRequest(github: PullRequestGitHub, userId: string, input: PullRequestAction): Promise<void> {
+  const request = reader(github, userId, input.repository)
+  const path = `pulls/${input.number}`
+  if (input.action !== "merge") {
+    await request(path, { method: "PATCH", mode: "linked-user", body: JSON.stringify({ state: input.action === "close" ? "closed" : "open" }) })
+    return
+  }
+  // GitHub lets an administrator merge past branch rules without a warning, so check its verdict first.
+  const pull = parse(PullSchema, await request(path, { mode: "linked-user" }))
+  if (pull.state !== "open") throw new GitHubAccessError("This pull request is no longer open.", 409)
+  if (pull.head.sha !== input.headSha) throw new GitHubAccessError("New commits were pushed since you opened this. Refresh and review them before merging.", 409)
+  const state = mergeState(pull)
+  if (state === "checking") throw new GitHubAccessError("GitHub is still checking whether this can merge. Try again in a moment.", 409)
+  if (state !== "ready" && state !== "unstable") throw new GitHubAccessError("GitHub is blocking this merge. Refresh to see why.", 409)
+  try {
+    await request(`${path}/merge`, {
+      method: "PUT", mode: "linked-user",
+      body: JSON.stringify({ merge_method: input.method, sha: input.headSha, ...(input.commitTitle && input.method !== "rebase" && { commit_title: input.commitTitle }) }),
+    })
+  } catch (error) {
+    if (error instanceof GitHubApiError && error.failureStatus === 409) {
+      throw new GitHubAccessError("New commits were pushed since you opened this. Refresh and review them before merging.", 409)
+    }
+    throw error
   }
 }

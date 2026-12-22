@@ -3,9 +3,9 @@ import { it } from "node:test"
 import Fastify from "fastify"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
-import { latestChecks, latestReviews, pullRequestDetails } from "./github-pull-request.js"
+import { changePullRequest, latestChecks, latestReviews, pullRequestDetails } from "./github-pull-request.js"
 import { createServer } from "./index.js"
-import type { GitHubAccess } from "./github.js"
+import { GitHubAccessError, type GitHubAccess } from "./github.js"
 import { WarmEndpointPoolProvider } from "./runtime/opensandbox.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
 
@@ -14,21 +14,24 @@ const pull = {
   number: 7, html_url: "https://github.com/Example/project/pull/7", title: "Fix the slider", body_html: "<p>Why</p>",
   user: { login: "author" }, state: "open", merged: false, draft: false,
   head: { ref: "fix/slider", sha }, base: { ref: "main", repo: { full_name: "Example/project" } },
-  additions: 3, deletions: 1, changed_files: 101,
+  additions: 3, deletions: 1, changed_files: 101, mergeable_state: "clean",
 }
 const file = (name: string, extra = {}) => ({ filename: name, status: "modified", additions: 1, deletions: 0, sha: "b", patch: "@@ -1 +1 @@", ...extra })
 const run = (id: number, name: string, conclusion: string | null, status = "completed") => ({ id, name, status, conclusion, html_url: `https://ci.test/${id}` })
 
 function fakeGitHub(overrides: Record<string, () => Response> = {}) {
-  const calls: { userId?: string; path: string; accept?: string }[] = []
-  const github: Pick<GitHubAccess, "apiRequest"> = {
+  const calls: { userId?: string; path: string; accept?: string; method?: string; mode?: string; body?: unknown }[] = []
+  const github: Pick<GitHubAccess, "apiRequest" | "linkedUserPermissions"> = {
+    linkedUserPermissions: async () => ({ push: true }),
     async apiRequest(userId, path, options) {
-      calls.push({ userId, path, accept: options.headers?.accept })
-      const resource = path.replace(/^\/repos\/example\/project\//, "")
+      calls.push({ userId, path, accept: options.headers?.accept, method: options.method, mode: options.mode, body: options.body && JSON.parse(String(options.body)) })
+      const resource = path.replace(/^\/repos\/example\/project\/?/, "")
       const override = overrides[resource.split("?")[0]!]
       if (override) return override()
       switch (resource) {
+        case "": return Response.json({ allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: true })
         case "pulls/7": return Response.json(pull)
+        case "pulls/7/merge": return Response.json({ merged: true })
         case "pulls/7/files?per_page=100&page=1": return Response.json(Array.from({ length: 100 }, (_, i) => file(`src/${i}.ts`)))
         case "pulls/7/files?per_page=100&page=2": return Response.json([
           file("new.png", { previous_filename: "old.png", status: "renamed", patch: undefined }),
@@ -52,6 +55,9 @@ it("reads a pull request with every page of files and GitHub's rendered descript
   assert.deepEqual(details.files.at(-1), { path: "new.png", from: "old.png", status: "renamed", additions: 1, deletions: 0, sha: "b" })
   assert.deepEqual(details.checks, [{ name: "verify", state: "passed", url: "https://ci.test/1" }])
   assert.deepEqual(details.reviews, [{ author: "reviewer", state: "approved" }])
+  assert.deepEqual(details.mergeMethods, ["squash", "rebase"])
+  assert.equal(details.mergeState, "ready")
+  assert.equal(details.access, "write")
   assert.equal(calls[0]!.accept, "application/vnd.github.full+json")
   assert.ok(calls.every(call => call.userId === "user-1"))
 })
@@ -67,6 +73,50 @@ it("reports unavailable checks and reviews as unknown, not as passing", async ()
 it("does not pass GitHub's 401 on, which the web app reads as signed out", async () => {
   const { github } = fakeGitHub({ "pulls/7": () => Response.json({ message: "Bad credentials" }, { status: 401 }) })
   await assert.rejects(pullRequestDetails(github, "user-1", { repository: "example/project", number: 7 }), { statusCode: 403, message: /Reconnect/ })
+})
+
+const merge = { repository: "example/project", number: 7, action: "merge" as const, method: "squash" as const, headSha: sha, commitTitle: "Fix (#7)" }
+
+it("merges the reviewed commit as the user's linked account", async () => {
+  const { github, calls } = fakeGitHub()
+  await changePullRequest(github, "user-1", merge)
+  assert.ok(calls.every(call => call.mode === "linked-user" && call.userId === "user-1"))
+  assert.deepEqual(calls.at(-1)!.body, { merge_method: "squash", sha, commit_title: "Fix (#7)" })
+  assert.equal(calls.at(-1)!.method, "PUT")
+})
+
+it("never asks GitHub to merge what it blocks, or commits the user has not seen", async () => {
+  const cases: [Record<string, unknown>, RegExp][] = [
+    [{ mergeable_state: "blocked" }, /blocking/], [{ mergeable_state: "dirty" }, /blocking/], [{ mergeable_state: "behind" }, /blocking/],
+    [{ draft: true }, /blocking/], [{ mergeable_state: "unknown" }, /still checking/], [{ state: "closed" }, /no longer open/],
+    [{ head: { ref: "fix/slider", sha: "c".repeat(40) } }, /New commits/],
+  ]
+  for (const [change, message] of cases) {
+    const { github, calls } = fakeGitHub({ "pulls/7": () => Response.json({ ...pull, ...change }) })
+    await assert.rejects(changePullRequest(github, "user-1", merge), { statusCode: 409, message })
+    assert.ok(calls.every(call => call.method !== "PUT"), JSON.stringify(change))
+  }
+})
+
+it("explains a push that lands between the check and the merge", async () => {
+  const { github } = fakeGitHub({ "pulls/7/merge": () => Response.json({ message: "Head branch was modified." }, { status: 409 }) })
+  await assert.rejects(changePullRequest(github, "user-1", merge), { statusCode: 409, message: /New commits/ })
+})
+
+it("closes and reopens as the linked account", async () => {
+  const { github, calls } = fakeGitHub()
+  for (const action of ["close", "reopen"] as const) await changePullRequest(github, "user-1", { repository: "example/project", number: 7, action })
+  assert.deepEqual(calls.map(call => [call.method, call.mode, call.body]), [
+    ["PATCH", "linked-user", { state: "closed" }], ["PATCH", "linked-user", { state: "open" }],
+  ])
+})
+
+it("still shows the pull request when merge settings cannot be read", async () => {
+  const { github } = fakeGitHub({ "": () => Response.json({}, { status: 503 }) })
+  github.linkedUserPermissions = async () => { throw new GitHubAccessError("down") }
+  const details = await pullRequestDetails(github, "user-1", { repository: "example/project", number: 7 })
+  assert.equal(details.access, "unavailable")
+  assert.deepEqual(details.mergeMethods, [])
 })
 
 it("keeps only the newest run of a check, including a queued rerun", () => {
@@ -108,9 +158,15 @@ it("serves only the owner's own pull requests from that session", async t => {
   assert.equal((await get(other.id, "example/project", 7)).statusCode, 404)
   assert.equal((await get(theirs.id, "example/project", 8)).statusCode, 404)
   assert.equal((await get(mine.id, "gitlab.test/group/project", 9)).statusCode, 400)
+  const close = (id: string, number: number) => app.inject({ method: "POST", url: `/api/sessions/${id}/pull-request`,
+    payload: { action: "close", repository: "example/project", number } })
+  assert.equal((await close(other.id, 7)).statusCode, 404)
+  assert.equal((await close(theirs.id, 8)).statusCode, 404)
   assert.equal(calls.length, 0, "refusals never reach GitHub")
   const response = await get(mine.id, "example/project", 7)
   assert.equal(response.statusCode, 200, response.body)
   assert.equal(response.json().title, "Fix the slider")
   assert.equal(response.headers["cache-control"], "private, no-store")
+  assert.equal((await close(mine.id, 7)).statusCode, 200)
+  assert.equal(calls.at(-1)!.method, "PATCH")
 })

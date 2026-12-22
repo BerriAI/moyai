@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
 import { GitHubHtml } from "./Markdown"
+import { PullRequestActions } from "./PullRequestActions"
 import { SearchSelect } from "./SearchSelect"
 import { DiffView, STATUS_LABELS } from "./WorkspacePanel"
 import { parseUnifiedDiff } from "./diff"
@@ -13,6 +14,8 @@ import "./workspace.css"
 import "./pull-request.css"
 
 const CHECK_POLL_MS = 30_000
+// GitHub usually settles a merge verdict within seconds of a push.
+const VERDICT_POLL_MS = 5_000
 const states = {
   open: { label: "Open", Icon: GitPullRequest },
   merged: { label: "Merged", Icon: GitMerge },
@@ -59,12 +62,13 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
     return () => controller.abort()
   }, [sessionId, key, completedTurn, refresh])
 
-  const waiting = details?.state === "open" && details.checks?.some(check => check.state === "pending")
+  const pollMs = details?.state !== "open" ? 0 : details.mergeState === "checking" ? VERDICT_POLL_MS
+    : details.checks?.some(check => check.state === "pending") ? CHECK_POLL_MS : 0
   React.useEffect(() => {
-    if (!waiting) return
-    const timer = window.setInterval(() => { if (!document.hidden) setRefresh(value => value + 1) }, CHECK_POLL_MS)
+    if (!pollMs) return
+    const timer = window.setInterval(() => { if (!document.hidden) setRefresh(value => value + 1) }, pollMs)
     return () => window.clearInterval(timer)
-  }, [waiting])
+  }, [pollMs])
 
   const openFile = (file?: string) => {
     setPath(file)
@@ -100,6 +104,8 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
     {!details ? !error && <p className="workspace-note" role="status"><LoaderCircle size={14} className="spinning" aria-hidden /> Loading pull request…</p>
       : tab === "overview" ? <Overview details={details} onOpenFile={openFile} />
         : <Files key={key} details={details} path={path} onSelect={setPath} />}
+    {details && <PullRequestActions key={`actions-${key}`} sessionId={sessionId} pullRequest={current} details={details}
+      onChanged={() => setRefresh(value => value + 1)} />}
   </aside>
 }
 
