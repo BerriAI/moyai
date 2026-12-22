@@ -1,8 +1,8 @@
 import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
-  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "connections",
-  "cloud-access", "gateway", "harnesses", "sandboxes", "runtime", "feedback", "telemetry",
+  "profile", "profiles", "personal-credentials", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "connections",
+  "security-privacy", "gateway", "harnesses", "sandboxes", "runtime", "feedback", "telemetry",
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
@@ -64,7 +64,9 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
         const provider = legacyProvider ?? (segmentValue === "git" ? "github" : connectionProviders.find(value => value === params.get("provider")))
         return connectionsRoute(provider, !!legacyProvider || segmentValue === "git" || params.get("view") !== "account")
       }
-      const requested = segmentValue === "session-defaults" ? "harnesses" : segmentValue
+      const requested = segmentValue === "session-defaults" ? "harnesses"
+        : segmentValue === "secrets" ? "personal-credentials"
+        : segmentValue === "cloud-access" ? "security-privacy" : segmentValue
       const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
