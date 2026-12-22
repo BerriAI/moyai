@@ -189,7 +189,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
     ["invalid_grant", "start a new Slack turn"],
     ["turn_inactive", "no longer has an active Slack upload grant"],
     ["access_denied", "check their Slack link and permissions"],
-    ["destination_mismatch", "Omit channel and threadTs"],
+    ["destination_mismatch", "omit channel and threadTs"],
     ["channel_access_denied", "have access to the Slack channel"],
     ["thread_paused", "Wait for the user to resume replies"],
     ["upload_url_rejected", "No file was shared"],
@@ -200,6 +200,11 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
     assert.ok(JSON.stringify(failed).includes(`[${reason}]`))
     assert.ok(JSON.stringify(failed).includes(guidance))
   }
+  denial = "destination_mismatch"
+  const dmMismatch = await call("send_file", { path, channel: "D1" })
+  assert.equal(dmMismatch.isError, true)
+  assert.match(JSON.stringify(dmMismatch), /If this turn started in Slack, omit channel and threadTs/)
+  assert.match(JSON.stringify(dmMismatch), /Otherwise, choose a shared Slack channel instead of a DM/)
   denial = "private diagnostic"
   const unknown = await send()
   assert.equal(unknown.isError, true)

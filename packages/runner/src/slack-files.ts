@@ -19,7 +19,7 @@ const uploadRecovery: Record<z.infer<typeof SlackUploadDenial> | z.infer<typeof 
   invalid_grant: "The Slack upload is not authorized for this request. Ask the user to start a new Slack turn.",
   turn_inactive: "This turn no longer has an active Slack upload grant. Ask the user to start a new Slack turn.",
   access_denied: "Slack access is unavailable for this turn. Ask the user to check their Slack link and permissions.",
-  destination_mismatch: "Send the file in the originating Slack thread. Omit channel and threadTs to reply there.",
+  destination_mismatch: "If this turn started in Slack, omit channel and threadTs to reply in the originating conversation. Otherwise, choose a shared Slack channel instead of a DM.",
   channel_access_denied: "Check that Moyai and the requester have access to the Slack channel before trying again.",
   thread_paused: "Replies are paused in this Slack thread. Wait for the user to resume replies.",
   upload_url_rejected: "Slack did not return an acceptable upload URL. No file was shared.",
