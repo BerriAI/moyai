@@ -52,7 +52,7 @@ import type { AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { currentTracestate, extractTraceContext, getMoyaiMetrics, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
@@ -127,8 +127,9 @@ interface TurnInput {
 }
 
 type QueuedFollowup = { run: Run; actor?: TurnActor; event?: SessionEvent }
+const terminalRunOutcomes = { completed: "success", failed: "failure", interrupted: "cancelled" } as const
 type RunFinalization = [
-  run: Run, status: "completed" | "interrupted" | "failed", text: string,
+  run: Run, status: keyof typeof terminalRunOutcomes, text: string,
   options?: {
     preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[]
     /** The turn ended on an intentionally blank (invisible-only) reply, so no stored segment is the answer. */
@@ -1152,8 +1153,8 @@ export class SessionOrchestrator {
     // Check under the same session row lock that commits the queued run.
     if (!this.durable) {
       if (recoveredFollowups && store instanceof PostgresStore) {
-        await store.recoverAbandonedRuns(session.id, async (tx, current, runIds) => {
-          const followup = await this.reportRecoveredTask(tx, current, runIds)
+        await store.recoverAbandonedRuns(session.id, async (tx, current, runs) => {
+          const followup = await this.reportRecoveredTask(tx, current, runs)
           if (followup) recoveredFollowups.push(followup)
         })
       }
@@ -1412,19 +1413,20 @@ export class SessionOrchestrator {
       const current = await tx.getRun(run.id)
       if (!current || current.finishedAt) return
       if (reclaimed && currentSession.sandboxId === session.sandboxId && currentSession.writerEpoch === session.writerEpoch) {
-        await tx.updateSession(session.id, lostWorkspace(currentSession))
+        await tx.updateSession(session.id, lostWorkspace(currentSession, timedOut ? undefined : sandboxReleasedMessage(currentSession)))
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
-      await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`)
+      await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`,
+        { submitted })
     })
   }
 
   async recoverAbandonedRuns() {
     if (this.durable || !(this.store instanceof PostgresStore)) return
     const followups: QueuedFollowup[] = []
-    await this.store.recoverAbandonedRuns(undefined, async (tx, session, runIds) => {
-      const parentFollowup = await this.reportRecoveredTask(tx, session, runIds)
+    await this.store.recoverAbandonedRuns(undefined, async (tx, session, runs) => {
+      const parentFollowup = await this.reportRecoveredTask(tx, session, runs)
       if (parentFollowup) followups.push(parentFollowup)
       const followup = await this.enqueueTaskFollowup(tx, session)
       if (followup) followups.push(followup)
@@ -1433,10 +1435,11 @@ export class SessionOrchestrator {
     for (const followup of await this.store.abandonedQueuedTaskFollowups()) this.dispatchTaskFollowup(followup)
   }
 
-  private async reportRecoveredTask(store: PostgresStore, task: Session, runIds: string[]) {
+  private async reportRecoveredTask(store: PostgresStore, task: Session, runs: Pick<Run, "id" | "harnessId">[]) {
+    for (const run of runs) this.recordRunOutcome(store, run, "failed")
     if (!task.taskKey) return
     const run = await store.findRunByOperationKey(task.id, task.taskKey)
-    if (!run || !runIds.includes(run.id)) return
+    if (!run || !runs.some(recovered => recovered.id === run.id)) return
     const reason = run.error ?? "Interrupted by server restart"
     if (task.automationId) {
       await store.recordAutomationOutcome(task.automationId, {
@@ -1457,7 +1460,7 @@ export class SessionOrchestrator {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
       await finish(run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
-        preserveSessionStatus: true,
+        preserveSessionStatus: true, submitted: true,
       })
       await tx.reconcileSessionStatusFromNewestRun(session.id)
       if (run.status !== "queued") return session
@@ -1593,7 +1596,7 @@ export class SessionOrchestrator {
         ),
       })
     } catch {
-      throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
+      throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.", 502, "runner_unreachable")
     }
     const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown } | null
     if (response.ok) return body
@@ -1605,7 +1608,8 @@ export class SessionOrchestrator {
         throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
-    throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
+    throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status,
+      response.status === 401 ? "runner_unauthorized" : undefined)
   }
 
   private async pushSessionBranch(
@@ -1671,7 +1675,7 @@ export class SessionOrchestrator {
       }
       const parsed = RunnerGitRebaseResult.safeParse(rebased)
       if (!parsed.success) {
-        throw new GitHubAccessError("The session workspace returned an invalid rebase response.")
+        throw new GitHubAccessError("The session workspace returned an invalid rebase response.", 502, "invalid_rebase_response")
       }
       commit = parsed.data.commit
       options.span?.setAttribute("moyai.pull_request.rebased", true)
@@ -2228,12 +2232,22 @@ export class SessionOrchestrator {
     return result
   }
 
+  private recordRunOutcome(store: Store, run: Pick<Run, "harnessId">, status: RunFinalization[1]) {
+    const record = () => {
+      const harness = run.harnessId
+      const moyaiMetrics = getMoyaiMetrics()
+      moyaiMetrics.runOutcomes.add(1, { harness, outcome: terminalRunOutcomes[status] })
+      if (status === "failed") moyaiMetrics.runFailures.add(1, { harness })
+    }
+    if (store instanceof PostgresStore) store.afterCommit(record)
+    else record()
+  }
+
   private async finishRun(store: Store, ...[run, status, text, {
     preserveSessionStatus, usage, submitted, segments, blankFinal,
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
-    if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
@@ -2242,7 +2256,19 @@ export class SessionOrchestrator {
       : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     await store.expirePendingApprovals(run.id)
-    if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
+    // The next turn may run in a fresh native session that sees only the unanswered prompt, so tell it this turn died.
+    // Skip it when a later turn already completed, e.g. an older workflow's failure landing late.
+    const superseded = failed && submitted && (await store.listRuns(sessionId)).some(other =>
+      other.id !== run.id && other.status === "completed" && other.startedAt > run.startedAt)
+    const workspaceRestartNotice = failed && submitted && !superseded
+      ? failedTurnNotice(text, (await store.getSession(sessionId))?.workspaceRestartNotice)
+      : undefined
+    if (!preserveSessionStatus || workspaceRestartNotice) {
+      await store.updateSession(sessionId, {
+        ...(!preserveSessionStatus && { status: failed ? "failed" : "idle" }),
+        ...(workspaceRestartNotice && { workspaceRestartNotice }),
+      })
+    }
     const task = await store.getSession(sessionId)
     if (task?.automationId && task.taskKey === run.operationKey) {
       const completed = status === "completed"
@@ -2262,6 +2288,7 @@ export class SessionOrchestrator {
       if (report) this.bus.emit(`session:${report.sessionId}`, report)
     }
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
+    this.recordRunOutcome(store, run, status)
     return queued
   }
 
@@ -2291,6 +2318,7 @@ export class SessionOrchestrator {
       ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
       : undefined
     let handoff: { error: unknown } | undefined
+    const workerShuttingDown = () => recovery?.signal.reason?.message === "WORKER_SHUTDOWN"
     const withHandoff = (fn: (span: Span, traceparent: string) => Promise<void>) =>
       async (span: Span, traceparent: string) => {
         try {
@@ -2298,6 +2326,7 @@ export class SessionOrchestrator {
         } catch (error) {
           if (!recovery?.signal.aborted) throw error
           span.setAttribute("moyai.run.handoff", true)
+          if (workerShuttingDown()) span.setAttribute("moyai.run.attempt_outcome", "requeued")
           span.setStatus({ code: SpanStatusCode.OK })
           handoff = { error }
         }
@@ -2333,7 +2362,6 @@ export class SessionOrchestrator {
       }
       let response: Response | undefined
       let cancelPreparedMcp: (() => Promise<boolean>) | undefined
-      const workerShuttingDown = () => recovery?.signal.reason?.message === "WORKER_SHUTDOWN"
       const cancelOnAbort = () => {
         if (!workerShuttingDown()) void cancelPreparedMcp?.()
       }
@@ -2722,7 +2750,8 @@ export class SessionOrchestrator {
                     span.addEvent("first_token")
                     turnSpan.addEvent("first_token")
                   }
-                  const ttfr = resumedStream ? moyaiMetrics.resumedTimeToFirstOutputMs : moyaiMetrics.timeToFirstOutputMs
+                  const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
+                  const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
                   ttfr.record(Date.now() - startedAt, {
                     harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
                   })
@@ -3252,7 +3281,7 @@ export class SessionOrchestrator {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
           throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
         }
-        moyaiMetrics.checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
+        getMoyaiMetrics().checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
           harness: harness.id,
           profile: session.runtimeProfile,
         })
@@ -3835,7 +3864,13 @@ function lostWorkspace(session: Session, workspaceRestartNotice?: string):
     sandboxEndpoint: null,
     sandboxBootId: null,
     nativeSessionId: session.latestCheckpointKey ? session.checkpointNativeSessionId ?? null : null,
-    ...(workspaceRestartNotice && { workspaceRestartNotice }),
+    ...(workspaceRestartNotice && {
+      // Keep pending notices; the newest loss notice goes last.
+      workspaceRestartNotice: [
+        ...(session.workspaceRestartNotice?.split("\n\n") ?? []).filter(part => part !== workspaceRestartNotice),
+        workspaceRestartNotice,
+      ].join("\n\n"),
+    }),
   }
 }
 
@@ -3847,6 +3882,24 @@ function sandboxRestartMessage(session: Session): string {
   return session.latestCheckpointKey
     ? "The sandbox restarted. Workspace changes since the last checkpoint were lost; the workspace will be restored from that checkpoint."
     : "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+}
+
+const failedTurnPrefix = "The previous turn stopped before it finished:"
+
+function failedTurnNotice(failure: string, existing?: string | null): string {
+  // One paragraph, so a later notice can replace it by prefix.
+  const notice = `${failedTurnPrefix} ${failure.replace(/\s+/g, " ").trim() || "Run failed."} ` +
+    "Its work may be incomplete, and unsaved workspace changes may be lost. " +
+    "Tell the user that turn did not finish, and check the workspace before relying on its work."
+  // Keep restart notices, but only the latest failed-turn notice.
+  const kept = existing?.split("\n\n").filter(part => !part.startsWith(failedTurnPrefix)) ?? []
+  return [...kept, notice].join("\n\n")
+}
+
+function sandboxReleasedMessage(session: Session): string {
+  return session.latestCheckpointKey
+    ? "The cancelled turn's sandbox was released. Workspace changes since the last checkpoint were lost."
+    : "The cancelled turn's sandbox was released before a checkpoint was saved. The workspace was lost."
 }
 
 function redactTokens(value: string, ...tokens: string[]): string {

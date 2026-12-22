@@ -465,7 +465,11 @@ export class PostgresStore implements Store {
   private listenerBackoffMs = LISTENER_MIN_BACKOFF_MS
   private closed = false
 
-  constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
+  constructor(
+    connection: string | pg.Pool,
+    db?: NodePgDatabase<Record<string, unknown>>,
+    private readonly commitCallbacks?: Array<() => void>,
+  ) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
@@ -477,21 +481,33 @@ export class PostgresStore implements Store {
     return new PostgresWarmSlots(this.pool, pool)
   }
 
+  afterCommit(callback: () => void): void {
+    if (this.commitCallbacks) this.commitCallbacks.push(callback)
+    else callback()
+  }
+
+  private async transaction<T>(fn: (store: PostgresStore, db: PostgresStore["db"]) => Promise<T>): Promise<T> {
+    const callbacks: Array<() => void> = []
+    const result = await this.db.transaction(tx => fn(new PostgresStore(this.pool, tx, callbacks), tx))
+    for (const callback of callbacks) this.afterCommit(callback)
+    return result
+  }
+
   // Use the same lock order as changeApproval. Network operations stay outside
   // this transaction so an idle agent never occupies a database connection.
   async withSession<T>(id: string, fn: (tx: PostgresStore, session: Session) => Promise<T>): Promise<T> {
-    return this.db.transaction(async tx => {
+    return this.transaction(async (store, tx) => {
       const [row] = await tx.select().from(sessionsTable).where(eq(sessionsTable.id, id)).for("update")
       if (!row) throw new SessionNotFound(id)
-      return fn(new PostgresStore(this.pool, tx), mapSession(row))
+      return fn(store, mapSession(row))
     })
   }
 
   async withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T> {
-    return this.db.transaction(async tx => {
+    return this.transaction(async (store, tx) => {
       if (automationId) await tx.execute(sql`SELECT id FROM automations WHERE id = ${automationId} FOR UPDATE`)
       if (botId) await tx.execute(sql`SELECT id FROM bots WHERE id = ${botId} FOR UPDATE`)
-      return fn(new PostgresStore(this.pool, tx))
+      return fn(store)
     })
   }
 
@@ -789,26 +805,27 @@ export class PostgresStore implements Store {
     })
   }
 
-  async recoverAbandonedRuns(sessionId?: string, onRecovered?: (store: PostgresStore, session: Session, runIds: string[]) => Promise<void>) {
+  async recoverAbandonedRuns(sessionId?: string, onRecovered?: (
+    store: PostgresStore, session: Session, runs: Pick<Run, "id" | "harnessId">[],
+  ) => Promise<void>) {
     const sessionIds = sessionId ? [sessionId] : (await this.db.execute<{ id: string }>(sql`
       SELECT DISTINCT s.id FROM sessions s JOIN runs r ON r.session_id = s.id
       WHERE s.updated_at < now() - interval '2 minutes'
         AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
     `)).rows.map(row => row.id)
     for (const id of sessionIds) {
-      await this.db.transaction(async tx => {
+      await this.transaction(async (recoveryStore, tx) => {
         const locked = await tx.execute(sql`
           SELECT id FROM sessions WHERE id = ${id} AND updated_at < now() - interval '2 minutes' FOR UPDATE
         `)
         if (!locked.rows.length) return
-        const { rows } = await tx.execute<{ id: string }>(sql`
+        const { rows } = await tx.execute<Pick<Run, "id" | "harnessId">>(sql`
           UPDATE runs r
           SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now()
           WHERE r.session_id = ${id} AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
-          RETURNING r.id
+          RETURNING r.id, r.harness_id AS "harnessId"
         `)
         if (!rows.length) return
-        const recoveryStore = new PostgresStore(this.pool, tx)
         for (const { id: runId } of rows) {
           await recoveryStore.appendEvent(id, runId, "error", { message: "Interrupted by server restart", status: "failed" })
         }
@@ -821,7 +838,7 @@ export class PostgresStore implements Store {
         if (typeof userId === "string") await this.notifyUserSessions(tx, userId)
         if (onRecovered) {
           const session = await recoveryStore.getSession(id)
-          if (session) await onRecovered(recoveryStore, session, rows.map(row => row.id))
+          if (session) await onRecovered(recoveryStore, session, rows)
         }
       })
     }
@@ -1111,12 +1128,12 @@ export class PostgresStore implements Store {
   }
 
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
-    await this.db.transaction(async (tx) => {
+    await this.transaction(async (store, tx) => {
       // Lock even when a first login hasn't created the row yet.
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))`)
       const result = await tx.execute(sql`SELECT encrypted FROM gateway_grants WHERE user_id = ${userId}`)
       const previous = (result.rows[0]?.encrypted as string | undefined) ?? null
-      const next = await update(previous, new PostgresStore(this.pool, tx))
+      const next = await update(previous, store)
       if (next === previous) return
       if (next === null) {
         await tx.execute(sql`DELETE FROM gateway_grants WHERE user_id = ${userId}`)
@@ -2220,9 +2237,9 @@ export class PostgresStore implements Store {
 
   // Admin changes serialize on one lock so concurrent edits cannot remove every admin.
   private withAdminLock<T>(fn: (tx: PostgresStore) => Promise<T>): Promise<T> {
-    return this.db.transaction(async tx => {
+    return this.transaction(async (store, tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('moyai-directory-admins', 0))`)
-      return fn(new PostgresStore(this.pool, tx))
+      return fn(store)
     })
   }
 
@@ -2301,9 +2318,9 @@ export class PostgresStore implements Store {
   }
 
   withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T> {
-    return this.db.transaction(async tx => {
+    return this.transaction(async (store, tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`moyai-setting:${key}`}, 0))`)
-      return fn(new PostgresStore(this.pool, tx))
+      return fn(store)
     })
   }
 

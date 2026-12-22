@@ -73,8 +73,15 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
     sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
     commit: git("rev-parse", "HEAD~"), relay,
   }), /The checkout changed/)
+  await assert.rejects(pushWorkspaceBranch(root, {
+    sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
+    commit: git("rev-parse", "HEAD~"), relay,
+  }), { checkoutMismatch: "head" })
   const checkout = { sessionId: "session", writerEpoch: 1, repository: expected.repository, branch: expected.branch,
     commit: expected.lastCommit.id, relay }
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: "missing" }), { checkoutMismatch: "path" })
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path, branch: "feature/other" }), { checkoutMismatch: "branch" })
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path, repository: "example/other" }), { checkoutMismatch: "repository" })
   await symlink(tmpdir(), join(root, "outside"))
   for (const invalidPath of ["../project", "/repositories/example/project", "repositories/link/project",
     "outside", "repositories/../repositories/example/project", "%2e%2e/project", "repositories\\example\\project"]) {
