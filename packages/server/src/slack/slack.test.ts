@@ -5331,3 +5331,120 @@ test("retrying a Slack feedback delivery preserves the original snapshot and sta
   await send(reply("1701.102", "!feedback expected a fix", "U3"))
   assert.equal((await store.listSessionFeedback()).length, 2)
 })
+
+// The web app as each Slack identity sees it, over the shared thread the owner started.
+async function sharedWeb(t: import("node:test").TestContext) {
+  const ctx = await sharedThread(t)
+  const { store, sessions, workspace, login, starts, teammate, root } = ctx
+  const posts: Record<string, unknown>[] = []
+  const slack = { down: false }
+  const base = WebClient.prototype.apiCall as (this: WebClient, method: string, args: Record<string, unknown>) => Promise<unknown>
+  t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
+    if (slack.down) throw new Error("Slack is unavailable")
+    if (method === "conversations.replies") return { ok: true, messages: [
+      { ts: root, user: "U2", text: "start" }, { ts: "1700.150", user: "U3", text: "from Slack" },
+    ] }
+    if (method !== "chat.postMessage") return base.call(this, method, args)
+    posts.push(args)
+    return { ok: true, channel: args.channel, ts: `1700.20${posts.length}` }
+  })
+  const app = Fastify()
+  const dev = { ...config, authMode: "dev" as const }
+  registerSlackRoutes(app, dev, workspace)
+  registerSessionRoutes(app, dev, store, sessions, new LiteLLMGateway(config, login).skills, async () => null, workspace)
+  t.after(() => app.close())
+  const id = starts[0].sessionId
+  const as = (person: { id: string; subject: string; teamId: string }) => (method: "GET" | "POST" | "PATCH" | "DELETE", path = "", payload?: object) =>
+    app.inject({ method, url: `/api/sessions/${id}${path}`, payload, headers: { authorization: `Bearer ${signSessionToken({
+      ...person, name: person.id, email: `${person.id}@example.test`, role: "member" }, config.sessionSecret)}` } })
+  const until = async (check: () => boolean) => {
+    for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(check())
+  }
+  return { ...ctx, app, id, posts, slack, until, owner: as(user), guest: as(teammate),
+    stranger: as({ id: "stranger", subject: "stranger", teamId: user.teamId }) }
+}
+
+test("a channel member opens a teammate's session but cannot change it", async t => {
+  const { owner, guest, stranger, workspace, teammate, id } = await sharedWeb(t)
+  assert.equal((await owner("GET")).json().session.sharedBy, undefined)
+  const opened = await guest("GET")
+  assert.equal(opened.statusCode, 200)
+  assert.equal(opened.json().session.sharedBy, "a teammate")
+  assert.ok(opened.json().events.length)
+  assert.equal((await stranger("GET")).statusCode, 404)
+  assert.equal((await stranger("POST", "/messages", { content: "hi" })).statusCode, 404)
+  for (const [method, path, body] of [
+    ["PATCH", "", { title: "Mine" }], ["DELETE", "", undefined], ["POST", "/interrupt", {}], ["POST", "/checkpoint", {}],
+    ["POST", "/switch-harness", { harnessId: "codex" }], ["POST", "/send-now", { activeRunId: "a", queuedRunId: "b" }],
+    ["POST", "/pull-requests", {}], ["PATCH", "/goal", { op: "cancel" }],
+  ] as const) assert.equal((await guest(method, path, body)).statusCode, 404, `${method} ${path}`)
+  const page = await workspace.sessionThread(teammate, id)
+  assert.equal(page.senderId, "U2")
+  assert.equal(page.viewerId, "U3")
+  assert.equal(page.webMessages, true)
+  await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
+})
+
+for (const [reason, change] of [
+  ["the owner chose Only me", ctx => ctx.workspace.messages.setPreferences(ctx.installation, user, { allowOrganization: false })],
+  ["they are not in the channel", async ctx => { ctx.controls.member = false }],
+  ["they are from another workspace", async ctx => { ctx.controls.local = false }],
+  ["their Slack profile is unlinked", async ctx => { await ctx.send(slackEvent("unlink", "im", "U3")) }],
+] as [string, (ctx: Awaited<ReturnType<typeof sharedWeb>>) => Promise<unknown>][]) {
+  test(`a teammate cannot open a channel session when ${reason}`, async t => {
+    const ctx = await sharedWeb(t)
+    await change(ctx)
+    assert.equal((await ctx.guest("GET")).statusCode, 404)
+    assert.equal((await ctx.guest("GET", "/events")).statusCode, 404)
+    assert.equal((await ctx.guest("POST", "/messages", { content: "hi" })).statusCode, 404)
+    assert.equal(ctx.posts.length, 0)
+  })
+}
+
+test("an owner's per-thread grant opens the session, and a Slack outage is not reported as missing", async t => {
+  const { workspace, installation, guest, send, reply, slack } = await sharedWeb(t)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  await send(reply("1700.102", "allow <@U3>", "U2"))
+  slack.down = true
+  assert.equal((await guest("GET")).statusCode, 503)
+  slack.down = false
+  assert.equal((await guest("GET")).statusCode, 200)
+})
+
+test("a teammate's web message is posted to Slack as them and handled like their Slack reply", async t => {
+  const { guest, posts, starts, until, root, teammate, send, reply, id } = await sharedWeb(t)
+  await send(reply("1700.150", "from Slack"))
+  const message = { content: "from <web>", operationKey: "op-1" }
+  assert.equal((await guest("POST", "/messages", message)).statusCode, 202)
+  await until(() => starts.length === 3)
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].channel, "C1")
+  assert.equal(posts[0].thread_ts, root)
+  assert.equal(posts[0].text, "from &lt;web&gt;")
+  const [, slackTurn, webTurn] = starts
+  assert.equal(webTurn.sessionId, id)
+  assert.equal(webTurn.operationKey, "C1:1700.201")
+  assert.equal(webTurn.message?.text, "from <web>")
+  const { ts: _slackTs, intent: _intent, ...slackSource } = slackTurn.message!.source
+  const { ts, ...webSource } = webTurn.message!.source
+  assert.equal(ts, "1700.201")
+  assert.deepEqual(webSource, slackSource)
+  assert.deepEqual(webTurn.initiator, { source: "slack", userId: teammate.id })
+  for (const field of ["userId", "teamId", "loginRevision", "interactive"] as const) assert.equal(webTurn[field], slackTurn[field])
+  // A retried request neither posts nor starts a turn again.
+  assert.equal((await guest("POST", "/messages", message)).statusCode, 202)
+  assert.equal(posts.length, 1)
+  assert.equal(starts.length, 3)
+})
+
+test("a teammate's web message is refused before it reaches Slack when it cannot be handled", async t => {
+  const { guest, posts, starts, send, reply } = await sharedWeb(t)
+  assert.equal((await guest("POST", "/messages", { content: "!model gpt-5" })).statusCode, 403)
+  assert.equal((await guest("POST", "/messages", { content: "switch model to gpt-5" })).statusCode, 403)
+  assert.equal((await guest("POST", "/messages", { content: "see file", operationKey: "op", uploadIds: [randomUUID()] })).statusCode, 400)
+  await send(reply("1700.110", "sleep", "U2"))
+  assert.equal((await guest("POST", "/messages", { content: "hello" })).statusCode, 409)
+  assert.equal(posts.length, 0)
+  assert.equal(starts.length, 1)
+})

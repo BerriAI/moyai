@@ -222,7 +222,10 @@ export interface SlackThreadPage {
   webMessages?: boolean
   channel: string
   threadTs?: string
+  /** The session owner. */
   senderId: string
+  /** The reader, when a channel member opened someone else's session. */
+  viewerId?: string
   botUserId: string
   messages: SlackThreadMessage[]
   nextCursor?: string
