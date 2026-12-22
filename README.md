@@ -2,7 +2,7 @@
 
 Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, Pi, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
-**Installing Moyai?** [Deploy Moyai](docs/deploy.md) on Kubernetes with one script, then connect [Microsoft Entra ID](docs/connect-entra.md) or [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
+**Installing Moyai?** [Deploy Moyai](docs/deploy.md) on Kubernetes with one script, then connect [Microsoft Entra ID](docs/connect-entra.md) or [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md) or [GitLab](docs/connect-gitlab.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
 ## Architecture
 

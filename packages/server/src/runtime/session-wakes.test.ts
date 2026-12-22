@@ -209,6 +209,30 @@ it("upgrades a duplicate schedule to the owner's authority without ever downgrad
   assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, true)
 })
 
+it("keeps the owner's authority only for timers chained from an owner-authorized wake", async () => {
+  const store = new MemoryStore()
+  const { sessions, session, run } = await setup(store)
+  const owned = { initiatorUserId: session.userId, initiatorSource: "web" as const }
+  const wake = { automatic: true, background: true, text: "wake" }
+  const cases = [
+    { name: "authorized wake", key: "session-wake:a", run: owned, event: { ...wake, interactive: true }, authorized: true },
+    // GitHub watches and other restricted wakes are admitted without the interactive grant.
+    { name: "restricted wake", key: "session-wake:b", run: { initiatorSource: "system" as const }, event: wake },
+    { name: "wake for another principal", key: "session-wake:c", run: { ...owned, initiatorUserId: randomUUID() },
+      event: { ...wake, interactive: true } },
+    { name: "delegated result", key: "task-followup:d", run: owned, event: { ...wake, interactive: true } },
+    { name: "delegated task", key: "session-wake:e", run: owned,
+      event: { ...wake, interactive: true, taskOrigin: { sessionId: "parent" } } },
+  ]
+  for (const item of cases) {
+    const caller = await store.createRun({ ...run, ...item.run, id: randomUUID(), operationKey: item.key })
+    await store.appendEvent(session.id, caller.id, "user_message", item.event)
+    const { id } = await sessions.wakes.schedule(session, caller, item.name, { delaySeconds: 60 })
+    const saved = (await store.sessionWakes({ sessionId: session.id })).find(w => w.id === id)
+    assert.equal(saved?.authorized, item.authorized, item.name)
+  }
+})
+
 it("rechecks idle watches on a retry of the same close without waking an open PR", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)

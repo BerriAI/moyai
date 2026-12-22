@@ -56,6 +56,7 @@ Once Moyai is running, connect each app from **Settings**:
 - Connect [Microsoft Entra ID](connect-entra.md) or [Okta](connect-okta.md) for single sign-on
 - [Connect LiteLLM](connect-litellm.md) for models and MCP tools
 - [Connect GitHub](connect-github.md)
+- [Connect GitLab](connect-gitlab.md)
 - [Connect Slack](connect-slack.md)
 - [Add users and teams](users-and-teams.md)
 

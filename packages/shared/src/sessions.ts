@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
-import { RuntimeProfileSchema } from "./catalog.js"
+import { PermissionModeSchema, RuntimeProfileSchema } from "./catalog.js"
 import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
 
@@ -88,6 +88,8 @@ export const SessionSchema = z.object({
   // Null or absent means the model's default; set only for models that support it.
   reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
+  // Absent means the harness default from harnesses.json.
+  permissionMode: PermissionModeSchema.optional(),
   status: SessionStatusSchema.default("idle"),
   boardStage: BoardStageSchema.nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
@@ -117,7 +119,7 @@ export const RunSchema = z.object({
   sessionId: z.string(),
   operationKey: z.string(),
   initiatorUserId: z.string().nullable().optional(),
-  initiatorSource: z.enum(["web", "slack", "teams", "automation", "system"]).optional(),
+  initiatorSource: z.enum(["web", "slack", "teams", "automation", "connector", "system"]).optional(),
   status: RunStatusSchema,
   prompt: z.string(),
   harnessId: z.string(),
@@ -185,6 +187,7 @@ export const ApprovalSchema = z.object({
   status: ApprovalStatusSchema.default("pending"),
   decidedBy: z.string().nullable().default(null),
   decidedAt: z.string().nullable().default(null),
+  always: z.boolean().optional(),
   createdAt: z.string(),
 })
 export type Approval = z.infer<typeof ApprovalSchema>
