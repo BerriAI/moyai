@@ -151,7 +151,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
       if (!prepared) throw new WorkspaceError(`No connector named ${JSON.stringify(connector)} is available to this account.`)
       const { server: match, completion } = prepared
       if (!mcpAuthTypeNeedsUserOAuth(match.authType) || !match.authStatus) {
-        throw new WorkspaceError("Per-user sign-in is unavailable for this connector or account. Check Integrations.")
+        throw new WorkspaceError("Per-user sign-in is unavailable for this connector or account. Check Connectors.")
       }
       if (match.authStatus === "connected") {
         return { connector: match.name, status: "connected", note: "Already authorized. Its tools attach on the next turn." }

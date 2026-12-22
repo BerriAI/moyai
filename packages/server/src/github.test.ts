@@ -320,11 +320,15 @@ describe("self-service GitHub access", () => {
     assert.equal(await store.getGatewayGrant("workspace:github:app"), encrypted)
     const setup = `/api/github/install/callback?installation_id=17&setup_action=install&state=${install.searchParams.get("state")}`
     assert.match((await app.inject({ url: setup, headers: member })).headers.location!, /^\/\?github_error=/)
+    const approval = await app.inject({ url: setup.replace("setup_action=install", "setup_action=request"), headers: admin })
+    const approvalReturn = new URL(approval.headers.location!, origin)
+    assert.match(approvalReturn.searchParams.get("github_error")!, /owner needs to approve/)
+    assert.equal(approvalReturn.searchParams.get("view"), "workspace")
     const authorize = new URL((await app.inject({ url: setup, headers: admin })).headers.location!)
     assert.equal(authorize.pathname, "/login/oauth/authorize")
     assert.equal(authorize.searchParams.get("redirect_uri"), `${origin}/api/github/oauth/callback`)
     const verifyInstall = `/api/github/oauth/callback?code=install-code&state=${authorize.searchParams.get("state")}`
-    assert.match((await app.inject({ url: verifyInstall, headers: admin })).headers.location!, /^\/\?github_error=/)
+    assert.match((await app.inject({ url: verifyInstall, headers: admin })).headers.location!, /^\/\?github_error=.+&view=workspace$/)
     accessibleInstall = true
     assert.equal((await app.inject({ url: verifyInstall, headers: admin })).headers.location, "/?github=installed")
     const restarted = server()
@@ -352,6 +356,10 @@ describe("self-service GitHub access", () => {
 
     const link = new URL((await restarted.app.inject({ url: "/api/github/oauth/start", headers: member })).headers.location!)
     const callback = `/api/github/oauth/callback?code=link-code&state=${link.searchParams.get("state")}`
+    const denied = await restarted.app.inject({ url: callback.replace("code=link-code", "error=access_denied"), headers: member })
+    const deniedReturn = new URL(denied.headers.location!, origin)
+    assert.ok(deniedReturn.searchParams.get("github_error"))
+    assert.equal(deniedReturn.searchParams.get("view"), null)
     assert.match((await restarted.app.inject({ url: callback, headers: admin })).headers.location!, /^\/\?github_error=/)
     assert.equal((await restarted.app.inject({ url: callback, headers: member })).headers.location, "/?github=connected")
     assert.equal((await app.inject({ url: "/api/github/status", headers: member })).json().linkedAccount, "octocat")

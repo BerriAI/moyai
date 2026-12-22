@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, BookOpen, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
+  PanelsTopLeft, Bot, BookOpen, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -25,7 +25,6 @@ const destinations = [
   ["bots", "All Bots", Bot],
   ["skills", "Skills", BookOpen],
   ["artifacts", "Artifacts", PanelsTopLeft],
-  ["integrations", "Integrations", Plug],
 ] as const
 
 interface SidebarProps {
@@ -36,6 +35,7 @@ interface SidebarProps {
   onCloseMobile: () => void
   activeTab: NavTab
   onSelectTab: (tab: NavTab) => void
+  onOpenSlackConnection: (workspace: boolean) => void
   folders: SessionFolder[]
   onOrganized(): Promise<void>
   sessions: Session[]
@@ -182,7 +182,7 @@ export function SidebarPane({ title, className, style, onCollapse, header, child
 }
 
 export function Sidebar({
-  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
+  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
   boardScope, onSelectBoardScope, onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
@@ -301,7 +301,7 @@ export function Sidebar({
     {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
-        onSetup={() => { clearAction(); onSelectTab("integrations") }} />
+        onSetup={workspace => { clearAction(); onOpenSlackConnection(workspace) }} />
       : activeAction && <OrganizeDialog action={activeAction} folders={folders} onClose={clearAction}
         onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}

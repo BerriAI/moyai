@@ -13,7 +13,6 @@ import { KnowledgeSettings } from "./KnowledgeSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { SearchSelect } from "./SearchSelect"
-import { Connections } from "./Connections"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { RuntimeSettings } from "./RuntimeSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
@@ -23,15 +22,16 @@ import { SandboxesSettings } from "./SandboxesSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
-import { resolveSettingsSection, type ConnectionProvider, type SettingsSection } from "../appRoute"
+import { resolveSettingsSection, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
 const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" }
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
+type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, connectionProvider, onSelectConnection, collapsed, onCollapse, githubReturn, onGitHubReturnHandled, gitLabReturn, slackError, onSlackReturnHandled, onGatewayChange, harnesses, models, modelsError, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, connections, collapsed, onCollapse, onGatewayChange, harnesses, models, modelsError, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -49,18 +49,12 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   section: SettingsSection
   onSelectSection: (section: SettingsSection) => void
   onReplaceSection: (section: SettingsSection) => void
-  connectionProvider?: ConnectionProvider
-  onSelectConnection: (provider?: ConnectionProvider) => void
-  githubReturn: { result: string | null; error: string | null }
-  onGitHubReturnHandled: () => void
-  gitLabReturn: { result: string | null; error: string | null }
-  slackError: string | null
-  onSlackReturnHandled: () => void
+  connections?: React.ReactNode
 }) {
   const admin = account?.role === "admin"
   const directory = account?.mode !== "dev"
   const passwordAccounts = account?.mode === "accounts" || account?.mode === "litellm"
-  const organization: Array<[SettingsSection, string, LucideIcon]> = [
+  const organization: SettingsNavItem[] = [
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
     ["usage", "Usage", BarChart3],
@@ -75,11 +69,11 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["connections", "Connections", Plug],
     ["cloud-access", "Cloud access", Cloud],
   ]
-  const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
+  const groups: Array<{ label: string; items: SettingsNavItem[] }> = [
     { label: "Account", items: [
       ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
       ["knowledge", "Knowledge", BookOpenText],
-      ...(!admin ? [["usage", "Usage", BarChart3], ["connections", "Connections", Plug]] as Array<[SettingsSection, string, LucideIcon]> : []),
+      ...(!admin ? [["usage", "Usage", BarChart3], ["connections", "Connections", Plug]] as SettingsNavItem[] : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
@@ -141,10 +135,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "runtime" && admin && <RuntimeSettings />}
         {active === "memory" && admin && <HindsightSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
-        {active === "connections" && <Connections admin={admin} allowToolChoice={account?.gatewaySignIn}
-          provider={connectionProvider} onSelect={onSelectConnection}
-          githubReturn={githubReturn} onGitHubReturnHandled={onGitHubReturnHandled} gitLabReturn={gitLabReturn}
-          slackError={slackError} onSlackReturnHandled={onSlackReturnHandled} />}
+        {active === "connections" && connections}
         {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
       </div>
     </div>

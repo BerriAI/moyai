@@ -31,8 +31,8 @@ const querySchema = z.object({
   error: z.string().optional(),
 })
 
-const errorLocation = (error: unknown) => `/?github_error=${encodeURIComponent(error instanceof GitHubAccessError
-  ? error.message : "GitHub connection failed. Please try again.")}`
+const errorLocation = (error: unknown, workspace = false) => `/?github_error=${encodeURIComponent(error instanceof GitHubAccessError
+  ? error.message : "GitHub connection failed. Please try again.")}${workspace ? "&view=workspace" : ""}`
 
 export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, github: GitHubAccess): void {
   const service = github.connections
@@ -109,7 +109,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     try {
       return reply.redirect(await service.installUrl(user, requestOrigin(request, config)))
     } catch (error) {
-      return reply.redirect(errorLocation(error))
+      return reply.redirect(errorLocation(error, true))
     }
   })
 
@@ -126,7 +126,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
       if (!query.installation_id) throw new GitHubAccessError("GitHub did not return an app installation.", 400)
       return reply.redirect(await service.authorizeUrl(user, origin, query.installation_id))
     } catch (error) {
-      return reply.redirect(errorLocation(error))
+      return reply.redirect(errorLocation(error, true))
     }
   })
 
@@ -143,13 +143,25 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.get("/api/github/oauth/callback", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const origin = requestOrigin(request, config)
+    let state: string | undefined
     try {
       const query = querySchema.parse(request.query)
+      state = query.state
       if (query.error || !query.code) throw new GitHubAccessError("GitHub authorization was not completed.", 400)
-      const installation = await github.completeOAuth(query.code, query.state, user, requestOrigin(request, config))
+      const installation = await github.completeOAuth(query.code, state, user, origin)
       return reply.redirect(installation ? "/?github=installed" : "/?github=connected")
     } catch (error) {
-      return reply.redirect(errorLocation(error))
+      let workspace = false
+      if (state) {
+        try {
+          service.state(state, user, origin, ["verify-install"])
+          workspace = true
+        } catch {
+          // Invalid or personal OAuth state does not identify a workspace install.
+        }
+      }
+      return reply.redirect(errorLocation(error, workspace))
     }
   })
 

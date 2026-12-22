@@ -8,7 +8,6 @@ const settingsSections = [
 export type SettingsSection = typeof settingsSections[number]
 const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams"] as const
 export type ConnectionProvider = typeof connectionProviders[number]
-export type IntegrationCategory = "connectors" | "triggers"
 
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
@@ -16,8 +15,8 @@ export type AppRoute =
   | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
   | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
-  | { tab: "integrations"; category: IntegrationCategory; q: string }
-  | { tab: "settings"; section: SettingsSection; provider?: ConnectionProvider }
+  | { tab: "connectors"; q: string }
+  | { tab: "settings"; section: SettingsSection; provider?: ConnectionProvider; workspace?: true }
 
 export type NavTab = AppRoute["tab"]
 
@@ -28,13 +27,17 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "bots": return { tab, q: "", outcomeId: null, archived: false }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "skills": return { tab, skillName: null, q: "" }
-    case "integrations": return { tab, category: "connectors", q: "" }
+    case "connectors": return { tab, q: "" }
     case "settings": return { tab, section: "profile" }
   }
 }
 
 export function resolveSettingsSection(section: SettingsSection, visible: readonly SettingsSection[]): SettingsSection {
   return visible.includes(section) ? section : "profile"
+}
+
+function connectionsRoute(provider?: ConnectionProvider, workspace?: boolean): AppRoute {
+  return { tab: "settings", section: "connections", ...(provider && { provider, ...(workspace && { workspace: true }) }) }
 }
 
 function decodeSegment(segment: string | undefined): string | null {
@@ -55,13 +58,14 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
     case "settings": {
       const segmentValue = decodeSegment(segment)
-      const requested = segmentValue === "session-defaults" ? "harnesses"
-        : segmentValue === "git" || connectionProviders.some(provider => provider === segmentValue) ? "connections" : segmentValue
-      const section = settingsSections.find(value => value === requested) ?? "profile"
-      if (section === "connections") {
-        const provider = connectionProviders.find(value => value === params.get("provider"))
-        return provider ? { tab: page, section, provider } : { tab: page, section }
+      if (segmentValue === "automation-triggers") return defaultRoute("bots")
+      const legacyProvider = connectionProviders.find(provider => provider === segmentValue)
+      if (segmentValue === "connections" || segmentValue === "git" || legacyProvider) {
+        const provider = legacyProvider ?? (segmentValue === "git" ? "github" : connectionProviders.find(value => value === params.get("provider")))
+        return connectionsRoute(provider, !!legacyProvider || segmentValue === "git" || params.get("view") !== "account")
       }
+      const requested = segmentValue === "session-defaults" ? "harnesses" : segmentValue
+      const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
     case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
@@ -85,7 +89,13 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null, archived: params.get("view") === "archived" }
     // Automations moved into each bot's settings.
     case "automations": return defaultRoute("bots")
-    case "integrations": return { tab: page, q, category: params.get("tab") === "triggers" ? "triggers" : "connectors" }
+    case "connections": {
+      const provider = connectionProviders.find(value => value === params.get("provider"))
+      return connectionsRoute(provider, params.get("view") === "workspace")
+    }
+    case "connectors": return { tab: page, q }
+    case "integrations": return params.get("tab") === "triggers" ? defaultRoute("bots")
+      : params.has("q") || params.get("tab") === "connectors" ? { tab: "connectors", q } : connectionsRoute()
   }
   return defaultRoute("sessions")
 }
@@ -104,7 +114,10 @@ export function appRouteUrl(
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
     case "settings":
       if (route.section !== "profile") path += "/" + route.section
-      if (route.section === "connections" && route.provider) params.set("provider", route.provider)
+      if (route.section === "connections" && route.provider) {
+        params.set("provider", route.provider)
+        params.set("view", route.workspace ? "workspace" : "account")
+      }
       break
     case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
     case "bots":
@@ -117,7 +130,6 @@ export function appRouteUrl(
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
       if (route.layout === "list") params.set("layout", "list")
       break
-    case "integrations": if (route.category !== "connectors") params.set("tab", route.category); break
   }
   if ("q" in route && route.q && !(route.tab === "skills" && route.skillName)) params.set("q", route.q)
   if (route.tab === "board" && route.harnessId) params.set("harness", route.harnessId)
@@ -145,8 +157,11 @@ export function readAppRoute(location: Pick<Location, "pathname" | "search">, is
     if (!slackError) consumed.push("slack_error")
   }
   const provider = hasGitHubReturn ? "github" : hasGitLabReturn ? "gitlab" : slack ? "slack" : null
-  const route: AppRoute = provider ? { tab: "settings", section: "connections", provider }
+  const requested = provider ? connectionsRoute(provider, provider === "slack" || (provider === "github" &&
+    (github.result === "installed" || (params.has("github_error") && params.get("view") === "workspace"))))
     : parseAppRoute(location.pathname, location.search)
+  const route = requested.tab === "settings" && requested.section === "connections" && requested.workspace && !isAdmin
+    ? connectionsRoute(requested.provider) : requested
   return { route, github, gitlab, slackError, consumed }
 }
 

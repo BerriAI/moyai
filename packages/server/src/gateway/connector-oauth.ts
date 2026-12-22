@@ -94,7 +94,7 @@ export class ConnectorOAuth {
     if (!server) return
     // The continuation sends exactly one server in the comma-delimited MCP header.
     if (!isMcpHeaderId(server.id)) {
-      throw new ConnectorOAuthError("This connector cannot resume from Slack. Connect it from Integrations instead.")
+      throw new ConnectorOAuthError("This connector cannot resume from Slack. Connect it from Connectors instead.")
     }
     const { completion } = await this.pending(this.store, pendingKey(userId, server.id))
     await this.decorateAuthStatus(userId, [server])
