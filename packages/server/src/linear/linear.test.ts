@@ -70,6 +70,9 @@ function fakeLinear() {
     const body = JSON.parse(String(init?.body)) as { query: string; variables: Record<string, unknown> }
     const token = String((init?.headers as Record<string, string>).authorization).replace("Bearer ", "")
     calls.push({ ...body, token })
+    if (body.query.includes("MoyaiRequester")) {
+      return Response.json({ data: { user: { email: `${body.variables.id}@acme.test`, active: true, app: false } } })
+    }
     if (body.query.includes("MoyaiViewer")) {
       return Response.json({ data: { viewer: { id: "app-user" }, organization: { id: "org-1", name: "Acme" } } })
     }
@@ -83,14 +86,14 @@ function fakeLinear() {
 /** A minimal orchestrator: tasks create a session, and tests push session events by hand. */
 function fakeOrchestrator(store: MemoryStore) {
   const listeners = new Map<string, (event: SessionEvent) => void>()
-  const tasks: { prompt: string; operationKey?: string; userId: string }[] = []
-  const turns: { sessionId: string; prompt: string }[] = []
+  const tasks: any[] = []
+  const turns: any[] = []
   const interrupted: string[] = []
   let busy = 0
   let seq = 0
   const orchestrator: LinearOrchestrator = {
     async startTask(input) {
-      tasks.push({ prompt: input.prompt, operationKey: input.operationKey, userId: input.userId })
+      tasks.push(input)
       const session = await store.createSession(SessionSchema.parse({
         id: `sess-${tasks.length}`, title: "Linear", userId: input.userId, botId: input.bot?.id ?? null,
         harnessId: "claude-code", blueprintId: "portable-default", modelId: "model", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastActiveAt: new Date().toISOString(),
@@ -102,7 +105,7 @@ function fakeOrchestrator(store: MemoryStore) {
         busy--
         throw new SessionBusy()
       }
-      turns.push({ sessionId: input.sessionId, prompt: input.prompt })
+      turns.push(input)
       return { run: { id: `turn-${turns.length}` } } as never
     },
     watchEvents(sessionId, _after, receive) {
@@ -131,7 +134,8 @@ async function setup() {
   }))
   const linear = fakeLinear()
   const sessions = fakeOrchestrator(store)
-  const agent = new LinearAgent({ app, publicUrl: "https://moyai.example/", sessionSecret: SECRET, api: linear.api, busyPollMs: 1 }, store, sessions.orchestrator)
+  const agent = new LinearAgent({ app, publicUrl: "https://moyai.example/", sessionSecret: SECRET, api: linear.api, busyPollMs: 1,
+    findRequester: async email => email === "dana@acme.test" ? { userId: "dana", teamId: "t1" } : undefined }, store, sessions.orchestrator)
   await agent.completeInstall("code-1", "admin-1", bot.id)
   return { store, bot, linear, sessions, agent }
 }
@@ -207,6 +211,25 @@ describe("LinearAgent", () => {
     await agent.handle(parseLinearAgentEvent(createdBody("as-2"))!)
     assert.equal(sessions.tasks.length, 1)
     assert.equal(sessions.turns.length, 2)
+  })
+
+  it("gives someone with a Moyai account their own session and access, and everyone else the bot's", async () => {
+    const { sessions, agent } = await setup()
+    const body = createdBody()
+    await agent.handle(parseLinearAgentEvent({ ...body, agentSession: { ...body.agentSession, creator: { id: "dana", name: "Dana" } } })!)
+    assert.deepEqual([sessions.tasks[0].userId, sessions.tasks[0].initiator, sessions.tasks[0].bot, sessions.tasks[0].background],
+      ["dana", { source: "linear", userId: "dana" }, undefined, undefined])
+    const reply = (id: string, user: object) => agent.handle(parseLinearAgentEvent({
+      type: "AgentSessionEvent", action: "prompted", organizationId: "org-1",
+      agentSession: { id: "as-1", issue, creator: { id: "dana" } }, agentActivity: { id, content: { body: "more" }, ...user },
+    })!)
+    await reply("act-2", { user: { id: "dana", name: "Dana" } })
+    assert.deepEqual([sessions.turns[0].sessionId, sessions.turns[0].userId, sessions.turns[0].initiator], ["sess-1", "dana", { source: "linear", userId: "dana" }])
+    // Someone else, or an unknown writer, never runs with Dana's access.
+    await reply("act-3", { user: { id: "lee", name: "Lee" } })
+    await reply("act-4", {})
+    assert.deepEqual([sessions.tasks[1].userId, sessions.tasks[1].bot.id, sessions.tasks[1].initiator], ["owner-1", "bot-1", undefined])
+    assert.deepEqual([sessions.turns[1].sessionId, sessions.turns[1].userId, sessions.turns[1].background], ["sess-2", "owner-1", true])
   })
 
   it("stops the running turn", async () => {

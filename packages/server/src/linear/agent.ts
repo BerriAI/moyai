@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import type { Bot, SessionEvent } from "@moyai/shared"
+import type { Requester } from "../auth/requester.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -48,6 +49,8 @@ export interface LinearAgentOptions {
   sessionSecret: string
   api?: LinearApi
   busyPollMs?: number
+  /** Finds the Moyai user with this verified email. Without it, everything runs as the bot. */
+  findRequester?: (email: string | undefined) => Promise<Requester | undefined>
 }
 
 /**
@@ -265,19 +268,25 @@ export class LinearAgent {
   /** Starts the issue's session, or continues it when the issue already has one. */
   private async run(installation: LinearInstallation, bot: Bot, event: LinearAgentEvent, prompt: string, operationKey: string) {
     const { organizationId, agentSessionId, issue } = event
-    const issueKey = issue && this.issueKey(installation, issue.id)
+    // Someone with a Moyai account gets their own session and access. Everyone else gets the bot's, which has no GitHub access.
+    const person = await this.person(organizationId, event.requesterId)
+    const ownerId = person?.userId ?? bot.ownerId
+    const initiator = person && { source: "linear" as const, userId: person.userId }
+    const mappedBot = person ? "" : bot.id
+    const issueKey = issue && this.issueKey(installation, issue.id) + (person ? `:${person.userId}` : "")
     const existing = issueKey ? await this.mapped<IssueSession>(issueKey) : undefined
-    const session = existing?.botId === bot.id ? await this.store.getSession(existing.sessionId) : null
+    const session = existing?.botId === mappedBot ? await this.store.getSession(existing.sessionId) : null
     let sessionId: string
     let runId: string
-    if (session && session.status !== "archived" && session.userId === bot.ownerId) {
-      const run = await this.followUp(organizationId, agentSessionId, session.id, bot, prompt, operationKey)
+    if (session && session.status !== "archived" && session.userId === ownerId) {
+      const run = await this.followUp(organizationId, agentSessionId, session.id, prompt, operationKey, { userId: ownerId, ...(initiator ? { initiator } : { background: true }) })
       if (!run) return
       sessionId = session.id
       runId = run
     } else {
       const task = await this.sessions.startTask({
-        userId: bot.ownerId, bot, prompt, userAuthored: true, background: true, operationKey,
+        prompt, userAuthored: true, operationKey,
+        ...(person ? { ...person, initiator } : { userId: bot.ownerId, bot, background: true }),
       })
       if (!task) {
         await this.activity(organizationId, agentSessionId, {
@@ -287,7 +296,7 @@ export class LinearAgent {
       }
       sessionId = task.session.id
       runId = task.run.id
-      if (issueKey) await this.remember(issueKey, { sessionId, botId: bot.id } satisfies IssueSession)
+      if (issueKey) await this.remember(issueKey, { sessionId, botId: mappedBot } satisfies IssueSession)
     }
     await this.remember(AGENT_SESSION + agentSessionId, { sessionId, organizationId })
     await this.withToken(organizationId, token => this.api.addExternalUrls(token, agentSessionId, [
@@ -299,13 +308,14 @@ export class LinearAgent {
   }
 
   /** Queues a follow-up turn, waiting for the issue's current turn to finish first. */
-  private async followUp(organizationId: string, agentSessionId: string, sessionId: string, bot: Bot, prompt: string, operationKey: string) {
+  private async followUp(organizationId: string, agentSessionId: string, sessionId: string, prompt: string, operationKey: string,
+    as: { userId: string; background?: boolean; initiator?: { source: "linear"; userId: string } }) {
     const deadline = Date.now() + BUSY_WAIT_MS
     let told = false
     for (;;) {
       try {
         const { run } = await this.sessions.startTurn({
-          sessionId, prompt, operationKey, userId: bot.ownerId, userAuthored: true, background: true,
+          sessionId, prompt, operationKey, userAuthored: true, ...as,
         })
         return run.id
       } catch (error) {
@@ -399,6 +409,15 @@ export class LinearAgent {
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
+
+  private async person(organizationId: string, requesterId: string | undefined) {
+    if (!requesterId || !this.options.findRequester) return undefined
+    const email = await this.withToken(organizationId, token => this.api.userEmail(token, requesterId)).catch(error => {
+      console.warn("Linear requester lookup failed", { error: errorText(error) })
+      return undefined
+    })
+    return this.options.findRequester(email)
+  }
 
   private async bot(installation: LinearInstallation): Promise<Bot> {
     const bot = await this.store.getBot(installation.botId)

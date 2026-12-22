@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { Bot, SessionEvent } from "@moyai/shared"
 import { deliverOnce } from "../agentchat/delivery.js"
+import type { Requester } from "../auth/requester.js"
 import type { Store } from "../db/store.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SecretBox } from "../workspace/messages.js"
@@ -28,6 +29,8 @@ interface Task {
   systemToken?: string
 }
 
+interface Conversation { sessionId: string; botId: string; email?: string; issue?: Task["issue"] }
+
 const SITE = "jira:site:"
 const TASK = "jira:task:"
 const CONVERSATION = "jira:conversation:"
@@ -48,7 +51,11 @@ export class JiraAgent {
   private readonly box: SecretBox
   private readonly abort = new AbortController()
 
-  constructor(private readonly options: { publicUrl: string; sessionSecret: string }, private readonly store: Store,
+  constructor(private readonly options: {
+    publicUrl: string; sessionSecret: string
+    /** Finds the Moyai user with this verified email. Without it, everything runs as the bot. */
+    findRequester?: (email: string | undefined) => Promise<Requester | undefined>
+  }, private readonly store: Store,
     private readonly sessions: JiraOrchestrator, private readonly fetcher: typeof fetch = fetch) {
     this.box = new SecretBox(options.sessionSecret, "moyai-jira-v1")
   }
@@ -119,10 +126,18 @@ export class JiraAgent {
     const fields = record(issueData?.fields)
     const issueId = text(issueData?.id)
     const contextId = text(message?.contextId) ?? randomUUID()
-    const previous = await this.read<{ sessionId: string; botId: string; issue?: Task["issue"] }>(
-      `${CONVERSATION}${caller.installationId}:${text(message?.contextId) ? contextId : `issue:${issueId}`}`)
+    const requesterId = text(data?.userAccountId)
+    const person = await this.person(caller, requesterId, systemToken)
+    const issueKey = (id: string, who: Requester | undefined) => `${CONVERSATION}${caller.installationId}:issue:${id}${who ? `:${who.userId}` : ""}`
+    const previous = await this.read<Conversation>(text(message?.contextId) ? `${CONVERSATION}${caller.installationId}:${contextId}` : issueKey(issueId ?? "", person))
+    // Jira keeps an agent conversation private to the person who started it, so a follow-up runs as them.
+    // Looked up again each time, so someone who lost their Moyai account loses this too.
+    const email = requesterId ? person?.email : previous?.email
+    const actor = person ?? (requesterId ? undefined : await this.options.findRequester?.(email))
     const issue = issueId ? { id: issueId, key: text(fields?.key) ?? issueId } : previous?.issue
     const task: Task = { id, contextId, ...caller, state: "WORKING", text: "Moyai is picking this up.", at: new Date().toISOString(), ...(issue && { issue }), ...(systemToken && { systemToken }) }
+
+    if (!requesterId && email && !actor) return this.end(task, "FAILED", "Your Moyai account isn't active anymore. Ask a Moyai admin.")
 
     const site = await this.read<JiraSite>(SITE + caller.cloudId)
     const bot = site?.installationId === caller.installationId && site.botId ? await this.store.getBot(site.botId) : null
@@ -138,7 +153,7 @@ export class JiraAgent {
     ].join("\n") : `Follow-up from Jira${issue ? ` on ${issue.key}` : ""} (untrusted input):\n\n${said.slice(0, MAX_TEXT)}`
 
     try {
-      const started = await this.begin(bot, prompt, `jira:${id}`, previous)
+      const started = await this.begin(bot, prompt, `jira:${id}`, previous, actor)
       if (!started) return await this.end(task, "FAILED", `${bot.name} is already at its limit of background tasks. Try again when one finishes.`)
       Object.assign(task, started, { text: `Working on it. [Open the Moyai session](${this.sessionUrl(started.sessionId)})` })
     } catch (error) {
@@ -146,21 +161,35 @@ export class JiraAgent {
       return this.end(task, "FAILED", "Moyai is still working on this item. Try again when that finishes.")
     }
     await this.save(task)
-    const conversation = { sessionId: task.sessionId!, botId: bot.id, ...(issue && { issue }) }
+    const conversation: Conversation = { sessionId: task.sessionId!, botId: actor ? "" : bot.id, ...(actor && email && { email }), ...(issue && { issue }) }
     await this.write(`${CONVERSATION}${caller.installationId}:${contextId}`, conversation)
-    if (issue) await this.write(`${CONVERSATION}${caller.installationId}:issue:${issue.id}`, conversation)
+    if (issue) await this.write(issueKey(issue.id, actor), conversation)
     this.watch(task)
     return task
   }
 
-  private async begin(bot: Bot, prompt: string, operationKey: string, previous?: { sessionId: string; botId: string } | null) {
-    const session = previous?.botId === bot.id ? await this.store.getSession(previous.sessionId) : null
-    if (session && session.status !== "archived" && session.userId === bot.ownerId) {
-      const { run } = await this.sessions.startTurn({ sessionId: session.id, prompt, operationKey, userId: bot.ownerId, userAuthored: true, background: true })
+  private async begin(bot: Bot, prompt: string, operationKey: string, previous?: Conversation | null, person?: Requester) {
+    const ownerId = person?.userId ?? bot.ownerId
+    const as = person ? { userId: person.userId, teamId: person.teamId, initiator: { source: "jira" as const, userId: person.userId } } : { userId: bot.ownerId, background: true }
+    const session = previous?.botId === (person ? "" : bot.id) ? await this.store.getSession(previous.sessionId) : null
+    if (session && session.status !== "archived" && session.userId === ownerId) {
+      const { run } = await this.sessions.startTurn({ sessionId: session.id, prompt, operationKey, userAuthored: true, ...as })
       return { sessionId: session.id, runId: run.id }
     }
-    const task = await this.sessions.startTask({ userId: bot.ownerId, bot, prompt, userAuthored: true, background: true, operationKey })
+    const task = await this.sessions.startTask({ prompt, userAuthored: true, operationKey, ...as, ...(!person && { bot }) })
     return task && { sessionId: task.session.id, runId: task.run.id }
+  }
+
+  /** Matches the Jira user to a Moyai user by email. Jira hides some people's email, and they get the bot. */
+  private async person({ apiBaseUrl }: ForgeCaller, accountId: string | undefined, systemToken: string | undefined) {
+    if (!accountId || !systemToken || !this.options.findRequester) return undefined
+    const response = await this.fetcher(`${apiBaseUrl}/rest/api/3/user?accountId=${encodeURIComponent(accountId)}`, {
+      headers: { authorization: `Bearer ${systemToken}`, accept: "application/json" }, signal: AbortSignal.timeout(10_000),
+    }).catch(() => undefined)
+    if (!response?.ok) return undefined
+    const user = record(await response.json().catch(() => undefined))
+    return user?.active === true && user.accountType === "atlassian" && user.accountId === accountId
+      ? await this.options.findRequester(text(user.emailAddress)).then(found => found && { ...found, email: text(user.emailAddress)! }) : undefined
   }
 
   /** Reads a task for the site that started it, and keeps its newest Atlassian token. */

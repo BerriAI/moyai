@@ -104,7 +104,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
-  initiator?: { source: "web" | "github" | ChatSurfaceId; userId: string | null }
+  initiator?: { source: "web" | "github" | "linear" | "jira" | ChatSurfaceId; userId: string | null }
   uploads?: string[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
@@ -1065,7 +1065,7 @@ export class SessionOrchestrator {
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id, automationId: automation?.id,
-          title: automation ? `[Auto] ${automation.name}` : `${bot?.name}: ${summary}`,
+          title: automation ? `[Auto] ${automation.name}` : bot ? `${bot.name}: ${summary}` : summary,
           harnessId: bot?.harnessId ?? automation?.harnessId,
           blueprintId: bot?.blueprintId ?? automation?.blueprintId, modelId: bot?.modelId,
           ...input.child,
