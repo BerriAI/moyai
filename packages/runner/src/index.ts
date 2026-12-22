@@ -634,6 +634,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           error: error.message, reason: error.statusCode === 409 ? error.reason : undefined, checkoutMismatch,
         })
       }
+      trace.getActiveSpan()?.setAttribute("moyai.git.push.error_class", "runner_internal")
       recordGitFailure("push", "unexpected_error", "Error")
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
     } finally {

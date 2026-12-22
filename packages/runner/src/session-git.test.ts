@@ -8,6 +8,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import { promisify } from "node:util"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
 import { parseGitStatus, pushWorkspaceBranch, rebaseWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
@@ -129,6 +131,65 @@ exec "$(dirname "$0")/real-git" "$@"
     }
   `, root, git("rev-parse", "HEAD")], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
   assert.deepEqual(JSON.parse(stdout), { statusCode: 409, reason: "non_fast_forward" })
+})
+
+it("correlates a rejected Git HTTP push without recording response content", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-relay-failure-"))
+  let traceparent: string | undefined
+  let rejectDiscovery = true
+  const methods: string[] = []
+  const relay = createServer((request, response) => {
+    methods.push(request.method!)
+    traceparent = request.headers.traceparent as string | undefined
+    if (!rejectDiscovery && request.method === "GET") {
+      const packet = (line: string) => (Buffer.byteLength(line) + 4).toString(16).padStart(4, "0") + line
+      response.writeHead(200, { "content-type": "application/x-git-receive-pack-advertisement" })
+        .end(packet("# service=git-receive-pack\n") + "0000"
+          + packet(`${"0".repeat(40)} capabilities^{}\0report-status\n`) + "0000")
+      return
+    }
+    request.resume()
+    response.writeHead(413).end("private response body")
+  })
+  t.after(async () => {
+    await new Promise<void>(resolve => relay.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+    await provider.shutdown()
+    trace.disable()
+  })
+  await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+  const { port } = relay.address() as { port: number }
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" }).toString().trim()
+  git("init", "-b", "feature")
+  git("remote", "add", "origin", "https://github.com/example/project403.git")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+  const push = () => trace.getTracer("test").startActiveSpan("POST /git/push", async span => {
+    try {
+      await assert.rejects(pushWorkspaceBranch(root, {
+        sessionId: "session", writerEpoch: 1, path: ".", repository: "example/project403",
+        branch: "feature", commit: git("rev-parse", "HEAD"),
+        relay: { url: `http://127.0.0.1:${port}/api/internal/git/example/project403.git`, capability: "<TEST_CAPABILITY>" },
+      }), { statusCode: 502 })
+      const { traceId, spanId } = span.spanContext()
+      assert.equal(traceparent, `00-${traceId}-${spanId}-01`)
+    } finally {
+      span.end()
+    }
+  })
+  await push()
+  rejectDiscovery = false
+  await push()
+  assert.deepEqual(methods, ["GET", "GET", "POST"])
+  for (const span of exporter.getFinishedSpans()) {
+    assert.deepEqual(span.attributes, {
+      "moyai.git.push.relay_status": 413,
+      "moyai.git.push.error_class": "request_body_limit",
+    })
+    assert.deepEqual(span.events, [])
+  }
 })
 
 it("labels checkouts with default branches from the workspace repository catalog", async t => {
