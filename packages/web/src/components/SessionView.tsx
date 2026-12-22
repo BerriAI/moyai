@@ -17,6 +17,7 @@ import { Transcript } from "./Transcript"
 import { HarnessLogo } from "./HarnessLogo"
 import { SearchSelect } from "./SearchSelect"
 import { EffortSelect } from "./EffortSelect"
+import { SidePanelSplitter, useSidePanelWidth } from "./SidePanelSplitter"
 import { SessionStatus } from "./SessionStatus"
 import { lastUserPrompt, type SessionTimeline } from "./sessionTimeline"
 import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
@@ -178,7 +179,7 @@ export function SessionView({
     if (changed) setArtifact(latest[0])
   }, [session?.id, latestEvent, computer.open, filesOpen, mediaOpen, botChat.view])
   const [activeTab, setActiveTab] = React.useState<string>()
-  const [chatWidth, setChatWidth] = React.useState(38)
+  const [sideWidth, setSideWidth] = useSidePanelWidth()
   const panelOpener = React.useRef<HTMLElement>(null)
   const workspaceButton = React.useRef<HTMLButtonElement>(null)
   const openFileList = React.useRef(false)
@@ -456,6 +457,11 @@ export function SessionView({
 
   const parent = sessions.find(item => item.id === session.parentSessionId)
   const panelOpen = computer.open || filesOpen || mediaOpen
+  const viewerOpen = Boolean(artifact && !panelOpen && timeline.artifacts.some(([id]) => id === artifact))
+  // Which panel sits beside the chat, so one splitter can resize it.
+  const split = computer.open ? (computer.expanded ? undefined : "computer")
+    : filesOpen || mediaOpen ? (panelExpanded ? undefined : "files")
+    : viewerOpen ? "viewer" : undefined
   const showDetails = Boolean(rows && detailsOpen && !panelOpen && !artifact && botChat.view !== "settings")
   function selectPanel(next: typeof panel) {
     if (computer.open) computer.show(false)
@@ -528,7 +534,8 @@ export function SessionView({
         </div>
       </header>
       <div className={`workspace${showDetails ? " details-open" : ""}${computer.expanded && computer.open ? " computer-expanded" : ""}${(filesOpen || mediaOpen) && panelExpanded ? " files-expanded" : ""}${filesOpen && active ? " artifact-split" : ""}`}
-        style={{ "--artifact-chat-width": `${chatWidth}%` } as React.CSSProperties}>
+        data-split={split} style={sideWidth === null ? undefined : { "--side-width": `${sideWidth}%` } as React.CSSProperties}>
+        {split && <SidePanelSplitter width={sideWidth} onResize={setSideWidth} />}
         <div className="chat" {...(shared ? {} : uploads.dropZone)}>
           {session.goal && !shared && <SessionGoal goal={session.goal} sessionId={session.id} onChange={onGoalChange} />}
           {approvalTarget.handled && <div className="bot-approval-notice management-muted">
@@ -560,7 +567,7 @@ export function SessionView({
             {composer}
           </div>
         </div>
-        {artifact && !panelOpen && timeline.artifacts.some(([id]) => id === artifact) &&
+        {viewerOpen && artifact &&
           <ArtifactViewer key={artifact + latestEvent} id={artifact} items={timeline.artifacts.map(([id]) => id)}
             select={setArtifact} close={() => setArtifact(undefined)} />}
         {!artifact && session.isBotChat && session.botId && (!panelOpen && !showDetails || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
@@ -573,20 +580,6 @@ export function SessionView({
             onCheckpoint={() => void perform(onCheckpoint)} onSelectSession={onSelectSession} />
         </React.Activity>}
         {computer.open && <ComputerPanel key={session.writerEpoch} computer={computer} session={session} />}
-        {filesOpen && active && !panelExpanded && <div className="artifact-splitter" role="separator" aria-orientation="vertical" aria-label="Resize preview panel"
-          aria-valuemin={25} aria-valuemax={75} aria-valuenow={chatWidth} tabIndex={0}
-          onKeyDown={event => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return
-            event.preventDefault()
-            setChatWidth(current => event.key === "Home" ? 25 : event.key === "End" ? 75
-              : Math.max(25, Math.min(75, current + (event.key === "ArrowRight" ? 2 : -2))))
-          }}
-          onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
-          onPointerMove={event => {
-            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
-            const bounds = event.currentTarget.parentElement?.getBoundingClientRect()
-            if (bounds?.width) setChatWidth(Math.round(Math.max(25, Math.min(75, (event.clientX - bounds.left) / bounds.width * 100))))
-          }} />}
         {active && <div className="artifact-panel-slot" hidden={!filesOpen}>
           <ArtifactPanel session={session} tabs={displayTabs} publications={publishedTabs} active={displayTabs.find(tab => tabKey(tab) === activeTab) ?? active}
               expanded={panelExpanded} onSelect={selectTab} onAdd={() => { openFileList.current = true; setActiveTab(undefined) }}
