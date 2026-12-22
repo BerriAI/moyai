@@ -954,6 +954,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     const emit = (event: RunnerStreamEvent) => {
       if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
+      // Chat replies need every complete message. A personal-secret turn withholds
+      // its deltas, so a complete message (redacted as a whole) is the only way
+      // the transcript can place narration between that turn's tool calls.
+      if (event.type === "message" && !parsed.streamMessages) {
+        if (hasPersonalSecrets) stream.emit(event, secrets)
+        return
+      }
       if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
       if (event.type === "tool_call" && event.name === "Compact conversation") {
         reportLongWait("I’m compacting the conversation so I can continue.")
