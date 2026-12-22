@@ -23,6 +23,7 @@ import { registerComputer } from "./computer/routes.js"
 import { computerEvents } from "./computer/events.js"
 import { openAttachment } from "./attachments.js"
 import { registerRunnerHttpTelemetry } from "./telemetry.js"
+import { readToolErrorClass } from "./tool-errors.js"
 
 const req = RunnerTurnRequestSchema.parse({
   sessionId: "session", runId: "first", writerEpoch: 1, prompt: "Test desktop",
@@ -108,6 +109,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   let clicks = 0
   let snapshots = 0
   let snapshotTimeouts = 0
+  let snapshotFailure: Error | undefined
   const page = {
     context: () => ({ pages: () => [page] }),
     bringToFront: async () => {},
@@ -116,6 +118,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
     title: async () => "Demo",
     ariaSnapshot: async () => {
       snapshots++
+      if (snapshotFailure) throw snapshotFailure
       if (snapshotTimeouts > 0) {
         snapshotTimeouts--
         throw new errors.TimeoutError("snapshot failed")
@@ -123,7 +126,7 @@ it("traces browser actions and exports only safe failure reasons", async t => {
       return "- heading Demo"
     },
     keyboard: { press: async () => { presses++; throw failure } },
-    getByRef: () => ({ click: async () => { clicks++; throw failure } }),
+    getByRef: () => ({ click: async () => { clicks++; if (failure) throw failure } }),
   }
   const displayPage = t.mock.fn(async () => page)
   t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: displayPage }))
@@ -270,6 +273,122 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   })
   assert.deepEqual(capture.status, { code: SpanStatusCode.ERROR })
   assert.deepEqual(capture.events, [])
+
+  for (const [error, suffix] of [
+    [`strict mode violation: locator('#${value}') resolved to 2 elements:`, "locator_ambiguous"],
+    ["Element is not attached to the DOM", "element_detached"],
+    ["Element is outside of the viewport", "element_not_actionable"],
+    ["Element is disabled", "element_not_actionable"],
+    ["Element is obscured", "element_not_actionable"],
+    ["Frame was detached", "frame_unavailable"],
+    ["Execution context was destroyed, most likely because of a navigation", "frame_unavailable"],
+    ["Target page, context or browser has been closed", "target_closed"],
+    ["Unexpected failure", "action_failed"],
+  ]) {
+    await t.test(`classifies locator failure as ${suffix}: ${error.split(":")[0]}`, async () => {
+      failure = new Error(`locator.click: ${error}\nCall log: private selector #${value} at ${url}`)
+      const { result, browser } = await call("click", { ref: "e123" })
+      const errorClass = "computer.browser_" + suffix
+      assert.ok(Array.isArray(result.content))
+      const resultText = result.content[0].type === "text" ? result.content[0].text : undefined
+      assert.equal(result.isError, true)
+      assert.equal(readToolErrorClass("Computer · browser", resultText), errorClass)
+      assert.equal(readToolErrorClass("mcp__computer__browser", resultText), errorClass)
+      assert.equal(browser.attributes["moyai.tool.error.operation"], "locator.click")
+      assert.equal(browser.attributes["moyai.tool.error.type"], suffix === "action_failed" ? "Error" : errorClass)
+      assert.ok(!JSON.stringify([result, browser.status, browser.events]).includes(value))
+    })
+  }
+
+  failure = undefined
+  const completed = "The browser action completed, but the snapshot could not be refreshed. Take a fresh snapshot without replaying the action."
+  for (const [error, suffix] of [
+    [new errors.TimeoutError(url), "timeout"],
+    [new Error(url), "failed"],
+  ] as const) {
+    await t.test(`reports a completed click separately from snapshot ${suffix}`, async () => {
+      const before = clicks
+      snapshotFailure = error
+      try {
+        const { result, browser } = await call("click", { ref: "e123" })
+        const errorClass = "computer.browser_snapshot_" + suffix
+        assert.equal(clicks, before + 1)
+        assert.equal(browser.attributes["moyai.tool.error.operation"], "page.ariaSnapshot")
+        assert.equal(browser.attributes["moyai.tool.error.type"], errorClass)
+        assert.deepEqual(browser.status, { code: SpanStatusCode.ERROR, message: completed })
+        assert.deepEqual(result, { isError: true, content: [{ type: "text", text: "Moyai tool error: " + errorClass + "\n" + completed }] })
+      } finally {
+        snapshotFailure = undefined
+      }
+    })
+  }
+})
+
+it("bounds concurrent frame password checks and never snapshots an unchecked page", async t => {
+  const computer = new Computer()
+  const server = computerMcp(computer, new AbortController().signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+
+  let enter!: () => void
+  let release!: (found: boolean) => void
+  const entered = new Promise<void>(resolve => { enter = resolve })
+  const hung = new Promise<boolean>(resolve => { release = resolve })
+  const frame = (check: () => Promise<boolean>, isDetached = () => false) => ({
+    isDetached, locator: () => ({ evaluateAll: check }),
+  })
+  const main = frame(async () => false)
+  const checked = t.mock.fn(async () => false)
+  let frames = [main, frame(() => { enter(); return hung }), frame(checked)]
+  const title = t.mock.fn(async () => "Demo")
+  const ariaSnapshot = t.mock.fn(async () => "- heading Demo")
+  const page = {
+    context: () => ({ pages: () => [page] }),
+    frames: () => frames, mainFrame: () => main, title, ariaSnapshot,
+    getByRef: () => ({ click: async () => {} }),
+  }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const call = (action: string) => client.callTool({ name: "browser", arguments: { action, ref: "e1" } })
+  const click = call("click")
+  await entered
+  try {
+    t.mock.timers.tick(2_999)
+    assert.equal(await Promise.race([click, new Promise<void>(resolve => setImmediate(resolve))]), undefined)
+    t.mock.timers.tick(1)
+    const result = await Promise.race([click, new Promise<void>(resolve => setImmediate(resolve))])
+    assert.deepEqual(result, { isError: true, content: [{ type: "text", text:
+      "Moyai tool error: computer.browser_snapshot_timeout\nThe browser action completed, but the snapshot could not be refreshed. Take a fresh snapshot without replaying the action.",
+    }] })
+    assert.equal(checked.mock.callCount(), 1)
+    assert.equal(title.mock.callCount(), 0)
+    assert.equal(ariaSnapshot.mock.callCount(), 0)
+  } finally {
+    release(true)
+    await click
+  }
+
+  const skipped = t.mock.fn(async () => true)
+  let detached = false
+  const detaching = frame(async () => { detached = true; throw new Error("Frame was detached") }, () => detached)
+  frames = [main, frame(skipped, () => true), detaching]
+  assert.deepEqual(await call("snapshot"), { content: [{ type: "text", text: "Tabs: 1* Demo\n- heading Demo" }] })
+  assert.equal(skipped.mock.callCount(), 0)
+
+  frames = [main, frame(async () => true)]
+  assert.deepEqual(await call("click"), { isError: true, content: [{ type: "text", text:
+    "Moyai tool error: computer.browser_action_failed\nSign-in is still open. Request a handoff and ask the user to finish or dismiss it.",
+  }] })
+  assert.equal(ariaSnapshot.mock.callCount(), 1)
+
+  frames = [main, frame(async () => { throw new Error("Execution context was destroyed") })]
+  const refresh = await call("snapshot")
+  assert.equal(refresh.isError, true)
+  assert.match(JSON.stringify(refresh), /computer\.browser_frame_unavailable/)
+  assert.equal(ariaSnapshot.mock.callCount(), 1)
 })
 
 it("reports a cancelled handoff as a tool failure without suggesting a retry", async t => {
