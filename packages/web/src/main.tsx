@@ -1185,8 +1185,8 @@ const chunkReloadDeps: ChunkReloadDeps = {
     setItem: (key, value) => window.sessionStorage.setItem(key, value),
   },
   reload: () => {
-    window.location.reload()
     chunkReloadPending = true
+    window.location.reload()
   },
   now: Date.now,
   href: () => window.location.href,

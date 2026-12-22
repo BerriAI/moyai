@@ -654,6 +654,11 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   value JSONB NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`CREATE TABLE IF NOT EXISTS web_assets (
+  path TEXT PRIMARY KEY,
+  body BYTEA NOT NULL,
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
 `CREATE TABLE IF NOT EXISTS sandbox_plugins (
   id TEXT PRIMARY KEY,
   plugin JSONB NOT NULL,

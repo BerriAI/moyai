@@ -1,3 +1,6 @@
+// A running page can still request fingerprinted chunks from an older deploy.
+// Reload once per URL and build to fetch fresh HTML without looping if that
+// build still cannot load. A different build gets its own recovery attempt.
 const RELOAD_STATE_KEY = "moyai:chunk-reload"
 const RELOAD_WINDOW_MS = 60_000
 

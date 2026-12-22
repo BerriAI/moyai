@@ -239,6 +239,55 @@ describe("built web delivery", () => {
     }
   }
 
+  it("serves both builds' assets from either replica during a rolling deploy", {
+    skip: !process.env.MOYAI_TEST_DATABASE_URL,
+  }, async t => {
+    async function replica(version: string) {
+      const dir = await mkdtemp(join(tmpdir(), "moyai-static-rollout-"))
+      t.after(() => rm(dir, { recursive: true, force: true }))
+      const chunk = `assets/PromptInput-${crypto.randomUUID().slice(0, 8)}.js`
+      const script = `export const version = ${JSON.stringify(version)};`
+      const html = `<script type="module" src="/${chunk}"></script>`
+      await mkdir(join(dir, "assets"))
+      await Promise.all([
+        writeFile(join(dir, "index.html"), html),
+        writeFile(join(dir, chunk), script),
+        writeFile(join(dir, chunk + ".br"), brotliCompressSync(script)),
+      ])
+      const server = await createServer({ config: loadConfig({
+        DATABASE_URL: process.env.MOYAI_TEST_DATABASE_URL,
+        MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+      }) })
+      t.after(() => server.close())
+      return { server, chunk, script, html }
+    }
+
+    const old = await replica("old")
+    const next = await replica("next")
+    for (const [page, other] of [[next, old], [old, next]]) {
+      const index = await page.server.app.inject({ url: "/" })
+      assert.equal(index.body, page.html)
+      assert.equal(index.headers["cache-control"], "no-cache")
+      const url = `/${page.chunk}`
+      const script = await other.server.app.inject({ url })
+      assert.equal(script.statusCode, 200)
+      assert.equal(script.body, page.script)
+      assert.equal(script.headers["cache-control"], "public, max-age=31536000, immutable")
+      assert.match(String(script.headers["content-type"]), /^application\/javascript/)
+      const compressed = await other.server.app.inject({ url, headers: { "accept-encoding": "gzip, br" } })
+      assert.equal(compressed.headers["content-encoding"], "br")
+      assert.match(String(compressed.headers.vary), /Accept-Encoding/)
+      assert.equal(brotliDecompressSync(compressed.rawPayload).toString(), page.script)
+      const excluded = await other.server.app.inject({ url, headers: { "accept-encoding": "gzip, identity;q=0" } })
+      assert.equal(excluded.statusCode, 406)
+      assert.equal(excluded.headers["cache-control"], "no-store")
+      const sidecar = await other.server.app.inject({ url: url + ".br" })
+      assert.equal(sidecar.statusCode, 404)
+      assert.equal(sidecar.headers["cache-control"], "no-store")
+    }
+  })
+
   it("revalidates HTML and only marks fingerprinted JS and CSS as immutable", async t => {
     const { server, html } = await fixture(t)
     for (const url of ["/", "/index.html", "/settings?tab=models"]) {
