@@ -170,6 +170,7 @@ describe("usage heartbeat", () => {
       let now = at("2025-06-01T12:00:00Z")
       const options = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://example.test"], fetch, now: () => new Date(now) }
       await sendHeartbeat(pool, options)
+      await store.putSetting(USAGE_KEYS.mcp, { at: "2025-06-02T11:55:00.000Z" })
       now = at("2025-06-02T12:00:00Z")
       assert.ok(await sendHeartbeat(pool, options))
       // The next UTC day's check lands only 12.5 hours later.
@@ -180,6 +181,8 @@ describe("usage heartbeat", () => {
       assert.equal(sent[0].body.properties.window_hours, 24, "the first send covers the last 24 hours")
       assert.equal(sent[1].body.properties.turns, 2, "13:00 and 00:10 fall in the second window; 01:00 is after it")
       assert.equal(sent[1].body.properties.window_hours, 12.5)
+      assert.equal(sent[0].body.properties.uses_mcp_gateway, true, "a use just before the send counts")
+      assert.equal(sent[1].body.properties.uses_mcp_gateway, false, "and is not reported again")
 
       // A send interrupted by shutdown is resent as-is, even on the next UTC day, and
       // that day's window is only collected once it is delivered.
@@ -199,7 +202,7 @@ describe("usage heartbeat", () => {
       assert.equal(sent[3].body.properties.window_hours, 25, "starts where the resent window ended")
     } finally {
       await pool.query("DELETE FROM runs WHERE session_id = $1", [session])
-      await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
+      await pool.query("DELETE FROM app_settings WHERE key = ANY($1)", [["telemetry", "telemetry.heartbeat", USAGE_KEYS.mcp, USAGE_KEYS.skills]])
       await store.close()
     }
   })

@@ -121,7 +121,7 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
     } else {
       const until = new Date(now.getTime() - SETTLE_MS)
       const since = windowStart(state, until, stateRow ? new Date(stateRow.updated_at) : undefined)
-      const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, until, SETTLE_MS)
+      const payload = await collectHeartbeat(client, state.deploymentId, options.version, since, until, { consumeUsage: true })
       const uuid = randomUUID()
       const { api_key: _key, ...event } = payload.toCaptureEvent("", now, uuid)
       pending = { day, event: { ...event, uuid } }
