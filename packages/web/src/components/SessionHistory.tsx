@@ -142,7 +142,7 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
   return <div className="sidebar-session" data-tone={tone}>
     <button className="sidebar-session-link" onClick={() => onOpen(session.id)}
       aria-current={selected === session.id ? "page" : undefined}
-      title={[session.title, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
+      title={[title, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
       <span className="sidebar-session-heading">
         {child && tone === "working" && <LoaderCircle className="session-spinner" size={13} aria-hidden />}
         <span className="session-title">{title}</span>{linked}
@@ -155,7 +155,7 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
     </button>
-    <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}
+    <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${title}`}
       aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
       {session.pinned ? <PinOff size={14} /> : <Pin size={14} />}
     </button>

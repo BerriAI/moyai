@@ -249,9 +249,11 @@ export function SessionView({
     finally { setBusy(false) }
   }
 
+  const slackSession = Boolean(session && slack.has(session.id))
   React.useEffect(() => {
-    document.title = session ? `${session.title} · Commit` : "New session · Commit"
-  }, [session])
+    const title = session && (slackSession && !session.titleEdited ? slackTitle(session.title, slackHeading) : session.title)
+    document.title = session ? `${title} · Commit` : "New session · Commit"
+  }, [session, slackSession, slackHeading])
 
   React.useEffect(() => {
     setPanel(null)
