@@ -591,6 +591,8 @@ createInterface({ input: process.stdin }).on("line", async line => {
     } else if (text === "silent answer") {
       chunk("Checking.", "progress")
       chunk("\u200b", "answer")
+    } else if (text.startsWith("chunks:")) {
+      for (const [value, id] of JSON.parse(text.slice("chunks:".length))) chunk(value, id)
     } else if (text === "progress only") {
       chunk("Step 1.")
       update({ sessionUpdate: "tool_call", toolCallId: "one", title: "First step", status: "pending" })
@@ -1898,6 +1900,34 @@ describe("ACP process reuse", () => {
     await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
     assert.deepEqual(events.filter(e => e.type === "message").map(e => e.text), ["Checking."])
     assert.deepEqual(events.at(-1), { type: "complete", text: "Checking.", blankFinal: true, usage: undefined })
+  })
+
+  it("treats Claude Code's blank-reply placeholder as a blank answer", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const run = async (chunks: [string, string][], harness = claude) => {
+      const events: RunnerStreamEvent[] = []
+      const req = { ...request(), harness, prompt: "chunks:" + JSON.stringify(chunks), streamMessages: true, env: { ACP_TEST_LOG: join(root, "placeholder.log") } }
+      await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
+      const complete = events.at(-1)
+      assert.ok(complete?.type === "complete")
+      return {
+        deltas: events.filter(e => e.type === "delta").map(e => e.text),
+        messages: events.filter(e => e.type === "message").map(e => e.text),
+        text: complete.text, blankFinal: complete.blankFinal,
+      }
+    }
+    assert.deepEqual(await run([["\nNo resp", "a"], ["onse requested.", "a"]]),
+      { deltas: [], messages: [], text: "", blankFinal: true })
+    assert.deepEqual(await run([["Checking.", "a"], ["No response requested.", "b"]]),
+      { deltas: ["Checking."], messages: ["Checking."], text: "Checking.", blankFinal: true })
+    // Real answers that share the opening words are kept whole.
+    assert.deepEqual(await run([["No", "a"], [" response requested.", "a"], [" CI is green.", "a"]]),
+      { deltas: ["No response requested. CI is green."], messages: ["No response requested. CI is green."],
+        text: "No response requested. CI is green.", blankFinal: false })
+    assert.deepEqual(await run([["No", "a"]]), { deltas: ["No"], messages: ["No"], text: "No", blankFinal: false })
+    // Only Claude Code writes the placeholder.
+    assert.equal((await run([["No response requested.", "a"]], codex)).text, "No response requested.")
   })
 
   it("completes Codex turns with only the final message, with or without a tool boundary", async t => {
