@@ -1,11 +1,12 @@
 import type { PullRequestCheck, PullRequestDetails, PullRequestFile, PullRequestRef, PullRequestReview } from "@moyai/shared"
 import { z } from "zod"
 import { GitHubAccessError, type GitHubAccess } from "./github.js"
-import { fetchChecksSnapshot, readApiJson, repoPath } from "./routes/github-tools.js"
+import { readApiJson, repoPath } from "./routes/github-tools.js"
 
 const PAGE = 100
 const MAX_FILES = 300
 const MAX_REVIEWS = 1_000
+const MAX_CHECKS = 1_000
 
 const PullSchema = z.object({
   number: z.number().int().positive(),
@@ -37,31 +38,37 @@ const fileStatus: Record<string, PullRequestFile["status"]> = {
   added: "added", copied: "added", removed: "deleted", renamed: "renamed",
 }
 
-function checkState(status: unknown, conclusion: unknown): PullRequestCheck["state"] {
+function checkState(status: string, conclusion: string | null): PullRequestCheck["state"] {
   if (status !== "completed") return "pending"
   if (conclusion === "success") return "passed"
   return conclusion === "neutral" || conclusion === "skipped" ? "skipped" : "failed"
 }
 
-type ChecksSnapshot = Awaited<ReturnType<typeof fetchChecksSnapshot>>
+const CheckRunsSchema = z.object({
+  check_runs: z.object({
+    id: z.number(), name: z.string(), status: z.string(), conclusion: z.string().nullable(), html_url: z.string().nullish(),
+  }).array(),
+}).transform(page => page.check_runs)
+const StatusesSchema = z.object({
+  statuses: z.object({ context: z.string(), state: z.string(), target_url: z.string().nullish() }).array(),
+}).transform(page => page.statuses)
 
 /** One entry per check. A rerun replaces the run it superseded, which GitHub still returns. */
-export function latestChecks(snapshot: Pick<ChecksSnapshot, "checkRuns" | "commitStatuses">): PullRequestCheck[] {
-  const runs = new Map<string, ChecksSnapshot["checkRuns"][number]>()
-  for (const run of snapshot.checkRuns) {
-    const previous = runs.get(String(run.name))
+export function latestChecks(checkRuns: z.output<typeof CheckRunsSchema>, statuses: z.output<typeof StatusesSchema>): PullRequestCheck[] {
+  const runs = new Map<string, typeof checkRuns[number]>()
+  for (const run of checkRuns) {
+    const previous = runs.get(run.name)
     // Run IDs increase, while a queued rerun may not have a start time yet.
-    if (!previous || Number(run.id) > Number(previous.id)) runs.set(String(run.name), run)
+    if (!previous || run.id > previous.id) runs.set(run.name, run)
   }
   return [
     ...[...runs.values()].map(run => ({
-      name: String(run.name), state: checkState(run.status, run.conclusion),
-      ...(typeof run.htmlUrl === "string" && { url: run.htmlUrl }),
+      name: run.name, state: checkState(run.status, run.conclusion), ...(run.html_url && { url: run.html_url }),
     })),
-    ...snapshot.commitStatuses.map(status => ({
-      name: String(status.context),
+    ...statuses.map(status => ({
+      name: status.context,
       state: status.state === "success" ? "passed" as const : status.state === "pending" ? "pending" as const : "failed" as const,
-      ...(typeof status.targetUrl === "string" && { url: status.targetUrl }),
+      ...(status.target_url && { url: status.target_url }),
     })),
   ]
 }
@@ -94,10 +101,10 @@ export async function pullRequestDetails(github: Pick<GitHubAccess, "apiRequest"
     if (response.status === 401) throw new GitHubAccessError("GitHub rejected your connection. Reconnect your GitHub account and try again.", 403)
     return readApiJson(response)
   }
-  const pages = async <T extends z.ZodTypeAny>(path: string, item: T, max: number) => {
-    const items: z.output<T>[] = []
+  const pages = async <T>(path: string, schema: z.ZodType<T[], z.ZodTypeDef, unknown>, max: number) => {
+    const items: T[] = []
     for (let page = 1; items.length < max; page++) {
-      const next = parse(item.array(), await read(`${path}?per_page=${PAGE}&page=${page}`))
+      const next = parse(schema, await read(`${path}?per_page=${PAGE}&page=${page}`))
       items.push(...next)
       if (next.length < PAGE) break
     }
@@ -106,9 +113,13 @@ export async function pullRequestDetails(github: Pick<GitHubAccess, "apiRequest"
   // The rendered body carries signed links, so images in private repositories load.
   const pull = parse(PullSchema, await read(`pulls/${number}`, { accept: "application/vnd.github.full+json" }))
   const [files, checks, reviews] = await Promise.all([
-    pages(`pulls/${number}/files`, FileSchema, MAX_FILES),
-    fetchChecksSnapshot(github, userId, repository, pull.head.sha).then(latestChecks, () => null),
-    pages(`pulls/${number}/reviews`, ReviewSchema, MAX_REVIEWS).then(latestReviews, () => null),
+    pages(`pulls/${number}/files`, FileSchema.array(), MAX_FILES),
+    // Some repositories run more than one page of checks. A failure on a later page must still count.
+    Promise.all([
+      pages(`commits/${pull.head.sha}/check-runs`, CheckRunsSchema, MAX_CHECKS),
+      pages(`commits/${pull.head.sha}/status`, StatusesSchema, MAX_CHECKS),
+    ]).then(([runs, statuses]) => latestChecks(runs, statuses), () => null),
+    pages(`pulls/${number}/reviews`, ReviewSchema.array(), MAX_REVIEWS).then(latestReviews, () => null),
   ])
   return {
     repository: pull.base.repo.full_name,
