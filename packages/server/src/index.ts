@@ -15,6 +15,7 @@ import { loadConfig, type AppConfig } from "./config.js"
 import { readSessionDefaults } from "./session-defaults.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
 import { readTelemetryEnabled, startHeartbeat } from "./telemetry/index.js"
+import { UnavailableUploads } from "./db/attachments.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
@@ -339,6 +340,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof ZodError) {
       return reply.status(400).send({ error: "Validation error", issues: err.issues })
+    }
+    if (err instanceof UnavailableUploads) {
+      return reply.status(err.statusCode).send({ error: err.message, unavailableUploadIds: err.unavailableUploadIds })
     }
     const status = (err as { statusCode?: number }).statusCode ?? 500
     const message = err instanceof Error ? err.message : String(err)

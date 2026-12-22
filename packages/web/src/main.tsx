@@ -1,7 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
-import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
+import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference, uploadOwner } from "@moyai/shared"
 import type { Approval, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
@@ -17,6 +17,7 @@ import { MoyaiBrand, SidebarToggle } from "./brand"
 import { ArtifactLibrary } from "./components/Artifacts"
 import { SkillsPanel } from "./components/Skills"
 import { SessionOpening } from "./components/SessionOpening"
+import { UploadPreviews } from "./components/Attachment"
 import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
@@ -146,6 +147,8 @@ function App({ account, onAccountChange }: {
     }
     navigate({ tab: "sessions", sessionId: id }, options)
   }, [navigate])
+  const owner = account && uploadOwner(account)
+  const uploadPreviews = React.useMemo(() => new Map<string, WeakRef<Blob>>(), [owner])
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {
@@ -765,6 +768,7 @@ function App({ account, onAccountChange }: {
         folderId: homeFolderId,
         operationKey: `op-${crypto.randomUUID()}`,
       }, uploads), () => activeSessionIdRef.current, (detail) => {
+        if (prevTabRef.current !== "sessions") return
         if (detail.runs.length) setRuns(detail.runs)
         if (detail.events.length) {
           const session = { ...detail.session, status: "allocating" } satisfies Session
@@ -893,8 +897,10 @@ function App({ account, onAccountChange }: {
           <SessionOpening />
         )}
         {(activeSession?.id ?? null) === activeSessionId &&
-        <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
+        <UploadPreviews.Provider value={uploadPreviews} key={owner}>
           <SessionView
+            owner={owner}
+            visible={activeTab === "sessions"}
             key={activeSessionId}
             slackDestination={slackDestination}
             session={activeSession && listed ? {
@@ -989,7 +995,7 @@ function App({ account, onAccountChange }: {
               }
             } : undefined}
           />
-        </React.Activity>}
+        </UploadPreviews.Provider>}
         {route.tab === "board" && (
           <KanbanBoard
             sessions={sessions}

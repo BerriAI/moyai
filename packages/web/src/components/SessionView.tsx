@@ -91,7 +91,16 @@ interface SessionViewProps {
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
 
-export function SessionView({
+// A hidden Activity disconnects effects. Keep the uploader alive while visiting another tab.
+export function SessionView({ visible = true, owner, ...props }: SessionViewProps & { visible?: boolean; owner?: string }) {
+  const uploads = useComposerUploads(visible, owner)
+  return <React.Activity mode={visible ? "visible" : "hidden"}>
+    <SessionContent {...props} uploads={uploads} />
+  </React.Activity>
+}
+
+function SessionContent({
+  uploads,
   session,
   slackDestination,
   sessions,
@@ -137,7 +146,7 @@ export function SessionView({
   onDecideApproval,
   onGoalChange,
   onSendNow,
-}: SessionViewProps) {
+}: SessionViewProps & { uploads: ReturnType<typeof useComposerUploads> }) {
   const botChat = useBotChatView(session?.isBotChat ? session.botId ?? undefined : undefined,
     `${timeline.items.length}:${approvals.map(a => a.id + a.status).join(",")}:${sessions.length}`, mentionsEnabled)
   const approvalTarget = useApprovalTarget(session?.id, approvals, initialApprovalId, onSelectSession)
@@ -195,7 +204,7 @@ export function SessionView({
     !session?.isBotChat && (window.matchMedia?.("(min-width: 1180px)").matches ?? true))
   const [draft, setDraft] = React.useState<MessageDraft>({ text: "", mentions: [] })
   const prompt = draft.text
-  const [submitting, setSubmitting] = React.useState(false)
+  const { submitting, setSubmitting } = uploads
   const [submissionError, setSubmissionError] = React.useState("")
   /** The queue refusal from submissionRefusal, pinned to the run it described; visibility is derived each render. */
   const [refusal, setRefusal] = React.useState<QueueRefusal | null>(null)
@@ -224,7 +233,6 @@ export function SessionView({
   const running = activeStatus || isQueued
   const desktopBusy = computer.open || computer.state?.recording || computer.state?.controlled
   const [busy, setBusy] = React.useState(false)
-  const uploads = useComposerUploads(submitting)
   const message = !prompt.trim() && uploads.hasFiles ? ATTACHMENT_PROMPT : prompt
   const trimmed = message.trim()
   const leading = prompt.length - prompt.trimStart().length
@@ -320,9 +328,7 @@ export function SessionView({
     setRefusal(null)
     try {
       if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
-      const batch = uploads.hasFiles ? await uploads.prepare() : undefined
-      if (uploads.hasFiles && !batch) return
-      await onSubmitPrompt(trimmed, mentions, batch)
+      if (!await uploads.submit(batch => onSubmitPrompt(trimmed, mentions, batch))) return
       uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)
