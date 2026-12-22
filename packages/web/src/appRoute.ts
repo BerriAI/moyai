@@ -6,14 +6,12 @@ const settingsSections = [
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
-export type AutomationFilter = "all" | "active" | "paused"
 export type IntegrationCategory = "connectors" | "triggers"
 
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
   | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; agent: string | null }
   | { tab: "bots"; q: string; outcomeId: string | null }
-  | { tab: "automations"; filter: AutomationFilter; q: string }
   | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
   | { tab: "integrations"; category: IntegrationCategory; q: string }
@@ -26,7 +24,6 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "sessions": return { tab, sessionId: null }
     case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", agent: null }
     case "bots": return { tab, q: "", outcomeId: null }
-    case "automations": return { tab, filter: "all", q: "" }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "skills": return { tab, skillName: null, q: "" }
     case "integrations": return { tab, category: "connectors", q: "" }
@@ -77,10 +74,8 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, agent: params.get("agent") || null }
     }
     case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null }
-    case "automations": {
-      const filter = params.get("filter")
-      return { tab: page, q, filter: filter === "active" || filter === "paused" ? filter : "all" }
-    }
+    // Automations moved into each bot's settings.
+    case "automations": return defaultRoute("bots")
     case "integrations": return { tab: page, q, category: params.get("tab") === "triggers" ? "triggers" : "connectors" }
   }
   return defaultRoute("sessions")
@@ -107,7 +102,6 @@ export function appRouteUrl(
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
       if (route.layout === "list") params.set("layout", "list")
       break
-    case "automations": if (route.filter !== "all") params.set("filter", route.filter); break
     case "integrations": if (route.category !== "connectors") params.set("tab", route.category); break
   }
   if ("q" in route && route.q && !(route.tab === "skills" && route.skillName)) params.set("q", route.q)

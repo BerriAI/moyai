@@ -20,6 +20,8 @@ const nativeStateEntry = ".moyai-private-native-state-v1"
 const nativeHomePaths: Record<string, string[]> = {
   ".claude": [".claude/projects"],
   ".codex": [".codex/sessions", ".codex/archived_sessions"],
+  // pi-acp reattaches session/load through its own session map beside the sessions.
+  ".pi": [".pi/agent/sessions", ".pi/pi-acp"],
 }
 
 /**

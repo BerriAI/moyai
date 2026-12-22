@@ -20,9 +20,6 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/bots", { tab: "bots", q: "", outcomeId: null }],
     ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null }],
     ["/bots?outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1" }],
-    ["/automations", { tab: "automations", filter: "all", q: "" }],
-    ["/automations?filter=active", { tab: "automations", filter: "active", q: "" }],
-    ["/automations?filter=paused&q=CI", { tab: "automations", filter: "paused", q: "CI" }],
     ["/skills", { tab: "skills", skillName: null, q: "" }],
     ["/skills?q=helper", { tab: "skills", skillName: null, q: "helper" }],
     ["/skills/v1.0-helper%2F%E2%9C%A8", { tab: "skills", skillName: "v1.0-helper/✨", q: "" }],
@@ -56,7 +53,7 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/board/?view=all&q=&agent=", "/board"], ["/board?view=unknown&project=", "/board"],
     ["/board?view=attention&project=42", "/board?project=42"],
     ["/board?view=active&layout=unknown&q=triage", "/board?q=triage"],
-    ["/automations?filter=unknown&q=ping", "/automations?q=ping"],
+    ["/automations?filter=paused&q=ping", "/bots"],
     ["/integrations?tab=connectors", "/integrations"], ["/integrations?tab=unknown", "/integrations"],
     ["/skills/%E0%A4%A?q=check", "/skills?q=check"], ["/skills/name/?q=list-only", "/skills/name"],
     ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"],
@@ -118,7 +115,7 @@ test("known settings sections fall back to profile when hidden for this account"
 test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
-    "/board?layout=list&q=triage&agent=codex", "/bots?q=triage", "/automations?filter=paused",
+    "/board?layout=list&q=triage&agent=codex", "/bots?q=triage",
     "/settings/harnesses", "/sessions/sess-123", "/skills/helper", "/integrations?tab=triggers",
   ]) {
     savePendingRoute(path, storage)

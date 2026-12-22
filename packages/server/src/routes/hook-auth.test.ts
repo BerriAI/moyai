@@ -18,13 +18,15 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   const config = loadConfig({ MOYAI_AUTH_MODE: "dev", ...env })
   const store = new MemoryStore()
   const triggered: string[] = []
+  const calls: { event?: string; prompt?: string }[] = []
   for (const provider of ["slack", "webhook"] as const) {
     await store.upsertAutomation(AutomationSchema.parse({ id: `auto-${provider}`, name: provider, ownerId: "user-dev", triggerType: "webhook", webhookProvider: provider, prompt: "Handle this event", createdAt: timestamp, updatedAt: timestamp }))
   }
   const scheduler = {
-    trigger: async (...[auto, , , , , , receipt]: Parameters<AutomationScheduler["trigger"]>) => {
+    trigger: async (...[auto, event, , , , , receipt, prompt]: Parameters<AutomationScheduler["trigger"]>) => {
       if (receipt) await store.recordWebhookDelivery(receipt.key)
       triggered.push(auto.id)
+      calls.push({ event, prompt })
       return `session-${auto.id}`
     },
   } as unknown as AutomationScheduler
@@ -35,7 +37,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
     const parsed = request.body as { ordinary?: unknown } | null
     return reply.type("application/json").send({ ordinary: parsed?.ordinary === "JSON" ? "JSON" : null })
   })
-  return { app, store, triggered }
+  return { app, store, triggered, calls }
 }
 
 function slackHeaders(body: string, seconds = Math.floor(Date.now() / 1000), secret = slackSecret) {
@@ -288,6 +290,34 @@ describe("inbound trigger verification", () => {
       assert.equal(scopedAfterShared.statusCode, 200)
       assert.equal(scopedAfterShared.json().deduplicated, false)
       assert.deepEqual(triggered, ["auto-webhook", "auto-hook-a"])
+    } finally { await app.close() }
+  })
+
+  it("passes an optional webhook prompt as the task and the rest of the body as event data", async () => {
+    const { app, store, triggered, calls } = await fixture()
+    const token = randomBytes(16).toString("hex")
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-prompt", name: "Prompted", ownerId: "alice", triggerType: "webhook", webhookProvider: "webhook",
+      webhookToken: token, prompt: "Handle requests", createdAt: timestamp, updatedAt: timestamp,
+    }))
+    const send = (id: string, payload: Record<string, unknown>) => app.inject({
+      method: "POST", url: "/hooks/automations/auto-prompt",
+      headers: { authorization: `Bearer ${token}`, "x-webhook-id": id }, payload,
+    })
+    try {
+      assert.equal((await send("p-1", { prompt: "  Summarize the deploy  ", service: "api" })).statusCode, 200)
+      assert.equal((await send("p-2", { prompt: "Only a task" })).statusCode, 200)
+      assert.equal((await send("p-3", { event: "release" })).statusCode, 200)
+      assert.deepEqual(calls, [
+        { prompt: "Summarize the deploy", event: '{"service":"api"}' },
+        { prompt: "Only a task", event: undefined },
+        { prompt: undefined, event: '{"event":"release"}' },
+      ])
+      calls.length = 0
+      assert.equal((await send("p-4", { prompt: 42 })).statusCode, 400)
+      assert.equal((await send("p-5", { prompt: "x".repeat(20_001) })).statusCode, 400)
+      assert.deepEqual(calls, [])
+      assert.equal(triggered.length, 3)
     } finally { await app.close() }
   })
 

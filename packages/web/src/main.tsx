@@ -21,7 +21,6 @@ import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
-  AutomationsPanel,
   BotsPanel,
   IntegrationsPanel,
   OutcomeDetailPanel,
@@ -1118,25 +1117,6 @@ function App({ account, onAccountChange }: {
             onSelectOutcome={outcomeId => navigate({ ...route, outcomeId })}
             onOpenSession={(id) => {
               setSessionsCollapsed(false)
-              navigateSession(id)
-              void refreshSessions().catch(() => {})
-            }}
-          />
-        )}
-        {route.tab === "automations" && (
-          <AutomationsPanel
-            search={route.q}
-            filter={route.filter}
-            onSearchChange={q => navigate({ ...route, q }, { replace: true })}
-            onFilterChange={filter => navigate({ ...route, filter })}
-            onClearFilters={() => {
-              const current = routeRef.current
-              if (current.tab === "automations") {
-                navigate({ ...current, q: "", filter: "all" }, { replace: current.filter === "all" })
-              }
-            }}
-            onStartChat={() => navigateSession(null)}
-            onOpenSession={(id) => {
               navigateSession(id)
               void refreshSessions().catch(() => {})
             }}
