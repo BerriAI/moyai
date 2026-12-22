@@ -43,16 +43,43 @@ async function mountKnowledge(
     root.unmount()
     await new Promise(resolve => setTimeout(resolve, 0))
   }))
-  await act(async () => {
-    root.render(React.createElement(KnowledgePanel, props))
+  const render = (nextProps: Record<string, unknown>) => act(async () => {
+    root.render(React.createElement(KnowledgePanel, nextProps))
   })
+  await render(props)
   for (let i = 0; i < 10 && (container.textContent ?? "").includes("Loading knowledge"); i++) {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   }
-  return { container }
+  return { container, render }
 }
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
+
+test("Knowledge starts at page one when the route changes its search query", { timeout: 10000 }, async t => {
+  const requests: [string | null, string | null][] = []
+  let requested = () => {}
+  const nextRequest = () => new Promise<void>(resolve => { requested = resolve })
+  const first = nextRequest()
+  const { container, render } = await mountKnowledge(t, async input => {
+    const params = new URL(String(input), "http://localhost").searchParams
+    requests.push([params.get("query"), params.get("page")])
+    requested()
+    return json({ spaces: [], memories: [], total: 60 })
+  })
+  await act(() => first)
+
+  const second = nextRequest()
+  const next = [...container.querySelectorAll("button")].find(button => button.textContent === "Next")
+  assert.ok(next)
+  await act(async () => next.click())
+  await act(() => second)
+
+  const third = nextRequest()
+  await render({ query: "deploy" })
+  await act(() => third)
+  assert.deepEqual(requests, [["", "1"], ["", "2"], ["deploy", "1"]])
+  assert.match(container.textContent ?? "", /Page 1/)
+})
 
 test("KnowledgePanel uses harness copy and shows audience and editability up front", async t => {
   const { container } = await mountKnowledge(t, async () => json({

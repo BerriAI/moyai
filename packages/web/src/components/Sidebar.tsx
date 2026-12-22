@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, BookOpen, BookOpenText, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SquarePen, Sun,
+  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -23,8 +23,6 @@ const destinations = [
   ["sessions", "Sessions", House],
   ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
-  ["knowledge", "Knowledge", BookOpenText],
-  ["skills", "Skills", BookOpen],
   ["artifacts", "Artifacts", PanelsTopLeft],
 ] as const
 
@@ -241,7 +239,7 @@ export function Sidebar({
           {mobileOpen && <SidebarToggle collapsed={false} onToggle={onCloseMobile} />}
         </div>
         <nav aria-label="Main navigation">
-          {destinations.map(([id, label, Icon]) => (id !== "knowledge" || Boolean(account)) && (id !== "skills" || account?.skillsEnabled) && (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
+          {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
                 if (id === "sessions") return open(null)
@@ -253,6 +251,9 @@ export function Sidebar({
         </nav>
         <footer>
           <AppearanceButton />
+          <RailButton label="Customizations" active={activeTab === "customizations"} onClick={() => onSelectTab("customizations")}>
+            <SlidersHorizontal size={18} />
+          </RailButton>
           {account && <RailButton label="Settings" active={activeTab === "settings"} onClick={() => onSelectTab("settings")}>
             <SettingsIcon size={18} />
           </RailButton>}
