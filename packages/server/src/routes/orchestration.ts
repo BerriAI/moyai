@@ -658,7 +658,7 @@ export function registerOrchestration(
 
     registerTool("get_session", {
       title: "Get session details",
-      description: "Get a session's status, active run, direct children, and sandbox-to-sandbox ACP adapter endpoint when running.",
+      description: "Get a session's status, active run, direct children, and sandbox-to-sandbox ACP adapter endpoint when running. A not_found_or_inaccessible result is final; do not retry or poll that session ID.",
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
       },
@@ -666,7 +666,11 @@ export function registerOrchestration(
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+        return textResult({
+          code: "not_found_or_inaccessible",
+          retryable: false,
+          message: "Session not found or inaccessible. Do not retry or poll this session ID.",
+        })
       }
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
