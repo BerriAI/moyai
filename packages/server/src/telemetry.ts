@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import type { IncomingHttpHeaders } from "node:http"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import {
@@ -23,10 +24,11 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http"
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http"
 import { PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics"
 import { Resource } from "@opentelemetry/resources"
-import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from "@opentelemetry/semantic-conventions"
+import { ATTR_SERVICE_INSTANCE_ID, ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from "@opentelemetry/semantic-conventions"
 import type { AppConfig } from "./config.js"
 
 const w3cPropagator = new W3CTraceContextPropagator()
+const serviceInstanceId = randomUUID()
 
 let sdk: NodeSDK | null = null
 
@@ -36,6 +38,7 @@ export function initTelemetry(config: AppConfig): void {
   while (base.endsWith("/")) base = base.slice(0, -1)
   sdk = new NodeSDK({
     resource: new Resource({
+      [ATTR_SERVICE_INSTANCE_ID]: serviceInstanceId,
       [ATTR_SERVICE_NAME]: config.otelServiceName,
       [ATTR_SERVICE_VERSION]: "2.0.0",
     }),
