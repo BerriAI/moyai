@@ -26,9 +26,14 @@ final class DemoTests: XCTestCase {
     pause(0.6)
     app.buttons["Connect"].tap()
 
-    // The Moyai UI loads in the app.
+    // The Moyai UI loads in the app, which asks to send notifications.
     XCTAssertTrue(web.staticTexts["What are we building?"].waitForExistence(timeout: 30))
-    pause(2)
+    let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Allow"]
+    if allow.waitForExistence(timeout: 5) {
+      pause(1.5)
+      allow.tap()
+    }
+    pause(1.5)
 
     // Write a task in the composer.
     let message = element("Message", types: [.textView, .textField])

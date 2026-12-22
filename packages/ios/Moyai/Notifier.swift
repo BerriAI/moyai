@@ -14,9 +14,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
   /// Asked once the person has signed in, so the prompt comes with context.
   func requestPermission() {
-    center.getNotificationSettings { settings in
-      guard settings.authorizationStatus == .notDetermined else { return }
-      UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { _, _ in }
+    Task {
+      guard await center.notificationSettings().authorizationStatus == .notDetermined else { return }
+      _ = try? await center.requestAuthorization(options: [.alert, .badge, .sound])
     }
   }
 
@@ -27,10 +27,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     content.sound = .default
     content.userInfo = [Self.pathKey: path]
     content.threadIdentifier = path
-    center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil), withCompletionHandler: nil)
+    let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+    Task { try? await center.add(request) }
   }
 
-  func setBadge(_ count: Int) { center.setBadgeCount(count) { _ in } }
+  func setBadge(_ count: Int) { Task { try? await center.setBadgeCount(count) } }
 
   nonisolated func userNotificationCenter(
     _ center: UNUserNotificationCenter, willPresent notification: UNNotification

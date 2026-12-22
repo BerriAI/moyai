@@ -130,7 +130,6 @@ final class LoopbackSignIn: @unchecked Sendable {
   }
 
   private func accept(_ connection: NWConnection) {
-    connection.stateUpdateHandler = { state in print("[sign-in] connection", state) }
     connection.start(queue: queue)
     read(connection, buffer: Data())
   }
@@ -139,7 +138,6 @@ final class LoopbackSignIn: @unchecked Sendable {
     connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, done, error in
       guard let self else { return connection.cancel() }
       let buffer = buffer + (data ?? Data())
-      print("[sign-in] received", data?.count ?? -1, "done", done, "error", String(describing: error))
       if buffer.range(of: Data("\r\n\r\n".utf8)) != nil { return respond(connection, to: buffer) }
       if done || error != nil || buffer.count > Self.maxRequestBytes { return connection.cancel() }
       read(connection, buffer: buffer)
@@ -176,7 +174,7 @@ final class LoopbackSignIn: @unchecked Sendable {
     // End our side, then wait for the browser to close its side. Cancelling now would reset the reply before it's read.
     connection.send(
       content: Data((head + "\r\n\r\n" + body).utf8), contentContext: .finalMessage, isComplete: true,
-      completion: .contentProcessed { [weak self] error in print("[sign-in] sent", status, String(describing: error)); self?.drain(connection) })
+      completion: .contentProcessed { [weak self] _ in self?.drain(connection) })
     queue.asyncAfter(deadline: .now() + 5) { connection.cancel() }
   }
 
@@ -207,7 +205,7 @@ final class BrowserSignIn: NSObject, ASWebAuthenticationPresentationContextProvi
     let current = try await LoopbackSignIn.start()
     attempt = current
     // Nothing redirects to this scheme: the reply arrives on loopback, then we close the sheet ourselves.
-    let session = ASWebAuthenticationSession(url: current.url(origin: origin), callbackURLScheme: "moyai") { _, _ in current.close() }
+    let session = ASWebAuthenticationSession(url: current.url(origin: origin), callbackURLScheme: "moyai") { @Sendable _, _ in current.close() }
     session.presentationContextProvider = self
     self.session = session
     // Fails when another sheet is up or the app isn't active.
