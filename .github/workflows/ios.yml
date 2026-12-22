@@ -20,6 +20,8 @@ jobs:
   simulator:
     runs-on: macos-15
     timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -40,3 +42,17 @@ jobs:
             packages/ios/build/*.xcresult
             packages/ios/build/server.log
           retention-days: 7
+      # TEMPORARY: publish the recording to a scratch branch for review. Removed before merge.
+      - if: always()
+        working-directory: packages/ios/build
+        run: |
+          mkdir -p /tmp/pub
+          cp demo.mov server.log /tmp/pub/ 2>/dev/null || true
+          for r in unit ui; do
+            [ -d $r.xcresult ] || continue
+            xcrun xcresulttool get test-results tests --path $r.xcresult > /tmp/pub/$r-tests.json 2>&1 || true
+            xcrun xcresulttool export attachments --path $r.xcresult --output-path /tmp/pub/$r-attachments > /dev/null 2>&1 || true
+          done
+          cd /tmp/pub && git init -q && git checkout -qb pub && git add -A
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "iOS CI artifacts ${{ github.run_id }}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD:refs/heads/tmp/ios-ci-artifacts
