@@ -1,9 +1,10 @@
 import React from "react"
 import { Download, ExternalLink, MessagesSquare } from "lucide-react"
-import { api, type TeamsStatus } from "../v2-api"
+import type { TeamsStatus } from "@moyai/shared"
+import { api } from "../v2-api"
 import { Button } from "@/components/ui/button"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
-import { WorkspaceAccess } from "./WorkspaceAccount"
+import { ChatSurfaceAccess } from "./ChatSurfaceAccount"
 import white from "../assets/moyai-mark-white.svg"
 import blue from "../assets/moyai-mark-blue.svg"
 
@@ -29,7 +30,7 @@ async function downloadPackage(status: TeamsStatus, form: FormData) {
     developer: { name: "Moyai", websiteUrl: origin, privacyUrl: form.get("privacy"), termsOfUseUrl: form.get("terms") },
     description: { short: "Work with Moyai in Teams", full: "Message Moyai or mention it in a channel to start and steer a coding session." },
     icons: { color: "color.png", outline: "outline.png" }, accentColor: "#2563EB",
-    bots: [{ botId: status.clientId, supportsFiles: true, scopes: ["personal", "team", "groupChat"] }],
+    bots: [{ botId: status.clientId, supportsFiles: false, scopes: ["personal", "team", "groupChat"] }],
     validDomains: [hostname], webApplicationInfo: { id: status.clientId },
     authorization: { permissions: { resourceSpecific: [{ name: "ChannelMessage.Read.Group", type: "Application" }] } },
   }
@@ -42,19 +43,19 @@ async function downloadPackage(status: TeamsStatus, form: FormData) {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000)
 }
 
-export default function MicrosoftTeams({ admin, allowToolChoice }: { admin: boolean; allowToolChoice?: boolean }) {
+/** Admin setup for the Microsoft Teams bot. People link their own accounts in Integrations. */
+export default function MicrosoftTeams({ allowToolChoice }: { allowToolChoice?: boolean }) {
   const [status, setStatus] = React.useState<TeamsStatus>()
   const [error, setError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
   const [dialog, setDialog] = React.useState<"connect" | "disconnect" | "package">()
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
   React.useEffect(() => {
-    if (!admin) return
     let active = true
     setError("")
     void api.teamsStatus().then(s => { if (active) setStatus(s) }).catch(err => { if (active) setError(errorMessage(err)) })
     return () => { active = false }
-  }, [admin, retry])
+  }, [retry])
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -77,12 +78,13 @@ export default function MicrosoftTeams({ admin, allowToolChoice }: { admin: bool
   return <section className="settings-section">
     <PanelHeader title="Microsoft Teams" />
     {!dialog && error && <ErrorNotice>{error} <Button variant="outline" onClick={refresh}>Retry</Button></ErrorNotice>}
-    {admin && !status && !error && <p role="status">Loading Teams settings…</p>}
-    {admin && status && <div className="management-row integration-access">
+    {!status && !error && <p role="status">Loading Teams settings…</p>}
+    {status && <div className="management-row integration-access">
       <MessagesSquare size={21} />
       <div className="management-row-copy">
-        <h2>{status.revision ? "Bot credentials verified" : "Workspace bot"}</h2>
+        <h2>{status.revision ? "Bot credentials verified" : status.deployment ? "Bot set by the deployment" : "Workspace bot"}</h2>
         <p>{status.revision ? "Install the app in Teams, then mention @Moyai in a channel or send a direct message."
+          : status.deployment ? "This server’s TEAMS_* settings run the bot. Connect Teams here to manage it in Moyai instead."
           : "Start Moyai sessions from direct messages and channel mentions."}</p>
       </div>
       <div className="management-actions">
@@ -90,7 +92,8 @@ export default function MicrosoftTeams({ admin, allowToolChoice }: { admin: bool
         <Button variant={status.revision ? "outline" : "default"} onClick={() => setDialog("connect")}>{connect}</Button>
       </div>
     </div>}
-    {(!admin || status?.revision) && <WorkspaceAccess key={status?.revision} provider="teams" allowToolChoice={allowToolChoice} />}
+    {(status?.revision || status?.deployment) &&
+      <ChatSurfaceAccess key={status.revision} surface="teams" name="Microsoft Teams" allowToolChoice={allowToolChoice} />}
     {dialog && status && <ManagementDialog open onOpenChange={open => {
       if (!open && !busy) { setDialog(undefined); setError(""); refresh() }
     }} title={dialog === "disconnect" ? "Disconnect Microsoft Teams?" : dialog === "package" ? "Install Moyai in Teams" : connect}

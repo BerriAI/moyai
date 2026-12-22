@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { test } from "node:test"
 import {
   SLACK_COMMAND_KEYWORDS, SLACK_COMMANDS_SUMMARY, reviewSlackManifest, slackCredentialFormState,
   slackMessageUrl, slackVisibleText,
+  slackInstallScopes, slackManagerScopes, slackBotEvents, slackManagedBotScopes, slackManagedBotEvents,
 } from "./slack.js"
 
 const urls = {
@@ -10,6 +12,22 @@ const urls = {
   interactiveUrl: "https://moyai.example.test/hooks/slack/interactive",
   redirectUrl: "https://moyai.example.test/api/admin/integrations/slack/oauth/callback",
 }
+const botRedirectUrl = "https://moyai.example.test/api/integrations/slack/bots/callback"
+
+test("Slack setup docs list exactly the configured scopes and subscriptions", () => {
+  const docs = readFileSync(new URL("../../../docs/connect-slack.md", import.meta.url), "utf8")
+  for (const [heading, entries] of Object.entries({
+    "Workspace bot scopes": slackInstallScopes,
+    "Workspace manager user scopes": slackManagerScopes,
+    "Managed bot scopes": slackManagedBotScopes,
+    "Workspace bot events": slackBotEvents,
+    "Managed bot events": slackManagedBotEvents,
+  })) {
+    const section = docs.split(`### ${heading}\n`)[1]?.split("\n### ")[0] ?? ""
+    const names = [...section.matchAll(/^- `([^`]+)` — \S/gm)].map(match => match[1]).sort()
+    assert.deepEqual(names, [...entries].sort(), heading)
+  }
+})
 
 test("the Slack credential form requires both secrets for a new app", () => {
   assert.deepEqual(slackCredentialFormState({ clientSecretSet: false, signingSecretSet: false, deploymentCredentials: false }), {
@@ -55,9 +73,9 @@ test("manifest review keeps app-specific features, scopes, events and configures
   assert.equal(replacesEventsUrl, true)
   assert.deepEqual(updated.features.bot_user, existing.features.bot_user)
   assert.deepEqual(updated.features.shortcuts, existing.features.shortcuts)
-  assert.deepEqual(updated.oauth_config.scopes.user, ["search:read"])
-  assert.deepEqual(updated.oauth_config.scopes.bot, ["files:read", "chat:write", "app_mentions:read", "im:history", "channels:history", "groups:history", "users:read", "channels:read", "groups:read", "files:write"])
-  assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl])
+  assert.deepEqual(updated.oauth_config.scopes.user, ["search:read", "app_configurations:write", "managed_apps:install", "app_configurations:read"])
+  assert.deepEqual(updated.oauth_config.scopes.bot, ["files:read", "chat:write", "app_mentions:read", "im:history", "channels:history", "groups:history", "users:read", "channels:read", "groups:read", "files:write", "reactions:write", "chat:write.customize"])
+  assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl, botRedirectUrl])
   assert.deepEqual(updated.settings.event_subscriptions, {
     request_url: urls.eventsUrl,
     bot_events: ["file_shared", "app_mention", "message.im", "message.channels", "message.groups"],
@@ -77,10 +95,31 @@ test("new apps get the same OAuth + Events API requirements and malformed sectio
   assert.equal(updated.settings.socket_mode_enabled, false)
   assert.equal(updated.settings.interactivity.message_menu_options_url, urls.interactiveUrl)
   assert.equal(updated.settings.event_subscriptions.request_url, urls.eventsUrl)
-  assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl])
+  assert.deepEqual(updated.oauth_config.redirect_urls, [urls.redirectUrl, botRedirectUrl])
+  assert.deepEqual(updated.oauth_config.scopes.user, ["app_configurations:write", "managed_apps:install", "app_configurations:read"])
   assert.ok(reviewSlackManifest(updated, urls).checks.every(check => check.ok))
   assert.throws(() => reviewSlackManifest({}), /display_information/)
   assert.throws(() => reviewSlackManifest({ ...app, oauth_config: { scopes: { bot: "chat:write" } } }), /oauth_config.scopes.bot/)
+})
+
+test("manifest review flags missing or mismatched Options Load URLs even when the Request URL is correct", () => {
+  const app = { display_information: { name: "Commit" } }
+  for (const optionsUrl of [undefined, "https://example.test/other", urls.interactiveUrl]) {
+    const input = {
+      ...app,
+      settings: { interactivity: {
+        is_enabled: true,
+        request_url: urls.interactiveUrl,
+        message_menu_options_url: optionsUrl,
+      } },
+    }
+    const { checks, updated } = reviewSlackManifest(input, urls)
+    assert.deepEqual(checks.filter(check => ["Interactivity URL", "Options Load URL"].includes(check.label)), [
+      { label: "Interactivity URL", ok: true },
+      { label: "Options Load URL", ok: optionsUrl === urls.interactiveUrl },
+    ])
+    assert.equal(updated.settings.interactivity.message_menu_options_url, urls.interactiveUrl)
+  }
 })
 
 test("Slack permalinks identify the thread only for replies with a known root", () => {
@@ -94,9 +133,14 @@ test("unfinished Slack markup cannot absorb the next link or channel", () => {
   assert.equal(slackVisibleText(text), "<https://example.org/start R&D <#C1|open #release")
 })
 
-test("Slack command summary documents every supported slash command keyword", () => {
+test("Slack mentions use known display names and fall back to the raw user ID", () => {
+  assert.equal(slackVisibleText("<@U1> ask <@U9> and <@U7>", "U1", { U9: "Riley" }), "@Moyai ask @Riley and @U7")
+  assert.equal(slackVisibleText("ping <@U9>"), "ping @U9")
+})
+
+test("Slack command summary documents every supported command keyword", () => {
   for (const keyword of SLACK_COMMAND_KEYWORDS) {
-    assert.ok(SLACK_COMMANDS_SUMMARY.includes(`/${keyword}`), `missing /${keyword} in SLACK_COMMANDS_SUMMARY`)
+    assert.ok(SLACK_COMMANDS_SUMMARY.includes(`!${keyword}`), `missing !${keyword} in SLACK_COMMANDS_SUMMARY`)
   }
   assert.match(SLACK_COMMANDS_SUMMARY, /@Moyai/)
   assert.match(SLACK_COMMANDS_SUMMARY, /plain English/)

@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { slackMessageUrl, slackVisibleText, type WorkspaceThreadMessage } from "@moyai/shared"
+import { slackMessageUrl, slackToolNames, slackVisibleText, type SlackThreadMessage } from "@moyai/shared"
 import { WebAPIRateLimitedError, type WebClient } from "@slack/web-api"
 import { z } from "zod"
 import { WorkspaceError } from "../workspace/messages.js"
@@ -22,7 +22,7 @@ const input = z.object({
 })
 
 type Search = z.infer<typeof input>
-type Match = WorkspaceThreadMessage & { threadTs: string; url: string; matchedFiles?: string[] }
+type Match = SlackThreadMessage & { threadTs: string; url: string; matchedFiles?: string[] }
 type Thread = { threadTs: string; replies: number }
 
 // conversations.history omits ordinary replies. Expose their roots so the caller can
@@ -109,7 +109,7 @@ async function search(access: SearchAccess, args: Search, signal: AbortSignal) {
 }
 
 export function registerSearch(server: McpServer, access: SearchAccess) {
-  server.registerTool("search_messages", {
+  server.registerTool(slackToolNames.searchMessages, {
     description: "Search Slack messages and filenames in an accessible channel or thread. Use threadTs for replies to a listed root. To continue even after an empty page, pass nextCursor as cursor or apply nextWindow’s time bounds. Respect retryAfterSeconds.",
     annotations: { readOnlyHint: true },
     inputSchema: input.shape,

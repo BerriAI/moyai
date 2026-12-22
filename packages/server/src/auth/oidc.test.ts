@@ -1,11 +1,17 @@
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
 import { describe, it } from "node:test"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { loadConfig, type AppConfig } from "../config.js"
-import { MemoryStore } from "../db/store.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { SignInRequired } from "../gateway/login.js"
+import { GatewaySettings } from "../gateway/settings.js"
+import { SkillsHub } from "../gateway/skills.js"
+import { SessionOrchestrator } from "../runtime/lifecycle.js"
+import { SlackTools } from "../slack/access.js"
 import { SecretBox, WorkspaceMessages } from "../workspace/messages.js"
 import { AccountLogin } from "./account-login.js"
 import { OidcLogin, type OidcOptions } from "./oidc.js"
@@ -508,12 +514,261 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     await Promise.all([gateway.listModels(user.id), gateway.listModels(user.id)])
     assert.equal(idpRefreshCount, 1)
     assert.equal(listings()[1]?.auth, `Bearer ${accessJwt2}`)
-    assert.equal(listings()[2]?.auth, `Bearer ${accessJwt2}`)
+    assert.equal(listings().length, 2)
     assert.deepEqual(metadataRequests, [`Bearer ${accessJwt1}`, `Bearer ${accessJwt2}`])
 
     // Advance again -> changed team claim in refreshed ID token invalidates the grant.
     now += 550_000
     await assert.rejects(gateway.listModels(user.id), SignInRequired)
+  })
+
+  it("caches service-account MCP discovery only while the SSO grant is valid", async t => {
+    const config = { ...accountsConfig, litellmApiUrl: undefined, litellmSeedBase: gatewayUrl, litellmApiKey: "<API_KEY>" }
+    const key = makeKeyPair("ES256", "service-discovery")
+    let nonce = ""
+    let discoveries = 0
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === idpIssuer + "/.well-known/openid-configuration") return Response.json(discoveryDoc())
+      if (url === idpIssuer + "/oauth2/jwks") return Response.json({ keys: [key.jwk] })
+      if (url === idpIssuer + "/oauth2/token") {
+        return Response.json({ id_token: signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000))) })
+      }
+      assert.equal(String(url), gatewayUrl + "/mcp")
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer " + config.litellmApiKey)
+      discoveries++
+      const { id } = JSON.parse(String(init?.body))
+      return Response.json({ jsonrpc: "2.0", id, result: { tools: [] } })
+    })
+    const server = await serverWithSso(config)
+    t.after(() => server.close())
+    const { app, store } = server
+    const settings = new GatewaySettings(config, store)
+    const sso = new SsoConfiguration(config, store, settings)
+    const oidc = (await sso.login())!
+    const login = new AccountLogin(config, store, {
+      startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: () => sso.login(),
+    }, settings)
+    const gateway = new LiteLLMGateway(config, login, settings)
+    const start = await oidc.begin()
+    const params = new URL(start.url).searchParams
+    nonce = params.get("nonce")!
+    const cookie = await oidc.finish(start.flow, params.get("state"), "example-code")
+    const { id: userId } = await oidc.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    const sandboxId = "discovery-sandbox"
+    await store.updateSession(session.id, { sandboxId })
+    const run = await store.createRun({
+      id: "service-discovery", sessionId: session.id, operationKey: "discovery", status: "running", prompt: "list tools",
+      initiatorUserId: userId, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true)
+    const list = (id: number) => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: "Bearer " + access.gatewayMcpToken },
+      payload: { jsonrpc: "2.0", id, method: "tools/list" },
+    })
+    for (const id of [1, 2]) {
+      const response = await list(id)
+      assert.equal(response.statusCode, 200, response.body)
+      assert.deepEqual(response.json(), { jsonrpc: "2.0", id, result: { tools: [] } })
+    }
+    assert.equal(discoveries, 1)
+    assert.equal(await oidc.freshRequestIdentity(userId, "stale-revision"), undefined)
+
+    const purpose = `oidc-grant:${userId}`
+    const grant = oidc.open<object>(purpose, await store.getGatewayGrant(userId))
+    assert.ok(grant)
+    await store.updateGatewayGrant(userId, async () => oidc.seal(purpose, { ...grant, awaitingSignIn: true }))
+    assert.equal((await list(3)).statusCode, 401)
+    assert.equal(discoveries, 1)
+  })
+
+  it("binds management to the live SSO turn and rechecks the gateway role before writes", async t => {
+    const key = makeKeyPair("RS256", "management")
+    let nonce = ""
+    let bearer = ""
+    let role = "internal_user"
+    let connected: boolean | undefined = false
+    let scanResponse = () => Response.json({ detail: "Security scanning is not configured", headers: { cookie: "internal-only" } }, { status: 503 })
+    const artifact = { artifact_id: crypto.randomUUID(), title: "Release", visibility: "private", updated_at: null, can_edit: false }
+    const selectors: string[] = []
+    const writes: string[] = []
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === idpIssuer + "/.well-known/openid-configuration") return Response.json(discoveryDoc())
+      if (url === idpIssuer + "/oauth2/jwks") return Response.json({ keys: [key.jwk] })
+      if (url === idpIssuer + "/oauth2/token") {
+        bearer = signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000)))
+        return Response.json({ id_token: bearer })
+      }
+      assert.ok(bearer && new Headers(init?.headers).get("authorization") === "Bearer " + bearer)
+      if (url === gatewayUrl + "/user/info?admin_mcp=true") {
+        return Response.json({ user_info: { user_role: role, user_id: "alice" }, keys: ["not-for-models"] })
+      }
+      if (url.startsWith(gatewayUrl + "/artifact/list?")) return Response.json({ artifacts: [artifact], next_offset: null })
+      if (url === gatewayUrl + "/artifact/" + artifact.artifact_id) {
+        if (init?.method === "PATCH") return Response.json({ detail: "not-for-models" }, { status: 403 })
+        return Response.json({ ...artifact, source: { format: "html", content: "<h1>Release</h1>" } })
+      }
+      if (url === gatewayUrl + "/v1/mcp/server" && !init?.method) {
+        return Response.json([
+          { server_id: "docs", auth_type: "none" },
+          { server_id: "notes", auth_type: "oauth2", oauth2_flow: "authorization_code" },
+          { server_id: "mail", alias: "Artifacts", is_byok: true, has_user_credential: false },
+          { server_id: "unapproved", approval_status: "pending_review" },
+          { server_id: "missing" },
+        ])
+      }
+      if (url === gatewayUrl + "/v1/mcp/user-env-vars/status") return Response.json([{ server_id: "missing", missing_count: 1 }])
+      if (url.endsWith("/mcp/user-credentials") && connected === undefined) return new Response(null, { status: 404 })
+      if (url === gatewayUrl + "/v1/mcp/user-credentials") return Response.json(connected ? [{ server_id: "notes", has_credential: true }] : [])
+      if (url === gatewayUrl + "/mcp") {
+        const selected = new Headers(init?.headers).get("x-mcp-servers")!
+        selectors.push(selected)
+        return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: selected.split(",").map(name => ({ name })) } })
+      }
+      if (url === gatewayUrl + "/skill-hub/submissions/pending/scan") return scanResponse()
+      writes.push(url.slice(gatewayUrl.length))
+      if (url === gatewayUrl + "/v1/mcp/server/mail/user-credential") {
+        assert.deepEqual(JSON.parse(String(init?.body)), { credential: "example-value", save: true })
+        return Response.json({ server_id: "mail", has_credential: true, credential: "example-value" })
+      }
+      if (url === gatewayUrl + "/v1/mcp/server/register") {
+        return Response.json({ server_id: "calendar", approval_status: "pending_review" }, { status: 201 })
+      }
+      if (url === gatewayUrl + "/v1/mcp/server") {
+        return Response.json({ server_id: "calendar", approval_status: "active", credentials: { value: "not-for-models" } }, { status: 201 })
+      }
+      if (url === gatewayUrl + "/skill-hub/skills/upload") {
+        assert.ok(init?.body instanceof FormData && init.body.get("file") instanceof Blob)
+        return Response.json({ submission_id: "pending", status: "pending_review" })
+      }
+      assert.equal(init?.method, "DELETE")
+      return new Response(null, { status: 204 })
+    })
+    const server = await serverWithSso(accountsConfig)
+    t.after(() => server.close())
+    const { store, app } = server
+    const settings = new GatewaySettings(accountsConfig, store)
+    const sso = new SsoConfiguration(accountsConfig, store, settings)
+    const oidc = (await sso.login())!
+    const login = new AccountLogin(accountsConfig, store, {
+      startPath: oidc.startPath, callbackPath: oidc.callbackPath, current: () => sso.login(),
+    }, settings)
+    const gateway = new LiteLLMGateway(accountsConfig, login, settings)
+    const start = await oidc.begin()
+    const params = new URL(start.url).searchParams
+    nonce = params.get("nonce")!
+    const cookie = await oidc.finish(start.flow, params.get("state"), "example-code")
+    const { id: userId } = await oidc.identify(cookie)
+    const session = await server.orchestrator.createSession({ userId })
+    Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
+    const run = await store.createRun({
+      initiatorUserId: userId, initiatorSource: "web",
+      id: "live", sessionId: session.id, operationKey: "one", status: "running", prompt: "hello",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(userId, run.id, "trace", true)
+    assert.ok(access.skills?.management)
+    assert.equal((await gateway.runnerAccess(userId, run.id, "trace", false)).skills, undefined)
+    const call = (payload: object, token = access.skills!.management!) => app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/management", payload, headers: { authorization: "Bearer " + token },
+    })
+    const discovery = { group: "discover" }
+    for (const token of [access.gatewayApiKey, access.skills.token, access.gatewayMcpToken!]) {
+      assert.equal((await call(discovery, token)).statusCode, 401)
+    }
+    const browser = (payload: object) => app.inject({
+      method: "POST", url: "/api/management", payload, cookies: { [login.sessionCookie]: cookie },
+    })
+    assert.equal((await app.inject({ method: "POST", url: "/api/management", payload: discovery })).statusCode, 401)
+    const library = "/api/artifacts"
+    const cookies = { [login.sessionCookie]: cookie }
+    assert.equal((await app.inject({ method: "GET", url: library })).statusCode, 401)
+    const listing = await app.inject({ method: "GET", url: library, cookies })
+    assert.deepEqual(listing.json().artifacts, [artifact])
+    const url = library + "/" + artifact.artifact_id
+    const opened = await app.inject({ method: "GET", url, cookies })
+    assert.equal(opened.json().source.content, "<h1>Release</h1>")
+    assert.match(String(opened.headers["cache-control"]), /no-store/)
+    const denied = await app.inject({ method: "PATCH", url, cookies, payload: { visibility: "team", expected_updated_at: new Date().toISOString() } })
+    assert.equal(denied.statusCode, 403)
+    assert.doesNotMatch(denied.body, /not-for-models/)
+    const member = await call(discovery)
+    assert.deepEqual((await browser(discovery)).json(), member.json())
+    assert.equal(member.statusCode, 200)
+    assert.ok(member.json().skills.includes("upload"))
+    assert.doesNotMatch(member.body, /not-for-models|delete|approve/)
+    assert.ok(member.json().mcp.includes("request"))
+    assert.ok(!member.json().mcp.includes("create"))
+    const create = { group: "mcp", operation: { action: "create", server: { server_name: "calendar", url: "https://example.org/mcp" } } }
+    assert.equal((await call(create)).statusCode, 403)
+    const save = (payload: object) => app.inject({
+      method: "PUT", url: "/api/integrations/mcps/mail/credential", payload, cookies: { [login.sessionCookie]: cookie },
+    })
+    assert.equal((await save({ credential: "example-value", user_id: "other" })).statusCode, 400)
+    assert.deepEqual((await save({ credential: "example-value" })).json(), { saved: true })
+    const submit = { ...create, operation: { ...create.operation, action: "request" } }
+    assert.equal((await call(submit)).json().approval_status, "pending_review")
+    const list = () => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp", payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      headers: { authorization: "Bearer " + access.gatewayMcpToken },
+    })
+    const native = [{ name: "a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c" }, { name: "5ff0a778-1048-57e6-94bc-2ae2e0f2979d" }]
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, ...native])
+    connected = true
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, { name: "notes" }, ...native])
+    connected = undefined
+    assert.deepEqual((await list()).json().result.tools, [{ name: "docs" }, { name: "notes" }, ...native])
+    assert.ok(selectors.every(value => !value.toLowerCase().includes("artifacts")))
+    const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
+    assert.equal((await call(upload)).json().status, "pending_review")
+    const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
+    assert.equal((await browser(remove)).statusCode, 403)
+    role = "proxy_admin"
+    const scan = { group: "skills", operation: { action: "scan_submission", submission_id: "pending" } }
+    const unavailable = await call(scan)
+    assert.equal(unavailable.statusCode, 503)
+    assert.deepEqual(unavailable.json(), { error: "Gateway rejected the action.", detail: "Security scanning is not configured" })
+    scanResponse = () => Response.json({ detail: "Cookie: auth=private-value" }, { status: 502 })
+    const unsafe = await call(scan)
+    assert.equal(unsafe.statusCode, 502)
+    assert.deepEqual(unsafe.json(), { error: "Gateway rejected the action." })
+    scanResponse = () => new Response("x".repeat(5000), { status: 504 })
+    const oversized = await call(scan)
+    assert.equal(oversized.statusCode, 504)
+    assert.deepEqual(oversized.json(), { error: "Gateway rejected the action." })
+    const admin = (await call(discovery)).json()
+    assert.deepEqual((await browser(discovery)).json(), admin)
+    assert.ok(admin.skills.includes("delete"))
+    assert.ok(admin.mcp.includes("create"))
+    assert.ok(!admin.mcp.includes("request"))
+    const registered = await call(create)
+    assert.equal(registered.json().status, "registered")
+    assert.match(registered.json().message, /unverified/)
+    assert.doesNotMatch(registered.body, /not-for-models/)
+    const check = { group: "mcp", operation: { action: "tools", server_id: "calendar" } }
+    assert.equal((await call(check)).json().status, "no_tools_available")
+    assert.equal((await call(submit)).statusCode, 403)
+    role = "internal_user_viewer"
+    assert.equal((await save({ credential: "example-value" })).statusCode, 403)
+    assert.equal((await call(remove)).statusCode, 403)
+    assert.equal((await call(upload)).statusCode, 403)
+    role = "proxy_admin"
+    assert.equal((await call(remove)).json().status, "success")
+    assert.equal((await call({ group: "skills", operation: { action: "delete", name: "../invalid" } })).statusCode, 400)
+    // A same-account login rotates the credential but preserves this run's grant.
+    const renewed = await oidc.begin()
+    const nextParams = new URL(renewed.url).searchParams
+    nonce = nextParams.get("nonce")!
+    await oidc.finish(renewed.flow, nextParams.get("state"), "renewed-code")
+    assert.equal((await call(discovery)).statusCode, 200)
+    assert.equal((await call(check)).json().status, "no_tools_available")
+    await store.updateRun(run.id, { status: "completed" })
+    assert.equal((await call(remove)).statusCode, 403)
+    assert.deepEqual(writes, ["/v1/mcp/server/mail/user-credential", "/v1/mcp/server/register", "/skill-hub/skills/upload", "/v1/mcp/server", "/skill-hub/skills/notes"])
   })
 
   it("wires OIDC start, callback, session isolation, relay, and browser logout in createServer()", async (t) => {
@@ -785,6 +1040,65 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     } finally {
       await server.close()
     }
+  })
+
+  for (const offlineAccess of [true, false]) it(`preserves the refresh token on same-account re-login with offline_access ${offlineAccess ? "requested" : "not requested"}`, async (t) => {
+    const key = makeKeyPair("ES256", "ec-reauth")
+    const storedToken = ["stored", "refresh", "fixture"].join("-")
+    let now = Date.now()
+    let nonce = ""
+    let revoked = 0
+    let refreshed = 0
+    t.mock.method(Date, "now", () => now)
+    const warn = t.mock.method(console, "warn", () => {})
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+      if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+      if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+      if (url === `${idpIssuer}/oauth2/revoke`) {
+        revoked++
+        return new Response(null, { status: 200 })
+      }
+      assert.equal(url, `${idpIssuer}/oauth2/token`)
+      const body = init?.body as URLSearchParams
+      const claims = baseClaims(nonce, Math.floor(now / 1000))
+      if (body.get("grant_type") === "refresh_token") {
+        assert.equal(body.get("refresh_token"), storedToken)
+        refreshed++
+        return Response.json({ id_token: signJwt(key, claims) })
+      }
+      return Response.json({
+        id_token: signJwt(key, claims),
+        ...(body.get("code") === "first" && { refresh_token: storedToken }),
+      })
+    })
+    const login = new OidcLogin({
+      ...oidcWithGatewayConfig,
+      ...(offlineAccess ? {} : { scopes: "openid profile email" }),
+    }, new MemoryStore())
+    async function signIn(code: string) {
+      const flow = await login.begin()
+      const params = new URL(flow.url).searchParams
+      assert.equal(params.get("scope")?.split(" ").includes("offline_access"), offlineAccess)
+      nonce = params.get("nonce")!
+      return login.finish(flow.flow, params.get("state"), code)
+    }
+
+    await signIn("first")
+    now += 120_000
+    const session = await signIn("second")
+    assert.equal(revoked, 0, "must not revoke the existing refresh token")
+
+    now += 430_000
+    await login.identify(session)
+    assert.equal(refreshed, 0, "must not refresh at the first sign-in's renewal deadline")
+
+    now += 120_000
+    const user = await login.identify(session)
+    assert.equal(user.email, "alice@example.test")
+    assert.equal(refreshed, 1)
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), offlineAccess
+      ? [["OIDC authorization code exchange did not return a refresh token despite requesting offline_access"]]
+      : [])
   })
 
   it("handles reused refresh tokens on re-login, omitted id_token on refresh, and access-JWT continuity checks", async (t) => {
@@ -1227,12 +1541,194 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
   })
 })
 
+const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+
+for (const mode of ["first", "web", "skill", "skill-slack", "slack-oidc", "slack-management", "slack-password"] as const) it(
+  mode.startsWith("slack")
+    ? `preserves the sender revision for a queued ${mode} turn`
+    : mode === "skill-slack" ? "preserves Slack tools for a queued browser turn with a selected skill"
+    : `dispatches a queued ${mode === "first" ? "first browser prompt" : "web follow-up"} after the same OIDC account signs in again${mode === "skill" ? " with a selected skill" : ""}`,
+  { skip: !databaseUrl }, async t => {
+  const store = new PostgresStore(databaseUrl!)
+  t.after(() => store.close())
+  await store.init()
+  const config = { ...accountsConfig, databaseUrl, temporalEnabled: true }
+  const login = new OidcLogin(oidcWithGatewayConfig, store)
+  const settings = new GatewaySettings(config, store)
+  t.mock.method(settings, "current", async () => ({ url: gatewayUrl, method: mode === "slack-management" ? "token-exchange" : "service-account", revision: "gateway-revision" }))
+  const accountLogin = new AccountLogin(config, store, {
+    startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
+  }, settings)
+  const gateway = new LiteLLMGateway(config, accountLogin, settings)
+  const fromSlack = mode.startsWith("slack")
+  const withSkill = mode === "skill" || mode === "skill-slack"
+  const sender = { kind: "slack", senderId: "sender", channel: "D1", linkId: "link" }
+  const installation = "installation"
+  const senderKey = `slack:sender:${installation}:${sender.senderId}`
+  const messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, {} as never, accountLogin.senderLogin)
+  const slack = new SlackTools(store, testSecret, {
+    current: async () => ({ botToken: "test-value", installation, workspaceId: "workspace", botUserId: "bot" }),
+    threadFor: async () => fromSlack ? { ...sender, installation } : undefined,
+    messages,
+  } as never)
+  const sandboxEndpoint = "http://runner.test"
+  const orchestrator = new SessionOrchestrator(config, store, {
+    allocate: async () => ({ sandboxId: "oidc-queued-sandbox", endpoint: sandboxEndpoint, fromWarmPool: true, profile: "portable" }),
+    release: async () => {},
+    renew: async () => {},
+    checkActivity: async () => ({ activeTurns: 0, backgroundProcesses: 0, canRelease: true,
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-scope" }),
+    status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 }),
+    close: async () => {},
+  }, {} as never, gateway, undefined, slack.forTurn)
+  const key = makeKeyPair("ES256", "queued-turn")
+  let nonce = ""
+  let submitted = false
+  let slackGranted = false
+  let managementGranted = false
+  t.mock.method(gateway, "directModelMetadata", async () => undefined)
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
+    if (url === `${idpIssuer}/oauth2/jwks`) return Response.json({ keys: [key.jwk] })
+    if (url === `${idpIssuer}/oauth2/token`) {
+      return Response.json({ id_token: signJwt(key, baseClaims(nonce, Math.floor(Date.now() / 1000))) })
+    }
+    if (url === `${gatewayUrl}/skill-hub/skills/example`) {
+      return Response.json({
+        id: "skill-id", name: "example", version: "v1", visibility: "private",
+        content_url: "/skill-content", download_url: "/skill-download",
+      })
+    }
+    if (url === `${sandboxEndpoint}/turns`) {
+      submitted = true
+      const turn = JSON.parse(String(init?.body))
+      slackGranted = Boolean(turn.slackToken)
+      managementGranted = Boolean(turn.skills?.management)
+      return new Response(JSON.stringify({ type: "complete", text: "Queued turn worked" }) + "\n")
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  })
+  const signIn = async () => {
+    const flow = await login.begin()
+    const params = new URL(flow.url).searchParams
+    nonce = params.get("nonce")!
+    return login.identify(await login.finish(flow.flow, params.get("state"), "code"))
+  }
+  const passwordUser = "queued-slack-password-user"
+  if (mode === "slack-password") {
+    await store.createUser({
+      id: passwordUser, email: "queued-slack@example.test", name: "Password User", role: "member",
+      teamId: null, passwordHash: "test-hash", disabled: false, sessionEpoch: 0, grantIds: [],
+      createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+  }
+  const userId = mode === "slack-password" ? passwordUser : (await signIn()).id
+  const { user, revision } = await accountLogin.account(userId)
+  const senderAccount = await accountLogin.senderLogin.account(userId, undefined, "sender")
+  const senderRevision = senderAccount.senderRevision ?? senderAccount.revision
+  if (mode === "slack-password") assert.notEqual(revision, senderRevision)
+  const session = await orchestrator.createSession({ userId })
+  try {
+    if (fromSlack || withSkill) {
+      const box = new SecretBox(config.sessionSecret)
+      await store.updateGatewayGrant(senderKey, async () => box.seal(senderKey, {
+        linkId: sender.linkId, account: { userId, teamId: user.teamId, revision: senderRevision },
+      }))
+    }
+    const prompt = withSkill ? "/example" : "Follow up"
+    const selection = withSkill ? await new SkillsHub(login).select(userId, prompt, [{
+      kind: "skill", start: 0, skill: { id: "skill-id", name: "example", version: "v1", updatedAt: null },
+    }]) : undefined
+    if (withSkill) assert.equal(selection?.loginRevision, revision)
+    const input = {
+      sessionId: session.id, userId, prompt, operationKey: "queued-oidc-turn", interactive: true,
+      initiator: { source: fromSlack ? "slack" as const : "web" as const, userId },
+      mentions: selection?.mentions, loginRevision: selection?.loginRevision,
+    }
+    const started = fromSlack
+      ? await orchestrator.startTurn({ ...input, loginRevision: senderRevision, message: { text: prompt, source: sender } })
+      : mode === "first" ? await orchestrator.startTurn(input) : await orchestrator.startWebTurn(input)
+    assert.ok(started)
+    const { run } = started
+    assert.equal(run.status, "queued")
+    if (!fromSlack && mode !== "skill-slack") {
+      assert.equal((await signIn()).id, userId)
+      const currentRevision = (await login.account(userId)).revision
+      assert.notEqual(currentRevision, revision)
+      if (withSkill) assert.equal((await messages.linkedSender(installation, session))?.loginRevision, currentRevision)
+    }
+    await orchestrator.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+    const completed = await store.getRun(run.id)
+    assert.equal(completed?.status, "completed", completed?.error ?? undefined)
+    assert.equal(submitted, true)
+    assert.equal(slackGranted, fromSlack || mode === "skill-slack")
+    assert.equal(managementGranted, mode === "slack-management")
+    if (mode === "skill") {
+      await assert.rejects(orchestrator.startWebTurn({ ...input, operationKey: "stale-skill-followup" }), SignInRequired)
+    }
+  } finally {
+    await store.deleteSession(session.id)
+    await store.updateGatewayGrant(senderKey, async () => null)
+    await store.updateGatewayGrant(userId, async () => null)
+    if (mode === "slack-password") await store.deleteUser(userId)
+  }
+})
+
+it("rejects unusable or different OIDC grants at queued dispatch with bounded diagnostics", async t => {
+  const store = new MemoryStore()
+  const login = new OidcLogin(oidcWithGatewayConfig, store)
+  const userId = "queued-user"
+  const purpose = `oidc-grant:${userId}`
+  const grant = {
+    user: { id: userId, subject: "account-subject", teamId: "team", email: "queued@example.test" },
+    sub: "verified-subject",
+    revision: "original-revision",
+    expires: Date.now() + 60_000,
+    tokens: { renewAt: Date.now() + 60_000 },
+  }
+  await store.updateGatewayGrant(userId, async () => login.seal(purpose, grant))
+  const { queuedRevision } = await login.account(userId, undefined, "queue")
+  assert.ok(queuedRevision)
+  const otherIssuer = new OidcLogin({ ...oidcWithGatewayConfig, issuer: "https://other-idp.example.test" }, store)
+  const replacement = { ...grant, revision: "replacement-revision" }
+  const exporter = new InMemorySpanExporter()
+  const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  t.after(() => tracer.shutdown())
+  const warn = t.mock.method(console, "warn", () => {})
+  let span = tracer.getTracer("test").startSpan("dispatch")
+  t.mock.method(trace, "getActiveSpan", () => span)
+  const cases = [
+    { login, saved: null, reason: "grant_missing" },
+    { login, saved: { ...replacement, sub: "different-subject" }, reason: "revision_mismatch_other_subject" },
+    { login: otherIssuer, saved: replacement, reason: "revision_mismatch_other_subject" },
+    { login, saved: { ...replacement, awaitingSignIn: true, tokens: null }, reason: "grant_needs_sign_in" },
+    { login, saved: { ...replacement, tokens: null }, reason: "grant_unusable" },
+    { login, saved: { ...replacement, tokens: { renewAt: 0 } }, reason: "no_refresh_token" },
+  ]
+  for (const [index, entry] of cases.entries()) {
+    await store.updateGatewayGrant(userId, async () => entry.saved && entry.login.seal(purpose, entry.saved))
+    await assert.rejects(entry.login.account(userId, queuedRevision, "task"), SignInRequired)
+    assert.deepEqual(warn.mock.calls[index]?.arguments, ["OIDC grant rejected", { reason: entry.reason }])
+    span.end()
+    assert.deepEqual(exporter.getFinishedSpans()[index]?.attributes, { "moyai.oidc.grant_rejection_reason": entry.reason })
+    if (index + 1 < cases.length) span = tracer.getTracer("test").startSpan("dispatch")
+  }
+  assert.equal(warn.mock.callCount(), cases.length)
+})
+
 describe("OIDC recovery during a running turn", () => {
   for (const mode of [
-    "silent", "expired", "rejected", "opaque", "outage", "new-login",
+    "silent", "expired", "gemini-expired", "pending-approval", "rejected", "opaque", "outage", "new-login",
     "logout", "revoked", "interrupted", "different-team", "upstream-401",
+    "gateway-expired", "gateway-still-expired", "gateway-expired-no-refresh", "gateway-outage", "gateway-reused-bearer",
+    "gateway-outage-reused-bearer", "gateway-outage-invalid-grant",
+    "gateway-gemini-expired", "gateway-mcp-expired", "gateway-mcp-still-expired",
+    "gateway-mcp-no-refresh", "gateway-mcp-invalid-grant", "gateway-mcp-outage",
+    "gateway-mcp-connector-401", "gateway-mcp-replay-connector-401",
+    "mcp-new-login", "mcp-revoked",
   ] as const) {
-    it(`keeps the active model request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
+    const mcp = mode.startsWith("gateway-mcp-") || mode.startsWith("mcp-")
+    it(`keeps the active ${mcp ? "MCP" : "model"} request bound to its owner (${mode})`, { timeout: 10_000 }, async t => {
       const key = makeKeyPair("ES256", "example-run")
       let now = Date.now()
       let nonce = ""
@@ -1240,7 +1736,16 @@ describe("OIDC recovery during a running turn", () => {
       let requests = 0
       let currentToken = ""
       let team = "example-team"
-      const renewable = ["rejected", "opaque", "outage", "silent"].includes(mode)
+      const gemini = mode === "gemini-expired" || mode === "gateway-gemini-expired"
+      const geminiOperation = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+      const sse = gemini ? 'data: {"candidates":[]}' : "data: done"
+      const gatewayExpires = mode.startsWith("gateway-")
+      const gatewayOutage = mode === "gateway-outage" || mode === "gateway-mcp-outage"
+      const outageThenRejection = mode === "gateway-outage-reused-bearer" || mode === "gateway-outage-invalid-grant"
+      const gatewayReauthentication = mode === "gateway-reused-bearer" || outageThenRejection
+      const renewable = (mcp && mode !== "gateway-mcp-no-refresh") || ["rejected", "opaque", "outage", "silent", "gateway-expired", "gateway-still-expired",
+        "gateway-outage", "gateway-gemini-expired"].includes(mode) || gatewayReauthentication
+      let signIns = 0
       t.mock.method(Date, "now", () => now)
       t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
         if (url === `${idpIssuer}/.well-known/openid-configuration`) return Response.json(discoveryDoc())
@@ -1248,20 +1753,41 @@ describe("OIDC recovery during a running turn", () => {
         if (url === `${idpIssuer}/oauth2/token`) {
           if ((init?.body as URLSearchParams).get("grant_type") === "refresh_token") {
             refreshes++
-            if (mode === "rejected") return Response.json({ error: "invalid_grant" }, { status: 400 })
+            if (mode === "rejected" || mode === "gateway-mcp-invalid-grant") return Response.json({ error: "invalid_grant" }, { status: 400 })
             if (mode === "opaque") return Response.json({ access_token: "example-opaque" })
+            if ((gatewayOutage || outageThenRejection) && refreshes === 1) return new Response(null, { status: 503 })
+            if (mode === "gateway-outage-invalid-grant") return Response.json({ error: "invalid_grant" }, { status: 400 })
+            if (gatewayReauthentication) return Response.json({ access_token: "example-opaque" })
             // Both the optional metadata lookup and model authorization attempt renewal.
             if (mode === "outage" && refreshes <= 2) return new Response(null, { status: 503 })
-          }
+          } else signIns++
           currentToken = signJwt(key, baseClaims(nonce, Math.floor(now / 1000), { groups: [team] }))
           return Response.json({ id_token: currentToken, ...(renewable && { refresh_token: "example-refresh" }) })
         }
         if (url === `${gatewayUrl}/model/info`) return Response.json({ data: [] })
-        assert.equal(url, `${gatewayUrl}/v1/messages`)
+        assert.equal(url, gatewayUrl + (mcp ? "/mcp" : gemini ? geminiOperation : "/v1/messages"))
         requests++
         assert.ok(new Headers(init?.headers).get("authorization") === `Bearer ${currentToken}`)
         if (mode === "upstream-401") return Response.json({ error: "Unauthorized" }, { status: 401 })
-        return new Response("data: done\n\n", { headers: { "content-type": "text/event-stream" } })
+        if (requests > 1 && (mode === "gateway-mcp-connector-401" ||
+          (mode === "gateway-mcp-replay-connector-401" && refreshes > 0))) {
+          return Response.json({ detail: "Unauthorized" }, {
+            status: 401, headers: { "www-authenticate": "Bearer" },
+          })
+        }
+        if (gatewayExpires && requests > 1 && (
+          !refreshes || mode === "gateway-still-expired" || mode === "gateway-mcp-still-expired" ||
+          (gatewayOutage && refreshes === 1) ||
+          (gatewayReauthentication && signIns === 1)
+        )) {
+          return Response.json(mcp ? { detail: "Token Expired" }
+            : { error: { message: "Token Expired", type: "auth_error" } }, { status: 401 })
+        }
+        if (mcp) {
+          assert.deepEqual(JSON.parse(init?.body as string), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "example" } })
+          return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "done" }] } })
+        }
+        return new Response(sse + "\n\n", { headers: { "content-type": "text/event-stream" } })
       })
       const server = await serverWithSso(accountsConfig)
       t.after(() => server.close())
@@ -1286,17 +1812,140 @@ describe("OIDC recovery during a running turn", () => {
       const cookie = await signIn()
       const user = await oidc.identify(cookie)
       const session = await server.orchestrator.createSession({ userId: user.id })
+      Object.assign(session, await store.updateSession(session.id, { sandboxId: "test-sandbox" }))
       const run = await store.createRun({
+        initiatorUserId: user.id, initiatorSource: "web",
         id: "example-run", sessionId: session.id, operationKey: "example-operation", status: "running", prompt: "test",
-        harnessId: session.harnessId, modelId: session.modelId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        harnessId: gemini ? "antigravity" : session.harnessId, modelId: gemini ? "gemini-4-neon" : session.modelId,
+        sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
         traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
-      const access = await gateway.runnerAccess(user.id, run.id, "trace")
+      const access = await gateway.runnerAccess(user.id, run.id, "trace", mcp)
+      if (mode === "pending-approval") {
+        await store.createApproval({
+          id: "pending-edit", sessionId: session.id, runId: run.id, toolName: "Edit", summary: "Approve edit",
+          input: {}, status: "pending", decidedBy: null, decidedAt: null, createdAt: new Date().toISOString(),
+        })
+        assert.equal((await store.getRun(run.id))?.status, "waiting_approval")
+      }
       const post = () => app.inject({
-        method: "POST", url: "/api/internal/gateway/v1/messages",
-        headers: { "x-api-key": access.gatewayApiKey },
-        payload: { model: session.modelId, stream: true, messages: [] },
+        method: "POST", url: "/api/internal/gateway" + (mcp ? "/mcp" : gemini ? geminiOperation : "/v1/messages"),
+        headers: { "x-api-key": mcp ? access.gatewayMcpToken : access.gatewayApiKey },
+        payload: mcp ? { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "example" } }
+          : gemini ? { contents: [] } : { model: session.modelId, stream: true, messages: [] },
       })
+      if (mode === "mcp-new-login" || mode === "mcp-revoked") {
+        assert.equal((await post()).statusCode, 200)
+        if (mode === "mcp-revoked") await oidc.revokeGrant(cookie)
+        const signedIn = await signIn(cookie)
+        assert.equal((await oidc.identify(signedIn)).id, user.id)
+        await assert.rejects(oidc.identify(cookie), SignInRequired)
+        const response = await post()
+        if (mode === "mcp-revoked") {
+          assert.equal(response.statusCode, 401)
+          assert.equal(response.json().code, "auth_expired")
+          assert.equal(response.json().retryable, false)
+          assert.equal(requests, 1)
+        } else {
+          assert.equal(response.statusCode, 200, response.body)
+          assert.equal(response.json().result.content[0].text, "done")
+          assert.equal(requests, 2)
+        }
+        return
+      }
+      if (gatewayExpires) {
+        assert.equal((await post()).statusCode, 200)
+        now += 60_000 // Still well before the local JWT renewal time.
+        if (mcp) {
+          const response = await post()
+          if (mode === "gateway-mcp-connector-401" || mode === "gateway-mcp-replay-connector-401") {
+            const replay = mode === "gateway-mcp-replay-connector-401"
+            assert.equal(response.statusCode, 401)
+            assert.equal(response.headers["x-moyai-mcp-error"], undefined)
+            assert.deepEqual(response.json(), { error: "LiteLLM could not complete this MCP request." })
+            assert.equal(refreshes, replay ? 1 : 0)
+            assert.equal(requests, replay ? 3 : 2)
+            return
+          }
+          if (mode === "gateway-mcp-outage") {
+            assert.equal(response.statusCode, 503)
+            assert.equal(response.headers["x-moyai-mcp-error"], undefined)
+            assert.equal(response.json().retryable, true)
+            assert.equal(refreshes, 1)
+            assert.equal(requests, 2)
+            const retried = await post()
+            assert.equal(retried.statusCode, 200)
+            assert.equal(retried.json().result.content[0].text, "done")
+            assert.equal(refreshes, 2)
+            assert.equal(requests, 3)
+            return
+          }
+          if (mode === "gateway-mcp-expired") {
+            assert.equal(response.statusCode, 200)
+            assert.equal(response.json().result.content[0].text, "done")
+          } else {
+            assert.equal(response.statusCode, 401)
+            assert.equal(response.headers["x-moyai-mcp-error"], "auth_expired")
+            assert.deepEqual(response.json(), {
+              error: "LiteLLM MCP authentication expired. Sign in again before retrying.",
+              code: "auth_expired", retryable: false,
+            })
+          }
+          assert.equal(refreshes, renewable ? 1 : 0)
+          assert.equal(requests, mode === "gateway-mcp-expired" || mode === "gateway-mcp-still-expired" ? 3 : 2)
+          return
+        }
+        if (mode === "gateway-outage") {
+          const append = store.appendEvent.bind(store)
+          t.mock.method(store, "appendEvent", async (...args: Parameters<typeof append>) => {
+            const event = await append(...args)
+            if (event.payload.code === "auth_retry") {
+              assert.equal((await oidc.identify(cookie)).id, user.id)
+              assert.equal(refreshes, 1, "Browser identification should not try early gateway renewal")
+            }
+            return event
+          })
+        }
+        if (gatewayReauthentication) {
+          const append = store.appendEvent.bind(store)
+          let waiting!: () => void
+          const status = new Promise<void>(resolve => { waiting = resolve })
+          t.mock.method(store, "appendEvent", async (...args: Parameters<typeof append>) => {
+            const event = await append(...args)
+            if (event.payload.code === "auth_required") waiting()
+            return event
+          })
+          const result = post()
+          await Promise.race([status, result.then(() => assert.fail("The request did not wait for a new sign-in"))])
+          const expectedRefreshes = outageThenRejection ? 2 : 1
+          assert.equal(requests, 2)
+          assert.equal(refreshes, expectedRefreshes)
+          await assert.rejects(oidc.identify(cookie), SignInRequired)
+          const reason = (await oidc.grantStatus(user.id))?.reason
+          assert.equal(refreshes, expectedRefreshes)
+          now += 1_000
+          await signIn(cookie)
+          const response = await result
+          assert.equal(response.statusCode, 200)
+          assert.match(response.body, /data: done/)
+          assert.equal(requests, 3)
+          assert.equal(reason, "rejected")
+          return
+        }
+        const response = await post()
+        const recovered = mode === "gateway-expired" || mode === "gateway-outage" || mode === "gateway-gemini-expired"
+        assert.equal(response.statusCode, recovered ? 200 : 401)
+        if (recovered && gemini) assert.ok(response.body.endsWith(sse + "\n\n"))
+        else if (recovered) assert.match(response.body, /data: done/)
+        else assert.equal(response.json().error.message, "Token Expired")
+        if (mode === "gateway-outage") {
+          const codes = (await store.listEvents(session.id)).map(event => event.payload.code).filter(Boolean)
+          assert.deepEqual(codes, ["auth_retry", "auth_resumed"])
+        }
+        assert.equal(refreshes, mode === "gateway-outage" ? 2 : renewable ? 1 : 0)
+        assert.equal(requests, renewable ? 3 : 2)
+        return
+      }
       if (mode === "new-login") await signIn(cookie)
       else if (mode !== "upstream-401") now += 601_000
       let pause!: () => void
@@ -1308,8 +1957,8 @@ describe("OIDC recovery during a running turn", () => {
         return event
       })
       const result = post().then(response => response)
-      if (["expired", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
-        await waiting
+      if (["expired", "gemini-expired", "pending-approval", "rejected", "opaque", "logout", "revoked", "interrupted", "different-team"].includes(mode)) {
+        await Promise.race([waiting, result.then(response => assert.fail(`Expected sign-in pause, got HTTP ${response.statusCode}`))])
         assert.equal(requests, 0)
         await assert.rejects(oidc.identify(cookie), SignInRequired)
         if (mode === "logout") await oidc.logout(cookie)
@@ -1339,8 +1988,10 @@ describe("OIDC recovery during a running turn", () => {
         return
       }
       assert.equal(response.statusCode, 200)
-      assert.match(response.body, /data: done/)
+      if (gemini) assert.ok(response.body.endsWith(sse + "\n\n"))
+      else assert.match(response.body, /data: done/)
       assert.equal(requests, 1)
+      if (mode === "pending-approval") assert.equal((await store.getApproval("pending-edit"))?.status, "pending")
       if (mode !== "new-login" && mode !== "silent") {
         const events = await store.listEvents(session.id)
         assert.deepEqual(events.map(event => event.payload.code).filter(Boolean),

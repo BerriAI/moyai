@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { createHmac } from "node:crypto"
+import { createHmac, randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
 import { AutomationSchema, type Automation } from "@moyai/shared"
@@ -7,7 +7,8 @@ import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { AutomationScheduler } from "./automations.js"
-import { registerIntegrationRoutes } from "./integrations.js"
+import { matchesAutomationTrigger, registerIntegrationRoutes } from "./integrations.js"
+import { AutomationService } from "../runtime/automation-service.js"
 
 const slackSecret = "slack-test-signing-secret"
 const webhookSecret = "webhook-test-shared-secret"
@@ -17,10 +18,18 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
   const config = loadConfig({ MOYAI_AUTH_MODE: "dev", ...env })
   const store = new MemoryStore()
   const triggered: string[] = []
+  const calls: { event?: string; prompt?: string }[] = []
   for (const provider of ["slack", "webhook"] as const) {
     await store.upsertAutomation(AutomationSchema.parse({ id: `auto-${provider}`, name: provider, ownerId: "user-dev", triggerType: "webhook", webhookProvider: provider, prompt: "Handle this event", createdAt: timestamp, updatedAt: timestamp }))
   }
-  const scheduler = { trigger: async (auto: Automation) => { triggered.push(auto.id); return `session-${auto.id}` } } as unknown as AutomationScheduler
+  const scheduler = {
+    trigger: async (...[auto, event, , , , , receipt, prompt]: Parameters<AutomationScheduler["trigger"]>) => {
+      if (receipt) await store.recordWebhookDelivery(receipt.key)
+      triggered.push(auto.id)
+      calls.push({ event, prompt })
+      return `session-${auto.id}`
+    },
+  } as unknown as AutomationScheduler
   const app = Fastify()
   registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
   // A sibling route must retain normal JSON parsing after the hook parser is installed.
@@ -28,7 +37,7 @@ async function fixture(env: NodeJS.ProcessEnv = {}) {
     const parsed = request.body as { ordinary?: unknown } | null
     return reply.type("application/json").send({ ordinary: parsed?.ordinary === "JSON" ? "JSON" : null })
   })
-  return { app, triggered }
+  return { app, store, triggered, calls }
 }
 
 function slackHeaders(body: string, seconds = Math.floor(Date.now() / 1000), secret = slackSecret) {
@@ -155,5 +164,348 @@ describe("inbound trigger verification", () => {
     const unauthorized = await fixture({ MOYAI_AUTH_MODE: "local" })
     try { assert.equal((await unauthorized.app.inject("/api/integrations/triggers/status")).statusCode, 401) }
     finally { await unauthorized.app.close() }
+  })
+
+  it("scopes Slack automations by triggerFilter and authenticates per-automation webhook endpoints", async () => {
+    const { app, store, triggered } = await fixture()
+    const tokenA = randomBytes(16).toString("hex")
+    const tokenB = randomBytes(16).toString("hex")
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-slack-eng",
+      name: "Eng Slack",
+      ownerId: "alice",
+      triggerType: "webhook",
+      webhookProvider: "slack",
+      triggerFilter: { channelId: "C_ENG", textContains: "deploy" },
+      prompt: "Handle eng deploy",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }))
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-hook-a",
+      name: "Scoped Hook A",
+      ownerId: "alice",
+      triggerType: "webhook",
+      webhookProvider: "webhook",
+      triggerFilter: { eventType: "release" },
+      webhookToken: tokenA,
+      prompt: "Handle release A",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }))
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-hook-b",
+      name: "Scoped Hook B",
+      ownerId: "bob",
+      triggerType: "webhook",
+      webhookProvider: "webhook",
+      webhookToken: tokenB,
+      prompt: "Handle hook B",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }))
+    try {
+      await store.recordWebhookDelivery("pre-upgrade")
+      const replay = await app.inject({
+        method: "POST", url: "/hooks/webhook", headers: { "x-webhook-id": "pre-upgrade" }, payload: {},
+      })
+      assert.equal(replay.json().deduplicated, true)
+      assert.deepEqual(triggered, [])
+      // Slack filter: wrong channel does not trigger auto-slack-eng (only legacy unfiltered auto-slack)
+      await app.inject({
+        method: "POST",
+        url: "/hooks/slack",
+        payload: { type: "event_callback", event_id: "ev-other", event: { type: "app_mention", channel: "C_OTHER", text: "deploy now" } },
+      })
+      assert.deepEqual(triggered, ["auto-slack"])
+      triggered.length = 0
+
+      // Matching channel + text triggers auto-slack-eng too
+      await app.inject({
+        method: "POST",
+        url: "/hooks/slack",
+        payload: { type: "event_callback", event_id: "ev-eng", event: { type: "app_mention", channel: "C_ENG", text: "please deploy" } },
+      })
+      assert.deepEqual(triggered.sort(), ["auto-slack", "auto-slack-eng"])
+      triggered.length = 0
+
+      // Shared /hooks/webhook does NOT fan out to token-scoped automations
+      await app.inject({ method: "POST", url: "/hooks/webhook", headers: { "x-webhook-id": "shared-1" }, payload: { event: "release" } })
+      assert.deepEqual(triggered, ["auto-webhook"])
+      triggered.length = 0
+
+      // Per-automation webhook rejects wrong token
+      const badAuth = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-hook-a",
+        headers: { authorization: `Bearer ${tokenB}`, "x-webhook-id": "scoped-1" },
+        payload: { event: "release" },
+      })
+      assert.equal(badAuth.statusCode, 401)
+
+      // Per-automation webhook respects triggerFilter
+      const ignored = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-hook-a",
+        headers: { authorization: `Bearer ${tokenA}`, "x-webhook-id": "scoped-ignored" },
+        payload: { event: "ping" },
+      })
+      assert.equal(ignored.statusCode, 200)
+      assert.equal(ignored.json().ignored, true)
+      assert.deepEqual(triggered, [])
+
+      // Per-automation webhook triggers ONLY auto-hook-a and deduplicates retries
+      const ok = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-hook-a",
+        headers: { authorization: `Bearer ${tokenA}`, "x-webhook-id": "scoped-2" },
+        payload: { event: "release" },
+      })
+      assert.equal(ok.statusCode, 200)
+      assert.deepEqual(triggered, ["auto-hook-a"])
+
+      const dup = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-hook-a",
+        headers: { authorization: `Bearer ${tokenA}`, "x-webhook-id": "scoped-2" },
+        payload: { event: "release" },
+      })
+      assert.equal(dup.json().deduplicated, true)
+      assert.deepEqual(triggered, ["auto-hook-a"])
+
+      // Shared /hooks/webhook delivery IDs cannot suppress scoped /hooks/automations/:id deliveries
+      triggered.length = 0
+      await app.inject({
+        method: "POST",
+        url: "/hooks/webhook",
+        headers: { "x-webhook-id": "hook:automation:auto-hook-a:scoped-3" },
+        payload: { event: "release" },
+      })
+      const scopedAfterShared = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-hook-a",
+        headers: { authorization: `Bearer ${tokenA}`, "x-webhook-id": "scoped-3" },
+        payload: { event: "release" },
+      })
+      assert.equal(scopedAfterShared.statusCode, 200)
+      assert.equal(scopedAfterShared.json().deduplicated, false)
+      assert.deepEqual(triggered, ["auto-webhook", "auto-hook-a"])
+    } finally { await app.close() }
+  })
+
+  it("passes an optional webhook prompt as the task and the rest of the body as event data", async () => {
+    const { app, store, triggered, calls } = await fixture()
+    const token = randomBytes(16).toString("hex")
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-prompt", name: "Prompted", ownerId: "alice", triggerType: "webhook", webhookProvider: "webhook",
+      webhookToken: token, prompt: "Handle requests", createdAt: timestamp, updatedAt: timestamp,
+    }))
+    const send = (id: string, payload: Record<string, unknown>) => app.inject({
+      method: "POST", url: "/hooks/automations/auto-prompt",
+      headers: { authorization: `Bearer ${token}`, "x-webhook-id": id }, payload,
+    })
+    try {
+      assert.equal((await send("p-1", { prompt: "  Summarize the deploy  ", service: "api" })).statusCode, 200)
+      assert.equal((await send("p-2", { prompt: "Only a task" })).statusCode, 200)
+      assert.equal((await send("p-3", { event: "release" })).statusCode, 200)
+      assert.deepEqual(calls, [
+        { prompt: "Summarize the deploy", event: '{"service":"api"}' },
+        { prompt: "Only a task", event: undefined },
+        { prompt: undefined, event: '{"event":"release"}' },
+      ])
+      calls.length = 0
+      assert.equal((await send("p-4", { prompt: 42 })).statusCode, 400)
+      assert.equal((await send("p-5", { prompt: "x".repeat(20_001) })).statusCode, 400)
+      assert.deepEqual(calls, [])
+      assert.equal(triggered.length, 3)
+    } finally { await app.close() }
+  })
+
+  it("matches textContains only against string values, not JSON keys", () => {
+    const auto = AutomationSchema.parse({
+      id: "auto-text-filter",
+      name: "Text filter",
+      ownerId: "alice",
+      triggerType: "webhook",
+      webhookProvider: "webhook",
+      triggerFilter: { textContains: "deploy" },
+      prompt: "Handle deploy",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    })
+    assert.equal(matchesAutomationTrigger(auto, "webhook", { deploy: "noop", status: "ok" }), false)
+    assert.equal(matchesAutomationTrigger(auto, "webhook", { action: "deploy-prod" }), true)
+  })
+
+  it("releases scoped webhook deduplication when trigger fails so retries succeed", async () => {
+    const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+    const store = new MemoryStore()
+    const token = randomBytes(24).toString("hex")
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-retry",
+      name: "Retry hook",
+      ownerId: "alice",
+      triggerType: "webhook",
+      webhookProvider: "webhook",
+      webhookToken: token,
+      prompt: "Handle retry",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }))
+    let attempts = 0
+    const scheduler = {
+      trigger: async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error("transient failure")
+        return "session-retry-ok"
+      },
+    } as unknown as AutomationScheduler
+    const app = Fastify()
+    registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
+    await app.ready()
+    try {
+      const first = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "retry-1" },
+        payload: { event: "deploy" },
+      })
+      assert.equal(first.statusCode, 500)
+
+      const second = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "retry-1" },
+        payload: { event: "deploy" },
+      })
+      assert.equal(second.statusCode, 200)
+      assert.equal(second.json().deduplicated, false)
+      assert.deepEqual(second.json().triggeredSessions, ["session-retry-ok"])
+    } finally { await app.close() }
+  })
+
+  it("preserves legacy null webhookToken when updating an existing legacy webhook automation", async () => {
+    const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+    const store = new MemoryStore()
+    const scheduler = { schedule: async () => {}, unschedule: async () => {}, trigger: async () => null } as unknown as AutomationScheduler
+    const legacy = AutomationSchema.parse({
+      id: "auto-legacy-webhook",
+      name: "Legacy hook",
+      ownerId: "alice",
+      triggerType: "webhook",
+      webhookProvider: "webhook",
+      webhookToken: null,
+      prompt: "Handle legacy",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    })
+    await store.upsertAutomation(legacy)
+    const service = new AutomationService(config, store, scheduler)
+    const updated = await service.update("alice", legacy.id, { name: "Legacy hook renamed" })
+    assert.equal(updated.webhookToken, null)
+    await service.update("alice", legacy.id, { webhookProvider: "slack" })
+    const converted = await service.update("alice", legacy.id, { webhookProvider: "webhook" })
+    assert.ok(converted.webhookToken)
+    assert.ok(service.webhookUrl(converted)?.endsWith("/hooks/automations/" + legacy.id))
+    const paused = await service.update("alice", legacy.id, { enabled: false })
+    assert.equal(paused.webhookToken, null)
+    assert.ok((await store.getAutomation(legacy.id))?.webhookToken === converted.webhookToken)
+  })
+
+  it("releases scoped webhook deduplication and returns 503 when background trigger returns null", async () => {
+    const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+    const store = new MemoryStore()
+    const token = ["null", "retry", "token"].join("-")
+    let attempts = 0
+    const scheduler = {
+      schedule: async () => {},
+      unschedule: async () => {},
+      trigger: async (...args: Parameters<AutomationScheduler["trigger"]>) => {
+        attempts += 1
+        if (attempts === 3) {
+          const receipt = args[6]!
+          await store.recordWebhookDelivery(receipt.key)
+          receipt.result = "skipped"
+          return null
+        }
+        return attempts === 1 ? null : "session-retry-after-null"
+      },
+    } as unknown as AutomationScheduler
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-null-retry",
+      name: "Null retry hook",
+      ownerId: "alice",
+      triggerType: "webhook",
+      webhookProvider: "webhook",
+      webhookToken: token,
+      prompt: "Handle event",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }))
+    const app = Fastify()
+    registerIntegrationRoutes(app, config, store, scheduler, {} as LiteLLMGateway)
+    await app.ready()
+    try {
+      const pending = "pending:\nhook:automation:auto-null-retry\nnull-retry-1"
+      await store.claimWebhookStart(pending, "first")
+      const overlap = await app.inject({
+        method: "POST", url: "/hooks/automations/auto-null-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "null-retry-1" },
+        payload: { event: "deploy" },
+      })
+      assert.equal(overlap.statusCode, 503)
+      assert.equal(attempts, 0)
+      await store.releaseWebhookStart(pending, "first")
+      const first = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-null-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "null-retry-1" },
+        payload: { event: "deploy" },
+      })
+      assert.equal(first.statusCode, 503)
+      assert.equal(first.json().ok, false)
+
+      const second = await app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-null-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "null-retry-1" },
+        payload: { event: "deploy" },
+      })
+      assert.equal(second.statusCode, 200)
+      assert.equal(second.json().deduplicated, false)
+      assert.deepEqual(second.json().triggeredSessions, ["session-retry-after-null"])
+      const busy = () => app.inject({
+        method: "POST",
+        url: "/hooks/automations/auto-null-retry",
+        headers: { authorization: `Bearer ${token}`, "x-webhook-id": "busy" },
+        payload: { event: "deploy" },
+      })
+      assert.equal((await busy()).statusCode, 200)
+      assert.equal((await busy()).json().deduplicated, true)
+      assert.equal(attempts, 3)
+    } finally { await app.close() }
+  })
+
+  it("merges partial triggerFilter updates instead of dropping existing constraints", async () => {
+    const config = loadConfig({ MOYAI_AUTH_MODE: "dev" })
+    const store = new MemoryStore()
+    const scheduler = { schedule: async () => {}, unschedule: async () => {}, trigger: async () => null } as unknown as AutomationScheduler
+    const auto = AutomationSchema.parse({
+      id: "auto-filter-merge",
+      name: "Filtered hook",
+      ownerId: "alice",
+      triggerType: "webhook",
+      webhookProvider: "slack",
+      triggerFilter: { channelId: "C123", eventType: "app_mention" },
+      prompt: "Triage",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    })
+    await store.upsertAutomation(auto)
+    const service = new AutomationService(config, store, scheduler)
+    const updated = await service.update("alice", auto.id, { triggerFilter: { textContains: "urgent" } })
+    assert.deepEqual(updated.triggerFilter, { channelId: "C123", eventType: "app_mention", textContains: "urgent" })
+    const cleared = await service.update("alice", auto.id, { triggerFilter: null })
+    assert.equal(cleared.triggerFilter, null)
   })
 })

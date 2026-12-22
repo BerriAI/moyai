@@ -3,7 +3,8 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { Markdown } from "../src/components/Markdown"
-import { slackMarkdown } from "../src/components/workspaceTimeline"
+import { slackMarkdown } from "../src/components/slackTimeline"
+import { captureLinks } from "../src/components/computerMedia"
 import { slackVisibleText } from "@moyai/shared"
 
 const render = (text: string, breaks = false) =>
@@ -50,4 +51,22 @@ test("raw HTML stays inert", () => {
 test("slackMarkdown keeps the URL that slackVisibleText drops", () => {
   const converted = slackVisibleText(slackMarkdown("see <https://ci.example/run/1|the failing run> &amp; retry"), "U1")
   assert.equal(converted, "see [the failing run](https://ci.example/run/1) & retry")
+})
+
+test("markdown images of workspace files and captures resolve inside the session; other paths stay inert", () => {
+  const capture = { id: crypto.randomUUID(), kind: "screenshot" as const, createdAt: new Date().toISOString() }
+  const html = renderToStaticMarkup(createElement(Markdown, {
+    urlTransform: captureLinks("s1", [capture] as never),
+    text: [
+      "![chart](/workspace/out/chart.png)", "![rel](sandbox:/workspace/a.png)",
+      "![spaced](/workspace/chart%20one.png)", "![encoded](/workspace/%2e%2e/etc/passwd)", "![bad](/workspace/%E0%A4%A.png)",
+      `![shot](sandbox:/tmp/captures/${capture.id}.png)`, "![escape](/workspace/../etc/passwd)", "![x](javascript:alert(1))",
+    ].join("\n\n"),
+  }))
+  assert.match(html, /src="\/api\/sessions\/s1\/workspace\/image\?file=out%2Fchart.png"/)
+  assert.match(html, /src="\/api\/sessions\/s1\/workspace\/image\?file=a.png"/)
+  assert.match(html, /src="\/api\/sessions\/s1\/workspace\/image\?file=chart\+one.png"/)
+  assert.doesNotMatch(html, /%25/)
+  assert.match(html, new RegExp(`src="/api/sessions/s1/computer/media/${capture.id}"`))
+  assert.doesNotMatch(html, /etc|passwd|javascript/)
 })

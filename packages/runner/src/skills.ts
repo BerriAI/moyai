@@ -1,13 +1,15 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { addManagement } from "./management.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
-import { SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
+import { GATEWAY_REQUEST_BYTES, SkillName, type RunnerTurnRequest, type SkillPage, type SkillRef } from "@moyai/shared"
 import { readSkillArchive, readSkillZip } from "@moyai/shared/skill-archive"
 import { configuredRelay, configuredServer } from "./relay.js"
+import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import {
   ORCHESTRATION_SKILL_CONTENT,
   ORCHESTRATION_SKILL_DESCRIPTION,
@@ -101,14 +103,31 @@ class TurnSkills {
     // be captured by a workspace checkpoint. Nothing in the ZIP is executed.
     const directory = await mkdtemp(join(tmpdir(), "moyai-skill-"))
     this.directories.add(directory)
+    await chmod(directory, agentDirectoryMode)
     const { instructions, files } = await readSkillArchive(zip, async (file, data, executable) => {
       this.signal.throwIfAborted()
       this.done.signal.throwIfAborted()
       const path = join(directory, file)
       await mkdir(dirname(path), { recursive: true })
-      await writeFile(path, data, { flag: "wx", mode: executable ? 0o700 : 0o600 })
+      await writeFile(path, data, { flag: "wx", mode: executable ? agentDirectoryMode : agentFileMode })
     })
     return `Skill /${name}\nDirectory: ${directory}\nFiles: ${files.join(", ")}\n\n${instructions}`
+  }
+
+  async save(name: string, data: Buffer) {
+    const directory = await mkdtemp(join(tmpdir(), "moyai-download-"))
+    this.directories.add(directory)
+    const path = join(directory, name)
+    try {
+      this.done.signal.throwIfAborted()
+      await chmod(directory, agentDirectoryMode)
+      await writeFile(path, data, { flag: "wx", mode: agentFileMode })
+      this.done.signal.throwIfAborted()
+      return path
+    } catch (error) {
+      await rm(directory, { recursive: true, force: true })
+      throw error
+    }
   }
 
   async close() {
@@ -142,10 +161,10 @@ function skillsMcp(turn: TurnSkills) {
 
 export function registerSkills(app: FastifyInstance, serverUrl?: string) {
   const relay = configuredRelay(serverUrl)
-  const mcp = registerTurnMcp(app, "/skills/mcp")
+  const mcp = registerTurnMcp(app, "/skills/mcp", GATEWAY_REQUEST_BYTES)
   let current: TurnSkills | undefined
   return {
-    async begin(req: RunnerTurnRequest, signal: AbortSignal) {
+    async begin(req: RunnerTurnRequest, signal: AbortSignal, warn?: (message: string) => void) {
       const remote = relay && relay === configuredServer(req.gatewayBaseUrl) ? req.skills : undefined
       if (!remote && req.skills?.selected.length) {
         throw new Error("Match the runner's MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL to the server to use skills.")
@@ -153,11 +172,21 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
       if (!remote && !req.orchestration) return
       const turn = new TurnSkills(remote ? relay + "/skills" : undefined, remote?.token, signal)
       current = turn
-      const endpoint = mcp.begin(signal, () => skillsMcp(turn))
+      const endpoint = mcp.begin(signal, async (active, _reply, body) => {
+        const server = skillsMcp(turn)
+        if (remote?.management) {
+          await addManagement(server, body, relay + "/management", remote.management, active, (name, bytes) => turn.save(name, bytes))
+        }
+        return server
+      })
       const selected = []
       for (const skill of remote?.selected ?? []) {
         try { selected.push(await turn.load(skill)) }
-        catch { throw new Error(`Couldn’t load /${skill.name}. Select it again or send without it.`) }
+        catch {
+          signal.throwIfAborted()
+          warn?.(`Couldn’t load /${skill.name}. Select it again or send without it.`)
+          selected.push(`The selected skill /${skill.name} failed to load, so its instructions and files are unavailable this turn. Mention this when replying.`)
+        }
       }
       return {
         prompt: selected.length ? `${selected.join("\n\n")}\n\nUser request:\n${req.prompt}` : req.prompt,

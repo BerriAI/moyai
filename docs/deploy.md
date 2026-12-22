@@ -34,7 +34,7 @@ Each part can be placed or skipped on its own:
 | To | Pass |
 | --- | --- |
 | Choose namespaces | `--namespace`, `--temporal-namespace`, `--opensandbox-namespace`, `--sandbox-namespace` |
-| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-version` |
+| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-commit` |
 | Use a Temporal you already run | `--temporal-address HOST:PORT` |
 | Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
 | Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
@@ -74,10 +74,10 @@ TEMPORAL_DB_PASSWORD='<password>' \
 bash install.sh \
   --public-url https://moyai.example.com \
   --temporal-db-addr postgres.example.com:5432 --temporal-db-user temporal \
-  --gateway-url https://gateway.example.com --default-model my-model
+  --gateway-url https://gateway.example.com
 ```
 
-Then set up HTTPS with your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787`. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin. See [Size a production deployment](#size-a-production-deployment) before adding teams.
+Then set up HTTPS with your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787`. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin, then configure the default model and other application settings under **Settings**. See [Size a production deployment](#size-a-production-deployment) before adding teams.
 
 The script runs the Helm steps below. Follow them by hand instead if you manage releases yourself: install Temporal and OpenSandbox as separate Helm releases, then Moyai.
 
@@ -126,10 +126,12 @@ Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Tem
 
 ### Install OpenSandbox
 
-Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) from its release tag and put the same generated API key in both Kubernetes namespaces that need it.
+Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/opensandbox-group/OpenSandbox/blob/0ffc3cf1b75b88027dd208582366944e7bb0dd2d/manifests/HELM-DEPLOYMENT.md) from its pinned commit, `0ffc3cf1b75b88027dd208582366944e7bb0dd2d` (tag `release-1.3.1`), and put the same generated API key in both Kubernetes namespaces that need it.
 
 ```bash
-git clone --depth 1 --branch release-1.3.1 https://github.com/alibaba/OpenSandbox.git ../opensandbox-v1.3.1
+mkdir ../opensandbox-v1.3.1
+curl -fsSL https://github.com/opensandbox-group/OpenSandbox/archive/0ffc3cf1b75b88027dd208582366944e7bb0dd2d.tar.gz |
+  tar -xz -C ../opensandbox-v1.3.1 --strip-components 1
 helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
 
 kubectl create namespace opensandbox-system
@@ -161,6 +163,27 @@ Moyai uses `opensandbox-server.opensandbox-system.svc.cluster.local:80` over HTT
 
 If you restrict sandbox egress, allow DNS, Moyai's server for callbacks and relays, your checkpoint bucket if you use S3, GitHub (`github.com` and `api.github.com`) if used, and any package registries required by your workflows. Test a clone, a model turn, and checkpoint restore under that policy.
 
+#### Pull runner images from a private registry
+
+Set `global.imageRegistry` in the **Moyai** values to use a shared mirror for chart images, including the runner. For a custom runner, set `opensandbox.sandboxImage` to a path relative to that mirror or a full image reference that names its own registry. Create the registry Secret in the sandbox workload namespace (`opensandbox` by default), even if a Secret with the same name already exists in the Moyai release namespace.
+
+For the default OpenSandbox 1.3.1 Helm installation (BatchSandbox), add the same secret names to its workload template. For example, add this to your **OpenSandbox** values:
+
+```yaml
+opensandbox-server:
+  extraFiles:
+    example.batchsandbox-template.yaml: |
+      spec:
+        replicas: 1
+        template:
+          spec:
+            restartPolicy: Never
+            imagePullSecrets:
+              - name: regcred
+```
+
+If you already use a custom template, add `spec.template.spec.imagePullSecrets` to the file configured by `[kubernetes].batchsandbox_template_file`. On dedicated sandbox nodes, add a toleration for the regular sandbox taint if needed. When using `sandboxImagePrepull.startupTaintKey`, remove any catch-all toleration from the runner template and do not tolerate the startup taint, or runner pods can schedule before the pre-pull finishes. Apply the OpenSandbox Helm upgrade before creating new runners. The template applies to new BatchSandbox pods, not pods that already exist.
+
 ### Install Moyai
 
 Install the latest Moyai chart from the OCI registry. Leave the image settings alone so the server and sandbox runners use the image selected by the chart.
@@ -189,8 +212,6 @@ Install the latest Moyai chart from the OCI registry. Leave the image settings a
      domain: opensandbox-server.opensandbox-system.svc.cluster.local:80
      protocol: http
      apiKeyExistingSecret: moyai-opensandbox
-     warmPoolMin: 2
-     warmPoolMax: 10
    sandboxImagePrepull:
      enabled: true
    temporal:
@@ -201,10 +222,9 @@ Install the latest Moyai chart from the OCI registry. Leave the image settings a
      sessionSecretExistingSecret: moyai-session
    gateway:
      apiBase: https://gateway.example.com
-     defaultModel: my-model
    ```
 
-3. Install the chart. Set up HTTPS using your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787` in the `moyai` namespace. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin.
+3. Install the chart. Set up HTTPS using your ingress or load balancer to route your public hostname to the `moyai` Service on port `8787` in the `moyai` namespace. Stream SSE without buffering and allow WebSocket upgrades if you use computer sessions. Restrict visitor access until you create the first admin, then configure the default model and other application settings under **Settings**.
 
    ```bash
    helm upgrade --install moyai oci://ghcr.io/berriai/charts/moyai \
@@ -220,17 +240,21 @@ Size for peak concurrent sessions, not account count. If 500 developers need up 
 
 **Moyai replicas.** Start with the two to five replicas in the example. The HPA scales on CPU and memory utilization relative to the pod's resource requests. Tune `resources.requests` and `autoscaling.maxReplicas` from your pilot. For a fixed replica count, set `autoscaling.enabled: false` and `replicaCount: 2`. Replicas share the same Temporal task queue and PostgreSQL database. Moyai uses PostgreSQL notifications and shares event reads among viewers of the same session on each replica.
 
-**Checkpoints and upgrades.** Use `storage.backend: postgres` as above, or set `storage.backend: s3`, `storage.s3Bucket`, and `storage.s3Region` with credentials available to the Moyai server. For an S3-compatible service, set `storage.s3Endpoint` and make the endpoint reachable from the runners. Both shared backends support rolling updates. The chart keeps the old pod serving until its replacement is ready. If you tune rollout timing, `rollout.terminationGracePeriodSeconds` must cover `rollout.preStopSeconds`, `rollout.drainSeconds`, and 10 seconds for cleanup. Keep server and runner images on the same release. Do not use `storage.backend: local` with multiple replicas. Before changing backends, copy and verify existing checkpoint archives under the same keys; Moyai does not move them automatically.
+**Checkpoints and upgrades.** Use `storage.backend: postgres` as above, or set `storage.backend: s3`, `storage.s3Bucket`, and `storage.s3Region` with credentials available to the Moyai server. For an S3-compatible service, set `storage.s3Endpoint` and make the endpoint reachable from the runners. With S3, files attached in web chat are kept in the same bucket under `uploads/`: the server's credentials need to put, get and delete objects there. Both shared backends support rolling updates. The chart keeps the old pod serving until its replacement is ready. If you tune rollout timing, `rollout.terminationGracePeriodSeconds` must cover `rollout.preStopSeconds`, `rollout.drainSeconds`, and 10 seconds for cleanup. Keep server and runner images on the same release. Do not use `storage.backend: local` with multiple replicas. Before changing backends, copy and verify existing checkpoint archives under the same keys; Moyai does not move them automatically.
 
 **PostgreSQL and Temporal.** Budget up to `database.poolMax` main connections per Moyai replica (default 10, minimum 2) plus up to five more per replica if you store checkpoints in PostgreSQL. Leave room for Temporal, migrations, and operations. With OpenTelemetry enabled, watch `moyai.postgres.pool.waiting` before raising the pool limit; `moyai.postgres.pool.connections` shows idle and in-use connections per pool. Use PostgreSQL with failover and point-in-time recovery, and test restores of the Moyai and both Temporal databases plus any checkpoint bucket. For Temporal availability, start with `server.frontend.replicaCount`, `server.history.replicaCount`, and `server.matching.replicaCount` set to 2 and spread their pods across nodes.
 
-**Sandboxes.** Each default portable sandbox requests 500m CPU and 4 GiB of memory. Two hundred need **100 CPU cores and 800 GiB** before warm sandboxes and system overhead. Enable node autoscaling, check cluster and namespace quotas, and tune requests and limits for new sandboxes under `opensandbox.blueprintResources.portable-default.cpu` and `opensandbox.blueprintResources.portable-default.memory`.
+**Sandboxes.** Each default portable sandbox requests 500m CPU and 4 GiB of memory. Two hundred need **100 CPU cores and 800 GiB** before warm sandboxes and system overhead. Enable node autoscaling, check cluster and namespace quotas, and tune per-blueprint CPU/memory requests and limits under **Settings → Runtime**.
 
-By default, the portable blueprint keeps a session's sandbox for 900 idle seconds so the next turn can reuse it. To change this per blueprint, set `opensandbox.blueprintIdleTimeouts` to a map of blueprint IDs to non-negative integer seconds (or set `MOYAI_BLUEPRINT_IDLE_TIMEOUTS` to the same map as JSON outside Helm). For example, set `opensandbox.blueprintIdleTimeouts.portable-default=0` to checkpoint and release the sandbox as soon as the session becomes idle after a turn. The session remains available and its next turn restores the checkpoint in a new sandbox. This setting does not change how long unclaimed warm sandboxes stay in the pool.
+By default, the portable blueprint keeps a session's sandbox for 900 idle seconds so the next turn can reuse it. To change this per blueprint, update its idle timeout under **Settings → Runtime** (for example, set `0` to checkpoint and release the sandbox as soon as the session becomes idle after a turn). The session remains available and its next turn restores the checkpoint in a new sandbox. This setting does not change how long unclaimed warm sandboxes stay in the pool.
 
-To checkpoint and release only task sandboxes after each turn, set `opensandbox.releaseTaskSandboxesAfterTurn=true` in Helm. It is off by default. When enabled, bot tasks (including delegated bot children) and automation tasks release their sandbox as soon as the session becomes idle, overriding their blueprint idle timeout. A later turn restores the checkpoint. Regular sessions, bot chats, and the warm pool keep their existing idle behavior. This setting is not available through admin settings or the API.
+To checkpoint and release only task sandboxes after each turn, enable **Release task sandboxes after each turn** under **Settings → Runtime**. It is off by default. When enabled, bot tasks (including delegated bot children) and automation tasks release their sandbox as soon as the session becomes idle, overriding their blueprint idle timeout. A later turn restores the checkpoint. Regular sessions, bot chats, and the warm pool keep their existing idle behavior.
 
-The shared warm pool targets 2–10 idle sandboxes by default. Tune `opensandbox.warmPoolMin` and `opensandbox.warmPoolMax` within the supported 0–10 range, or set both to 0 to disable prewarming. The example enables the runner image pre-pull DaemonSet. If you use a dedicated sandbox node pool, set `sandboxImagePrepull.nodeSelector` and, if needed, `sandboxImagePrepull.tolerations` to match it. Pre-pull helps on nodes it can reach before work arrives; keep warm sandboxes ready for bursts.
+The shared warm pool targets 2–10 idle sandboxes by default. Tune the warm-pool min/max bounds under **Settings → Runtime** (`min <= max`, or set both to `0` to disable prewarming). The example enables the runner image pre-pull DaemonSet. If you use a dedicated sandbox node pool, set `sandboxImagePrepull.nodeSelector` and, if needed, `sandboxImagePrepull.tolerations` to match it. Pre-pull helps on nodes it can reach before work arrives; keep warm sandboxes ready for bursts.
+
+**Several sandbox node pools.** With more than one sandbox node group, set `sandboxImagePrepull.pools` to a list of entries, each with a `name`, its own `nodeSelector` (plus `tolerations` or `affinity` when the group is tainted), and optionally its own `images` list. Each entry renders its own DaemonSet, so every node group caches the images it actually runs. When `pools` is set it replaces the single-pool `nodeSelector`, `affinity`, `tolerations`, and `extraImages` fields, which must stay empty; entries inherit `resources`, `priorityClassName`, and `startupTaintKey` unless overridden (an explicit empty `startupTaintKey` opts that pool out). For registry credentials, a pool uses its own `imagePullSecrets` if set (even an empty list), otherwise the non-empty `sandboxImagePrepull.imagePullSecrets` list or the chart-wide `imagePullSecrets`.
+
+**Blueprint images and placement.** In **Settings → Organization → Sandboxes**, add the existing node pools you want Moyai to use, then configure each blueprint's runner image and pool. The blueprint defines what image runs; its assigned pool defines which nodes run it. Multiple blueprints can share a pool. An explicit image wins over the plugin image or shared `opensandbox.sandboxImage` fallback. Helm pre-pull pools are separate: keep their `images` lists in sync with the blueprints assigned to those node groups. Saving in the Admin UI does not update Helm DaemonSets or move running sandboxes.
 
 **OpenSandbox runner identity.** Upgraded runners reject a mismatched sandbox ID but accept requests without an ID by default so that older server replicas can finish their work. Enable `opensandbox.requireRunnerSandboxId` (or `MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID=true` outside Helm) only after all server replicas and your rollback target send sandbox IDs and the runner image supports validation. This requires the ID on server requests to newly created runners; existing runners keep their original setting. Before rolling back to a server that does not send IDs, checkpoint and release strict-mode session sandboxes with the upgraded server, and drain strict-mode warm sandboxes. Turning the setting off alone does not change existing runners.
 

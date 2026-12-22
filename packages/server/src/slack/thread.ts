@@ -1,7 +1,7 @@
-import { SlackFileRef, type WorkspaceThreadMessage } from "@moyai/shared"
-import { WebAPIPlatformError, type ConversationsHistoryResponse, type ConversationsMembersResponse, type ConversationsRepliesResponse, type WebClient } from "@slack/web-api"
-import { WorkspaceThreads } from "../workspace/threads.js"
-import { WorkspaceError } from "../workspace/messages.js"
+import { SlackFileRef, type SlackShareRef, type SlackThreadMessage } from "@moyai/shared"
+import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, UsersInfoResponse, WebClient } from "@slack/web-api"
+import type { Store } from "../db/store.js"
+import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
 
 export interface SlackThread {
   installation: string
@@ -9,6 +9,10 @@ export interface SlackThread {
   channel: string
   threadTs?: string
   senderId: string
+}
+
+function threadKey(installation: string, channel: string, threadTs: string) {
+  return `slack:thread:${installation}:${channel}:${threadTs}`
 }
 
 // Slack also sends message_changed when it unfurls a link.
@@ -19,7 +23,64 @@ export function textChanged(message: object, previous: unknown) {
   return "edited" in message && Boolean(message.edited)
 }
 
-export class SlackThreadEvents extends WorkspaceThreads {
+// A reverse index only. The encrypted sender and conversation grants still decide
+// access. No message text from other participants is copied into session events.
+export class SlackThreadEvents {
+  constructor(private readonly store: Store, private readonly box: SecretBox, private readonly messages: WorkspaceMessages) {}
+
+  async watch(installation: string, channel: string, threadTs: string, sessionId: string, senderId: string) {
+    const key = threadKey(installation, channel, threadTs)
+    await this.store.updateGatewayGrant(key, async raw => {
+      const senders = this.box.open<Record<string, string>>(key, raw) ?? {}
+      return senders[sessionId] === senderId ? raw : this.box.seal(key, { ...senders, [sessionId]: senderId })
+    })
+  }
+
+  private async subscribers(installation: string, channel: string, threadTs: string) {
+    const key = threadKey(installation, channel, threadTs)
+    const senders = this.box.open<Record<string, string>>(key, await this.store.getGatewayGrant(key))
+    const ids = new Set<string>()
+    for (const [id, sender] of Object.entries(senders ?? {})) {
+      const session = await this.store.getSession(id)
+      if (session && session.status !== "archived" &&
+          await this.messages.ownsConversation(installation, sender, `${channel}:${threadTs}`, session)) ids.add(id)
+    }
+    return ids
+  }
+
+  async active(installation: string, channel: string, threadTs: string) {
+    return (await this.subscribers(installation, channel, threadTs)).size > 0
+  }
+
+  async owner(installation: string, channel: string, threadTs: string) {
+    const key = threadKey(installation, channel, threadTs)
+    const senders = this.box.open<Record<string, string>>(key, await this.store.getGatewayGrant(key)) ?? {}
+    for (const [id, senderId] of Object.entries(senders)) {
+      const session = await this.store.getSession(id)
+      if (session && session.status !== "archived" &&
+          await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)) {
+        return { senderId, userId: session.userId, teamId: session.teamId }
+      }
+    }
+    // Threads created before the timeline have only a sender-scoped binding.
+    // Prefer a current binding. If the only owner unlinked, keep the thread
+    // reserved for them instead of handing their work to the next speaker.
+    const prefix = `slack:conversation:${installation}:`
+    const suffix = `:${channel}:${threadTs}`
+    let first
+    for (const row of await this.store.listGatewayGrants(prefix, suffix)) {
+      const binding = this.box.open<{ id: string }>(row.key, row.encrypted)
+      const session = binding && await this.store.getSession(binding.id)
+      const senderId = row.key.slice(prefix.length).split(":")[0]
+      if (!session || session.status === "archived" || row.key !== prefix + senderId + ":" + session.userId + suffix) continue
+      const active = await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)
+      if (!first || (active && !first.active) || (active === first.active && session.createdAt < first.createdAt)) {
+        first = { senderId, userId: session.userId, teamId: session.teamId, createdAt: session.createdAt, active }
+      }
+    }
+    return first
+  }
+
   async record(installation: string, event: Record<string, unknown>, eventId: string) {
     if (event.type !== "message" || typeof event.channel !== "string") return
     const deleted = event.subtype === "message_deleted"
@@ -39,14 +100,32 @@ export class SlackThreadEvents extends WorkspaceThreads {
       if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
       return
     }
-    await this.changed(installation, event.channel, threadTs, ts, eventId, deleted, invalidate)
+    const key = threadKey(installation, event.channel, threadTs)
+    const ids = await this.subscribers(installation, event.channel, threadTs)
+    if (!ids.size) return
+    // Commit the receipt and all session cursors together before acknowledging
+    // Slack. A retry on another replica cannot duplicate or lose an update.
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (!await tx.recordWebhookDelivery(`slack:thread:${installation}:${eventId}`, "slack")) return raw
+      for (const id of ids) {
+        const session = await tx.getSession(id, "update")
+        if (!session || session.status === "archived") continue
+        await tx.appendEvent(id, null, "conversation_changed", { ts, ...(deleted && { deleted: true }) })
+        if (invalidate) await tx.clearSlackPreview(id, ts)
+      }
+      return raw
+    })
   }
+}
+
+export function isLocalTeammate(user: NonNullable<UsersInfoResponse["user"]>, workspaceId: string) {
+  return user.team_id === workspaceId && user.id !== "USLACKBOT" && !user.deleted && !user.is_stranger
+    && !user.is_restricted && !user.is_ultra_restricted && !user.is_bot && !user.is_app_user
 }
 
 export async function localTeammate(client: WebClient, workspaceId: string, id: string) {
   const { user } = await client.users.info({ user: id })
-  return user?.id === id && user.team_id === workspaceId && !user.deleted && !user.is_stranger
-    && !user.is_restricted && !user.is_ultra_restricted && !user.is_bot && !user.is_app_user
+  return user?.id === id && isLocalTeammate(user, workspaceId)
 }
 
 export async function checkMembership(client: WebClient, channel: string, ...senderIds: [string, ...string[]]) {
@@ -88,18 +167,50 @@ export function slackFiles(value: unknown): SlackFileRef[] {
   return [...files.values()]
 }
 
-export function threadMessage(message: SlackMessage, botUserId: string): WorkspaceThreadMessage | undefined {
+// A shared or forwarded message arrives as an attachment, not text. Pass only the
+// permalink and quoted text; the agent reads the linked thread itself when it matters.
+const shareLimit = 5
+const shareTextLimit = 500
+const shareUrlLimit = 600
+const shareAuthorLimit = 120
+export function slackShares(value: unknown): SlackShareRef[] {
+  if (!Array.isArray(value)) return []
+  const shares: SlackShareRef[] = []
+  for (const item of value) {
+    if (shares.length >= shareLimit) break
+    if (!item || typeof item !== "object") continue
+    const record = item as Record<string, unknown>
+    // A URL cannot be truncated without breaking it; an oversized one is dropped.
+    const url = [record.from_url, record.original_url, record.title_link]
+      .find((link): link is string => typeof link === "string" && /^https:\/\//.test(link) && link.length <= shareUrlLimit)
+    const raw = typeof record.text === "string" && record.text.trim() ? record.text
+      : typeof record.fallback === "string" ? record.fallback : ""
+    const text = raw.trim()
+    const author = (typeof record.author_name === "string" && record.author_name
+      ? record.author_name : typeof record.author_subname === "string" ? record.author_subname : "").slice(0, shareAuthorLimit)
+    if (!url && !text) continue
+    shares.push({
+      ...(url && { url }),
+      ...(author && { author }),
+      ...(text && { text: text.length > shareTextLimit ? `${text.slice(0, shareTextLimit)}…` : text }),
+    })
+  }
+  return shares
+}
+
+export function threadMessage(message: SlackMessage, botUserId: string): SlackThreadMessage | undefined {
   if (!message.ts || !/^\d{1,11}(?:\.\d+)?$/.test(message.ts) || ("hidden" in message && message.hidden)) return
   if ("subtype" in message && (message.subtype === "message_deleted" || message.subtype === "tombstone")) return
   const files = slackFiles(message.files)
+  const shares = slackShares(message.attachments)
   // Slack can return a visible filename without a downloadable file ID.
   const text = message.text?.trim() || message.files?.flatMap(file =>
     !file?.id && file?.name ? [file.name] : []).join(", ") || ""
-  if ((!text && !files.length) || /^(?:!aside|\(aside\))/i.test(text)) return
+  if ((!text && !files.length && !shares.length) || /^(?:!aside|\(aside\))/i.test(text)) return
   const senderId = message.user ?? message.bot_id ?? ""
-  const username = "username" in message && typeof message.username === "string" ? message.username : undefined
-  const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
-  return { ts: message.ts, senderId, author, text, ...(files.length && { files }),
+  const username = "username" in message && typeof message.username === "string" ? message.username.trim() || undefined : undefined
+  const author = username ?? message.bot_profile?.name ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
+  return { ts: message.ts, senderId, author, text, ...(files.length && { files }), ...(shares.length && { shares }),
     ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
 }
 
@@ -111,7 +222,7 @@ export async function replyPage(
     channel, ts: threadTs, oldest, latest, inclusive: Boolean(oldest), limit: 200, cursor,
   })
   if (!result.ok) throw new WorkspaceError("Couldn’t load the Slack thread.", 502)
-  const messages: WorkspaceThreadMessage[] = []
+  const messages: SlackThreadMessage[] = []
   for (const message of result.messages ?? []) {
     if (message.thread_ts && message.thread_ts !== threadTs) continue
     const item = threadMessage(message, botUserId)
@@ -133,20 +244,30 @@ const historyMaxMessageChars = 2_000
 export async function slackThreadContext(
   client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string, waited?: string,
 ) {
-  const messages = new Map<string, WorkspaceThreadMessage>()
+  const messages = new Map<string, SlackThreadMessage>()
   const seen = new Set<string>()
   let chars = 0
   let cursor: string | undefined
   let partial = false
   const deadline = Date.now() + historyReadMs
-  const add = (message: WorkspaceThreadMessage) => {
+  const add = (message: SlackThreadMessage) => {
     const { ts, text } = message
     if (messages.has(ts) || ts === messageTs) return
     const truncated = text.length > historyMaxMessageChars
-    const entry = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
+    let trimmed = truncated
+    let entry: SlackThreadMessage = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
+    // Shares count against the same per-message budget so one message's
+    // attachments cannot evict the rest of the thread context.
+    while (entry.shares?.length && JSON.stringify(entry).length > historyMaxMessageChars) {
+      const shares = entry.shares.slice(0, -1)
+      entry = { ...entry }
+      if (shares.length) entry.shares = shares
+      else delete entry.shares
+      trimmed = true
+    }
     messages.set(ts, entry)
     chars += JSON.stringify(entry).length + 1
-    partial ||= truncated
+    partial ||= trimmed
     while (chars > historyMaxChars && messages.size > 1) {
       const [oldest, removed] = messages.entries().next().value!
       messages.delete(oldest)
@@ -185,32 +306,18 @@ export async function slackThreadContext(
     ).catch(() => senderId))
   }
   // An app can post under the sender's ID. Only what they typed after the request adds to it.
-  const adds = ({ senderId, bot, ts }: WorkspaceThreadMessage) => senderId === waited && !bot && Number(ts) > Number(messageTs)
+  const adds = ({ senderId, bot, ts }: SlackThreadMessage) => senderId === waited && !bot && Number(ts) > Number(messageTs)
   const lines = [`${waited ? "In" : "Earlier in"} this Slack thread (quoted context only)`]
   if ([...messages.values()].some(adds)) lines.push(`Exception: ${waited} sent the lines marked >+ after the request below. They add to it.`)
   if (partial) lines.push(`Partial history · earliest visible timestamp ${messages.keys().next().value}`)
   for (const message of messages.values()) {
-    const { ts, author, senderId, text, files } = message
+    const { ts, author, senderId, text, files, shares } = message
     const name = await names.get(senderId) ?? author
     const speaker = name === senderId ? senderId : `${JSON.stringify(name)} (${senderId})`
     // Quote every untrusted value so a multiline message cannot introduce another speaker.
-    const content = [text && JSON.stringify(text), files && JSON.stringify(files)].filter(Boolean).join(" ")
+    const content = [text && JSON.stringify(text), files && JSON.stringify(files), shares && JSON.stringify(shares)]
+      .filter(Boolean).join(" ")
     lines.push(`>${adds(message) ? "+" : ""} [${ts}] ${speaker}  ${content}`)
   }
   return lines.join("\n")
-}
-
-export async function slackMembers(bot: WebClient, workspaceId: string, channel: string, owner: string, participant: string) {
-  // An event's team_id names the receiving installation. Slack Connect
-  // can deliver messages here from someone in another organization.
-  try {
-    if (!await localTeammate(bot, workspaceId, participant)) return false
-    await checkMembership(bot, channel, owner, participant)
-    return true
-  } catch (error) {
-    // A temporary lookup failure must leave the inbox or reply available for retry.
-    if (error instanceof WorkspaceError && error.statusCode === 403) return false
-    if (error instanceof WebAPIPlatformError && ["user_not_found", "channel_not_found", "not_in_channel"].includes(error.data.error)) return false
-    throw error
-  }
 }

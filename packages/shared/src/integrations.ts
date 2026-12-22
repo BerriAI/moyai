@@ -1,4 +1,5 @@
 import { z } from "zod"
+import type { Approval, RunStatus, Session } from "./sessions.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
@@ -9,8 +10,23 @@ export const GatewayMcpServerSchema = z.object({
   url: z.string().optional(),
   transport: z.string().optional(),
   description: z.string().optional(),
+  /** The gateway's auth scheme for this server, e.g. "oauth2", when it reports one. */
+  authType: z.string().optional(),
+  byok: z.boolean().optional(),
+  /** This account's authorization state, for servers whose authType needs a per-user sign-in. */
+  authStatus: z.enum(["connected", "needs_auth", "expired"]).optional(),
+  logoUrl: z.string().optional(),
+  // Per-user gateway connection state. "needed" means the user has not
+  // connected this server on the gateway, so its tools are left out of
+  // sessions. Absent for servers without per-user auth or when unknown.
+  userConnection: z.enum(["connected", "needed"]).optional(),
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
+
+/** Gateway auth schemes that need a per-user OAuth sign-in before the server's tools work. */
+export function mcpAuthTypeNeedsUserOAuth(authType?: string): boolean {
+  return authType === "oauth2" || authType === "oauth"
+}
 
 export const GitHubRepositorySchema = z.object({
   id: z.string(),
@@ -67,6 +83,30 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
+export const BotVisibility = z.enum(["private", "team", "organization"])
+
+// Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
+export function isMcpHeaderId(id: string) {
+  return id.length > 0 && id.trim() === id && !id.includes(",") && !/[^ -~]/.test(id)
+}
+export const McpServerId = z.string().max(256).refine(isMcpHeaderId)
+export const MAX_MCP_TOOLS_PER_SERVER = 5000
+// Gateway dispatchers accept another tool name as input, so selecting one
+// would bypass an individual tool selection.
+const dispatchers = new Set(["mcp_tool_call", "call_tool"])
+export const BotMcpToolName = z.string().min(1).max(512).refine(name => name === name.trim() && !dispatchers.has(name))
+// Manual access is a snapshot of exact gateway tool names. An empty selection grants nothing.
+export const BotMcpAccessSchema = z.union([
+  z.literal("all"),
+  z.array(z.object({
+    serverId: McpServerId,
+    tools: z.array(BotMcpToolName).min(1).max(MAX_MCP_TOOLS_PER_SERVER),
+  }).strict()).max(500).refine(entries => {
+    const names = entries.flatMap(entry => entry.tools)
+    return new Set(entries.map(entry => entry.serverId)).size === entries.length && new Set(names).size === names.length
+  }, "Select each MCP server and tool only once."),
+])
+export type BotMcpAccess = z.infer<typeof BotMcpAccessSchema>
 
 export const BotSchema = z.object({
   id: z.string(),
@@ -75,6 +115,8 @@ export const BotSchema = z.object({
   avatarIcon: z.enum([...botAvatarPresets, "code", "terminal", "shield", "sparkles", "workflow"]).default("moyai"),
   avatarColor: z.enum(botAvatarColors).default("original"),
   ownerId: z.string(),
+  visibility: BotVisibility.optional(),
+  mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),
@@ -86,6 +128,41 @@ export const BotSchema = z.object({
 })
 export type Bot = z.infer<typeof BotSchema>
 
+export function botAvatarPreset(icon: Bot["avatarIcon"]): BotAvatarPreset {
+  switch (icon) {
+    case "code": return "fox"
+    case "shield": return "owl"
+    case "terminal": return "frog"
+    case "sparkles": return "rabbit"
+    case "workflow": return "penguin"
+    default: return icon
+  }
+}
+
+export const AutomationRunStatusSchema = z.enum([
+  "running",
+  "succeeded",
+  "failed",
+  "auth_required",
+  "skipped_concurrency",
+])
+export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
+
+export const AutomationTriggerFilterSchema = z.object({
+  channelId: z.string().trim().min(1).optional(),
+  eventType: z.string().trim().min(1).optional(),
+  textContains: z.string().trim().min(1).optional(),
+})
+export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
+
+export interface BotActivity {
+  work: Array<Pick<Session, "id" | "title" | "automationId" | "updatedAt"> & {
+    status: RunStatus | "not_started"
+  }>
+  workCount: number
+  pendingApprovals: Array<Pick<Approval, "id" | "sessionId" | "summary" | "createdAt"> & { sessionTitle: string }>
+}
+
 export const AutomationSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -93,14 +170,52 @@ export const AutomationSchema = z.object({
   botId: z.string().nullable().default(null),
   triggerType: z.enum(["cron", "webhook"]),
   cronExpression: z.string().nullable().default(null),
+  timezone: z.string().trim().min(1).default("UTC"),
   webhookProvider: IntegrationProviderSchema.nullable().default(null),
+  triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
+  webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),
   enabled: z.boolean().default(true),
   lastRunAt: z.string().nullable().default(null),
+  lastRunSessionId: z.string().nullable().default(null),
+  lastRunStatus: AutomationRunStatusSchema.nullable().default(null),
+  lastRunError: z.string().nullable().default(null),
+  lastStartError: z.string().nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
 })
 export type Automation = z.infer<typeof AutomationSchema>
+
+export const LiveSessionWakeSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  sessionTitle: z.string(),
+  prompt: z.string(),
+  dueAt: z.string().nullable(),
+  cron: z.string().optional(),
+  timezone: z.string().optional(),
+  watch: z.object({
+    repository: z.string(),
+    prNumber: z.number().int().positive(),
+    event: z.enum(["pr_comment", "ci_completed"]),
+    checkName: z.string().optional(),
+    once: z.boolean().optional(),
+  }).optional(),
+  destination: z.enum(["slack", "session"]),
+})
+export type LiveSessionWake = z.infer<typeof LiveSessionWakeSchema>
+
+/** The Microsoft Teams bot an admin connected in Settings. Never includes the client secret. */
+export interface TeamsStatus {
+  /** The saved credentials' revision; null while nothing is saved in Moyai. */
+  revision: string | null
+  clientId?: string
+  tenantId?: string
+  /** Nothing is saved, and the server's TEAMS_* values run the bot. */
+  deployment: boolean
+  /** The Azure Bot's messaging endpoint. */
+  endpoint: string
+}

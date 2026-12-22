@@ -1,17 +1,23 @@
 import assert from "node:assert/strict"
 import { randomBytes, randomUUID } from "node:crypto"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { trace } from "@opentelemetry/api"
+import { createRunnerApp } from "@moyai/runner"
+import { metrics, trace } from "@opentelemetry/api"
+import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { DEFAULT_BLUEPRINTS } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, type RunnerTurnRequest } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GitHubAccess, GitHubAccessError } from "../github.js"
 import { SecretBox } from "../workspace/messages.js"
-import { RunnerDisconnected, SessionOrchestrator, type WorkspaceTools } from "./lifecycle.js"
+import type { WorkspaceTools } from "../credentials/slack.js"
+import { RunnerDisconnected, SessionOrchestrator } from "./lifecycle.js"
 import { OpenSandboxProvider, type SandboxProvider } from "./opensandbox.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
@@ -25,12 +31,14 @@ for (const [scenario, expected] of [
 ] as const) it(`reports a submitted turn's runner loss: ${scenario}`, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   await store.init()
-  const config = loadConfig({
-    DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
-    OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { memory: "4Gi" } }),
-  })
+  const config = {
+    ...loadConfig({
+      DATABASE_URL: databaseUrl,
+      MOYAI_TEMPORAL_ENABLED: "true",
+      OPENSANDBOX_DOMAIN: "opensandbox.test",
+    }),
+    blueprintResources: { "portable-default": { memory: "4Gi" } },
+  }
   const provider = new OpenSandboxProvider(config)
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
   const session = await sessions.createSession({ userId: "sandbox-oom-test" })
@@ -176,7 +184,7 @@ for (const rejectCatalog of [false, true]) {
       runnerEnv = env
       return new Response(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
     })
-    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "Test" })
+    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "Test", initiator: { source: "web", userId } })
     const executing = sessions.recoverTurn({ id: run.id, runId: run.id, sessionId: session.id, kind: "turn" }, new AbortController().signal)
     await allocationStarted.promise
     const overlapped = await Promise.race([catalogStarted.promise.then(() => true), delay(100, false)])
@@ -192,7 +200,9 @@ for (const rejectCatalog of [false, true]) {
     assert.equal(submit.mock.callCount(), rejectCatalog ? 0 : 1)
     if (rejectCatalog) assert.match(completed?.error ?? "", /GitHub could not be reached/)
     else {
-      assert.ok(runnerEnv?.GH_TOKEN === newToken && runnerEnv.GITHUB_TOKEN === newToken, "runner received stale credentials")
+      assert.ok(runnerEnv)
+      assert.equal(runnerEnv.GH_TOKEN, undefined)
+      assert.equal(runnerEnv.GITHUB_TOKEN, undefined)
       assert.deepEqual(JSON.parse(runnerEnv.MOYAI_GIT_COMMITTER!),
         { name: "test-account", email: "42+test-account@users.noreply.github.com" })
     }
@@ -205,6 +215,13 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   const tracing = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
   tracing.register()
   t.after(async () => { await tracing.shutdown(); trace.disable() })
+  const reader = new class extends MetricReader {
+    protected async onForceFlush() {}
+    protected async onShutdown() {}
+  }()
+  const meterProvider = new MeterProvider({ readers: [reader] })
+  assert.equal(metrics.setGlobalMeterProvider(meterProvider), true)
+  t.after(async () => { metrics.disable(); await meterProvider.shutdown() })
   const store = new PostgresStore(databaseUrl!)
   await store.init()
   const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
@@ -241,11 +258,16 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   t.after(async () => { await store.deleteSession(session.id); await store.close() })
   let atSubmit: string[] = []
   let reattachRun: string | undefined
+  let fallbackRun: string | undefined
   let warmFollowUp: string | undefined
   const submit = t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
     if (reattachRun) {
       assert.match(url, new RegExp(`^http://runner[.]test/turns/${reattachRun}/events[?]`))
       assert.equal(options?.method ?? "GET", "GET")
+    } else if (fallbackRun && (options?.method ?? "GET") === "GET") {
+      assert.equal(new URL(url).searchParams.get("after"), "0")
+      assert.equal(new URL(url).pathname, `/turns/${fallbackRun}/events`)
+      return new Response(null, { status: 404 })
     } else {
       assert.equal(url, endpoint + "/turns")
       assert.equal(options?.method, "POST")
@@ -261,11 +283,13 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
       { type: "tool_call", callId: "compact", name: "Compact conversation", input: {} },
       { type: "tool_result", callId: "compact", output: "", isError: false },
     ] : []
-    return new Response([...compaction, { type: "complete", text: "Warm turn worked" }]
+    const output = warmFollowUp ? [] : [{ type: "delta", text: "Warm turn worked" }]
+    return new Response([...compaction, ...output, { type: "complete", text: "Warm turn worked" }]
       .map(event => JSON.stringify(event) + "\n").join(""))
   })
-  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
   const execute = (runId: string) => sessions.recoverTurn({ id: runId, runId, sessionId: session.id, kind: "turn" }, new AbortController().signal)
+  const principal = { source: "web" as const, userId: session.userId }
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test", initiator: principal })
   const executing = execute(run.id)
   await allocating
   const overlapped = await Promise.race([githubStarted.then(() => true), delay(100, false, { ref: false })])
@@ -277,6 +301,13 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   assert.equal(submit.mock.callCount(), 1)
   const spans = exporter.getFinishedSpans()
   const runSpan = spans.find(span => span.name === "moyai.session.run")!
+  const runStart = spans.find(span => span.name === "moyai.session.run.start")
+  const admissionSpan = spans.find(span => span.name === "moyai.session.admission")
+  assert.ok(runStart)
+  assert.ok(admissionSpan)
+  assert.ok(atSubmit.includes(runStart.name))
+  assert.ok(atSubmit.includes(admissionSpan.name))
+  assert.equal(admissionSpan.parentSpanId, runStart.spanContext().spanId)
   const requestSpan = spans.find(span => span.name === "moyai.session.build_request")
   const stages = ["bind_persist", "lease_renew.initial", "activity_probe", "build_request", "submit_write",
     "build_request.slack_auth", "build_request.gateway_access", "build_request.github_context"].map(name => "moyai.session." + name)
@@ -287,10 +318,10 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     const span = spans.find(span => span.name === name)
     assert.ok(span, name)
     assert.ok(atSubmit.includes(name), name + " must finish before POST /turns")
-    const parent = name.startsWith("moyai.session.build_request.") ? requestSpan! : runSpan
-    assert.equal(span.parentSpanId, parent.spanContext().spanId, name)
+    const parentSpanId: string = (name.startsWith("moyai.session.build_request.") ? requestSpan! : admissionSpan).spanContext().spanId
+    assert.equal(span.parentSpanId, parentSpanId, name)
   }
-  const { run: followUp } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Follow up" })
+  const { run: followUp } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Follow up", initiator: principal })
   warmFollowUp = followUp.id
   await execute(followUp.id)
   assert.equal((await store.getRun(followUp.id))?.status, "completed")
@@ -301,13 +332,46 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
     ["tool_result", "compact", undefined, false],
   ])
   warmFollowUp = undefined
-  const { run: reattach } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Resume" })
+  const { run: reattach } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Resume", initiator: principal })
   await store.markSubmitted(reattach.id, "test-scope", false)
   reattachRun = reattach.id
   await execute(reattach.id)
   assert.equal((await store.getRun(reattach.id))?.status, "completed")
   assert.equal(submit.mock.callCount(), 3)
   assert.equal(workspaceContext.mock.callCount(), 2, "reattach must not build GitHub context")
+  reattachRun = undefined
+
+  const { run: fallback } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Fallback", initiator: principal })
+  await store.markSubmitted(fallback.id, "test-scope", false)
+  fallbackRun = fallback.id
+  await execute(fallback.id)
+  assert.equal((await store.getRun(fallback.id))?.status, "completed")
+  assert.equal(submit.mock.callCount(), 5)
+
+  for (const [id, mode] of [[run.id, "fresh"], [followUp.id, "fresh"], [reattach.id, "resumed"], [fallback.id, "fresh"]]) {
+    const traced = exporter.getFinishedSpans().find(span => span.name === "moyai.session.run" && span.attributes["moyai.run_id"] === id)
+    assert.equal(traced?.attributes["moyai.run.stream_mode"], mode)
+  }
+  for (const [id, count] of [[run.id, 1], [reattach.id, 0], [fallback.id, 1]] as const) {
+    for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+      const span = exporter.getFinishedSpans().find(span => span.name === name && span.attributes["moyai.run_id"] === id)
+      assert.ok(span, name)
+      assert.equal(span.events.filter(event => event.name === "first_token").length, count, `${name} first_token count for ${id}`)
+    }
+  }
+  const { resourceMetrics } = await reader.collect()
+  const instruments = resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
+  for (const [name, mode, count] of [
+    ["moyai.run.time_to_first_output_ms", "fresh", 2],
+    ["moyai.run.resumed_time_to_first_output_ms", "resumed", 1],
+  ] as const) {
+    const instrument = instruments.find(metric => metric.descriptor.name === name)
+    assert.equal(instrument?.descriptor.unit, "ms")
+    assert.deepEqual(instrument?.dataPoints.map(point => ({
+      mode: point.attributes.stream_mode,
+      count: typeof point.value === "object" && "count" in point.value ? point.value.count : undefined,
+    })), [{ mode, count }])
+  }
 })
 
 // Regression: a warm sandbox with an orphaned active run must be rejected at attach
@@ -317,12 +381,15 @@ it("rejects an admission-unready warm sandbox and falls back to a fresh one", { 
   t.after(() => store.close())
   await store.init()
   const slots = new LocalWarmSlots()
-  const config = loadConfig({
-    DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
-    OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1",
-  })
+  const config = {
+    ...loadConfig({
+      DATABASE_URL: databaseUrl,
+      MOYAI_TEMPORAL_ENABLED: "true",
+      OPENSANDBOX_DOMAIN: "opensandbox.test",
+    }),
+    openSandboxWarmPoolMin: 1,
+    openSandboxWarmPoolMax: 1,
+  }
   const provider = new OpenSandboxProvider(config, async () => 0, slots)
   t.after(() => provider.close())
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
@@ -402,12 +469,15 @@ for (const [description, sameSession] of [
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
-  const config = loadConfig({
-    DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
-    OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-  })
+  const config = {
+    ...loadConfig({
+      DATABASE_URL: databaseUrl,
+      MOYAI_TEMPORAL_ENABLED: "true",
+      OPENSANDBOX_DOMAIN: "opensandbox.test",
+    }),
+    openSandboxWarmPoolMin: 0,
+    openSandboxWarmPoolMax: 0,
+  }
   const provider = new OpenSandboxProvider(config)
   t.after(() => provider.close())
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
@@ -462,12 +532,15 @@ for (const [description, checkpointNativeSessionId] of [
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
-  const config = loadConfig({
-    DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
-    OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-  })
+  const config = {
+    ...loadConfig({
+      DATABASE_URL: databaseUrl,
+      MOYAI_TEMPORAL_ENABLED: "true",
+      OPENSANDBOX_DOMAIN: "opensandbox.test",
+    }),
+    openSandboxWarmPoolMin: 0,
+    openSandboxWarmPoolMax: 0,
+  }
   const provider = new OpenSandboxProvider(config)
   t.after(() => provider.close())
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
@@ -506,12 +579,15 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
     const store = new PostgresStore(databaseUrl!)
     t.after(() => store.close())
     await store.init()
-    const config = loadConfig({
-      DATABASE_URL: databaseUrl,
-      MOYAI_TEMPORAL_ENABLED: "true",
-      OPENSANDBOX_DOMAIN: "opensandbox.test",
-      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-    })
+    const config = {
+      ...loadConfig({
+        DATABASE_URL: databaseUrl,
+        MOYAI_TEMPORAL_ENABLED: "true",
+        OPENSANDBOX_DOMAIN: "opensandbox.test",
+      }),
+      openSandboxWarmPoolMin: 0,
+      openSandboxWarmPoolMax: 0,
+    }
     const provider = new OpenSandboxProvider(config)
     t.after(() => provider.close())
     const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
@@ -586,18 +662,36 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
   })
 }
 
-for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "delete-rejection", "fresh-prompt-disconnect", "setup-oom", "late-setup-oom"] as const) {
+for (const failure of ["github", "github-rejection", "turn-rejection", "turn-disconnect", "pre-prompt-error", "cancel", "shutdown-delete-rejection", "delete-rejection", "fresh-prompt-disconnect", "setup-oom", "late-setup-oom"] as const) {
 const setupOom = failure === "setup-oom" || failure === "late-setup-oom"
 it(failure === "fresh-prompt-disconnect"
   ? "reattaches a fresh ACP fallback after prompt dispatch without deleting the turn"
   : failure === "setup-oom" ? "reports OOM when the submitted turn disconnects during prepared MCP setup"
   : failure === "late-setup-oom" ? "reports late OOM after prepared MCP cleanup fails"
+  : failure === "shutdown-delete-rejection" ? "hands off a prepared MCP turn without interrupting runner admission"
   : `tears down prepared MCP on ${failure} after attaching before GitHub resolves`, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
   const config = loadConfig({ DATABASE_URL: databaseUrl, MOYAI_TEMPORAL_ENABLED: "true" })
   const endpoint = "http://runner.early-attach-test"
+  let admissionScope = "test-attach-scope"
+  let runner: ReturnType<typeof createRunnerApp> | undefined
+  if (failure === "shutdown-delete-rejection") {
+    const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-attach-handoff-"))
+    runner = createRunnerApp({ workspaceDir, computer: false })
+    t.after(async () => {
+      await runner?.close()
+      await rm(workspaceDir, { recursive: true, force: true })
+    })
+    runner.addHook("preHandler", async request => {
+      if (request.routeOptions.url !== "/turns") return
+      const turn = request.body as RunnerTurnRequest
+      turn.harness.command = "fixture-gateway-direct"
+      turn.gatewayBaseUrl = `${endpoint}/v1`
+    })
+    admissionScope = (await runner.inject("/activity")).json().turnAdmissionScope
+  }
   let released = false
   const diagnosedSandboxes: string[] = []
   let sandboxStatus = failure === "setup-oom" ? "OOMKilled" : "Running"
@@ -612,7 +706,7 @@ it(failure === "fresh-prompt-disconnect"
     },
     checkActivity: async () => ({
       activeTurns: 0, backgroundProcesses: 0, canRelease: true,
-      writerEpoch: 0, sessionId: null, turnAdmissionScope: "test-attach-scope",
+      writerEpoch: 0, sessionId: null, turnAdmissionScope: admissionScope,
       supportsPreparedMcpAttach: true,
     }),
     status: () => ({ provider: "opensandbox", profile: "portable", warmAvailable: 0, boundActive: 0, totalCapacity: 1 }),
@@ -653,7 +747,7 @@ it(failure === "fresh-prompt-disconnect"
         if (method === "POST") {
           const body = JSON.parse(String(options?.body))
           assert.equal(body.slackToken, slackToken)
-          assert.equal(body.admissionScope, "test-attach-scope", "POST must carry the admissionScope from checkActivity")
+          assert.equal(body.admissionScope, admissionScope, "POST must carry the admissionScope from checkActivity")
           earlyAttachCalled = true
           earlyAttachGate.resolve()
           if (failure === "fresh-prompt-disconnect") return Response.json({ attached: false, servers: [] })
@@ -663,6 +757,11 @@ it(failure === "fresh-prompt-disconnect"
           earlyAttachCancelCalled = true
           deleteStarted.resolve()
           await allowDelete.promise
+          if (runner) {
+            await runner.inject({ method: "DELETE", url: u.pathname, headers: Object.fromEntries(new Headers(options?.headers)),
+              payload: String(options?.body) })
+            return new Response(null, { status: 503 })
+          }
           if (failure === "delete-rejection") return new Response(null, { status: 503 })
           if (setupOom) throw new TypeError("Disconnected")
           return Response.json({ disposed: true })
@@ -670,6 +769,11 @@ it(failure === "fresh-prompt-disconnect"
       }
       if (u.pathname === "/turns") {
         turnSubmitted = true
+        if (runner) {
+          const response = await runner.inject({ method: "POST", url: u.pathname,
+            headers: Object.fromEntries(new Headers(options?.headers)), payload: String(options?.body) })
+          return new Response(response.body, { status: response.statusCode, headers: response.headers as Record<string, string> })
+        }
         if (failure === "turn-disconnect" || setupOom) throw new TypeError("Disconnected")
         if (failure === "pre-prompt-error") return new Response(JSON.stringify({ type: "error", message: "ACP setup failed" }) + "\n")
         if (failure === "fresh-prompt-disconnect") return new Response(JSON.stringify({ type: "prepared_mcp_prompt" }) + "\n")
@@ -679,10 +783,15 @@ it(failure === "fresh-prompt-disconnect"
         reattachedAfter = u.searchParams.get("after")
         return new Response(JSON.stringify({ type: "complete", text: "Recovered" }) + "\n")
       }
+      if (runner && u.pathname === "/v1/chat/completions") {
+        return new Response('data: {"choices":[{"delta":{"content":"Recovered"}}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } })
+      }
     }
     return Response.json({})
   })
-  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test" })
+  const { run } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Test",
+    initiator: { source: "web", userId: session.userId } })
   const cancelled = new AbortController()
   const command = { id: run.id, runId: run.id, sessionId: session.id, kind: "turn" } as const
   const executing = sessions.recoverTurn(command, cancelled.signal)
@@ -695,6 +804,24 @@ it(failure === "fresh-prompt-disconnect"
   await githubStarted.promise
   await bounded(earlyAttachGate.promise, "early attach POST")
   assert.ok(earlyAttachCalled, "POST /acp/prepared-mcp-attach must fire before GitHub unblocks")
+  if (failure === "shutdown-delete-rejection") {
+    const shutdown = new Error("WORKER_SHUTDOWN")
+    cancelled.abort(shutdown)
+    githubGate.resolve()
+    allowDelete.resolve()
+    await assert.rejects(executing, error => error === shutdown)
+    assert.equal(turnSubmitted, false)
+    const pending = await store.getRun(run.id)
+    assert.equal(pending?.status, "running")
+    assert.equal(pending?.finishedAt, null)
+    assert.equal(pending?.error, null)
+    assert.equal(await store.hasCommand(command), true)
+    await sessions.recoverTurn(command, new AbortController().signal)
+    assert.equal((await store.getRun(run.id))?.status, "completed")
+    assert.equal(await store.hasCommand(command), false)
+    assert.equal(earlyAttachCancelCalled, false)
+    return
+  }
   if (failure === "cancel") cancelled.abort(new Error("cancelled"))
   else githubGate.resolve()
   if (setupOom) {

@@ -9,11 +9,33 @@ import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
+import { RepositoryPageCache } from "./repository-page-cache.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
+export class GitHubApiError extends GitHubAccessError {
+  constructor(message: string, statusCode: number, readonly failureStatus = statusCode) {
+    super(message, statusCode)
+  }
+}
+
+export function githubHttpFailureStatus(response: Response, detail: string) {
+  return response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" ||
+    response.headers.has("retry-after") || /rate limit|abuse detection/i.test(detail)) ? 429 : response.status
+}
+
 class GitHubPageHttpError extends GitHubAccessError {
-  constructor(message: string, readonly httpStatus: number) { super(message) }
+  constructor(message: string, readonly httpStatus: number, readonly rateLimited = false) { super(message) }
+}
+
+function jobLogErrorDetail(error: unknown, downloadUrl?: URL): string {
+  if (!(error instanceof Error)) return "Unknown error"
+  const detail = `${error.name}: ${error.message}`.replace(/https?:\/\/[^\s"'<>]+/gi, "[redacted URL]")
+  if (downloadUrl) {
+    const sensitive = [downloadUrl.pathname.slice(1), downloadUrl.search.slice(1), downloadUrl.hash.slice(1), ...downloadUrl.searchParams.values()]
+    if (sensitive.some(part => part && detail.includes(part))) return "Error details contained a download URL"
+  }
+  return detail
 }
 
 const UserRepoSchema = z.object({
@@ -49,6 +71,8 @@ const RepositoryPageSchema = z.object({
 const maxRepositoryPages = 10_000
 const repositoryPageConcurrency = 8
 const installationTokenCacheLimit = 128
+/** A page this fresh is served without a conditional GET; after that the stored ETag revalidates it. */
+const REPOSITORY_PAGE_FRESH_MS = 60_000
 const runnerGitHubAuthorizationMaxAgeMs = 5_000
 
 function lastRepositoryPage(link: string | null, path: string): number | undefined {
@@ -90,10 +114,55 @@ function refreshGrant(app: AppKey, grants: { installation: Installation; issued:
   return { expiresAt: Math.min(...grants.map(grant => grant.issued.expires)), scopes }
 }
 
+// Workspace Git credentials and per-operation API credentials have separate scopes.
 function installationScope(installation: Installation): InstallationScope {
-  const contents = permission(installation.permissions.contents)
-  const pullRequests = permission(installation.permissions.pull_requests)
-  return { permissions: { contents, ...(pullRequests !== "none" ? { pull_requests: pullRequests } : {}) } }
+  const permissions: Record<string, string> = {}
+  for (const key of ["contents", "pull_requests"]) {
+    const level = permission(installation.permissions[key])
+    if (level !== "none") permissions[key] = level
+  }
+  return { permissions }
+}
+
+type GraphqlWrite = "pull_requests" | "auto-merge"
+type RepositoryAccess = GraphqlWrite | "git-read" | "pr-read" | "api-read" | "open-pr" | "comment" |
+  "contents" | "issues" | "actions"
+
+function repositoryPermissions(installation: Installation, access: RepositoryAccess): Record<string, string> {
+  const granted = installation.permissions
+  const requested: Record<string, string> = {}
+  if (access === "api-read") {
+    for (const key of ["contents", "pull_requests", "issues", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
+      if (permission(granted[key]) !== "none") requested[key] = "read"
+    }
+    if (!Object.keys(requested).length) throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
+  } else if (access === "git-read" || access === "pr-read") {
+    const key = access === "git-read" ? "contents" : "pull_requests"
+    if (permission(granted[key]) === "none") throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
+    requested[key] = "read"
+  } else {
+    const scope = access === "comment" ? (granted.issues === "write" ? "issues" : "pull_requests") : access
+    const keys = scope === "open-pr" || scope === "auto-merge" ? ["contents", "pull_requests"] : [scope]
+    for (const key of keys) {
+      if (granted[key] !== "write") throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
+      requested[key] = "write"
+    }
+  }
+  return requested
+}
+
+// Only the write operations supported by the GitHub tools are exposed to the CLI.
+function apiOperation(method: string, resource: string): RepositoryAccess {
+  if (method === "GET") return "api-read"
+  const route = `${method} ${resource}`
+  if (/^POST actions\/(runs\/\d+\/rerun(-failed-jobs)?|workflows\/[^/]+\/dispatches)$/.test(route)) return "actions"
+  // GitHub documents only Contents write for the REST merge endpoint.
+  // https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request
+  if (/^(POST releases|PUT pulls\/\d+\/merge)$/.test(route)) return "contents"
+  if (/^(PATCH pulls\/\d+|POST pulls\/\d+\/(reviews|requested_reviewers|comments(\/\d+\/replies)?)|(PATCH|DELETE) pulls\/comments\/\d+)$/.test(route)) return "pull_requests"
+  if (/^(POST issues|PATCH issues\/\d+)$/.test(route)) return "issues"
+  if (/^(POST labels|POST issues\/\d+\/(labels|comments)|(POST|DELETE) issues\/\d+\/assignees|DELETE issues\/\d+\/labels\/[^/]+|(PATCH|DELETE) issues\/comments\/\d+)$/.test(route)) return "comment"
+  throw new GitHubAccessError("This GitHub operation is not supported by the API relay.", 403)
 }
 
 function permissionKey(permissions: Record<string, string>): string {
@@ -124,26 +193,31 @@ const UserInstallationsSchema = z.object({
   })),
 })
 
+export type GitHubWriteMode = "linked-user" | "user-or-app"
+
 export interface RepositoryWorkspaceContext {
   promptPrefix: string
+  repositories?: string[]
   workspaceFiles: Record<string, string>
   env: Record<string, string>
   scopedSecrets?: string[]
+  revalidate?: () => Promise<void>
   credentialsForRunner?: () => Promise<{ env: Record<string, string>; scopedSecrets?: string[]; refreshGrant?: RefreshGrant }>
 }
 
-export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.com/BerriAI/moyai)"
+export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Commit](https://github.com/BerriAI/commit)"
 
 /**
- * Published pull requests credit Moyai, whichever coding harness wrote the
- * description: harness attribution footers are replaced and the Moyai footer
+ * Published pull requests credit Commit, whichever coding harness wrote the
+ * description: harness attribution footers are replaced and the Commit footer
  * is appended when missing. Harness footers are matched only as standalone
  * lines, so prose mentioning a harness is left alone.
  */
 export function withMoyaiPrAttribution(body: string): string {
-  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes)[.!]?\s*$/i
-  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || /moyai/i.test(line)).join("\n").trimEnd()
-  if (kept.split("\n").some(line => harnessFooter.test(line) && /moyai/i.test(line))) return kept
+  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes|opencode)[.!]?\s*$/i
+  const commitFooter = /^\s*(?:🤖\s*)?generated with (?:\[commit\]\(https:\/\/github\.com\/BerriAI\/commit\)|commit)[.!]?\s*$/i
+  const kept = body.split("\n").filter(line => !harnessFooter.test(line) || commitFooter.test(line)).join("\n").trimEnd()
+  if (kept.split("\n").some(line => commitFooter.test(line))) return kept
   return (kept ? kept + "\n\n" : "") + MOYAI_PR_ATTRIBUTION
 }
 
@@ -151,6 +225,10 @@ export class GitHubAccess {
   readonly connections: GitHubConnections
   private readonly multiPageCatalogs = new Set<string>()
   private readonly installationTokens = new Map<string, { token: string; expires: number }>()
+  private readonly repositoryPages: RepositoryPageCache<{
+    repositories: z.infer<typeof RepositoryPageSchema>["repositories"]
+    link: string | null
+  }>
   private legacyInstallationId?: number
   private readonly turnCredentials?: SecretBox
 
@@ -161,6 +239,7 @@ export class GitHubAccess {
     private readonly store: Store = new MemoryStore(),
   ) {
     this.connections = new GitHubConnections(config, store, fetcher, now)
+    this.repositoryPages = new RepositoryPageCache(REPOSITORY_PAGE_FRESH_MS, 256, now)
     const secret = githubDeploymentSecret(config, store)
     if (secret) this.turnCredentials = new SecretBox(secret, "moyai-github-turn-v1")
   }
@@ -289,33 +368,82 @@ export class GitHubAccess {
     return { organization: scopeLabel, repositories }
   }
 
-  private async sessionPullRequestAccess(userId: string, repository: string, write: boolean) {
+  async issueRepositoryAccess(repository: string, repositoryId: number, installationId: number) {
+    const [owner, name] = repository.split("/")
+    if (!owner || !name || name === "." || name === ".." || !this.matchesOrganization(owner)) return null
     const settings = await this.connections.settings()
-    const link = await this.connections.token(userId, this.connections.client(settings))
     const app = this.connections.app(settings)
-    if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403)
+    if (!app || (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installationId))) return null
+    const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
+    const response = await this.request(`${repoPath}/installation`, this.appJwt(app))
+    if (response.status === 404) return null
+    if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
+    const { data } = InstallationSchema.safeParse(await this.readJson(response))
+    if (!data || data.id !== installationId || String(data.app_id) !== app.id ||
+      data.account.login.toLowerCase() !== owner.toLowerCase() || data.suspended_at ||
+      permission(data.permissions.issues) === "none") return null
+
+    const client = this.connections.client(settings)
+    const matches = (repo: GitHubRepository) =>
+      repo.id === String(repositoryId) && repo.fullName.toLowerCase() === repository && !repo.archived
+    let sharedAccess: Promise<boolean> | undefined
+    const checkSharedAccess = async () => {
+      const token = await this.createInstallationToken(app, installationId, {
+        repository_ids: [repositoryId], permissions: { issues: "read" },
+      })
+      const result = await this.request(repoPath, token)
+      if (result.status === 404) return false
+      if (!result.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
+      const repo = UserRepoSchema.parse(await this.readJson(result))
+      return repo.id === repositoryId && `${repo.owner.login}/${repo.name}`.toLowerCase() === repository && !repo.archived
+    }
+    return async (userId: string) => {
+      const link = await this.connections.token(userId, client)
+      if (!link) return sharedAccess ??= checkSharedAccess()
+      if (!settings || this.connections.legacyClient) {
+        return (await this.repositoriesForUserToken(link.token)).some(matches)
+      }
+      try {
+        return (await this.repositoriesForToken(link.token, `/user/installations/${installationId}/repositories`, owner)).some(matches)
+      } catch (error) {
+        if (error instanceof GitHubPageHttpError && !error.rateLimited && [401, 403, 404].includes(error.httpStatus)) return false
+        throw error
+      }
+    }
+  }
+
+  async isRegisteredGitHubLogin(login: string): Promise<boolean> {
+    return this.connections.isRegisteredGitHubLogin(login)
+  }
+
+  private async repositoryCredential(userId: string | undefined, repository: string, access: RepositoryAccess, mode: GitHubWriteMode = "user-or-app") {
+    const settings = await this.connections.settings()
+    const link = userId ? await this.connections.token(userId, this.connections.client(settings)) : null
+    if (mode === "linked-user" && !link?.token) throw new GitHubAccessError("Connect your GitHub account to write to GitHub.", 403, "github_not_connected")
+    const app = this.connections.app(settings)
+    if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403, "github_not_connected")
     const [owner, name] = repository.split("/")
     const repoPath = `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`
     if (!this.matchesOrganization(owner!)) {
-      throw new GitHubAccessError("This repository is outside the configured GitHub organization.", 403)
+      throw new GitHubAccessError("This repository is outside the configured GitHub organization.", 403, "repo_outside_org")
     }
     const installationToken = async () => {
       const installed = await this.request(`${repoPath}/installation`, this.appJwt(app!))
       if (!installed.ok) throw await pullRequestLookupError(installed)
       const installation = InstallationSchema.safeParse(await this.readJson(installed))
-      if (!installation.success || installation.data.suspended_at ||
+      if (!installation.success) {
+        throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
+          404, "invalid_github_response", { errorClass: "invalid_response", statusCode: installed.status })
+      }
+      if (installation.data.suspended_at ||
           String(installation.data.app_id) !== app!.id ||
           installation.data.account.login.toLowerCase() !== owner!.toLowerCase() ||
           (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installation.data.id))) {
-        throw pullRequestError(404)
+        throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
+          404, "installation_not_authorized")
       }
-      if (write && (permission(installation.data.permissions.contents) !== "write" ||
-          permission(installation.data.permissions.pull_requests) !== "write")) {
-        throw new GitHubAccessError("The GitHub App needs Contents and Pull requests write access for this repository.", 403)
-      }
-      if (!write && permission(installation.data.permissions.pull_requests) === "none") throw pullRequestError(403)
       return this.createInstallationToken(app!, installation.data.id, {
-        repositories: [name!], permissions: write ? { contents: "write", pull_requests: "write" } : { pull_requests: "read" },
+        repositories: [name!], permissions: repositoryPermissions(installation.data, access),
       })
     }
     const token = link?.token ?? await installationToken()
@@ -323,16 +451,121 @@ export class GitHubAccess {
     return { link, repoPath, token, prUrl, owner: owner! }
   }
 
+  async apiRequest(
+    userId: string | undefined,
+    path: string,
+    options: { repository: string; method?: string; graphqlMutation?: GraphqlWrite; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal; redirect?: RequestInit["redirect"] },
+  ): Promise<Response> {
+    const { repository, method = "GET" } = options
+    const pathname = path.split("?")[0]!
+    // Validate segments before fetch can normalize the path. Keep query values opaque.
+    // Inspect encoded separators and dot segments without changing valid literal
+    // percent signs in label names and branch refs on the outbound request.
+    const decodedPath = pathname.replace(/%(?:25)*2f/gi, "/").replace(/%(?:25)*2e/gi, ".")
+    if (/[\s#\\]/.test(path) || decodedPath.includes("//") || /%(?:25)*5c/i.test(pathname) ||
+        decodedPath.split("/").some(segment => segment === "." || segment === "..")) {
+      throw new GitHubAccessError("Invalid GitHub API path.", 403)
+    }
+    const prefix = `/repos/${repository}`
+    const graphql = path === "/graphql" && method === "POST"
+    if (!graphql && pathname !== prefix && !pathname.startsWith(prefix + "/")) {
+      throw new GitHubAccessError("A matching GitHub repository is required.", 403)
+    }
+    const resource = pathname.slice(prefix.length + 1)
+    const access = graphql ? options.graphqlMutation ?? "api-read" : apiOperation(method, resource)
+    const { token } = await this.repositoryCredential(userId, repository, access)
+    options.signal?.throwIfAborted()
+    const headers: Record<string, string> = {
+      accept: "application/vnd.github+json",
+      "user-agent": "moyai",
+      "x-github-api-version": "2022-11-28",
+      ...options.headers,
+      authorization: `Bearer ${token}`,
+    }
+    if (options.body && !headers["content-type"] && !headers["Content-Type"]) {
+      headers["content-type"] = "application/json"
+    }
+    return this.fetcher(`https://api.github.com${path}`, {
+      method,
+      // Only the GitHub job log download uses a redirect. Never follow repository moves.
+      redirect: options.redirect ?? (method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(resource) ? "follow" : "error"),
+      headers,
+      body: options.body ?? undefined,
+      signal: options.signal ?? AbortSignal.timeout(30_000),
+    })
+  }
+
+  async fetchJobLogs(userId: string | undefined, repository: string, jobId: number): Promise<string | Response> {
+    let response: Response
+    try {
+      response = await this.apiRequest(userId, `/repos/${repository}/actions/jobs/${jobId}/logs`, { repository, redirect: "manual" })
+      if (response.ok) return await response.text()
+    } catch (error) {
+      if (error instanceof GitHubAccessError) throw error
+      throw new GitHubAccessError(`GitHub API request failed: ${jobLogErrorDetail(error)}`, 502)
+    }
+    if (response.status < 300 || response.status >= 400) return response
+
+    const location = response.headers.get("location")
+    const url = location ? URL.parse(location) : null
+    if (!url || url.protocol !== "https:" || url.username || url.password) {
+      throw new GitHubAccessError("GitHub API returned an invalid job log download URL.", 502)
+    }
+
+    const failure = `GitHub job log download failed on ${url.host}`
+    let download: Response
+    try {
+      download = await this.fetcher(url.toString(), { method: "GET", redirect: "error", signal: AbortSignal.timeout(30_000) })
+      if (download.ok) return await download.text()
+    } catch (error) {
+      throw new GitHubAccessError(`${failure}: ${jobLogErrorDetail(error, url)}`, 502)
+    }
+    throw new GitHubAccessError(`${failure}: HTTP ${download.status}`, 502)
+  }
+
+  async graphql<T = unknown>(
+    userId: string | undefined,
+    query: string,
+    variables: Record<string, unknown>,
+    repository: string,
+    mutation?: GraphqlWrite,
+  ): Promise<T> {
+    const response = await this.apiRequest(userId, "/graphql", {
+      repository, graphqlMutation: mutation,
+      method: "POST",
+      body: JSON.stringify({ query, variables }),
+    })
+    const payload = await this.readJson(response) as { data?: T; message?: string; errors?: Array<{ message?: string; type?: string }> }
+    if (!response.ok) {
+      const msg = payload?.errors?.map(e => e.message).filter(Boolean).join("; ") || `GitHub GraphQL error (${response.status})`
+      throw new GitHubApiError(msg, response.status >= 400 && response.status < 500 ? response.status : 502,
+        githubHttpFailureStatus(response, typeof payload?.message === "string" ? payload.message : msg))
+    }
+    if (payload?.errors?.length) {
+      const message = payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error"
+      const type = payload.errors[0]?.type
+      const failureStatus = type === "RATE_LIMITED" || /\brate limit\b/i.test(message) ? 429 : type === "FORBIDDEN" ? 403
+        : type === "NOT_FOUND" ? 404 : type === "INTERNAL" ? 502 : 422
+      throw new GitHubApiError(message, 422, failureStatus)
+    }
+    if (payload?.data == null) throw new GitHubAccessError("GitHub returned no GraphQL data.")
+    return payload.data
+  }
+
+  async gitReadAccess(userId: string | undefined, repository: string) {
+    return (await this.repositoryCredential(userId, repository, "git-read")).token
+  }
+
   private async openPullRequestsForHead(repoPath: string, token: string, owner: string, branch: string, base?: string) {
     const query = new URLSearchParams({ state: "open", head: `${owner}:${branch}`, per_page: "1" })
     if (base !== undefined) query.set("base", base)
     const response = await this.request(`${repoPath}/pulls?${query}`, token)
     if (!response.ok) throw pullRequestError(response.status)
-    return this.readJson(response)
+    return response
   }
 
   async sessionPullRequestStatus(userId: string, repository: string, branch: string) {
-    const { repoPath, token, prUrl, owner } = await this.sessionPullRequestAccess(userId, repository, false)
+    const { repoPath, token, prUrl, owner } = await this.repositoryCredential(userId, repository, "pr-read")
     const [defaultBranch, openPullRequest] = await Promise.all([
       this.sessionDefaultBranch(repoPath, token, repository).catch(() => undefined),
       this.findSessionPullRequest(repoPath, token, owner, branch, prUrl).catch(() => undefined),
@@ -353,11 +586,12 @@ export class GitHubAccess {
   private async findSessionPullRequest(
     repoPath: string, token: string, owner: string, branch: string, prUrl: (number: number) => { url: string },
   ) {
+    const response = await this.openPullRequestsForHead(repoPath, token, owner, branch)
     const parsed = z.object({
       number: z.number().int().positive(),
       base: z.object({ ref: z.string() }),
       head: z.object({ sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) }),
-    }).array().safeParse(await this.openPullRequestsForHead(repoPath, token, owner, branch))
+    }).array().safeParse(await this.readJson(response))
     if (!parsed.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
     const pr = parsed.data[0]
     if (pr) return { ...prUrl(pr.number), baseBranch: pr.base.ref, commit: pr.head.sha }
@@ -372,7 +606,7 @@ export class GitHubAccess {
   }
 
   async sessionPullRequestDetails(userId: string, repository: string, prNumber: number) {
-    const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, false)
+    const { repoPath, token } = await this.repositoryCredential(userId, repository, "pr-read")
     const response = await this.request(`${repoPath}/pulls/${prNumber}`, token)
     if (!response.ok) throw await pullRequestLookupError(response)
     const parsed = z.object({
@@ -393,57 +627,47 @@ export class GitHubAccess {
     }
   }
 
-  async commentOnSessionPullRequest(userId: string, repository: string, prNumber: number, body: string): Promise<void> {
-    const { repoPath, token } = await this.sessionPullRequestAccess(userId, repository, true)
-    const response = await this.request(`${repoPath}/issues/${prNumber}/comments`, token, "POST",
-      JSON.stringify({ body }))
-    if (!response.ok) throw Object.assign(pullRequestError(response.status), {
-      commentRejected: [400, 401, 403, 404, 422, 429].includes(response.status),
-    })
+  async gitWriteAccess(userId: string | undefined, repository: string, branch: string, mode: GitHubWriteMode = "user-or-app") {
+    const { link, repoPath, token } = await this.repositoryCredential(userId, repository, "contents", mode)
+    const response = await this.request(repoPath, token)
+    if (!response.ok) throw pullRequestError(response.status)
+    const repo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() }).parse(await this.readJson(response))
+    if ((link && repo.permissions?.push !== true) || repo.archived || repo.default_branch === branch
+      || `${repo.owner.login}/${repo.name}`.toLowerCase() !== repository.toLowerCase()) return
+    return token
   }
 
-  async latestSessionPullRequestTrigger(userId: string, repository: string, prNumber: number, body: string): Promise<number> {
-    const { repoPath, token, link } = await this.sessionPullRequestAccess(userId, repository, false)
-    const appSlug = link ? null : await this.appSlug()
-    const actor = link?.login ?? (appSlug && `${appSlug}[bot]`)
-    if (!actor) throw new GitHubAccessError("GitHub review trigger actor is unavailable.")
-    const schema = z.array(z.object({ id: z.number().int().positive(), body: z.string().nullable(), user: z.object({ login: z.string() }).nullable() }))
-    let latest = 0
-    for (let page = 1; ; page++) {
-      const response = await this.request(`${repoPath}/issues/${prNumber}/comments?per_page=100&page=${page}`, token)
-      if (!response.ok) throw pullRequestError(response.status)
-      const parsed = schema.safeParse(await this.readJson(response))
-      if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid pull request comment list.")
-      for (const comment of parsed.data) {
-        if (comment.body === body && comment.user?.login.toLowerCase() === actor.toLowerCase()) {
-          latest = Math.max(latest, comment.id)
-        }
-      }
-      if (parsed.data.length < 100) return latest
-    }
-  }
-
-  async openSessionPullRequest(userId: string, input: OpenSessionPullRequest, push: (token: string) => Promise<void>) {
-    const { link, repoPath, token, prUrl } = await this.sessionPullRequestAccess(userId, input.repository, true)
+  async openSessionPullRequest(userId: string | undefined, input: OpenSessionPullRequest, push: (token: string) => Promise<void>,
+    assertActive?: () => Promise<void>, mode: GitHubWriteMode = "user-or-app") {
+    const { link, repoPath, token, prUrl } = await this.repositoryCredential(userId, input.repository, "open-pr", mode)
     const response = await this.request(repoPath, token)
     if (!response.ok) throw pullRequestError(response.status)
     const parsedRepo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })
       .safeParse(await this.readJson(response))
-    if (!parsedRepo.success) throw new GitHubAccessError("GitHub returned invalid repository details.")
+    if (!parsedRepo.success) throw new GitHubAccessError("GitHub returned invalid repository details.", 502, "invalid_github_response",
+      { errorClass: "invalid_response", statusCode: response.status })
     const repo = parsedRepo.data
-    if (`${repo.owner.login}/${repo.name}`.toLowerCase() !== input.repository.toLowerCase()) throw pullRequestError(404)
-    if ((link && repo.permissions?.push !== true) || repo.archived) {
-      throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403)
+    if (`${repo.owner.login}/${repo.name}`.toLowerCase() !== input.repository.toLowerCase()) {
+      throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
+        404, "github_repository_mismatch", { errorClass: "identity_mismatch", statusCode: response.status })
+    }
+    if (repo.archived) {
+      throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403, "repo_archived")
+    }
+    if (link && repo.permissions?.push !== true) {
+      throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403, "repo_write_denied")
     }
     const base = input.baseBranch ?? repo.default_branch
     if (input.branch === base || input.branch === repo.default_branch) {
-      throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422)
+      throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422, "default_branch_head")
     }
     const prSchema = z.object({ number: z.number().int().positive(), base: z.object({ ref: z.string() }) })
     const body = withMoyaiPrAttribution(input.body)
     const findOpenPullRequest = async (baseFilter?: string) => {
-      const existing = prSchema.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter))
-      if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
+      const response = await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter)
+      const existing = prSchema.array().safeParse(await this.readJson(response))
+      if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.", 502, "invalid_github_response",
+        { errorClass: "invalid_response", statusCode: response.status })
       return existing.data[0]
     }
     if (input.updateExisting) {
@@ -453,9 +677,10 @@ export class GitHubAccess {
       if (existing !== undefined) {
         if (input.updateDescription) {
           if (existing.base.ref !== base) {
-            throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+            throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422, "existing_pr_base_mismatch")
           }
           await push(token)
+          await assertActive?.()
           const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
           if (!patched.ok) throw pullRequestError(patched.status)
         } else {
@@ -465,16 +690,20 @@ export class GitHubAccess {
       }
     }
     if (input.baseBranch !== undefined) {
-      const missingBase = () => new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422)
+      const missingBase = (statusCode?: number) => new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422,
+        "base_branch_not_found", statusCode === undefined ? undefined : { errorClass: "http", statusCode })
       if (base === "." || base === "..") throw missingBase()
       const branch = await this.request(`${repoPath}/branches/${encodeURIComponent(base)}`, token)
-      if (branch.status === 404) throw missingBase()
+      if (branch.status === 404) throw missingBase(branch.status)
       if (!branch.ok) throw pullRequestError(branch.status)
       const parsedBranch = z.object({ name: z.string() }).safeParse(await this.readJson(branch))
-      if (!parsedBranch.success) throw new GitHubAccessError("GitHub returned invalid branch details.")
-      if (parsedBranch.data.name !== base) throw missingBase()
+      if (!parsedBranch.success) throw new GitHubAccessError("GitHub returned invalid branch details.", 502, "invalid_github_response",
+        { errorClass: "invalid_response", statusCode: branch.status })
+      if (parsedBranch.data.name !== base) throw new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422,
+        "base_branch_not_found", { errorClass: "identity_mismatch", statusCode: branch.status })
     }
     await push(token)
+    await assertActive?.()
     const created = await this.request(`${repoPath}/pulls`, token, "POST", JSON.stringify({
       title: input.title, body, head: input.branch, base, draft: input.draft ?? false,
     }))
@@ -485,8 +714,9 @@ export class GitHubAccess {
         if (existing !== undefined) {
           if (input.updateDescription) {
             if (existing.base.ref !== base) {
-              throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+              throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422, "existing_pr_base_mismatch")
             }
+            await assertActive?.()
             const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
             if (!patched.ok) throw pullRequestError(patched.status)
           }
@@ -497,7 +727,8 @@ export class GitHubAccess {
     }
     if (!created.ok) throw pullRequestError(created.status)
     const result = z.object({ number: z.number().int().positive() }).safeParse(await this.readJson(created))
-    if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.")
+    if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.", 502, "invalid_github_response",
+      { errorClass: "invalid_response", statusCode: created.status })
     return prUrl(result.data.number)
   }
 
@@ -595,21 +826,33 @@ export class GitHubAccess {
     }
     if (!settings || !app) return { token: "", scopeLabel: null, repositories: [] }
     const configured = new Set(settings.installations.map(item => this.installationPrefix(app, item.id)))
-    for (const key of this.installationTokens.keys()) {
+    for (const [key, entry] of this.installationTokens) {
       const [appId, id] = key.split(":")
-      if (appId === app.id && !configured.has(`${appId}:${id}:`)) this.installationTokens.delete(key)
+      if (appId === app.id && !configured.has(`${appId}:${id}:`)) {
+        this.evictRepositoryPages(entry.token)
+        this.installationTokens.delete(key)
+      }
     }
     const speculativeBot = includeIdentity && settings.installations.length > 0 ? this.botGitIdentity(app) : undefined
     const grants = await Promise.all(settings.installations.map(async item => {
+      const cached = requireContents ? this.cachedInstallationEntry(app, item.id) : undefined
+      const speculativeFirst = cached ? this.repositoryPage(cached.issued.token, "/installation/repositories", 1, true) : undefined
+      const speculativeSecond = cached ? this.repositoryPage(cached.issued.token, "/installation/repositories", 2, true) : undefined
+      void speculativeFirst?.catch(() => {})
+      void speculativeSecond?.catch(() => {})
       const installation = await this.refreshInstallation(app, item)
       if (!installation || installation.suspended_at || !hasContentsAccess(installation)) {
         this.evictInstallation(app, item.id)
         return null
       }
       const scope = installationScope(installation)
+      const expectedKey = this.installationTokenKey(app, installation, scope)
       const issued = requireContents ? await this.workspaceInstallationToken(app, installation, scope) : undefined
       const token = issued?.token ?? await this.createInstallationToken(app, installation.id, scope)
-      const repositories = await this.installationRepositories(token, installation, requireContents)
+      const reuseSpeculative = Boolean(cached && issued && expectedKey === cached.key && issued.token === cached.issued.token)
+      const repositories = reuseSpeculative
+        ? await this.repositoriesForToken(token, "/installation/repositories", installation.account.login, speculativeFirst, speculativeSecond, undefined, true, true)
+        : await this.installationRepositories(token, installation, requireContents)
       return { installation, issued, scope, token, repositories }
     }))
     const active = grants.filter(grant => grant !== null)
@@ -690,18 +933,30 @@ export class GitHubAccess {
     const coAuthor = app && identity?.name.toLowerCase() === `${app.slug}[bot]`.toLowerCase()
       ? identity
       : app && token && identity ? await this.botGitIdentity(app, token) : undefined
+    const revalidate = async () => {
+      const linkedTokenChanged = await access.validateLocal?.()
+      if (this.now() - authorizationStartedAt < runnerGitHubAuthorizationMaxAgeMs &&
+        !linkedTokenChanged && !needsTokenRefresh(access.linkedExpires, this.now())) return access
+      const current = await this.repositoryAccess(userId, true, false)
+      if (current.authorization !== access.authorization ||
+        repositoryAuthorization(current.repositories) !== repositoryAuthorization(repositories) ||
+        needsTokenRefresh(current.linkedExpires, this.now()) || await current.validateLocal?.()) {
+        throw this.changedRunnerAuthorization()
+      }
+      return current
+    }
     return {
       promptPrefix: repositories.length ? [
         "[Moyai organization repositories]",
         "Use .moyai/repositories.json at the workspace root to find authorized repos. Reuse checkouts. Clone only what you need into repositories/<owner>/<name> and keep origin on the catalog HTTPS URL.",
-        "Questions and reviews are read-only. When the session owner asks for code or docs changes, open or update a PR by default. A teammate can steer the work but cannot authorize publishing it.",
-        "Use a task branch off the requested base or the default branch. Commit and push the task branch to origin. Then call the open_pull_request tool on the moyai MCP server with the repository, branch name, HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
+        "Questions and reviews are read-only. When the current requester asks for code or docs changes, open or update a PR by default using their linked GitHub account.",
+        "Use a task branch off the requested base or the default branch. Before publishing an existing branch, fetch it and bring any remote commits into your local branch without force-pushing. Commit locally, then call the open_pull_request tool on the moyai MCP server with the repository, branch name, current HEAD commit SHA, title, and body. The tool pushes the branch and opens a ready-for-review PR; an existing open PR for that head is reused automatically.",
         "Keep any configured Git author identity. If none is configured, use Moyai <moyai@users.noreply.github.com> for the commit without changing global Git settings.",
-        `Attribute the work to Moyai, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
+        `Attribute the work to Commit, not the coding harness: these lines replace any harness attribution defaults, such as Claude Code or Codex lines.${
           coAuthor ? ` End commit messages with "Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>".` : ""
         } End pull request descriptions with "${MOYAI_PR_ATTRIBUTION}".`,
         "Never push without GitHub authorization or to the base or default branch. Keep local-only changes local. If asked for no PR, push only if explicitly requested.",
-        "To open a pull request, use only the open_pull_request tool on the moyai MCP server. Do not use gh pr create, curl --netrc, curl -n, credential helpers, or any other method to open PRs — the tool handles authentication through the configured GitHub App. The credential helper is available only for git clone and git fetch.",
+        "To open a pull request from a local branch, use open_pull_request on the moyai MCP server. You also have structured github_* MCP tools (PRs, reviews, threads, checks, CI logs, issues, labels, repos, branch protection, releases, workflows) and an authenticated gh CLI backed by the server-side GitHub API relay.",
         "Keep PR descriptions brief and high-signal for a reviewer who has not seen the diff: state what changed, why, how it was verified, and any unverified gaps. Include concrete proof (before/after comparison, command output, or publicly reachable preview/image links), and share captured screenshots or recordings in the conversation alongside the PR link.",
         "To attach that evidence to the PR itself, publish each capture with a configured artifact or file-sharing tool and embed the resulting public link in the PR description with a one-line caption; when no sharing tool is available, link the capture from the session's Computer panel instead. Do not commit screenshots to the branch.",
         "Link the PR and any verified preview from CI or deployments. If blocked, say why and what remains local.",
@@ -710,23 +965,14 @@ export class GitHubAccess {
       ].map(line => identity && line.startsWith("Keep any configured Git author identity.")
         ? `Use the granted Git author and committer identity, ${identity.name} <${identity.email}>, for commits. It takes precedence over saved Git identity settings for this turn; do not set a competing identity or change persistent Git settings.`
         : line).join("\n") : "",
+      repositories: repositories.map(repo => repo.fullName),
       // Overwrite a restored catalog even after access is removed, without persisting credentials.
       workspaceFiles: { ".moyai/repositories.json": JSON.stringify({ organization: scopeLabel, repositories }, null, 2) + "\n" },
       env: { ...githubEnv(token, scoped), ...identityEnv },
       ...(access.authorization ? {
+        revalidate: async () => { await revalidate() },
         credentialsForRunner: async () => {
-          const linkedTokenChanged = await access.validateLocal?.()
-          let current = access
-          if (this.now() - authorizationStartedAt >= runnerGitHubAuthorizationMaxAgeMs ||
-            linkedTokenChanged || needsTokenRefresh(access.linkedExpires, this.now())) {
-            current = await this.repositoryAccess(userId, true, false)
-            if (current.authorization !== access.authorization ||
-              repositoryAuthorization(current.repositories) !== repositoryAuthorization(repositories) ||
-              needsTokenRefresh(current.linkedExpires, this.now())) {
-              throw this.changedRunnerAuthorization()
-            }
-            if (await current.validateLocal?.()) throw this.changedRunnerAuthorization()
-          }
+          const current = await revalidate()
           const credentials = current.credentialsForRunner ? await current.credentialsForRunner() : {
             env: githubEnv(current.token, current.scoped),
             scopedSecrets: current.scoped ? [...new Set(current.scoped.values())] : undefined,
@@ -756,7 +1002,7 @@ export class GitHubAccess {
       const session = run && await this.store.getSession(run.sessionId)
       return run?.status === "running" && !run.finishedAt && run.sessionId === access.sessionId &&
         run.writerEpoch === access.writerEpoch && run.sandboxId === access.sandboxId &&
-        session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && session.userId === access.userId &&
+        session?.writerEpoch === access.writerEpoch && session.sandboxId === access.sandboxId && run.initiatorUserId === access.userId &&
         (!usesDirectory(this.config) || await isActiveDirectoryUser(this.store, access.userId)) && access.expires > this.now()
     }
     if (!await active()) return null
@@ -774,7 +1020,7 @@ export class GitHubAccess {
     if (!parsed?.success || parsed.data.suspended_at || String(parsed.data.app_id) !== app.id ||
         installationAuthorization(parsed.data) !== scope.authorization) return null
     const credential = await this.mintInstallationToken(app, scope.installationId, {
-      repository_ids: [scope.repositoryId], permissions: scope.permissions,
+      repository_ids: [scope.repositoryId], permissions: { contents: "read" },
     })
     const checked = await this.repositoriesForToken(credential.token, "/installation/repositories", parsed.data.account.login)
     if (checked.length !== 1 || checked[0]?.fullName.toLowerCase() !== repository || Number(checked[0].id) !== scope.repositoryId) return null
@@ -845,13 +1091,21 @@ export class GitHubAccess {
     }
   }
 
+  private evictRepositoryPages(token: string | undefined): void {
+    if (token) this.repositoryPages.evictScope(token)
+  }
+
   private evictToken(token: string | undefined): void {
+    this.evictRepositoryPages(token)
     for (const [key, entry] of this.installationTokens) {
       if (entry.token === token) this.installationTokens.delete(key)
     }
   }
 
-  private async request(path: string, token?: string, method = "GET", body = "{}", authScheme = "Bearer", noEvict = false): Promise<Response> {
+  private async request(
+    path: string, token?: string, method = "GET", body = "{}", authScheme = "Bearer", noEvict = false,
+    extraHeaders?: Record<string, string>,
+  ): Promise<Response> {
     try {
       const response = await this.fetcher(`https://api.github.com${path}`, {
         method,
@@ -862,6 +1116,7 @@ export class GitHubAccess {
           "x-github-api-version": "2026-03-10",
           "user-agent": "Moyai",
           ...(method === "POST" || method === "PATCH" ? { "content-type": "application/json" } : {}),
+          ...extraHeaders,
         },
         ...(method === "POST" || method === "PATCH" ? { body } : {}),
         signal: AbortSignal.timeout(10_000),
@@ -870,8 +1125,10 @@ export class GitHubAccess {
         this.evictToken(token)
       }
       return response
-    } catch {
-      throw new GitHubAccessError("GitHub could not be reached. Try again shortly.")
+    } catch (error) {
+      const timeout = error instanceof DOMException && error.name === "TimeoutError"
+      throw new GitHubAccessError("GitHub could not be reached. Try again shortly.", 502, timeout ? "github_timeout" : "github_transport_error",
+        { errorClass: timeout ? "timeout" : "transport" })
     }
   }
 
@@ -938,19 +1195,39 @@ export class GitHubAccess {
     return `${app.id}:${installationId}:`
   }
 
+  private installationTokenKey(app: AppKey, installation: Installation, scope?: InstallationScope): string {
+    const prefix = this.installationPrefix(app, installation.id)
+    const permissions = scope?.permissions ?? installation.permissions
+    return prefix + (scope ? "scoped:" : "default:") + permissionKey(permissions)
+  }
+
+  private cachedInstallationEntry(app: AppKey, installationId: number): { key: string; issued: InstallationToken } | undefined {
+    const prefix = this.installationPrefix(app, installationId)
+    for (const [key, issued] of this.installationTokens) {
+      if (key.startsWith(prefix) && !needsTokenRefresh(issued.expires, this.now())) {
+        return { key, issued }
+      }
+    }
+  }
+
   private evictInstallation(app: AppKey, installationId: number): void {
     const prefix = this.installationPrefix(app, installationId)
-    for (const key of this.installationTokens.keys()) {
-      if (key.startsWith(prefix)) this.installationTokens.delete(key)
+    for (const [key, entry] of this.installationTokens) {
+      if (key.startsWith(prefix)) {
+        this.evictRepositoryPages(entry.token)
+        this.installationTokens.delete(key)
+      }
     }
   }
 
   private async workspaceInstallationToken(app: AppKey, installation: Installation, scope?: InstallationScope): Promise<InstallationToken> {
     const prefix = this.installationPrefix(app, installation.id)
-    const permissions = scope?.permissions ?? installation.permissions
-    const key = prefix + (scope ? "scoped:" : "default:") + permissionKey(permissions)
-    for (const existingKey of this.installationTokens.keys()) {
-      if (existingKey !== key && existingKey.startsWith(prefix)) this.installationTokens.delete(existingKey)
+    const key = this.installationTokenKey(app, installation, scope)
+    for (const [existingKey, entry] of this.installationTokens) {
+      if (existingKey !== key && existingKey.startsWith(prefix)) {
+        this.evictRepositoryPages(entry.token)
+        this.installationTokens.delete(existingKey)
+      }
     }
     const existing = this.installationTokens.get(key)
     if (existing && !needsTokenRefresh(existing.expires, this.now())) return existing
@@ -997,10 +1274,12 @@ export class GitHubAccess {
   }): Promise<{ token: string; expires: number }> {
     return withSpan("moyai.github.create_installation_token", { "moyai.github.installation_id": installationId }, async () => {
       const response = await this.request(`/app/installations/${installationId}/access_tokens`, this.appJwt(app), "POST", JSON.stringify(scope))
-      if (!response.ok) throw new GitHubAccessError(`GitHub repository credentials could not be issued (${response.status}). Ask your organization administrator to check the app installation.`)
+      if (!response.ok) throw new GitHubAccessError(`GitHub repository credentials could not be issued (${response.status}). Ask your organization administrator to check the app installation.`,
+        502, "github_installation_token_failed", { errorClass: "http", statusCode: response.status })
       const parsed = z.object({ token: z.string().min(1), expires_at: z.string().datetime() }).safeParse(await this.readJson(response))
       if (!parsed.success || Date.parse(parsed.data.expires_at) <= this.now()) {
-        throw new GitHubAccessError("GitHub returned invalid repository credentials. Try again shortly.")
+        throw new GitHubAccessError("GitHub returned invalid repository credentials. Try again shortly.", 502, "invalid_github_response",
+          { errorClass: "invalid_response", statusCode: response.status })
       }
       return { token: parsed.data.token, expires: Date.parse(parsed.data.expires_at) }
     })
@@ -1017,18 +1296,36 @@ export class GitHubAccess {
 
   private async repositoryPage(token: string, path: string, page: number, noEvict = false) {
     return withSpan("moyai.github.repositories.page", { "moyai.github.page": page }, async span => {
-      const response = await this.request(`${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict)
-      if (!response.ok) throw new GitHubPageHttpError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`, response.status)
-      const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
-      if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
-      span.setAttribute("moyai.github.repository_count", parsed.data.repositories.length)
-      return { repositories: parsed.data.repositories, link: response.headers.get("link") }
+      const { value, cacheHit } = await this.repositoryPages.read(token, `${path}\0${page}`, async validator => {
+        const response = await this.request(
+          `${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict,
+          validator ? { "if-none-match": validator } : undefined,
+        )
+        if (response.status === 304 && validator) return null
+        if (!response.ok) {
+          const detail = response.status === 403 ? await response.text() : ""
+          throw new GitHubPageHttpError(
+            `Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`,
+            response.status, githubHttpFailureStatus(response, detail) === 429,
+          )
+        }
+        const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
+        if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
+        return {
+          value: { repositories: parsed.data.repositories, link: response.headers.get("link") },
+          validator: response.headers.get("etag"),
+        }
+      })
+      if (cacheHit) span.setAttribute("moyai.github.cache_hit", true)
+      span.setAttribute("moyai.github.repository_count", value.repositories.length)
+      return value
     })
   }
 
   private async repositoriesForToken(
     token: string, path: string, organization: string, firstPage?: ReturnType<GitHubAccess["repositoryPage"]>,
     secondPage?: ReturnType<GitHubAccess["repositoryPage"]>, hint?: string, deferSecondPageEviction = false,
+    deferFirstPageEviction = false,
   ): Promise<GitHubRepository[]> {
     return withSpan("moyai.github.repositories", { "moyai.github.organization": organization }, async (span) => {
       const repositories = new Map<string, GitHubRepository>()
@@ -1041,7 +1338,10 @@ export class GitHubAccess {
         try {
           result = await (page === 1 && firstPage ? firstPage : pending.get(page) ?? this.repositoryPage(token, path, page))
         } catch (err) {
-          if (deferSecondPageEviction && page === 2 && pending.has(page) && err instanceof GitHubPageHttpError && (err.httpStatus === 401 || err.httpStatus === 403)) this.evictToken(token)
+          if (((deferFirstPageEviction && page === 1 && firstPage) || (deferSecondPageEviction && page === 2 && pending.has(page)))
+            && err instanceof GitHubPageHttpError && (err.httpStatus === 401 || err.httpStatus === 403)) {
+            this.evictToken(token)
+          }
           throw err
         }
         pending.delete(page)
@@ -1084,7 +1384,8 @@ export class GitHubAccess {
     try {
       return await response.json()
     } catch {
-      throw new GitHubAccessError("GitHub returned an unreadable response. Try again shortly.")
+      throw new GitHubAccessError("GitHub returned an unreadable response. Try again shortly.", 502, "invalid_github_response",
+        { errorClass: "invalid_response", statusCode: response.status })
     }
   }
 }
@@ -1095,23 +1396,28 @@ async function pullRequestLookupError(response: Response) {
     const { headers } = response
     const limited = headers.get("x-ratelimit-remaining") === "0" || headers.has("retry-after") ||
       /rate limit|abuse detection/i.test(await response.text().catch(() => ""))
-    if (limited) return new GitHubAccessError("GitHub rate limit reached. Try again shortly.", 429)
+    if (limited) return new GitHubAccessError("GitHub rate limit reached. Try again shortly.", 429, "github_rate_limited",
+      { errorClass: "http", statusCode: response.status })
   }
   return pullRequestError(response.status)
 }
 
 function pullRequestError(status: number, validation = "") {
+  const upstream = { errorClass: "http" as const, statusCode: status }
   switch (status) {
-    case 401: return new GitHubAccessError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403)
-    case 403: return new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403)
-    case 404: return new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404)
+    case 401: return new GitHubAccessError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403, "github_auth_expired", upstream)
+    case 403: return new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "github_access_denied", upstream)
+    case 404: return new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404, "repo_not_found", upstream)
     case 422: {
-      const message = /no commits between/i.test(validation) ? "There are no commits to open a pull request with. Commit changes on your branch first."
-        : /pull request already exists/i.test(validation) ? "A pull request is already open for this branch on GitHub."
-        : "GitHub could not open the pull request. Check the branch, its commits, and the pull request title."
-      return new GitHubAccessError(message, 422)
+      if (/no commits between/i.test(validation)) {
+        return new GitHubAccessError("There are no commits to open a pull request with. Commit changes on your branch first.", 422, "no_commits", upstream)
+      }
+      if (/pull request already exists/i.test(validation)) {
+        return new GitHubAccessError("A pull request is already open for this branch on GitHub.", 422, "pr_already_exists", upstream)
+      }
+      return new GitHubAccessError("GitHub could not open the pull request. Check the branch, its commits, and the pull request title.", 422, "github_validation_failed", upstream)
     }
-    default: return new GitHubAccessError("GitHub could not complete the pull request request. Try again shortly.")
+    default: return new GitHubAccessError("GitHub could not complete the pull request request. Try again shortly.", 502, "github_api_error", upstream)
   }
 }
 

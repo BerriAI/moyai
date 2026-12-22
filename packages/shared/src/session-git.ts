@@ -5,6 +5,18 @@ export function canUseSessionGit(status: SessionStatus) {
   return status === "idle" || status === "failed" || status === "running" || status === "waiting_approval"
 }
 
+const githubActionErrorReasons = [
+  "invalid_arguments", "access_denied", "rate_limited", "not_found",
+  "conflict", "validation_failed", "unavailable", "failed",
+] as const
+export const githubActionFailures = {
+  workflow_runs: githubActionErrorReasons,
+  merge_pr: [...githubActionErrorReasons, "not_mergeable"],
+  close_pr: githubActionErrorReasons,
+} as const
+export type GitHubClassifiedAction = keyof typeof githubActionFailures
+export type GitHubActionErrorReason = typeof githubActionFailures[GitHubClassifiedAction][number]
+
 const gitCommandMs = 5_000
 const scanMs = 7_000
 const pushMs = 45_000
@@ -15,10 +27,18 @@ export const SESSION_GIT_TIMEOUTS = {
   pushMs,
   statusRequestMs: scanMs + requestMarginMs,
   pushRequestMs: scanMs + 2 * gitCommandMs + pushMs + requestMarginMs,
+  rebaseRequestMs: scanMs + 6 * gitCommandMs + 4 * pushMs + requestMarginMs,
 }
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
   .refine(name => !name.endsWith("/.") && !name.endsWith("/.."), "Invalid GitHub repository name")
+
+export const githubChecksErrorClasses = [
+  "github.checks_repo_outside_grant", "github.checks_access_denied", "github.checks_not_found",
+  "github.checks_rate_limited", "github.checks_request_rejected", "github.checks_unavailable",
+] as const
+export type GitHubChecksErrorClass = typeof githubChecksErrorClasses[number]
+
 const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 const selection = z.object({
   path: z.string().min(1),
@@ -28,6 +48,8 @@ const selection = z.object({
 })
 
 export const OpenSessionPullRequest = selection.extend({
+  asOriginalRequester: z.boolean().optional(),
+  handoffId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   baseBranch: z.string().trim().min(1).optional(),
   updateExisting: z.boolean().optional(),
   // When true, also PATCH the existing open PR's title and body. Must be explicitly set;
@@ -59,10 +81,21 @@ export type SessionGitStatus = z.infer<typeof SessionGitStatus>
 
 export const SessionGitBinding = z.object({ sessionId: z.string().min(1), writerEpoch: z.number().int().positive() })
 export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
-  token: z.string().min(1),
+  relay: z.object({ url: z.string().url(), capability: z.string().regex(/^[\w-]+$/) }),
   // When present, the push comes from an active run via the open_pull_request MCP tool.
   runId: z.string().optional(),
 })
+export const RunnerGitRebase = RunnerGitPush
+export const RunnerGitRebaseResult = z.object({
+  ok: z.literal(true),
+  commit: commitId,
+})
+
+export const RunnerGitPushConflictReason = z.enum([
+  "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",
+  "checkout_changed", "non_fast_forward", "rebase_dirty_worktree", "rebase_conflict", "rebase_failed",
+])
+export type RunnerGitPushConflictReason = z.infer<typeof RunnerGitPushConflictReason>
 
 /** Full file patches stay well above the 8 KiB transcript previews but bounded in memory. */
 export const SESSION_GIT_PATCH_LIMITS = { maxBytes: 1024 * 1024 }

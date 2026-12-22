@@ -64,7 +64,8 @@ TEMPORAL_VALUES_FILES=()
 # OpenSandbox
 OPENSANDBOX_NAMESPACE="${OPENSANDBOX_NAMESPACE:-opensandbox-system}"
 SANDBOX_NAMESPACE="${SANDBOX_NAMESPACE:-opensandbox}"
-OPENSANDBOX_VERSION="${OPENSANDBOX_VERSION:-1.3.1}"
+# OpenSandbox 1.3.1 (tag release-1.3.1), pinned to its commit so the chart cannot change.
+OPENSANDBOX_COMMIT="${OPENSANDBOX_COMMIT:-0ffc3cf1b75b88027dd208582366944e7bb0dd2d}"
 OPENSANDBOX_DOMAIN="${OPENSANDBOX_DOMAIN:-}"
 OPENSANDBOX_PROTOCOL="${OPENSANDBOX_PROTOCOL:-http}"
 OPENSANDBOX_VALUES_FILES=()
@@ -95,7 +96,7 @@ Production (your own PostgreSQL, see "Secrets" below):
   TEMPORAL_DB_PASSWORD=... \\
   $SCRIPT_NAME --public-url https://moyai.example.com \\
     --temporal-db-addr db.example.com:5432 --temporal-db-user temporal \\
-    --gateway-url https://gateway.example.com --default-model my-model
+    --gateway-url https://gateway.example.com
 
 What to install:
   --components LIST          Comma-separated: postgres, temporal, opensandbox, moyai.
@@ -130,8 +131,6 @@ Moyai:
   --ingress-host HOST        Create an AWS ALB Ingress for this host. For other
                              ingress controllers, route to the Service yourself.
   --ingress-class NAME       Ingress class. Default: alb
-  --warm-pool-min N          Idle sandboxes kept ready. Default: 2
-  --warm-pool-max N          Default: 10. Set both to 0 to disable prewarming.
   --prepull                  Cache the sandbox image on nodes with a DaemonSet. Set
                              sandboxImagePrepull.nodeSelector in a values file to
                              match your sandbox nodes.
@@ -141,7 +140,6 @@ Moyai:
 
 Gateway and single sign-on (both can also be set later in Moyai's settings):
   --gateway-url URL          LiteLLM gateway URL.
-  --default-model NAME       Model used when the user has not chosen one.
   --sso-issuer URL           OIDC issuer, e.g. https://example.okta.com/oauth2/default
   --sso-client-id ID         OIDC client ID. Needs MOYAI_SSO_CLIENT_SECRET.
 
@@ -168,7 +166,8 @@ OpenSandbox:
   --opensandbox-namespace NS Controller and server namespace.
                              Default: opensandbox-system
   --sandbox-namespace NS     Namespace sandbox Pods run in. Default: opensandbox
-  --opensandbox-version V    Default: $OPENSANDBOX_VERSION
+  --opensandbox-commit SHA   OpenSandbox source commit to install the chart from.
+                             Default: $OPENSANDBOX_COMMIT (1.3.1)
   --opensandbox-values FILE  Extra OpenSandbox values file. Repeatable.
   --opensandbox-domain H:PORT
                              Use an OpenSandbox server you already run. Implies
@@ -288,13 +287,10 @@ while [ $# -gt 0 ]; do
     --s3-endpoint) MOYAI_S3_ENDPOINT="$val" ;;
     --ingress-host) MOYAI_INGRESS_HOST="$val" ;;
     --ingress-class) MOYAI_INGRESS_CLASS="$val" ;;
-    --warm-pool-min) MOYAI_WARM_POOL_MIN="$val" ;;
-    --warm-pool-max) MOYAI_WARM_POOL_MAX="$val" ;;
     --otel-endpoint) MOYAI_OTEL_ENDPOINT="$val" ;;
     -f | --values) MOYAI_VALUES_FILES+=("$val") ;;
     --set) MOYAI_SETS+=("$val") ;;
     --gateway-url) GATEWAY_URL="$val" ;;
-    --default-model) GATEWAY_DEFAULT_MODEL="$val" ;;
     --sso-issuer) SSO_ISSUER="$val" ;;
     --sso-client-id) SSO_CLIENT_ID="$val" ;;
     --postgres-namespace) POSTGRES_NAMESPACE="$val" ;;
@@ -312,7 +308,7 @@ while [ $# -gt 0 ]; do
     --temporal-address) TEMPORAL_ADDRESS="$val"; SKIP="${SKIP:+$SKIP,}temporal" ;;
     --opensandbox-namespace) OPENSANDBOX_NAMESPACE="$val" ;;
     --sandbox-namespace) SANDBOX_NAMESPACE="$val" ;;
-    --opensandbox-version) OPENSANDBOX_VERSION="$val" ;;
+    --opensandbox-commit) OPENSANDBOX_COMMIT="$val" ;;
     --opensandbox-values) OPENSANDBOX_VALUES_FILES+=("$val") ;;
     --opensandbox-domain) OPENSANDBOX_DOMAIN="$val"; SKIP="${SKIP:+$SKIP,}opensandbox" ;;
     --opensandbox-protocol) OPENSANDBOX_PROTOCOL="$val" ;;
@@ -448,7 +444,7 @@ elif has moyai; then
   info "temporal:     existing, $TEMPORAL_ADDRESS"
 fi
 if has opensandbox; then
-  info "opensandbox:  namespace $OPENSANDBOX_NAMESPACE, sandboxes in $SANDBOX_NAMESPACE, version $OPENSANDBOX_VERSION"
+  info "opensandbox:  namespace $OPENSANDBOX_NAMESPACE, sandboxes in $SANDBOX_NAMESPACE, commit $OPENSANDBOX_COMMIT"
 elif has moyai; then
   info "opensandbox:  existing, $OPENSANDBOX_PROTOCOL://$OPENSANDBOX_DOMAIN"
 fi
@@ -622,11 +618,11 @@ install_opensandbox() {
   # OpenSandbox publishes its chart in the source tree, not in a chart repository.
   local src="$TMP_DIR/opensandbox"
   mkdir -p "$src"
-  info "downloading OpenSandbox $OPENSANDBOX_VERSION"
-  curl -fsSL "https://github.com/alibaba/OpenSandbox/archive/refs/tags/release-$OPENSANDBOX_VERSION.tar.gz" |
+  info "downloading OpenSandbox $OPENSANDBOX_COMMIT"
+  curl -fsSL "https://github.com/opensandbox-group/OpenSandbox/archive/$OPENSANDBOX_COMMIT.tar.gz" |
     tar -xz -C "$src" --strip-components 1
   local charts="$src/manifests/charts"
-  [ -d "$charts/opensandbox" ] || die "OpenSandbox $OPENSANDBOX_VERSION has no chart at manifests/charts/opensandbox"
+  [ -d "$charts/opensandbox" ] || die "OpenSandbox $OPENSANDBOX_COMMIT has no chart at manifests/charts/opensandbox"
   helm dependency build "$charts/opensandbox" >/dev/null
 
   cat >"$TMP_DIR/opensandbox-values.yaml" <<EOF
@@ -656,7 +652,7 @@ EOF
       on && /^[^[:space:]#]/ { on = 0 }
       on { sub(/^  /, ""); print }' >"$toml"
     grep -q '^namespace = "opensandbox"$' "$toml" ||
-      die "could not find the sandbox namespace in the OpenSandbox $OPENSANDBOX_VERSION server config; set it with --opensandbox-values"
+      die "could not find the sandbox namespace in the OpenSandbox $OPENSANDBOX_COMMIT server config; set it with --opensandbox-values"
     {
       printf '  configToml: |\n'
       sed -e "s/^namespace = \"opensandbox\"\$/namespace = \"$SANDBOX_NAMESPACE\"/" -e 's/^/    /' "$toml"
@@ -732,8 +728,6 @@ opensandbox:
   protocol: $OPENSANDBOX_PROTOCOL
   apiKeyExistingSecret: $MOYAI_OSB_SECRET
 EOF
-    if [ -n "$MOYAI_WARM_POOL_MIN" ]; then printf '  warmPoolMin: %s\n' "$MOYAI_WARM_POOL_MIN"; fi
-    if [ -n "$MOYAI_WARM_POOL_MAX" ]; then printf '  warmPoolMax: %s\n' "$MOYAI_WARM_POOL_MAX"; fi
     cat <<EOF
 temporal:
   address: "$TEMPORAL_ADDRESS"
@@ -745,10 +739,9 @@ EOF
     if [ -n "$SSO_ISSUER" ]; then
       printf '  sso:\n    issuer: "%s"\n    clientId: "%s"\n    clientSecretExistingSecret: %s\n' "$SSO_ISSUER" "$SSO_CLIENT_ID" "$SSO_SECRET"
     fi
-    if [ -n "$GATEWAY_URL$GATEWAY_DEFAULT_MODEL$gateway_secret" ]; then
+    if [ -n "$GATEWAY_URL$gateway_secret" ]; then
       printf 'gateway:\n'
       if [ -n "$GATEWAY_URL" ]; then printf '  apiBase: "%s"\n' "$GATEWAY_URL"; fi
-      if [ -n "$GATEWAY_DEFAULT_MODEL" ]; then printf '  defaultModel: "%s"\n' "$GATEWAY_DEFAULT_MODEL"; fi
       if [ -n "$gateway_secret" ]; then printf '  existingSecret: %s\n' "$gateway_secret"; fi
     fi
     printf 'otel:\n  endpoint: "%s"\n' "$MOYAI_OTEL_ENDPOINT"

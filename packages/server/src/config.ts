@@ -97,15 +97,6 @@ const HindsightEndpoint = McpEndpointSchema.extend({
     .transform(url => `${url}/`),
 })
 
-function parseJsonSetting(raw: string | undefined, setting: string): unknown {
-  if (raw === undefined) return undefined
-  try {
-    return JSON.parse(raw)
-  } catch {
-    throw new Error(`${setting} must be a JSON object`)
-  }
-}
-
 export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
 
 const ConfigSchema = z.object({
@@ -113,6 +104,7 @@ const ConfigSchema = z.object({
   httpDrainSeconds: z.coerce.number().int().min(1).max(2147483).default(45),
   host: z.string().default("0.0.0.0"),
   publicUrl: z.string().default("http://localhost:8787"),
+  previewDomain: z.string().toLowerCase().regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/).optional(),
   internalUrl: z.string().default("http://localhost:8787"),
   databaseUrl: z.string().trim().optional(),
   databasePoolMax: z.coerce.number().int().min(2).default(10),
@@ -131,10 +123,10 @@ const ConfigSchema = z.object({
   openSandboxProtocol: z.enum(["http", "https"]).default("http"),
   openSandboxReadyTimeoutSeconds: z.coerce.number().int().positive().default(180),
   openSandboxRequireRunnerSandboxId: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
-  openSandboxWarmPoolMin: z.coerce.number().int().min(0).max(10).default(2),
-  openSandboxWarmPoolMax: z.coerce.number().int().min(0).max(10).default(10),
-  openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).max(10).default(3),
-  openSandboxReadyReserve: z.coerce.number().int().min(17).max(100).optional(),
+  openSandboxWarmPoolMin: z.coerce.number().int().min(0).default(2),
+  openSandboxWarmPoolMax: z.coerce.number().int().min(0).default(10),
+  openSandboxWarmPoolMaxConcurrentCreates: z.coerce.number().int().min(1).default(3),
+  openSandboxReadyReserve: z.coerce.number().int().min(17).optional(),
   // queue keeps a durable caller's overflowing turn parked as queued until a
   // compatible ready warm sandbox appears; create falls back to one per turn.
   openSandboxWarmPoolOverflow: z.enum(["queue", "create"]).default("queue"),
@@ -158,7 +150,7 @@ const ConfigSchema = z.object({
   gatewayLoginRegistration: z.string().optional(),
   litellmApiKey: z.string().default(""),
   gatewayRequestTagsEnabled: z.enum(["true", "false"]).default("true").transform(value => value === "true"),
-  gatewayExtraRequestTags: z.array(z.string().regex(/^[\x20-\x7e]+$/, "Gateway tags must contain only printable ASCII characters")),
+  gatewayExtraRequestTags: z.array(z.string().regex(/^[\x20-\x7e]+$/, "Gateway tags must contain only printable ASCII characters")).default([]),
   anthropicApiKey: z.string().optional(),
   defaultModel: z.string().default("anthropic/claude-fable-5"),
 
@@ -169,7 +161,6 @@ const ConfigSchema = z.object({
   githubAppPrivateKey: z.string().optional(),
   githubUserAppClientId: z.string().optional(),
   githubUserAppClientSecret: z.string().optional(),
-  githubWebhookSecret: z.string().min(1).optional(),
 
   // Inbound automation verification (required outside isolated dev deployments).
   slackSigningSecret: z.string().min(1).optional(),
@@ -177,6 +168,13 @@ const ConfigSchema = z.object({
     clientId: z.string().min(1),
     clientSecret: z.string().min(1),
     signingSecret: z.string().min(1),
+  }).optional(),
+  /** Microsoft Teams bot (Azure Bot registration). Off unless both ID and password are set. */
+  teams: z.object({
+    appId: z.string().min(1),
+    appPassword: z.string().min(1),
+    tenantId: z.string().min(1).optional(),
+    allowedTenants: z.array(z.string().min(1)),
   }).optional(),
   webhookSecret: z.string().min(1).optional(),
   // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
@@ -245,8 +243,6 @@ function ssoSeed(env: NodeJS.ProcessEnv): SsoSeed | undefined {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  const legacyWarmPoolSize = env.MOYAI_OPENSANDBOX_WARM_POOL_SIZE?.trim()
-  const warmPoolMin = env.MOYAI_OPENSANDBOX_WARM_POOL_MIN?.trim()
   let litellmApiBase = env.LITELLM_API_BASE
   let litellmApiUrl: string | undefined
   let litellmSeedBase: string | undefined
@@ -276,6 +272,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     httpDrainSeconds: env.MOYAI_HTTP_DRAIN_SECONDS,
     host: env.HOST,
     publicUrl: env.MOYAI_PUBLIC_URL,
+    previewDomain: env.MOYAI_PREVIEW_DOMAIN?.trim() || undefined,
     internalUrl: env.MOYAI_INTERNAL_URL?.trim() || env.MOYAI_PUBLIC_URL || undefined,
     databaseUrl: env.DATABASE_URL,
     databasePoolMax: env.MOYAI_DATABASE_POOL_MAX?.trim() || undefined,
@@ -290,43 +287,35 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
     runnerBindPrivateKey: env.MOYAI_RUNNER_BIND_PRIVATE_KEY,
     openSandboxProtocol: env.OPENSANDBOX_PROTOCOL,
-    openSandboxReadyTimeoutSeconds: env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS || undefined,
     openSandboxRequireRunnerSandboxId: env.MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID,
-    openSandboxWarmPoolMin: warmPoolMin || legacyWarmPoolSize || undefined,
-    openSandboxWarmPoolMax: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX?.trim()
-      || (!warmPoolMin && legacyWarmPoolSize === "0" ? "0" : undefined),
-    openSandboxWarmPoolMaxConcurrentCreates: env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES?.trim() || undefined,
     openSandboxReadyReserve: env.MOYAI_OPENSANDBOX_READY_RESERVE?.trim() || undefined,
-    openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW?.trim() || undefined,
     sandboxImage: env.MOYAI_SANDBOX_IMAGE,
-    blueprintResources: parseJsonSetting(env.MOYAI_BLUEPRINT_RESOURCES, "MOYAI_BLUEPRINT_RESOURCES"),
-    blueprintIdleTimeouts: parseJsonSetting(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS, "MOYAI_BLUEPRINT_IDLE_TIMEOUTS"),
-    releaseTaskSandboxesAfterTurn: env.MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN,
     sandboxTestServices: sandboxTestServices(env),
-    hindsightMcp: parseJsonSetting(env.MOYAI_HINDSIGHT_MCP, "MOYAI_HINDSIGHT_MCP"),
-    blueprintPrepareCommands: parseJsonSetting(env.MOYAI_BLUEPRINT_PREPARE_COMMANDS, "MOYAI_BLUEPRINT_PREPARE_COMMANDS"),
     sandboxEndpoints: env.MOYAI_SANDBOX_ENDPOINTS,
     sandboxRunnerPort: env.MOYAI_SANDBOX_RUNNER_PORT,
-    sandboxIdleTimeoutSeconds: env.MOYAI_SANDBOX_IDLE_TIMEOUT_SECONDS,
     litellmApiBase,
     litellmApiUrl,
     litellmSeedBase,
     gatewayLoginRegistration: env.MOYAI_GATEWAY_LOGIN_REGISTRATION || undefined,
     litellmApiKey: env.LITELLM_API_KEY,
-    gatewayRequestTagsEnabled: env.MOYAI_GATEWAY_REQUEST_TAGS_ENABLED?.trim().toLowerCase() || undefined,
-    gatewayExtraRequestTags: parseIdList(env.MOYAI_GATEWAY_EXTRA_REQUEST_TAGS),
     anthropicApiKey: env.ANTHROPIC_API_KEY,
-    defaultModel: env.MOYAI_DEFAULT_MODEL,
     githubOrganization: env.GITHUB_ORGANIZATION,
     githubAppId: env.GITHUB_APP_ID,
     githubAppSlug: env.GITHUB_APP_SLUG,
     githubAppPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
     githubUserAppClientId: env.GITHUB_USER_APP_CLIENT_ID,
     githubUserAppClientSecret: env.GITHUB_USER_APP_CLIENT_SECRET,
-    githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET || undefined,
     slackSigningSecret: env.SLACK_SIGNING_SECRET || undefined,
     slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }
+      : undefined,
+    teams: env.TEAMS_APP_ID?.trim() && env.TEAMS_APP_PASSWORD
+      ? {
+        appId: env.TEAMS_APP_ID.trim(), appPassword: env.TEAMS_APP_PASSWORD,
+        tenantId: env.TEAMS_TENANT_ID?.trim() || undefined,
+        // The home tenant is always accepted; TEAMS_ALLOWED_TENANTS adds others.
+        allowedTenants: [...new Set([env.TEAMS_TENANT_ID?.trim(), ...parseIdList(env.TEAMS_ALLOWED_TENANTS)].filter(id => !!id))] as string[],
+      }
       : undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
     a2aSecret: env.MOYAI_A2A_SECRET || undefined,
@@ -335,7 +324,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     s3Region: env.AWS_REGION ?? env.MOYAI_S3_REGION,
     s3Endpoint: env.MOYAI_S3_ENDPOINT,
     checkpointStorage: env.MOYAI_CHECKPOINT_STORAGE?.trim() || undefined,
-    checkpointMaxBytes: env.MOYAI_CHECKPOINT_MAX_BYTES?.trim() || undefined,
     localCheckpointDir: env.MOYAI_LOCAL_CHECKPOINT_DIR,
     authMode: env.MOYAI_AUTH_MODE,
     authProxySecret: env.MOYAI_AUTH_PROXY_SECRET,

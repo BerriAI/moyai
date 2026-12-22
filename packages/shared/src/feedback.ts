@@ -6,7 +6,7 @@ import type { Mention } from "./skills.js"
 export const FeedbackStatusSchema = z.enum(["new", "triaged", "exported", "resolved"])
 export type FeedbackStatus = z.infer<typeof FeedbackStatusSchema>
 
-export const FeedbackSurfaceSchema = z.enum(["web", "slack", "teams"])
+export const FeedbackSurfaceSchema = z.enum(["web", "slack"])
 export type FeedbackSurface = z.infer<typeof FeedbackSurfaceSchema>
 
 export const FEEDBACK_EXPECTATIONS_MAX = 4000
@@ -44,8 +44,9 @@ export function summarizeFeedback({ trajectory: _trajectory, ...summary }: Sessi
 export function feedbackCommand(prompt: string, mentions?: readonly Mention[]): string | undefined {
   const trimmed = prompt.trim()
   const [command] = trimmed.split(/\s/, 1)
-  // "/feedback" stays as a hidden alias of the documented "/flag".
-  if (command !== "/flag" && command !== "/feedback") return undefined
+  // "feedback" stays as a hidden alias of the documented "flag"; the web
+  // composer takes both the ! and / prefixes.
+  if (!/^[!/](?:flag|feedback)$/.test(command)) return undefined
   // A skill mention at the leading token means a skill named "flag" or
   // "feedback" was picked from the hub, not the command typed.
   const leading = prompt.length - prompt.trimStart().length

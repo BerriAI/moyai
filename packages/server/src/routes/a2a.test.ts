@@ -74,6 +74,7 @@ describe("a2a routes", () => {
     const store = new MemoryStore()
     await store.upsertBot(bot())
     await store.upsertBot(bot({ id: "bot-2", name: "Off", enabled: false }))
+    await store.upsertBot(bot({ id: "bot-3", ownerId: "another-user", visibility: "organization" }))
     const server = app(store, { env: { ...secretEnv, MOYAI_PUBLIC_URL: "https://moyai.example.test/" } })
     const card = await server.inject({ method: "GET", url: "/a2a/bots/bot-1/.well-known/agent-card.json", headers: bearer })
     assert.equal(card.statusCode, 200)
@@ -84,6 +85,10 @@ describe("a2a routes", () => {
     assert.equal(body.capabilities.streaming, false)
     const disabled = await server.inject({ method: "GET", url: "/a2a/bots/bot-2/.well-known/agent-card.json", headers: bearer })
     assert.equal(disabled.statusCode, 404)
+    const otherOwner = await server.inject({ method: "GET", url: "/a2a/bots/bot-3/.well-known/agent-card.json", headers: bearer })
+    assert.equal(otherOwner.statusCode, 404)
+    const delegate = await server.inject({ method: "POST", url: "/a2a/bots/bot-3", headers: bearer, payload: sendMessage("Review") })
+    assert.equal(delegate.statusCode, 404)
   })
 
   it("advertises the configured A2A URL instead of the public URL", async () => {

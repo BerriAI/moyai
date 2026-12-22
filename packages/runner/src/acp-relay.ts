@@ -1,15 +1,25 @@
 import { randomBytes } from "node:crypto"
+import { once } from "node:events"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { applyModelPolicy, GATEWAY_REQUEST_BYTES, type ModelPolicy } from "@moyai/shared"
+import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, SCRIPT_GATEWAY_PATHS, type GatewayMcpAuthFailure, type ModelPolicy } from "@moyai/shared"
 import type { McpServer } from "@agentclientprotocol/sdk/unstable"
 import { Agent } from "undici"
 import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
+import { artifactHttpErrorClass, isArtifactTool } from "./artifact-tool-errors.js"
+import { failedTool } from "./tool-errors.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
+const relayPorts = new Set<number>()
+export const isAcpRelayPort = (port: number) => relayPorts.has(port)
 type Endpoint = { url: string; headers: Record<string, string> }
-type Gateway = Endpoint & { codexCatalog?: boolean; modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy } }
+type Gateway = Endpoint & {
+  scriptToken?: string
+  codexCatalog?: boolean
+  geminiModel?: string
+  modelMetadata?: { selected: string; nonChat: string[]; policy?: ModelPolicy }
+}
 type Route = {
   initialize?: string
   initialized?: string
@@ -25,7 +35,9 @@ type ActiveTurn = {
   traceHeaders: Record<string, string>
   onActivity?: () => void
   discoveryOnly?: boolean
+  blockedMcp?: Map<string, GatewayMcpAuthFailure>
   lastGatewayError?: GatewayError
+  modelGate?: { holds: number; ready: AbortController }
 }
 
 async function* tapStream(
@@ -80,6 +92,39 @@ const forwardHeaders = [
 const responseHeaders = ["content-type", "retry-after", "allow"] as const
 const artifactUploadPath = "/public/artifact/upload"
 const gatewayMcpPath = "/api/internal/gateway/mcp"
+class McpAuthRejected extends Error {
+  constructor(readonly failure: GatewayMcpAuthFailure) { super(failure.error) }
+}
+
+function mcpAuthFailure(endpoint: Endpoint, response: Response): GatewayMcpAuthFailure | undefined {
+  if (!endpoint.url.endsWith(gatewayMcpPath) || response.status !== 401) return
+  const code = response.headers.get(GATEWAY_MCP_ERROR_HEADER)
+  if (code === GATEWAY_MCP_AUTH_EXPIRED.code) return GATEWAY_MCP_AUTH_EXPIRED
+  if (code === GATEWAY_MCP_CREDENTIAL_REJECTED.code) return GATEWAY_MCP_CREDENTIAL_REJECTED
+}
+
+function sendMcpAuthFailure(reply: ServerResponse, failure: GatewayMcpAuthFailure, method?: string, id?: unknown, artifact?: boolean) {
+  const headers = { "content-type": "application/json", "cache-control": "no-store" }
+  if (method === "tools/call" && (typeof id === "number" || typeof id === "string")) {
+    // A tool failure is a result for the agent, not a broken MCP transport.
+    reply.writeHead(200, headers).end(JSON.stringify({
+      jsonrpc: "2.0", id, result: artifact ? failedTool(`artifact.${failure.code}`, failure.error)
+        : { isError: true, content: [{ type: "text", text: failure.error }] },
+    }))
+  } else {
+    reply.writeHead(401, { ...headers, [GATEWAY_MCP_ERROR_HEADER]: failure.code })
+      .end(JSON.stringify(failure))
+  }
+}
+
+function forwardedHeaders(request: IncomingMessage) {
+  const headers = new Headers()
+  for (const key of forwardHeaders) {
+    const value = request.headers[key]
+    if (typeof value === "string") headers.set(key, value)
+  }
+  return headers
+}
 
 async function requestBody(request: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = []
@@ -93,6 +138,9 @@ async function requestBody(request: IncomingMessage): Promise<string> {
 }
 
 export class AcpRelaySession {
+  // This opaque loopback key lives as long as the ACP process. The actual
+  // script grant is installed only for the active turn and never enters its env.
+  readonly scriptKey = randomBytes(32).toString("base64url")
   private active?: ActiveTurn
   private cleanup?: Promise<void>
   private readonly routes = new Map<string, Route>()
@@ -129,6 +177,21 @@ export class AcpRelaySession {
 
   setTraceHeaders(headers: Record<string, string>): void {
     if (this.active) this.active.traceHeaders = headers
+  }
+
+  holdModelRequests(): (() => void) | undefined {
+    const turn = this.active
+    if (!turn?.gateway) return
+    const gate = turn.modelGate ??= { holds: 0, ready: new AbortController() }
+    gate.holds++
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (--gate.holds !== 0) return
+      turn.modelGate = undefined
+      gate.ready.abort()
+    }
   }
 
   extendDiscovery(servers: HttpMcp[]): boolean {
@@ -179,6 +242,8 @@ export class AcpRelaySession {
       method: "POST", headers: handshakeHeaders, body: route.initialize, signal, redirect: "error",
     })
     await response.body?.cancel()
+    const failure = mcpAuthFailure(endpoint, response)
+    if (failure) throw new McpAuthRejected(failure)
     if (!response.ok) throw new Error("MCP upstream refused session initialization")
     const id = response.headers.get("mcp-session-id") ?? undefined
     if (id && route.initialized) {
@@ -188,9 +253,45 @@ export class AcpRelaySession {
         body: route.initialized, signal, redirect: "error",
       })
       await notify.body?.cancel()
+      const failure = mcpAuthFailure(endpoint, notify)
+      if (failure) throw new McpAuthRejected(failure)
       if (!notify.ok) throw new Error("MCP upstream refused session notification")
     }
     return id
+  }
+
+  async handleScript(endpoint: string, request: IncomingMessage, reply: ServerResponse): Promise<void> {
+    const turn = this.active
+    const gateway = turn?.gateway
+    if (!turn || turn.discoveryOnly || turn.signal.aborted || !gateway?.scriptToken) {
+      reply.writeHead(403).end()
+      return
+    }
+    if (!SCRIPT_GATEWAY_PATHS.includes(endpoint) || request.method !== (endpoint === "models" ? "GET" : "POST")) {
+      reply.writeHead(404).end()
+      return
+    }
+    const disconnected = new AbortController()
+    reply.once("close", () => disconnected.abort())
+    const headers = forwardedHeaders(request)
+    for (const [name, value] of Object.entries(turn.traceHeaders)) headers.set(name, value)
+    headers.set("authorization", `Bearer ${gateway.scriptToken}`)
+    turn.onActivity?.()
+    const response = await fetch(new URL(`scripts/v1/${endpoint}`, gateway.url), {
+      method: request.method, headers, redirect: "error", signal: AbortSignal.any([turn.signal, disconnected.signal]),
+      ...(request.method === "POST" && { body: Readable.toWeb(request), duplex: "half" }),
+    } as RequestInit)
+    for (const name of responseHeaders) {
+      const value = response.headers.get(name)
+      if (value) reply.setHeader(name, value)
+    }
+    reply.writeHead(response.status, { "cache-control": "no-store" })
+    reply.flushHeaders()
+    turn.onActivity?.()
+    if (response.body) {
+      const body = turn.onActivity ? Readable.from(tapStream(response.body, turn.onActivity)) : Readable.fromWeb(response.body)
+      await pipeline(body, reply)
+    } else reply.end()
   }
 
   async handle(path: string, request: IncomingMessage, reply: ServerResponse): Promise<void> {
@@ -200,9 +301,11 @@ export class AcpRelaySession {
       return
     }
     const method = request.method ?? ""
-    const model = path.startsWith("gateway/v1/") ? path.slice("gateway/v1/".length) : ""
+    const geminiModel = method === "POST" && /^gateway\/v1beta\/models\/[\w.-]+:streamGenerateContent$/.test(path)
+      ? turn.gateway?.geminiModel : undefined
+    const model = geminiModel ? "gemini/streamGenerateContent" : path.startsWith("gateway/v1/") ? path.slice("gateway/v1/".length) : ""
     const name = path.startsWith("mcp/") ? path.slice("mcp/".length) : ""
-    const endpoint = model && modelPaths.get(model) === method ? turn.gateway : name ? turn.mcp.get(name) : undefined
+    const endpoint = geminiModel || (model && modelPaths.get(model) === method) ? turn.gateway : name ? turn.mcp.get(name) : undefined
     if (!endpoint || (name && !["GET", "POST", "DELETE"].includes(method))) {
       reply.writeHead(404).end()
       return
@@ -211,27 +314,30 @@ export class AcpRelaySession {
     const disconnected = new AbortController()
     reply.once("close", () => disconnected.abort())
     const signal = AbortSignal.any([disconnected.signal, turn.signal])
-    const headers = new Headers()
-    for (const key of forwardHeaders) {
-      const value = request.headers[key]
-      if (typeof value === "string") headers.set(key, value)
-    }
+    const headers = forwardedHeaders(request)
     for (const [key, value] of Object.entries({ ...endpoint.headers, ...turn.traceHeaders })) headers.set(key, value)
 
     let data: string | undefined
     let route: Route | undefined
     let rpc: string | undefined
+    let rpcId: unknown
+    let artifact = false
+    const blockMcp = (failure: GatewayMcpAuthFailure) => {
+      (turn.blockedMcp ??= new Map()).set(name, failure)
+      sendMcpAuthFailure(reply, failure, rpc, rpcId, artifact)
+    }
     if (name) {
       route = this.routes.get(name) ?? {}
       this.routes.set(name, route)
       const supplied = request.headers["mcp-session-id"]
-      if (supplied !== undefined && (!route.localId || supplied !== route.localId)) {
-        reply.writeHead(404).end()
-        return
-      }
       if (method === "POST") {
         data = await requestBody(request)
-        try { rpc = (JSON.parse(data) as { method?: string } | null)?.method } catch {
+        try {
+          const message = JSON.parse(data) as { method?: string; id?: unknown; params?: { name?: unknown } } | null
+          rpc = message?.method
+          rpcId = message?.id
+          artifact = rpc === "tools/call" && endpoint.url.endsWith(gatewayMcpPath) && isArtifactTool(message?.params?.name)
+        } catch {
           reply.writeHead(400).end()
           return
         }
@@ -241,6 +347,15 @@ export class AcpRelaySession {
         reply.writeHead(403).end()
         return
       }
+      const blocked = turn.blockedMcp?.get(name)
+      if (blocked) {
+        sendMcpAuthFailure(reply, blocked, rpc, rpcId, artifact)
+        return
+      }
+      if (supplied !== undefined && (!route.localId || supplied !== route.localId)) {
+        reply.writeHead(404).end()
+        return
+      }
       if (supplied) {
         let session = turn.sessions.get(name)
         if (!session && (method === "POST" || method === "GET") && route.initialize) {
@@ -248,7 +363,12 @@ export class AcpRelaySession {
           turn.sessions.set(name, session)
           void session.catch(() => { if (turn.sessions.get(name) === session) turn.sessions.delete(name) })
         }
-        const id = await session
+        let id: string | undefined
+        try { id = await session } catch (err) {
+          if (!(err instanceof McpAuthRejected)) throw err
+          blockMcp(err.failure)
+          return
+        }
         if (!id && method !== "POST") {
           reply.writeHead(method === "GET" ? 405 : 404).end()
           return
@@ -257,21 +377,44 @@ export class AcpRelaySession {
       }
     }
     const metadata = model ? turn.gateway?.modelMetadata : undefined
-    if (metadata?.policy && method === "POST" && model !== "messages/count_tokens") {
+    if (geminiModel || (metadata?.policy && method === "POST" && model !== "messages/count_tokens")) {
       data = await requestBody(request)
       try {
         const body = JSON.parse(data) as Record<string, unknown> | null
-        if (body?.model === metadata.selected) data = JSON.stringify(applyModelPolicy(model, body, metadata.policy))
+        if (body && typeof body === "object" && !Array.isArray(body) && (geminiModel || body.model === metadata?.selected)) {
+          data = JSON.stringify(applyModelPolicy(model, body, metadata?.policy))
+        }
       } catch {
         // Let the gateway handle an invalid request as it does without metadata.
       }
     }
+    while (model && method === "POST" && turn.modelGate) {
+      await once(turn.modelGate.ready.signal, "abort", { signal })
+    }
     signal.throwIfAborted()
-    const response = await fetch(model ? endpoint.url + "/" + model : endpoint.url, {
+    const upstream = geminiModel
+      ? endpoint.url.replace(/\/v1\/?$/, "") + `/v1beta/models/${encodeURIComponent(geminiModel)}:streamGenerateContent?alt=sse`
+      : model ? endpoint.url + "/" + model : endpoint.url
+    const response = await fetch(upstream, {
       method, headers, signal, redirect: "error",
       ...(name === "wait" && rpc === "tools/call" ? { dispatcher: waitDispatcher } : {}),
       ...(method === "POST" ? { body: data ?? Readable.toWeb(request), duplex: "half" } : {}),
     } as RequestInit)
+    const failure = name ? mcpAuthFailure(endpoint, response) : undefined
+    if (failure) {
+      await response.body?.cancel()
+      blockMcp(failure)
+      return
+    }
+    const mcpSessionLost = response.status === 404 && headers.has("mcp-session-id")
+    if (artifact && !mcpSessionLost && response.status >= 400 && (typeof rpcId === "string" || typeof rpcId === "number")) {
+      await response.body?.cancel()
+      reply.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify({
+        jsonrpc: "2.0", id: rpcId, result: failedTool(artifactHttpErrorClass(response.status),
+          `LiteLLM could not complete this MCP request (HTTP ${response.status}).`),
+      }))
+      return
+    }
     if (route && response.ok) {
       if (rpc === "initialize") {
         route.initialize = data
@@ -383,6 +526,7 @@ async function relayArtifactUpload(target: string, path: string, query: string, 
 
 export class AcpRelay {
   private readonly sessions = new Map<string, AcpRelaySession>()
+  private readonly scripts = new Map<string, AcpRelaySession>()
   private readonly server = createServer((req, res) => {
     const url = req.url ?? ""
     const path = url.split("?", 1)[0]
@@ -406,12 +550,16 @@ export class AcpRelay {
       return
     }
     const [, secret, ...parts] = path.split("/")
-    const session = this.sessions.get(secret)
+    const script = secret === "v1"
+    const auth = req.headers.authorization
+    const session = script ? this.scripts.get(auth?.startsWith("Bearer ") ? auth.slice(7) : "") : this.sessions.get(secret)
     if (!session) {
-      res.writeHead(404).end()
+      res.writeHead(script ? 401 : 404).end()
       return
     }
-    void session.handle(parts.join("/"), req, res).catch(fail)
+    const endpoint = parts.join("/")
+    const result = script ? session.handleScript(endpoint, req, res) : session.handle(endpoint, req, res)
+    void result.catch(fail)
   })
   private listening?: Promise<string>
 
@@ -421,6 +569,8 @@ export class AcpRelay {
       this.server.listen(0, "127.0.0.1", () => {
         const address = this.server.address()
         if (!address || typeof address === "string") return reject(new Error("ACP relay did not bind"))
+        relayPorts.add(address.port)
+        this.server.once("close", () => relayPorts.delete(address.port))
         this.server.unref()
         resolve(`http://127.0.0.1:${address.port}`)
       })
@@ -430,7 +580,11 @@ export class AcpRelay {
 
   open(base: string): AcpRelaySession {
     const secret = randomBytes(32).toString("base64url")
-    const session = new AcpRelaySession(base + "/" + secret, () => this.sessions.delete(secret))
+    const session = new AcpRelaySession(base + "/" + secret, () => {
+      this.sessions.delete(secret)
+      this.scripts.delete(session.scriptKey)
+    })
+    this.scripts.set(session.scriptKey, session)
     this.sessions.set(secret, session)
     return session
   }

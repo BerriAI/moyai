@@ -10,7 +10,7 @@ import {
 import type { Store } from "./db/store.js"
 
 export const FEEDBACK_ACK = "Thanks — this session is flagged for review. Admins can find it under Settings → Feedback."
-export const FEEDBACK_USAGE = "Add what you expected: `/flag <what should have happened>`."
+export const FEEDBACK_USAGE = "Add what you expected: `!flag <what should have happened>`."
 
 /**
  * Freezes the session up to its current event as an ATIF trajectory and files
@@ -21,15 +21,15 @@ export async function captureSessionFeedback(
   store: Pick<Store, "listEvents" | "recordSessionFeedback">,
   session: Session,
   input: { expectations: string; reporter: string; surface: FeedbackSurface },
-  deliveryKey?: string,
+  slackDeliveryKey?: string,
 ): Promise<SessionFeedback> {
   const snapshotSeq = session.latestEventSeq
   const events = await store.listEvents(session.id, 0, undefined, snapshotSeq)
   const createdAt = new Date().toISOString()
   const trajectory = renderAtifTrajectory(session, events, { ...input, reportedAt: createdAt })
   return store.recordSessionFeedback({
-    // A retried delivery must keep the original snapshot, even if its acknowledgement failed.
-    id: deliveryKey ? `fb-${createHash("sha256").update(deliveryKey).digest("hex")}` : `fb-${randomUUID()}`,
+    // A retried Slack delivery must keep the original snapshot, even if its acknowledgement failed.
+    id: slackDeliveryKey ? `fb-${createHash("sha256").update(slackDeliveryKey).digest("hex")}` : `fb-${randomUUID()}`,
     sessionId: session.id,
     sessionTitle: session.title,
     reporter: input.reporter,

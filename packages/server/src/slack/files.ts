@@ -1,4 +1,4 @@
-import { imageType } from "../workspace/image.js"
+import { imageType } from "../image-type.js"
 import { extname } from "node:path"
 import { Readable } from "node:stream"
 import { setTimeout as delay } from "node:timers/promises"
@@ -8,7 +8,7 @@ import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
 import { SlackAvatar, SlackDownload, SlackUpload } from "@moyai/shared"
 import type { AttachmentStore } from "../db/attachments.js"
-import { definitelyRejected, digestOf, UnpublishedDeliveryError } from "../workspace/delivery.js"
+import { definitelyRejected, digestOf, UnpublishedDeliveryError } from "./delivery.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
 
@@ -234,7 +234,7 @@ async function confirmFileShare(bot: WebClient, fileId: string, channel: string,
   const unconfirmed = () => new WorkspaceError("Slack file share unconfirmed.", 409)
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)])
   const client = filePublisher(bot, deadline)
-  for (const wait of [0, 250, 500, 1_000]) {
+  for (const wait of [0, 250, 500, 1_000, 1_000, 1_500, 2_000]) {
     if (wait) await delay(wait, undefined, { signal: deadline }).catch(() => { throw unconfirmed() })
     const result = await client.files.info({ file: fileId }).catch(error => {
       if (error instanceof WebAPIPlatformError) {
@@ -328,7 +328,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
     routes.post("/api/internal/slack/attachments", (request, reply) =>
       serveAttachment(reply, request.body, async () => {
         const access = await tools.access(request.headers.authorization)
-        if (!access?.fromSlack || !access.origin) throw denied()
+        if (!access?.fromSlack || !access.origin || access.wake) throw denied()
         return {
           sessionId: access.sessionId, installation: access.binding.installation, attachments: access.attachments,
           resolve: () => access.resolve({}, "read"),
@@ -338,7 +338,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
       reply.header("cache-control", "private, no-store")
       try {
         const access = await tools.access(request.headers.authorization)
-        if (!access) throw denied()
+        if (!access || access.wake) throw denied()
         return await download(access, request.body, reply)
       } catch (error) { return fail(reply, error) }
     })
@@ -346,7 +346,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
       reply.header("cache-control", "private, no-store")
       try {
         const access = await tools.access(request.headers.authorization)
-        if (!access) throw denied()
+        if (!access || access.wake) throw denied()
         return await avatar(access, request.body, reply)
       } catch (error) { return fail(reply, error) }
     })
@@ -359,7 +359,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
       const signal = cancellation(reply)
       try {
         const access = await tools.access(request.headers.authorization)
-        if (!access) throw denied()
+        if (!access || access.wake) throw denied()
         return await upload(access, length, size, request.body, signal)
       } catch (error) { return fail(reply, error) }
     })

@@ -1,58 +1,78 @@
 import React from "react"
-import { ArrowLeft, BookOpen, ExternalLink, File, LockKeyhole, Plus, RefreshCw } from "lucide-react"
+import { ArrowLeft, BookOpen, File, LockKeyhole, Plus, RefreshCw } from "lucide-react"
 import { SkillRefSchema, type Skill, type SkillDetail, type SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { SkillEditor, SkillOptions, SkillSubmissions } from "./SkillManagement"
+import { useGatewayActions } from "./gatewayActions"
+import { SkillComposer } from "./SkillComposer"
 import { useSkillCatalog } from "./useSkillCatalog"
 import "./skills.css"
 
 interface SkillsProps {
   onUse: (skill: SkillRef) => void
   hubUrl?: string
+  query: string
+  skillName: string | null
+  onQueryChange: (query: string) => void
+  onPreviewChange: (skillName: string | null) => void
 }
 
-export function SkillsPanel({ onUse, hubUrl }: SkillsProps) {
-  const [query, setQuery] = React.useState("")
+export function SkillsPanel({ onUse, hubUrl, query, skillName, onQueryChange, onPreviewChange }: SkillsProps) {
+  const actions = useGatewayActions()?.skills
+  const [submissions, setSubmissions] = React.useState(false)
+  const [managing, setManaging] = React.useState<Skill>()
+  const [message, setMessage] = React.useState("")
+  const done = (message: string) => {
+    setMessage(message)
+    setManaging(undefined)
+    setAdding(false)
+    setImporting(false)
+    setSubmissions(false)
+    onPreviewChange(null)
+    refresh()
+  }
   const [adding, setAdding] = React.useState(false)
-  const [preview, setPreview] = React.useState<Skill>()
-  const { page, refresh } = useSkillCatalog(query)
+  const [importing, setImporting] = React.useState(false)
+  const { page, refresh } = useSkillCatalog(skillName ? undefined : query)
   const loading = !page || page.loading
   const attach = (skill: Skill) => onUse(SkillRefSchema.parse(skill))
 
-  return <div key={preview?.name} className="management-panel skills-panel">
+  return <div key={skillName} className="management-panel skills-panel">
     <div className="panel-content">
-      {preview ? <SkillPreview skill={preview} onBack={() => setPreview(undefined)} onUse={attach} /> : <>
+      {message && <p role="status" className="management-muted">{message}</p>}
+      {skillName ? <SkillPreview name={skillName} onBack={() => onPreviewChange(null)} onUse={attach} actions={actions ?? []} done={done} /> : <>
         <PanelHeader title="Skills">
           <Button variant="ghost" size="icon" aria-label="Refresh skills" title="Refresh skills"
             onClick={refresh} disabled={loading}><RefreshCw className={loading ? "spinning" : undefined} /></Button>
-          <Button aria-expanded={adding} aria-controls={adding ? "add-skill" : undefined} onClick={() => setAdding(!adding)}>
+          {actions?.includes("submissions") && <Button variant="outline" onClick={() => setSubmissions(true)}>Submissions</Button>}
+          {actions?.includes("upload") && <Button variant="outline" onClick={() => setImporting(true)}>Import</Button>}
+          {(!actions || actions.includes("upload")) && <Button aria-haspopup="dialog" onClick={() => setAdding(true)}>
             <Plus />Add skill
-          </Button>
-        </PanelHeader>
-        {adding && <section id="add-skill" className="skill-setup">
-          <div>
-            <p>Register a ZIP with <code>SKILL.md</code> at the root or import a URL in LiteLLM Skills Hub.</p>
-            <small>Internal users need admin approval. Refresh after publication.</small>
-          </div>
-          {hubUrl && <Button asChild variant="outline">
-            <a href={hubUrl} target="_blank" rel="noreferrer">Open Skills Hub <ExternalLink /></a>
           </Button>}
-        </section>}
+        </PanelHeader>
+        {actions && submissions && <SkillSubmissions actions={actions} done={done} close={() => setSubmissions(false)} />}
+        {actions && importing && actions.includes("upload") && <SkillEditor actions={actions} done={done} close={() => setImporting(false)} />}
+        {adding && <SkillComposer hubUrl={hubUrl} onCancel={() => setAdding(false)}
+          onSaved={(name, pending) => done(pending ? `Submitted "${name}" for admin approval.` : `Saved "${name}".`)} />}
         <div className="management-toolbar">
-          <SearchField placeholder="Search skills" value={query} onChange={setQuery} />
+          <SearchField placeholder="Search skills" value={query} onChange={onQueryChange} />
           <span className="management-muted">Type / in chat</span>
         </div>
+        {actions && managing && <SkillOptions skill={managing} actions={actions} done={done} close={() => setManaging(undefined)} />}
         <div className="skill-library">
           {page?.skills.map(skill => <div className="management-row skill-row" key={skill.name}>
             <BookOpen size={19} aria-hidden />
             <div className="management-row-copy">
-              <button type="button" disabled={!skill.portable} onClick={() => setPreview(skill)}>
+              <button type="button" disabled={!skill.portable} onClick={() => onPreviewChange(skill.name)}>
                 {skill.name}
                 {skill.visibility === "private" && <LockKeyhole size={13} aria-label="Private" />}
               </button>
               <p>{skill.portable ? skill.description : "No downloadable SKILL.md"}</p>
             </div>
+            {actions?.includes("download") && <Button variant="ghost" size="sm" aria-label={`Manage ${skill.name}`}
+              onClick={() => setManaging(skill)}>Manage</Button>}
             {skill.portable && <Button variant="ghost" size="sm" aria-label={`Use ${skill.name} in chat`}
               onClick={() => attach(skill)}>Use in chat</Button>}
           </div>)}
@@ -66,7 +86,8 @@ export function SkillsPanel({ onUse, hubUrl }: SkillsProps) {
   </div>
 }
 
-function SkillPreview({ skill, onBack, onUse }: { skill: Skill; onBack: () => void; onUse: (skill: Skill) => void }) {
+function SkillPreview({ name, onBack, onUse, actions, done }: { actions: string[]; done: (message: string) => void; name: string; onBack: () => void; onUse: (skill: Skill) => void }) {
+  const [dialog, show] = React.useState<"edit" | "options">()
   const [detail, setDetail] = React.useState<SkillDetail>()
   const [error, setError] = React.useState("")
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
@@ -75,20 +96,26 @@ function SkillPreview({ skill, onBack, onUse }: { skill: Skill; onBack: () => vo
     const controller = new AbortController()
     const { signal } = controller
     setError("")
-    void api.skill(skill.name, signal)
+    setDetail(undefined)
+    void api.skill(name, signal)
       .then(result => { if (!signal.aborted) setDetail(result) })
       .catch(err => { if (!signal.aborted) setError(errorMessage(err)) })
     return () => controller.abort()
-  }, [skill.name, retry])
+  }, [name, retry])
 
   return <>
     <Button className="skill-back" variant="ghost" onClick={onBack}><ArrowLeft /> All skills</Button>
-    <PanelHeader title={skill.name} description={(detail?.skill ?? skill).description}>
+    <PanelHeader title={name} description={detail?.skill.description}>
+      {detail && <Button variant="ghost" size="icon" aria-label="Refresh skill" title="Refresh skill" onClick={refresh}><RefreshCw /></Button>}
+      {actions.includes("download") && <Button variant="outline" disabled={!detail} onClick={() => show("options")}>Manage</Button>}
+      {actions.includes("replace_archive") && detail?.skill.updatedAt && <Button variant="outline" onClick={() => show("edit")}>Edit</Button>}
       <Button disabled={!detail} onClick={() => detail && onUse(detail.skill)}>Use in chat</Button>
     </PanelHeader>
+    {detail && dialog === "edit" && <SkillEditor detail={detail} actions={actions} done={done} close={() => show(undefined)} />}
+    {detail && dialog === "options" && <SkillOptions skill={detail.skill} actions={actions} done={done} close={() => show(undefined)} />}
     {detail ? <div className="skill-preview">
       <div className="skill-files">
-        {skill.version && <span>v{skill.version.replace(/^v/, "")}</span>}
+        {detail.skill.version && <span>v{detail.skill.version.replace(/^v/, "")}</span>}
         {detail.files.map(file => <span key={file}><File size={13} />{file}</span>)}
       </div>
       <pre tabIndex={0} aria-label="SKILL.md">{detail.instructions}</pre>

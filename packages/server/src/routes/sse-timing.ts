@@ -31,7 +31,24 @@ function classify(frame: Buffer) {
   return { kind: "other" }
 }
 
-export function observeAnthropicSse(source: Readable, span: Span): Readable {
+type TokenObserver = (kind: string, receivedAt: number) => void
+
+export function observeFirstChunk(source: Readable, onFirstToken: TokenObserver): Readable {
+  let seen = false
+  const stream = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      if (!seen && chunk.length) {
+        seen = true
+        onFirstToken("chunk", performance.timeOrigin + performance.now())
+      }
+      done(null, chunk)
+    },
+  })
+  pipeline(source, stream, () => {})
+  return stream
+}
+
+export function observeAnthropicSse(source: Readable, span: Span, onFirstToken?: TokenObserver): Readable {
   const frame = Buffer.alloc(MAX_FRAME_BYTES)
   let frameBytes = 0
   let lineBytes = 0
@@ -66,6 +83,7 @@ export function observeAnthropicSse(source: Readable, span: Span): Readable {
             if (!firstContent && (kind === "thinking" || kind === "tool_use" || kind === "text")) {
               firstContent = true
               span.addEvent("sse.first_content", attrs, receivedAt)
+              onFirstToken?.(event.textDelta ? "text_delta" : kind, receivedAt)
             }
             if (!firstThinkingStart && event.thinkingStart) {
               firstThinkingStart = true

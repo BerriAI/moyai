@@ -1,15 +1,18 @@
 import React from "react"
-import { ArrowDown, ArrowUpRight, Check, Copy, Download, LoaderCircle } from "lucide-react"
+import { ArrowDown, ArrowUpRight, Check, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
 import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
+import { UploadedFiles } from "./Attachment"
 import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
-import { WorkspaceMessage } from "./WorkspaceThread"
-import type { WorkspaceMessageView } from "./workspaceTimeline"
+import { SlackMessage } from "./SlackThread"
+import type { SlackMessageView } from "./slackTimeline"
 import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { ErrorNotice } from "./ManagementUI"
+import { Button } from "@/components/ui/button"
+import { tabHref, type ArtifactTab } from "./artifactTabs"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -52,15 +55,20 @@ function CompactionBanner({ startedAt }: { startedAt: string }) {
   )
 }
 
-function GeneratedImage({ sessionId, name }: { sessionId: string; name: string }) {
+// An image or video the agent showed in chat: a relay-generated image, or a file shared with send_file.
+function SharedMedia({ url, kind, filename, text, label = filename }: {
+  url: string; kind: "image" | "video"; filename: string; text?: string; label?: string
+}) {
   const [failed, setFailed] = React.useState(false)
-  const url = `/api/sessions/${encodeURIComponent(sessionId)}/images/${name}`
-  if (failed) return <span className="management-muted">Image unavailable</span>
+  if (failed) return <span className="management-muted">{kind === "video" ? "Video" : "Image"} unavailable</span>
   return <figure className="generated-image">
-    <a href={url} target="_blank" rel="noreferrer" aria-label="Open full-size image">
-      <img src={url} alt="Generated image" loading="lazy" onError={() => setFailed(true)} />
-    </a>
-    <a href={url} download={name} className="copy-response"><Download size={15} />Download</a>
+    {kind === "video"
+      ? <video src={url} controls preload="metadata" playsInline aria-label={label} onError={() => setFailed(true)} />
+      : <a href={url} target="_blank" rel="noreferrer" aria-label="Open full-size image">
+        <img src={url} alt={label} loading="lazy" onError={() => setFailed(true)} />
+      </a>}
+    {text && <figcaption>{text}</figcaption>}
+    <a href={url} download={filename} className="copy-response"><Download size={15} />Download</a>
   </figure>
 }
 
@@ -79,9 +87,10 @@ interface TranscriptProps {
   onSelectSession: (id: string) => void
   onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
+  onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => void
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
@@ -121,24 +130,42 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
             reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
-          if (item.kind === "image") return <GeneratedImage key={item.id} sessionId={item.sessionId} name={item.name} />
+          if (item.kind === "image") return <SharedMedia key={item.id} kind="image" filename={item.name} label="Generated image"
+            url={`/api/sessions/${encodeURIComponent(item.sessionId)}/images/${item.name}`} />
+          if (item.kind === "media") return <SharedMedia key={item.id} kind={item.file.kind} filename={item.file.filename}
+            text={item.file.text} url={`/api/sessions/${encodeURIComponent(item.sessionId)}/media/${item.file.name}`} />
+          if (item.kind === "artifact") return <Button key={item.id} type="button" size="sm" variant="outline"
+            className="publication-chip" title={item.artifact.name} onClick={event => onOpenTab({ kind: "artifact", ...item.artifact }, event.currentTarget)}>
+            <FileText size={15} /><span>{item.artifact.name}</span>
+          </Button>
+          if (item.kind === "preview") {
+            const tab = { kind: "preview" as const, ...item.preview }
+            return <Button key={item.id} asChild size="sm" variant="outline" className="publication-chip">
+              <a href={tabHref(session.id, tab)} title={`Open preview · ${item.preview.name}`} onClick={event => {
+                if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+                event.preventDefault()
+                onOpenTab(tab, event.currentTarget)
+              }}><Globe size={15} /><span>Open preview · {item.preview.name}</span></a>
+            </Button>
+          }
           const { event, event: { id, kind, payload }, text } = item
           if (kind === "task_started" || kind === "task_result") {
             const taskId = String(payload.taskId)
             return <article key={id} className="message task-message">
-              <small>Background task · {String(payload.status ?? "Started")}</small>
+              <small>{payload.automationId ? "Automation" : "Background task"} · {String(payload.status ?? "Started")}</small>
               {sessions.some(s => s.id === taskId)
                 ? <button onClick={() => onSelectSession(taskId)}>{String(payload.title)} <ArrowUpRight size={14} /></button>
                 : <strong>{String(payload.title)}</strong>}
               {text && <ResponseText text={text} sessionId={session.id} media={media} />}
             </article>
           }
-          if (kind === "user_message" && payload.workspaceMessage) return <WorkspaceMessage key={id} sessionId={session.id} message={payload.workspaceMessage as WorkspaceMessageView} />
+          if (kind === "user_message" && payload.slack) return <SlackMessage key={id} sessionId={session.id} message={payload.slack as SlackMessageView} />
           if (kind === "user_message") {
             const queuedRunId = event.runId
             const queuePos = followUpRuns && queuedRunId ? followUpRuns.findIndex(r => r.id === queuedRunId) : -1
             return <article key={id} className="message user-message" aria-label="You">
               <MessageText text={text} mentions={payload.mentions} />
+              {Array.isArray(payload.uploads) && <UploadedFiles sessionId={session.id} seq={event.seq} files={payload.uploads} />}
               {queuePos >= 0 && <span className="queue-badge" role="status">
                 Queued · {queuePos + 1} of {followUpRuns?.length}
                 {queuePos === 0 && activeRunId && queuedRunId && onSendNow && <button
@@ -163,7 +190,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           }
           if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
           if (kind === "status") return <p key={id} role="status" className="management-muted">{text || "Run interrupted"}</p>
-          return <p key={id} className="management-muted">{text || "Agent switched"}</p>
+          return <p key={id} className="management-muted">{text || "Harness switched"}</p>
         })}
         {live && !active && (queued || !streaming) && !compactionStartedAt &&
           <div className="working" role="status"><LoaderCircle size={15} className="spinning" />

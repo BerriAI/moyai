@@ -15,6 +15,7 @@ const contentTypes = new Map([
 ])
 const sidecar = /\.(?:br|gz)$/
 const serverPath = /^(?:api|hooks|v1)(?:\/|$)/
+const spaDetailPath = /^\/(?:sessions|skills)\/[^/]+\/?$/
 const fingerprintedAsset = /^assets\/[^/]+-[\w-]{8}\.(?:js|css)$/
 
 function selectEncoding(header: string | undefined, available: typeof encodings[number][]) {
@@ -31,7 +32,7 @@ function selectEncoding(header: string | undefined, available: typeof encodings[
   return available.sort((a, b) => weight(b.name) - weight(a.name)).find(encoding => weight(encoding.name) > 0)
 }
 
-export async function registerStaticWeb(app: FastifyInstance, dir: string) {
+export async function registerStaticWeb(app: FastifyInstance, dir: string, previewDomain?: string) {
   const root = resolve(dir)
   const files = new Set((await readdir(root, { recursive: true, withFileTypes: true }))
     .filter(entry => entry.isFile())
@@ -49,8 +50,10 @@ export async function registerStaticWeb(app: FastifyInstance, dir: string) {
     },
   }, (req, reply) => {
     const path = req.params["*"]
-    if (serverPath.test(path) || sidecar.test(path)) return reply.callNotFound()
-    const file = files.has(path) ? path : path === "" || (!path.startsWith("assets/")
+    const existingFile = files.has(path)
+    const spaDetail = spaDetailPath.test(req.url.split("?", 1)[0])
+    if (serverPath.test(path) || (sidecar.test(path) && (existingFile || !spaDetail))) return reply.callNotFound()
+    const file = existingFile ? path : spaDetail || path === "" || (!path.startsWith("assets/")
       && path !== "assets" && !posix.extname(path)) ? "index.html" : null
     if (!file || !files.has(file)) return reply.callNotFound()
 
@@ -61,6 +64,9 @@ export async function registerStaticWeb(app: FastifyInstance, dir: string) {
     const encoding = selectEncoding(req.headers["accept-encoding"], available)
     if (!encoding) return reply.code(406).send({ error: "No acceptable content encoding" })
 
+    if (file.endsWith(".html")) {
+      reply.header("content-security-policy", `frame-src ${previewDomain ? `https://*.${previewDomain}` : "'none'"}`)
+    }
     reply.header("cache-control", file.endsWith(".html") ? "no-cache" : fingerprintedAsset.test(file)
       ? "public, max-age=31536000, immutable" : "public, max-age=0")
     if (encoding.suffix && type) {

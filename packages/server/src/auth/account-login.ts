@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type AccountScope, type DelegatedGatewayLogin } from "../gateway/login.js"
+import { gatewayBearerExpiry } from "../gateway/errors.js"
 import { gatewayRoot, signInEndpoint } from "../gateway/url.js"
 import { isDirectProvider } from "../gateway/identity.js"
 import type { AuthUser } from "./auth.js"
@@ -9,6 +10,8 @@ import { AccountError, directoryId, findDirectoryUser } from "./accounts.js"
 import type { GatewaySettings } from "../gateway/settings.js"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+export class GatewayCredentialRejected extends Error {}
 
 export interface LoginProvider {
   startPath: string
@@ -28,6 +31,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
   readonly callbackPath: string
   readonly skillsHubUrl?: string
   readonly mcpDashboardUrl?: string
+  readonly mcpConnectUrl?: string
+  readonly gatewayUiRoot?: string
   private readonly key: Buffer
   private readonly gatewayRoot?: string
 
@@ -46,6 +51,8 @@ export class AccountLogin implements DelegatedGatewayLogin {
       this.gatewayRoot = gatewayRoot(config.litellmApiUrl, "LITELLM_API_URL", { allowHttp: true })
       this.skillsHubUrl = `${this.gatewayRoot}/ui/skills`
       this.mcpDashboardUrl = `${this.gatewayRoot}/ui/mcp-servers`
+      this.mcpConnectUrl = `${this.gatewayRoot}/ui/connect`
+      this.gatewayUiRoot = this.gatewayRoot
     }
   }
 
@@ -126,11 +133,42 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return login.resolveRunRevision(userId, runRevision)
   }
 
+  async sharedMcpDiscoveryScope(userId: string, revision: string): Promise<string | undefined> {
+    // Only replay regular request paths whose credentials can be verified
+    // locally. Personal keys and token-exchange connectors go upstream.
+    if (!revision) return
+    const connection = await this.gateway?.current()
+    if (this.gateway && (connection?.method !== "service-account" || !connection.token)) return
+    const password = await this.passwordAccount(userId, revision, "request", connection)
+    if (!password) {
+      const identity = await (await this.provider.current())?.freshRequestIdentity?.(userId, revision)
+      if (!identity) return
+      await this.assertActive(identity)
+    } else if (!connection && (!this.gatewayRoot || !this.config.litellmApiKey)) {
+      return
+    }
+    return connection?.revision ?? ""
+  }
+
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response> {
-    const password = await this.passwordAccount(userId, revision)
+    // Validate and dispatch against one gateway snapshot, even if the admin
+    // switches authentication methods while the account is being loaded.
+    const connection = await this.gateway?.current()
+    const password = await this.passwordAccount(userId, revision, "request", connection)
     if (this.gateway) {
-      const connection = await this.gateway.current()
       if (!connection) throw Object.assign(new Error("An administrator has not configured the AI gateway."), { statusCode: 503 })
+      if (connection.method === "personal-key") {
+        if (!password) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
+        const personal = await this.gateway.personal(userId, connection)
+        if (!personal) throw new AccountError("Connect your virtual key in Settings → Profile.", 403)
+        if (!password.revision.endsWith(":" + personal.revision)) throw new SignInRequired()
+        const response = await this.gateway.request({ ...connection, token: personal.token }, path, init, onUpstreamRequest)
+        if (response.status === 401) {
+          await response.body?.cancel()
+          throw new AccountError("Gateway access denied. Check your virtual key and its route permissions in Settings → Profile.", 403)
+        }
+        return response
+      }
       if (isDirectProvider(connection.url)) {
         const headers = new Headers(init.headers)
         headers.delete("x-litellm-tags")
@@ -142,9 +180,11 @@ export class AccountLogin implements DelegatedGatewayLogin {
           const login = await this.login()
           await this.assertActive((await login.account(userId, revision)).user)
         }
-        return this.gateway.request(connection, path, init, onUpstreamRequest)
+        return this.configuredGatewayResponse(path, this.gateway.request(connection, path, init, onUpstreamRequest))
       }
-      if (password && connection.original && connection.token) return this.gateway.request(connection, path, init, onUpstreamRequest)
+      if (password && connection.original && connection.token) {
+        return this.configuredGatewayResponse(path, this.gateway.request(connection, path, init, onUpstreamRequest))
+      }
       if (password) {
         throw new AccountError("Sign in with single sign-on to use your team's models.", 403)
       }
@@ -160,30 +200,60 @@ export class AccountLogin implements DelegatedGatewayLogin {
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${this.config.litellmApiKey}`)
     const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" })
+    return this.configuredGatewayResponse(path, fetch(this.gatewayRoot + path, { ...init, headers, signal, redirect: "error" }))
+  }
+
+  private async configuredGatewayResponse(path: string, pending: Promise<Response>): Promise<Response> {
+    const response = await pending
+    if (path === "/mcp" && await gatewayBearerExpiry(response)) {
+      void response.body?.cancel().catch(() => {})
+      throw new GatewayCredentialRejected("LiteLLM rejected the configured gateway credential.")
+    }
+    return response
+  }
+
+  async connectorRequest(userId: string, path: string, init: RequestInit, revision?: string) {
+    const connection = await this.gateway?.current()
+    if (this.gateway && connection?.method === "personal-key") {
+      const password = await this.passwordAccount(userId, revision)
+      if (!password) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
+      return this.request(userId, path, init, password.revision)
+    }
+    if (this.gateway && connection?.method !== "token-exchange") {
+      throw new AccountError("Connect a personal gateway account to manage resources.", 403)
+    }
+    return this.exchange(userId, path, init, revision)
   }
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */
-  async exchange(userId: string, path: string, init: RequestInit = {}): Promise<Response> {
+  async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
+    if ((await this.gateway?.current())?.method === "personal-key") {
+      throw new AccountError("Use your personal virtual key for this gateway.", 403)
+    }
     if (await this.passwordAccount(userId)) {
       throw new AccountError("Sign in with single sign-on to test token exchange.", 403)
     }
     const login = await this.login()
-    await this.assertActive((await login.account(userId)).user)
-    return login.request(userId, path, init)
+    await this.assertActive((await login.account(userId, revision)).user)
+    return login.request(userId, path, init, revision)
   }
 
   private async assertActive(identity: AuthUser) {
     if ((await findDirectoryUser(this.store, directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
   }
 
-  private async passwordAccount(userId: string, expectedRevision?: string, scope: "request" | "account" | "sender" = "request") {
+  private async passwordAccount(
+    userId: string, expectedRevision?: string, scope: "request" | "account" | "sender" = "request",
+    snapshot?: Awaited<ReturnType<GatewaySettings["current"]>>,
+  ) {
     const user = await this.store.getUser(userId)
     if (!user?.passwordHash) return null
     const accountRevision = `password:${user.sessionEpoch}:${user.teamId ?? ""}`
-    const gatewayRevision = scope === "sender" ? undefined : (await this.gateway?.current())?.revision
+    const connection = scope === "sender" ? undefined : snapshot !== undefined ? snapshot : await this.gateway?.current()
+    const personal = connection?.method === "personal-key" ? await this.gateway?.personal(userId, connection) : null
+    const gatewayRevision = personal ? connection!.revision + ":" + personal.revision : connection?.revision
     const revision = gatewayRevision ? `${accountRevision}:${gatewayRevision}` : accountRevision
-    const legacy = scope !== "request" && expectedRevision?.startsWith(`${accountRevision}:`) && UUID.test(expectedRevision.slice(accountRevision.length + 1))
+    const legacy = connection?.method !== "personal-key" && scope !== "request" && expectedRevision?.startsWith(`${accountRevision}:`) && UUID.test(expectedRevision.slice(accountRevision.length + 1))
     if (user.disabled || (expectedRevision && expectedRevision !== revision && !legacy && !(scope === "account" && expectedRevision === accountRevision))) {
       throw new SignInRequired("Sign in to Moyai again.")
     }

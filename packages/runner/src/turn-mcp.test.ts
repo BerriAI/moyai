@@ -6,21 +6,21 @@ import { it } from "node:test"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
 import { createRunnerApp } from "./index.js"
-import { workspaceServer } from "./workspace-server.js"
 
 const http = { mcpCapabilities: { http: true } }
 const gatewayBaseUrl = "https://gateway.example.test/api/internal/gateway/v1"
 const delegation = { url: "https://app.example.test/api/internal/delegation/run-1", token: "example-delegation" }
 const sessionLookup = { url: "https://app.example.test/api/internal/session-lookup/run-1", token: "example-lookup" }
+const knowledge = { url: "https://app.example.test/api/internal/knowledge/run-1", token: "example-knowledge" }
 const orchestration = { url: "https://app.example.test/api/internal/orchestration/run-1", token: "example-orch" }
 const hindsight = { url: "https://memory.example.test/mcp/bank-1", token: "example-memory" }
 
 it("offers each authorized MCP independently and only over negotiated HTTP", () => {
-  const req = { gatewayBaseUrl, gatewayMcpToken: "example-relay", delegation, sessionLookup, orchestration, hindsight }
+  const req = { gatewayBaseUrl, gatewayMcpToken: "example-relay", delegation, sessionLookup, knowledge, orchestration, hindsight }
   assert.deepEqual(turnMcpServers(req), [])
   assert.deepEqual(turnMcpServers(req, { mcpCapabilities: { sse: true } }), [])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl }, http), [])
-  assert.deepEqual(turnMcpServers(req, http).map(s => s.name), ["litellm", "moyai", "sessions", "orchestration", "hindsight"])
+  assert.deepEqual(turnMcpServers(req, http).map(s => s.name), ["litellm", "moyai", "sessions", "knowledge", "orchestration", "hindsight"])
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl, hindsight }, http), [{
     name: "hindsight", type: "http", url: hindsight.url,
     headers: [{ name: "Authorization", value: "Bearer example-memory" }],
@@ -29,6 +29,11 @@ it("offers each authorized MCP independently and only over negotiated HTTP", () 
     name: "sessions", type: "http", url: sessionLookup.url,
     headers: [{ name: "Authorization", value: "Bearer example-lookup" }],
   }])
+  assert.deepEqual(turnMcpServers({ gatewayBaseUrl, knowledge }, http), [{
+    name: "knowledge", type: "http", url: knowledge.url,
+    headers: [{ name: "Authorization", value: "Bearer example-knowledge" }],
+  }])
+  assert.throws(() => turnMcpServers({ gatewayBaseUrl, knowledge: delegation }, http), /Invalid knowledge/)
   assert.deepEqual(turnMcpServers({ gatewayBaseUrl, orchestration }, http), [{
     name: "orchestration", type: "http", url: orchestration.url,
     headers: [{ name: "Authorization", value: "Bearer example-orch" }],
@@ -67,9 +72,6 @@ it("passes fresh credentials to ACP new and load and redacts echoes before strea
     else process.env.MOYAI_INTERNAL_URL = previousServer
     if (previousAllowlist === undefined) delete process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
     else process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = previousAllowlist
-  })
-  assert.deepEqual(workspaceServer("teams", "test-token"), {
-    url: "https://moyai.example/api/internal/teams", token: "test-token",
   })
   const app = createRunnerApp({ workspaceDir })
   const path = process.env.PATH

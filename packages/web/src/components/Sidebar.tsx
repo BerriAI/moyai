@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  Bot, BookOpen, Clock3, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
+  PanelsTopLeft, Bot, BookOpen, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -14,19 +14,19 @@ import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction
 import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
-import { WorkspaceSessions } from "./WorkspaceThread"
+import { SlackSessions } from "./SlackThread"
+import { SlackSyncDialog } from "./SlackSyncDialog"
+import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
 const destinations = [
   ["sessions", "Home", House],
   ["board", "Board", Columns3],
-  ["bots", "Bots", Bot],
-  ["automations", "Automations", Clock3],
+  ["bots", "All Bots", Bot],
   ["skills", "Skills", BookOpen],
+  ["artifacts", "Artifacts", PanelsTopLeft],
   ["integrations", "Integrations", Plug],
 ] as const
-
-export type NavTab = "sessions" | "settings" | typeof destinations[number][0]
 
 interface SidebarProps {
   account?: GatewayAccount
@@ -36,6 +36,7 @@ interface SidebarProps {
   onCloseMobile: () => void
   activeTab: NavTab
   onSelectTab: (tab: NavTab) => void
+  onOpenBots: () => void
   folders: SessionFolder[]
   onOrganized(): Promise<void>
   sessions: Session[]
@@ -182,14 +183,14 @@ export function SidebarPane({ title, className, style, onCollapse, header, child
 }
 
 export function Sidebar({
-  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab,
+  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenBots,
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
   boardScope, onSelectBoardScope, onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
 }: SidebarProps) {
   const [search, setSearch] = React.useState("")
   const [paneWidth, setPaneWidth] = React.useState(savedPaneWidth)
-  const { slack, teams } = React.useContext(WorkspaceSessions)
+  const slack = React.useContext(SlackSessions)
   const [action, setAction] = React.useState<OrganizationAction>()
   const [deleting, setDeleting] = React.useState<Session>()
   const [busy, setBusy] = React.useState(false)
@@ -198,18 +199,17 @@ export function Sidebar({
   const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
   const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
-  const rows = React.useMemo(() => historyRows(sessions, slack, teams), [sessions, slack, teams])
+  const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
   const boardSummary = React.useMemo(
-    () => summarizeBoard(boardTasks(sessions, folders, slack, teams), folders),
-    [sessions, folders, slack, teams],
+    () => summarizeBoard(boardTasks(sessions, folders, slack), folders),
+    [sessions, folders, slack],
   )
   const resolvedBoardScope = React.useMemo(() => resolveBoardScope(boardScope, folders), [boardScope, folders])
 
   function open(id: string | null) {
     setSearch("")
     onSelectSession(id)
-    onSelectTab("sessions")
   }
 
   async function remove() {
@@ -241,15 +241,11 @@ export function Sidebar({
           {mobileOpen && <SidebarToggle collapsed={false} onToggle={onCloseMobile} />}
         </div>
         <nav aria-label="Main navigation">
-          {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) &&
+          {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) && (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
                 if (id === "sessions") return open(null)
-                const recent = id === "bots" && sessions.find(session => session.isBotChat)
-                if (recent) {
-                  if (collapsed) onToggle()
-                  return open(recent.id)
-                }
+                if (id === "bots") { setSearch(""); return onOpenBots() }
                 onSelectTab(id)
               }}>
               <Icon size={18} />
@@ -273,10 +269,11 @@ export function Sidebar({
         onSelectScope={next => { onSelectBoardScope(next); if (mobileOpen) onCloseMobile() }}
         onAction={setAction}
         onMoveToFolder={onMoveSessionToFolder}
+        onOrganized={onOrganized}
       />
     </SidebarPane>}
-    {showList && botChat && <SidebarPane title="Bots" className="bot-sidebar" style={paneStyle}>
-      <BotSidebar current={botChat} sessions={sessions} onOpenSession={open} onManage={() => onSelectTab("bots")}
+    {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
+      <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")}
         collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
     </SidebarPane>}
     {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle} onCollapse={mobileOpen ? undefined : onToggle}
@@ -304,8 +301,11 @@ export function Sidebar({
       </div>
     </SidebarPane>}
     {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
-    {activeAction && <OrganizeDialog action={activeAction} folders={folders} entity={activeTab === "board" ? "project" : "folder"} onClose={clearAction}
-      onSaved={async () => { setSearch(""); await onOrganized() }} />}
+    {activeAction?.kind === "Sync with Slack"
+      ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
+        onSetup={() => { clearAction(); onSelectTab("integrations") }} />
+      : activeAction && <OrganizeDialog action={activeAction} folders={folders} entity={activeTab === "board" ? "project" : "folder"} onClose={clearAction}
+        onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}
       title="Delete session?" footer={<>
         <Button autoFocus variant="ghost" onClick={clearDeleting} disabled={busy}>Cancel</Button>

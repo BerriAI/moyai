@@ -1,6 +1,27 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
+  "definitions": {
+    "daemonSetUpdateStrategy": {
+      "type": "object",
+      "properties": {
+        "type": { "enum": ["RollingUpdate", "OnDelete"] },
+        "rollingUpdate": {
+          "type": "object",
+          "properties": {
+            "maxUnavailable": { "$ref": "#/definitions/nonNegativeIntOrPercent" },
+            "maxSurge": { "$ref": "#/definitions/nonNegativeIntOrPercent" }
+          }
+        }
+      }
+    },
+    "nonNegativeIntOrPercent": {
+      "anyOf": [
+        { "type": "integer", "minimum": 0 },
+        { "type": "string", "pattern": "^0*([0-9]{1,2}|100)%$" }
+      ]
+    }
+  },
   "properties": {
     "a2a": {
       "type": "object",
@@ -16,16 +37,33 @@
         "caSecretKey": { "type": "string", "minLength": 1 }
       }
     },
+    "global": {
+      "type": "object",
+      "properties": {
+        "imageRegistry": { "type": "string" }
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "storage": {
       "type": "object",
       "properties": {
         "backend": { "enum": ["", "postgres", "s3", "local"] }
       }
     },
-    "opensandbox": {
+    "sandboxImagePrepull": {
       "type": "object",
       "properties": {
-        "releaseTaskSandboxesAfterTurn": { "type": "boolean" }
+        "pauseImage": { "type": "string" },
+        "updateStrategy": { "$ref": "#/definitions/daemonSetUpdateStrategy" }
       }
     },
     "testServices": {
