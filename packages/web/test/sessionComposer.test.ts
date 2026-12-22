@@ -20,6 +20,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   })
   const globals = { window, document: window.document, Event: window.Event, XMLHttpRequest: window.XMLHttpRequest, CustomEvent: window.CustomEvent,
     Element: window.Element, HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, HTMLFormElement: window.HTMLFormElement,
+    HTMLImageElement: window.HTMLImageElement,
     Node: window.Node, NodeFilter: window.NodeFilter, MutationObserver: window.MutationObserver,
     requestAnimationFrame: (callback: FrameRequestCallback) => window.setTimeout(() => callback(performance.now()), 0),
     cancelAnimationFrame: window.clearTimeout.bind(window),
@@ -39,6 +40,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const { SandboxesSettings } = await server.ssrLoadModule("/components/SandboxesSettings.tsx") as typeof import("../src/components/SandboxesSettings")
   const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
   const { createSessionTimeline } = await server.ssrLoadModule("/components/sessionTimeline.ts") as typeof import("../src/components/sessionTimeline")
+  const { api } = await server.ssrLoadModule("/v2-api.ts") as typeof import("../src/v2-api")
   const { createRoot } = await import("react-dom/client")
   const container = document.querySelector("#root")!
   const root = createRoot(container)
@@ -84,7 +86,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderSandboxes, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderSandboxes, renderBoard, submit, startBacklog, createSessionTimeline, api }
 }
 
 test("a board task waits for the personal profile and submits its harness and model", async t => {
@@ -343,6 +345,52 @@ test("files upload on attachment, Send waits for the batch and retries only fail
   assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
 })
 
+test("Send refreshes only unavailable uploads, once per file, with the same message key", async t => {
+  const batches: { uploadIds: string[]; operationKey: string }[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path !== "/api/sessions" || init?.method !== "POST") return Response.json({ bots: [] })
+    const batch = JSON.parse(String(init.body))
+    batches.push(batch)
+    if (batches.length === 1) return Response.json({ error: "Session busy" }, { status: 409 })
+    if (batches.length <= 3) {
+      return Response.json({ error: "Expired", unavailableUploadIds: [batch.uploadIds[0]] }, { status: 409 })
+    }
+    return Response.json({}, { status: 201 })
+  })
+  const { window, container, form, render, api } = await sessionView(t)
+  const uploaded: string[] = []
+  t.mock.method(window.XMLHttpRequest.prototype, "send", function (this: XMLHttpRequest, file: File) {
+    uploaded.push(file.name)
+    const id = `${file.name}-${uploaded.length}`
+    Object.defineProperties(this, { status: { value: 201 }, response: { value: { id, name: file.name, size: file.size } } })
+    queueMicrotask(() => this.dispatchEvent(new window.Event("load")))
+  })
+  await render(false, null, [], undefined, [], {
+    onSubmitPrompt: async (prompt, mentions, batch) => { await api.createSession({ prompt, mentions }, batch) },
+  })
+  const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
+  const send = form().querySelector<HTMLButtonElement>('button[type="submit"]')!
+  Object.defineProperty(picker, "files", { value: ["a.txt", "b.txt"].map(name => new window.File(["a"], name)) })
+  await act(async () => {
+    picker.dispatchEvent(new window.Event("change", { bubbles: true }))
+    await t.waitFor(() => assert.equal(uploaded.length, 2))
+  })
+  await act(async () => send.click())
+  assert.match(container.textContent!, /Session busy/)
+  assert.equal(batches.length, 1)
+  await act(async () => send.click())
+  assert.equal(batches.length, 3)
+  assert.match(form().textContent!, /Press Send to retry/)
+  await act(async () => send.click())
+  assert.deepEqual(uploaded, ["a.txt", "b.txt", "a.txt", "a.txt"])
+  assert.deepEqual(batches.map(batch => batch.uploadIds), [
+    ["a.txt-1", "b.txt-2"], ["a.txt-1", "b.txt-2"], ["a.txt-3", "b.txt-2"], ["a.txt-4", "b.txt-2"],
+  ])
+  assert.ok(batches[0].operationKey)
+  assert.ok(batches.every(batch => batch.operationKey === batches[0].operationKey))
+  assert.equal(form().querySelector(".draft-file"), null)
+})
+
 test("an image finishes while the composer is hidden and carries over to the new session", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
   const { window, container, form, render, submit, createSessionTimeline } = await sessionView(t)
@@ -383,9 +431,12 @@ test("an image finishes while the composer is hidden and carries over to the new
   const saved = `/api/sessions/${session.id}/uploads/${upload.id}?seq=1`
   assert.equal(preview.closest("a")?.getAttribute("href"), saved)
   const local = preview.src
+  assert.ok(!revoke.mock.calls.some(call => call.arguments[0] === local))
+  await act(async () => { preview.dispatchEvent(new window.Event("load")) })
+  assert.ok(revoke.mock.calls.some(call => call.arguments[0] === local))
+  assert.equal(preview.src, local)
   await act(async () => { preview.dispatchEvent(new window.Event("error")) })
   assert.equal(preview.getAttribute("src"), saved)
-  assert.ok(revoke.mock.calls.some(call => call.arguments[0] === local))
 })
 
 test("reopening the composer reloads effort levels for the same model after a gateway change", async t => {

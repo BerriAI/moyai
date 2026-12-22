@@ -146,7 +146,7 @@ function App({ account, onAccountChange }: {
     }
     navigate({ tab: "sessions", sessionId: id }, options)
   }, [navigate])
-  const [uploadPreviews] = React.useState(() => new Map<string, Blob>())
+  const [uploadPreviews] = React.useState(() => new Map<string, WeakRef<Blob>>())
   const [activeSession, setActiveSession] = React.useState<Session | null>(null)
   const newSession = React.useRef<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] } | null>(null)
   const addSkill = (skill: SkillRef) => {

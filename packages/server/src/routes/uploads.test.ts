@@ -96,9 +96,14 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   // With a bucket the bytes are kept there. A refused or removed file leaves nothing behind.
   assert.deepEqual([...objects.keys()], backend === "bucket" ? [`/files/uploads/${id}`] : [])
   // A send that fails on one file keeps the others for its retry, and leaves no empty chat.
-  assert.equal((await send([id, removed])).statusCode, 409)
+  const missing = randomUUID()
+  const rejected = await send([removed, id, missing])
+  assert.equal(rejected.statusCode, 409)
+  assert.deepEqual(rejected.json().unavailableUploadIds, [removed, missing])
   assert.deepEqual((await app.inject({ url: "/api/sessions", headers: owner })).json().sessions, [])
-  assert.equal((await send([id], "read", auth("other"))).statusCode, 409)
+  const denied = await send([id], "read", auth("other"))
+  assert.equal(denied.statusCode, 409)
+  assert.deepEqual(denied.json().unavailableUploadIds, [id])
   await app.inject({ method: "DELETE", url: `/api/uploads/${id}`, headers: auth("other") })
   assert.equal((await send([id, id])).statusCode, 400)
   assert.equal((await app.inject({ method: "POST", url: "/api/sessions", payload: { prompt: "read", uploadIds: [id] }, headers: owner })).statusCode, 400)
@@ -112,7 +117,9 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   const { session, event, run } = first.json()
   assert.deepEqual(event.payload.uploads, [{ id, name: "notes.md", size: bytes.length }])
   assert.equal((await send([id])).json().session.id, session.id)
-  assert.equal((await send([id], "changed")).statusCode, 409)
+  const conflict = await send([id], "changed")
+  assert.equal(conflict.statusCode, 409)
+  assert.equal(conflict.json().unavailableUploadIds, undefined)
   // Files left unsent never block a new one: the 25th to load replaces the oldest. A rejected file replaces nothing.
   const crowd = auth(randomUUID())
   const left: string[] = []

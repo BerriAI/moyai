@@ -141,7 +141,7 @@ let signingOut = false
 
 export class ApiError extends Error {
   readonly status: number
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, readonly unavailableUploadIds?: string[]) {
     super(message)
     this.status = status
   }
@@ -162,7 +162,9 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
-    throw new ApiError((body as { error?: string }).error ?? `Request failed (${res.status})`, res.status)
+    const ids = body?.unavailableUploadIds
+    throw new ApiError(body?.error ?? `Request failed (${res.status})`, res.status,
+      Array.isArray(ids) && ids.every(id => typeof id === "string") ? ids : undefined)
   }
   return res.json() as Promise<T>
 }

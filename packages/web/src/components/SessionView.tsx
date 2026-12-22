@@ -326,9 +326,7 @@ function SessionContent({
     setRefusal(null)
     try {
       if (local && uploads.hasFiles) throw new Error("Remove attachments before sending a command.")
-      const batch = uploads.hasFiles ? await uploads.prepare() : undefined
-      if (uploads.hasFiles && !batch) return
-      await onSubmitPrompt(trimmed, mentions, batch)
+      if (!await uploads.submit(batch => onSubmitPrompt(trimmed, mentions, batch))) return
       uploads.clear()
       sent.current = { sessionId: session?.id, text: trimmed }
       setDraft(current => current.text === prompt ? { text: "", mentions: [] } : current)

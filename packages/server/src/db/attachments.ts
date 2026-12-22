@@ -30,8 +30,24 @@ export interface AttachmentStore {
 // or stopped file replaces nothing. Several tabs may hold drafts.
 const maxDrafts = MAX_UPLOADS * 3
 const draftLifetime = 86_400_000
-function unavailable(): never {
-  throw Object.assign(new Error("An attachment expired or is unavailable. Remove it and attach it again."), { statusCode: 409 })
+export class UnavailableUploads extends Error {
+  readonly statusCode = 409
+  constructor(readonly unavailableUploadIds?: string[]) {
+    super("An attachment expired or is unavailable. Remove it and attach it again.")
+  }
+}
+
+// Report only IDs from this request. A missing draft and one owned by someone else look the same.
+function claimFiles<T>(ids: string[], lookup: (id: string) => T | undefined): T[] {
+  const missing: string[] = []
+  const files: T[] = []
+  for (const id of ids) {
+    const file = lookup(id)
+    if (file === undefined) missing.push(id)
+    else files.push(file)
+  }
+  if (missing.length) throw new UnavailableUploads(missing)
+  return files
 }
 
 // Validate the declared length before publishing any part of an attachment. The last piece waits until the
@@ -114,13 +130,13 @@ export class PostgresAttachments implements AttachmentStore {
       })
       // A file's day, and its place among the person's newest, start when it has loaded.
       const saved = await this.pool.query("UPDATE web_uploads SET chunks = $2, created_at = now() WHERE storage_id = $1 AND session_id IS NULL", [id, chunks])
-      if (!saved.rowCount) unavailable()
+      if (!saved.rowCount) throw new UnavailableUploads()
       await this.trim(owner)
     } catch (error) {
       await this.pool.query("DELETE FROM web_uploads WHERE storage_id = $1 AND session_id IS NULL", [id])
       await this.sweep([{ id }])
       // A draft replaced while it was still arriving has no row left to hold its next chunk.
-      if ((error as { code?: string }).code === "23503") unavailable()
+      if ((error as { code?: string }).code === "23503") throw new UnavailableUploads()
       throw error
     }
   }
@@ -137,7 +153,7 @@ export class PostgresAttachments implements AttachmentStore {
       WHERE session_id IS NULL AND chunks IS NOT NULL AND id IN (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)})
         AND owner_id = ${session.userId} AND team_id IS NOT DISTINCT FROM ${session.teamId}
       RETURNING id, name, size::float8 AS size`)
-    return ids.map(id => rows.find(file => file.id === id) ?? unavailable())
+    return claimFiles(ids, id => rows.find(file => file.id === id))
   }
 
   async read(sessionId: string, id: string) {
@@ -248,7 +264,7 @@ export class MemoryAttachments implements AttachmentStore {
     try {
       const parts: Buffer[] = []
       await ingest(bytes, async data => { parts.push(data) })
-      if (this.uploads.get(file.id) !== draft) unavailable()
+      if (this.uploads.get(file.id) !== draft) throw new UnavailableUploads()
       this.uploads.delete(file.id)
       this.uploads.set(file.id, { ...draft, created: Date.now(), parts })
       this.trim(owner)
@@ -265,9 +281,9 @@ export class MemoryAttachments implements AttachmentStore {
 
   // Checks the whole batch before taking any of it, and takes it without yielding.
   async claim(session: Session, ids: string[]) {
-    const files = ids.map(id => {
+    const files = claimFiles(ids, id => {
       const held = this.uploads.get(id)
-      if (!held?.parts || held.chats.size || held.owner.id !== session.userId || held.owner.teamId !== session.teamId) unavailable()
+      if (!held?.parts || held.chats.size || held.owner.id !== session.userId || held.owner.teamId !== session.teamId) return
       return held
     })
     for (const held of files) held.chats.add(session.id)

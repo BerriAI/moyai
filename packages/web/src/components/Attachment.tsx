@@ -3,19 +3,8 @@ import { Paperclip, RotateCw } from "lucide-react"
 import { IMAGE_EXTENSIONS, type Upload } from "@moyai/shared"
 import "./attachment.css"
 
-// The first message mounts in a new session. Hand its image files across that transition by upload ID.
-export const UploadPreviews = React.createContext(new Map<string, Blob>())
-
-export function usePreviewUrl(file?: Blob) {
-  const [url, setUrl] = React.useState<string>()
-  React.useLayoutEffect(() => {
-    if (!file) return
-    const src = URL.createObjectURL(file)
-    setUrl(src)
-    return () => URL.revokeObjectURL(src)
-  }, [file])
-  return url
-}
+// The first message mounts in a new session. A preview that never mounts must not keep the file alive.
+export const UploadPreviews = React.createContext(new Map<string, WeakRef<Blob>>())
 
 export function UploadedFiles({ sessionId, seq, files }: { sessionId: string; seq: number; files: Upload[] }) {
   return <div className="message-attachments">
@@ -28,16 +17,23 @@ export function UploadedFiles({ sessionId, seq, files }: { sessionId: string; se
 
 export function Attachment({ name, src, fallback, uploadId }: { name: string; src: string; fallback: string; uploadId?: string }) {
   const previews = React.useContext(UploadPreviews)
-  const [local, setLocal] = React.useState(() => uploadId ? previews.get(uploadId) : undefined)
-  React.useEffect(() => {
-    if (uploadId) previews.delete(uploadId)
-  }, [previews, uploadId])
-  const previewUrl = usePreviewUrl(local)
+  const pending = uploadId ? previews.get(uploadId) : undefined
+  const [local, setLocal] = React.useState<string | null>()
+  React.useLayoutEffect(() => {
+    if (!uploadId || !pending || !previews.delete(uploadId)) return
+    const file = pending.deref()
+    setLocal(file ? URL.createObjectURL(file) : null)
+  }, [pending, previews, uploadId])
+  // Revoke on load without changing the decoded image's src, or on cleanup if it never loads.
+  React.useLayoutEffect(() => {
+    if (local) return () => URL.revokeObjectURL(local)
+  }, [local])
   const [failed, setFailed] = React.useState(false)
   const preview = IMAGE_EXTENSIONS.test(name)
   if (preview && !failed) return <a href={src} target="_blank" rel="noreferrer" title={name}>
-    <img className="attachment-preview" src={local ? previewUrl : src} alt={name} loading={local ? "eager" : "lazy"}
-      onError={() => local ? setLocal(undefined) : setFailed(true)} />
+    <img className="attachment-preview" src={pending ? undefined : local ?? src} alt={name} loading={local ? "eager" : "lazy"}
+      onLoad={() => { if (local) URL.revokeObjectURL(local) }}
+      onError={() => local ? setLocal(null) : setFailed(true)} />
   </a>
   return <span className="attachment-file">
     <a href={failed ? fallback : src} download={failed ? undefined : name} target="_blank" rel="noreferrer">

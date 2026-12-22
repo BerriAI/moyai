@@ -5,8 +5,8 @@ import { fromEvent } from "file-selector"
 import { useDropzone } from "react-dropzone"
 import { FileText, Plus, X } from "lucide-react"
 import { IMAGE_EXTENSIONS, MAX_UPLOADS, UPLOAD_CONTENT_TYPE, Upload, uploadError } from "@moyai/shared"
-import { api } from "../v2-api"
-import { UploadPreviews, usePreviewUrl } from "./Attachment"
+import { api, ApiError, type MessageFiles } from "../v2-api"
+import { UploadPreviews } from "./Attachment"
 import { ManagementDialog } from "./ManagementUI"
 import "./attachment.css"
 
@@ -53,7 +53,14 @@ function DraftFile({ draft, remove, submitting }: {
 }) {
   const { name, size, progress, error } = draft
   const uploading = !error && !progress.uploadComplete
-  const src = usePreviewUrl(imageFile(draft))
+  const file = imageFile(draft)
+  const [src, setSrc] = React.useState<string>()
+  React.useLayoutEffect(() => {
+    if (!file) return
+    const url = URL.createObjectURL(file)
+    setSrc(url)
+    return () => URL.revokeObjectURL(url)
+  }, [file])
   const meter = uploading && <progress aria-label={`Uploading ${name}`} max={size ?? 1} value={progress.bytesUploaded || 0} />
   const [open, setOpen] = React.useState(false)
 
@@ -120,15 +127,48 @@ export function useComposerUploads() {
       })
     })
     const files = uppy.getFiles()
-    if (!files.length || operation.current !== operationKey || files.some(file => file.error)) return
+    if (!files.length || uploader.current !== uppy || operation.current !== operationKey || files.some(file => file.error)) return
     const uploadIds = files.map(file => file.response?.body?.id)
     if (!uploadIds.every(id => id !== undefined)) return
     previews.clear()
     files.forEach((file, index) => {
       const image = imageFile(file)
-      if (image) previews.set(uploadIds[index], image)
+      if (image) previews.set(uploadIds[index], new WeakRef(image))
     })
     return { uploadIds, operationKey }
+  }
+
+  async function submit(send: (batch?: MessageFiles) => Promise<void>) {
+    if (!drafts.length) {
+      await send()
+      return true
+    }
+    // Replacing an evicted draft can evict another one. Refresh each file at most once per Send.
+    const refreshed = new Set<string>()
+    for (;;) {
+      const batch = await prepare()
+      if (!batch) return false
+      try {
+        await send(batch)
+        return true
+      } catch (error) {
+        for (const id of batch.uploadIds) previews.delete(id)
+        const uppy = uploader.current
+        if (!uppy || operation.current !== batch.operationKey || !(error instanceof ApiError) || error.status !== 409) throw error
+        const missing = error.unavailableUploadIds
+        if (!missing?.length) throw error
+        const expired = uppy.getFiles().filter(file => missing.includes(file.response?.body?.id ?? ""))
+        if (!expired.length) throw error
+        for (const file of expired) {
+          uppy.setFileState(file.id, {
+            response: undefined, error: "Attachment expired.",
+            progress: { uploadStarted: null, bytesUploaded: false, bytesTotal: file.size },
+          })
+        }
+        if (expired.some(file => refreshed.has(file.id))) return false
+        for (const file of expired) refreshed.add(file.id)
+      }
+    }
   }
 
   function add(files: File[]) {
@@ -183,7 +223,7 @@ export function useComposerUploads() {
   }
 
   return {
-    submitting, setSubmitting, paste: onPaste, dropZone, error, pending: zone.isProcessing, hasFiles: drafts.length > 0, prepare,
+    submitting, setSubmitting, paste: onPaste, dropZone, error, pending: zone.isProcessing, hasFiles: drafts.length > 0, submit,
     clear() {
       uploader.current?.clear()
       setError("")
