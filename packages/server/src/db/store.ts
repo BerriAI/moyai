@@ -4,7 +4,7 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import type { Goal, GoalState } from "../runtime/goals.js"
@@ -122,7 +122,7 @@ const LAST_ADMIN = "Keep at least one active admin."
 const isActiveAdmin = (user: Pick<DirectoryUser, "role" | "disabled"> | null) => user?.role === "admin" && !user.disabled
 const DUPLICATE_EMAIL = "A password account with this email already exists."
 
-type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
+type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt" | "always">
 
 interface ConversationMessage {
   seq: number
@@ -220,6 +220,13 @@ export interface Store {
   deleteFolder(userId: string, id: string): Promise<boolean>
   moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
   listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
+  /**
+   * Sessions `userId` has messaged or pinned but does not own, with their own pin: pinned first, then most recently updated.
+   * The caller checks current access.
+   */
+  participatedSessions(userId: string, limit: number): Promise<Session[]>
+  /** Pins a session in one person's sidebar. Pinning or unpinning someone else's session also joins it. */
+  pinSession(id: string, userId: string, pinned: boolean): Promise<boolean>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
   searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
   /** Newest first, excluding non-conversation events. */
@@ -243,6 +250,7 @@ export interface Store {
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
+  claimRunTiming(id: string, phase: "model" | "web" | "slack"): Promise<boolean>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
   listRuns(sessionId: string, options?: { unfinishedOnly?: boolean; authored?: boolean }): Promise<Run[]>
@@ -1291,23 +1299,55 @@ export class PostgresStore implements Store {
     })
   }
 
-  async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
-    if (userId && options?.sidebar) {
-      const rows = await this.db.select({
-        ...getTableColumns(sessionsTable),
-        lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
-      }).from(sessionsTable).where(eq(sessionsTable.userId, userId))
-        .orderBy(desc(sessionsTable.updatedAt))
-      const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string }>(sql`
-        SELECT session_id AS "sessionId", repository, pr_number AS "prNumber", branch, status
-        FROM session_pull_requests WHERE session_id = ANY(${sql.param(rows.map(row => row.id))}::text[])
-        ORDER BY updated_at DESC, repository, pr_number`)
-      const bySession = groupPullRequestSummaries(pullRequests.rows)
-      return rows.map(({ lastUserMessage, ...row }) => ({
-        ...mapSession(row), ...(lastUserMessage && { lastUserMessage }),
-        pullRequests: bySession.get(row.id) ?? [],
-      }))
+  async participatedSessions(userId: string, limit: number) {
+    // A harness switch moves the conversation to a linked session, which keeps its participants.
+    const pinned = sql`COALESCE((SELECT member.pinned FROM session_members member
+      WHERE member.user_id = ${userId} AND member.session_id = ${sessionsTable.id}), FALSE)`
+    const sessions = await this.sidebarSessions(and(ne(sessionsTable.userId, userId), sql`${sessionsTable.id} IN (
+      WITH RECURSIVE joined AS (
+        SELECT session_id AS id FROM runs WHERE initiator_user_id = ${userId}
+        UNION
+        SELECT session_id FROM session_members WHERE user_id = ${userId}
+        UNION
+        SELECT next.id FROM sessions next JOIN joined ON next.linked_from_session_id = joined.id
+      ) SELECT id FROM joined)`), limit, pinned)
+    const pins = await this.db.execute<{ id: string }>(sql`SELECT session_id AS id FROM session_members WHERE user_id = ${userId} AND pinned`)
+    const own = new Set(pins.rows.map(row => row.id))
+    return sessions.map(session => ({ ...session, pinned: own.has(session.id) }))
+  }
+
+  async pinSession(id: string, userId: string, pinned: boolean) {
+    const owned = await this.db.update(sessionsTable).set({ pinned })
+      .where(and(eq(sessionsTable.id, id), eq(sessionsTable.userId, userId))).returning({ id: sessionsTable.id })
+    if (!owned.length) {
+      const joined = await this.db.execute(sql`INSERT INTO session_members (user_id, session_id, pinned)
+        SELECT ${userId}, id, ${pinned} FROM sessions WHERE id = ${id}
+        ON CONFLICT (user_id, session_id) DO UPDATE SET pinned = EXCLUDED.pinned`)
+      if (!joined.rowCount) return false
     }
+    await this.notifyUserSessions(this.db, userId)
+    return true
+  }
+
+  private async sidebarSessions(where: SQL | undefined, limit?: number, first?: SQL): Promise<Session[]> {
+    const query = this.db.select({
+      ...getTableColumns(sessionsTable),
+      lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
+    }).from(sessionsTable).where(where).orderBy(...(first ? [desc(first)] : []), desc(sessionsTable.updatedAt))
+    const rows = limit === undefined ? await query : await query.limit(limit)
+    const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string }>(sql`
+      SELECT session_id AS "sessionId", repository, pr_number AS "prNumber", branch, status
+      FROM session_pull_requests WHERE session_id = ANY(${sql.param(rows.map(row => row.id))}::text[])
+      ORDER BY updated_at DESC, repository, pr_number`)
+    const bySession = groupPullRequestSummaries(pullRequests.rows)
+    return rows.map(({ lastUserMessage, ...row }) => ({
+      ...mapSession(row), ...(lastUserMessage && { lastUserMessage }),
+      pullRequests: bySession.get(row.id) ?? [],
+    }))
+  }
+
+  async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
+    if (userId && options?.sidebar) return this.sidebarSessions(eq(sessionsTable.userId, userId))
     const rows = userId
       ? await this.db
           .select()
@@ -1415,12 +1455,21 @@ export class PostgresStore implements Store {
       startedAt: new Date(r.startedAt),
       finishedAt: r.finishedAt ? new Date(r.finishedAt) : null,
     })
+    // A first message adds the session to its sender's sidebar.
+    if (r.initiatorUserId) await this.notifyUserSessions(this.db, r.initiatorUserId)
     return r
   }
 
   async getRun(id: string): Promise<Run | null> {
     const [row] = await this.db.select().from(runsTable).where(eq(runsTable.id, id))
     return row ? mapRun(row) : null
+  }
+
+  async claimRunTiming(id: string, phase: "model" | "web" | "slack"): Promise<boolean> {
+    const result = await this.db.update(runsTable)
+      .set({ ttfrObservations: sql`${runsTable.ttfrObservations} || jsonb_build_array(${phase}::text)` })
+      .where(and(eq(runsTable.id, id), sql`NOT (${runsTable.ttfrObservations} ? ${phase})`))
+    return Boolean(result.rowCount)
   }
 
   async findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null> {
@@ -1880,6 +1929,7 @@ export class PostgresStore implements Store {
           modelId: b.modelId,
           systemPrompt: b.systemPrompt,
           maxChildSessions: b.maxChildSessions,
+          githubIdentity: b.githubIdentity ?? "owner",
           enabled: b.enabled,
           updatedAt: new Date(b.updatedAt),
         },
@@ -2512,7 +2562,10 @@ export class MemoryStore implements Store {
   private sessions = new Map<string, Session>()
   private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
+  private runTimings = new Map<string, Set<string>>()
   private sidebarMessages = new Map<string, SidebarMessage>()
+  /** Pins on other people's sessions, by user and then session. */
+  private memberPins = new Map<string, Map<string, boolean>>()
   private events = new Map<string, SessionEvent[]>()
   private images = new Map<string, Map<string, Buffer>>()
   private approvals = new Map<string, Approval>()
@@ -2629,7 +2682,29 @@ export class MemoryStore implements Store {
     const sessions = [...this.sessions.values()]
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    if (!userId || !options?.sidebar) return sessions
+    return userId && options?.sidebar ? this.sidebarSessions(sessions) : sessions
+  }
+  async participatedSessions(userId: string, limit: number) {
+    const pins = this.memberPins.get(userId) ?? new Map<string, boolean>()
+    const joined = new Set([...this.runs.values()].filter(run => run.initiatorUserId === userId).map(run => run.sessionId))
+    for (const id of pins.keys()) joined.add(id)
+    for (const id of joined) {
+      for (const session of this.sessions.values()) if (session.linkedFromSessionId === id) joined.add(session.id)
+    }
+    return this.sidebarSessions((await this.listSessions())
+      .filter(session => session.userId !== userId && joined.has(session.id))
+      .map(session => ({ ...session, pinned: pins.get(session.id) === true }))
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned)).slice(0, limit))
+  }
+  async pinSession(id: string, userId: string, pinned: boolean) {
+    const session = this.sessions.get(id)
+    if (!session) return false
+    if (session.userId === userId) session.pinned = pinned
+    else this.memberPins.set(userId, new Map(this.memberPins.get(userId)).set(id, pinned))
+    this.notifyUserSessions(userId)
+    return true
+  }
+  private async sidebarSessions(sessions: Session[]): Promise<Session[]> {
     const bySession = groupPullRequestSummaries(await this.listSessionPullRequests(sessions.map(session => session.id)))
     return sessions.map(session => {
       const message = this.sidebarMessages.get(session.id)
@@ -2678,6 +2753,7 @@ export class MemoryStore implements Store {
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
     this.goals.delete(id)
     this.sidebarMessages.delete(id)
+    for (const pins of this.memberPins.values()) pins.delete(id)
     this.events.delete(id)
     this.images.delete(id)
     this.media.delete(id)
@@ -2705,11 +2781,20 @@ export class MemoryStore implements Store {
 
   async createRun(r: Run): Promise<Run> {
     this.runs.set(r.id, { ...r })
+    if (r.initiatorUserId) this.notifyUserSessions(r.initiatorUserId)
     return { ...r }
   }
   async getRun(id: string): Promise<Run | null> {
     const r = this.runs.get(id)
     return r ? { ...r } : null
+  }
+  async claimRunTiming(id: string, phase: "model" | "web" | "slack"): Promise<boolean> {
+    if (!this.runs.has(id)) return false
+    let timings = this.runTimings.get(id)
+    if (!timings) this.runTimings.set(id, timings = new Set())
+    if (timings.has(phase)) return false
+    timings.add(phase)
+    return true
   }
   async findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null> {
     for (const r of this.runs.values()) {
@@ -3367,8 +3452,9 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
 }
 
 function mapRun(r: typeof runsTable.$inferSelect): Run {
+  const { ttfrObservations: _ttfrObservations, ...run } = r
   return {
-    ...r,
+    ...run,
     status: r.status as Run["status"],
     startedAt: toIso(r.startedAt),
     finishedAt: r.finishedAt ? toIso(r.finishedAt) : null,

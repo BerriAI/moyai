@@ -33,6 +33,15 @@ export const SESSION_GIT_TIMEOUTS = {
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
   .refine(name => !name.endsWith("/.") && !name.endsWith("/.."), "Invalid GitHub repository name")
 
+/**
+ * Repository key accepted from agents: bare "owner/name" for GitHub, or
+ * "host/group[/subgroup...]/project" for providers like GitLab. The host must
+ * contain a dot, which GitHub owners cannot, so the two forms never overlap.
+ */
+export const GitRepoName = z.string().max(512)
+  .regex(/^(?:[\w-]+\/[\w.-]+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?(?:\/[\w.-]+){2,21})$/i)
+  .refine(name => name.split("/").every(part => part !== "." && part !== ".."), "Invalid repository name")
+
 export const githubChecksErrorClasses = [
   "github.checks_repo_outside_grant", "github.checks_access_denied", "github.checks_not_found",
   "github.checks_rate_limited", "github.checks_request_rejected", "github.checks_unavailable",
@@ -42,7 +51,7 @@ export type GitHubChecksErrorClass = typeof githubChecksErrorClasses[number]
 const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 const selection = z.object({
   path: z.string().min(1),
-  repository: GitHubRepoName,
+  repository: GitRepoName,
   branch: z.string().min(1),
   commit: commitId,
 })

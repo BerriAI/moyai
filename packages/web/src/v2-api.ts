@@ -16,6 +16,7 @@ import type {
   Connection,
   ComputerAction,
   ComputerState,
+  DesktopSignInRequest,
   CatalogConnector,
   GatewayMcpServer,
   GatewayOptionsInput,
@@ -83,6 +84,11 @@ import type {
 } from "@moyai/shared"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
+/** Providers other than GitHub, which share one settings card and set of routes. */
+export type GitProviderId = "gitlab"
+export type GitProviderStatus = { configured: false } | {
+  configured: true; host: string; url: string; oauth: boolean; bot: boolean; webhook: boolean; connected: boolean; username: string | null
+}
 
 export interface ModelItem {
   id: string
@@ -200,14 +206,14 @@ export const api = {
   claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),
   passwordSignIn: (email: string, password: string) =>
     req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
+  desktopSignIn: (request: DesktopSignInRequest) =>
+    req<{ url: string }>("/api/auth/desktop", { method: "POST", body: JSON.stringify(request) }),
   personalGateway: () => req<{ enabled: boolean; connected: boolean; revision: string; url: string }>("/api/settings/gateway-key"),
   changeGatewayKey: (accountId: string, revision: string, token?: string) =>
     req<{ connected: boolean; modelCount?: number }>("/api/settings/gateway-key", {
       method: "PUT", body: JSON.stringify({ action: token ? "save" : "remove", accountId, token, revision }),
     }),
   team: () => req<TeamView>("/api/settings/team"),
-  saveModelPreference: (accountId: string, modelId: string) =>
-    req<{ ok: true }>("/api/me/model-preference", { method: "PUT", body: JSON.stringify({ accountId, modelId }), keepalive: true }),
   saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
     req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
@@ -241,6 +247,9 @@ export const api = {
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
   testGateway: () => req<{ modelCount: number }>("/api/admin/integrations/gateway/test", { method: "POST" }),
+  harnessPermissions: () => req<{ allowYolo: boolean }>("/api/admin/settings/harness-permissions"),
+  saveHarnessPermissions: (allowYolo: boolean) =>
+    req<{ allowYolo: boolean }>("/api/admin/settings/harness-permissions", { method: "PUT", body: JSON.stringify({ allowYolo }) }),
   harnessSettings: (scope?: HarnessRoleScope) => req<HarnessSettingsView>(harnessSettingsPath(scope)),
   saveHarnessSettings: (disabledHarnessIds: string[], scope?: HarnessRoleScope) =>
     req<HarnessSettingsView>(harnessSettingsPath(scope), { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
@@ -290,8 +299,11 @@ export const api = {
     method: "PUT", body: JSON.stringify({ secret }),
   }),
   disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
+  gitProviderStatus: (id: GitProviderId) => req<GitProviderStatus>(`/api/${id}/status`),
+  gitProviderRepositories: (id: GitProviderId) => req<{ repositories: GitHubRepository[]; organization: string | null }>(`/api/${id}/repositories`),
+  disconnectGitProvider: (id: GitProviderId) => req<{ ok: true }>(`/api/${id}/disconnect`, { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
-  harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean }>("/api/harnesses"),
+  harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
@@ -313,7 +325,7 @@ export const api = {
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
   controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
     req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
-  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
+  listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[]; sharedPending?: string[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
       `/api/sessions/${encodeURIComponent(id)}${metadataOnly ? "?metadataOnly=true" : ""}`,
@@ -405,10 +417,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ harnessId, modelId, fallbackModelId }),
     }),
-  decideApproval: (approvalId: string, approved: boolean) =>
+  decideApproval: (approvalId: string, approved: boolean, always = false) =>
     req<{ approval: Approval }>(`/api/approvals/${approvalId}/decide`, {
       method: "POST",
-      body: JSON.stringify({ approved }),
+      body: JSON.stringify(always ? { approved, always } : { approved }),
     }),
 
   listSandboxes: () => req<{ sandboxes: SandboxPlugin[] }>("/api/sandboxes"),
@@ -535,6 +547,8 @@ export const api = {
   /** AgentChat surfaces with the shared linking routes, such as Microsoft Teams. 404 when the surface is off. */
   chatSurfaceStatus: (surface: string) =>
     req<{ available: boolean; linked: boolean }>(`/api/integrations/${encodeURIComponent(surface)}`),
+  chatSurfaceSharing: (surface: string, sessionId: string) =>
+    req<{ shared: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/sessions/${encodeURIComponent(sessionId)}`),
   linkChatSurface: (surface: string, code: string, allowTools: boolean) =>
     req<{ ok: true; allowOrganization: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/link`, {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),

@@ -2,7 +2,7 @@
 
 Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, Pi, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
-**Installing Moyai?** [Deploy Moyai](docs/deploy.md) on Kubernetes with one script, then connect [Microsoft Entra ID](docs/connect-entra.md) or [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
+**Installing Moyai?** [Deploy Moyai](docs/deploy.md) on Kubernetes with one script, then connect [Microsoft Entra ID](docs/connect-entra.md) or [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md) or [GitLab](docs/connect-gitlab.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
 ## Architecture
 
@@ -48,6 +48,10 @@ npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 ```
 
 For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
+
+### Desktop app
+
+Prefer an app to a browser tab? [Run the macOS desktop app](docs/desktop.md).
 
 ### Computer
 

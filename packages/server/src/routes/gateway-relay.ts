@@ -20,7 +20,7 @@ import { gatewayRoot } from "../gateway/url.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
-import { extractTraceContext, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
+import { extractTraceContext, getTracer, injectTraceHeaders, recordRunTiming, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { withUpstreamRequest } from "../gateway/upstream.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
@@ -260,7 +260,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             runId: run.id, sessionId: session.id, userId: grantPrincipal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
           })) return refuseInactive("grant_inactive")
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
-        if (access.service && inlineMcp) return refuseInactive("service_inline_mcp")
+        if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
         if (automation && !access.service &&
           (!mcp || !access.task || (await automationMcpCreator(store, run, session))?.teamId !== access.teamId || access.teamId === undefined)) {
           return refuseInactive("automation_access")
@@ -411,7 +411,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           firstTokenSpan = undefined
         }
         const abortFirstToken = () => endFirstToken(SpanStatusCode.ERROR)
-        const onFirstToken = (kind: string, receivedAt: number) => endFirstToken(SpanStatusCode.OK, kind, receivedAt)
+        const onFirstToken = (kind: string, receivedAt: number) => {
+          if (firstTokenSpan && !script) recordRunTiming(store, run, "model", kind, receivedAt, relayCtx)
+          endFirstToken(SpanStatusCode.OK, kind, receivedAt)
+        }
         let spanEnded = false
         const endSpan = (err?: unknown) => {
           if (spanEnded) return
@@ -603,16 +606,18 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               body = JSON.stringify(forwarded)
             }
             const init = { method: script ? request.method : "POST", headers, body, signal: abort.signal }
-            firstTokenSpan = getTracer().startSpan("moyai.gateway.first_token", {
-              attributes: {
-                "moyai.session_id": session.id,
-                "moyai.run_id": run.id,
-                "moyai.harness_id": run.harnessId,
-                "gen_ai.request.model": modelId,
-                "url.path": path,
-              },
-            }, relayCtx)
-            abort.signal.addEventListener("abort", abortFirstToken, { once: true })
+            if (path !== "/v1/messages/count_tokens") {
+              firstTokenSpan = getTracer().startSpan("moyai.gateway.first_token", {
+                attributes: {
+                  "moyai.session_id": session.id,
+                  "moyai.run_id": run.id,
+                  "moyai.harness_id": run.harnessId,
+                  "gen_ai.request.model": modelId,
+                  "url.path": path,
+                },
+              }, relayCtx)
+              abort.signal.addEventListener("abort", abortFirstToken, { once: true })
+            }
             try {
               const result = await (access.service
                 ? withUpstreamRequest(signal => gateway.serviceModelRequest(upstream, { ...init, signal }), init.signal, onUpstreamRequest)
@@ -793,7 +798,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             source = Readable.from(relayChunks(), { objectMode: false })
             source.once("close", () => upstream.destroy())
           }
-          const stream = mcp ? source
+          const stream = !firstTokenSpan ? source
             : path === "/v1/messages" && isEventStream ? observeAnthropicSse(source, relaySpan, onFirstToken)
             : observeFirstChunk(source, onFirstToken)
           stream.once("end", () => {

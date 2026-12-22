@@ -198,6 +198,8 @@ export type GitHubWriteMode = "linked-user" | "user-or-app"
 export interface RepositoryWorkspaceContext {
   promptPrefix: string
   repositories?: string[]
+  /** Commit identity per non-GitHub host. GitHub's is in env. */
+  gitIdentities?: Record<string, GitIdentity>
   workspaceFiles: Record<string, string>
   env: Record<string, string>
   scopedSecrets?: string[]
@@ -449,6 +451,22 @@ export class GitHubAccess {
     const token = link?.token ?? await installationToken()
     const prUrl = (number: number) => ({ url: `https://github.com/${owner}/${name}/pull/${number}` })
     return { link, repoPath, token, prUrl, owner: owner! }
+  }
+
+  /** The user's own permissions on a repository through their linked account, or null without one. */
+  async linkedUserPermissions(userId: string, repository: string): Promise<Record<string, boolean> | null> {
+    const [owner, name] = repository.split("/")
+    if (!owner || !name || !this.matchesOrganization(owner)) return null
+    const settings = await this.connections.settings()
+    const link = await this.connections.token(userId, this.connections.client(settings))
+    if (!link?.token) return null
+    const response = await this.request(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, link.token)
+    // GitHub hides repositories a user cannot see with 404, a definite answer.
+    // A 403 can be a rate limit, so it and other failures are not cached.
+    if (response.status === 404) return null
+    if (!response.ok) throw new GitHubAccessError(`GitHub permission check failed (${response.status}).`, 502)
+    const parsed = z.object({ permissions: z.record(z.boolean()).optional() }).safeParse(await this.readJson(response))
+    return parsed.success ? parsed.data.permissions ?? null : null
   }
 
   async apiRequest(

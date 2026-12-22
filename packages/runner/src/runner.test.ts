@@ -1260,6 +1260,7 @@ createInterface({ input: process.stdin }).on("line", line => {
         })
         assert.equal(stale.statusCode, 409)
         assert.equal(stale.json().code, "STALE_WRITER")
+        assert.equal(stale.json().reason, "admission_scope_mismatch")
         assert.match(stale.json().error, /admission scope changed/)
         const legacy = await app.inject({ method: "POST", url: "/turns", payload: turnPayload })
         assert.equal(legacy.statusCode, 409)
@@ -1275,6 +1276,7 @@ createInterface({ input: process.stdin }).on("line", line => {
         const staleReplay = await app.inject({ url: replay, headers: { [RUNNER_TURN_SCOPE_HEADER]: randomUUID() } })
         assert.equal(staleReplay.statusCode, 409)
         assert.equal(staleReplay.json().code, "STALE_WRITER")
+        assert.equal(staleReplay.json().reason, "admission_scope_mismatch")
       } finally {
         await writeFile(release, "1")
         finished = await checkpoint
