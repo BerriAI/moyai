@@ -57,7 +57,7 @@ export async function registerStaticWeb(app: FastifyInstance, dir: string, previ
       let refresh: Promise<void> | undefined
       const timer = setInterval(() => {
         refresh ??= publish().catch((err: unknown) => {
-          app.log.warn({ err }, "Failed to renew shared web assets")
+          console.warn("Failed to renew shared web assets", err)
         }).finally(() => { refresh = undefined })
       }, 12 * 60 * 60 * 1000)
       timer.unref()

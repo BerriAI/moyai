@@ -19,6 +19,7 @@ import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
+import { PostgresWebAssets } from "./db/web-assets.js"
 import { GitHubAccess } from "./github.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
@@ -36,6 +37,7 @@ import {
 } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
+import { registerStaticWeb } from "./static-web.js"
 
 it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
   const config = loadConfig({
@@ -286,6 +288,32 @@ describe("built web delivery", () => {
       assert.equal(sidecar.statusCode, 404)
       assert.equal(sidecar.headers["cache-control"], "no-store")
     }
+  })
+
+  it("warns when shared web asset renewal fails with Fastify logging disabled", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-static-renewal-"))
+    const app = Fastify({ logger: false })
+    t.after(async () => {
+      await app.close()
+      await rm(dir, { recursive: true, force: true })
+    })
+    await mkdir(join(dir, "assets"))
+    await writeFile(join(dir, "assets", "index-DrSoQojV.js"), "export {};")
+    const pool = new pg.Pool()
+    t.after(() => pool.end())
+    const assets = new PostgresWebAssets(pool)
+    const publish = t.mock.method(assets, "publish", async () => {})
+    const warn = t.mock.method(console, "warn", () => {})
+    t.mock.timers.enable({ apis: ["setInterval"] })
+
+    await registerStaticWeb(app, dir, undefined, assets)
+    const error = new Error("Renewal failed")
+    publish.mock.mockImplementationOnce(async () => { throw error })
+    t.mock.timers.tick(12 * 60 * 60 * 1000)
+    await app.close()
+
+    assert.equal(publish.mock.callCount(), 2)
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [["Failed to renew shared web assets", error]])
   })
 
   it("revalidates HTML and only marks fingerprinted JS and CSS as immutable", async t => {
