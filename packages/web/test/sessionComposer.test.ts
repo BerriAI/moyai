@@ -66,7 +66,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   ))
   const form = () => container.querySelector("form.composer")!
   const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
-    React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop }))))
+    React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop, onSelectOutcome: noop, onArchivedChange: noop }))))
   const renderProfiles = (props: Partial<React.ComponentProps<typeof ProfilesSettings>> = {}) => act(() => root.render(
     React.createElement(ProfilesSettings, {
       profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,
