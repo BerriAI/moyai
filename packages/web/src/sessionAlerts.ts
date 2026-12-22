@@ -12,6 +12,13 @@ function isCurrentRecentSessionsRequest(
   return accept() && generation === recentSessionsGeneration.current
 }
 
+/** A list sent before Slack answered omits some shared sessions. Keep the ones already shown until the next one. */
+export function keepSharedSessions<T extends { id: string; sharedBy?: string }>(previous: T[], next: T[], pending = false) {
+  if (!pending) return next
+  const listed = new Set(next.map(session => session.id))
+  return [...next, ...previous.filter(session => session.sharedBy && !listed.has(session.id))]
+}
+
 export async function refreshRecentSessions<T, F = never>(
   listSessions: () => Promise<{ sessions: T; folders?: F[] }>,
   recentSessionsGeneration: { current: number },

@@ -604,13 +604,14 @@ export class SessionOrchestrator {
         if (state.closed || !state.viewers.size) return
         // The web client refreshes the sidebar on a frame, including folder-only edits
         // and goal-only changes (the SSE route re-attaches live goals per delivery).
-        const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
-          .filter(goal => goal.userId === state.userId)
-          .map(goal => [goal.sessionId, goal.updatedAt])
         // Sessions this person joined wake the client too. Its request checks access before listing them.
-        const joined = (await this.store.participatedSessions(state.userId, PARTICIPATED_LIMIT))
-          .map(({ id, title, status, updatedAt }) => [id, title, status, updatedAt])
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals, joined])
+        const joined = await this.store.participatedSessions(state.userId, PARTICIPATED_LIMIT)
+        const joinedIds = new Set(joined.map(session => session.id))
+        const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
+          .filter(goal => goal.userId === state.userId || joinedIds.has(goal.sessionId))
+          .map(goal => [goal.sessionId, goal.updatedAt])
+        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals,
+          joined.map(({ id, title, status, updatedAt }) => [id, title, status, updatedAt])])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)

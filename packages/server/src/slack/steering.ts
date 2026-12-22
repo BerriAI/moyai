@@ -66,7 +66,7 @@ const nonMemberTtlMs = 5_000
 
 // A grant authorizes input to one thread, not access to the owner's credentials.
 export class SlackSteering {
-  private readonly recentMembers = new Map<string, { until: number; member: Promise<boolean> }>()
+  private readonly recentMembers = new Map<string, { checkedAt: number; until: number; member: Promise<boolean> }>()
 
   constructor(
     private readonly store: Store,
@@ -126,20 +126,24 @@ export class SlackSteering {
   }
 
   // Opening a session in the web app makes many requests at once. Posts and turns never use this cache.
-  private async recentMember(installation: string, workspaceId: string, channel: string, owner: string, participant: string) {
+  private async recentMember(
+    installation: string, workspaceId: string, channel: string, owner: string, participant: string, maxAgeMs = Infinity,
+  ) {
     const id = JSON.stringify([installation, workspaceId, channel, owner, participant])
     const now = Date.now()
     for (const [key, { until }] of this.recentMembers) if (until <= now) this.recentMembers.delete(key)
     const cached = this.recentMembers.get(id)
-    if (cached) return cached.member
-    const entry = { until: Infinity, member: this.members(installation, workspaceId, channel, owner, participant) }
+    // A check in progress is as fresh as a new one.
+    if (cached && now - cached.checkedAt <= maxAgeMs) return cached.member
+    const entry = { checkedAt: Infinity, until: Infinity, member: this.members(installation, workspaceId, channel, owner, participant) }
     this.recentMembers.set(id, entry)
     try {
       const member = await entry.member
-      entry.until = Date.now() + (member ? memberTtlMs : nonMemberTtlMs)
+      entry.checkedAt = Date.now()
+      entry.until = entry.checkedAt + (member ? memberTtlMs : nonMemberTtlMs)
       return member
     } catch (error) {
-      this.recentMembers.delete(id)
+      if (this.recentMembers.get(id) === entry) this.recentMembers.delete(id)
       throw error
     }
   }
@@ -147,7 +151,7 @@ export class SlackSteering {
   /** Whether a linked teammate may open this thread's session in Moyai: the same people who may steer it by replying. */
   async mayJoin(
     { installation, workspaceId, channel, threadTs, senderId }: SlackThread,
-    session: Pick<Session, "userId" | "teamId">, participant: Permitted, { fresh = false } = {},
+    session: Pick<Session, "userId" | "teamId">, participant: Permitted, { fresh = false, maxAgeMs }: { fresh?: boolean; maxAgeMs?: number } = {},
   ) {
     if (!threadTs || channel.startsWith("D")) return false
     const [owner, saved] = await Promise.all([
@@ -158,7 +162,7 @@ export class SlackSteering {
       || saved.owner.teamId !== session.teamId))) return false
     if (!permission(saved ?? { owner: expected, access: {} }, owner, participant, String(Date.now() / 1000))) return false
     return fresh ? this.members(installation, workspaceId, channel, senderId, participant.senderId)
-      : this.recentMember(installation, workspaceId, channel, senderId, participant.senderId)
+      : this.recentMember(installation, workspaceId, channel, senderId, participant.senderId, maxAgeMs)
   }
 
   // A different person's failed renewal must not prompt the requester to sign in.
