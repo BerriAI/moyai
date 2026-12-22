@@ -6,13 +6,20 @@ import { mcpOperation } from "./mcp-management.js"
  * (GET /v1/mcp/discover?deployment_mode=remote).
  */
 export interface CatalogEntry {
+  /** Registry slug. Matches installed servers and names the server we create. */
   name: string
+  /** Display name, when the gateway publishes one. */
+  title?: string
   description?: string
   category?: string
   /** simple-icons slug, e.g. "github". */
   icon?: string
   /** Deployed HTTPS MCP endpoint, when the gateway shares it. */
   url?: string
+  /** The gateway published an endpoint, but not one we can show or use (credentials, query, non-HTTPS). */
+  urlRejected?: boolean
+  /** The entry lists required secrets (env vars) without saying how they are collected. */
+  needsCredentials?: boolean
   transport?: string
   authType?: string
   /** Tool names the connector is known to expose. */
@@ -45,6 +52,8 @@ function publicEndpoint(value: unknown): string | undefined {
   return url.href
 }
 
+const hasItems = (value: unknown) => Array.isArray(value) ? value.length > 0 : Object.keys(record(value) ?? {}).length > 0
+
 function authOf(raw: Record<string, unknown>): string | undefined {
   const type = text(raw.auth_type) ?? text(record(raw.auth)?.type)
   if (type) return type
@@ -75,6 +84,9 @@ export function parseCatalogEntries(raw: unknown): CatalogEntry[] | undefined {
     const url = publicEndpoint(item.url)
     entries.push({
       name,
+      ...(text(item.title) && { title: text(item.title) }),
+      ...(!url && text(item.url) && { urlRejected: true }),
+      ...(!authOf(item) && hasItems(item.env_vars) && { needsCredentials: true }),
       ...(text(item.description) && { description: text(item.description) }),
       ...(text(item.category) && { category: text(item.category) }),
       ...(text(item.icon) && { icon: text(item.icon)!.toLowerCase() }),
@@ -137,6 +149,8 @@ export function annotateInstalled(servers: GatewayMcpServer[], catalog: CatalogE
  */
 export function catalogInstallServer(entry: CatalogEntry) {
   if (!entry.url) return undefined
+  // Required secrets with no declared auth method would install with nothing to collect them.
+  if (entry.needsCredentials && !entry.authType) return undefined
   const declared = entry.authType === "oauth" ? "oauth2" : entry.authType
   const auth = ["none", "oauth2", "api_key", "bearer_token", "basic"].find(type => type === declared)
   // An auth method we can't map must not silently install as unauthenticated.

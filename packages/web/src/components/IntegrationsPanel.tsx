@@ -10,7 +10,7 @@ import { ConnectorIcon } from "./Mention"
 import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import "./integrations.css"
 import { SlackAccess } from "./SlackAccount"
-import { CatalogDetail, CatalogSection, authLabel } from "./ConnectorCatalog"
+import { CatalogDetail, CatalogSection, authLabel, useCatalogInstall } from "./ConnectorCatalog"
 import { connectorKey } from "@moyai/shared"
 import { filterInstalled } from "../connectorCatalog"
 import { ChatSurfaceAccess } from "./ChatSurfaceAccount"
@@ -60,6 +60,8 @@ export function IntegrationsPanel({
   }
   // A card install can finish after the user opened another dialog; report it without closing that one.
   const installed = (message: string) => { setNotice(message); void refreshTools() }
+  // One install at a time across the catalog cards and the detail dialog.
+  const installer = useCatalogInstall(actions)
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   // Undefined when the gateway has no catalog: the page then shows installed servers only.
   const [catalog, setCatalog] = React.useState<CatalogConnector[]>()
@@ -187,7 +189,7 @@ export function IntegrationsPanel({
         <section aria-label="Connectors" className="integration-grid" style={catalog ? { marginTop: 0 } : undefined}>
           {visibleServers.map(server => <div key={server.id} className="integration-card">
             <button type="button" className="integration-card-main" onClick={() => setSelectedId(server.id)}>
-              <ConnectorIcon name={server.name} logoUrl={server.logoUrl} icon={server.icon ?? server.name} size={22} />
+              <ConnectorIcon name={server.name} logoUrl={server.logoUrl} icon={server.icon} size={22} />
               <strong>{server.name}</strong>
               {server.description && <small>{server.description}</small>}
             </button>
@@ -200,7 +202,7 @@ export function IntegrationsPanel({
             {toolsLoading ? "Loading connectors…" : search ? "No matching connectors." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
           </p>}
         </section>
-        {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} done={installed} />}
+        {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} installer={installer} done={installed} />}
       </> : <section aria-label="Automation triggers">
         {TRIGGERS.map(({ provider, name, description, icon: Icon }) => {
           const count = automations.filter(a => a.enabled && a.triggerType === "webhook" && a.webhookProvider === provider).length
@@ -228,7 +230,7 @@ export function IntegrationsPanel({
         <p className="management-muted">Return here and refresh after connecting.</p>
       </ManagementDialog>
 
-      {catalogEntry && !catalogEntry.installed && <CatalogDetail connector={catalogEntry} actions={actions}
+      {catalogEntry && !catalogEntry.installed && <CatalogDetail connector={catalogEntry} actions={actions} installer={installer}
         close={() => setCatalogName(undefined)} done={done} />}
 
       <ManagementDialog open={Boolean(selectedServer) && !dialog} onOpenChange={open => { if (!open) setSelectedId(null) }}

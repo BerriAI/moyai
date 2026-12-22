@@ -16,7 +16,7 @@ test("parses catalog shapes, drops unsafe URLs and duplicate names", () => {
   const expected = [
     { name: "GitHub", description: "Repos", category: "Developer tools", icon: "github", url: "https://mcp.example/github", transport: "http",
       authType: "oauth2", tools: ["search", "create_issue"] },
-    { name: "Leaky" }, { name: "Tokenized" },
+    { name: "Leaky", urlRejected: true }, { name: "Tokenized", urlRejected: true },
   ]
   assert.deepEqual(parseCatalogEntries(rows), expected)
   assert.deepEqual(parseCatalogEntries({ servers: rows }), expected)
@@ -81,4 +81,26 @@ test("install payload is withheld when it can't be installed as published", () =
   assert.equal(catalogInstallServer({ name: "Repo", url: "https://github.com/acme/mcp" }), undefined)
   assert.equal(catalogInstallServer({ name: "Odd", url: "https://mcp.example/odd", authType: "mtls" }), undefined)
   assert.equal(catalogInstallServer({ name: "Old", url: "https://mcp.example/old", authType: "oauth" })?.auth_type, "oauth2")
+})
+
+test("keeps the display title apart from the registry slug", () => {
+  const [entry] = parseCatalogEntries([{ name: "parallel_search", title: "Parallel Search", url: "https://mcp.example/p" }])!
+  assert.equal(entry.name, "parallel_search")
+  assert.equal(entry.title, "Parallel Search")
+  assert.equal(catalogInstallServer(entry)?.server_name, "parallel_search")
+})
+
+test("flags a published endpoint that was rejected, and secrets without an auth method", () => {
+  const entries = parseCatalogEntries([
+    { name: "Tokenized", url: "https://mcp.example/x?token=abc" },
+    { name: "Secretive", url: "https://mcp.example/s", env_vars: [{ name: "API_KEY" }] },
+    { name: "Declared", url: "https://mcp.example/d", env_vars: ["API_KEY"], auth_type: "api_key" },
+    { name: "Empty", url: "https://mcp.example/e", env_vars: [] },
+  ])!
+  assert.equal(entries[0].urlRejected, true)
+  assert.equal(entries[1].needsCredentials, true)
+  assert.equal(catalogInstallServer(entries[1]), undefined)
+  assert.equal(entries[2].needsCredentials, undefined)
+  assert.equal(catalogInstallServer(entries[2])?.auth_type, "api_key")
+  assert.ok(catalogInstallServer(entries[3]))
 })

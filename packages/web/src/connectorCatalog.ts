@@ -12,9 +12,13 @@ export interface CardState {
   action: CardAction
 }
 
-const unavailableNote = (connector: Pick<CatalogConnector, "url">) => connector.url
+const unavailableNote = (connector: Pick<CatalogConnector, "url" | "urlRejected">) => connector.url
   ? "This connector can't be added automatically with the details the gateway shared. Add it by hand."
-  : "The gateway didn't share an endpoint for this connector."
+  : connector.urlRejected
+    ? "The gateway's endpoint for this connector can't be used here. It needs a plain HTTPS address. Add it by hand."
+    : "The gateway didn't share an endpoint for this connector."
+
+export const connectorTitle = (connector: Pick<CatalogConnector, "name" | "title">) => connector.title ?? connector.name
 
 /**
  * What a card offers this person. `actions` is the gateway management
@@ -22,7 +26,7 @@ const unavailableNote = (connector: Pick<CatalogConnector, "url">) => connector.
  * available, e.g. a shared gateway key).
  */
 export function connectorCardState(
-  connector: Pick<CatalogConnector, "installed" | "userConnection" | "url" | "name" | "authType">,
+  connector: Pick<CatalogConnector, "installed" | "userConnection" | "url" | "urlRejected" | "name" | "authType" | "needsCredentials" | "description" | "transport">,
   actions: readonly string[] | undefined,
 ): CardState {
   if (connector.installed) {
@@ -65,7 +69,7 @@ export function filterCatalog(catalog: readonly CatalogConnector[], search: stri
   const query = search.trim().toLowerCase()
   return catalog.filter(entry => !entry.installed
     && (!category || categoryOf(entry.category) === category)
-    && matches(query, entry.name, entry.description, entry.category))
+    && matches(query, entry.name, entry.title, entry.description, entry.category))
 }
 
 /** Category chips for the catalog entries still to install, with counts, largest first. */

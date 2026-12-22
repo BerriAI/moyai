@@ -2,7 +2,7 @@ import React from "react"
 import { ExternalLink } from "lucide-react"
 import type { CatalogConnector } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { actionLabel, catalogCategories, connectorCardState, filterCatalog } from "../connectorCatalog"
+import { actionLabel, catalogCategories, connectorCardState, connectorTitle, filterCatalog } from "../connectorCatalog"
 import { installCatalogConnector } from "./ConnectorManagement"
 import { useGatewayTask } from "./gatewayActions"
 import { ConnectorIcon } from "./Mention"
@@ -20,23 +20,32 @@ function host(url?: string) {
 
 type Done = (message: string) => void
 
-/** Gateway catalog: search, category chips and one card per connector still to install. */
-export function CatalogSection({ catalog, search, actions, open, done }: {
-  catalog: CatalogConnector[]; search: string; actions: readonly string[] | undefined
-  open: (name: string) => void; done: Done
-}) {
-  const [category, setCategory] = React.useState<string>()
+/** Shared by the catalog cards and the detail dialog so one connector can't be submitted twice. */
+export function useCatalogInstall(actions: readonly string[] | undefined) {
   const { busy, error, run } = useGatewayTask()
   const [pending, setPending] = React.useState<string>()
+  const request = !actions?.includes("create")
+  return { busy, error, pending, install: (entry: CatalogConnector, done: Done) => {
+    setPending(entry.name)
+    void run(async () => {
+      await installCatalogConnector(entry, request)
+      done(request ? `Requested ${connectorTitle(entry)}. An admin will review it.` : `Added ${connectorTitle(entry)}. Connect your account to use it.`)
+    })
+  } }
+}
+type Installer = ReturnType<typeof useCatalogInstall>
+
+/** Gateway catalog: search, category chips and one card per connector still to install. */
+export function CatalogSection({ catalog, search, actions, open, installer, done }: {
+  catalog: CatalogConnector[]; search: string; actions: readonly string[] | undefined
+  open: (name: string) => void; installer: Installer; done: Done
+}) {
+  const [category, setCategory] = React.useState<string>()
+  const { busy, error, pending, install } = installer
   const categories = catalogCategories(catalog)
   // A category that emptied out after an install must not leave an empty page.
   const active = categories.some(item => item.name === category) ? category : undefined
   const entries = filterCatalog(catalog, search, active)
-  const request = !actions?.includes("create")
-  const install = (entry: CatalogConnector) => { setPending(entry.name); void run(async () => {
-    await installCatalogConnector(entry, request)
-    done(request ? `Requested ${entry.name}. An admin will review it.` : `Added ${entry.name}. Connect your account to use it.`)
-  }) }
   return <section aria-label="Catalog" className="connector-catalog">
     <h2 className="connector-heading">Catalog <span className="management-muted">{entries.length}</span></h2>
     <div className="management-filters" role="group" aria-label="Catalog category">
@@ -52,11 +61,11 @@ export function CatalogSection({ catalog, search, actions, open, done }: {
         return <div key={entry.name} className="integration-card">
           <button type="button" className="integration-card-main" onClick={() => open(entry.name)}>
             <ConnectorIcon name={entry.name} icon={entry.icon} size={22} />
-            <strong>{entry.name}</strong>
+            <strong>{connectorTitle(entry)}</strong>
             {entry.description && <small>{entry.description}</small>}
           </button>
           {label && <button className="integration-connect" data-state={action.kind} disabled={busy}
-            onClick={() => install(entry)}>{busy && pending === entry.name ? "Working…" : action.kind === "add" ? "+ Add" : label}</button>}
+            onClick={() => install(entry, done)}>{busy && pending === entry.name ? "Working…" : action.kind === "add" ? "+ Add" : label}</button>}
         </div>
       })}
       {!entries.length && <p className="management-muted" role="status">
@@ -68,25 +77,22 @@ export function CatalogSection({ catalog, search, actions, open, done }: {
 }
 
 /** Details for a connector that isn't installed yet: endpoint, transport, auth and tools. */
-export function CatalogDetail({ connector, actions, close, done }: {
-  connector: CatalogConnector; actions: readonly string[] | undefined; close: () => void; done: Done
+export function CatalogDetail({ connector, actions, installer, close, done }: {
+  connector: CatalogConnector; actions: readonly string[] | undefined; installer: Installer; close: () => void; done: Done
 }) {
-  const { busy, error, run } = useGatewayTask()
+  const { busy, error, install } = installer
   const { action } = connectorCardState(connector, actions)
   const request = action.kind === "request"
-  return <ManagementDialog open title={connector.name} description={connector.description}
+  return <ManagementDialog open title={connectorTitle(connector)} description={connector.description}
     onOpenChange={open => { if (!open && !busy) close() }}
-    footer={(action.kind === "add" || request) ? <Button disabled={busy} onClick={() => void run(async () => {
-      await installCatalogConnector(connector, request)
-      done(request ? `Requested ${connector.name}. An admin will review it.` : `Added ${connector.name}. Connect your account to use it.`)
-    })}>{busy ? "Working…" : request ? "Request" : "Add connector"}</Button> : undefined}>
+    footer={(action.kind === "add" || request) ? <Button disabled={busy} onClick={() => install(connector, done)}>{busy ? "Working…" : request ? "Request" : "Add connector"}</Button> : undefined}>
     <div className="integration-details">
       {error && <ErrorNotice>{error}</ErrorNotice>}
       {action.kind === "none" && action.note && <p className="management-muted">{action.note}</p>}
       <dl>
         {connector.category && <div><dt>Category</dt><dd>{connector.category}</dd></div>}
         <div><dt>Endpoint</dt><dd>{connector.url ? <a className="integration-doc-link" href={connector.url} target="_blank" rel="noreferrer">
-          {host(connector.url)}<ExternalLink size={13} /></a> : "Managed by your gateway"}</dd></div>
+          {host(connector.url)}<ExternalLink size={13} /></a> : connector.urlRejected ? "Not shown" : "Managed by your gateway"}</dd></div>
         <div><dt>Transport</dt><dd>{transportLabel(connector.transport)}</dd></div>
         <div><dt>Auth</dt><dd>{authLabel(connector.authType)}{connector.authType && connector.authType !== "none" && " · each person connects their own account"}</dd></div>
       </dl>

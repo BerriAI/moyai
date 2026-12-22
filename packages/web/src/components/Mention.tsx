@@ -14,13 +14,14 @@ export function ConnectorIcon({ name, logoUrl, icon, size = 16 }: { name: string
   // Remember which URL failed, not that one did, so a corrected logo retries.
   const [failedUrl, setFailedUrl] = React.useState<string>()
   const Icon = icons.get(name.toLowerCase()) ?? Plug
-  // Brand logos ship in the bundle (simple-icons), so they never hotlink.
-  const brand = brandIcon(icon)
+  // A logo the gateway publishes wins; until it loads or if it fails, fall back to a bundled brand
+  // mark (simple-icons, never hotlinked) found by icon slug, then by name.
+  if (logoUrl && failedUrl !== logoUrl) return <img className="connector-logo" src={logoUrl} alt="" referrerPolicy="no-referrer"
+    loading="lazy" onError={() => setFailedUrl(logoUrl)} />
+  const brand = brandIcon(icon, name)
   if (brand) return <svg className="connector-brand" width={size} height={size} viewBox="0 0 24 24" role="img" aria-label={brand.title}
     fill={brandFill(brand)}><path d={brand.path} /></svg>
-  if (!logoUrl || failedUrl === logoUrl) return <Icon size={size} aria-hidden />
-  return <img className="connector-logo" src={logoUrl} alt="" referrerPolicy="no-referrer" loading="lazy"
-    onError={() => setFailedUrl(logoUrl)} />
+  return <Icon size={size} aria-hidden />
 }
 
 export function InlineMention({ item }: { item: MentionRef }) {

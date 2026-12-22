@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { CatalogConnector } from "@moyai/shared"
-import { actionLabel, catalogCategories, connectorCardState, filterCatalog } from "../src/connectorCatalog"
+import { actionLabel, catalogCategories, connectorCardState, connectorTitle, filterCatalog } from "../src/connectorCatalog"
 import { brandIcon } from "../src/connectorIcons"
 
 const url = "https://mcp.example/x"
@@ -71,4 +71,19 @@ test("bundled brand icons resolve by slug and fall back for unknown brands", () 
   assert.equal(brandIcon("GitHub")?.slug, "github")
   assert.equal(brandIcon(undefined, "Google Drive")?.slug, "googledrive")
   assert.equal(brandIcon("not-a-brand-xyz"), undefined)
+})
+
+test("explains a rejected endpoint and withholds install for secrets with no auth method", () => {
+  const rejected = state({ urlRejected: true }, admin)
+  assert.equal(rejected.action.kind, "none")
+  assert.match((rejected.action as { note?: string }).note ?? "", /plain HTTPS/)
+  assert.equal(state({ url, needsCredentials: true }, admin).action.kind, "none")
+  assert.equal(state({ url, needsCredentials: true, authType: "api_key" }, admin).action.kind, "add")
+})
+
+test("search matches the display title and the card shows it", () => {
+  const catalog = [{ name: "parallel_search", title: "Parallel Search", installed: false }] as CatalogConnector[]
+  assert.equal(filterCatalog(catalog, "parallel search").length, 1)
+  assert.equal(connectorTitle(catalog[0]), "Parallel Search")
+  assert.equal(connectorTitle({ name: "linear" }), "linear")
 })
