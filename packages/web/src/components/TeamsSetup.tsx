@@ -18,11 +18,10 @@ const pollMs = 2500
  * "Add to Microsoft Teams": the admin signs in with Microsoft and Moyai creates the
  * bot, publishes the Teams app and saves the credentials. Ends with "Open in Teams".
  */
-export function AddToTeams({ revision, onConnected, variant = "default" }: {
+export function AddToTeams({ revision, onConnected }: {
   /** The saved Teams settings revision, or null when nothing is saved. */
   revision: string | null
   onConnected: (status: TeamsStatus) => void
-  variant?: "default" | "outline"
 }) {
   const [view, setView] = React.useState<TeamsSetupView>()
   const [open, setOpen] = React.useState(false)
@@ -61,6 +60,7 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
     setError("")
     setView(undefined)
     setCopied(false)
+    setSubscription("")
     const current = ++attempt.current
     setBusy(true)
     try {
@@ -99,19 +99,19 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
     setError("")
   }
 
-  const title = view?.state === "done" ? "Moyai is ready in Teams" : view?.state === "failed" ? "Microsoft Teams setup stopped" : "Add Moyai to Microsoft Teams"
+  const title = view?.state === "done" ? "Microsoft Teams connected" : view?.state === "failed" ? "Couldn’t connect Microsoft Teams" : "Connect Microsoft Teams"
   return <>
-    <Button variant={variant} disabled={busy} onClick={() => void start()}><TeamsLogo size={18} />Add to Microsoft Teams</Button>
+    <Button disabled={busy} onClick={() => void start()}>Connect Microsoft Teams</Button>
     {open && <ManagementDialog open onOpenChange={value => { if (!value) close() }} title={title}
       description={!view && !error ? "Starting Microsoft sign-in…"
-        : view?.state === "sign_in" ? "Sign in as a Microsoft 365 admin and approve Moyai for your organization. Moyai creates the bot and adds it to Teams for you."
+        : view?.state === "sign_in" ? "Copy the code below, then paste it on Microsoft’s sign-in page. Sign in as a Microsoft 365 admin to approve Moyai for your organization."
         : view?.state === "choose_subscription" ? "Azure Bot Service registers the bot in an Azure subscription. The Teams channel is free."
         : view?.state === "working" ? "This usually takes under a minute. Keep this window open."
         : undefined}
       footer={view?.state === "done" ? <>
-        {!view.teamsUrl && <Button variant="outline" asChild><a href={api.teamsPackageUrl} download><Download />Download app</a></Button>}
+        {!view.teamsUrl && <Button asChild><a href={api.teamsPackageUrl} download><Download />Download app package</a></Button>}
         {view.teamsUrl && <Button asChild><a href={view.teamsUrl} target="_blank" rel="noreferrer"><TeamsLogo size={18} />Open in Teams</a></Button>}
-        <Button variant={view.teamsUrl ? "outline" : "default"} onClick={close}>Done</Button>
+        <Button variant="outline" onClick={close}>Done</Button>
       </> : view?.state === "failed" || (error && view?.state !== "choose_subscription") ? <Button disabled={busy} onClick={() => void start()}>Start again</Button>
         : view?.state === "choose_subscription" ? <Button type="submit" form="teams-subscription" disabled={!subscription || busy}>Continue</Button>
         : undefined}>
@@ -119,7 +119,7 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
         <span className="management-muted">Your code</span>
         <strong aria-label="Sign-in code">{view.userCode}</strong>
         <Button onClick={() => void signIn(view.userCode, view.verificationUri)}>
-          {copied ? <Check /> : <Copy />}Copy code and sign in with Microsoft<ExternalLink />
+          {copied ? <Check /> : <Copy />}{copied ? "Code copied · Open Microsoft sign-in" : "Copy code & open Microsoft sign-in"}<ExternalLink />
         </Button>
         <p role="status" className="management-muted"><Loader2 className="spinning" size={14} /> Waiting for you to sign in…</p>
       </div>}
