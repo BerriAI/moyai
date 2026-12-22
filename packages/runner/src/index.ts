@@ -19,6 +19,7 @@ import {
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
   RunnerTurnRequestSchema,
+  RUNNER_ADMISSION_SCOPE_MISMATCH,
   RUNNER_BOOT_ID_HEADER,
   RUNNER_BUSY_CODE,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
@@ -28,7 +29,9 @@ import {
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
   workspacePreparationPayload,
+  hasVisibleText,
   SessionGitBinding,
+  SESSION_WORKSPACE_LIMITS,
   type RunnerStreamEvent,
   type RunnerTurnRequest,
 } from "@moyai/shared"
@@ -289,9 +292,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     currentSteering: () => steering,
   })
   let turnAdmissionScope = randomUUID()
+  const assertTurnAdmissionScope = (scope: unknown, required = false) => {
+    if ((required || scope !== undefined) && scope !== turnAdmissionScope) {
+      throw new StaleWriterError("Runner turn admission scope changed", RUNNER_ADMISSION_SCOPE_MISMATCH)
+    }
+  }
   let restorePending = false
   const admissions = new Map<string, "started" | "interrupted">()
-  const decisions = new Map<string, boolean>()
+  const decisions = new Map<string, string>()
   const sandboxShutdown = new Error("Sandbox runner is shutting down")
   type AttachBinding = { runId: string; sessionId: string; writerEpoch: number }
   let preparedMcp: { binding: AttachBinding; slackToken?: string; files?: ReturnType<typeof attachments.begin>;
@@ -317,7 +325,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof StaleWriterError) {
-      return reply.status(409).send({ error: err.message, code: "STALE_WRITER" })
+      return reply.status(409).send({ error: err.message, code: "STALE_WRITER", reason: err.reason })
     }
     if ((err as { statusCode?: number }).statusCode === 409) {
       return reply.status(409).send({ error: "The desktop is in use or has changed." })
@@ -456,9 +464,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "Invalid request" })
     }
     // Require scope on DELETE: a cancel from the wrong server must not dispose a live entry.
-    if (typeof body.admissionScope !== "string" || body.admissionScope !== turnAdmissionScope) {
-      return reply.status(409).send({ error: "Runner turn admission scope changed" })
-    }
+    assertTurnAdmissionScope(body.admissionScope, true)
     const binding = { runId: body.runId, sessionId: body.sessionId, writerEpoch: body.writerEpoch }
     if ((preparedMcp?.binding.runId === binding.runId && !matchesAttach(preparedMcp.binding, binding)) ||
         (turn?.runId === binding.runId && (turn.sessionId !== binding.sessionId || turn.epoch !== binding.writerEpoch))) {
@@ -574,14 +580,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.get("/workspace/file", async (request, reply) => {
-    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown }
+    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown; full?: unknown }
     const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
     if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
     if (typeof query.file !== "string") return reply.status(400).send({ error: "Invalid file path." })
     const file = query.file
+    // A parent sharing a file with a child needs the whole file, not a preview.
+    const maxBytes = query.full === "1" ? SESSION_WORKSPACE_LIMITS.sharedFileBytes : SESSION_WORKSPACE_LIMITS.fileBytes
     const { sessionId, writerEpoch } = parsed.data
     try {
-      return await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceFile(resolve(workspaceDir), file))
+      return await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceFile(resolve(workspaceDir), file, maxBytes))
     } catch (error) {
       if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
       throw error
@@ -782,9 +790,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/checkpoint", async (request, reply) => {
     const receivedAt = performance.now()
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
-    if (scope !== undefined && scope !== turnAdmissionScope) {
-      throw new StaleWriterError("Runner turn admission scope changed")
-    }
+    assertTurnAdmissionScope(scope)
     if (pushing) throw new StaleWriterError("The workspace is busy.")
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
     const archiveDeadline = parsed.archiveBudgetMs === undefined ? undefined : receivedAt + parsed.archiveBudgetMs
@@ -853,12 +859,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(request.body as Record<string, unknown>),
       approvalId,
     })
+    // A replay must match the whole decision, including Always allow, to be acknowledged.
+    const decision = `${body.approved}:${body.approved && body.always === true}`
     if (decisions.has(approvalId)) {
-      const same = decisions.get(approvalId) === body.approved
+      const same = decisions.get(approvalId) === decision
       return reply.status(same ? 200 : 409).send({ ok: same })
     }
-    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason)
-    if (resolved) decisions.set(approvalId, body.approved)
+    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason, body.always)
+    if (resolved) decisions.set(approvalId, decision)
     return reply.status(resolved ? 200 : 404).send({ ok: resolved })
   })
 
@@ -872,9 +880,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const { runId } = request.params as { runId: string }
     const { sessionId, epoch, after } = request.query as Record<string, string>
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
-    if (scope !== undefined && scope !== turnAdmissionScope) {
-      throw new StaleWriterError("Runner turn admission scope changed")
-    }
+    assertTurnAdmissionScope(scope)
     if (!turn || turn.runId !== runId || turn.sessionId !== sessionId || turn.epoch !== Number(epoch)) {
       // While a checkpoint or restore holds the workspace, "no matching turn" is not
       // authoritative evidence that the turn was never admitted elsewhere in time: a
@@ -896,9 +902,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const parsed = RunnerTurnRequestSchema.parse(request.body)
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
-    if ((scoped || scope !== undefined) && scope !== turnAdmissionScope) {
-      throw new StaleWriterError("Runner turn admission scope changed")
-    }
+    assertTurnAdmissionScope(scope, scoped)
     if (resetting) {
       // Rejected before any admission bookkeeping: nothing was claimed and nothing ran.
       // A caller that proved the current reservation gets a typed busy conflict it may
@@ -984,20 +988,56 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
     let hasReply = false
+    let hasVisiblePersonalMessage = false
     let reportedLongWait = false
+    let toolFirst = false
+    let progressTimer: NodeJS.Timeout | undefined
     const reportLongWait = (message: string) => {
       if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
       reportedLongWait = true
+      clearTimeout(progressTimer)
       stream.emit({ type: "status", code: "long_wait", message }, secrets)
+    }
+    const reportToolProgress = (event: Extract<RunnerStreamEvent, { type: "tool_call" }>) => {
+      if (!parsed.progressDeadline || hasReply || hasVisiblePersonalMessage || toolFirst || reportedLongWait || event.name === "ToolSearch") return
+      toolFirst = true
+      const name = event.name.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
+      const message = event.details?.kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
+        ? "I’m running a command."
+        : event.details?.kind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(name) ? "I’m editing files."
+          : /^(read|read_file|view)$/.test(name) ? "I’m reading files."
+            : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
+              : "I’m using tools to work on this."
+      const send = () => {
+        if (!terminal && !hasVisiblePersonalMessage && (!hasReply || parsed.streamMessages)) reportLongWait(message)
+      }
+      const remaining = parsed.progressDeadline - Date.now()
+      if (remaining <= 0) send()
+      else progressTimer = setTimeout(send, remaining).unref()
     }
     const emit = (event: RunnerStreamEvent) => {
       if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
-      if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
+      // Chat replies need every complete message. A personal-secret turn withholds
+      // its deltas, so a complete message (redacted as a whole) is the only way
+      // the transcript can place narration between that turn's tool calls.
+      if (event.type === "message" && !parsed.streamMessages) {
+        if (hasPersonalSecrets) {
+          if (hasVisibleText(event.text)) hasVisiblePersonalMessage = true
+          stream.emit(event, secrets)
+        }
+        return
+      }
+      if ((event.type === "delta" || event.type === "message") && hasVisibleText(event.text)) hasReply = true
       if (event.type === "tool_call" && event.name === "Compact conversation") {
         reportLongWait("I’m compacting the conversation so I can continue.")
       }
-      if (event.type === "complete" || event.type === "error") terminal = event
-      else stream.emit(event, secrets)
+      if (event.type === "complete" || event.type === "error") {
+        terminal = event
+        clearTimeout(progressTimer)
+      } else {
+        stream.emit(event, secrets)
+        if (event.type === "tool_call") reportToolProgress(event)
+      }
     }
 
     await withRedactedSecrets(secrets, () =>
@@ -1192,6 +1232,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ),
     )
       .catch((err) => {
+        clearTimeout(progressTimer)
         terminal = {
           type: "error",
           message: redactRunnerText(err instanceof Error ? err.message : String(err), secrets),

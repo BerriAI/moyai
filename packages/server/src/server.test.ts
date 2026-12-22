@@ -13,7 +13,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
-import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
+import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS, DEFAULT_HARNESSES } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
@@ -503,6 +503,53 @@ describe("built web delivery", () => {
     assert.deepEqual(requestSpan()?.events.map(event => [event.name, event.attributes]), [
       ["approval_request", { "moyai.approval_id": "approval-sse" }],
     ])
+  })
+
+  it("records only the first live visible reply across Web SSE subscribers", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const run = await server.store.createRun({
+      id: "web-live-ttfr", sessionId: session.id, operationKey: "web-live-ttfr", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      startedAt: new Date().toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    await server.store.appendEvent(session.id, run.id, "assistant_delta", { text: "\u200b" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const url = `${address}/api/sessions/${session.id}/events`
+    const streams = await Promise.all([fetch(url), fetch(url)].map(async response => {
+      const stream = await response
+      assert.equal(stream.status, 200)
+      return stream
+    }))
+    const readers = streams.map(response => response.body!.getReader())
+    try {
+      await server.orchestrator["emitEvent"](session.id, run.id, "status", { code: "long_wait", message: "I’m reading files." })
+      await server.orchestrator["emitEvent"](session.id, run.id, "assistant_message", { text: "Done." })
+      for (const reader of readers) {
+        let sse = ""
+        while (!sse.includes("Done.")) {
+          const { value, done } = await reader.read()
+          assert.equal(done, false)
+          sse += Buffer.from(value!).toString()
+        }
+        assert.match(sse, /long_wait.+reading files/)
+      }
+      const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+      assert.equal(spans.length, 1)
+      assert.equal(spans[0].attributes["moyai.reply.surface"], "web")
+      assert.equal(spans[0].attributes["moyai.reply.kind"], "progress")
+      assert.equal(spans[0].attributes["moyai.run_id"], run.id)
+    } finally {
+      await Promise.all(readers.map(reader => reader.cancel()))
+    }
   })
 })
 
@@ -1185,6 +1232,31 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
   })
 
+  it("redelivers the same Always allow decision after governance changes", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    const [run] = await server.store.listRuns(sessionId)
+    await server.store.updateRun(run!.id, { status: "running", finishedAt: null })
+    await server.store.createApproval({
+      id: "ap-redeliver", sessionId, runId: run!.id, toolName: "bash", summary: "execute", input: {},
+      status: "approved", always: true, decidedBy: "user-dev", decidedAt: new Date().toISOString(), createdAt: new Date().toISOString(),
+    })
+    const fetchImpl = globalThis.fetch
+    const decisions: unknown[] = []
+    t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+      if (!String(args[0]).endsWith("/approvals/ap-redeliver/decide")) return fetchImpl(...args)
+      decisions.push(JSON.parse(String(args[1]?.body)))
+      if (decisions.length === 1) throw new Error("response lost")
+      return Response.json({ ok: true })
+    })
+    Object.assign(server.orchestrator, { durable: { getCommandTrace: async () => ({}) } })
+    const deliver = () => server.orchestrator.deliverControl({ id: "ap-redeliver", kind: "approval", runId: run!.id, sessionId })
+    await assert.rejects(deliver(), /response lost/)
+    await server.store.putSetting("harness_permissions", { allowYolo: false })
+    await deliver()
+    assert.deepEqual(decisions, Array(2).fill({ approvalId: "ap-redeliver", approved: true, always: true }))
+  })
+
   for (const path of ["interruptSession", "recoverTurn"] as const) {
     it(`reaps a zero-idle-timeout sandbox when ${path} finishes a queued turn`, async t => {
       const { server, createSource } = await harnessSwitchFixture(t)
@@ -1637,6 +1709,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
         res.end(JSON.stringify([{ server_id: "mcp-linear", alias: "linear", transport: "sse" }]))
         return
       }
+      if (req.url?.includes("/mcp/discover")) {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify([
+          { name: "linear", description: "Issues", category: "Project management", icon: "linear" },
+          { name: "notion", description: "Docs", category: "Productivity", icon: "notion" },
+        ]))
+        return
+      }
       assert.ok(req.headers["x-moyai-user-id"], "must attach user attribution header")
       assert.ok(req.headers["x-moyai-session-id"], "must attach session attribution header")
       const runId = req.headers["x-moyai-run-id"]
@@ -2023,6 +2103,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(mcpsRes.statusCode, 200)
       assert.equal(mcpsRes.json().mcps.length, 1)
       assert.equal(mcpsRes.json().mcps[0].name, "linear")
+      const catalog = mcpsRes.json().catalog as Array<{ name: string; installed: boolean }>
+      assert.deepEqual(catalog.map(entry => [entry.name, entry.installed]).sort(), [["linear", true], ["notion", false]])
 
       const slackChallenge = await server.app.inject({
         method: "POST",
@@ -2055,7 +2137,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
-  it("truncates automatic session titles to 64 UTF-16 units without splitting surrogate pairs", async t => {
+  it("shortens automatic session titles to 64 characters without splitting surrogate pairs", async t => {
     const server = await createServer({
       config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
@@ -2085,7 +2167,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
     const splitPrompt = `${"a".repeat(63)}\u{1F600} tail`
     const split = await create({ prompt: splitPrompt })
-    assert.equal(split.session.title, "a".repeat(63))
+    assert.equal(split.session.title, `${"a".repeat(63)}…`)
     assert.equal(split.run?.prompt, splitPrompt)
     assert.equal(split.event?.kind, "user_message")
     assert.equal(split.event?.runId, split.run?.id)
@@ -2094,12 +2176,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     const fitPrompt = `${"a".repeat(62)}\u{1F600} tail`
     const fit = await create({ prompt: fitPrompt })
-    assert.equal(fit.session.title, `${"a".repeat(62)}\u{1F600}`)
+    assert.equal(fit.session.title, `${"a".repeat(62)}\u{1F600}…`)
     assert.equal(fit.run?.prompt, fitPrompt)
 
     const explicitTitle = `${"b".repeat(80)}\u{1F600}`
     const explicit = await create({ title: explicitTitle, prompt: splitPrompt })
     assert.equal(explicit.session.title, explicitTitle)
+    assert.equal((await server.store.getSession(explicit.session.id))?.titleEdited, true)
+    assert.equal((await server.store.getSession(split.session.id))?.titleEdited ?? false, false)
     assert.equal(explicit.run?.prompt, splitPrompt)
     const list = await server.app.inject({ method: "GET", url: "/api/sessions" })
     const row = list.json().sessions.find((item: { id: string }) => item.id === explicit.session.id)
@@ -3199,6 +3283,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(sw1.statusCode, 201)
     const s1 = sw1.json().session as { id: string; title: string }
     assert.equal(s1.title, "Fix parser (draft) (codex)")
+    // A title chosen at creation stays chosen on the linked session.
+    assert.equal((await server.store.getSession(s1.id))?.titleEdited, true)
 
     const sw2 = await server.app.inject({
       method: "POST",
@@ -3840,6 +3926,112 @@ describe("stale approval expiry", () => {
     })
     assert.equal(decide.statusCode, 409, `expected 409 but got ${decide.statusCode}: ${decide.body}`)
     assert.match(decide.json().error, /no longer active/, "error message should mention approval is no longer active")
+  })
+
+  it("keeps a session's ask mode when switching harness", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    const patched = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "ask" } })
+    assert.equal(patched.statusCode, 200, patched.body)
+    const switched = await server.app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/switch-harness`, payload: { harnessId: "codex" },
+    })
+    assert.equal(switched.statusCode, 201, switched.body)
+    const linked = await server.store.getSession(switched.json().session.id)
+    assert.equal(linked?.harnessId, "codex")
+    assert.equal(linked?.permissionMode, "ask")
+  })
+
+  it("seeds a new session's mode from the harness catalog", async t => {
+    const defaults = DEFAULT_HARNESSES.find(harness => harness.id === "codex")!.defaults!
+    defaults.permissionMode = "ask"
+    t.after(() => { defaults.permissionMode = "yolo" })
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
+    })
+    t.after(() => server.close())
+    const create = (harnessId: string) => server.orchestrator.createSession({ userId: "user-dev", harnessId })
+    assert.equal((await create("codex")).permissionMode, "ask")
+    assert.equal((await create("claude-code")).permissionMode, "yolo")
+  })
+
+  it("defaults turns to yolo, switches an asking session with Always allow, and honors the governance toggle", async t => {
+    let approvalId = "ap-always"
+    const turns: Array<{ permissionMode?: string }> = []
+    const decisions: Array<Record<string, unknown>> = []
+    let stream: ServerResponse | undefined
+    const runner = createHttpServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}
+      if (req.url === `/approvals/${approvalId}/decide`) {
+        decisions.push(body)
+        res.end(JSON.stringify({ ok: true }))
+        stream?.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
+        return
+      }
+      if (req.url !== "/turns") return void res.end(req.url === "/activity" ? JSON.stringify({ canRelease: true }) : "{}")
+      turns.push(body)
+      res.writeHead(200, { "content-type": "application/x-ndjson" })
+      if (body.permissionMode !== "ask") return void res.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
+      stream = res
+      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName: "bash", summary: "execute", input: {} }) + "\n")
+    })
+    await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+    const address = runner.address()
+    assert.ok(address && typeof address !== "string")
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${address.port}` }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    const settle = async (runId: string) => {
+      for (let i = 0; i < 200 && !(await server.store.getRun(runId))?.finishedAt; i++) await delay(10)
+      assert.ok((await server.store.getRun(runId))?.finishedAt)
+    }
+    const send = async (content: string) => {
+      const submitted = await server.app.inject({ method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content } })
+      assert.equal(submitted.statusCode, 202, submitted.body)
+      return submitted.json().run.id as string
+    }
+    assert.equal((await server.app.inject({ url: "/api/harnesses" })).json().yoloAllowed, true)
+
+    await settle(await send("default"))
+    assert.equal(turns.at(-1)?.permissionMode, "yolo")
+
+    const patched = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "ask" } })
+    assert.equal(patched.statusCode, 200, patched.body)
+    const asking = await send("ask")
+    for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+    assert.equal(turns.at(-1)?.permissionMode, "ask")
+    const decided = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
+    assert.equal(decided.statusCode, 200, decided.body)
+    assert.equal(decisions.at(-1)?.always, true)
+    assert.equal((await server.store.getApproval(approvalId))?.always, true, "the decider's Always allow is stored for durable delivery")
+    assert.equal((await server.store.getSession(session.id))?.permissionMode, "yolo")
+    await settle(asking)
+
+    await server.store.putSetting("harness_permissions", { allowYolo: false })
+    assert.equal((await server.app.inject({ url: "/api/harnesses" })).json().yoloAllowed, false)
+    const forbidden = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "yolo" } })
+    assert.equal(forbidden.statusCode, 403)
+    approvalId = "ap-governed"
+    const governed = await send("governed")
+    for (let i = 0; i < 100 && turns.length < 3; i++) await delay(10)
+    assert.equal(turns.at(-1)?.permissionMode, "ask", "governance overrides the session's yolo choice")
+    for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+    const blocked = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
+    assert.equal(blocked.statusCode, 403, blocked.body)
+    const once = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true } })
+    assert.equal(once.statusCode, 200, once.body)
+    assert.equal(decisions.at(-1)?.always, false)
+    assert.equal((await server.store.getApproval(approvalId))?.always, false, "Allow once never records Always allow")
+    await settle(governed)
   })
 
   for (const race of ["no decision", "late 404", "early 404"]) it(race === "no decision"

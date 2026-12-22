@@ -865,7 +865,8 @@ export class OidcLogin implements DelegatedGatewayLogin {
     if (mcp) {
       if (await gatewayBearerExpiry(response) !== "oidc") return response
     } else {
-      if (!grant.tokens.refreshToken || !(modelRequestPaths.has(path) || geminiModelRequestPath.test(path.split("?", 1)[0]))) return response
+      const [route] = path.split("?", 1)
+      if (!grant.tokens.refreshToken || !(modelRequestPaths.has(route) || geminiModelRequestPath.test(route))) return response
       const error = sanitizeGatewayError(await readGatewayErrorText(response.clone().body))
       if (error.message !== "Token Expired") return response
     }

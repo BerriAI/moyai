@@ -188,6 +188,37 @@ test("an attachment chip opens rendered Markdown and switches to the source", as
   assert.ok(container.querySelector(".artifact-panel-slot:not([hidden]) .artifact-panel"))
 })
 
+test("a published artifact card opens the viewer and keeps the running tool live", async t => {
+  const artifactId = crypto.randomUUID()
+  t.mock.method(globalThis, "fetch", async (input: string) => input.endsWith("/api/artifacts/" + artifactId)
+    ? Response.json({ artifact_id: artifactId, title: "Rollout plan", updated_at: null, visibility: "private", can_edit: false,
+      shared_with: [], source: { format: "markdown", content: "# Steps" } }) : Response.json({ bots: [] }))
+  const { container, render, createSessionTimeline } = await sessionView(t)
+  const observer = (entry: object) => class {
+    constructor(private notify: (entries: object[]) => void) {}
+    observe() { this.notify([entry]) }
+    disconnect() {}
+  }
+  Object.assign(globalThis, { ResizeObserver: observer({ contentRect: { width: 480 } }), IntersectionObserver: observer({ isIntersecting: true }) })
+  t.after(() => { Reflect.deleteProperty(globalThis, "ResizeObserver"); Reflect.deleteProperty(globalThis, "IntersectionObserver") })
+  const now = new Date().toISOString()
+  const session = SessionSchema.parse({
+    id: "card-session", userId: "alex", title: "Plan", harnessId: "claude-code", modelId: "test-model",
+    blueprintId: "portable-default", status: "running", createdAt: now, updatedAt: now, lastActiveAt: now,
+  })
+  const event = (seq: number, kind: SessionEvent["kind"], payload: SessionEvent["payload"]): SessionEvent =>
+    ({ id: crypto.randomUUID(), sessionId: session.id, runId: "run", seq, createdAt: now, kind, payload })
+  const running = [event(1, "tool_call", { callId: "a", name: "publish" }), event(2, "gateway_artifact", { artifactId })]
+  await render(false, session, [], undefined, [], { timeline: createSessionTimeline(running).snapshot() })
+  assert.doesNotMatch(container.querySelector(".transcript-body")!.textContent!, /Working…/)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  const card = container.querySelector<HTMLButtonElement>('[aria-label="Open artifact: Rollout plan"]')!
+  assert.equal(card.closest(".inline-artifact")?.querySelector("h1")?.textContent, "Steps")
+  await act(async () => card.click())
+  assert.equal(card.getAttribute("aria-expanded"), "true")
+  assert.ok(container.querySelector('.artifact-viewer[aria-label="Artifact preview"]'))
+})
+
 test("Profiles settings show empty and deletion feedback and allow creating more than ten profiles", async t => {
   const fetchProfile = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Profile not found." }, { status: 404 }))
   const { renderProfiles, container } = await sessionView(t)

@@ -94,6 +94,8 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 /* At narrow widths the state label truncates instead of running under the row's action buttons. */
 .session-byline { overflow: hidden; }
 .session-byline > * { flex: none; }
+/* The owner's name gives way before the state does. */
+.session-byline > .session-owner { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-byline > .session-state { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-state[data-tone="working"] { color: var(--ui-accent); }
 .session-state[data-tone="attention"] { color: var(--ui-warning); }

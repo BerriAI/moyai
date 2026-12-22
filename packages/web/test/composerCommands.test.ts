@@ -48,3 +48,11 @@ test("agent display names can include spaces with or without a model", () => {
   assert.deepEqual(composerCommand("/harness claude code test/model", [], agents),
     { action: "agent", harnessId: "claude", modelId: "test/model" })
 })
+
+test("pin commands take either prefix, and a sentence after them stays a prompt", () => {
+  assert.deepEqual(composerCommand("!pin"), { action: "pin", pinned: true })
+  assert.deepEqual(composerCommand("/pin"), { action: "pin", pinned: true })
+  assert.deepEqual(composerCommand("!unpin"), { action: "pin", pinned: false })
+  assert.deepEqual(composerCommand("/unpin "), { action: "pin", pinned: false })
+  assert.equal(composerCommand("/pin the lodash version"), undefined)
+})

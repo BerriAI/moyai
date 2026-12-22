@@ -223,6 +223,127 @@ it("preserves upstream media types, parameters and bytes for script transcriptio
   }
 })
 
+it("relays every inference route to scripts and leaves management routes unreachable", async t => {
+  const server = await createServer({ config })
+  t.after(() => server.close())
+  const { app, store } = server
+  const login = new GatewayLogin(config, store)
+  const gateway = new LiteLLMGateway(config, delegated(login, store))
+  const calls: Array<{ method?: string; url: string; body: unknown; auth: string | null }> = []
+  let grant: { allowed_routes: string[] }
+  let keyDeleted = false
+  const video = Buffer.from([0, 1, 0xff])
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/v1/models`) return Response.json({ data: [{ id: "seedance" }] })
+    if (url === `${issuer}/model/info` || url === `${issuer}/v1/model/info`) return Response.json({ data: [] })
+    const auth = new Headers(init.headers).get("authorization")
+    calls.push({ method: init.method, url: url.slice(issuer.length), body: init.body, auth })
+    if (url.startsWith(`${issuer}/user/info`)) return Response.json({ user_info: { user_id: "gateway-user" } })
+    if (auth === "Bearer sk-inference" && keyDeleted) return Response.json({ error: "Invalid key" }, { status: 401 })
+    if (url === `${issuer}/key/generate`) {
+      if (auth === "Bearer sk-inference") return Response.json({ error: "Route not allowed" }, { status: 403 })
+      return Response.json({ key: "sk-inference", ...JSON.parse(String(init.body)), ...grant })
+    }
+    if (url.includes("/content")) return new Response(video, { headers: { "content-type": "video/mp4" } })
+    if (init.method === "DELETE") return new Response(null, { status: 204 })
+    return Response.json({ id: "video_1" }, { status: url.includes("/fal_ai/") ? 202 : 200 })
+  })
+  const { url, flow } = await login.begin()
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
+  await new Accounts(config, store).recordSignIn(user)
+  const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
+  await store.updateSession(session.id, { sandboxId: "video-sandbox" })
+  const run = await store.createRun({
+    id: "video-run", sessionId: session.id, operationKey: "video", status: "running", prompt: "video",
+    initiatorUserId: user.id, initiatorSource: "web",
+    harnessId: session.harnessId, modelId: session.modelId, sandboxId: "video-sandbox", writerEpoch: session.writerEpoch,
+    traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+  })
+  const access = await gateway.runnerAccess(user.id, run.id, "trace", true)
+  type Method = "GET" | "POST" | "DELETE"
+  const send = (method: Method, path: string, payload?: object | string, type?: string) => app.inject({
+    method, url: "/api/internal/gateway/scripts" + path, payload,
+    headers: { authorization: `Bearer ${access.gatewayScriptToken}`, ...(type && { "content-type": type }) },
+  })
+
+  assert.equal((await send("POST", "/v1/videos", { model: "seedance", prompt: "boat" })).statusCode, 200)
+  assert.equal((await send("GET", "/v1/videos/video_1")).json().id, "video_1")
+  const content = await send("GET", "/v1/videos/video_1/content?variant=video")
+  assert.equal(content.headers["content-type"], "video/mp4")
+  assert.deepEqual(content.rawPayload, video)
+  assert.equal((await send("DELETE", "/v1/responses/resp_1")).statusCode, 204)
+  assert.equal((await send("POST", "/fal_ai/fal-ai/seedance", { prompt: "boat" })).statusCode, 202)
+  assert.deepEqual(calls.map(({ method, url }) => [method, url]), [
+    ["POST", "/v1/videos"], ["GET", "/v1/videos/video_1"], ["GET", "/v1/videos/video_1/content?variant=video"],
+    ["DELETE", "/v1/responses/resp_1"], ["POST", "/fal_ai/fal-ai/seedance"],
+  ])
+  assert.deepEqual(JSON.parse(String(calls[0].body)), { model: "seedance", prompt: "boat" })
+  calls.length = 0
+
+  assert.equal((await send("POST", "/v1/videos", { model: "hidden" })).statusCode, 403)
+  for (const path of ["/mcp", "/mcp/", "/%6dcp", "/files/mcp", "/mcp-rest/tools/call", "/v1/mcp/server", "/v1/agents",
+    "/skill-hub/skills/upload", "/v1/x/%2e%2e/%2e%2e/mcp", "/v1//mcp", "/v1/%5cmcp"]) {
+    assert.equal((await send("POST", path, {})).statusCode, 403, path)
+  }
+  // Moyai's own management and skills handlers use the login itself, so scripts must never enter them.
+  assert.equal(calls.length, 0)
+  for (const [path, body] of [["/v1/management", { group: "discover" }], ["/v1/skills", { action: "search", query: "", offset: 0 }]] as const) {
+    assert.equal((await send("POST", path, body)).json().id, "video_1", path)
+  }
+  assert.deepEqual(calls.splice(0).map(({ url }) => url), ["/v1/management", "/v1/skills"], "forwarded for LiteLLM to authorize")
+  const smuggled = JSON.stringify({ model: "seedance", api_base: "https://example.test" })
+  for (const type of ["text/plain", "application/octet-stream", "application/problem+json"]) {
+    assert.equal((await send("POST", "/v1/videos", smuggled, type)).statusCode, 400, type)
+  }
+  for (const form of ["model=seedance&api_base=x", "model=seedance&tools=x"]) {
+    assert.equal((await send("POST", "/v1/videos", form, "application/x-www-form-urlencoded")).statusCode, 400, form)
+  }
+  assert.equal((await send("GET", "/v1/videos/video_1?api_base=x")).statusCode, 400)
+  assert.equal(calls.length, 0)
+
+  // Other logins carry the user's full role, so LiteLLM limits a separate key to inference.
+  t.mock.method(GatewayLogin.prototype, "routeLimited", async () => false)
+  grant = { allowed_routes: [] }
+  const refused = await send("GET", "/v1/decisions")
+  assert.equal(refused.statusCode, 403)
+  assert.match(refused.body, /inference-only key/)
+  assert.deepEqual(calls.splice(0).map(({ url }) => url), ["/user/info?admin_mcp=true", "/key/generate", "/key/delete"])
+
+  grant = { allowed_routes: ["llm_api_routes"] }
+  assert.deepEqual((await Promise.all([send("POST", "/v1/decisions", {}), send("POST", "/fal_ai/fal-ai/seedance", {})]))
+    .map(res => res.statusCode), [200, 202])
+  assert.equal((await send("POST", "/key/generate", {})).statusCode, 403, "LiteLLM refuses management routes")
+  assert.deepEqual(calls.map(({ url }) => url).sort(), ["/fal_ai/fal-ai/seedance", "/key/generate", "/key/generate",
+    "/user/info?admin_mcp=true", "/v1/decisions"])
+  const issue = calls.find(call => call.url === "/key/generate" && !call.auth?.includes("sk-inference"))!
+  const { key_alias, ...requested } = JSON.parse(String(issue.body))
+  assert.match(key_alias, /^moyai-scripts-/)
+  assert.deepEqual(requested, { key_type: "llm_api", duration: "60m", user_id: "gateway-user", ...(user.teamId && { team_id: user.teamId }) })
+  for (const { url, auth } of calls.filter(call => call !== issue && !call.url.startsWith("/user/info"))) {
+    assert.equal(auth, "Bearer sk-inference", url)
+  }
+  calls.length = 0
+
+  // The original routes keep using the login itself, with no key to create.
+  assert.equal((await send("POST", "/v1/embeddings?user=a", { model: "seedance" })).statusCode, 200)
+  assert.notEqual(calls[0].auth, "Bearer sk-inference")
+  assert.equal(calls.length, 1)
+  // A key deleted in LiteLLM is replaced on the next request.
+  keyDeleted = true
+  assert.equal((await send("GET", "/v1/videos/video_1")).statusCode, 401)
+  keyDeleted = false
+  calls.length = 0
+  assert.equal((await send("GET", "/v1/videos/video_1")).statusCode, 200)
+  assert.ok(calls.some(({ url }) => url === "/key/generate"))
+  // A cached key does not outlive the sign-in that created it.
+  await login.revokeGrant(cookie)
+  calls.length = 0
+  assert.notEqual((await send("GET", "/v1/videos/video_1")).statusCode, 200)
+  assert.equal(calls.length, 0)
+})
+
 it("streams artifact uploads through the loopback and direct gateways without forwarding credentials", async t => {
   const path = "/public/artifact/upload"
   const rootPath = "/tenant/litellm"
@@ -433,16 +554,17 @@ async function mcpRelay(t: TestContext) {
   const begun = await login.begin()
   const cookie = await login.finish(begun.flow, new URL(begun.url).searchParams.get("state"), "code")
   const user = await login.identify(cookie)
-  const caller = async (runId: string) => {
+  const caller = async (runId: string, connectorId?: string) => {
     const session = await server.orchestrator.createSession({ userId: user.id })
     await store.updateSession(session.id, { sandboxId: "mcp-shared-sandbox" })
     const run = await store.createRun({
       id: runId, sessionId: session.id, operationKey: "mcp-shared-op", status: "running", prompt: "list tools",
-      initiatorUserId: user.id, initiatorSource: "web",
+      initiatorUserId: user.id, initiatorSource: connectorId ? "connector" : "web",
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: "mcp-shared-sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
-    const access = await gateway.runnerAccess(user.id, run.id, "mcp-shared-trace", true)
+    const access = await new GatewayCredentials(store, gateway).forTurn(run, session, "mcp-shared-trace",
+      !connectorId, undefined, undefined, connectorId ? { connectorId } : undefined)
     return (payload: object, headers: Record<string, string> = {}) => app.inject({
       method: "POST", url: "/api/internal/gateway/mcp",
       headers: { authorization: `Bearer ${access.gatewayMcpToken}`, ...headers }, payload,
@@ -451,6 +573,29 @@ async function mcpRelay(t: TestContext) {
   const runId = "mcp-shared-run"
   return { send: await caller(runId), runId, caller, login, relayLogin, store, user }
 }
+
+it("discovers and calls the authorized connector without replaying the pre-consent catalog", async t => {
+  const scopes: Array<string | null> = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    const { id, method } = JSON.parse(String(init?.body))
+    const scope = new Headers(init?.headers).get("x-mcp-servers")
+    scopes.push(scope)
+    const tools = scope ? [{ name: "linear-read", inputSchema: { type: "object" } }] : []
+    return Response.json({ jsonrpc: "2.0", id, result: method === "tools/list" ? { tools } : { content: [] } })
+  })
+  const { send, caller } = await mcpRelay(t)
+  const list = { jsonrpc: "2.0", id: 1, method: "tools/list" }
+  assert.deepEqual((await send(list)).json().result.tools, [])
+  const resume = await caller("consent-run", "linear")
+  const response = await resume(list)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(response.json().result.tools[0].name, "linear-read")
+  assert.equal((await resume({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "linear-read" } })).statusCode, 200)
+  assert.deepEqual(scopes, [null, "linear", "linear"])
+})
 
 it("lowers only newer date-based MCP protocol versions to the supported revision", () => {
   assert.equal(clampMcpProtocolVersion("2026-07-28"), "2025-11-25")
@@ -809,6 +954,7 @@ describe("gateway-relay tracing", () => {
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
       if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+      if (url.endsWith("/v1/messages/count_tokens")) return Response.json({ input_tokens: 3 })
       // Upstream /v1/messages — return fragmented SSE
       assert.ok(url.endsWith("/v1/messages"), `unexpected fetch url: ${url}`)
       upstreamHeaders = new Headers(init?.headers)
@@ -837,6 +983,17 @@ describe("gateway-relay tracing", () => {
     const access = await gateway.runnerAccess(user.id, run.id, "sse-traceparent")
 
     exporter.reset()
+    const count = await app.inject({
+      method: "POST", url: "/api/internal/gateway/v1/messages/count_tokens",
+      headers: { authorization: `Bearer ${access.gatewayApiKey}` },
+      payload: { model: session.modelId, messages: [{ role: "user", content: "ping" }] },
+    })
+    assert.equal(count.statusCode, 200, count.body)
+    assert.deepEqual(count.json(), { input_tokens: 3 })
+    assert.ok(!exporter.getFinishedSpans().some(s =>
+      s.name === "moyai.gateway.first_token" || s.name === "moyai.run.model_first_token"))
+    exporter.reset()
+
     const pending = app.inject({
       method: "POST", url: "/api/internal/gateway/v1/messages",
       headers: { authorization: `Bearer ${access.gatewayApiKey}`, "x-litellm-tags": "client-tag", "user-agent": "claude-code" },
@@ -891,6 +1048,11 @@ describe("gateway-relay tracing", () => {
       "gen_ai.request.model": session.modelId, "url.path": "/v1/messages", "moyai.first_token.kind": "thinking",
     })
     assert.deepEqual(firstToken.endTime, relaySpan.events.find(event => event.name === "sse.first_content")?.time)
+    const modelFirst = exporter.getFinishedSpans().find(s => s.name === "moyai.run.model_first_token")
+    assert.equal(modelFirst?.attributes["moyai.first_token.kind"], "thinking")
+    assert.equal(modelFirst?.attributes["moyai.run_id"], run.id)
+    assert.equal(modelFirst?.events[0]?.name, "model_first_token")
+    assert.deepEqual(modelFirst?.startTime, firstToken.endTime)
 
     // No SSE body content, model names, thought text, or auth values must appear in span attributes or events.
     const spanJson = JSON.stringify({ attributes: relaySpan.attributes, events: relaySpan.events })

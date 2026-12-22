@@ -10,6 +10,7 @@ import liteLLMWhite from "../assets/litellm-logo-white.png"
 import { consumePendingRoute, savePendingRoute } from "../appRoute"
 import { createSessionLoader, createSessionRecovery, shouldRetrySessionLoadOnPageShow, straightToSso } from "../sessionRecovery"
 import { api } from "../v2-api"
+import { desktop } from "../desktop"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
 
 export interface GatewayAccount {
@@ -19,8 +20,6 @@ export interface GatewayAccount {
   teamId: string | null
   /** Admin-set display name for the team; show it instead of the raw team id when present. */
   teamAlias?: string | null
-  /** The model this person last picked; it starts their new sessions. */
-  preferredModelId?: string
   sessionPreference?: SessionPreference | null
   role: UserRole
   signIn: "password" | "sso" | null
@@ -43,7 +42,7 @@ function claimsSetup(mode: AuthOptions["mode"]) {
 const SIGNIN_MESSAGES: Record<string, string> = {
   cancelled: "Sign-in cancelled.",
   failed: "Sign-in failed. Please try again.",
-  disabled: "Your Commit account is disabled. Ask an admin to restore access.",
+  disabled: "Your Moyai account is disabled. Ask an admin to restore access.",
 }
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
@@ -68,6 +67,7 @@ export function GatewaySignIn({ children }: {
   const [options, setOptions] = React.useState<AuthOptions>()
   const [account, setAccount] = React.useState<GatewayAccount>()
   const [busy, setBusy] = React.useState(false)
+  const [inBrowser, setInBrowser] = React.useState(false)
   const [error, setError] = React.useState(() => SIGNIN_MESSAGES[new URLSearchParams(routerLocation.search).get("signin") ?? ""] ?? "")
 
   const updateAccount = React.useCallback<AccountUpdate>(patch => setAccount(current => current && { ...current, ...patch }), [])
@@ -97,10 +97,10 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, preferredModelId, sessionPreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
+        const { user, directoryId, teamAlias, sessionPreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
         if (!isCurrent()) return
         setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, sessionPreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
           gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
           canSignOut: config.mode === "accounts" || config.mode === "litellm",
         })
@@ -185,6 +185,11 @@ export function GatewaySignIn({ children }: {
     setBusy(true)
     setError("")
     try {
+      if (desktop) {
+        await desktop.signIn()
+        setInBrowser(true)
+        return setBusy(false)
+      }
       const { url } = options?.mode === "litellm" ? await api.startGatewayLogin() : await api.startOidcLogin()
       const isRetry = new URLSearchParams(location.search).has("signin")
       if (!isRetry || location.pathname !== "/") saveCurrentRoute()
@@ -206,7 +211,7 @@ export function GatewaySignIn({ children }: {
   if (status === "setup") return <main className="center"><div className="login">
     <MoyaiBrand />
     <div className="login-heading">
-      <h1>Set up Commit</h1>
+      <h1>Set up Moyai</h1>
       <p className="muted">{options && claimsSetup(options.mode)
         ? "You’ll be the first workspace admin."
         : "Create the first admin account for this workspace."}</p>
@@ -251,6 +256,7 @@ export function GatewaySignIn({ children }: {
           {busy ? "Signing in…" : options.mode === "litellm" ? "Continue with LiteLLM" : "Continue with SSO"}
           <ArrowRight aria-hidden />
         </Button>
+        {inBrowser && <p className="muted" role="status">Finish signing in in your browser. Nothing opened? Try again.</p>}
         {password && <Button variant="outline" onClick={() => { setError(""); setEmailLogin(true) }} disabled={busy}>Sign in with email</Button>}
       </div>}
       {showPassword && <div className="sign-in-actions">

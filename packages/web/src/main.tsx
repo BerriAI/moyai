@@ -1,14 +1,16 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
-import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
+import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
 import type { Approval, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
+import "./desktop.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
+import { DesktopSignIn } from "./components/DesktopSignIn"
 import { Sidebar } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
@@ -34,11 +36,12 @@ import {
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
+import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
-import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -166,8 +169,9 @@ function App({ account, onAccountChange }: {
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
-  const { project, changed, failed: threadFailed, retry: retryThread, destination: slackDestination } = useSlackThread(
-    activeSessionId, Boolean(activeSessionId && slackSessions.has(activeSessionId)),
+  const { project, changed, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
+    activeSessionId, Boolean(activeSessionId && (slackSessions.has(activeSessionId)
+      || (activeSession?.id === activeSessionId && activeSession.sharedBy))),
   )
   // A session refresh started before a decision may still list it as pending.
   const decidedApprovals = React.useRef(new Set<string>())
@@ -180,6 +184,7 @@ function App({ account, onAccountChange }: {
   // the catalog fails or an older server omits the field, so the composer
   // submits and lets the server decide instead of silently refusing.
   const [queuesFollowUps, setQueuesFollowUps] = React.useState<boolean | undefined>(undefined)
+  const [yoloAllowed, setYoloAllowed] = React.useState(true)
   const [models, setModels] = React.useState<ModelItem[]>([])
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
@@ -189,6 +194,7 @@ function App({ account, onAccountChange }: {
   const refreshHarnessCatalog = React.useMemo(() => createCatalogRefresher(api.harnesses, result => {
     setHarnesses(result.harnesses)
     setQueuesFollowUps(typeof result.queuesFollowUps === "boolean" ? result.queuesFollowUps : undefined)
+    setYoloAllowed(result.yoloAllowed !== false)
     setDefaults(result.defaults)
     setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
   }), [])
@@ -203,7 +209,7 @@ function App({ account, onAccountChange }: {
   const personalDefaults = defaults && resolveSessionPreference(account?.sessionPreference, defaults,
     id => harnesses.some(harness => harness.id === id), models, profiles)
   const composerDefaults = personalDefaults ?? defaults
-  const draft = resolveDraftChoice(models, draftChoice, personalDefaults ? undefined : account?.preferredModelId)
+  const draft = resolveDraftChoice(models, draftChoice)
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
     ? sessionChoice : selectDraftDefaults(models, composerDefaults ?? initialDefaults, draft)
   const refreshProfiles = React.useCallback(async () => {
@@ -256,11 +262,6 @@ function App({ account, onAccountChange }: {
     }
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
     else setDraftChoice(current => ({ ...current, modelId }))
-    // The pick is also this person's starting model for new web and Slack sessions.
-    if (!account) return
-    onAccountChange({ preferredModelId: modelId })
-    api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId)
-      .catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
   }
   const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
   // A new model isn't persisted until send. Keep its pick off the previous model.
@@ -287,7 +288,7 @@ function App({ account, onAccountChange }: {
   }, [])
 
   React.useEffect(() => {
-    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Commit`
+    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Moyai`
   }, [activeTab])
 
   const sessionRefreshRef = React.useRef(0)
@@ -335,10 +336,13 @@ function App({ account, onAccountChange }: {
     if (current.tab === "board") navigate({ ...current, scope })
   }
   const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
-  const openGitHubSettings = () => openSettings("github")
+  const openGitHubSettings = () => openSettings("git")
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
+
+  const sharedRetry = React.useRef<number | undefined>(undefined)
+  React.useEffect(() => () => window.clearTimeout(sharedRetry.current), [])
 
   const refreshSessions = React.useCallback(
     (accept: () => boolean = () => true) =>
@@ -346,11 +350,13 @@ function App({ account, onAccountChange }: {
         () => api.listSessions(),
         recentSessionsGeneration,
         accept,
-        (nextSessions, nextFolders) => {
+        (nextSessions, nextFolders, pending) => {
           setFolders(nextFolders)
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
-          setSessions(nextSessions)
+          setSessions(previous => keepPendingSessions(previous, nextSessions, pending))
+          window.clearTimeout(sharedRetry.current)
+          if (pending.length) sharedRetry.current = window.setTimeout(() => void refreshSessions(accept).catch(() => {}), 3_000)
           onSessionsAppliedRef.current?.()
         },
         setRecentSessionsError,
@@ -674,9 +680,16 @@ function App({ account, onAccountChange }: {
       setFeedbackNotice(`!${command.keyword} manages Slack threads — send it as a reply in a Slack thread.`)
       return
     }
+    if (command.action === "pin") {
+      if (!activeSessionId) throw new Error("Open a session first, then pin it there.")
+      await api.setSessionPinned(activeSessionId, command.pinned)
+      await refreshSessions().catch(() => {})
+      setFeedbackNotice(command.pinned ? "Pinned to your sidebar." : "Unpinned. It’s still in your sidebar.")
+      return
+    }
     const current = activeSessionId
       ? `This session runs ${harnessName(selectedHarness)} with model ${selectedModel}.`
-      : `New sessions start with ${harnessName(selectedHarness)} and model ${selectedModel}.`
+      : `This draft uses ${harnessName(selectedHarness)} and model ${selectedModel}.`
     if (command.action === "model") {
       if (!command.modelId) {
         setFeedbackNotice(`${current} Pick another from the Model dropdown or send !model <model-id>.`)
@@ -699,7 +712,7 @@ function App({ account, onAccountChange }: {
     if (!activeSessionId) {
       setSelectedHarness(target.id)
       if (modelId) await setSelectedModel(modelId)
-      setFeedbackNotice(`New sessions start with ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
+      setFeedbackNotice(`This draft uses ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
       return
     }
     if (target.id === selectedHarness) {
@@ -749,7 +762,9 @@ function App({ account, onAccountChange }: {
       return
     }
     // !model, !agent and !help act on this session instead of starting a turn.
-    const command = composerCommand(prompt, mentions, harnesses)
+    const shared = Boolean(activeSession?.id === activeSessionId && activeSession?.sharedBy)
+    const parsed = composerCommand(prompt, mentions, harnesses)
+    const command = shared && parsed?.action !== "pin" ? undefined : parsed
     if (command) {
       await runComposerCommand(command)
       return
@@ -782,7 +797,8 @@ function App({ account, onAccountChange }: {
     } else {
       const sessionId = activeSessionId
       await submitSessionMessage(sessionId, () =>
-        api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort))
+        shared ? api.sendMessage(sessionId, prompt)
+          : api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort))
     }
   }
 
@@ -806,6 +822,16 @@ function App({ account, onAccountChange }: {
       item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
     ))
   }, [])
+  useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
+    newSession: () => navigateSession(null),
+    showSessions: () => {
+      setSessionsCollapsed(false)
+      // A bot chat replaces the sessions pane with its bot's.
+      const current = sessions.find(session => session.id === activeSessionId)
+      if (current?.botId && (current.isBotChat || current.taskKey)) navigateSession(null)
+      else if (activeTab !== "sessions") navigateSession(activeSessionId)
+    },
+  })
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
@@ -895,6 +921,7 @@ function App({ account, onAccountChange }: {
           <SessionView
             key={activeSessionId}
             slackDestination={slackDestination}
+            slackReplies={repliesShared}
             session={activeSession && listed ? {
               ...activeSession,
               // Only the sidebar response includes pull request summaries.
@@ -916,6 +943,7 @@ function App({ account, onAccountChange }: {
             queued={runs.some(r => r.sessionId === activeSessionId && (r.status === "queued" || r.status === "running") && !r.finishedAt)}
             activeRunId={activeOrQueuedRunId(runs, activeSessionId)}
             queuesFollowUps={queuesFollowUps}
+            yoloAllowed={yoloAllowed}
             followUpRuns={activeSessionId ? computeFollowUpRuns(runs, activeSessionId, timeline.runQueueStates) : undefined}
             runningRunId={interruptibleRunId(runs, activeSessionId)}
             compactionStartedAt={activeSessionId ? selectCompactionStartedAt(timeline, activeSessionId) : undefined}
@@ -926,7 +954,7 @@ function App({ account, onAccountChange }: {
             pendingSkill={pendingSkill}
             initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}
             onSkillInserted={() => setPendingSkillState(null)}
-            mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
+            mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.sharedBy && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
@@ -972,12 +1000,12 @@ function App({ account, onAccountChange }: {
             onSwitchHarness={async (harnessId) => {
               await switchSessionHarness(harnessId)
             }}
-            onDecideApproval={async (approvalId, approved) => {
-              await api.decideApproval(approvalId, approved)
+            onDecideApproval={async (approvalId, approved, always) => {
+              await api.decideApproval(approvalId, approved, always)
               dismissApproval(approvalId)
             }}
             onGoalChange={goal => activeSessionId && handleGoalChange(activeSessionId, goal ?? null)}
-            onSendNow={queuesFollowUps ? async (activeRunId, queuedRunId) => {
+            onSendNow={queuesFollowUps && !activeSession?.sharedBy ? async (activeRunId, queuedRunId) => {
               if (!activeSessionId) return
               try {
                 await api.sendNow(activeSessionId, activeRunId, queuedRunId)
@@ -1073,6 +1101,7 @@ function App({ account, onAccountChange }: {
             onOpenSlackSettings={openSlackSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}
+            teamsAdmin={account?.role === "admin"}
           />
         )}
         {route.tab === "settings" && account && (
@@ -1105,10 +1134,14 @@ function App({ account, onAccountChange }: {
   )
 }
 
-function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackReturn> }) {
+function Root({ initialSlack, initialDesktop }: {
+  initialSlack: ReturnType<typeof readSlackReturn>; initialDesktop: ReturnType<typeof readDesktopRequest>
+}) {
   React.useLayoutEffect(initializeAppearance, [])
   const [slack, setSlack] = React.useState(initialSlack)
+  const [desktopRequest, setDesktopRequest] = React.useState(initialDesktop)
   return <GatewaySignIn>{(account, update) => {
+    if (desktopRequest) return <DesktopSignIn {...desktopRequest} account={account?.email || account?.name} onDone={() => setDesktopRequest(null)} />
     if (!slack) return <AccountQueries><App account={account} onAccountChange={update} /></AccountQueries>
     const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
     return slack.signIn ? <SlackSignIn {...props} surface={slack.surface} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
@@ -1142,10 +1175,14 @@ const slackReturn = readSlackReturn(slackFragment)
 // The private token must not stay in the address bar.
 if (parseSlackReturn(slackFragment)) history.replaceState(history.state, "", location.pathname + location.search)
 
+const desktopRequest = readDesktopRequest(location)
+if (location.pathname === DESKTOP_SIGN_IN_PATH) history.replaceState(history.state, "", "/")
+if (desktop) document.documentElement.dataset.desktop = desktop.platform
+
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={error => chunkReloadPending || (isChunkLoadError(error) && reloadOnceOnChunkError(chunkReloadDeps))}>
     <BrowserRouter>
-      <Root initialSlack={slackReturn} />
+      <Root initialSlack={slackReturn} initialDesktop={desktopRequest} />
     </BrowserRouter>
   </ErrorBoundary>,
 )
