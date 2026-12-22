@@ -114,6 +114,8 @@ export const SESSION_WORKSPACE_LIMITS = {
   entries: 500,
   changedFiles: 500,
   fileBytes: 256 * 1024,
+  /** A whole file a parent session shares with a child it starts. */
+  sharedFileBytes: 8 * 1024 * 1024,
 }
 
 export const SessionGitChange = z.object({
@@ -149,3 +151,7 @@ export const SessionWorkspaceFile = z.object({
   binary: z.boolean(),
 })
 export type SessionWorkspaceFile = z.infer<typeof SessionWorkspaceFile>
+
+export const SessionSharedFile = SessionWorkspaceFile.extend({
+  content: z.string().max(Math.ceil(SESSION_WORKSPACE_LIMITS.sharedFileBytes / 3) * 4 + 4).regex(/^(?:[A-Za-z0-9+/]+={0,2})?$/),
+})

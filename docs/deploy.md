@@ -53,7 +53,7 @@ OpenSandbox installs cluster-wide CRDs, so a cluster holds one install; the scri
 
 Once Moyai is running, connect each app from **Settings**:
 
-- [Connect Okta](connect-okta.md) for single sign-on
+- Connect [Microsoft Entra ID](connect-entra.md) or [Okta](connect-okta.md) for single sign-on
 - [Connect LiteLLM](connect-litellm.md) for models and MCP tools
 - [Connect GitHub](connect-github.md)
 - [Connect Slack](connect-slack.md)

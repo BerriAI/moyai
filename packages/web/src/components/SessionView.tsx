@@ -247,7 +247,7 @@ export function SessionView({
   }
 
   React.useEffect(() => {
-    document.title = session ? `${session.title} · Commit` : "New session · Commit"
+    document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
   }, [session])
 
   React.useEffect(() => {
