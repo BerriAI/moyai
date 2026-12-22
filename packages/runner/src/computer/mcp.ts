@@ -170,7 +170,8 @@ function browserLocatorFailure(error: unknown, operation: string) {
   if (!operation.startsWith("locator.") || !(error instanceof Error) || error instanceof BrowserActionError ||
     isBrowserTimeout(error) || isDesktopControlError(error)) return
   const firstLine = error.message.split("\n", 1)[0]
-  const message = firstLine.startsWith(operation + ": ") ? firstLine.slice(operation.length + 2) : firstLine
+  const withoutOperation = firstLine.startsWith(operation + ": ") ? firstLine.slice(operation.length + 2) : firstLine
+  const message = withoutOperation.replace(/^Error:\s*/, "")
   if (error.name === "TargetClosedError" || /^Target page, context or browser has been closed\b/i.test(message)) {
     return { errorClass: "computer.browser_target_closed",
       reason: "The browser target closed. Take a fresh snapshot to inspect the open tabs before retrying." } as const

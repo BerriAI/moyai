@@ -284,6 +284,9 @@ it("traces browser actions and exports only safe failure reasons", async t => {
     ["Execution context was destroyed, most likely because of a navigation", "frame_unavailable"],
     ["Target page, context or browser has been closed", "target_closed"],
     ["Unexpected failure", "action_failed"],
+    [`Error: strict mode violation: locator('#${value}') resolved to 2 elements:`, "locator_ambiguous"],
+    ["Error: Element is outside of the viewport", "element_not_actionable"],
+    ["Error: Unexpected failure", "action_failed"],
   ]) {
     await t.test(`classifies locator failure as ${suffix}: ${error.split(":")[0]}`, async () => {
       failure = new Error(`locator.click: ${error}\nCall log: private selector #${value} at ${url}`)
