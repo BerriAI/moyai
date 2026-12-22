@@ -118,6 +118,11 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(MicrosoftTeams, { key })))
   }
   const renderSandboxes = () => act(() => root.render(React.createElement(SessionExecutionSettings)))
+  const renderCustomizations = async (hasAccount: boolean, children: React.ReactNode = null) => {
+    const { Customizations } = await server.ssrLoadModule("/components/Customizations.tsx") as typeof import("../src/components/Customizations")
+    await act(() => root.render(React.createElement(MemoryRouter, null,
+      React.createElement(Customizations, { section: "knowledge", hasAccount, children }))))
+  }
   const renderSidebar = async (props: Pick<React.ComponentProps<typeof import("../src/components/Sidebar").Sidebar>, "account" | "activeTab" | "onSelectTab">) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
@@ -145,8 +150,21 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
 }
+
+test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
+  const { container, renderCustomizations } = await sessionView(t)
+  await renderCustomizations(false)
+
+  assert.equal(container.querySelector("h1")?.textContent, "Knowledge")
+  assert.match(container.textContent ?? "", /Knowledge requires an account/)
+  assert.equal(container.querySelector('a[href="/customizations/mcp"]')?.textContent, "MCPs")
+
+  await renderCustomizations(true, React.createElement("h1", null, "Your saved knowledge"))
+  assert.equal(container.querySelector("h1")?.textContent, "Your saved knowledge")
+  assert.doesNotMatch(container.textContent ?? "", /Knowledge requires an account/)
+})
 
 test("Customizations opens from directly below the sidebar theme toggle, not the main navigation", async t => {
   const { container, renderSidebar } = await sessionView(t)
