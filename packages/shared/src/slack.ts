@@ -68,7 +68,9 @@ export const slackCustomizeScope = "chat:write.customize"
 export const slackBotScopes = [...messageScopes, "users:read"]
 // Existing installations can still handle mentions without membership or file access.
 export const slackInstallScopes = [...slackBotScopes, ...channelScopes, "files:read", "files:write", "reactions:write", slackCustomizeScope]
-export const slackManagedBotScopes = [...messageScopes, ...channelScopes, "channels:join", slackCustomizeScope] as const
+export const slackManagedBotScopes = [
+  ...messageScopes, ...channelScopes, "channels:join", "files:read", "files:write", slackCustomizeScope,
+] as const
 export const slackBotEvents = ["app_mention", "message.im", "message.channels", "message.groups"] as const
 export const slackAppHome = { messages_tab_enabled: true, messages_tab_read_only_enabled: false }
 export const slackManagedBotEvents = slackBotEvents
@@ -199,6 +201,7 @@ export const SlackUpload = z.object({
 export const SlackUploadDenial = z.enum([
   "invalid_grant", "turn_inactive", "access_denied", "destination_mismatch",
   "channel_access_denied", "thread_paused", "upload_url_rejected",
+  "bot_not_in_channel", "bot_update_required",
 ])
 export const SlackUploadInvalid = z.enum([
   "invalid_framing", "invalid_metadata", "invalid_destination", "request_id_conflict", "slack_rejected",
