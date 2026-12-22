@@ -155,6 +155,8 @@ test("Slack session titles drop the bot mention and show mentioned names", () =>
   assert.equal(slackTitle("<!here> ping <!subteam^S1> in <#C1> about <@U9|dana> and <@U0KRR", { botUserId: "U0BOT" }), "ping in about @dana and")
   assert.equal(slackTitle("Slack · why does &lt;@foo&gt; break"), "why does <@foo> break")
   assert.equal(slackTitle("Slack · compare a <@ b"), "compare a <@ b")
+  assert.equal(slackTitle("Slack · a <b> & c"), "a <b> & c")
+  assert.equal(slackTitle("email <mailto:a@b.co|a@b.co> about <https://x.dev/a|docs> and <https://cut.dev/lo"), "email a@b.co about docs and")
   assert.equal(slackTitle("<@U0BOT>", { botUserId: "U0BOT" }), "@Moyai")
   assert.equal(slackThreadUrl({ channel: "C1", threadTs: "1.2" }), "https://slack.com/archives/C1/p12")
   assert.equal(slackThreadUrl({ channel: "D1" }), "https://slack.com/archives/D1")

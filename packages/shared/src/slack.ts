@@ -279,17 +279,22 @@ export function slackTitle(title: string, page?: Pick<SlackThreadPage, "botUserI
   const text = title.replace(/^Slack · /, "")
   // Saved titles usually have the bot mention stripped already, so only drop a leading mention known to be the bot.
   const lead = bot ? text.replace(new RegExp(`^<@${bot}(?:\\|[^<>]*)?>\\s*`), "") : text
-  // Decode entities last so text the user typed as escaped brackets is kept, not read as markup.
-  const clean = (value: string) => value
-    .replace(/<@([UW][A-Z0-9]+)(?:\|([^<>]*))?>/g, (_, id: string, label?: string) =>
-      id === bot ? "@Moyai" : `@${page?.users?.[id] ?? label ?? id}`)
-    .replace(/<#[A-Z0-9]+\|([^<>]+)>/g, "#$1")
-    .replace(/<#[A-Z0-9]+>|<![^<>]*>/g, "")
-    .replace(/<(https?:\/\/[^<>|]+)(?:\|([^<>]+))?>/g, (_, url: string, label?: string) => label ?? url)
-    // An older title limit could cut a tag in half.
-    .replace(/<(?:@[UW][A-Z0-9]+|#C[A-Z0-9]+|![\w^]+)[^<>]*$/, "")
-    .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
-    .replace(/\s+/g, " ").trim()
+  // Titles saved since readable titles hold plain text; only older raw titles carry markup or entities.
+  const raw = /<(?:[@#!]|[a-z]+:)|&(?:lt|gt|amp);/.test(text)
+  const clean = (value: string) => {
+    if (!raw) return value.trim()
+    // Decode entities last so text the user typed as escaped brackets is kept, not read as markup.
+    return value
+      .replace(/<@([UW][A-Z0-9]+)(?:\|([^<>]*))?>/g, (_, id: string, label?: string) =>
+        id === bot ? "@Moyai" : `@${page?.users?.[id] ?? label ?? id}`)
+      .replace(/<#[A-Z0-9]+\|([^<>]+)>/g, "#$1")
+      .replace(/<#[A-Z0-9]+>|<![^<>]*>/g, "")
+      .replace(/<(?:mailto:)?([a-z]+:[^<>|]+|[^<>|@\s]+@[^<>|\s]+)(?:\|([^<>]+))?>/g, (_, target: string, label?: string) => label ?? target)
+      // An older title limit could cut a tag in half.
+      .replace(/<(?:@[UW][A-Z0-9]+|#[CG][A-Z0-9]+|![\w^]+|[a-z]+:)[^<>]*$/, "")
+      .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
+      .replace(/\s+/g, " ").trim()
+  }
   return clean(lead) || clean(text) || text
 }
 
