@@ -92,6 +92,8 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
           }
           const headers = new Headers()
           if (method === "POST") headers.set("content-type", "application/x-git-upload-pack-request")
+          // Git gzips larger fetch requests; GitHub rejects the bytes without this header.
+          if (request.headers["content-encoding"] === "gzip") headers.set("content-encoding", "gzip")
           if (request.headers["git-protocol"] === "version=2") headers.set("git-protocol", "version=2")
           const span = receive ? trace.getActiveSpan() : undefined
           let failureClass = "relay_internal"

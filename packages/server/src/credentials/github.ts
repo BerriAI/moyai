@@ -153,7 +153,10 @@ export class GitHubCredentials {
 
   async gitRead(token: string, repository: string, service: "info/refs" | "git-upload-pack", init: RequestInit) {
     const parsed = parseRepository(repository)
-    const grant = this.gitBox.open<GitReadGrant>("git-read", token)
+    const push = this.gitBox.open<GitPushGrant>("git-write", token)
+    // A push may read its own repository, so Git can negotiate which commits GitHub already has.
+    const grant: GitReadGrant | null = push ? { ...push, repositories: [push.repository.toLowerCase()] }
+      : this.gitBox.open<GitReadGrant>("git-read", token)
     if (!parsed || !grant?.userId || !grant.repositories?.includes(parsed.key)) return
     const active = async (store: Store) => {
       if (grant.expires <= Date.now() || !grant.sandboxId
