@@ -34,6 +34,9 @@ jobs:
       - run: npm test
       # Ad hoc signed, for testing only: macOS asks before opening it, and it can't update itself.
       - run: npm run package -- --mac -c.mac.identity=-
+        env:
+          # electron-builder skips signing on pull requests to protect certificates. This job has none.
+          CSC_FOR_PULL_REQUEST: true
       - run: codesign --verify --deep --strict release/mac-arm64/Moyai.app
       - uses: actions/upload-artifact@v4
         with:

@@ -313,6 +313,8 @@ else {
   void app.whenReady().then(() => {
     // Development builds share Electron's identity, so only a packaged app claims moyai:// links.
     if (app.isPackaged) app.setAsDefaultProtocolClient("moyai")
+    // A packaged app gets its icon from the bundle. From source, the Dock would show Electron's.
+    else app.dock?.setIcon(join(__dirname, "../build/icon.png"))
     registerMessages()
     restrictSession()
     buildMenu()
