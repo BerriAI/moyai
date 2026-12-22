@@ -34,7 +34,7 @@ import {
   openCreatedSession, openSessionTranscript, recordInterruptedRun, refreshSessionSnapshot, SessionTranscriptCache, sessionStatusSettled,
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
-import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
+import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsRoute, type SettingsSection } from "./routing"
 import type { ConnectionProvider } from "./appRoute"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
@@ -73,13 +73,13 @@ function App({ account, onAccountChange }: {
   const boardScope = route.tab === "board" ? route.scope : defaultBoardScope
   const lastBoardScope = React.useRef(boardScope)
   const lastBoardLayout = React.useRef(route.tab === "board" ? route.layout : "board")
-  const lastSettingsSection = React.useRef<SettingsSection>(route.tab === "settings" ? route.section : "profile")
+  const lastSettingsRoute = React.useRef<SettingsRoute>({ tab: "settings", section: "profile" })
   const lastSkillQuery = React.useRef(route.tab === "skills" ? route.q : "")
   if (route.tab === "board") {
     lastBoardScope.current = route.scope
     lastBoardLayout.current = route.layout
   }
-  if (route.tab === "settings") lastSettingsSection.current = route.section
+  if (route.tab === "settings") lastSettingsRoute.current = { tab: "settings", section: route.section, peopleTab: route.peopleTab }
   if (route.tab === "skills" && !route.skillName) lastSkillQuery.current = route.q
   const [sessionsCollapsed, setSessionsCollapsed] = React.useState(false)
   const [boardCollapsed, setBoardCollapsed] = React.useState(false)
@@ -318,7 +318,7 @@ function App({ account, onAccountChange }: {
     setMobileOpen(false)
     if (routeRef.current.tab === tab) return
     if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", harnessId: null })
-    else if (tab === "settings") navigate({ tab, section: lastSettingsSection.current })
+    else if (tab === "settings") navigate(lastSettingsRoute.current)
     else navigate(defaultRoute(tab))
   }
 
@@ -326,8 +326,8 @@ function App({ account, onAccountChange }: {
     navigateSession(id)
   }
 
-  function openSettings(section: SettingsSection) {
-    navigate({ tab: "settings", section })
+  function openSettings(section: SettingsSection, peopleTab?: SettingsRoute["peopleTab"]) {
+    navigate({ tab: "settings", section, peopleTab })
   }
   function openConnection(provider?: ConnectionProvider, workspace?: true) {
     setMobileOpen(false)
@@ -1104,7 +1104,7 @@ function App({ account, onAccountChange }: {
         )}
         {route.tab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
-            <Settings account={account} onAccountChange={onAccountChange} section={route.section} onSelectSection={openSettings}
+            <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
               connections={route.section === "connections" && <Connections provider={route.provider} workspace={route.workspace}
                 admin={isAdmin} allowToolChoice={account.gatewaySignIn} onSelect={openConnection}

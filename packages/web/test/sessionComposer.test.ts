@@ -8,6 +8,7 @@ import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
 import type { PersonalSessionDefaults } from "../src/components/PersonalSessionDefaults"
+import type Settings from "../src/components/Settings"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
@@ -117,6 +118,14 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(MicrosoftTeams, { key })))
   }
   const renderSandboxes = () => act(() => root.render(React.createElement(SessionExecutionSettings)))
+  const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "section" | "peopleTab" | "onSelectSection">) => {
+    const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
+    await act(() => root.render(React.createElement(Settings, {
+      onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
+      onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onOpenSession: noop,
+      collapsed: false, onCollapse: noop, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
+    })))
+  }
   const renderBoard = async (props: Partial<React.ComponentProps<typeof KanbanBoard>>) => {
     const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(KanbanBoard, {
@@ -127,7 +136,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderBoard, submit, startBacklog, createSessionTimeline }
 }
 
 test("a board task waits for the personal profile and submits its harness and model", async t => {
@@ -1879,4 +1888,15 @@ test("Session presets label the runtime as a harness", async t => {
   assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
   await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
   assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
+})
+
+test("clicking the current People & access sidebar item leaves the tab open", async t => {
+  const { renderSettings, container } = await sessionView(t)
+  const onSelectSection = t.mock.fn()
+  await renderSettings({ section: "people-and-access", peopleTab: "roles", onSelectSection })
+  assert.equal(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent, "Roles & permissions")
+  await clickButton(container, "People & access")
+  assert.equal(onSelectSection.mock.callCount(), 0)
+  await clickButton(container, "Profile")
+  assert.deepEqual(onSelectSection.mock.calls.map(call => call.arguments), [["profile"]])
 })

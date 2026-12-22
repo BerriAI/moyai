@@ -1,13 +1,17 @@
 import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
-  "profile", "session-preferences", "personal-credentials", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "connections",
+  "profile", "session-preferences", "personal-credentials", "knowledge", "usage", "people-and-access", "connections",
   "security-privacy", "gateway", "harnesses", "session-execution",
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
 const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams"] as const
 export type ConnectionProvider = typeof connectionProviders[number]
+const peopleAccessTabs = ["users", "team-members", "teams", "roles", "sso"] as const
+export type PeopleAccessTab = typeof peopleAccessTabs[number]
+
+export type SettingsRoute = { tab: "settings"; section: SettingsSection; provider?: ConnectionProvider; workspace?: true; peopleTab?: PeopleAccessTab }
 
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
@@ -16,7 +20,7 @@ export type AppRoute =
   | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
   | { tab: "connectors"; q: string }
-  | { tab: "settings"; section: SettingsSection; provider?: ConnectionProvider; workspace?: true }
+  | SettingsRoute
 
 export type NavTab = AppRoute["tab"]
 
@@ -63,6 +67,12 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       if (segmentValue === "connections" || segmentValue === "git" || legacyProvider) {
         const provider = legacyProvider ?? (segmentValue === "git" ? "github" : connectionProviders.find(value => value === params.get("provider")))
         return connectionsRoute(provider, !!legacyProvider || segmentValue === "git" || params.get("view") !== "account")
+      }
+      const legacyPeopleTab = segmentValue === "members" ? "users" : segmentValue === "team" ? "team-members"
+        : segmentValue === "teams" || segmentValue === "roles" || segmentValue === "sso" ? segmentValue : undefined
+      if (legacyPeopleTab || segmentValue === "people-and-access") {
+        const peopleTab = legacyPeopleTab ?? peopleAccessTabs.find(tab => tab === params.get("tab"))
+        return peopleTab ? { tab: page, section: "people-and-access", peopleTab } : { tab: page, section: "people-and-access" }
       }
       const requested = segmentValue === "session-defaults" ? "harnesses"
         : segmentValue === "profiles" ? "session-preferences"
@@ -123,6 +133,7 @@ export function appRouteUrl(
         params.set("provider", route.provider)
         params.set("view", route.workspace ? "workspace" : "account")
       }
+      if (route.section === "people-and-access" && route.peopleTab) params.set("tab", route.peopleTab)
       break
     case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
     case "bots":

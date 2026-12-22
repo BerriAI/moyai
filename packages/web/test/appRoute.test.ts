@@ -38,13 +38,27 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
-    "personal-credentials", "usage", "team", "roles", "members", "teams", "sso",
+    "personal-credentials", "usage", "people-and-access",
     "security-privacy", "gateway", "harnesses", "session-execution", "session-preferences",
   ]) {
     const path = "/settings/" + section
     assert.deepEqual(parseAppRoute(path), { tab: "settings", section })
     assert.equal(appRouteUrl(parseAppRoute(path)), path)
   }
+})
+
+test("former people settings links open the matching tab on People & access", () => {
+  for (const [old, peopleTab] of [
+    ["members", "users"], ["team", "team-members"], ["teams", "teams"], ["roles", "roles"], ["sso", "sso"],
+  ]) {
+    const route = parseAppRoute("/settings/" + old)
+    const canonical = "/settings/people-and-access?tab=" + peopleTab
+    assert.deepEqual(route, { tab: "settings", section: "people-and-access", peopleTab })
+    assert.equal(appRouteUrl(route), canonical)
+    const { pathname, search } = new URL(canonical, base)
+    assert.deepEqual(parseAppRoute(pathname, search), route)
+  }
+  assert.equal(appRouteUrl(parseAppRoute("/settings/people-and-access", "?tab=unknown")), "/settings/people-and-access")
 })
 
 test("canonicalization handles aliases, invalid values and conflicting parameters", () => {
@@ -150,7 +164,7 @@ test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
     "/board?layout=list&q=triage&harness=codex", "/bots?q=triage",
-    "/settings/harnesses", "/sessions/sess-123", "/skills/helper", "/settings/connections?provider=github&view=workspace",
+    "/settings/harnesses", "/settings/people-and-access?tab=team-members", "/sessions/sess-123", "/skills/helper", "/settings/connections?provider=github&view=workspace",
   ]) {
     savePendingRoute(path, storage)
     assert.equal(consumePendingRoute("/", storage), path)

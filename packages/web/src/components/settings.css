@@ -7,6 +7,14 @@
 .settings-content { max-width: 940px; }
 .settings-content-wide { max-width: 1240px; }
 .settings-section { display: flex; flex-direction: column; gap: 26px; overflow-wrap: anywhere; }
+.settings-people-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--ui-border); padding-bottom: 8px; }
+.settings-people-tabs button {
+  min-height: var(--ui-control-height); padding-inline: 12px; border-radius: 6px;
+  color: var(--ui-muted); font-size: 13px; font-weight: 500; cursor: pointer;
+}
+.settings-people-tabs button:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+.settings-people-tabs button[aria-selected="true"] { background: var(--ui-selection); color: var(--ui-foreground); }
+.settings-people-panel .management-heading h2 { font-size: 20px; font-weight: 560; }
 .settings-section-group { display: flex; flex-direction: column; gap: 14px; }
 .settings-subheading { margin: 0; font-size: 15px; font-weight: 560; }
 .connections-overview { max-width: 680px; }

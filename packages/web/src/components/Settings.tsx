@@ -1,5 +1,5 @@
 import React from "react"
-import { DropdownMenu } from "radix-ui"
+import { DropdownMenu, Tabs } from "radix-ui"
 import { BarChart3, Blocks, BookOpenText, Check, Cpu, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -22,7 +22,7 @@ import { PostHogSettings } from "./PostHogSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
-import { resolveSettingsSection, type SettingsSection } from "../appRoute"
+import { resolveSettingsSection, type PeopleAccessTab, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
@@ -31,7 +31,7 @@ const ROLE_LABEL: Record<UserRole, string> = { admin: "Admin", member: "Member" 
 const roles = (["member", "admin"] as const).map(value => ({ value, label: ROLE_LABEL[value] }))
 type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, onSelectSection, onReplaceSection, connections, collapsed, onCollapse, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onCollapse, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -51,7 +51,8 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   collapsed: boolean
   onCollapse: () => void
   section: SettingsSection
-  onSelectSection: (section: SettingsSection) => void
+  peopleTab?: PeopleAccessTab
+  onSelectSection: (section: SettingsSection, peopleTab?: PeopleAccessTab) => void
   onReplaceSection: (section: SettingsSection) => void
   connections?: React.ReactNode
 }) {
@@ -59,10 +60,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   const directory = account?.mode !== "dev"
   const passwordAccounts = account?.mode === "accounts" || account?.mode === "litellm"
   const organization: SettingsNavItem[] = [
-    ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
-    ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
     ["usage", "Usage", BarChart3],
-    ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ["gateway", "AI Gateway", Server],
     ["harnesses", "Harnesses", Blocks],
     ["session-execution", "Session execution", Cpu],
@@ -75,19 +73,29 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       ["knowledge", "Knowledge", BookOpenText],
       ...(!admin ? [["usage", "Usage", BarChart3], ["connections", "Connections", Plug]] as SettingsNavItem[] : []),
     ] },
-    ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
+    ...(directory ? [{ label: "Team", items: [["people-and-access", "People & access", UsersRound]] as SettingsNavItem[] }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
   const active = resolveSettingsSection(section, visible)
+  const peopleTabs: Array<{ id: PeopleAccessTab; label: string }> = []
+  if (admin) peopleTabs.push({ id: "users", label: "Users" })
+  peopleTabs.push({ id: "team-members", label: "Team members" })
+  if (admin) peopleTabs.push({ id: "teams", label: "Teams" })
+  peopleTabs.push({ id: "roles", label: "Roles & permissions" })
+  if (admin && account?.mode === "accounts") peopleTabs.push({ id: "sso", label: "Single sign-on" })
+  const selectedPeopleTab = peopleTabs.find(({ id }) => id === peopleTab)?.id ?? peopleTabs[0].id
   React.useLayoutEffect(() => {
-    if (active !== section) onReplaceSection(active)
-  }, [active, onReplaceSection, section])
+    if (active !== section ||
+      (active === "people-and-access" && peopleTab && selectedPeopleTab !== peopleTab)) onReplaceSection(active)
+  }, [active, onReplaceSection, peopleTab, section, selectedPeopleTab])
   return <div className="settings-layout">
     <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} onCollapse={onCollapse}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
         {groups.length > 1 && <h3>{group.label}</h3>}
-        {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => onSelectSection(id)}>
+        {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => {
+          if (id !== "people-and-access" || active !== id) onSelectSection(id)
+        }}>
           <Icon size={16} />{label}
         </button>)}
       </div>)}
@@ -114,13 +122,25 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
             <UsageAnalyticsPanel onOpenSession={onOpenSession} />
           </React.Suspense>
         )}
-        {active === "team" && <TeamSettings />}
-        {active === "roles" && <RolesSettings />}
-        {active === "members" && admin && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
-        {active === "teams" && admin && <TeamsSettings onAliasSaved={({ id, alias }) => {
-          if (id === account?.teamId) onAccountChange({ teamAlias: alias })
-        }} />}
-        {active === "sso" && admin && <SsoSettings />}
+        {active === "people-and-access" && <Tabs.Root className="settings-section" value={selectedPeopleTab} activationMode="manual"
+          onValueChange={value => {
+            const tab = peopleTabs.find(({ id }) => id === value)
+            if (tab) onSelectSection("people-and-access", tab.id)
+          }}>
+          <PanelHeader title="People & access" />
+          <Tabs.List aria-label="People & access" className="settings-people-tabs">
+            {peopleTabs.map(({ id, label }) => <Tabs.Trigger key={id} value={id}>{label}</Tabs.Trigger>)}
+          </Tabs.List>
+          {peopleTabs.map(({ id: tab }) => <Tabs.Content key={tab} value={tab} className="settings-people-panel">
+            {tab === "users" && <UsersSettings currentUserId={account?.directoryId ?? account?.subject ?? account?.id} passwordAccounts={passwordAccounts} />}
+            {tab === "team-members" && <TeamSettings />}
+            {tab === "teams" && <TeamsSettings onAliasSaved={({ id, alias }) => {
+              if (id === account?.teamId) onAccountChange({ teamAlias: alias })
+            }} />}
+            {tab === "roles" && <RolesSettings />}
+            {tab === "sso" && <SsoSettings />}
+          </Tabs.Content>)}
+        </Tabs.Root>}
         {active === "gateway" && admin && (
           account?.mode === "accounts"
             ? <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />
@@ -345,7 +365,7 @@ function TeamSettings() {
   const shown = team?.members.filter(member =>
     `${member.name} ${member.email} ${member.role}`.toLowerCase().includes(search.trim().toLowerCase())) ?? []
   return <section className="settings-section">
-    <PanelHeader title="Team members">{team?.id && <span className="management-muted">
+    <PanelHeader as="h2" title="Team members">{team?.id && <span className="management-muted">
       {team.alias ?? team.id}{team.alias && <> · {team.id}</>}
     </span>}</PanelHeader>
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
@@ -384,7 +404,7 @@ const PERMISSIONS: Array<[string, boolean]> = [
 
 function RolesSettings() {
   return <section className="settings-section">
-    <PanelHeader title="Roles & permissions" description="New SSO users join as members. If there’s no admin, the first user becomes one." />
+    <PanelHeader as="h2" title="Roles & permissions" description="New SSO users join as members. If there’s no admin, the first user becomes one." />
     <div className="settings-card">
       <table className="settings-table settings-permissions">
         <thead><tr><th>Permission</th><th>Admin</th><th>Member</th></tr></thead>
@@ -420,7 +440,7 @@ function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: st
   }
 
   return <section className="settings-section">
-    <PanelHeader title="Users" description="SSO adds people to their LiteLLM team automatically.">
+    <PanelHeader as="h2" title="Users" description="SSO adds people to their LiteLLM team automatically.">
       {passwordAccounts && <Button onClick={() => setDialog({ kind: "add" })}><Plus size={14} /> Add user</Button>}
     </PanelHeader>
     {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
@@ -534,11 +554,11 @@ function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary
   const { data, error, refresh } = useLoad(api.listTeams)
   const teams = data?.teams ?? []
   return <section className="settings-section">
-    <PanelHeader title="Teams"
+    <PanelHeader as="h2" title="Teams"
       description="Give each team a readable alias. People see the alias wherever Moyai shows their team; the team ID stays the identifier." />
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
     {data && !teams.length && <EmptyState icon={Tag} title="No teams yet"
-      description="Teams appear here once a user belongs to one, from SSO or from the Users page." />}
+      description="Teams appear here once a user belongs to one, from SSO or from the Users tab." />}
     {teams.length > 0 && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Alias</th><th>Team ID</th><th>Members</th></tr></thead>
