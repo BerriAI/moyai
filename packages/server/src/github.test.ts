@@ -1495,6 +1495,8 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /share captured screenshots or recordings in the conversation alongside the PR link/)
     assert.match(promptPrefix, /Every PR that changes behavior needs an Evidence section, gathered before you call open_pull_request/)
     assert.match(promptPrefix, /share with the narrowest audience you know includes the reviewers/)
+    assert.match(promptPrefix, /Widen access only for captures with no private data/)
+    assert.match(promptPrefix, /or publishing or sharing failed, and say so/)
     assert.match(promptPrefix, /When follow-up commits leave the description unchanged, post new evidence with github_comment_on_pr/)
     assert.doesNotMatch(promptPrefix, /gh api --method PATCH/)
   })
