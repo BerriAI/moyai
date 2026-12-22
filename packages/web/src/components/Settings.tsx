@@ -12,7 +12,7 @@ import { HarnessLogo } from "./HarnessLogo"
 import { HarnessSettings } from "./HarnessSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
-import { OrganizationInstructions, PersonalResponsePreferences } from "./ResponsePreferences"
+import { OrganizationInstructions, PersonalResponsePreferences, TeamInstructions } from "./ResponsePreferences"
 import { SearchSelect } from "./SearchSelect"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SessionExecutionSettings } from "./SessionExecutionSettings"
@@ -566,6 +566,7 @@ function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary
         }} />)}</tbody>
       </table>
     </div>}
+    <TeamInstructions teams={teams} onSaved={refresh} />
   </section>
 }
 
