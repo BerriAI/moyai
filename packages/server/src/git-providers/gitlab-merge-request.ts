@@ -90,9 +90,13 @@ export function jobState(job: Pick<z.infer<typeof Job>, "status" | "allow_failur
 export function diffCounts(diff: string) {
   let additions = 0
   let deletions = 0
+  // Count only inside hunks: a changed line can itself start with "+++" or "---".
+  let inHunk = false
   for (const line of diff.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) additions++
-    else if (line.startsWith("-") && !line.startsWith("---")) deletions++
+    if (line.startsWith("@@")) inHunk = true
+    else if (!inHunk) continue
+    else if (line.startsWith("+")) additions++
+    else if (line.startsWith("-")) deletions++
   }
   return { additions, deletions }
 }

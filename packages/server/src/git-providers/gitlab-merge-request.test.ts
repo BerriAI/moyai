@@ -81,7 +81,9 @@ it("maps GitLab's merge verdicts", () => {
   assert.equal(gitlabMergeState({ draft: false, detailed_merge_status: "checking" }), "checking")
   assert.equal(gitlabMergeState({ draft: false, detailed_merge_status: "not_approved" }), "blocked")
   assert.equal(gitlabMergeState({ draft: true, detailed_merge_status: "mergeable" }), "draft")
-  assert.deepEqual(diffCounts("--- a\n+++ b\n+x\n-y\n-z\n"), { additions: 1, deletions: 2 })
+  assert.deepEqual(diffCounts("--- a\n+++ b\n@@ -1,3 +1,2 @@\n+x\n-y\n-z\n"), { additions: 1, deletions: 2 })
+  // Inside a hunk, "+++counter" is an added "++counter", not a file header.
+  assert.deepEqual(diffCounts("@@ -1 +1 @@\n---counter\n+++counter\n"), { additions: 1, deletions: 1 })
   assert.equal(absoluteGitLabHtml('<a href="/group/x">x</a><a href="//cdn/x">y</a>', ORIGIN), `<a href="${ORIGIN}/group/x">x</a><a href="//cdn/x">y</a>`)
 })
 

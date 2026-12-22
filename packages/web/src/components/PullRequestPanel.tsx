@@ -18,12 +18,18 @@ const CHECK_POLL_MS = 30_000
 const VERDICT_POLL_MS = 5_000
 // Long enough for a bot to pick up a push. One that never returns must not keep the panel loading forever.
 const BOT_WAIT_MS = 15 * 60_000
+const CHECK_WAIT_MS = 2 * 60_000
 const states = {
   open: { label: "Open", Icon: GitPullRequest },
   merged: { label: "Merged", Icon: GitMerge },
   closed: { label: "Closed", Icon: GitPullRequestClosed },
 }
-const shortName = (pr: PullRequestRef) => `${pr.repository.split("/").at(-1)}${changeNumber(pr.repository, pr.number)}`
+const shortName = (pr: PullRequestRef, all: PullRequestRef[] = []) => {
+  const name = pr.repository.split("/").at(-1)!
+  // Two repositories can share a name, so the picker spells out the full path when they do.
+  const shared = all.some(other => other.repository !== pr.repository && other.repository.split("/").at(-1) === name)
+  return `${shared ? pr.repository : name}${changeNumber(pr.repository, pr.number)}`
+}
 /** Name first, so a narrow picker cuts off the folder instead. */
 const fileLabel = (path: string) => path.replace(/^(.*)\/([^/]+)$/, "$2 · $1")
 
@@ -37,10 +43,16 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
   onExpand: (expanded: boolean) => void
   onClose: () => void
 }) {
-  const current = pullRequests.find(pr => selected && pullRequestKey(pr) === pullRequestKey(selected)) ?? pullRequests[0]!
+  // Pin what opened first, so a background reorder of the list never swaps the pull request under review.
+  const [opened] = React.useState(() => pullRequestKey(selected ?? pullRequests[0]!))
+  const wanted = selected ? pullRequestKey(selected) : opened
+  const current = pullRequests.find(pr => pullRequestKey(pr) === wanted) ?? pullRequests[0]!
   const key = pullRequestKey(current)
   const [tab, setTab] = React.useState<"overview" | "files">("overview")
-  const [path, setPath] = React.useState<string>()
+  // The chosen file belongs to one pull request and is dropped when another opens.
+  const [chosen, setChosen] = React.useState<{ key: string; path: string }>()
+  const path = chosen?.key === key ? chosen.path : undefined
+  const setPath = (value: string | undefined) => setChosen(value === undefined ? undefined : { key, path: value })
   // Results carry the pull request they belong to, so a slow response never shows under another one.
   const [loaded, setLoaded] = React.useState<{ key: string; details: PullRequestDetails }>()
   const [failure, setFailure] = React.useState<{ key: string; message: string }>()
@@ -64,8 +76,11 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
   }, [sessionId, key, completedTurn, refresh])
 
   const botsUntil = React.useMemo(() => Date.now() + BOT_WAIT_MS, [details?.headSha])
+  const checksUntil = React.useMemo(() => Date.now() + CHECK_WAIT_MS, [details?.headSha])
+  // CI and bots can take a moment to start on a new commit, so keep looking briefly even before any run shows up.
   const waiting = details?.checks?.some(check => check.state === "pending") || details?.bots?.some(bot =>
     bot.state === "running" || (bot.state === "outdated" && Date.now() < botsUntil))
+    || (!details?.checks?.length && Date.now() < checksUntil)
   const pollMs = details?.state !== "open" ? 0 : details.mergeState === "checking" ? VERDICT_POLL_MS : waiting ? CHECK_POLL_MS : 0
   React.useEffect(() => {
     // A poll would cancel a load still in flight, so a slow one could never finish.
@@ -87,12 +102,12 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
     <div className="workspace-toolbar">
       {pullRequests.length > 1
         ? <SearchSelect compact label="Pull request" value={key}
-            options={pullRequests.map(pr => ({ value: pullRequestKey(pr), label: shortName(pr) }))}
+            options={pullRequests.map(pr => ({ value: pullRequestKey(pr), label: shortName(pr, pullRequests) }))}
             onChange={value => {
               setPath(undefined)
               onSelect(pullRequests.find(pr => pullRequestKey(pr) === value)!)
             }} />
-        : <strong className="pull-request-name">{shortName(current)}</strong>}
+        : <strong className="pull-request-name">{shortName(current, pullRequests)}</strong>}
       <div className="workspace-tabs" role="tablist" aria-label="Pull request view">
         <button type="button" role="tab" aria-selected={tab === "overview"} onClick={() => setTab("overview")}>Overview</button>
         <button type="button" role="tab" aria-selected={tab === "files"} onClick={() => setTab("files")}>
@@ -269,8 +284,7 @@ function Files({ details, path, onSelect, shortcuts }: {
       <div className="pull-request-omitted"><Omitted details={details} /></div>
       <div className="workspace-body" ref={body}>
         {diff ? <DiffView diff={diff} />
-          : <p className="workspace-note"><span>{file.status === "renamed" && file.additions === 0 && file.deletions === 0 ? "Renamed without changes."
-            : <>{details.provider} has no inline diff for this file. It may be binary or too large. <a href={`${details.url}/${details.provider === "GitLab" ? "diffs" : "files"}`} target="_blank" rel="noreferrer">Open on {details.provider}</a></>}</span></p>}
+          : <p className="workspace-note"><span>{file.status === "renamed" ? "Renamed. No diff to show." : "No diff to show."} <a href={`${details.url}/${details.provider === "GitLab" ? "diffs" : "files"}`} target="_blank" rel="noreferrer">Open on {details.provider}</a></span></p>}
       </div>
     </div>
   </div>

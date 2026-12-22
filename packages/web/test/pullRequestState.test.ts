@@ -4,7 +4,7 @@ import { createRequire } from "node:module"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { GitHubHtml } from "../src/components/Markdown"
-import { checksFact, descriptionImages, filesByFolder, isViewed, mergeStatus, pullRequestUrl, reviewablePullRequests, reviewFact, reviewStatus, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
+import { changeNumber, checksFact, descriptionImages, hostName, filesByFolder, isViewed, mergeStatus, pullRequestUrl, reviewablePullRequests, reviewFact, reviewStatus, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom")
 const file = (path: string, sha = "1") => ({ path, status: "modified" as const, additions: 1, deletions: 0, sha })
@@ -110,4 +110,11 @@ test("a finding informs but does not take Merge away when GitHub allows it", () 
   const status = reviewStatus({ mergeState: "ready", mergeMethods: ["squash"], access: "write", baseBranch: "main", reviews: [],
     checks: [], bots: [{ name: "Bugbot", state: "findings" }] })
   assert.deepEqual(status, { value: "Needs work", detail: "Bugbot", tone: "danger", canMerge: true })
+})
+
+test("a GitLab repository on a single-label host is still GitLab", () => {
+  assert.equal(hostName("BerriAI/moyai"), "GitHub")
+  assert.equal(hostName("localhost/group/project"), "GitLab")
+  assert.equal(changeNumber("localhost/group/project", 4), "!4")
+  assert.equal(pullRequestUrl({ repository: "localhost/group/project", number: 4 }), "https://localhost/group/project/-/merge_requests/4")
 })
