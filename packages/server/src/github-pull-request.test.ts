@@ -37,6 +37,7 @@ function fakeGitHub(overrides: Record<string, () => Response> = {}) {
           file("new.png", { previous_filename: "old.png", status: "renamed", patch: undefined }),
         ])
         case "pulls/7/reviews?per_page=100&page=1": return Response.json([{ user: { login: "reviewer" }, state: "APPROVED" }])
+        case "issues/7/comments?per_page=100&page=1": return Response.json([])
         case `commits/${sha}/check-runs?per_page=100&page=1`: return Response.json({ check_runs: [run(1, "verify", "success")] })
         case `commits/${sha}/status?per_page=100&page=1`: return Response.json({ state: "pending", statuses: [] })
         default: throw new Error(`Unexpected GitHub request: ${path}`)
@@ -54,6 +55,7 @@ it("reads a pull request with every page of files and GitHub's rendered descript
   assert.equal(details.files.length, 101)
   assert.deepEqual(details.files.at(-1), { path: "new.png", from: "old.png", status: "renamed", additions: 1, deletions: 0, sha: "b" })
   assert.deepEqual(details.checks, [{ name: "verify", state: "passed", url: "https://ci.test/1" }])
+  assert.deepEqual(details.bots, [])
   assert.deepEqual(details.reviews, [{ author: "reviewer", state: "approved" }])
   assert.deepEqual(details.mergeMethods, ["squash", "rebase"])
   assert.equal(details.mergeState, "ready")
@@ -68,6 +70,7 @@ it("reports unavailable checks and reviews as unknown, not as passing", async ()
   const details = await pullRequestDetails(github, "user-1", { repository: "example/project", number: 7 })
   assert.equal(details.checks, null)
   assert.equal(details.reviews, null)
+  assert.equal(details.bots, null)
 })
 
 it("does not pass GitHub's 401 on, which the web app reads as signed out", async () => {
@@ -117,6 +120,16 @@ it("still shows the pull request when merge settings cannot be read", async () =
   const details = await pullRequestDetails(github, "user-1", { repository: "example/project", number: 7 })
   assert.equal(details.access, "unavailable")
   assert.deepEqual(details.mergeMethods, [])
+})
+
+it("lists review bots apart from checks, and as unknown when comments cannot be read", async () => {
+  const checks = { [`commits/${sha}/check-runs`]: () => Response.json({ check_runs: [run(1, "verify", "success"), run(2, "Cursor Bugbot", "neutral")] }) }
+  const ref = { repository: "example/project", number: 7 }
+  const details = await pullRequestDetails(fakeGitHub(checks).github, "user-1", ref)
+  assert.deepEqual(details.checks!.map(check => check.name), ["verify"])
+  assert.deepEqual(details.bots, [{ name: "Bugbot", state: "findings", url: "https://ci.test/2" }])
+  const denied = await pullRequestDetails(fakeGitHub({ ...checks, "issues/7/comments": () => Response.json({}, { status: 403 }) }).github, "user-1", ref)
+  assert.equal(denied.bots, null)
 })
 
 it("keeps only the newest run of a check, including a queued rerun", () => {
