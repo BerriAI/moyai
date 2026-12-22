@@ -22,7 +22,8 @@ import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
 import { SlackInbox } from "./inbox.js"
 import { slackCommandHelp, type SlackEffortCatalog, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
-import { deliverSlackReply, formatSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
+import { formatSlackReply, slackTableBlocks } from "./format.js"
+import { deliverSlackReply, respondToInteraction, SlackWorkspace, type SlackOAuthToken, type SlackTarget } from "./workspace.js"
 import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents, threadMessage } from "./thread.js"
 
@@ -249,6 +250,107 @@ test("outbound Slack messages render agent Markdown as mrkdwn", async t => {
   await deliverSlackReply("bot-oauth-token", target, malformedLink)
   const fallback = (calls.mock.calls[1].arguments as unknown[])[1]
   assert.deepEqual(fallback, { channel: "C1", thread_ts: "1700.100", text: malformedLink, unfurl_links: false, unfurl_media: false })
+})
+
+const table = "| Approach | Who |\n| --- | --- |\n| A **Kubernetes** operator | ToolHive |"
+
+test("Slack replies show tables as tables and keep the rest as mrkdwn", async t => {
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true }))
+  const target = { channel: "C1", threadTs: "1700.100", senderId: "U1" }
+  const link = "<https://example.com/sessions/sess-1|[↗︎]>"
+  const reply = `<@U2> **How others do it:**\n\n- See [the docs][1]\n\n${table}\n\nI'd hold off.\n\n[1]: https://example.com/docs`
+  await deliverSlackReply("bot-oauth-token", target, reply, link)
+  const payload = (calls.mock.calls[0].arguments as unknown[])[1] as { text: string; blocks: unknown[] }
+  const section = (text: string) => ({ type: "section", text: { type: "mrkdwn", text }, expand: true })
+  assert.deepEqual(payload.blocks, [
+    section("<@U2> \u200b*How others do it:*\u200b\n\n•   See <https://example.com/docs|the docs>"),
+    { type: "markdown", text: `${table}\n\n[1]: https://example.com/docs` },
+    section(`I'd hold off. ${link}`),
+  ])
+  // Notifications and thread readers still get the whole reply.
+  assert.equal(payload.text, formatSlackReply(reply, link))
+})
+
+test("Slack sends a table reply as text when blocks cannot hold it or Slack refuses them", async t => {
+  const sent: Record<string, unknown>[] = []
+  t.mock.method(console, "warn", () => {})
+  t.mock.method(WebClient.prototype, "apiCall", async (_method: string, args: Record<string, unknown>) => {
+    sent.push(args)
+    if (args.blocks) throw new WebAPIPlatformError({ ok: false, error: "invalid_blocks" })
+    return { ok: true, ts: "1700.101" }
+  })
+  const target = { channel: "C1", senderId: "U1" }
+  assert.equal(await deliverSlackReply("bot-oauth-token", target, table), "1700.101")
+  assert.deepEqual(sent.map(args => Boolean(args.blocks)), [true, false])
+  assert.equal(sent[1].text, formatSlackReply(table))
+  assert.equal(slackTableBlocks(`${table}\n\n${"x".repeat(3_001)}`), undefined)
+  assert.equal(slackTableBlocks(`${table}\n| ${"x".repeat(12_000)} | y |`), undefined)
+  assert.equal(slackTableBlocks(`\`\`\`\n${table}\n\`\`\``), undefined)
+})
+
+test("Slack table cells keep Slack links and mentions in one column, and hidden comments stay hidden", () => {
+  const cells = (header: string, cell: string) => `| ${header} | Owner |\n| --- | --- |\n| ${cell} | Sam |`
+  const cases = [
+    ["PR", "<https://example.com/1|Fix>", "PR", "[Fix](https://example.com/1)"],
+    ["PR", "<https://example.com/1\\|Fix>", "PR", "[Fix](https://example.com/1)"],
+    ["PR", "<https://example.com/a)b|Fix [1]>", "PR", "[Fix \\[1\\]](https://example.com/a%29b)"],
+    ["<https://example.com|PR>", "<@U1|sam> in <#C1\\|eng>", "[PR](https://example.com)", "<@U1> in <#C1>"],
+    ["PR", "<!date^1700^{date} at {time}|Nov 14>", "PR", "Nov 14"],
+    ["PR", "`<https://example.com\\|Fix>`", "PR", "`<https://example.com\\|Fix>`"],
+    ["PR", "``<https://example.com\\|Fix>`` ` <@U1\\|sam>", "PR", "``<https://example.com\\|Fix>`` ` <@U1>"],
+    ["---", "<@U1\\|sam>", "---", "<@U1>"],
+    ["PR", "<https://example.com|`a_b` *c* \\>", "PR", "[\\`a\\_b\\` \\*c\\* \\\\](https://example.com)"],
+  ]
+  for (const [header, cell, shownHeader, shownCell] of cases) {
+    assert.deepEqual(slackTableBlocks(`<!-- note -->\n\n${cells(header, cell)}`), [{ type: "markdown", text: cells(shownHeader, shownCell) }])
+  }
+})
+
+test("Slack table repair handles one-column delimiters and stops where the table ends", () => {
+  assert.deepEqual(slackTableBlocks("| <@U1|sam> |\n:---\n| <@U2|ana> |"), [{ type: "markdown", text: "| <@U1> |\n:---\n| <@U2> |" }])
+  const after = "2. Ask <https://example.com|my_docs_page>"
+  const blocks = slackTableBlocks(`| <@U1|sam> |\n| --- |\n| Yes |\n${after}`)
+  assert.deepEqual(blocks, [
+    { type: "markdown", text: "| <@U1> |\n| --- |\n| Yes |" },
+    { type: "section", text: { type: "mrkdwn", text: formatSlackReply(after) }, expand: true },
+  ])
+})
+
+test("Slack table repair covers every table in a paragraph and nothing around them", () => {
+  const prose = "See <https://example.com|my_docs_page>\n| - | - | - |"
+  const [row, fixed] = ["| <@U1|sam> |\n| --- |\n| Yes |", "| <@U1> |\n| --- |\n| Yes |"]
+  assert.deepEqual(slackTableBlocks(`${prose}\n${row}\n2. Next\n\n${row}`), [
+    { type: "section", text: { type: "mrkdwn", text: formatSlackReply(prose) }, expand: true },
+    { type: "markdown", text: fixed },
+    { type: "section", text: { type: "mrkdwn", text: formatSlackReply("2. Next") }, expand: true },
+    { type: "markdown", text: fixed },
+  ])
+  // Without a blank line, the second table sits in the same paragraph until its header is repaired.
+  assert.equal(JSON.stringify(slackTableBlocks(`${row}\n***\n${row}`)).match(/<@U1>/g)?.length, 2)
+})
+
+test("Slack links outside table rows are left alone when a reply has a table", () => {
+  const link = "<https://example.com|my_docs_page>"
+  const prose = `Ask <@U1|sam>.\n\n${link}\n| - | - | - |\n\n~~~\n${link}\n~~~`
+  const blocks = slackTableBlocks(`${prose}\n\n${table}`)
+  assert.deepEqual(blocks?.[0], {
+    type: "section", expand: true, text: { type: "mrkdwn", text: formatSlackReply(prose) },
+  })
+  assert.match(JSON.stringify(blocks), /<https:\/\/example\.com\|my_docs_page>/)
+})
+
+test("Slack table blocks apply the caller's sanitizer to prose and cells", () => {
+  const blocks = slackTableBlocks("<!here> Done\n\n| Alert |\n| --- |\n| <!here> |", undefined, text => text.replaceAll("<!here>", "&lt;!here&gt;"))
+  assert.ok(blocks)
+  assert.doesNotMatch(JSON.stringify(blocks), /<!here>/)
+})
+
+test("Slack does not resend a table reply after an uncertain failure", async t => {
+  const calls = t.mock.method(WebClient.prototype, "apiCall", async () => {
+    throw new WebAPIPlatformError({ ok: false, error: "internal_error" })
+  })
+  await assert.rejects(deliverSlackReply("bot-oauth-token", { channel: "C1", senderId: "U1" }, table))
+  assert.equal(calls.mock.callCount(), 1)
 })
 
 test("Slack puts the session link after a multiline reply without changing artifact links or mentions", async t => {

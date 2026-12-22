@@ -7,10 +7,10 @@ import type { ConnectorOAuth } from "../gateway/connector-oauth.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
 import { dmSessionTag } from "./dm-metadata.js"
+import { formatSlackReply, slackTableBlocks, withTableBlocks } from "./format.js"
 import { result } from "./result.js"
 import { registerSearch } from "./search.js"
 import { pageInfo, replyPage, threadMessage } from "./thread.js"
-import { formatSlackReply } from "./workspace.js"
 
 const cursor = z.string().optional().describe("nextCursor from the previous page")
 const connectorCardTtlMs = 30 * 60_000
@@ -96,19 +96,19 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
   const input = message.extend({ requestTs })
   const send: ToolCallback<typeof input> = ({ text, requestTs, ...target }, extra) => result(async () => {
     const { bot, channel, threadTs } = await access.postTarget(target)
-    return access.once(extra.requestId, { channel, threadTs, text, requestTs }, async () => {
+    return access.once(extra.requestId, { channel, threadTs, text, requestTs }, async recheck => {
       // Only a leading address on a deliberate channel post is a broadcast.
       // Leave explanations, code, DMs and ordinary thread replies alone.
       const body = !access.wake && access.nativeReply && /^[CG]/.test(channel)
         ? text.replace(/^@here(?=[\s,:!?]|$|\.(?![\p{L}\p{N}_]))/u, "<!here>") : text
-      const formatted = formatSlackReply(body)
-      const safeText = access.wake
-        ? formatted.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
-        : formatted
-      const sent = await bot.chat.postMessage({
+      const safe = (value: string) => access.wake
+        ? value.replace(/<(!(?:here|channel|everyone|subteam\^[^<>|\s]+)(?:\|[^<>]*)?)>/g, "&lt;$1&gt;")
+        : value
+      const sent = await withTableBlocks(slackTableBlocks(body, undefined, safe), blocks => bot.chat.postMessage({
         ...dmSessionTag(channel, threadTs, access.sessionId),
-        channel, ...(threadTs && { thread_ts: threadTs }), text: safeText, unfurl_links: false, unfurl_media: false,
-      })
+        channel, ...(threadTs && { thread_ts: threadTs }), text: safe(formatSlackReply(body)),
+        ...(blocks && { blocks }), unfurl_links: false, unfurl_media: false,
+      }), recheck)
       if (!sent.ok || !sent.ts) throw new WorkspaceError("Slack did not confirm delivery.")
       return { channel, ts: sent.ts }
     }, () => access.checkPost(bot, channel, requestTs))
@@ -135,7 +135,7 @@ function slackServer(access: SlackToolAccess, connectors?: ConnectorOAuth) {
         requestTs,
       }).strict(),
     }, ({ channel, text, requestTs }, extra) => result(async () => {
-      const receipt = await access.startThread(extra.requestId, channel, formatSlackReply(text), requestTs)
+      const receipt = await access.startThread(extra.requestId, channel, formatSlackReply(text), requestTs, slackTableBlocks(text))
       return { ...receipt, note: "Thread posted and a session is starting there for the requester. Do not start it again." }
     }))
   }

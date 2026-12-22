@@ -73,6 +73,7 @@ async function fixture(
     teammate: false, lookup: async () => {}, missingMembershipScope: false,
     profile: undefined as Record<string, unknown> | undefined,
     beforeMembers: async (_channel: string) => {},
+    refuseBlocks: undefined as (() => void) | undefined,
   }
   const notices: string[] = []
   const turns: RunnerTurnRequest[] = []
@@ -246,6 +247,10 @@ async function fixture(
         if (controls.missingScope) throw new WebAPIPlatformError({ ok: false, error: "missing_scope" })
         if (controls.reject) throw new WebAPIRateLimitedError(15)
         if (controls.tooLong) throw new WebAPIPlatformError({ ok: false, error: "msg_too_long" })
+        if (args.blocks && controls.refuseBlocks) {
+          controls.refuseBlocks()
+          throw new WebAPIPlatformError({ ok: false, error: "invalid_blocks" })
+        }
         sends.push(args)
         if (controls.timeout) throw new Error("network failure")
         return { ok: true, ts: `1800.${sends.length}` }
@@ -2010,6 +2015,39 @@ test("a leading here alert accepts sentence punctuation without rewriting longer
     assert.equal((await call(i + 1, "send_message", { channel: "C1", text })).isError, undefined)
     assert.equal(sends[i].text, expected)
   }
+})
+
+test("Slack tools post tables as tables", async t => {
+  const { start, call, sends, controls } = await fixture(t)
+  controls.question = "Post the results here and start a thread in <#C5>"
+  await start()
+  const table = "| Suite | Result |\n| --- | --- |\n| Unit | OK |"
+  const blocks = [
+    { type: "section", text: { type: "mrkdwn", text: "Results" }, expand: true },
+    { type: "markdown", text: table },
+  ]
+  const text = `Results\n\n${table}`
+  assert.equal((await call(1, "send_message", { channel: "C1", text })).isError, undefined)
+  assert.equal((await call(2, "start_thread", { channel: "C5", text })).isError, undefined)
+  assert.deepEqual(sends.map(sent => sent.blocks), [blocks, blocks])
+})
+
+test("Slack tools recheck the destination before resending a refused table as text", async t => {
+  t.mock.method(console, "warn", () => {})
+  const { start, call, sends, controls } = await fixture(t)
+  controls.question = "Post the results here and start a thread in <#C5>"
+  await start()
+  const text = "| Suite | Result |\n| --- | --- |\n| Unit | OK |"
+  controls.refuseBlocks = () => { controls.member = false }
+  assert.ok((await call(1, "send_message", { channel: "C1", text })).isError)
+  controls.member = true
+  assert.ok((await call(2, "start_thread", { channel: "C5", text })).isError)
+  assert.equal(sends.length, 0)
+  // Nothing was posted, so the same request can go again once access is back.
+  controls.member = true
+  controls.refuseBlocks = () => {}
+  assert.equal((await call(1, "send_message", { channel: "C1", text })).isError, undefined)
+  assert.deepEqual(sends.map(sent => [sent.channel, sent.blocks]), [["C1", undefined]])
 })
 
 test("shared turns can post locally but cannot redirect to another channel or DM", async t => {
