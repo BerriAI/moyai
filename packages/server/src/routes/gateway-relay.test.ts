@@ -229,19 +229,29 @@ it("relays every inference route to scripts and leaves management routes unreach
   const { app, store } = server
   const login = new GatewayLogin(config, store)
   const gateway = new LiteLLMGateway(config, delegated(login, store))
-  const calls: Array<{ method?: string; url: string; body: unknown }> = []
+  const calls: Array<{ method?: string; url: string; body: unknown; auth: string | null }> = []
+  let grant: { allowed_routes: string[] }
+  let keyDeleted = false
   const video = Buffer.from([0, 1, 0xff])
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     if (url === `${issuer}/token`) return Response.json(token)
     if (url === `${issuer}/v1/models`) return Response.json({ data: [{ id: "seedance" }] })
     if (url === `${issuer}/model/info` || url === `${issuer}/v1/model/info`) return Response.json({ data: [] })
-    calls.push({ method: init.method, url: url.slice(issuer.length), body: init.body })
+    const auth = new Headers(init.headers).get("authorization")
+    calls.push({ method: init.method, url: url.slice(issuer.length), body: init.body, auth })
+    if (url.startsWith(`${issuer}/user/info`)) return Response.json({ user_info: { user_id: "gateway-user" } })
+    if (auth === "Bearer sk-inference" && keyDeleted) return Response.json({ error: "Invalid key" }, { status: 401 })
+    if (url === `${issuer}/key/generate`) {
+      if (auth === "Bearer sk-inference") return Response.json({ error: "Route not allowed" }, { status: 403 })
+      return Response.json({ key: "sk-inference", ...JSON.parse(String(init.body)), ...grant })
+    }
     if (url.includes("/content")) return new Response(video, { headers: { "content-type": "video/mp4" } })
     if (init.method === "DELETE") return new Response(null, { status: 204 })
     return Response.json({ id: "video_1" }, { status: url.includes("/fal_ai/") ? 202 : 200 })
   })
   const { url, flow } = await login.begin()
-  const user = await login.identify(await login.finish(flow, new URL(url).searchParams.get("state"), "code"))
+  const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
+  const user = await login.identify(cookie)
   await new Accounts(config, store).recordSignIn(user)
   const session = await server.orchestrator.createSession({ userId: user.id, teamId: user.teamId })
   await store.updateSession(session.id, { sandboxId: "video-sandbox" })
@@ -285,15 +295,47 @@ it("relays every inference route to scripts and leaves management routes unreach
     assert.equal((await send("POST", "/v1/videos", form, "application/x-www-form-urlencoded")).statusCode, 400, form)
   }
   assert.equal((await send("GET", "/v1/videos/video_1?api_base=x")).statusCode, 400)
-  assert.deepEqual(calls, [])
+  assert.equal(calls.length, 0)
 
-  // Other logins carry the user's full role, so only standard inference routes pass.
+  // Other logins carry the user's full role, so LiteLLM limits a separate key to inference.
   t.mock.method(GatewayLogin.prototype, "routeLimited", async () => false)
-  for (const path of ["/key/generate", "/user/new", "/v1/key/generate", "/fal_ai/fal-ai/seedance", "/v1/videosx"]) {
-    assert.equal((await send("POST", path, {})).statusCode, 403, path)
+  grant = { allowed_routes: [] }
+  const refused = await send("GET", "/v1/decisions")
+  assert.equal(refused.statusCode, 403)
+  assert.match(refused.body, /inference-only key/)
+  assert.deepEqual(calls.splice(0).map(({ url }) => url), ["/user/info?admin_mcp=true", "/key/generate", "/key/delete"])
+
+  grant = { allowed_routes: ["llm_api_routes"] }
+  assert.deepEqual((await Promise.all([send("POST", "/v1/decisions", {}), send("POST", "/fal_ai/fal-ai/seedance", {})]))
+    .map(res => res.statusCode), [200, 202])
+  assert.equal((await send("POST", "/key/generate", {})).statusCode, 403, "LiteLLM refuses management routes")
+  assert.deepEqual(calls.map(({ url }) => url).sort(), ["/fal_ai/fal-ai/seedance", "/key/generate", "/key/generate",
+    "/user/info?admin_mcp=true", "/v1/decisions"])
+  const issue = calls.find(call => call.url === "/key/generate" && !call.auth?.includes("sk-inference"))!
+  const { key_alias, ...requested } = JSON.parse(String(issue.body))
+  assert.match(key_alias, /^moyai-scripts-/)
+  assert.deepEqual(requested, { key_type: "llm_api", duration: "60m", user_id: "gateway-user", ...(user.teamId && { team_id: user.teamId }) })
+  for (const { url, auth } of calls.filter(call => call !== issue && !call.url.startsWith("/user/info"))) {
+    assert.equal(auth, "Bearer sk-inference", url)
   }
-  assert.deepEqual(calls, [])
+  calls.length = 0
+
+  // The original routes keep using the login itself, with no key to create.
+  assert.equal((await send("POST", "/v1/embeddings", { model: "seedance" })).statusCode, 200)
+  assert.notEqual(calls[0].auth, "Bearer sk-inference")
+  assert.equal(calls.length, 1)
+  // A key deleted in LiteLLM is replaced on the next request.
+  keyDeleted = true
+  assert.equal((await send("GET", "/v1/videos/video_1")).statusCode, 401)
+  keyDeleted = false
+  calls.length = 0
   assert.equal((await send("GET", "/v1/videos/video_1")).statusCode, 200)
+  assert.ok(calls.some(({ url }) => url === "/key/generate"))
+  // A cached key does not outlive the sign-in that created it.
+  await login.revokeGrant(cookie)
+  calls.length = 0
+  assert.notEqual((await send("GET", "/v1/videos/video_1")).statusCode, 200)
+  assert.equal(calls.length, 0)
 })
 
 it("streams artifact uploads through the loopback and direct gateways without forwarding credentials", async t => {

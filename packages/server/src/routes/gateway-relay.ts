@@ -277,7 +277,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const taskGrant = !!mcp && !!access.task && session.taskKey === run.operationKey
         if (usesMcp && session.botId && !policy?.canUseMcp(principal, taskGrant)) return refuseInactive("bot_access")
         if (script && !catalog) {
-          const target = scriptTarget(request.url, await login.routeLimited(access.userId, access.revision))
+          const target = scriptTarget(request.url)
           if (!target) return reply.code(403).send({ error: "Moyai scripts can only call inference routes on the gateway." })
           path = target.path
           search = target.search
@@ -535,7 +535,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
               const binary = Buffer.isBuffer(input)
               const type = binary ? request.headers["content-type"] : input && !(input instanceof FormData) ? "application/json" : undefined
               if (type) headers.set("content-type", type)
-              return login.exchange(access.userId, path + search, {
+              return login.scriptRequest(access.userId, path + search, {
                 method: request.method, headers, signal: abort.signal,
                 body: binary ? new Uint8Array(input) : input instanceof FormData ? input : input && JSON.stringify(input),
               }, revision)
@@ -595,7 +595,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             abort.signal.addEventListener("abort", abortFirstToken, { once: true })
             try {
               const result = await (access.service ? gateway.serviceModelRequest(upstream, init)
-                : script ? login.exchange(access.userId, path + search, init, revision) : login.request(access.userId, upstream, init, revision))
+                : script ? login.scriptRequest(access.userId, path + search, init, revision) : login.request(access.userId, upstream, init, revision))
               if (!result.ok) endFirstToken(SpanStatusCode.ERROR)
               return result
             } catch (error) {
