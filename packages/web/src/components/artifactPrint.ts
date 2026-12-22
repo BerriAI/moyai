@@ -2,14 +2,26 @@
 // The policy restricts resource loads. Embedded images arrive as data URLs.
 export const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'">`
 
-// print() inside a sandboxed frame needs allow-modals. The frame keeps an opaque origin.
-export const printSandbox = "allow-scripts allow-modals"
+// print() inside a sandboxed frame needs allow-modals. Frames never get allow-same-origin.
+export const frameSandbox = "allow-scripts allow-modals"
+export const printRequest = "moyai:print-artifact"
 export const printedMessage = "moyai:artifact-printed"
 
 const printStyles = `<style>
 @page { margin: 16mm; }
 @media print { html, body { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
 </style>`
+
+// Runs before artifact scripts, so the artifact cannot replace print or the parent it reports to.
+// Reports after the dialog closes; some browsers return from print() while it is still open.
+const printSupport = (auto: boolean) => `<script>
+{
+  const print = window.print.bind(window), parent = window.parent, post = parent.postMessage.bind(parent)
+  addEventListener("message", event => { if (event.source === parent && event.data === ${JSON.stringify(printRequest)}) print() })
+  addEventListener("afterprint", () => post(${JSON.stringify(printedMessage)}, "*"))
+  ${auto ? "addEventListener(\"load\", () => print())" : ""}
+}
+</script>`
 
 const markdownStyles = `<style>
 body { margin: 0; color: #111; font: 15px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; overflow-wrap: anywhere; }
@@ -27,24 +39,21 @@ blockquote { margin-inline: 0; padding-left: 12px; border-left: 3px solid #ccc; 
 a { color: inherit; }
 </style>`
 
-// Wait for images and a beat for scripted charts, then open the browser's print dialog.
-const printScript = `<script>
-addEventListener("load", () => setTimeout(() => {
-  print()
-  parent.postMessage(${JSON.stringify(printedMessage)}, "*")
-}, 400))
-</script>`
-
 function escapeHtml(text: string) {
   return text.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`)
 }
 
-/** The srcdoc of a hidden frame that prints one artifact. The title becomes the suggested PDF file name. */
-export function printDocument(title: string, format: "html" | "markdown", content: string) {
-  const head = policy + `<title>${escapeHtml(title || "Artifact")}</title>` + printStyles
-  return format === "html"
-    ? head + printScript + content
-    : `<!doctype html><html><head><meta charset="utf-8">${head}${markdownStyles}${printScript}</head><body><article>${content}</article></body></html>`
+// The first <title> wins, so the PDF is named after the artifact even if its HTML has its own title.
+const titleTag = (title: string) => `<title>${escapeHtml(title || "Artifact")}</title>`
+
+/** The head of the visible HTML viewer frame. Printing it keeps what the user already sees, finished charts included. */
+export function viewerHead(title: string) {
+  return policy + titleTag(title) + printStyles + printSupport(false)
+}
+
+/** A standalone page for rendered Markdown that opens the print dialog once loaded. */
+export function markdownPrintDocument(title: string, markup: string) {
+  return `<!doctype html><html><head><meta charset="utf-8">${policy}${titleTag(title)}${printStyles}${markdownStyles}${printSupport(true)}</head><body><article>${markup}</article></body></html>`
 }
 
 /** Rendered Markdown without interactive chrome such as copy buttons. */
@@ -54,24 +63,32 @@ export function printableMarkup(article: Element) {
   return copy.innerHTML
 }
 
-/** Prints through a sandboxed frame so artifact scripts never run with Moyai's origin. */
-export function printArtifact(title: string, format: "html" | "markdown", content: string) {
+/** Calls back once the given frame reports its print dialog closed. Returns a function that stops listening. */
+export function onPrinted(frame: () => Window | null | undefined, done: () => void) {
+  const listener = (event: MessageEvent) => {
+    if (event.data === printedMessage && event.source && event.source === frame()) done()
+  }
+  addEventListener("message", listener)
+  return () => removeEventListener("message", listener)
+}
+
+/** Asks the visible HTML viewer frame to print itself. */
+export function printViewer(frame: HTMLIFrameElement) {
+  frame.contentWindow?.postMessage(printRequest, "*")
+}
+
+/** Prints rendered Markdown through an offscreen sandboxed frame, removed once its dialog closes. */
+export function printMarkdown(title: string, markup: string) {
   const frame = document.createElement("iframe")
   frame.title = "Artifact print preview"
-  frame.setAttribute("sandbox", printSandbox)
+  frame.setAttribute("sandbox", frameSandbox)
   frame.setAttribute("referrerpolicy", "no-referrer")
   frame.setAttribute("aria-hidden", "true")
   frame.tabIndex = -1
-  frame.style.cssText = "position:fixed;left:-10000px;top:0;width:800px;height:600px;border:0;visibility:hidden"
-  const done = () => {
-    removeEventListener("message", printed)
-    frame.remove()
-  }
-  const printed = (event: MessageEvent) => {
-    if (event.source === frame.contentWindow && event.data === printedMessage) done()
-  }
-  addEventListener("message", printed)
-  frame.srcdoc = printDocument(title, format, content)
+  frame.style.cssText = "position:fixed;left:-10000px;top:0;width:800px;height:600px;border:0"
+  const stop = onPrinted(() => frame.contentWindow, () => remove())
+  const remove = () => { stop(); frame.remove() }
+  frame.srcdoc = markdownPrintDocument(title, markup)
   document.body.append(frame)
-  return done
+  return remove
 }

@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { Markdown } from "./Markdown"
 import { hasStaticMarkup } from "./artifactPreview"
-import { policy, printArtifact, printableMarkup } from "./artifactPrint"
+import { frameSandbox, policy, printMarkdown, printViewer, printableMarkup, viewerHead } from "./artifactPrint"
 import "./artifacts.css"
 
 type Item = { artifact_id: string; title: string; updated_at: string | null; visibility: string; can_edit: boolean }
@@ -200,6 +200,7 @@ export function ArtifactViewer({ id, close, items, select }: {
   const [sharing, setSharing] = React.useState(false)
   const [copied, setCopied] = React.useState(false)
   const article = React.useRef<HTMLElement>(null)
+  const frame = React.useRef<HTMLIFrameElement>(null)
   const printing = React.useRef<() => void>(undefined)
   const path = "/artifacts/" + encodeURIComponent(id)
   const index = items?.indexOf(id) ?? -1
@@ -214,11 +215,10 @@ export function ArtifactViewer({ id, close, items, select }: {
   }, [id, attempt])
   React.useEffect(() => () => printing.current?.(), [])
   function downloadPdf() {
-    if (!page) return
-    const content = page.source.format === "html" ? page.source.content : article.current && printableMarkup(article.current)
-    if (content == null) return
+    if (page?.source.format === "html" && frame.current) return printViewer(frame.current)
+    if (page?.source.format !== "markdown" || !article.current) return
     printing.current?.()
-    printing.current = printArtifact(page.title, page.source.format, content)
+    printing.current = printMarkdown(page.title, printableMarkup(article.current))
   }
   React.useEffect(() => {
     if (!copied) return
@@ -247,7 +247,7 @@ export function ArtifactViewer({ id, close, items, select }: {
     {error && <ErrorNotice>{error} <Button variant="ghost" onClick={reload}><RefreshCw />Retry</Button></ErrorNotice>}
     {!page && !error && <p role="status">Loading artifact…</p>}
     {page && (page.source.format === "html"
-      ? <iframe title={page.title} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={policy + sectionLinks + page.source.content} />
+      ? <iframe ref={frame} title={page.title} sandbox={frameSandbox} referrerPolicy="no-referrer" srcDoc={viewerHead(page.title) + sectionLinks + page.source.content} />
       : <article ref={article} onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
     {page && sharing && <Sharing page={page} close={() => setSharing(false)} saved={() => { setSharing(false); reload() }} />}
   </aside>
