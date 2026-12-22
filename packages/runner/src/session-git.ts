@@ -426,18 +426,57 @@ export async function pushWorkspaceBranch(root: string, input: z.infer<typeof Ru
   if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", "path")
 }
 
+function gitRelayEnv(isolatedEnv: NodeJS.ProcessEnv, url: URL, capability: string) {
+  const headers = injectRunnerTraceHeaders()
+  const env = { ...isolatedEnv, GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
+    GIT_CONFIG_COUNT: String(1 + Object.keys(headers).length), GIT_CONFIG_KEY_0: "http.extraHeader",
+    GIT_CONFIG_VALUE_0: `Authorization: Bearer ${capability}` }
+  Object.entries(headers).forEach(([name, value], index) => {
+    Object.assign(env, { [`GIT_CONFIG_KEY_${index + 1}`]: "http.extraHeader", [`GIT_CONFIG_VALUE_${index + 1}`]: `${name}: ${value}` })
+  })
+  return env
+}
+
+async function prefetchPushTips(bare: string, isolatedEnv: NodeJS.ProcessEnv, url: URL, input: z.infer<typeof RunnerGitPush>) {
+  if (!input.readCapability) return
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.pushPrefetchMs)
+  try {
+    const env = gitRelayEnv(isolatedEnv, url, input.readCapability)
+    const target = `refs/heads/${input.branch}`
+    const remoteGit = (args: string[]) => git(bare, [
+      "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", ...args,
+    ], env, SESSION_GIT_TIMEOUTS.pushPrefetchMs, signal, true)
+    const localGit = (args: string[]) => git(bare, args, isolatedEnv, undefined, signal, true)
+    const advertised = await remoteGit(["ls-remote", "--", url.href, "HEAD", target])
+    const tips = new Map(advertised.trim().split("\n").flatMap(line => {
+      const [oid, ref] = line.split("\t")
+      return /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(oid) && (ref === "HEAD" || ref === target) ? [[ref, oid] as const] : []
+    }))
+    const missing = (await Promise.all([...tips].map(async ([ref, oid]) => {
+      const type = await localGit(["cat-file", "-t", oid]).catch(() => "")
+      return type.trim() === "commit" ? undefined : ref
+    }))).filter(ref => ref !== undefined)
+    if (!missing.length) return
+    const shallow = (await localGit(["rev-parse", "--is-shallow-repository"])).trim() === "true"
+    await localGit(["update-ref", "refs/moyai/local", input.commit])
+    await remoteGit(["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+      ...(shallow ? ["--depth=1"] : []), "--", url.href,
+      ...missing.map(ref => `${ref}:refs/moyai/${ref === "HEAD" ? "default" : "destination"}`),
+    ])
+  } catch {
+    const errorClass = signal.aborted ? "timeout" : "git_failed"
+    trace.getActiveSpan()?.setAttribute("moyai.git.push.prefetch_error_class", errorClass)
+    console.warn(JSON.stringify({ level: "warn", msg: "Git push prefetch failed", errorClass }))
+  }
+}
+
 async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
   await verifyCheckoutHead(cwd, input, signal)
   const url = validateRelayUrl(input.relay.url, input.repository)
   await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
-    const headers = injectRunnerTraceHeaders()
-    const env = { ...isolatedEnv, GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
-      GIT_CONFIG_COUNT: String(1 + Object.keys(headers).length), GIT_CONFIG_KEY_0: "http.extraHeader",
-      GIT_CONFIG_VALUE_0: `Authorization: Bearer ${input.relay.capability}` }
-    Object.entries(headers).forEach(([name, value], index) => {
-      Object.assign(env, { [`GIT_CONFIG_KEY_${index + 1}`]: "http.extraHeader", [`GIT_CONFIG_VALUE_${index + 1}`]: `${name}: ${value}` })
-    })
+    await prefetchPushTips(bare, isolatedEnv, url, input)
+    const env = gitRelayEnv(isolatedEnv, url, input.relay.capability)
     await git(bare, [
       "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "push", "--porcelain", "--",
       url.href, `${input.commit}:refs/heads/${input.branch}`,
