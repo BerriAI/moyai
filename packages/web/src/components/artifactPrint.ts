@@ -17,9 +17,16 @@ const printStyles = `<style>
 const printSupport = (auto: boolean) => `<script>
 {
   const print = window.print.bind(window), parent = window.parent, post = parent.postMessage.bind(parent)
-  addEventListener("message", event => { if (event.source === parent && event.data === ${JSON.stringify(printRequest)}) print() })
+  // Lazy images below the fold may not have loaded yet. Load them before the dialog opens.
+  const ready = () => {
+    const lazy = Array.from(document.images).filter(image => image.loading === "lazy")
+    lazy.forEach(image => { image.loading = "eager" })
+    return Promise.all(lazy.map(image => image.decode().catch(() => {})))
+  }
+  const start = () => ready().then(print)
+  addEventListener("message", event => { if (event.source === parent && event.data === ${JSON.stringify(printRequest)}) start() })
   addEventListener("afterprint", () => post(${JSON.stringify(printedMessage)}, "*"))
-  ${auto ? "addEventListener(\"load\", () => print())" : ""}
+  ${auto ? "addEventListener(\"load\", start)" : ""}
 }
 </script>`
 

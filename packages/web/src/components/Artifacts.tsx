@@ -201,6 +201,8 @@ export function ArtifactViewer({ id, close, items, select }: {
   const [copied, setCopied] = React.useState(false)
   const article = React.useRef<HTMLElement>(null)
   const frame = React.useRef<HTMLIFrameElement>(null)
+  // The viewer frame hears print requests only once its document has loaded.
+  const [frameReady, setFrameReady] = React.useState(false)
   const printing = React.useRef<() => void>(undefined)
   const path = "/artifacts/" + encodeURIComponent(id)
   const index = items?.indexOf(id) ?? -1
@@ -208,6 +210,7 @@ export function ArtifactViewer({ id, close, items, select }: {
     const ctl = new AbortController()
     setError("")
     setPage(undefined)
+    setFrameReady(false)
     void api.artifact<Page>("/" + encodeURIComponent(id), { signal: ctl.signal })
       .then(result => { if (!ctl.signal.aborted) setPage(result) })
       .catch(e => { if (!ctl.signal.aborted) setError(errorMessage(e)) })
@@ -238,7 +241,8 @@ export function ArtifactViewer({ id, close, items, select }: {
         <Button variant="ghost" size="icon" title={copied ? "Copied" : "Copy link"} aria-label="Copy artifact link"
           onClick={() => void navigator.clipboard.writeText(location.origin + path).then(() => setCopied(true), () => setError("Couldn’t copy link."))}>
           {copied ? <Check /> : <Link />}</Button>
-        <Button variant="ghost" size="icon" title="Download PDF" aria-label="Download PDF" onClick={downloadPdf}><FileDown /></Button>
+        <Button variant="ghost" size="icon" title="Download PDF" aria-label="Download PDF"
+          disabled={page.source.format === "html" && !frameReady} onClick={downloadPdf}><FileDown /></Button>
         {page.can_edit && page.updated_at && <Button variant="outline" size="sm" onClick={() => setSharing(true)}>Share</Button>}
         {items && <Button asChild variant="ghost" size="icon"><a href={path} target="_blank" rel="noreferrer" aria-label="Open artifact in new tab"><ArrowUpRight /></a></Button>}
       </>}
@@ -247,7 +251,7 @@ export function ArtifactViewer({ id, close, items, select }: {
     {error && <ErrorNotice>{error} <Button variant="ghost" onClick={reload}><RefreshCw />Retry</Button></ErrorNotice>}
     {!page && !error && <p role="status">Loading artifact…</p>}
     {page && (page.source.format === "html"
-      ? <iframe ref={frame} title={page.title} sandbox={frameSandbox} referrerPolicy="no-referrer" srcDoc={viewerHead(page.title) + sectionLinks + page.source.content} />
+      ? <iframe ref={frame} onLoad={() => setFrameReady(true)} title={page.title} sandbox={frameSandbox} referrerPolicy="no-referrer" srcDoc={viewerHead(page.title) + sectionLinks + page.source.content} />
       : <article ref={article} onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
     {page && sharing && <Sharing page={page} close={() => setSharing(false)} saved={() => { setSharing(false); reload() }} />}
   </aside>

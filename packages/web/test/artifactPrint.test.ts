@@ -31,6 +31,7 @@ test("the HTML viewer head sets the policy, the artifact title and print support
   assert.match(head, /const print = window\.print\.bind\(window\), parent = window\.parent/)
   assert.match(head, /addEventListener\("afterprint"/)
   assert.doesNotMatch(head, /addEventListener\("load"/, "the viewer prints only when asked")
+  assert.match(head, /image\.loading = "eager"/, "lazy images load before the dialog opens")
 })
 
 test("Markdown prints as a styled standalone page that opens the dialog once loaded", () => {
@@ -38,7 +39,7 @@ test("Markdown prints as a styled standalone page that opens the dialog once loa
   assert.match(html, /^<!doctype html>/)
   assert.ok(html.indexOf(policy) < html.indexOf("<article>"))
   assert.match(html, /<body><article><h1>Notes<\/h1><img src="data:image\/png;base64,AA=="><\/article><\/body>/)
-  assert.match(html, /addEventListener\("load", \(\) => print\(\)\)/)
+  assert.match(html, /addEventListener\("load", start\)/)
 })
 
 test("titles cannot break out of the document head", () => {
