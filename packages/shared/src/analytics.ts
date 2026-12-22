@@ -29,6 +29,8 @@ export const UsageAnalyticsQuerySchema = z.object({
   feature: UsageAnalyticsFeatureSchema.optional(),
   teamId: z.string().trim().min(1).max(255).optional(),
   harnessId: z.string().trim().min(1).max(128).optional(),
+  /** Viewer's IANA time zone; days are bucketed in this zone. Invalid zones fall back to UTC. */
+  timeZone: z.string().trim().min(1).max(64).optional(),
   refresh: z.union([z.literal("1"), z.literal("true"), z.boolean()]).optional()
     .transform(value => value === true || value === "1" || value === "true"),
 })
@@ -172,6 +174,8 @@ export interface UsageAnalyticsResponse {
     endDate: string
     previousStartDate: string
     previousEndDate: string
+    /** IANA time zone the date keys are expressed in. */
+    timeZone: string
   }
   scope: {
     effective: UsageAnalyticsScope
