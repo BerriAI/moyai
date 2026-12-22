@@ -453,7 +453,9 @@ async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
 export function pushDeniedMessage(output: string) {
   const cause = /repository rule|GH013/i.test(output) ? "a repository rule blocked the push"
     : /protected branch|GH006/i.test(output) ? "the branch is protected"
-    : "the credential lacks Contents write (push) access to this repository"
+    : /permission to \S+ denied|write access to repository not granted|resource not accessible/i.test(output)
+      ? "the credential lacks Contents write (push) access to this repository"
+      : "the push credential was refused (it may lack Contents write access, or this turn's GitHub grant expired)"
   const remote = output.split("\n").filter(line => /^remote:/.test(line.trim()))
     .map(line => line.trim().replace(/^remote:\s*/, "")
       .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")

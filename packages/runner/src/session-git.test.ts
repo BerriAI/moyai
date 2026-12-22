@@ -25,7 +25,7 @@ it("explains push denials with the cause and sanitized GitHub remote lines", () 
   assert.equal(pushDeniedMessage("remote: Permission to BerriAI/litellm.git denied to octo.\nfatal: unable to access 'https://x-access-token:ghs_secret@relay/api/internal/git/BerriAI/litellm.git/': The requested URL returned error: 403"),
     "GitHub denied the push: the credential lacks Contents write (push) access to this repository. GitHub said: Permission to BerriAI/litellm.git denied to octo.")
   assert.equal(pushDeniedMessage("fatal: unable to access 'http://relay/': The requested URL returned error: 403"),
-    "GitHub denied the push: the credential lacks Contents write (push) access to this repository.")
+    "GitHub denied the push: the push credential was refused (it may lack Contents write access, or this turn's GitHub grant expired).")
   const protectedBranch = pushDeniedMessage("remote: error: GH006: Protected branch update failed for refs/heads/feature.\r\nremote: - Changes must be made through a pull request. See https://docs.github.com/x\n! refs/heads/feature [remote rejected] (protected branch hook declined)")
   assert.match(protectedBranch, /^GitHub denied the push: the branch is protected\. GitHub said: error: GH006: Protected branch update failed for refs\/heads\/feature\. - Changes must be made through a pull request\. See <url>$/)
   const rule = pushDeniedMessage(`remote: error: GH013: Repository rule violations found for refs/heads/feature.\nremote: token ghp_abcdef123 Bearer xyz x-access-token:abc\nremote: ${"a".repeat(400)}`)
