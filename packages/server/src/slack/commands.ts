@@ -2,7 +2,7 @@ import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, profileNamePattern, Reaso
 import type { HarnessEntry, ReasoningEffort, Session, SessionProfile } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { enabledHarnesses, readHarnessPolicy, type HarnessPolicyConfig, type HarnessSubject } from "../harness-policy.js"
-import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
+import type { PostHogFeedback } from "../posthog-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { ProfileStore } from "../profiles.js"
 import { SessionBusy, type SessionOrchestrator } from "../runtime/lifecycle.js"
@@ -38,7 +38,7 @@ export const slackCommandHelp = [
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
   "• `!goal <objective>` — work an objective persistently until it is met; `!goal` or `!goal status`, `!goal pause`, `!goal resume`, `!goal cancel` to inspect or control it",
   "• `!pin` and `!unpin` — pin this session in your own Moyai sidebar, or remove the pin",
-  "• `!flag <what you expected>` — flag this session for admin review",
+  "• `!flag <what you expected>` — send feedback to PostHog",
   "• `!help` — show this list",
   "Send `@Moyai sleep` to pause replies in this thread. I confirm with a 💤 reaction. Mention me again to resume.",
   "No session yet? Mention me with `!model`, `!harness` or `!profile` to start one with that setup.",
@@ -213,6 +213,7 @@ export class SlackSessionCommands {
     private readonly threads: SlackThreadEvents,
     private readonly sessions: SlackWorkspaceSessions,
     private readonly sessionLink: (sessionId: string) => string | undefined,
+    private readonly postHog: PostHogFeedback,
     private readonly listModels?: SlackModelCatalog,
     private readonly profiles?: ProfileStore,
     private readonly config?: HarnessPolicyConfig,
@@ -444,7 +445,7 @@ export class SlackSessionCommands {
     }
     const startFirst = direct ? "Send me a task first to start a session." : "Start a session in this thread first."
     if (command?.action === "feedback") {
-      return session ? this.recordFeedback(session, command.expectations, request)
+      return session ? this.sendFeedback(session, command.expectations, sender, request)
         : startFirst
     }
     if (command?.action === "goal") {
@@ -558,20 +559,30 @@ export class SlackSessionCommands {
         : "Goal cancelled."
   }
 
-  /** Files a !flag report for this thread's session. Any linked sender in the thread may report. */
   /** A pin belongs to the person who sent the command, not to the session's owner. */
   async pin(session: Pick<Session, "id">, sender: SenderProfile, pinned: boolean) {
     if (!await this.store.pinSession(session.id, sender.account.userId, pinned)) return "This session is no longer available."
     return pinnedReply(pinned)
   }
 
-  async recordFeedback(session: Session, expectations: string, request: SlackRequest) {
+  async sendFeedback(session: Session, expectations: string, sender: SenderProfile, request: SlackRequest) {
     const trimmed = expectations.trim().slice(0, FEEDBACK_EXPECTATIONS_MAX)
-    if (!trimmed) return FEEDBACK_USAGE
-    await captureSessionFeedback(this.store, session, {
-      expectations: trimmed, reporter: request.userId, surface: "slack",
-    }, `${request.installation}:${request.message.id}`)
-    return FEEDBACK_ACK
+    if (!trimmed) return "Add what you expected: `!flag <what should have happened>`."
+    const receipt = `slack:feedback:${request.installation}:${request.message.id}`
+    try {
+      if (await this.store.hasWebhookDelivery(receipt)) return "Thanks for your feedback."
+      const outcome = await this.postHog.capture(session, {
+        expectations: trimmed, userId: sender.account.userId, surface: "slack",
+      })
+      if (outcome === "sent") {
+        await this.store.recordWebhookDelivery(receipt, "slack").catch(() => {})
+        return "Thanks for your feedback."
+      }
+      if (outcome === "disabled") return "PostHog feedback is not enabled."
+    } catch {
+      return "Couldn’t send feedback to PostHog. Try again."
+    }
+    return "Couldn’t send feedback to PostHog. Try again."
   }
 
   // Warm the menu on !model and share one lookup across keystrokes. Each
