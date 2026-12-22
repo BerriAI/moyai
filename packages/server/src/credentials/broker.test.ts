@@ -2,9 +2,11 @@ import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { request } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
@@ -248,6 +250,42 @@ test("stock Git pushes small packs from stale checkouts but rejects oversized ar
   }))
   git("-C", "artifact", "remote", "set-url", "origin", `https://${repository}.git`)
   await assert.rejects(push("artifact", repository), { statusCode: 413, reason: "request_body_limit" })
+})
+
+test("the Git push relay drains a slow oversized chunked upload before closing with 413", async t => {
+  const app = Fastify()
+  t.after(() => app.close())
+  const { broker, config } = await fixture()
+  registerCredentialRoutes(app, config, broker)
+  const address = await app.listen({ port: 0, host: "127.0.0.1" })
+  const client = request(`${address}/api/internal/git/gitlab.com/org/sub/repo.git/git-receive-pack`, {
+    method: "POST",
+    headers: { "content-type": "application/x-git-receive-pack-request", "transfer-encoding": "chunked" },
+    signal: AbortSignal.timeout(10_000),
+  })
+  let uploadEnded = false
+  const response = new Promise<{ status: number | undefined; uploadEnded: boolean }>((resolve, reject) => {
+    client.once("error", reject)
+    client.once("response", res => {
+      const result = { status: res.statusCode, uploadEnded }
+      res.once("error", reject)
+      res.once("end", () => resolve(result))
+      res.resume()
+    })
+  })
+  const upload = async () => {
+    const chunk = Buffer.alloc(1024 * 1024)
+    for (let i = 0; i < 65; i++) {
+      await new Promise<void>((resolve, reject) => {
+        client.write(chunk, error => error ? reject(error) : resolve())
+      })
+    }
+    await delay(1_250)
+    uploadEnded = true
+    client.end(chunk)
+  }
+  const [result] = await Promise.all([response, upload()])
+  assert.deepEqual(result, { status: 413, uploadEnded: true })
 })
 
 test("the Git push relay records upstream status and safe failure classes", async t => {

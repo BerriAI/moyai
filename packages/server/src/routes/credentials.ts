@@ -14,6 +14,30 @@ const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
 const GitRepository = z.string().max(520).regex(/^(?:[a-z\d-]+\/[\w.-]+|[a-z\d-]+(?:\.[a-z\d-]+)+(?::\d{1,5})?(?:\/[\w.-]+){2,21})$/i)
   .transform(path => path.replace(/\.git$/i, ""))
 
+function drainOversizedPush(request: FastifyRequest["raw"]) {
+  return new Promise<void>(resolve => {
+    const { socket } = request
+    const abort = () => socket.destroy()
+    const idle = setTimeout(abort, 3_000).unref()
+    const deadline = setTimeout(abort, 30_000).unref()
+    const discard = () => { idle.refresh() }
+    const done = () => {
+      clearTimeout(idle)
+      clearTimeout(deadline)
+      request.off("data", discard)
+      request.off("end", done)
+      request.off("close", done)
+      request.off("error", done)
+      resolve()
+    }
+    request.on("data", discard)
+    request.once("end", done)
+    request.once("close", done)
+    request.once("error", done)
+    request.resume()
+  })
+}
+
 export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig, broker: CredentialBroker) {
   if (usesDirectory(config)) {
     void app.register(async routes => {
@@ -80,13 +104,10 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     const handleOversizedPush = async (receive: boolean, request: FastifyRequest, reply: FastifyReply, error: { code?: string }) => {
       if (receive && error.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
         trace.getActiveSpan()?.setAttribute("moyai.git.relay.error_class", "request_body_limit")
-        if (!request.raw.complete && request.headers["transfer-encoding"] === "chunked") {
+        if (!request.raw.complete && !request.raw.destroyed && request.headers["transfer-encoding"] === "chunked") {
           // An immediate close can leave Git reporting a broken pipe instead of the 413.
-          const socket = request.raw.socket
-          const close = setTimeout(() => socket.destroy(), 1_000).unref()
-          socket.once("close", () => clearTimeout(close))
-          reply.removeHeader("connection")
-          request.raw.resume()
+          reply.header("connection", "close")
+          await drainOversizedPush(request.raw)
         }
       }
     }
