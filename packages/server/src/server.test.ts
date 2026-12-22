@@ -150,7 +150,11 @@ it("starts polling and serves readiness before the replacement reserve has any w
   const slots = new LocalWarmSlots()
   let finishReconciliation!: (slots: []) => void
   const reconciliation = new Promise<[]>(resolve => { finishReconciliation = resolve })
-  t.mock.method(slots, "trim", () => reconciliation)
+  let failRefill = false
+  t.mock.method(slots, "trim", async () => {
+    if (failRefill) throw new Error("slot store unavailable")
+    return reconciliation
+  })
   const reserve = t.mock.method(slots, "reserve", async (_size: number) => undefined)
   const sandboxes = new OpenSandboxProvider(config, undefined, slots)
   const server = await createServer({ config, store, sandboxes })
@@ -164,10 +168,16 @@ it("starts polling and serves readiness before the replacement reserve has any w
     assert.equal(reserve.mock.calls[0]?.arguments[0], 20)
     assert.equal((await server.app.inject("/readyz")).statusCode, 200)
     assert.equal(run.mock.callCount(), 1)
+    failRefill = true
+    const failureDeadline = Date.now() + 2000
+    while (!(await sandboxes.status()).warmRefillError && Date.now() < failureDeadline) await delay(10)
+    assert.equal((await sandboxes.status()).warmRefillError, "prepare_failed")
+    assert.equal((await server.app.inject("/readyz")).statusCode, 200)
   } finally {
     finishReconciliation([])
     await server.close()
   }
+  assert.equal(await sandboxes.controllerReady(), false)
 })
 
 for (const phase of ["reserve readiness", "Temporal connection", "Temporal worker creation", "worker readiness"] as const) {

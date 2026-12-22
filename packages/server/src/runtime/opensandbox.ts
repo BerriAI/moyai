@@ -356,7 +356,6 @@ export class OpenSandboxProvider implements SandboxProvider {
   private failures = 0
   private failureGeneration = 0
   private controllerReconciled = false
-  private reserveReady = false
   private lastRefillError?: ReturnType<typeof refillError>
   private closed = false
   private readonly shutdown = new AbortController()
@@ -455,28 +454,13 @@ export class OpenSandboxProvider implements SandboxProvider {
     return !this.config.openSandboxReadyReserve || (!this.closed && this.controllerReconciled)
   }
 
-  async ready(): Promise<boolean> {
-    const reserve = this.config.openSandboxReadyReserve
-    if (!reserve) return true
-    if (this.reserveReady) return true
-    if (!this.blueprint || this.closed) return false
-    const compatibility = warmCompatibility(await this.creationSpec(this.blueprint))
-    const generation = this.warmGeneration
-    if (generation?.compatibility === compatibility &&
-      await generation.slots.count(reserve, compatibility) >= reserve) this.reserveReady = true
-    return this.reserveReady
-  }
-
   private refill(): void {
     const blueprint = this.blueprint
     if (!blueprint || this.closed || this.refillTask || Date.now() < this.retryAt) return
     this.refillRequested = false
     this.refillTask = this.fill(blueprint).then(() => {
       this.controllerReconciled = true
-    }, error => {
-      this.controllerReconciled = false
-      this.backoffRefill(error)
-    }).finally(() => {
+    }, error => this.backoffRefill(error)).finally(() => {
       this.refillTask = undefined
       if (this.refillRequested) this.refill()
     })
@@ -803,11 +787,6 @@ export class OpenSandboxProvider implements SandboxProvider {
             if (!waitForWarm) {
               void slots.recordAllocation(max - runtime.openSandboxWarmPoolMin)
                 .catch(() => {}).finally(() => this.requestRefill())
-            }
-            if (waitForWarm && !await this.ready()) {
-              await waitForRefill()
-              spec = await this.creationSpec(blueprint)
-              continue
             }
             const deadline = AbortSignal.any([waitSignal, AbortSignal.timeout(
               Math.min(WARM_ATTACH_TIMEOUT_MS, runtime.openSandboxReadyTimeoutSeconds * 1000),
