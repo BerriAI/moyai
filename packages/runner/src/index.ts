@@ -19,6 +19,7 @@ import {
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
   RunnerTurnRequestSchema,
+  RUNNER_ADMISSION_SCOPE_MISMATCH,
   RUNNER_BOOT_ID_HEADER,
   RUNNER_BUSY_CODE,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
@@ -318,7 +319,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof StaleWriterError) {
-      return reply.status(409).send({ error: err.message, code: "STALE_WRITER" })
+      return reply.status(409).send({ error: err.message, code: "STALE_WRITER", reason: err.reason })
     }
     if ((err as { statusCode?: number }).statusCode === 409) {
       return reply.status(409).send({ error: "The desktop is in use or has changed." })
@@ -902,7 +903,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
     if ((scoped || scope !== undefined) && scope !== turnAdmissionScope) {
-      throw new StaleWriterError("Runner turn admission scope changed")
+      throw new StaleWriterError("Runner turn admission scope changed", RUNNER_ADMISSION_SCOPE_MISMATCH)
     }
     if (resetting) {
       // Rejected before any admission bookkeeping: nothing was claimed and nothing ran.
