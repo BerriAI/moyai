@@ -220,6 +220,58 @@ it("recovers an admitted turn but fences it rather than replaying it if the runn
   }
 })
 
+// Replays prod trace 288fa4f4fb677161a8b1b8f657f45c08: a checkpoint still mutating the
+// workspace overlaps a submitted turn's recovery. With a typed busy conflict the turn
+// retries with its reservation intact instead of failing "Runner result unavailable".
+it("retries a recovered turn whose runner reports a busy checkpoint and admits it afterwards", { skip: !databaseUrl }, async t => {
+  let busy = true
+  const conflict = { error: "The workspace is busy with a checkpoint or restore. Retry once it completes.", code: "RUNNER_BUSY", reason: "resetting" }
+  const { store, sessions, run, turn, requests } = await fixture(t, (req, respond) => {
+    if (busy) return respond(409, conflict)
+    if (req.method === "GET") return respond(404, {})
+    respond(200, { type: "complete", text: "Admitted after checkpoint." })
+  })
+  await store.claimTurn(run.id, randomUUID())
+  await store.markSubmitted(run.id, "scope-1", false)
+
+  await assert.rejects(sessions.recoverTurn(turn, new AbortController().signal), /busy/i)
+  const pending = await store.getRun(run.id)
+  assert.equal(pending?.status, "running")
+  assert.equal(pending?.finishedAt, null, "a busy conflict must not fail the turn")
+  assert.equal(await store.hasCommand(turn), true)
+
+  busy = false
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  const finished = await store.getRun(run.id)
+  assert.equal(finished?.status, "completed")
+  assert.equal(finished?.error, null)
+  assert.deepEqual(requests.map(request => request.split("?")[0]), [
+    `GET /turns/${run.id}/events`,
+    `GET /turns/${run.id}/events`, "POST /turns",
+  ], "exactly one resubmission, only after the runner proved nothing was admitted")
+})
+
+// The same sequence with a genuine stale-writer conflict must keep fencing: the
+// reservation is gone, so the turn fails without any replay attempt.
+it("still fences a recovered turn whose runner reservation genuinely changed", { skip: !databaseUrl }, async t => {
+  const { store, sessions, run, turn, requests } = await fixture(t, (req, respond) => {
+    if (req.method === "GET") return respond(404, {})
+    if (req.url?.endsWith("/interrupt")) return respond(200, { ok: true })
+    respond(409, { error: "Runner turn admission scope changed", code: "STALE_WRITER" })
+  })
+  await store.claimTurn(run.id, randomUUID())
+  await store.markSubmitted(run.id, "scope-1", false)
+
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  const finished = await store.getRun(run.id)
+  assert.equal(finished?.status, "failed")
+  assert.match(finished?.error ?? "", /runner result unavailable/i)
+  assert.equal(await store.hasCommand(turn), false)
+  assert.deepEqual(requests.map(request => request.split("?")[0]), [
+    `GET /turns/${run.id}/events`, "POST /turns", `POST /turns/${run.id}/interrupt`,
+  ])
+})
+
 it("persists the completed delegated result without continuing a disabled parent", { skip: !databaseUrl }, async t => {
   const { store, sessions, session, run, turn, requests } = await fixture(t, (_req, respond) =>
     respond(200, { type: "complete", text: "Found a missing assertion." }), { parentRunId: null })

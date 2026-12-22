@@ -18,6 +18,7 @@ import {
   RunnerResetSchema,
   RunnerTurnRequestSchema,
   RUNNER_BOOT_ID_HEADER,
+  RUNNER_BUSY_CODE,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_RESET_TTL_MS,
   RUNNER_SANDBOX_ID_HEADER,
@@ -346,6 +347,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
       ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
+      // A checkpoint or restore is mutating the bound workspace: report it so the
+      // server gates admission up front instead of discovering an ambiguous 409 on
+      // submit. Only while bound — the warm pool kills unbound sandboxes (e.g. mid
+      // prewarm) that report themselves not admission-ready.
+      ...(resetting && state.sessionId !== null
+        ? { resetting: true, canStartTurn: false, reason: "The workspace is busy with a checkpoint or restore" }
+        : {}),
     }
   }
 
@@ -828,6 +836,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       throw new StaleWriterError("Runner turn admission scope changed")
     }
     if (!turn || turn.runId !== runId || turn.sessionId !== sessionId || turn.epoch !== Number(epoch)) {
+      // While a checkpoint or restore holds the workspace, "no matching turn" is not
+      // authoritative evidence that the turn was never admitted elsewhere in time: a
+      // scoped caller gets a retryable busy conflict instead of an ambiguous 404 that
+      // would send its recovery into the zero-cursor resubmission path mid-mutation.
+      if (resetting && scope !== undefined) {
+        return reply.status(409).send({
+          error: "The workspace is busy with a checkpoint or restore. Retry once it completes.",
+          code: RUNNER_BUSY_CODE, reason: "resetting",
+        })
+      }
       return reply.status(404).send({ error: "Turn unavailable" })
     }
     turn.attach(reply.raw, Number(after))
@@ -838,8 +856,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const parsed = RunnerTurnRequestSchema.parse(request.body)
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
-    if (resetting || ((scoped || scope !== undefined) && scope !== turnAdmissionScope)) {
+    if ((scoped || scope !== undefined) && scope !== turnAdmissionScope) {
       throw new StaleWriterError("Runner turn admission scope changed")
+    }
+    if (resetting) {
+      // Rejected before any admission bookkeeping: nothing was claimed and nothing ran.
+      // A caller that proved the current reservation gets a typed busy conflict it may
+      // retry verbatim; an unscoped legacy caller keeps the opaque stale-writer 409.
+      if (scope === undefined) throw new StaleWriterError("Workspace busy")
+      return reply.status(409).send({
+        error: "The workspace is busy with a checkpoint or restore. Retry once it completes.",
+        code: RUNNER_BUSY_CODE, reason: "resetting",
+      })
     }
     if (scope && turn?.runId === parsed.runId && turn.sessionId === parsed.sessionId && turn.epoch === parsed.writerEpoch) {
       const state = activity.getActivity()
