@@ -84,6 +84,28 @@ export function displayStarted(previous: boolean | undefined, running: boolean, 
   return active && running && previous === false
 }
 
+/**
+ * What the view has seen of the display for the current session binding.
+ * `stale` is the previous binding's state, ignored until a fresh poll lands.
+ * `started` holds a mid-turn start seen while computer use was unsupported,
+ * so the panel still opens once the harness catalog confirms support.
+ */
+export type DisplayObservation = { running?: boolean; stale?: ComputerState; started?: boolean }
+
+/** Fold one render's display state into the observation and decide whether to auto-open. */
+export function observeDisplay(
+  observed: DisplayObservation,
+  state: ComputerState | undefined,
+  supported: boolean,
+  active: boolean,
+): { observed: DisplayObservation; open: boolean } {
+  if (state === undefined || state === observed.stale) return { observed, open: false }
+  const started = displayStarted(observed.running, state.running, active) ||
+    (!!observed.started && state.running && active)
+  if (!supported) return { observed: { running: state.running, started }, open: false }
+  return { observed: { running: state.running }, open: started }
+}
+
 // Polling is read-only. A regular coding turn must never start a display.
 // `supported` gates the interactive desktop (panel, control, auto-open); state
 // polling stays on for every session so saved captures remain reachable even
@@ -98,9 +120,10 @@ export function useComputer(session: Session | null, supported = true) {
   const [error, setError] = useState("")
   const generation = useRef(0)
   const pending = useRef(false)
-  // Last display state seen for this session binding. `stale` holds the
-  // previous binding's state until the reset below clears it from render.
-  const observed = useRef<{ running?: boolean; stale?: ComputerState }>({})
+  const observed = useRef<DisplayObservation>({})
+  // React.Activity re-runs effects when the sessions tab is shown again. Only
+  // a real binding change may reset the panel, or an open panel would close.
+  const binding = useRef<string>(undefined)
 
   const sync = useCallback(async (action?: ComputerAction) => {
     // A second click, keyboard shortcut or socket refresh can arrive before React renders.
@@ -134,10 +157,14 @@ export function useComputer(session: Session | null, supported = true) {
   }, [id])
 
   useEffect(() => {
-    setOpen(false)
-    setExpanded(false)
-    setState(undefined)
-    observed.current = { stale: state }
+    const key = `${id ?? ""}:${session?.writerEpoch ?? ""}`
+    if (binding.current !== key) {
+      binding.current = key
+      setOpen(false)
+      setExpanded(false)
+      setState(undefined)
+      observed.current = { stale: state }
+    }
     pending.current = false
     setBusy(false)
     setError("")
@@ -171,12 +198,11 @@ export function useComputer(session: Session | null, supported = true) {
       setOpen(false)
       setExpanded(false)
     }
-    // Skip until this binding's first poll lands, so a display that was
+    // The first poll of a binding only sets the baseline, so a display that was
     // already running when the session loaded is not treated as a new start.
-    if (state === undefined || state === observed.current.stale) return
-    const previous = observed.current.running
-    observed.current = { running: state.running }
-    if (supported && displayStarted(previous, state.running, active) && window.innerWidth > 1000) setOpen(true)
+    const next = observeDisplay(observed.current, state, supported, active)
+    observed.current = next.observed
+    if (next.open && window.innerWidth > 1000) setOpen(true)
   }, [supported, state, active])
 
   useEffect(() => {

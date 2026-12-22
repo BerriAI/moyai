@@ -195,3 +195,40 @@ test("Computer panel auto-opens only when the display starts during an active tu
   assert.equal(displayStarted(false, true, false), false)
   assert.equal(displayStarted(false, false, true), false)
 })
+
+test("Computer panel auto-open tracks display history across polls, turns and bindings", async () => {
+  const { observeDisplay } = await import("../src/components/useComputer")
+  const poll = (running: boolean) => ({ running }) as unknown as import("@moyai/shared").ComputerState
+  let observed = {}
+  const step = (state: ReturnType<typeof poll> | undefined, supported: boolean, active: boolean) => {
+    const next = observeDisplay(observed, state, supported, active)
+    observed = next.observed
+    return next.open
+  }
+
+  // Session loads with the display already running: baseline only.
+  const loaded = poll(true)
+  assert.equal(step(undefined, true, true), false)
+  assert.equal(step(loaded, true, true), false)
+  // Next prompt, display still running: no reopen.
+  assert.equal(step(poll(true), true, false), false)
+  assert.equal(step(poll(true), true, true), false)
+  // Display stops, then the agent starts it mid-turn: open once.
+  assert.equal(step(poll(false), true, true), false)
+  assert.equal(step(poll(true), true, true), true)
+  assert.equal(step(poll(true), true, true), false)
+
+  // Binding change (new session or writerEpoch): the old state is ignored
+  // until a fresh poll lands, and that poll is a new baseline.
+  observed = { stale: loaded }
+  assert.equal(step(loaded, true, true), false)
+  assert.equal(step(poll(true), true, true), false)
+
+  // A mid-turn start seen before the harness confirms support still opens.
+  observed = {}
+  assert.equal(step(poll(false), false, true), false)
+  const started = poll(true)
+  assert.equal(step(started, false, true), false)
+  assert.equal(step(started, true, true), true)
+  assert.equal(step(poll(true), true, true), false)
+})
