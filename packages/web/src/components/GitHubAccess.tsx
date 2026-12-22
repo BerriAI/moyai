@@ -1,5 +1,5 @@
 import React from "react"
-import { ExternalLink, FolderGit2, GitBranch, Github, LockKeyhole, RefreshCw, Webhook } from "lucide-react"
+import { ExternalLink, FolderGit2, GitBranch, Github, KeyRound, LockKeyhole, RefreshCw, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api, type GitHubRepository, type GitHubStatus } from "../v2-api"
 import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
@@ -102,7 +102,7 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
   return <section aria-label="GitHub repository access">
     <div className="management-row integration-access">
       <Github size={21} />
-      <div className="management-row-copy"><h2>Repository access</h2><p>{description}</p></div>
+      <div className="management-row-copy"><h2>GitHub</h2><p>{description}</p></div>
       <div className="management-actions">
         {error ? <Button variant="outline" disabled={loading} onClick={() => void refresh(true)}>Retry</Button>
           : available ? <Button variant="outline" onClick={() => { setOpen(true); setSearch("") }}>View repositories</Button>
@@ -118,7 +118,8 @@ export function GitHubAccess({ admin, result, returnError, onReturnHandled }: { 
       </div>
     </div>
     {admin && (status?.managedApp || (error && !status)) && <div className="management-row integration-access">
-      <div className="management-row-copy"><h2>GitHub App</h2></div>
+      <KeyRound size={21} aria-hidden />
+      <div className="management-row-copy"><h2>GitHub App</h2><p>Credentials Moyai uses to connect to GitHub.</p></div>
       <Button variant="outline" disabled={busy} onClick={() => configure(true)}>Update credentials</Button>
     </div>}
     {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -223,7 +224,7 @@ function GitHubWebhookSettings() {
     finally { setBusy(false) }
   }
 
-  return <section className="github-webhook" aria-label="GitHub webhooks">
+  return <section aria-label="GitHub webhooks">
     <div className="management-row integration-access">
       <Webhook size={21} aria-hidden />
       <div className="management-row-copy">

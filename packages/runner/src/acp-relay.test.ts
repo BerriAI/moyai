@@ -295,9 +295,11 @@ it("binds script requests to the active turn and keeps them off the harness and 
   assert.equal(await call(), 403)
   start("first")
   assert.equal(await call("models", "pinned"), 401)
-  assert.equal(await call("mcp"), 404)
-  assert.equal(await call("responses"), 404)
   assert.equal(await call(), 200)
+  assert.equal(await call("videos/video_1/content?variant=thumbnail"), 200)
+  // The script credential never leaves the script relay, even through dot segments.
+  await call("../../v1/responses")
+  await call("%2e%2e/%2e%2e/v1/responses")
   await session.end()
   assert.equal(await call(), 403)
   start()
@@ -309,6 +311,9 @@ it("binds script requests to the active turn and keeps them off the harness and 
   assert.equal(await call(), 401)
   assert.deepEqual(calls, [
     ["/api/internal/gateway/scripts/v1/models", "Bearer first"],
+    ["/api/internal/gateway/scripts/v1/videos/video_1/content?variant=thumbnail", "Bearer first"],
+    ["/api/internal/gateway/scripts/v1/responses", "Bearer first"],
+    ["/api/internal/gateway/scripts/v1/responses", "Bearer first"],
     ["/api/internal/gateway/scripts/v1/models", "Bearer second"],
   ])
 })

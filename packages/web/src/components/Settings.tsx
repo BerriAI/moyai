@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, Github, Slack, KeyRound, MessageSquareWarning, MessagesSquare, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, GitBranch, Slack, KeyRound, MessageSquareWarning, MessagesSquare, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -14,6 +14,7 @@ import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
+import { GitProviderAccess, gitProviders } from "./GitProviderAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { RuntimeSettings } from "./RuntimeSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
@@ -74,23 +75,26 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
     ["microsoft-teams", "Microsoft Teams", MessagesSquare],
-    ["github", "GitHub", Github],
+    ["git", "Git", GitBranch],
     ["cloud-access", "Cloud access", Cloud],
   ]
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: [
       ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
       ["knowledge", "Knowledge", BookOpenText],
-      ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["github", "GitHub", Github]] as Array<[SettingsSection, string, LucideIcon]> : []),
+      ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["git", "Git", GitBranch]] as Array<[SettingsSection, string, LucideIcon]> : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
     ...(admin ? [{ label: "Organization", items: organization }] : []),
   ]
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
   const active = resolveSettingsSection(section, visible)
+  // Read a provider's OAuth return once, then drop it from the URL so a reload does not show it again.
+  const [gitReturn] = React.useState(() => new URLSearchParams(window.location.search))
+  const hasGitReturn = gitProviders.some(provider => gitReturn.has(provider.id) || gitReturn.has(`${provider.id}_error`))
   React.useLayoutEffect(() => {
-    if (active !== section) onReplaceSection(active)
-  }, [active, onReplaceSection, section])
+    if (active !== section || (hasGitReturn && active === "git")) onReplaceSection(active)
+  }, [active, hasGitReturn, onReplaceSection, section])
   return <div className="settings-layout">
     <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} onCollapse={onCollapse}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
@@ -155,9 +159,13 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
           <MicrosoftTeams allowToolChoice={account?.gatewaySignIn} />
         </React.Suspense>}
         {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
-        {active === "github" && <section className="settings-section">
-          <PanelHeader title="GitHub" />
-          <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
+        {active === "git" && <section className="settings-section">
+          <PanelHeader title="Git" />
+          <div className="git-providers">
+            <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
+            {gitProviders.map(provider => <GitProviderAccess key={provider.id} provider={provider} admin={admin}
+              result={gitReturn.get(provider.id)} returnError={gitReturn.get(`${provider.id}_error`)} />)}
+          </div>
         </section>}
       </div>
     </div>
@@ -552,6 +560,7 @@ function HarnessSettings({ directory, defaults, onChanged }: { directory: boolea
       description="Choose what new sessions start with, which harnesses people can use, and how each one is configured." />
     {defaults}
     {directory && <HarnessAvailability onChanged={onChanged} />}
+    {directory && <HarnessPermissions onChanged={onChanged} />}
   </section>
 }
 
@@ -579,6 +588,33 @@ function HarnessAvailability({ onChanged }: { onChanged: () => Promise<void> }) 
       </Field>}
     </div>}
     <HarnessToggles key={JSON.stringify(scope)} scope={scope} onChanged={onChanged} />
+  </div>
+}
+
+function HarnessPermissions({ onChanged }: { onChanged: () => Promise<void> }) {
+  const { data, setData, error } = useLoad(api.harnessPermissions)
+  const [busy, setBusy] = React.useState(false)
+  const [saveError, setSaveError] = React.useState("")
+
+  async function toggle(allowYolo: boolean) {
+    setBusy(true); setSaveError("")
+    try {
+      setData(await api.saveHarnessPermissions(allowYolo))
+      await onChanged()
+    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  return <div className="settings-section-group">
+    <h3 className="settings-subheading">Governance</h3>
+    <p className="management-muted">YOLO mode auto-approves every harness's tool and command requests. Turn it off to make sessions ask before tools run, and to hide Always allow. Pi never sends permission requests, so it can't ask; disable it above if every tool must be approved.</p>
+    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
+    {data && <div className="settings-card">
+      <label className="management-check">
+        <input type="checkbox" checked={data.allowYolo} disabled={busy}
+          aria-label="Allow YOLO mode" onChange={event => void toggle(event.target.checked)} />
+        {data.allowYolo ? "YOLO mode allowed (default)" : "YOLO mode disabled: sessions ask for approval"}
+      </label>
+    </div>}
   </div>
 }
 
