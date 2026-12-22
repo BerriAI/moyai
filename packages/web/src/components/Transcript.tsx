@@ -13,6 +13,7 @@ import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { ErrorNotice } from "./ManagementUI"
 import { Button } from "@/components/ui/button"
 import { tabHref, type ArtifactTab } from "./artifactTabs"
+import { ImageStrip, ImageViewer, sessionImages } from "./SessionImages"
 import { InlineArtifact, type ArtifactCache } from "./Artifacts"
 
 function CopyResponse({ text }: { text: string }) {
@@ -57,15 +58,19 @@ function CompactionBanner({ startedAt }: { startedAt: string }) {
 }
 
 // An image or video the agent showed in chat: a relay-generated image, or a file shared with send_file.
-function SharedMedia({ url, kind, filename, text, label = filename }: {
-  url: string; kind: "image" | "video"; filename: string; text?: string; label?: string
+function SharedMedia({ url, kind, filename, text, label = filename, onView }: {
+  url: string; kind: "image" | "video"; filename: string; text?: string; label?: string; onView?: () => void
 }) {
   const [failed, setFailed] = React.useState(false)
   if (failed) return <span className="management-muted">{kind === "video" ? "Video" : "Image"} unavailable</span>
   return <figure className="generated-image">
     {kind === "video"
       ? <video src={url} controls preload="metadata" playsInline aria-label={label} onError={() => setFailed(true)} />
-      : <a href={url} target="_blank" rel="noreferrer" aria-label="Open full-size image">
+      : <a href={url} target="_blank" rel="noreferrer" aria-label="Open full-size image" onClick={event => {
+        if (!onView || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+        event.preventDefault()
+        onView()
+      }}>
         <img src={url} alt={label} loading="lazy" onError={() => setFailed(true)} />
       </a>}
     {text && <figcaption>{text}</figcaption>}
@@ -103,6 +108,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const [showJump, setShowJump] = React.useState(false)
   const pending = approvals.filter(a => a.status === "pending")
   const [artifactCache] = React.useState<ArtifactCache>(() => new Map())
+  const images = React.useMemo(() => sessionImages(session.id, items, Boolean(session.sandboxId)), [session.id, items, session.sandboxId])
+  const [viewing, setViewing] = React.useState<string>()
   // A published page can land while its tool is still running. Keep that activity live.
   const last = items.filter(item => item.kind !== "page").at(-1)
   const live = running && !pending.length
@@ -133,12 +140,14 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
         {items.map((item, index) => {
-          if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
+          if (item.kind === "activity") return <React.Fragment key={`activity-${item.id}`}><SessionActivity
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
             reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
-          if (item.kind === "image") return <SharedMedia key={item.id} kind="image" filename={item.name} label="Generated image"
+            <ImageStrip images={images.filter(image => image.itemId === item.id)} onView={setViewing} />
+          </React.Fragment>
+          if (item.kind === "image") return <SharedMedia key={item.id} kind="image" filename={item.name} label="Generated image" onView={() => setViewing(item.id)}
             url={`/api/sessions/${encodeURIComponent(item.sessionId)}/images/${item.name}`} />
-          if (item.kind === "media") return <SharedMedia key={item.id} kind={item.file.kind} filename={item.file.filename}
+          if (item.kind === "media") return <SharedMedia key={item.id} kind={item.file.kind} filename={item.file.filename} onView={() => setViewing(item.id)}
             text={item.file.text} url={`/api/sessions/${encodeURIComponent(item.sessionId)}/media/${item.file.name}`} />
           if (item.kind === "artifact") return <Button key={item.id} type="button" size="sm" variant="outline"
             className="publication-chip" title={item.artifact.name} onClick={event => onOpenTab({ kind: "artifact", ...item.artifact }, event.currentTarget)}>
@@ -219,6 +228,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
         {pending.map(a => <ApprovalRequest key={a.id} approval={a} onDecide={onDecideApproval} yoloAllowed={yoloAllowed} />)}
       </div>
     </div>
+    {viewing && <ImageViewer images={images} viewing={viewing} onView={setViewing} onClose={() => setViewing(undefined)} />}
     {showJump && <button className="jump-to-latest" onClick={jump} aria-label="Jump to latest message"><ArrowDown size={16} /></button>}
   </div>
 }

@@ -620,6 +620,7 @@ it("downloads a session file patch as an attachment for its owner and keeps the 
 
 it("proxies workspace browsing and changed files to the runner for the session owner", async t => {
   const requests: string[] = []
+  const png = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(1024 * 1024)])
   const runner = createHttpServer((req, res) => {
     requests.push(req.url ?? "")
     const url = new URL(req.url ?? "/", "http://127.0.0.1")
@@ -634,6 +635,11 @@ it("proxies workspace browsing and changed files to the runner for the session o
       if (url.searchParams.get("file") === "missing.txt") {
         res.statusCode = 404
         return void res.end(JSON.stringify({ error: "This file does not exist in the workspace." }))
+      }
+      if (url.searchParams.get("file") === "render.png") {
+        // Like the runner: only a full read returns more than the preview limit.
+        const bytes = url.searchParams.get("full") === "1" ? png : png.subarray(0, 256 * 1024)
+        return void res.end(JSON.stringify({ content: bytes.toString("base64"), size: png.length, truncated: bytes.length < png.length, binary: true }))
       }
       return void res.end(JSON.stringify({ content: Buffer.from("hello\n").toString("base64"), size: 6, truncated: false, binary: false }))
     }
@@ -671,6 +677,14 @@ it("proxies workspace browsing and changed files to the runner for the session o
   assert.equal(file.statusCode, 200, file.body)
   assert.deepEqual(file.json(), { content: Buffer.from("hello\n").toString("base64"), size: 6, truncated: false, binary: false })
 
+  const image = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/image?file=render.png` })
+  assert.equal(image.statusCode, 200, image.body)
+  assert.equal(image.headers["content-type"], "image/png")
+  assert.equal(image.headers["x-content-type-options"], "nosniff")
+  assert.deepEqual(image.rawPayload, png)
+  const notImage = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/image?file=README.md` })
+  assert.equal(notImage.statusCode, 404)
+
   const missing = await server.app.inject({ url: `/api/sessions/${session.id}/workspace/file?file=missing.txt` })
   assert.equal(missing.statusCode, 404, missing.body)
 
@@ -679,6 +693,8 @@ it("proxies workspace browsing and changed files to the runner for the session o
     `/git/changes?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", path: "." })}`,
     `/workspace/list?${new URLSearchParams({ sessionId: session.id, writerEpoch: "3", dir: "repositories" })}`,
     `/workspace/file?${binding}&file=README.md`,
+    `/workspace/file?${binding}&file=render.png&full=1`,
+    `/workspace/file?${binding}&file=README.md&full=1`,
     `/workspace/file?${binding}&file=missing.txt`,
   ])
 

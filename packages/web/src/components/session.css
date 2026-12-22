@@ -156,6 +156,19 @@
 .session-media-panel dialog img { max-height: 78dvh; max-width: 92vw; }
 .session-media-preview-bar { display: flex; align-items: center; gap: 4px; padding: 10px 12px; }
 .session-media-preview-bar > span { margin-right: auto; font-weight: 500; overflow-wrap: anywhere; }
+.image-strip { display: flex; flex-wrap: wrap; gap: 8px; }
+.image-strip button { max-width: 100%; border: 1px solid var(--ui-border); border-radius: 8px; overflow: hidden; background: var(--ui-secondary); cursor: zoom-in; }
+.image-strip button:hover { border-color: var(--ui-ring); }
+.image-strip img { display: block; height: 132px; min-width: 60px; max-width: 100%; object-fit: contain; }
+.image-viewer {
+  margin: auto; padding: 0; color: inherit; background: var(--ui-subtle);
+  border: 1px solid var(--ui-border); border-radius: 12px; width: 94vw; height: 92dvh; max-width: none; max-height: none;
+}
+.image-viewer[open] { display: flex; flex-direction: column; }
+.image-viewer::backdrop { background: rgb(0 0 0 / 55%); }
+.image-viewer > img { flex: 1; min-height: 0; width: 100%; object-fit: contain; padding: 0 12px 12px; }
+.image-viewer > p { margin: auto; color: var(--ui-muted); }
+.image-viewer [aria-disabled="true"] { opacity: .4; cursor: default; }
 .approval-request {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px 12px 10px 14px;
   border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-background); outline: 0;
