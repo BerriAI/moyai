@@ -33,7 +33,7 @@ export const slackCommandHelp = [
   "• `!harness` — pick a harness from a dropdown and tap Save to switch",
   "• `!harness <harness> [model-id]` — switch harnesses; the thread continues in a linked session",
   "• `!effort` — show this session’s reasoning effort, with a dropdown and a Save button when the model supports levels",
-  "• `!effort <level>` — set the reasoning effort from the next turn and for your new sessions on this model; `!effort default` returns to the model’s default",
+  "• `!effort <level>` — set the reasoning effort from the next turn; `!effort default` returns to the model’s default",
   "• `!profile` — your saved harness × model profiles, with a dropdown and a Save button to apply one",
   "• `!profile save <name>`, `!profile <name>`, `!profile delete <name>` — save, apply, or delete a profile",
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
@@ -697,12 +697,11 @@ export class SlackSessionCommands {
     return effortPickerReply(this.effortStatus(session, efforts), threadTs, session.reasoningEffort ?? null, efforts)
   }
 
-  /** Sets or clears this session's reasoning effort (and saves it with this model as the owner's default); `default` returns to the model's own default. */
+  /** Sets or clears this session's reasoning effort; `default` returns to the model's own default. */
   private async setEffort(session: Session, raw: string, sender: SenderProfile): Promise<string> {
-    const owner = sender.account.directoryId ?? sender.account.userId
     if (raw === effortDefault || raw === "off" || raw === "none" || raw === "reset") {
-      await rememberModel(this.store, owner, session.modelId, null)
       if (!session.reasoningEffort) return "Already using the model’s default reasoning effort."
+      await rememberModel(this.store, sender.account.directoryId ?? sender.account.userId, session.modelId)
       const updated = await this.store.updateSession(session.id, { reasoningEffort: null })
       if (!updated) return "Start a session in this thread first."
       return "Back to the model’s default reasoning effort from the next turn."
@@ -715,8 +714,9 @@ export class SlackSessionCommands {
     if (!efforts.includes(parsed.data)) {
       return `\`${session.modelId}\` takes ${offered}. Pick one of those, or \`default\`.`
     }
-    await rememberModel(this.store, owner, session.modelId, parsed.data)
     if (parsed.data === session.reasoningEffort) return `Already using *${effortLabel(parsed.data)}* reasoning effort.`
+    // Saved with its model as the sender's start for new sessions, before the thread changes, like a model pick.
+    await rememberModel(this.store, sender.account.directoryId ?? sender.account.userId, session.modelId, parsed.data)
     const updated = await this.store.updateSession(session.id, { reasoningEffort: parsed.data })
     if (!updated) return "Start a session in this thread first."
     return `Using *${effortLabel(parsed.data)}* reasoning effort from the next turn. Send \`!effort default\` to undo.`

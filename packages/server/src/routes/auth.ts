@@ -8,7 +8,7 @@ import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accoun
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
-import { ModelPreferenceInput, readModelPreference, readSessionPreference, rememberModel, writeSessionPreference } from "../session-defaults.js"
+import { ModelPreferenceInput, preferredModel, readSessionPreference, rememberModel, writeSessionPreference } from "../session-defaults.js"
 import type { ProfileStore } from "../profiles.js"
 import { teamAlias } from "../team-aliases.js"
 
@@ -51,13 +51,13 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     const gateway = await gatewaySettings?.current()
     // A password account can also sign in through SSO; capabilities follow the session, not the stored account.
     const signIn = account ? (user.subject ? "sso" as const : account.signIn) : null
-    const modelPreference = store ? await readModelPreference(store, directoryId(user)) : undefined
+    const preferred = store && await preferredModel(store, directoryId(user))
     return {
       user,
       directoryId: account?.id ?? null,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
-      preferredModelId: modelPreference?.modelId,
-      preferredReasoningEffort: modelPreference?.reasoningEffort ?? null,
+      preferredModelId: preferred?.modelId,
+      preferredReasoningEffort: preferred?.reasoningEffort,
       sessionPreference: store && await readSessionPreference(store, account?.id ?? directoryId(user)),
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.

@@ -29,10 +29,8 @@ function EffortGlyph({ selectedIndex, count }: { selectedIndex: number; count: n
 
 interface EffortSelectProps {
   modelId: string
-  revision?: string | number | null
   value: ReasoningEffort | null
   onChange: (value: ReasoningEffort | null) => void | Promise<void>
-  onEffortsChange?: (efforts: ReasoningEffort[] | undefined) => void
   disabled?: boolean
 }
 
@@ -41,7 +39,7 @@ interface EffortSelectProps {
  * and renders nothing when it takes none. The picked level rides on the session
  * (or the new-session draft); "default" hands control back to the model.
  */
-export function EffortSelect({ modelId, revision, value, onChange, onEffortsChange, disabled }: EffortSelectProps) {
+export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelectProps) {
   const [efforts, setEfforts] = React.useState<ReasoningEffort[]>()
   const [open, setOpen] = React.useState(false)
   // Shown while a change is in flight, so keyboard stepping on an active
@@ -50,31 +48,20 @@ export function EffortSelect({ modelId, revision, value, onChange, onEffortsChan
   const stops = React.useRef<Array<HTMLButtonElement | null>>([])
   const request = React.useRef(0)
   const group = React.useId()
-  const onEffortsChangeRef = React.useRef(onEffortsChange)
-  onEffortsChangeRef.current = onEffortsChange
 
   React.useEffect(() => {
     setEfforts(undefined)
     setPending(undefined)
-    onEffortsChangeRef.current?.(undefined)
     if (!modelId) return
     // The server caches metadata by gateway and account revision. Reopening the
     // composer after changing settings must consult that cache again.
     const controller = new AbortController()
     api.modelEfforts(modelId, controller.signal).then(
-      result => {
-        if (controller.signal.aborted) return
-        setEfforts(result.efforts)
-        onEffortsChangeRef.current?.(result.efforts)
-      },
-      () => {
-        if (controller.signal.aborted) return
-        setEfforts([])
-        onEffortsChangeRef.current?.([])
-      },
+      result => { if (!controller.signal.aborted) setEfforts(result.efforts) },
+      () => { if (!controller.signal.aborted) setEfforts([]) },
     )
     return () => controller.abort()
-  }, [modelId, revision])
+  }, [modelId])
 
   if (!efforts?.length) return null
   const shown = pending !== undefined ? pending : value

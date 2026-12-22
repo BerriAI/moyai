@@ -21,7 +21,7 @@ export interface GatewayAccount {
   teamAlias?: string | null
   /** The model this person last picked; it starts their new sessions. */
   preferredModelId?: string
-  /** The reasoning effort paired with `preferredModelId`; applied only when starting on that same model. */
+  /** The reasoning effort they last picked for that model; it applies only to a session on that model. */
   preferredReasoningEffort?: ReasoningEffort | null
   sessionPreference?: SessionPreference | null
   role: UserRole
@@ -102,7 +102,7 @@ export function GatewaySignIn({ children }: {
         const { user, directoryId, teamAlias, preferredModelId, preferredReasoningEffort, sessionPreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
         if (!isCurrent()) return
         setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, preferredReasoningEffort: preferredReasoningEffort ?? null, sessionPreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, preferredReasoningEffort, sessionPreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
           gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
           canSignOut: config.mode === "accounts" || config.mode === "litellm",
         })

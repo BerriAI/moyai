@@ -35,7 +35,7 @@ import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSec
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
-import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, preferredEffortForModel, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
+import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -251,29 +251,6 @@ function App({ account, onAccountChange }: {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
     else setDraftChoice(selectDraftHarness(models, harness, draft))
   }
-  const preferenceSaveSeq = React.useRef(0)
-  const preferenceSaveQueue = React.useRef(Promise.resolve())
-  const persistModelPreference = React.useCallback((
-    modelId: string,
-    reasoningEffort: ReasoningEffort | null,
-    token = ++preferenceSaveSeq.current,
-    errorLabel: "model" | "effort" = "model",
-  ) => {
-    if (!account || !modelId || preferenceSaveSeq.current !== token) return
-    const owner = account.directoryId ?? account.subject ?? account.id
-    onAccountChange({ preferredModelId: modelId, preferredReasoningEffort: reasoningEffort })
-    preferenceSaveQueue.current = preferenceSaveQueue.current.then(async () => {
-      if (preferenceSaveSeq.current !== token) return
-      try {
-        await api.saveModelPreference(owner, modelId, reasoningEffort)
-      } catch {
-        if (preferenceSaveSeq.current === token) {
-          setSessionError(`Couldn’t save your ${errorLabel} choice for future sessions.`)
-        }
-      }
-    })
-  }, [account, onAccountChange])
-
   const setSelectedModel = async (modelId: string) => {
     if (activeSession?.isBotChat) {
       await switchSessionHarness(activeSession.harnessId, modelId)
@@ -281,34 +258,33 @@ function App({ account, onAccountChange }: {
     }
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
     else setDraftChoice(current => ({ ...current, modelId }))
-    // The pick is also this person's starting model for new web and Slack sessions.
-    if (!account) return
-    const keepEffort = modelId === account.preferredModelId ? account.preferredReasoningEffort ?? null : null
-    persistModelPreference(modelId, keepEffort, ++preferenceSaveSeq.current, "model")
+    rememberModel(modelId)
   }
-  const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null | undefined>(undefined)
-  const [supportedEfforts, setSupportedEfforts] = React.useState<ReasoningEffort[] | undefined>(undefined)
+  // A model pick, or an effort pick with its model, is also this person's start for new web and Slack sessions.
+  const rememberModel = (modelId: string, reasoningEffort: ReasoningEffort | null = null) => {
+    if (!account) return
+    onAccountChange({ preferredModelId: modelId, preferredReasoningEffort: reasoningEffort })
+    api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId, reasoningEffort)
+      .catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
+  }
+  const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
   // A new model isn't persisted until send. Keep its pick off the previous model.
-  const switchingModel = Boolean(activeSessionId && activeSession?.modelId !== selectedModel)
-  const resolvedDraftEffort = activeSessionId
-    ? (draftEffort ?? null)
-    : (draftEffort !== undefined
-      ? draftEffort
-      : preferredEffortForModel(selectedModel, account?.preferredModelId, account?.preferredReasoningEffort, supportedEfforts))
-  const pendingEffort = switchingModel ? (draftEffort ?? undefined) : undefined
-  const selectedEffort = activeSessionId && !switchingModel ? activeSession?.reasoningEffort ?? null : resolvedDraftEffort
-  React.useEffect(() => setDraftEffort(undefined), [activeSessionId, selectedModel, gatewayRevision])
+  const switchingModel = activeSessionId && activeSession?.modelId !== selectedModel
+  const pendingEffort = switchingModel ? draftEffort ?? undefined : undefined
+  const selectedEffort = activeSessionId && !switchingModel ? activeSession?.reasoningEffort ?? null : draftEffort
+  // A draft on the person's saved model starts at the effort saved with it.
+  const savedEffort = selectedModel === account?.preferredModelId ? account.preferredReasoningEffort ?? null : null
+  React.useEffect(() => setDraftEffort(savedEffort), [activeSessionId, selectedModel, gatewayRevision, savedEffort])
   const setSelectedEffort = async (reasoningEffort: ReasoningEffort | null) => {
-    const saveToken = ++preferenceSaveSeq.current
+    // Saved before the session changes, like a model pick. A bot's model is not the person's pick.
+    if (!activeSession?.isBotChat) rememberModel(selectedModel, reasoningEffort)
     if (!activeSessionId || switchingModel) {
       setDraftEffort(reasoningEffort)
-    } else {
-      const { session } = await api.setSessionEffort(activeSessionId, reasoningEffort)
-      setActiveSession(current => current && current.id === session.id
-        ? { ...current, reasoningEffort: session.reasoningEffort } : current)
+      return
     }
-    if (!account || activeSession?.isBotChat || !selectedModel) return
-    persistModelPreference(selectedModel, reasoningEffort, saveToken, "effort")
+    const { session } = await api.setSessionEffort(activeSessionId, reasoningEffort)
+    setActiveSession(current => current && current.id === session.id
+      ? { ...current, reasoningEffort: session.reasoningEffort } : current)
   }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
@@ -792,7 +768,7 @@ function App({ account, onAccountChange }: {
       await openCreatedSession(() => api.createSession({
         prompt, mentions,
         ...options,
-        ...(resolvedDraftEffort ? { reasoningEffort: resolvedDraftEffort } : {}),
+        ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId: homeFolderId,
         operationKey: `op-${crypto.randomUUID()}`,
       }, uploads), () => activeSessionIdRef.current, (detail) => {
@@ -968,8 +944,6 @@ function App({ account, onAccountChange }: {
             onChangeModel={setSelectedModel}
             selectedEffort={selectedEffort}
             onChangeEffort={setSelectedEffort}
-            onEffortsChange={setSupportedEfforts}
-            effortsRevision={gatewayRevision}
             homeFolders={folders}
             homeFolderId={homeFolderId ?? null}
             onChangeHomeFolder={setHomeProject}
@@ -1030,11 +1004,6 @@ function App({ account, onAccountChange }: {
             harnesses={harnesses}
             models={models}
             defaults={composerDefaults}
-            hasPersonalDefault={Boolean(personalDefaults)}
-            preferredModelId={account?.preferredModelId}
-            preferredReasoningEffort={account?.preferredReasoningEffort}
-            effortsRevision={gatewayRevision}
-            onSaveModelPreference={(modelId, reasoningEffort) => persistModelPreference(modelId, reasoningEffort)}
             modelsLoading={modelsLoading}
             personalDefaultStatus={personalDefaultStatus}
             modelError={modelError}

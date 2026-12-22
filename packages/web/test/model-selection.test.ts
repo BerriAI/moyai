@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, preferredEffortForModel, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
 
 test("only the newest profile application stays current across async harness switches", async () => {
   const requests = new Map<string, symbol>()
@@ -263,13 +263,4 @@ test("prefers direct family models over auto routers with family tokens in their
   ])
   assert.equal(modelForHarness(models, "codex"), "openai/gpt-5.5")
   assert.equal(modelForHarness(models, "claude-code"), "anthropic/claude-sonnet")
-})
-
-test("applies saved reasoning effort only when starting on the same model and the model still offers it", () => {
-  assert.equal(preferredEffortForModel("openai/gpt-5.4", "openai/gpt-5.4", "high"), null)
-  assert.equal(preferredEffortForModel("openai/gpt-5.4", "openai/gpt-5.4", "high", ["low", "high"]), "high")
-  assert.equal(preferredEffortForModel("openai/gpt-5.4", "openai/gpt-5.4", "high", ["low"]), null)
-  assert.equal(preferredEffortForModel("anthropic/claude-fable-5", "openai/gpt-5.4", "high", ["low", "high"]), null)
-  assert.equal(preferredEffortForModel("openai/gpt-5.4", "openai/gpt-5.4", null, ["low", "high"]), null)
-  assert.equal(preferredEffortForModel("", "openai/gpt-5.4", "high", ["low", "high"]), null)
 })

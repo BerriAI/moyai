@@ -122,13 +122,9 @@ describe("accounts, roles and settings", () => {
     assert.equal(me.sessionPreference, null)
     assert.equal(me.preferredModelId, "another-model")
     assert.equal(me.preferredReasoningEffort, "high")
-    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "another-model", reasoningEffort: null })).statusCode, 200)
-    assert.equal((await call("GET", "/api/me", member)).json().preferredReasoningEffort, null)
-    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "another-model", reasoningEffort: "xhigh" })).statusCode, 200)
-    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "third-model" })).statusCode, 200)
-    const afterSwitch = (await call("GET", "/api/me", member)).json()
-    assert.equal(afterSwitch.preferredModelId, "third-model")
-    assert.equal(afterSwitch.preferredReasoningEffort, null)
+    // A model pick carries no effort: the saved one was for the previous model.
+    await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "third-model" })
+    assert.equal((await call("GET", "/api/me", member)).json().preferredReasoningEffort, undefined)
   })
 
   it("refuses to start without a database, so a restart cannot reopen first-run setup", async () => {

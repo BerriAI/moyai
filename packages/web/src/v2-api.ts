@@ -212,11 +212,7 @@ export const api = {
     }),
   team: () => req<TeamView>("/api/settings/team"),
   saveModelPreference: (accountId: string, modelId: string, reasoningEffort?: ReasoningEffort | null) =>
-    req<{ ok: true }>("/api/me/model-preference", {
-      method: "PUT",
-      body: JSON.stringify({ accountId, modelId, ...(reasoningEffort !== undefined ? { reasoningEffort } : {}) }),
-      keepalive: true,
-    }),
+    req<{ ok: true }>("/api/me/model-preference", { method: "PUT", body: JSON.stringify({ accountId, modelId, reasoningEffort }), keepalive: true }),
   saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
     req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),

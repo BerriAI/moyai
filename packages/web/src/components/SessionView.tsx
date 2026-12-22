@@ -80,8 +80,6 @@ interface SessionViewProps {
   onChangeModel: (id: string) => void | Promise<void>
   selectedEffort?: ReasoningEffort | null
   onChangeEffort?: (effort: ReasoningEffort | null) => void | Promise<void>
-  onEffortsChange?: (efforts: ReasoningEffort[] | undefined) => void
-  effortsRevision?: string | number | null
   onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
   hasRuns: boolean
   onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
@@ -130,8 +128,6 @@ export function SessionView({
   onChangeModel,
   selectedEffort = null,
   onChangeEffort,
-  onEffortsChange,
-  effortsRevision,
   onSubmitPrompt,
   hasRuns,
   onStartBacklog,
@@ -407,9 +403,8 @@ export function SessionView({
               badge: m.isAutoRouter ? { label: "Auto router", icon: <Route size={12} aria-hidden /> } : undefined,
             }))}
             onChange={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }} />
-          {onChangeEffort && <EffortSelect modelId={selectedModel} revision={effortsRevision} value={selectedEffort}
-            disabled={blocked || busy} onEffortsChange={onEffortsChange}
-            onChange={effort => perform(async () => onChangeEffort(effort))} />}
+          {onChangeEffort && <EffortSelect modelId={selectedModel} value={selectedEffort}
+            disabled={blocked || busy} onChange={effort => perform(async () => onChangeEffort(effort))} />}
         </div>
         {controls.stop.visible &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}

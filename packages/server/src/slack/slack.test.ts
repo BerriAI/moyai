@@ -15,7 +15,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSessionRoutes } from "../routes/sessions.js"
 import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
-import { preferredModel, readModelPreference, rememberModel, writeSessionPreference } from "../session-defaults.js"
+import { preferredModel, rememberModel, writeSessionPreference } from "../session-defaults.js"
 import { ProfileStore } from "../profiles.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
@@ -815,42 +815,6 @@ test("new Slack threads infer the harness from the effective model unless an adm
   }
 })
 
-test("a new Slack session starts on the model and effort its owner last picked while both are still offered", async () => {
-  let offered = ["openai/gpt-5.4", "anthropic/claude-opus-4"]
-  let efforts: Awaited<ReturnType<SlackEffortCatalog>> = ["low", "high"]
-  const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, config,
-    async (_id, _revision, options) => {
-      assert.deepEqual(options, { includeAutoRouterLabels: false })
-      return offered.map(id => ({ id, provider: "litellm" }))
-    },
-    async () => efforts)
-  await signIn("first")
-  await link((await send(slackEvent("link")))!.split("`")[1], false)
-  await rememberModel(store, user.subject, "openai/gpt-5.4", "high")
-  const opened = async (text = "start") => {
-    await send(slackEvent(text, "channel"))
-    const session = await store.getSession(starts.at(-1)!.sessionId)
-    return [session?.modelId, session?.reasoningEffort]
-  }
-  assert.deepEqual(await opened(), ["openai/gpt-5.4", "high"])
-  // Drop the saved effort when the model stops offering that level or the catalog is unavailable.
-  efforts = ["low"]
-  assert.deepEqual(await opened(), ["openai/gpt-5.4", null])
-  efforts = undefined
-  assert.deepEqual(await opened(), ["openai/gpt-5.4", null])
-  // Drop the saved effort when falling back to the default model because the saved model disappeared.
-  efforts = ["low", "high"]
-  offered = []
-  assert.deepEqual(await opened(), [config.defaultModel, null])
-  // Opening a thread with a different model does not carry over the previous model's effort.
-  offered = ["openai/gpt-5.4", "anthropic/claude-opus-4"]
-  const before = new Set((await store.listSessions(user.id)).map(session => session.id))
-  await send(slackEvent("!model anthropic/claude-opus-4", "channel"))
-  const created = (await store.listSessions(user.id)).find(session => !before.has(session.id))
-  assert.deepEqual([created?.modelId, created?.reasoningEffort], ["anthropic/claude-opus-4", null])
-  assert.deepEqual(await readModelPreference(store, user.subject), { modelId: "anthropic/claude-opus-4", reasoningEffort: null })
-})
-
 test("a new Slack session starts on the model its owner last picked while the gateway still offers it", async () => {
   let offered = ["openai/gpt-5.4"]
   const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, config,
@@ -860,14 +824,16 @@ test("a new Slack session starts on the model its owner last picked while the ga
     })
   await signIn("first")
   await link((await send(slackEvent("link")))!.split("`")[1], false)
-  await rememberModel(store, user.subject, "openai/gpt-5.4")
+  await rememberModel(store, user.subject, "openai/gpt-5.4", "high")
   const opened = async () => {
     await send(slackEvent("start", "channel"))
-    return (await store.getSession(starts.at(-1)!.sessionId))?.modelId
+    const session = await store.getSession(starts.at(-1)!.sessionId)
+    return [session?.modelId, session?.reasoningEffort]
   }
-  assert.equal(await opened(), "openai/gpt-5.4")
+  assert.deepEqual(await opened(), ["openai/gpt-5.4", "high"])
   offered = []
-  assert.equal(await opened(), config.defaultModel)
+  // The effort was picked for the saved model: a session on another model starts at that model's default.
+  assert.deepEqual(await opened(), [config.defaultModel, null])
 })
 
 test("new Slack threads use the linked person's profile unless it is unavailable or the message chooses settings", async () => {
@@ -4462,26 +4428,10 @@ test("!effort distinguishes a model without levels from an unavailable catalog",
   levels = ["low", "high"]
   assert.match((await command("1700.105", "!effort high"))!, /High.*from the next turn/)
   assert.equal((await store.getSession(starts[0].sessionId))?.reasoningEffort, "high")
-  assert.deepEqual(await readModelPreference(store, user.subject), {
-    modelId: config.defaultModel, reasoningEffort: "high",
-  })
-  // Repeating the session's current effort still updates a different saved default.
-  await rememberModel(store, user.subject, config.defaultModel, "low")
-  assert.match((await command("1700.106", "!effort high"))!, /Already using \*High\*/)
-  assert.deepEqual(await readModelPreference(store, user.subject), {
-    modelId: config.defaultModel, reasoningEffort: "high",
-  })
-  assert.match((await command("1700.107", "!effort default"))!, /model’s default/)
-  assert.equal((await store.getSession(starts[0].sessionId))?.reasoningEffort, null)
-  assert.deepEqual(await readModelPreference(store, user.subject), {
-    modelId: config.defaultModel, reasoningEffort: null,
-  })
-  // Sending `!effort default` on a session already at model default still clears a saved effort override.
-  await rememberModel(store, user.subject, config.defaultModel, "high")
-  assert.match((await command("1700.108", "!effort default"))!, /Already using the model’s default/)
-  assert.deepEqual(await readModelPreference(store, user.subject), {
-    modelId: config.defaultModel, reasoningEffort: null,
-  })
+  // The level is saved with its model as the sender's start for new sessions; `default` clears it.
+  assert.deepEqual(await preferredModel(store, user.subject), { modelId: "anthropic/claude-fable-5", reasoningEffort: "high" })
+  await command("1700.106", "!effort default")
+  assert.equal((await preferredModel(store, user.subject))?.reasoningEffort, undefined)
 })
 
 test("session commands show and change the model for the thread owner only", async t => {
@@ -4495,7 +4445,7 @@ test("session commands show and change the model for the thread owner only", asy
   assert.match((await send(reply("1700.105", "!model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
   assert.equal((await store.getSession(sessionId))!.reasoningEffort, null)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
-  assert.equal(await preferredModel(store, user.subject), "test/model-x")
+  assert.equal((await preferredModel(store, user.subject))?.modelId, "test/model-x")
   assert.match((await send(reply("1700.106", "!model test/model-x", "U2")))!, /Already using/)
   // A save that fails leaves the thread unchanged, so sending the command again completes both.
   t.mock.method(store, "putSetting", async () => { throw new Error("database down") }, { times: 1 })

@@ -1,12 +1,12 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import { DEFAULT_HARNESSES, readableTitle, resolveSessionPreference, type InputFiles, type ReasoningEffort, type Session, type SessionEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, readableTitle, resolveSessionPreference, type InputFiles, type Session, type SessionEvent } from "@moyai/shared"
 import type { AgentChatReply, ChatSurfaceId } from "../agentchat/types.js"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
-import { readModelPreference, readSessionPreference, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
+import { preferredModel, readSessionPreference, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
 import { ProfileStore } from "../profiles.js"
 import { readHarnessPolicy, type HarnessPolicyConfig } from "../harness-policy.js"
 import { signInNotice } from "./sign-in-notice.js"
@@ -244,7 +244,6 @@ export class WorkspaceMessages {
     private readonly login?: SenderLogin,
     private readonly isActive?: (directoryId: string) => Promise<boolean>,
     private readonly listModels?: (userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean }) => Promise<readonly { id: string }[]>,
-    private readonly listEfforts?: (modelId: string, userId: string, revision?: string) => Promise<ReasoningEffort[] | undefined>,
   ) {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
@@ -979,14 +978,14 @@ export class WorkspaceMessages {
         context.progress?.("starting")
         const { disabled } = await readHarnessPolicy(this.store, { userId, teamId }, this.config)
         const person = owner.account.directoryId ?? userId
-        const [base, picked, preference] = await Promise.all([
+        const [base, last, preference] = await Promise.all([
           resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled),
-          readModelPreference(this.store, person),
+          preferredModel(this.store, person),
           readSessionPreference(this.store, person),
         ])
+        const picked = last?.modelId
         const offered = (picked || preference) ? await this.listModels?.(userId, revision, { includeAutoRouterLabels: false }).catch(() => []) : undefined
-        const defaults = picked && (!offered || offered.some(model => model.id === picked.modelId))
-          ? { ...base, modelId: picked.modelId } : base
+        const defaults = picked && (!offered || offered.some(model => model.id === picked)) ? { ...base, modelId: picked } : base
         const selection = await route.openingSettings?.(defaults.modelId)
         if (route.openingSettings) {
           if (signal.aborted) return
@@ -999,23 +998,14 @@ export class WorkspaceMessages {
             offered ?? [], preference.kind === "profile" ? await this.profiles.all(userId) : undefined)
           : undefined
         // Opening with only a model named is the person's own pick; saved first so a retry completes both.
-        if (selection?.modelId && !selection.harnessId && selection.modelId !== picked?.modelId) {
-          await rememberModel(this.store, person, selection.modelId)
-        }
-        const resolvedModelId = selection?.modelId ?? personal?.modelId ?? defaults.modelId
-        const preferredEffort = !selection?.botId && picked?.reasoningEffort && picked.modelId === resolvedModelId
-          ? picked.reasoningEffort : undefined
-        const efforts = preferredEffort
-          ? await this.listEfforts?.(resolvedModelId, userId, revision).catch(() => undefined)
-          : undefined
-        const reasoningEffort = preferredEffort && (!this.listEfforts || efforts?.includes(preferredEffort))
-          ? preferredEffort : undefined
+        if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         session = await this.sessions.createSession({
           userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${readableTitle(prompt, 48) || "New session"}`,
           ...defaults,
           ...personal,
           ...selection,
-          ...(reasoningEffort ? { reasoningEffort } : {}),
+          // The effort saved with the person's model starts a session on that model, unless the opening message chose the model.
+          reasoningEffort: !selection?.modelId && (personal?.modelId ?? defaults.modelId) === picked ? last?.reasoningEffort : undefined,
           conversation: {
             key: conversationKey,
             loginRevision: revision,
