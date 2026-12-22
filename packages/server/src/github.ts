@@ -461,7 +461,9 @@ export class GitHubAccess {
     const link = await this.connections.token(userId, this.connections.client(settings))
     if (!link?.token) return null
     const response = await this.request(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, link.token)
-    if (!response.ok) return null
+    // No access is a definite answer. Anything else (rate limit, outage) is not.
+    if (response.status === 403 || response.status === 404) return null
+    if (!response.ok) throw new GitHubAccessError(`GitHub permission check failed (${response.status}).`, 502)
     const parsed = z.object({ permissions: z.record(z.boolean()).optional() }).safeParse(await this.readJson(response))
     return parsed.success ? parsed.data.permissions ?? null : null
   }

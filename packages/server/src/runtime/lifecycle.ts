@@ -2182,7 +2182,7 @@ export class SessionOrchestrator {
         const reason = error instanceof Error ? error.message : "unknown error"
         await this.writeRun(run, recovery, store => this.record(store, sessionId, run.id, "status", {
           message: `GitHub tools unavailable: the Moyai GitHub App repository list could not be loaded (${reason}).`,
-        }))
+        })).catch(() => undefined)
         return []
       })
       : undefined

@@ -245,14 +245,16 @@ export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: str
     const key = JSON.stringify([runId, ownerId, repository.toLowerCase()])
     const cached = ownerWriteChecks.get(key)
     if (cached) return cached.allowed
-    const allowed = github.linkedUserPermissions(ownerId, repository)
-      .then(permissions => permissions?.push === true || permissions?.maintain === true || permissions?.admin === true)
-    // Cache a definite answer only. A failed lookup is retried on the next call.
-    ownerWriteChecks.set(key, { expires: now + OWNER_WRITE_TTL_MS, allowed })
-    return allowed.catch(() => {
-      ownerWriteChecks.delete(key)
-      return false
-    })
+    // Cache a definite answer only. A failed lookup denies every caller waiting
+    // on it, then drops out of the cache so the next call retries.
+    const entry = { expires: now + OWNER_WRITE_TTL_MS, allowed: Promise.resolve(false) }
+    entry.allowed = github.linkedUserPermissions(ownerId, repository)
+      .then(permissions => permissions?.push === true || permissions?.maintain === true || permissions?.admin === true, () => {
+        if (ownerWriteChecks.get(key) === entry) ownerWriteChecks.delete(key)
+        return false
+      })
+    ownerWriteChecks.set(key, entry)
+    return entry.allowed
   }
   const apiRequest: GitHubAccess["apiRequest"] = async (_userId, path, options) => {
     const method = (options.method ?? "GET").toUpperCase()

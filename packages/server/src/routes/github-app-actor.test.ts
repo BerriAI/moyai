@@ -58,6 +58,27 @@ describe("actAsGitHubApp", () => {
     assert.equal(calls.length, 1)
   })
 
+  it("denies writes joined to a failing lookup and retries afterwards", async () => {
+    const { github, calls, checks } = fakeGitHub({ push: true })
+    let fail = true
+    const lookup = github.linkedUserPermissions.bind(github)
+    github.linkedUserPermissions = async (userId, repository) => {
+      if (fail) { fail = false; checks.push("failed"); throw new Error("rate limited") }
+      return lookup(userId, repository)
+    }
+    const runId = RUN()
+    const write = () => actAsGitHubApp(github, "owner", runId)
+      .apiRequest("owner", "/repos/acme/app/issues/1/labels", { repository: "acme/app", method: "POST", body: "{}" })
+    const results = await Promise.allSettled([write(), write()])
+    for (const result of results) {
+      assert.equal(result.status, "rejected")
+      assert.match(String((result as PromiseRejectedResult).reason), /write access/)
+    }
+    await write()
+    assert.deepEqual(checks, ["failed", "owner:acme/app"])
+    assert.equal(calls.length, 1)
+  })
+
   it("refuses writes when the owner only has read access or no linked account", async () => {
     for (const permissions of [{ pull: true, push: false }, null]) {
       const { github, calls } = fakeGitHub(permissions)
