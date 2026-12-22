@@ -934,6 +934,10 @@ export class SessionOrchestrator {
   }
 
   private async resolveNewSession(params: NewSession, store = this.store) {
+    if (params.parentSessionId && !params.permissionMode) {
+      // A child must not auto-approve what its asking parent would have to ask for.
+      params = { ...params, permissionMode: (await store.getSession(params.parentSessionId))?.permissionMode }
+    }
     const { harnessId, modelId } = params
     const policy = await readHarnessPolicy(store, this.harnessSubject(params), this.config)
     if (harnessId !== undefined) assertHarnessAllowed(policy, harnessId)
