@@ -221,7 +221,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
 
   function collectLinks(parts: string[], event: SessionEvent) {
     // Older sessions only have links. Use the same completed segments as the transcript.
-    for (const text of parts) {
+    // A steer can split a link between segments, so search them joined too.
+    for (const text of [...parts, parts.join("")]) {
       for (const id of artifactLinks(text)) {
         if (!artifacts.has(id) && !mentioned.has(id)) mentioned.set(id, event.id)
       }
@@ -472,9 +473,13 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     })
     // A page that was only linked follows the first reply that linked it.
     const linked = new Map(mentioned)
+    // A steer can split a link across two rows, so search each row with the end of the run's previous one.
+    const tails = new Map<string | null, string>()
     const placed = visible.flatMap((item): (typeof item)[] => {
       if (!linked.size || item.kind !== "message" || !item.event.kind.startsWith("assistant_")) return [item]
-      return [item, ...artifactLinks(item.text).flatMap(artifactId => {
+      const text = (tails.get(item.event.runId) ?? "") + item.text
+      tails.set(item.event.runId, text.slice(-64))
+      return [item, ...artifactLinks(text).flatMap(artifactId => {
         const id = linked.get(artifactId)
         return id && linked.delete(artifactId) ? [{ kind: "page" as const, id, artifactId }] : []
       })]
