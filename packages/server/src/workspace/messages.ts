@@ -397,7 +397,7 @@ export class WorkspaceMessages {
       match = {
         senderId: key.slice(prefix.length), linkId: link.linkId, loginRevision: account.revision,
         allowTools: link.allowTools === true, allowChannelTools: link.allowChannelTools === true,
-        allowOrganization: link.allowOrganization !== false,
+        allowOrganization: link.allowOrganization !== false, policyId: link.policyId ?? link.linkId,
       }
     }
     return match

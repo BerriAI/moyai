@@ -167,7 +167,8 @@ function App({ account, onAccountChange }: {
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
   const { project, changed, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
-    activeSessionId, Boolean(activeSessionId && slackSessions.has(activeSessionId)),
+    activeSessionId, Boolean(activeSessionId && (slackSessions.has(activeSessionId)
+      || (activeSession?.id === activeSessionId && activeSession.sharedBy))),
   )
   // A session refresh started before a decision may still list it as pending.
   const decidedApprovals = React.useRef(new Set<string>())
@@ -751,7 +752,8 @@ function App({ account, onAccountChange }: {
       return
     }
     // !model, !agent and !help act on this session instead of starting a turn.
-    const command = composerCommand(prompt, mentions, harnesses)
+    const shared = Boolean(activeSession?.id === activeSessionId && activeSession?.sharedBy)
+    const command = shared ? undefined : composerCommand(prompt, mentions, harnesses)
     if (command) {
       await runComposerCommand(command)
       return
@@ -784,7 +786,8 @@ function App({ account, onAccountChange }: {
     } else {
       const sessionId = activeSessionId
       await submitSessionMessage(sessionId, () =>
-        api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort))
+        shared ? api.sendMessage(sessionId, prompt)
+          : api.sendMessage(sessionId, prompt, activeSession?.isBotChat ? undefined : selectedModel, mentions, uploads, undefined, pendingEffort))
     }
   }
 
@@ -930,7 +933,7 @@ function App({ account, onAccountChange }: {
             pendingSkill={pendingSkill}
             initialApprovalId={route.tab === "sessions" && approvalTarget?.sessionId === activeSessionId ? approvalTarget?.id : undefined}
             onSkillInserted={() => setPendingSkillState(null)}
-            mentionsEnabled={Boolean(account?.skillsEnabled && (!activeSession?.botId || activeSession.botPersonalTools))}
+            mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.sharedBy && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
@@ -981,7 +984,7 @@ function App({ account, onAccountChange }: {
               dismissApproval(approvalId)
             }}
             onGoalChange={goal => activeSessionId && handleGoalChange(activeSessionId, goal ?? null)}
-            onSendNow={queuesFollowUps ? async (activeRunId, queuedRunId) => {
+            onSendNow={queuesFollowUps && !activeSession?.sharedBy ? async (activeRunId, queuedRunId) => {
               if (!activeSessionId) return
               try {
                 await api.sendNow(activeSessionId, activeRunId, queuedRunId)

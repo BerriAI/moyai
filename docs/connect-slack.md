@@ -8,6 +8,12 @@ Install the Moyai bot in your Slack workspace. You need a Moyai admin who can in
 4. Invite the bot to a channel and @mention it with a task. Follow the account-link prompt if needed, then check the thread for a reply. Prompts like `/review` resume automatically. Send Slack controls like `!model` again after linking.
 5. In that thread, send `@Moyai !model` and type a provider or model name in the menu. Choose a result and tap **Save** to use it on the next turn. Use `@Moyai !harness` to search harnesses. To try profile search, save your current settings with `@Moyai !profile save fast`, then send `@Moyai !profile` and search for `fast`. If menus stay empty, check **Options Load URL**. If **Save** fails, check **Request URL**. The same commands work in a DM with Moyai, and every command also takes `/` when you tag Moyai, for example `@Moyai /model`. Slack intercepts a bare `/model`, so use `!model` instead. In a chat with an individual bot, the bot’s owner sets the model and harness. If a session’s model isn’t in its owner’s catalog, or its harness is disabled, Moyai says so instead of starting the task.
 
+## Open a teammate's channel session
+
+Anyone who can steer a channel session by replying in its thread can also open its Moyai link: a member of that channel with a linked Slack profile, unless the owner chose **Only me** and has not allowed them. They see the whole session, including tool activity, files, and messages from before it was synced to Slack.
+
+Their web messages are posted in the Slack thread under their name and handled like a mention there. Settings, approvals, previews, Computer, and stopping or deleting the session stay with the owner. DM sessions and individual bot sessions are never shared this way.
+
 ## Install an individual bot
 
 1. Open a bot you own and go to **Settings → Slack**. Link your Slack profile and choose **Authorize**. You can reuse that authorization for your other bots in this workspace.
@@ -38,7 +44,7 @@ For an existing workspace app, update its manifest with the permissions below be
 - `files:read` — Read Slack file attachments.
 - `files:write` — Upload files to Slack.
 - `reactions:write` — Acknowledge thread controls with emoji reactions, and mark merged pull requests with a check mark on the message that started their session.
-- `chat:write.customize` — Post web messages in Slack threads with the session owner's name and avatar.
+- `chat:write.customize` — Post web messages in Slack threads with the sender's name and avatar.
 
 ### Workspace manager user scopes
 
