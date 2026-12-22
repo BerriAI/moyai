@@ -24,13 +24,6 @@ export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
   code: "credential_rejected", retryable: false,
 } as const
 export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
-
-export function artifactToolName(name: unknown) {
-  return typeof name === "string"
-    ? /^(?:(?:artifacts|litellm_artifacts)[-/])?(litellm_(?:publish_artifact|publish_files|share_artifact))$/.exec(name)?.[1]
-    : undefined
-}
-
 // The script relay exposes only inference, never the gateway's administration API.
 export const SCRIPT_GATEWAY_PATHS = [
   "models", "chat/completions", "responses", "messages", "embeddings",
