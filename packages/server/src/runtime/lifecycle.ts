@@ -51,7 +51,7 @@ import type { AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { currentTracestate, extractTraceContext, getMoyaiMetrics, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
@@ -2232,6 +2232,7 @@ export class SessionOrchestrator {
   private recordRunOutcome(store: Store, run: Pick<Run, "harnessId">, status: RunFinalization[1]) {
     const record = () => {
       const harness = run.harnessId
+      const moyaiMetrics = getMoyaiMetrics()
       moyaiMetrics.runOutcomes.add(1, { harness, outcome: terminalRunOutcomes[status] })
       if (status === "failed") moyaiMetrics.runFailures.add(1, { harness })
     }
@@ -2734,7 +2735,8 @@ export class SessionOrchestrator {
                     span.addEvent("first_token")
                     turnSpan.addEvent("first_token")
                   }
-                  const ttfr = resumedStream ? moyaiMetrics.resumedTimeToFirstOutputMs : moyaiMetrics.timeToFirstOutputMs
+                  const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
+                  const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
                   ttfr.record(Date.now() - startedAt, {
                     harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
                   })
@@ -3264,7 +3266,7 @@ export class SessionOrchestrator {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
           throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
         }
-        moyaiMetrics.checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
+        getMoyaiMetrics().checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
           harness: harness.id,
           profile: session.runtimeProfile,
         })

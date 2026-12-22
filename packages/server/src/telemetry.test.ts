@@ -13,7 +13,33 @@ import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { createServer as createMoyaiServer } from "./index.js"
 import { loadConfig } from "./config.js"
 import { manageGateway } from "./gateway/management.js"
-import { observePostgresPool, registerHttpTelemetry, withSpan } from "./telemetry.js"
+import { getMoyaiMetrics, observePostgresPool, registerHttpTelemetry, withSpan } from "./telemetry.js"
+
+it("reuses instruments for each meter provider without retaining no-op instruments after registration", async t => {
+  const noop = getMoyaiMetrics()
+  const reader = new class extends MetricReader {
+    protected async onForceFlush() {}
+    protected async onShutdown() {}
+  }()
+  const provider = new MeterProvider({ readers: [reader] })
+  assert.equal(metrics.setGlobalMeterProvider(provider), true)
+  t.after(async () => {
+    metrics.disable()
+    await provider.shutdown()
+  })
+
+  const instruments = getMoyaiMetrics()
+  assert.notEqual(instruments.runOutcomes, noop.runOutcomes)
+  assert.equal(getMoyaiMetrics().runOutcomes, instruments.runOutcomes)
+  assert.equal(getMoyaiMetrics().runFailures, instruments.runFailures)
+  instruments.runOutcomes.add(1, { outcome: "success" })
+  const { resourceMetrics } = await reader.collect()
+  const outcome = resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
+    .find(metric => metric.descriptor.name === "moyai.run.outcomes")
+  assert.deepEqual(outcome?.dataPoints.map(point => ({ ...point.attributes, value: point.value })), [
+    { outcome: "success", value: 1 },
+  ])
+})
 
 it("observes current PostgreSQL pool utilization and acquire waiters by pool", async t => {
   const reader = new class extends MetricReader {

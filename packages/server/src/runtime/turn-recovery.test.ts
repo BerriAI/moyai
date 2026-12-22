@@ -6,11 +6,13 @@ import { after, it, type TestContext } from "node:test"
 import { metrics, SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { AggregationTemporality, MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
+import { CancelledFailure } from "@temporalio/activity"
 import pg from "pg"
 import type { Run } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { PostgresStore, type SessionCommand } from "../db/store.js"
 import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
+import { SessionOrchestrator } from "./lifecycle.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const reader = new class extends MetricReader {
@@ -20,7 +22,6 @@ const reader = new class extends MetricReader {
 const provider = new MeterProvider({ readers: [reader] })
 assert.equal(metrics.setGlobalMeterProvider(provider), true)
 after(async () => { metrics.disable(); await provider.shutdown() })
-const { SessionOrchestrator } = await import("./lifecycle.js")
 
 async function terminalMetrics() {
   const { resourceMetrics } = await reader.collect()
@@ -128,7 +129,7 @@ it("hands off a turn interrupted mid-stream by worker shutdown and resumes after
   t.after(async () => { await tracing.shutdown(); trace.disable() })
   const { store, sessions, session, run, turn } = await fixture(t, () => assert.fail("Unexpected unmocked request"))
   const worker = new AbortController()
-  const shutdown = new Error("WORKER_SHUTDOWN")
+  const shutdown = new CancelledFailure("WORKER_SHUTDOWN")
   const encoder = new TextEncoder()
   let streamed = false
   const requests: string[] = []
@@ -161,32 +162,35 @@ it("hands off a turn interrupted mid-stream by worker shutdown and resumes after
   const events = await store.listEvents(session.id)
   assert.ok(events.some(event => event.runId === run.id && event.kind === "assistant_delta"))
   assert.ok(!events.some(event => event.runId === run.id && event.kind === "error"))
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  assert.deepEqual(requests, ["POST /turns", `GET /turns/${run.id}/events`])
+  assert.equal((await store.getRun(run.id))?.status, "completed")
+  assert.equal(await store.hasCommand(turn), false)
+  await sessions.recoverTurn(turn, new AbortController().signal)
   const spans = exporter.getFinishedSpans()
+  const attempts = spans.filter(span => span.name === "moyai.session.run")
+    .map(span => ({
+      status: SpanStatusCode[span.status.code],
+      message: span.status.message ?? null,
+      outcome: span.attributes["moyai.run.attempt_outcome"] ?? null,
+      exceptions: span.events.filter(event => event.name === "exception")
+        .map(event => ({ type: event.attributes?.["exception.type"], message: event.attributes?.["exception.message"] })),
+    }))
+  const outcomes = await terminalMetrics()
+  if (process.env.MOYAI_SHOW_RUN_TELEMETRY) {
+    console.log(JSON.stringify({ attempts, outcomes }))
+  }
+  assert.deepEqual(attempts, [
+    { status: "OK", message: null, outcome: "requeued", exceptions: [] },
+    { status: "OK", message: null, outcome: null, exceptions: [] },
+  ])
   for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
     const span = spans.find(span => span.name === name)
     assert.ok(span, name)
     assert.equal(span.status.code, SpanStatusCode.OK, name)
     assert.equal(span.attributes["moyai.run.handoff"], true, name)
   }
-
-  await sessions.recoverTurn(turn, new AbortController().signal)
-  assert.deepEqual(requests, ["POST /turns", `GET /turns/${run.id}/events`])
-  assert.equal((await store.getRun(run.id))?.status, "completed")
-  assert.equal(await store.hasCommand(turn), false)
-  await sessions.recoverTurn(turn, new AbortController().signal)
-  const attempts = exporter.getFinishedSpans().filter(span => span.name === "moyai.session.run")
-    .map(span => ({
-      status: SpanStatusCode[span.status.code],
-      outcome: span.attributes["moyai.run.attempt_outcome"] ?? null,
-    }))
-  const outcomes = await terminalMetrics()
-  if (process.env.MOYAI_SHOW_RUN_TELEMETRY) {
-    console.log(JSON.stringify({ attempts, outcomes }))
-  }
-  assert.deepEqual({ attempts, outcomes }, {
-    attempts: [{ status: "OK", outcome: "requeued" }, { status: "OK", outcome: null }],
-    outcomes: [{ metric: "moyai.run.outcomes", harness: run.harnessId, outcome: "success", value: 1 }],
-  })
+  assert.deepEqual(outcomes, [{ metric: "moyai.run.outcomes", harness: run.harnessId, outcome: "success", value: 1 }])
 })
 
 it("records one terminal failure when a disconnected runner ran out of memory", { skip: !databaseUrl }, async t => {
