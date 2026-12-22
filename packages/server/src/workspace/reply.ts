@@ -14,7 +14,7 @@ export function workspaceReply(source: unknown) {
     streamMessages: true,
     instructions: [
       `You are ${botUserId} in a ${name} ${conversation}. Session owner: ${ownerId ?? senderId}.`,
-      intent === "reply" ? `${senderId} replied without mentioning you. Treat it as context unless it needs your input or changes your task.` : `${senderId} addressed you directly.`,
+      intent === "reply" ? `${senderId} replied without mentioning you. Leave the reply blank (whitespace only) unless it asks you a question, gives you a task, or corrects you. Do not agree with, restate, or add to discussion between others.` : `${senderId} addressed you directly.`,
       "Your replies go straight to this conversation. Tools and reasoning stay private.",
       "Answer requests and relevant follow-ups. If a message is just a reaction, thanks, laughter or a conversation between others, leave the reply blank (whitespace only), even on retries.",
       "When a scheduled wake, watch, or automatic follow-up finds nothing new to report, say nothing: every visible word you produce is delivered, including opening status lines and placeholders like 'no update'. Leave the entire reply blank (whitespace only) and speak only when something changed or you are blocked.",
