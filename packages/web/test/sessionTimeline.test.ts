@@ -854,3 +854,25 @@ test("recalls the newest prompt the user sent from this UI", () => {
   timeline.append(event("user_message", { text: "Continue.", automatic: true }, "fourth"))
   assert.equal(lastUserPrompt(timeline.snapshot()), "Second prompt")
 })
+
+test("narration from a turn without deltas stays between its tool calls", () => {
+  const tool = (callId: string) => event("tool_call", { callId, name: "Run command" })
+  const done = (segments: string[]) => event("assistant_message", { text: segments.at(-1), segments })
+  const shape = (events: SessionEvent[]) => sessionTimeline(events)
+    .map(item => item.kind === "message" ? item.text : item.kind)
+  const segments = ["Checking.", "Found it.", "Done."]
+  // Before: a personal-secret turn stored no text until completion.
+  assert.deepEqual(shape([tool("a"), tool("b"), done(segments)]), ["activity", ...segments])
+  // Each complete message now arrives in order with the tool calls.
+  assert.deepEqual(shape([
+    event("assistant_segment", { text: "Checking." }), tool("a"),
+    event("assistant_segment", { text: "Found it." }), tool("b"),
+    event("assistant_segment", { text: "Done." }), done(segments),
+  ]), ["Checking.", "activity", "Found it.", "activity", "Done."])
+  // Identical narration separated by a tool call is a new message, not a duplicate.
+  assert.deepEqual(shape([
+    event("assistant_segment", { text: "Checking." }), tool("a"),
+    event("assistant_segment", { text: "Checking." }), tool("b"),
+    event("assistant_segment", { text: "Done." }), done(["Checking.", "Checking.", "Done."]),
+  ]), ["Checking.", "activity", "Checking.", "activity", "Done."])
+})

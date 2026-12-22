@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import { DEFAULT_HARNESSES, resolveSessionPreference, type InputFiles, type ReasoningEffort, type Session, type SessionEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, readableTitle, resolveSessionPreference, type InputFiles, type ReasoningEffort, type Session, type SessionEvent } from "@moyai/shared"
 import type { AgentChatReply, ChatSurfaceId } from "../agentchat/types.js"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
@@ -1006,7 +1006,7 @@ export class WorkspaceMessages {
         const reasoningEffort = preferredEffort && (!this.listEfforts || efforts?.includes(preferredEffort))
           ? preferredEffort : undefined
         session = await this.sessions.createSession({
-          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
+          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${readableTitle(prompt, 48) || "New session"}`,
           ...defaults,
           ...personal,
           ...selection,
