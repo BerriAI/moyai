@@ -221,8 +221,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
 
   function collectLinks(parts: string[], event: SessionEvent) {
     // Older sessions only have links. Use the same completed segments as the transcript.
-    // A steer can split a link between segments, so search them joined too.
-    for (const text of [...parts, parts.join("")]) {
+    for (const text of parts) {
       for (const id of artifactLinks(text)) {
         if (!artifacts.has(id) && !mentioned.has(id)) mentioned.set(id, event.id)
       }
@@ -240,7 +239,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     const streamed = turn.messages.map(message => message.text)
     while (streamed.length && !streamed.at(-1)!.trim()) streamed.pop()
     const parts = finalParts(event, messages, atTail, streamed)
-    collectLinks(parts, event)
+    // A steer can split a link across rows. The final text still has it whole.
+    collectLinks([...parts, String(event.payload.text ?? "")], event)
     const slots = messageSlots(parts, messages)
     const { segments } = event.payload
     const hasAnswer = Boolean(event.payload.text) || (Array.isArray(segments) && Boolean(segments.at(-1)))

@@ -60,6 +60,10 @@ test("a linked page follows the message that linked it, not later messages or pr
     event("assistant_delta", { text: start }), event("user_message", { text: "Next" }, "queued"),
     event("assistant_delta", { text: end }), event("assistant_message", { text: link }),
   ]), [start, "Next", end, "page"])
+  assert.deepEqual(kinds([
+    event("assistant_delta", { text: "Saved under /artifacts/" }), event("tool_call", { callId: "a", name: "read" }),
+    event("assistant_message", { text: id + " is the run." }),
+  ]), ["Saved under /artifacts/", "activity", id + " is the run."], "separate replies never form a link")
 })
 
 test("keeps links from visible streamed text after interruption or failure", () => {
