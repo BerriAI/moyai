@@ -310,6 +310,19 @@ test("Slack table repair handles one-column delimiters and stops where the table
   ])
 })
 
+test("Slack table repair covers every table in a paragraph and nothing around them", () => {
+  const prose = "See <https://example.com|my_docs_page>\n| - | - | - |"
+  const [row, fixed] = ["| <@U1|sam> |\n| --- |\n| Yes |", "| <@U1> |\n| --- |\n| Yes |"]
+  assert.deepEqual(slackTableBlocks(`${prose}\n${row}\n2. Next\n\n${row}`), [
+    { type: "section", text: { type: "mrkdwn", text: formatSlackReply(prose) }, expand: true },
+    { type: "markdown", text: fixed },
+    { type: "section", text: { type: "mrkdwn", text: formatSlackReply("2. Next") }, expand: true },
+    { type: "markdown", text: fixed },
+  ])
+  // Without a blank line, the second table sits in the same paragraph until its header is repaired.
+  assert.equal(JSON.stringify(slackTableBlocks(`${row}\n***\n${row}`)).match(/<@U1>/g)?.length, 2)
+})
+
 test("Slack links outside table rows are left alone when a reply has a table", () => {
   const link = "<https://example.com|my_docs_page>"
   const prose = `Ask <@U1|sam>.\n\n${link}\n| - | - | - |\n\n~~~\n${link}\n~~~`

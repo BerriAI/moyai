@@ -56,20 +56,22 @@ function unpipeRow(row: string) {
   return result + row.slice(from)
 }
 
-// Only table rows change. A split header row leaves its table parsed as a paragraph, so repair that if it makes a table.
+// Only table rows change. A split header row leaves its table parsed as a paragraph, so repair
+// paragraphs too, then keep the repair on just the lines the parser now reads as tables.
 function unpipeTables(text: string) {
   for (const { type, position } of parser.parse(text).children.reverse()) {
     if (type !== "table" && type !== "paragraph") continue
     const [start, end] = [position!.start.offset!, position!.end.offset!]
     const lines = text.slice(start, end).split("\n")
-    const delimiter = lines.findIndex((line, index) => index > 0 && /^[\s:|-]+$/.test(line) && line.includes("-"))
-    if (delimiter < 0) continue
-    const repaired = lines.map((line, index) => index < delimiter - 1 ? line : unpipeRow(line))
-    const table = parser.parse(repaired.join("\n")).children.find(node => node.type === "table")
-    if (!table) continue
-    // Lines past the end of the table are not rows.
-    const rows = table.position!.end.line
-    text = text.slice(0, start) + [...repaired.slice(0, rows), ...lines.slice(rows)].join("\n") + text.slice(end)
+    const repaired = lines.map(unpipeRow)
+    if (repaired.every((line, index) => line === lines[index])) continue
+    for (const node of parser.parse(repaired.join("\n")).children) {
+      if (node.type !== "table") continue
+      const first = node.position!.start.line - 1
+      const rows = repaired.slice(first, node.position!.end.line)
+      lines.splice(first, rows.length, ...rows)
+    }
+    text = text.slice(0, start) + lines.join("\n") + text.slice(end)
   }
   return text
 }
