@@ -253,8 +253,10 @@ export abstract class AgentChatSurface {
       .map(({ seq, index, text }) => ({ seq, key: `message:${seq}:${index ?? 0}`, text }))
     // Like Slack, a long tool wait is reported while the chat has no reply yet:
     // every wait before the first reply is posted, in order, ahead of that reply.
-    // Once that reply has been sent (it has a delivery record), waits stay in Moyai.
-    const replied = outgoing[0] && await this.store.getGatewayGrant(`${this.id}:turn:${runId}:${outgoing[0].key}`)
+    // Once any reply has been sent (it has a delivery record), waits stay in Moyai.
+    // Any reply with a delivery record means the chat has been answered.
+    const replied = (await Promise.all(outgoing.map(({ key }) => this.store.getGatewayGrant(`${this.id}:turn:${runId}:${key}`))))
+      .some(Boolean)
     if (!completed && !replied) {
       const firstReply = outgoing[0]?.seq ?? Infinity
       for (const event of events) {
