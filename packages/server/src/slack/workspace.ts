@@ -1197,7 +1197,7 @@ export class SlackWorkspace extends AgentChatSurface {
     if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return filter("aside")
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
-    const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
+    const threadTs = eventThreadTs ?? ts
     // Keep the addressed bot’s identity for bare greetings and prefer any attached files.
     const greeting = managedBotId ? `<@${botUserId}>` : "@Moyai"
     const text = stripBotMention(rawText, botUserId)
