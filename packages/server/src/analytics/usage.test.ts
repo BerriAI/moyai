@@ -339,6 +339,42 @@ describe("UsageAnalyticsService", () => {
     assert.equal(subagents?.spendUsd, 4.5)
     assert.equal(bots?.spendUsd, 0)
   })
+
+  it("buckets days in the viewer's time zone and folds the in-progress UTC day into local today", async () => {
+    const store = new MemoryStore()
+    // 2026-04-16T01:30Z is still 2026-04-15 18:30 in Los Angeles.
+    const now = new Date("2026-04-16T01:30:00.000Z")
+    await store.createSession(makeSession({ id: "sess-la-evening", userId: "user-admin", createdAt: "2026-04-16T00:30:00.000Z" }))
+    let requested: { startDate: string; endDate: string } | null = null
+    const spendClient: GatewaySpendFetcher = {
+      async fetchSpend(params) {
+        requested = { startDate: params.startDate, endDate: params.endDate }
+        return {
+          source: "litellm",
+          entries: [
+            { sessionId: "sess-la-evening", userId: null, teamId: null, model: "", provider: "", spendUsd: 2, totalTokens: 10, promptTokens: 5, completionTokens: 5, date: "2026-04-16", tags: ["moyai"] },
+            { sessionId: "sess-la-evening", userId: null, teamId: null, model: "", provider: "", spendUsd: 1, totalTokens: 10, promptTokens: 5, completionTokens: 5, date: "2026-04-15", tags: ["moyai"] },
+          ],
+        }
+      },
+    }
+    const service = new UsageAnalyticsService(store, spendClient, () => now)
+    const user = { id: "user-admin", email: "admin@example.com", name: "Alice Admin", role: "admin" as const, teamId: null }
+
+    const la = await service.getUsage(user, { days: 7, scope: "all", timeZone: "America/Los_Angeles", refresh: false })
+    assert.equal(la.range.timeZone, "America/Los_Angeles")
+    assert.equal(la.range.endDate, "2026-04-15")
+    assert.deepEqual(requested, { startDate: "2026-04-02", endDate: "2026-04-16" })
+    const laToday = la.daily.at(-1)!
+    assert.equal(laToday.date, "2026-04-15")
+    assert.equal(laToday.spendUsd, 3)
+    assert.equal(laToday.sessionsCount, 1)
+
+    const utc = await service.getUsage(user, { days: 7, scope: "all", timeZone: "Not/AZone", refresh: false })
+    assert.equal(utc.range.timeZone, "UTC")
+    assert.equal(utc.range.endDate, "2026-04-16")
+    assert.equal(utc.daily.at(-1)!.sessionsCount, 1)
+  })
 })
 
 describe("GatewaySpendClient", () => {

@@ -1365,6 +1365,7 @@ describe("organization GitHub App access", () => {
   })
 
   it("reuses repository pages via ETag 304 Not Modified and evicts cached pages on 401", async () => {
+    let clock = now
     let pageCalls = 0
     let failWith401 = false
     const seenIfNoneMatch: Array<string | null> = []
@@ -1390,22 +1391,54 @@ describe("organization GitHub App access", () => {
         return json({ repositories: [] })
       }
       throw new Error(`Unexpected GitHub path ${url}`)
-    }, () => now)
+    }, () => clock)
 
     const first = await github.workspaceContext()
     assert.equal(JSON.parse(first.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
     assert.equal(seenIfNoneMatch[0], null)
 
+    const hot = await github.workspaceContext()
+    assert.equal(JSON.parse(hot.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
+    assert.equal(pageCalls, 1, "a page fresher than the TTL must be served without a conditional GET")
+
+    clock += 61_000
     const second = await github.workspaceContext()
     assert.equal(JSON.parse(second.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
-    assert.equal(seenIfNoneMatch[1], '"etag-p1"', "second turn must send If-None-Match from the first turn's ETag")
+    assert.equal(seenIfNoneMatch[1], '"etag-p1"', "an expired turn must send If-None-Match from the first turn's ETag")
 
+    const renewed = await github.workspaceContext()
+    assert.equal(JSON.parse(renewed.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
+    assert.equal(pageCalls, 2, "a 304 revalidation must renew the page's freshness window")
+
+    clock += 61_000
     failWith401 = true
     await assert.rejects(() => github.workspaceContext(), /401/)
     failWith401 = false
     const third = await github.workspaceContext()
     assert.equal(JSON.parse(third.workspaceFiles[".moyai/repositories.json"]!).repositories.length, 1)
     assert.equal(seenIfNoneMatch[3], null, "401 eviction must drop cached ETag pages along with the token")
+  })
+
+  it("scopes fresh repository pages to the issuing token", async () => {
+    const clock = now
+    const tokensSeen: string[] = []
+    const github = new GitHubAccess(config, async (input, init) => {
+      assert.match(String(input), /\/installation\/repositories\?/)
+      tokensSeen.push(new Headers(init?.headers).get("authorization") ?? "")
+      return new Response(JSON.stringify({ repositories: [repository(tokensSeen.length)] }),
+        { status: 200, headers: { "content-type": "application/json", etag: `"etag-${tokensSeen.length}"` } })
+    }, () => clock)
+    const pages = github as unknown as {
+      repositoryPage(token: string, path: string, page: number): Promise<{ repositories: { id: number }[] }>
+    }
+    const first = await pages.repositoryPage("token-a", "/installation/repositories", 1)
+    const second = await pages.repositoryPage("token-b", "/installation/repositories", 1)
+    assert.equal(tokensSeen.length, 2, "a fresh page for one token must never serve another token")
+    assert.deepEqual(tokensSeen, ["Bearer token-a", "Bearer token-b"])
+    assert.notEqual(second.repositories[0].id, first.repositories[0].id)
+    const hot = await pages.repositoryPage("token-a", "/installation/repositories", 1)
+    assert.equal(tokensSeen.length, 2, "the fresh hit must come from the issuing token's own entry")
+    assert.equal(hot.repositories[0].id, first.repositories[0].id)
   })
 
   it("overlaps installation check with speculative repository page fetches on warm managed-app turns", async () => {

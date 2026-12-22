@@ -10,6 +10,7 @@ import { GitHubAccessError, type GitHubAccess } from "../github.js"
 import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
+import { applyEdit } from "../runtime/bot-access.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
@@ -47,6 +48,11 @@ function recordDelegationRejection(reason: string, toolName?: string) {
   if (!span) return
   span.setAttribute("moyai.delegation.failure_reason", reason)
   if (toolName && knownDelegationTools.has(toolName)) span.setAttribute("moyai.delegation.tool", toolName)
+  if (toolName === "open_pull_request") span.setAttributes({
+    "moyai.pull_request.stage": "authorize",
+    "moyai.pull_request.failure_reason": reason,
+    "moyai.pull_request.error_class": "DelegationRejection",
+  })
 }
 
 function pushRequestErrorCode(error: unknown) {
@@ -87,6 +93,8 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         await withSpan("moyai.open_pull_request", {
           "moyai.pull_request.stage": "validate",
           "moyai.pull_request.failure_reason": "invalid_arguments",
+          "moyai.pull_request.error_class": "ValidationError",
+          "moyai.pull_request.status_code": 400,
           ...(fields.length ? { "moyai.pull_request.invalid_fields": fields.join(",") } : {}),
         }, async span => {
           span.setStatus({ code: SpanStatusCode.ERROR, message: "Invalid arguments" })
@@ -100,7 +108,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     server.registerTool("open_pull_request", {
       description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work.",
       inputSchema: openPullRequestInputSchema,
-    }, async (input) => withSpan("moyai.open_pull_request", {}, async span => {
+    }, async (input) => withSpan("moyai.open_pull_request", { "moyai.pull_request.stage": "validate" }, async span => {
       try {
         const parsed = OpenSessionPullRequest.parse(input)
         // Only grants issued before repository scoping omitted this field.
@@ -108,6 +116,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         const result = await sessions.openPullRequestFromRun(run, parsed, scope)
         if ("code" in result) {
           span.setAttribute("moyai.pull_request.failure_reason", result.code)
+          span.setAttribute("moyai.pull_request.error_class", "CredentialHandoffRequired")
           span.setStatus({ code: SpanStatusCode.ERROR, message: result.code })
           return { isError: true, structuredContent: { code: result.code, actionId: result.actionId },
             content: [{ type: "text", text: "The original requester must start a fresh turn before this operation can continue." }] }
@@ -115,7 +124,15 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
         if (error instanceof GitHubAccessError) {
-          span.setAttribute("moyai.pull_request.failure_reason", error.reason ?? `http_${error.statusCode}`)
+          span.setAttributes({
+            "moyai.pull_request.failure_reason": error.reason ?? `http_${error.statusCode}`,
+            "moyai.pull_request.error_class": "GitHubAccessError",
+            "moyai.pull_request.status_code": error.statusCode,
+          })
+          if (error.upstream) {
+            span.setAttribute("moyai.pull_request.upstream_error_class", error.upstream.errorClass)
+            if (error.upstream.statusCode !== undefined) span.setAttribute("moyai.pull_request.upstream_status_code", error.upstream.statusCode)
+          }
           span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${error.statusCode}` })
           return { isError: true, content: [{ type: "text", text: error.message }] }
         }
@@ -124,6 +141,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         const code = pushRequestErrorCode(error) ?? (error instanceof Error ? pushRequestErrorCode(error.cause) : undefined)
         const message = `Unexpected pull request error (${name})`
         span.setAttribute("moyai.pull_request.failure_reason", code ? `unexpected_error:${code}` : "unexpected_error")
+        span.setAttribute("moyai.pull_request.error_class", name)
         span.setStatus({ code: SpanStatusCode.ERROR, message })
         span.recordException({ name, message: code ? `${message}: ${code}` : message })
         return { isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }] }
@@ -154,7 +172,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
               const saved = existing.systemPrompt.trim()
               if (saved !== replaces.trim()) return { conflict: saved }
               const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-              return tx.upsertBot(BotSchema.parse({ ...existing, systemPrompt: instructions, updatedAt }))
+              return tx.upsertBot(BotSchema.parse(applyEdit(existing, { systemPrompt: instructions }, true, updatedAt)))
             })
             if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
             if ("conflict" in result) {
