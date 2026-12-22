@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
-  ArrowUpDown,
+  ArrowDown,
+  ArrowUp,
   BarChart3,
   ChevronDown,
   ChevronRight,
@@ -9,6 +10,7 @@ import {
   ExternalLink,
   GitMerge,
   GitPullRequest,
+  MessageSquare,
   RefreshCw,
 } from "lucide-react"
 import {
@@ -20,8 +22,6 @@ import {
   type UsageAnalyticsFeature,
   type UsageAnalyticsResponse,
   type UsageAnalyticsScope,
-  type UsageAnalyticsSessionRow,
-  type UsageAnalyticsUserRow,
   type UsageSessionSizeBucket,
   type UsageSessionSizeCounts,
 } from "@moyai/shared"
@@ -29,6 +29,8 @@ import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { EmptyState, ErrorNotice, PanelHeader, SearchField } from "./ManagementUI"
 import { HarnessLogo } from "./HarnessLogo"
+import { SearchSelect } from "./SearchSelect"
+import { axisTicks, formatAxisUsd, formatCompactNumber, formatDelta, formatUsd, sortByNumber } from "./usageFormat"
 import "./management.css"
 import "./analytics.css"
 
@@ -37,10 +39,10 @@ type SessionSortKey = "spendUsd" | "costPerPrUsd" | "costPerMergedPrUsd" | "prs"
 type UserSortKey = "sessionsCount" | "spendUsd" | "costPerSessionUsd" | "costPerPrUsd" | "costPerMergedPrUsd"
 
 const FEATURE_META: Record<UsageAnalyticsFeature, { label: string; color: string }> = {
-  bots: { label: "Bots", color: "#76b900" },
-  sessions: { label: "Sessions", color: "#2563eb" },
-  automations: { label: "Automations", color: "#06b6d4" },
-  subagents: { label: "Subagents", color: "#c27832" },
+  bots: { label: "Bots", color: "var(--an-bots)" },
+  sessions: { label: "Sessions", color: "var(--an-sessions)" },
+  automations: { label: "Automations", color: "var(--an-automations)" },
+  subagents: { label: "Subagents", color: "var(--an-subagents)" },
 }
 
 const SIZE_BUCKET_META: Record<UsageSessionSizeBucket, { label: string; range: string; color: string }> = {
@@ -51,32 +53,8 @@ const SIZE_BUCKET_META: Record<UsageSessionSizeBucket, { label: string; range: s
   xl: { label: "XL", range: "$50+", color: "#dc2626" },
 }
 
-function formatUsd(value: number | null | undefined, compact = false): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return "--"
-  if (compact && value >= 1000) return `$${(value / 1000).toFixed(1)}k`
-  if (value >= 1000) return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-  if (value >= 100) return `$${value.toFixed(0)}`
-  if (value >= 1) return `$${value.toFixed(2)}`
-  if (value >= 0.01) return `$${value.toFixed(2)}`
-  if (value > 0) return `$${value.toFixed(4)}`
-  return "$0.00"
-}
-
-function formatAxisUsd(value: number): string {
-  if (value <= 0) return "$0"
-  if (value >= 1000) return `$${(value / 1000).toFixed(value >= 10000 ? 0 : 1)}k`
-  if (value >= 10) return `$${Math.round(value)}`
-  return `$${value.toFixed(2)}`
-}
-
-function formatCompactNumber(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
-  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`
-  return String(Math.round(value))
-}
-
 function formatPercent(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return "--"
+  if (value === null || value === undefined || !Number.isFinite(value)) return "–"
   return `${Math.round(value * 100)}%`
 }
 
@@ -110,21 +88,6 @@ function timeZoneLabel(timeZone: string): string {
     return part?.value || timeZone
   } catch {
     return timeZone
-  }
-}
-
-function formatDelta(current: number, previous: number | null): { text: string; tone: "up" | "down" | "flat" } | null {
-  if (previous === null || !Number.isFinite(previous)) return null
-  if (previous === 0) {
-    if (current === 0) return { text: "0%", tone: "flat" }
-    return { text: "New", tone: "up" }
-  }
-  const pct = ((current - previous) / previous) * 100
-  const rounded = Math.round(pct)
-  if (rounded === 0) return { text: "0%", tone: "flat" }
-  return {
-    text: `${rounded > 0 ? "+" : ""}${rounded}%`,
-    tone: rounded > 0 ? "up" : "down",
   }
 }
 
@@ -183,6 +146,11 @@ function exportSessionsCsv(data: UsageAnalyticsResponse) {
   URL.revokeObjectURL(url)
 }
 
+function UserDetail({ email, team }: { email: string | null; team: string | null }) {
+  const detail = [email, team].filter(Boolean).join(" · ")
+  return detail ? <span className="an-sub" title={detail}>{detail}</span> : null
+}
+
 function SizeDistributionBar({
   counts,
   expanded,
@@ -192,7 +160,7 @@ function SizeDistributionBar({
 }) {
   const total = USAGE_SESSION_SIZE_BUCKETS.reduce((sum, key) => sum + counts[key], 0)
   if (total === 0) {
-    return <span className="an-empty-cell">--</span>
+    return <span className="an-empty-cell">–</span>
   }
   const tooltip = USAGE_SESSION_SIZE_BUCKETS
     .filter(key => counts[key] > 0)
@@ -231,108 +199,150 @@ function SizeDistributionBar({
   )
 }
 
+type SortDirection = "asc" | "desc"
+
+function useSort<K extends string>(initial: K) {
+  const [sort, setSort] = useState<{ key: K; direction: SortDirection }>({ key: initial, direction: "desc" })
+  const toggle = (key: K) => setSort(prev => ({
+    key, direction: prev.key === key && prev.direction === "desc" ? "asc" : "desc",
+  }))
+  return { ...sort, toggle }
+}
+
+function SortHeader<K extends string>({ sort, column, numeric = true, children }: {
+  sort: { key: K; direction: SortDirection; toggle: (key: K) => void }
+  column: K
+  numeric?: boolean
+  children: React.ReactNode
+}) {
+  const active = sort.key === column
+  const Icon = active && sort.direction === "asc" ? ArrowUp : ArrowDown
+  return (
+    <th className={numeric ? "num" : undefined} aria-sort={active ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}>
+      <button type="button" className={active ? "active" : undefined} onClick={() => sort.toggle(column)}>
+        {children} <Icon size={12} aria-hidden />
+      </button>
+    </th>
+  )
+}
+
+const PAGE_SIZE = 50
+
+function ShowMore({ shown, total, onMore }: { shown: number; total: number; onMore: () => void }) {
+  if (total <= shown) return null
+  return (
+    <div className="an-show-more">
+      <span>Showing {shown} of {total.toLocaleString("en-US")}</span>
+      <Button variant="secondary" size="sm" onClick={onMore}>Show {Math.min(PAGE_SIZE, total - shown)} more</Button>
+    </div>
+  )
+}
+
+type ChartMode = "daily" | "cumulative"
+type ChartPoint = Pick<UsageAnalyticsDailyPoint, "date" | "spendByFeature" | "sessionsCount" | "prsCreatedCount" | "prsMergedCount"> & { total: number }
+
+function chartPoints(daily: UsageAnalyticsDailyPoint[], mode: ChartMode): ChartPoint[] {
+  const running = { bots: 0, sessions: 0, automations: 0, subagents: 0 }
+  return daily.map(point => {
+    if (mode === "daily") return { ...point, total: point.spendUsd }
+    for (const feature of USAGE_ANALYTICS_FEATURES) running[feature] += point.spendByFeature[feature] ?? 0
+    return { ...point, total: point.cumulativeSpendUsd, spendByFeature: { ...running } }
+  })
+}
+
+const CHART_HEIGHT = 260
+const CHART_PAD = { left: 52, right: 4, top: 10, bottom: 28 }
+
 function StackedSpendChart({
   daily,
+  mode,
   selectedFeature,
 }: {
   daily: UsageAnalyticsDailyPoint[]
+  mode: ChartMode
   selectedFeature: UsageAnalyticsFeature | ""
 }) {
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null)
+  const [activeIndex, setActiveIndex] = useState<number | null>(null)
+  // Draw at the real pixel width so axis text keeps its size instead of scaling with the window.
+  const [width, setWidth] = useState(0)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const node = wrapRef.current
+    if (!node) return
+    setWidth(node.clientWidth)
+    const observer = new ResizeObserver(() => setWidth(node.clientWidth))
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+
   const visibleFeatures = selectedFeature ? [selectedFeature] : USAGE_ANALYTICS_FEATURES
+  const points = useMemo(() => chartPoints(daily, mode), [daily, mode])
+  const ticks = axisTicks(Math.max(0, ...points.map(point => point.total)))
+  const top = ticks[ticks.length - 1]
+  const plotW = Math.max(0, width - CHART_PAD.left - CHART_PAD.right)
+  const plotH = CHART_HEIGHT - CHART_PAD.top - CHART_PAD.bottom
+  const baseline = CHART_PAD.top + plotH
+  const slotW = points.length > 0 ? plotW / points.length : plotW
+  const barW = Math.max(2, Math.min(28, slotW * 0.7))
+  const labelEvery = Math.max(1, Math.ceil(64 / Math.max(slotW, 1)))
+  const center = (index: number) => CHART_PAD.left + (index + 0.5) * slotW
 
-  const width = 920
-  const height = 248
-  const padLeft = 56
-  const padRight = 60
-  const padTop = 16
-  const padBottom = 34
-  const plotW = width - padLeft - padRight
-  const plotH = height - padTop - padBottom
+  const active = activeIndex !== null ? points[activeIndex] : undefined
+  const tooltipLeft = activeIndex === null ? 0 : center(activeIndex)
+  const tooltipOnLeft = tooltipLeft > width / 2
 
-  const maxDaily = Math.max(...daily.map(d => d.spendUsd), 1)
-  const maxCumulative = Math.max(...daily.map(d => d.cumulativeSpendUsd), maxDaily, 1)
-  const slotW = daily.length > 0 ? plotW / daily.length : plotW
-  const barW = Math.max(4, Math.min(24, slotW * 0.68))
-
-  const labelInterval = daily.length <= 10 ? 1 : daily.length <= 31 ? 4 : 12
-  const activePoint = hoveredIndex !== null ? daily[hoveredIndex] : daily[daily.length - 1]
-
-  const cumulativePath = daily.map((point, index) => {
-    const x = padLeft + index * slotW + slotW / 2
-    const y = padTop + plotH - (point.cumulativeSpendUsd / maxCumulative) * plotH
-    return `${index === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`
-  }).join(" ")
-
-  const yTicks = [0, 0.25, 0.5, 0.75, 1]
+  function handleKey(event: React.KeyboardEvent) {
+    if (event.key === "Escape") return setActiveIndex(null)
+    const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0
+    if (!step || !points.length) return
+    event.preventDefault()
+    setActiveIndex(prev => Math.min(points.length - 1, Math.max(0, (prev ?? points.length - 1) + (prev === null ? 0 : step))))
+  }
 
   return (
-    <div className="an-chart-wrap">
-      <svg
-        className="an-chart-svg"
-        viewBox={`0 0 ${width} ${height}`}
-        role="img"
-        aria-label="Daily spend by software factory area with cumulative spend line"
-        onMouseLeave={() => setHoveredIndex(null)}
-      >
-        {yTicks.map(tick => {
-          const y = padTop + plotH * (1 - tick)
+    <div
+      ref={wrapRef}
+      className="an-chart-wrap"
+      role="group"
+      tabIndex={0}
+      aria-label={`${mode === "daily" ? "Daily" : "Cumulative"} spend by area. Use the left and right arrow keys to read each day.`}
+      onKeyDown={handleKey}
+      onBlur={() => setActiveIndex(null)}
+      onPointerLeave={() => setActiveIndex(null)}
+    >
+      <svg className="an-chart-svg" width={width} height={CHART_HEIGHT} aria-hidden>
+        {ticks.map(tick => {
+          const y = baseline - (tick / top) * plotH
           return (
             <g key={tick}>
-              <line x1={padLeft} x2={width - padRight} y1={y} y2={y} className="an-chart-grid" />
-              <text x={padLeft - 8} y={y + 4} textAnchor="end" className="an-chart-axis">
-                {formatAxisUsd(maxDaily * tick)}
-              </text>
-              <text x={width - padRight + 8} y={y + 4} textAnchor="start" className="an-chart-axis an-chart-axis-right">
-                {formatAxisUsd(maxCumulative * tick)}
-              </text>
+              <line x1={CHART_PAD.left} x2={width - CHART_PAD.right} y1={y} y2={y} className="an-chart-grid" />
+              <text x={CHART_PAD.left - 10} y={y + 4} textAnchor="end" className="an-chart-axis">{formatAxisUsd(tick)}</text>
             </g>
           )
         })}
-
-        {daily.map((point, index) => {
-          const x = padLeft + index * slotW + (slotW - barW) / 2
-          const isHovered = hoveredIndex === index
-          let stackedHeight = 0
-
+        {points.map((point, index) => {
+          let y = baseline
           return (
-            <g
-              key={point.date}
-              className={`an-chart-col${isHovered ? " hovered" : ""}`}
-              onMouseEnter={() => setHoveredIndex(index)}
-            >
+            <g key={point.date} onPointerEnter={() => setActiveIndex(index)} onPointerDown={() => setActiveIndex(index)}>
               <rect
-                x={padLeft + index * slotW}
-                y={padTop}
-                width={slotW}
-                height={plotH}
-                fill={isHovered ? "var(--ui-secondary)" : "transparent"}
-                fillOpacity={isHovered ? 0.55 : 0}
+                x={CHART_PAD.left + index * slotW} y={CHART_PAD.top} width={slotW} height={plotH}
+                className={activeIndex === index ? "an-chart-slot active" : "an-chart-slot"}
               />
               {visibleFeatures.map(feature => {
                 const value = point.spendByFeature[feature] ?? 0
                 if (value <= 0) return null
-                const segH = Math.max(1.5, (value / maxDaily) * plotH)
-                const y = padTop + plotH - stackedHeight - segH
-                stackedHeight += segH
+                const height = (value / top) * plotH
+                y -= height
+                // Leave a hairline of surface between stacked areas when there is room for it.
                 return (
-                  <rect
-                    key={feature}
-                    x={x}
-                    y={y}
-                    width={barW}
-                    height={segH}
-                    fill={FEATURE_META[feature].color}
-                    rx={1.5}
-                  />
+                  <rect key={feature} x={center(index) - barW / 2} y={y} width={barW}
+                    height={height > 3 ? height - 1 : height} fill={FEATURE_META[feature].color} />
                 )
               })}
-              {(index === daily.length - 1 || (index % labelInterval === 0 && daily.length - 1 - index >= Math.ceil(labelInterval / 2))) && (
+              {(points.length - 1 - index) % labelEvery === 0 && center(index) - 22 >= CHART_PAD.left - 10 && (
                 <text
-                  x={padLeft + index * slotW + slotW / 2}
-                  y={height - 10}
-                  textAnchor="middle"
-                  className="an-chart-axis"
+                  x={index === points.length - 1 ? Math.min(center(index), width - 22) : center(index)}
+                  y={CHART_HEIGHT - 8} textAnchor="middle" className="an-chart-axis"
                 >
                   {formatShortDate(point.date)}
                 </text>
@@ -340,37 +350,29 @@ function StackedSpendChart({
             </g>
           )
         })}
-
-        {daily.length > 1 && (
-          <path d={cumulativePath} fill="none" className="an-cumulative-line" />
-        )}
-        {hoveredIndex !== null && daily[hoveredIndex] && (
-          <circle
-            cx={padLeft + hoveredIndex * slotW + slotW / 2}
-            cy={padTop + plotH - (daily[hoveredIndex].cumulativeSpendUsd / maxCumulative) * plotH}
-            r={3.5}
-            className="an-cumulative-dot"
-          />
-        )}
       </svg>
 
-      {activePoint && (
-        <div className="an-chart-readout">
-          <strong>{formatShortDate(activePoint.date)}</strong>
-          <span>Daily: <b>{formatUsd(activePoint.spendUsd)}</b></span>
-          <span>Cumulative: <b>{formatUsd(activePoint.cumulativeSpendUsd)}</b></span>
-          {visibleFeatures
-            .filter(feature => (activePoint.spendByFeature[feature] ?? 0) > 0)
-            .map(feature => (
-              <span key={feature} className="an-readout-feature">
-                <i style={{ backgroundColor: FEATURE_META[feature].color }} />
-                {FEATURE_META[feature].label}: {formatUsd(activePoint.spendByFeature[feature])}
-              </span>
-            ))}
-          <span>Sessions: {activePoint.sessionsCount}</span>
-          <span>PRs: {activePoint.prsCreatedCount} ({activePoint.prsMergedCount} merged)</span>
-        </div>
-      )}
+      <div
+        className="an-chart-tooltip" role="status" hidden={!active}
+        style={tooltipOnLeft ? { right: width - tooltipLeft + slotW / 2 + 8 } : { left: tooltipLeft + slotW / 2 + 8 }}
+      >
+        {active && <>
+          <div className="an-tooltip-row an-tooltip-head">
+            <span>{mode === "cumulative" && "Through "}{formatShortDate(active.date)}</span>
+            <b>{formatUsd(active.total)}</b>
+          </div>
+          {visibleFeatures.filter(feature => (active.spendByFeature[feature] ?? 0) > 0).map(feature => (
+            <div key={feature} className="an-tooltip-row">
+              <span><i style={{ backgroundColor: FEATURE_META[feature].color }} />{FEATURE_META[feature].label}</span>
+              <b>{formatUsd(active.spendByFeature[feature])}</b>
+            </div>
+          ))}
+          <p>
+            {mode === "cumulative" && "That day: "}
+            {active.sessionsCount} {active.sessionsCount === 1 ? "session" : "sessions"}, {active.prsCreatedCount} {active.prsCreatedCount === 1 ? "PR" : "PRs"} ({active.prsMergedCount} merged)
+          </p>
+        </>}
+      </div>
     </div>
   )
 }
@@ -387,10 +389,10 @@ export default function UsageAnalyticsPanel({
   const [harnessId, setHarnessId] = useState("")
   const [tab, setTab] = useState<BreakdownTab>("users")
   const [search, setSearch] = useState("")
-  const [userSortBy, setUserSortBy] = useState<UserSortKey>("sessionsCount")
-  const [userSortDir, setUserSortDir] = useState<"desc" | "asc">("desc")
-  const [sessionSortBy, setSessionSortBy] = useState<SessionSortKey>("spendUsd")
-  const [sessionSortDir, setSessionSortDir] = useState<"desc" | "asc">("desc")
+  const userSort = useSort<UserSortKey>("spendUsd")
+  const sessionSort = useSort<SessionSortKey>("spendUsd")
+  const [chartMode, setChartMode] = useState<ChartMode>("daily")
+  const [shown, setShown] = useState(PAGE_SIZE)
   const [expandSizeLegend, setExpandSizeLegend] = useState(false)
   const [data, setData] = useState<UsageAnalyticsResponse | null>(null)
   const [loading, setLoading] = useState(true)
@@ -406,8 +408,7 @@ export default function UsageAnalyticsPanel({
     activeRequestRef.current = controller
     const seq = ++requestSeqRef.current
 
-    if (forceRefresh) setRefreshing(true)
-    else setLoading(prev => prev && !data)
+    setRefreshing(true)
     setError(null)
     try {
       const response = await api.getUsageAnalytics({
@@ -448,16 +449,8 @@ export default function UsageAnalyticsPanel({
           || (user.teamLabel ?? "").toLowerCase().includes(q))
       : data.users
 
-    const dir = userSortDir === "desc" ? -1 : 1
-    const numeric = (user: UsageAnalyticsUserRow) => {
-      if (userSortBy === "sessionsCount") return user.sessionsCount
-      if (userSortBy === "spendUsd") return user.spendUsd
-      if (userSortBy === "costPerSessionUsd") return user.costPerSessionUsd ?? -1
-      if (userSortBy === "costPerPrUsd") return user.costPerPrUsd ?? -1
-      return user.costPerMergedPrUsd ?? -1
-    }
-    return [...rows].sort((a, b) => (numeric(a) - numeric(b)) * dir)
-  }, [data, search, userSortBy, userSortDir])
+    return sortByNumber(rows, user => user[userSort.key], userSort.direction)
+  }, [data, search, userSort.key, userSort.direction])
 
   const filteredSessions = useMemo(() => {
     if (!data) return []
@@ -473,36 +466,23 @@ export default function UsageAnalyticsPanel({
           || session.prs.some(pr => `${pr.repository}#${pr.prNumber}`.toLowerCase().includes(q)))
       : data.sessions
 
-    const dir = sessionSortDir === "desc" ? -1 : 1
-    return [...rows].sort((a, b) => {
-      const val = (row: UsageAnalyticsSessionRow) => {
-        if (sessionSortBy === "prs") return row.prs.length
-        if (sessionSortBy === "costPerPrUsd") return row.costPerPrUsd ?? -1
-        if (sessionSortBy === "costPerMergedPrUsd") return row.costPerMergedPrUsd ?? -1
-        if (sessionSortBy === "createdAt") return Date.parse(row.createdAt)
-        return row[sessionSortBy]
-      }
-      return (val(a) - val(b)) * dir
-    })
-  }, [data, search, sessionSortBy, sessionSortDir])
+    const { key } = sessionSort
+    return sortByNumber(rows, row => {
+      if (key === "prs") return row.prs.length
+      if (key === "createdAt") return Date.parse(row.createdAt)
+      return row[key]
+    }, sessionSort.direction)
+  }, [data, search, sessionSort.key, sessionSort.direction])
 
-  const toggleUserSort = (key: UserSortKey) => {
-    if (userSortBy === key) setUserSortDir(d => d === "desc" ? "asc" : "desc")
-    else {
-      setUserSortBy(key)
-      setUserSortDir("desc")
-    }
-  }
-
-  const toggleSessionSort = (key: SessionSortKey) => {
-    if (sessionSortBy === key) setSessionSortDir(d => d === "desc" ? "asc" : "desc")
-    else {
-      setSessionSortBy(key)
-      setSessionSortDir("desc")
-    }
-  }
+  // A new list starts from its top again.
+  useEffect(() => setShown(PAGE_SIZE), [tab, search, days, scope, feature, teamId, harnessId])
+  const showMore = () => setShown(count => count + PAGE_SIZE)
 
   const spendDelta = data ? formatDelta(data.summary.totalSpendUsd, data.summary.previousSpendUsd) : null
+  const harnessOptions = [
+    { value: "", label: "All harnesses" },
+    ...(data?.filters.harnesses ?? []).map(id => ({ value: id, label: id, icon: <HarnessLogo harnessId={id} size={15} /> })),
+  ]
 
   return (
     <div className="an-panel">
@@ -533,17 +513,18 @@ export default function UsageAnalyticsPanel({
 
         <div className="an-controls">
           <div className="an-control-group">
-            <select
-              className="an-select"
-              aria-label="Filter by feature area"
+            <SearchSelect
+              label="Areas"
+              options={[
+                { value: "", label: "All areas" },
+                ...USAGE_ANALYTICS_FEATURES.map(item => ({
+                  value: item, label: FEATURE_META[item].label,
+                  icon: <i className="an-legend-dot" style={{ backgroundColor: FEATURE_META[item].color }} />,
+                })),
+              ]}
               value={feature}
-              onChange={e => setFeature(e.target.value as UsageAnalyticsFeature | "")}
-            >
-              <option value="">All features</option>
-              {USAGE_ANALYTICS_FEATURES.map(item => (
-                <option key={item} value={item}>{FEATURE_META[item].label}</option>
-              ))}
-            </select>
+              onChange={setFeature}
+            />
 
             <div className="an-segmented" role="group" aria-label="Date range">
               {USAGE_ANALYTICS_DAYS.map(option => (
@@ -551,6 +532,7 @@ export default function UsageAnalyticsPanel({
                   key={option}
                   type="button"
                   className={days === option ? "active" : undefined}
+                  aria-pressed={days === option}
                   onClick={() => setDays(option)}
                 >
                   {option}d
@@ -563,6 +545,7 @@ export default function UsageAnalyticsPanel({
                 <button
                   type="button"
                   className={scope === "all" ? "active" : undefined}
+                  aria-pressed={scope === "all"}
                   onClick={() => setScope("all")}
                 >
                   All users
@@ -570,6 +553,7 @@ export default function UsageAnalyticsPanel({
                 <button
                   type="button"
                   className={scope === "mine" ? "active" : undefined}
+                  aria-pressed={scope === "mine"}
                   onClick={() => setScope("mine")}
                 >
                   My usage
@@ -578,37 +562,22 @@ export default function UsageAnalyticsPanel({
             )}
 
             {data && data.filters.teams.length > 0 && (
-              <select
-                className="an-select"
-                aria-label="Filter by team"
+              <SearchSelect
+                label="Teams"
+                options={[{ value: "", label: "All teams" }, ...data.filters.teams.map(team => ({ value: team.id, label: team.label }))]}
                 value={teamId}
-                onChange={e => setTeamId(e.target.value)}
-              >
-                <option value="">All teams</option>
-                {data.filters.teams.map(team => (
-                  <option key={team.id} value={team.id}>{team.label}</option>
-                ))}
-              </select>
+                onChange={setTeamId}
+              />
             )}
 
             {data && data.filters.harnesses.length > 0 && (
-              <select
-                className="an-select"
-                aria-label="Filter by harness"
-                value={harnessId}
-                onChange={e => setHarnessId(e.target.value)}
-              >
-                <option value="">All harnesses</option>
-                {data.filters.harnesses.map(h => (
-                  <option key={h} value={h}>{h}</option>
-                ))}
-              </select>
+              <SearchSelect label="Harnesses" options={harnessOptions} value={harnessId} onChange={setHarnessId} />
             )}
           </div>
 
           {data && (
             <span className="an-range-label">
-              {formatShortDate(data.range.startDate)} - {formatShortDate(data.range.endDate)} ({timeZoneLabel(data.range.timeZone ?? "UTC")})
+              {formatShortDate(data.range.startDate)} – {formatShortDate(data.range.endDate)} ({timeZoneLabel(data.range.timeZone ?? "UTC")})
             </span>
           )}
         </div>
@@ -625,18 +594,17 @@ export default function UsageAnalyticsPanel({
           </div>
         )}
 
-
         {loading && !data ? (
-          <div className="an-loading">Loading usage analytics...</div>
+          <div className="an-loading">Loading usage analytics…</div>
         ) : !data ? null : (
-          <>
+          <div className={refreshing ? "an-results pending" : "an-results"} aria-busy={refreshing}>
             <section className="an-card an-hero-card" aria-label="Spend by software factory area">
               <div className="an-hero-top">
                 <div className="an-hero-spend">
                   <div className="an-hero-figure-row">
                     <span className="an-hero-amount">{formatUsd(data.summary.totalSpendUsd)}</span>
                     {spendDelta && (
-                      <span className={`an-delta ${spendDelta.tone}`}>{spendDelta.text}</span>
+                      <span className="an-delta">{spendDelta} vs previous {data.range.days} days</span>
                     )}
                   </div>
                   <span className="an-hero-sub">
@@ -652,17 +620,21 @@ export default function UsageAnalyticsPanel({
                     <strong className="an-hero-stat-value">{formatUsd(data.summary.costPerPrUsd)}</strong>
                     <span className="an-hero-stat-sub">{data.summary.prsCreatedCount} opened</span>
                   </div>
-                  <div className="an-hero-stat an-hero-stat-accent">
+                  <div className="an-hero-stat">
                     <span className="an-hero-stat-label">
                       <GitMerge size={13} /> Cost per merged PR
                     </span>
                     <strong className="an-hero-stat-value">{formatUsd(data.summary.costPerMergedPrUsd)}</strong>
                     <span className="an-hero-stat-sub">
-                      {data.summary.prsMergedCount} merged · {formatPercent(data.summary.mergeRate)} rate
+                      {data.summary.prsMergedCount > 0
+                        ? `${data.summary.prsMergedCount} merged (${formatPercent(data.summary.mergeRate)})`
+                        : "No merges recorded"}
                     </span>
                   </div>
                   <div className="an-hero-stat">
-                    <span className="an-hero-stat-label">Cost per session</span>
+                    <span className="an-hero-stat-label">
+                      <MessageSquare size={13} /> Cost per session
+                    </span>
                     <strong className="an-hero-stat-value">{formatUsd(data.summary.costPerSessionUsd)}</strong>
                     <span className="an-hero-stat-sub">
                       {formatPercent(data.summary.sessionsWithPrRate)} opened a PR
@@ -698,22 +670,27 @@ export default function UsageAnalyticsPanel({
                     <button
                       key={row.feature}
                       type="button"
+                      aria-pressed={isSelected}
                       className={`an-legend-item${isSelected ? " active" : ""}${feature && !isSelected ? " dimmed" : ""}`}
                       onClick={() => setFeature(prev => prev === row.feature ? "" : row.feature)}
                     >
                       <span className="an-legend-dot" style={{ backgroundColor: FEATURE_META[row.feature].color }} />
                       <span className="an-legend-label">{row.label}</span>
-                      <span className="an-legend-val">{formatUsd(row.spendUsd)}</span>
+                      {(!feature || isSelected) && <span className="an-legend-val">{formatUsd(row.spendUsd)}</span>}
                     </button>
                   )
                 })}
-                <span className="an-legend-cumulative">
-                  <span className="an-legend-line" />
-                  Cumulative
-                </span>
+                <div className="an-segmented an-chart-mode" role="group" aria-label="Chart view">
+                  {(["daily", "cumulative"] as const).map(option => (
+                    <button key={option} type="button" className={chartMode === option ? "active" : undefined}
+                      aria-pressed={chartMode === option} onClick={() => setChartMode(option)}>
+                      {option === "daily" ? "Daily" : "Cumulative"}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              <StackedSpendChart daily={data.daily} selectedFeature={feature} />
+              <StackedSpendChart daily={data.daily} mode={chartMode} selectedFeature={feature} />
             </section>
 
             <section className="an-card an-table-card">
@@ -744,7 +721,7 @@ export default function UsageAnalyticsPanel({
                     className={tab === "models" ? "active" : undefined}
                     onClick={() => setTab("models")}
                   >
-                    Models &amp; Harnesses <span>{data.models.length}</span>
+                    Models and harnesses
                   </button>
                 </div>
 
@@ -752,7 +729,7 @@ export default function UsageAnalyticsPanel({
                   <SearchField
                     value={search}
                     onChange={setSearch}
-                    placeholder={tab === "users" ? "Search users or emails..." : "Search sessions, features, PRs..."}
+                    placeholder={tab === "users" ? "Search users or emails" : "Search sessions, features, PRs"}
                   />
                 )}
               </div>
@@ -781,33 +758,12 @@ export default function UsageAnalyticsPanel({
                     <table className="an-table an-users-table">
                       <thead>
                         <tr>
-                          <th>Email</th>
-                          <th>Name</th>
-                          <th className="num">
-                            <button type="button" className={userSortBy === "spendUsd" ? "active" : undefined} onClick={() => toggleUserSort("spendUsd")}>
-                              Total cost <ArrowUpDown size={11} />
-                            </button>
-                          </th>
-                          <th className="num">
-                            <button type="button" className={userSortBy === "sessionsCount" ? "active" : undefined} onClick={() => toggleUserSort("sessionsCount")}>
-                              Sessions created <ArrowUpDown size={11} />
-                            </button>
-                          </th>
-                          <th className="num">
-                            <button type="button" className={userSortBy === "costPerSessionUsd" ? "active" : undefined} onClick={() => toggleUserSort("costPerSessionUsd")}>
-                              $ per session <ArrowUpDown size={11} />
-                            </button>
-                          </th>
-                          <th className="num">
-                            <button type="button" className={userSortBy === "costPerPrUsd" ? "active" : undefined} onClick={() => toggleUserSort("costPerPrUsd")}>
-                              Cost / PR <ArrowUpDown size={11} />
-                            </button>
-                          </th>
-                          <th className="num">
-                            <button type="button" className={userSortBy === "costPerMergedPrUsd" ? "active" : undefined} onClick={() => toggleUserSort("costPerMergedPrUsd")}>
-                              Cost / merged PR <ArrowUpDown size={11} />
-                            </button>
-                          </th>
+                          <th>User</th>
+                          <SortHeader sort={userSort} column="spendUsd">Total cost</SortHeader>
+                          <SortHeader sort={userSort} column="sessionsCount">Sessions</SortHeader>
+                          <SortHeader sort={userSort} column="costPerSessionUsd">Cost / session</SortHeader>
+                          <SortHeader sort={userSort} column="costPerPrUsd">Cost / PR</SortHeader>
+                          <SortHeader sort={userSort} column="costPerMergedPrUsd">Cost / merged PR</SortHeader>
                           <th className="an-size-col">
                             <button
                               type="button"
@@ -825,18 +781,17 @@ export default function UsageAnalyticsPanel({
                               onClick={() => setExpandSizeLegend(v => !v)}
                             >
                               {expandSizeLegend ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                              Sessions with merged PRs by size
+                              Merged by size
                             </button>
                           </th>
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredUsers.map(userRow => (
+                        {filteredUsers.slice(0, shown).map(userRow => (
                           <tr key={userRow.userId}>
-                            <td className="an-email-cell">{userRow.email || userRow.userId}</td>
-                            <td className="an-name-cell">
-                              <strong>{userRow.name}</strong>
-                              {userRow.teamLabel && <span className="an-sub-inline">{userRow.teamLabel}</span>}
+                            <td className="an-person-cell">
+                              <strong title={userRow.name}>{userRow.name}</strong>
+                              <UserDetail email={userRow.email === userRow.name ? null : userRow.email} team={userRow.teamLabel} />
                             </td>
                             <td className="num strong">{formatUsd(userRow.spendUsd)}</td>
                             <td className="num">{userRow.sessionsCount.toLocaleString("en-US")}</td>
@@ -853,6 +808,7 @@ export default function UsageAnalyticsPanel({
                         ))}
                       </tbody>
                     </table>
+                    <ShowMore shown={shown} total={filteredUsers.length} onMore={showMore} />
                   </div>
                 )
               )}
@@ -870,38 +826,17 @@ export default function UsageAnalyticsPanel({
                       <thead>
                         <tr>
                           <th>Session</th>
-                          <th>Area</th>
                           <th>User</th>
                           <th>Harness / Model</th>
-                          <th>
-                            <button type="button" onClick={() => toggleSessionSort("prs")}>
-                              Pull requests <ArrowUpDown size={11} />
-                            </button>
-                          </th>
-                          <th className="num">
-                            <button type="button" onClick={() => toggleSessionSort("spendUsd")}>
-                              Spend <ArrowUpDown size={11} />
-                            </button>
-                          </th>
-                          <th className="num">
-                            <button type="button" onClick={() => toggleSessionSort("costPerPrUsd")}>
-                              Cost / PR <ArrowUpDown size={11} />
-                            </button>
-                          </th>
-                          <th className="num">
-                            <button type="button" onClick={() => toggleSessionSort("costPerMergedPrUsd")}>
-                              Cost / merged <ArrowUpDown size={11} />
-                            </button>
-                          </th>
-                          <th className="num">
-                            <button type="button" onClick={() => toggleSessionSort("createdAt")}>
-                              Created <ArrowUpDown size={11} />
-                            </button>
-                          </th>
+                          <SortHeader sort={sessionSort} column="prs" numeric={false}>Pull requests</SortHeader>
+                          <SortHeader sort={sessionSort} column="spendUsd">Spend</SortHeader>
+                          <SortHeader sort={sessionSort} column="costPerPrUsd">Cost / PR</SortHeader>
+                          <SortHeader sort={sessionSort} column="costPerMergedPrUsd">Cost / merged PR</SortHeader>
+                          <SortHeader sort={sessionSort} column="createdAt">Created</SortHeader>
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredSessions.map(session => (
+                        {filteredSessions.slice(0, shown).map(session => (
                           <tr key={session.id}>
                             <td className="an-session-cell">
                               <button
@@ -912,31 +847,29 @@ export default function UsageAnalyticsPanel({
                               >
                                 {session.title || session.id}
                               </button>
-                            </td>
-                            <td>
-                              <span className="an-area-pill">
-                                <i style={{ backgroundColor: FEATURE_META[session.feature].color }} />
+                              <span className="an-sub an-area">
+                                <i className="an-legend-dot" style={{ backgroundColor: FEATURE_META[session.feature].color }} />
                                 {FEATURE_META[session.feature].label}
                               </span>
                             </td>
                             <td>
-                              <div className="an-user-cell">
-                                <span>{session.userName}</span>
+                              <div className="an-person-cell">
+                                <span title={session.userName}>{session.userName}</span>
                                 {session.teamLabel && <span className="an-sub">{session.teamLabel}</span>}
                               </div>
                             </td>
                             <td>
-                              <div className="an-harness-cell">
+                              <div className="an-person-cell">
                                 <span className="an-harness-badge">
                                   <HarnessLogo harnessId={session.harnessId} size={13} />
                                   {session.harnessId}
                                 </span>
-                                <span className="an-sub an-mono">{session.modelId}</span>
+                                <span className="an-sub an-mono" title={session.modelId}>{session.modelId}</span>
                               </div>
                             </td>
                             <td>
                               {session.prs.length === 0 ? (
-                                <span className="an-empty-cell">--</span>
+                                <span className="an-empty-cell">–</span>
                               ) : (
                                 <div className="an-pr-list">
                                   {session.prs.map(pr => (
@@ -964,6 +897,7 @@ export default function UsageAnalyticsPanel({
                         ))}
                       </tbody>
                     </table>
+                    <ShowMore shown={shown} total={filteredSessions.length} onMore={showMore} />
                   </div>
                 )
               )}
@@ -975,7 +909,8 @@ export default function UsageAnalyticsPanel({
                     {data.models.length === 0 ? (
                       <p className="an-empty-note">No model usage recorded in this window.</p>
                     ) : (
-                      <table className="an-table">
+                      <>
+                      <div className="an-table-scroll"><table className="an-table">
                         <thead>
                           <tr>
                             <th>Model</th>
@@ -986,7 +921,7 @@ export default function UsageAnalyticsPanel({
                           </tr>
                         </thead>
                         <tbody>
-                          {data.models.map(model => (
+                          {data.models.slice(0, shown).map(model => (
                             <tr key={model.modelId}>
                               <td>
                                 <div className="an-user-cell">
@@ -1001,7 +936,9 @@ export default function UsageAnalyticsPanel({
                             </tr>
                           ))}
                         </tbody>
-                      </table>
+                      </table></div>
+                      <ShowMore shown={shown} total={data.models.length} onMore={showMore} />
+                      </>
                     )}
                   </div>
 
@@ -1010,7 +947,7 @@ export default function UsageAnalyticsPanel({
                     {data.harnesses.length === 0 ? (
                       <p className="an-empty-note">No harness activity recorded in this window.</p>
                     ) : (
-                      <table className="an-table">
+                      <div className="an-table-scroll"><table className="an-table">
                         <thead>
                           <tr>
                             <th>Harness</th>
@@ -1036,13 +973,13 @@ export default function UsageAnalyticsPanel({
                             </tr>
                           ))}
                         </tbody>
-                      </table>
+                      </table></div>
                     )}
                   </div>
                 </div>
               )}
             </section>
-          </>
+          </div>
         )}
       </div>
     </div>
