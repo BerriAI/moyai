@@ -281,7 +281,7 @@ Moyai uses authorization code with S256 PKCE and signs hosted requests with a pe
 
 In an interactive session with delegated LiteLLM access, the harness keeps its selected chat model. Scripts can use `MOYAI_LITELLM_BASE_URL` (already includes `/v1`) and `MOYAI_LITELLM_API_KEY` as a bearer token. These connect to a runner-local relay that checks the current turn and the user's model list for each request. A shared service account or a password login cannot grant script access.
 
-Use `GET /models` to discover available models. The relay accepts `POST` requests to `/responses`, `/chat/completions`, `/messages`, `/embeddings`, `/images/generations`, `/images/edits` and `/audio/transcriptions`. Use multipart form data for edits and transcriptions. Scripts handle their own output files. Use `generate_image` for a private preview in the transcript.
+Use `GET /models` to discover available models. Scripts can call any inference endpoint the gateway serves, including `/videos`, `/audio/speech` and `/rerank`. With LiteLLM sign-in, provider passthroughs such as `/fal_ai` also work from the same host without `/v1`, and LiteLLM decides which routes the login can reach. Sign-in through your own identity provider carries the user's full gateway role, so Moyai limits those scripts to standard `/v1` inference routes. MCP and gateway administration are never available here. Realtime WebSockets are not supported. Scripts handle their own output files. Use `generate_image` for a private preview in the transcript.
 
 ## Slack workspace bot
 

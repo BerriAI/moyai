@@ -238,6 +238,11 @@ export class AccountLogin implements DelegatedGatewayLogin {
     return login.request(userId, path, init, revision)
   }
 
+  /** Describes the credential `exchange` sends. Organization identity provider tokens carry the user's full role. */
+  async routeLimited(userId: string, revision?: string) {
+    return await (await this.login()).routeLimited?.(userId, revision) ?? false
+  }
+
   private async assertActive(identity: AuthUser) {
     if ((await findDirectoryUser(this.store, directoryId(identity)))?.disabled) throw new SignInRequired("Your Moyai account is disabled.")
   }
