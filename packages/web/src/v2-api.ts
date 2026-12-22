@@ -16,6 +16,7 @@ import type {
   Connection,
   ComputerAction,
   ComputerState,
+  DesktopSignInRequest,
   CatalogConnector,
   GatewayMcpServer,
   GatewayOptionsInput,
@@ -205,6 +206,8 @@ export const api = {
   claimAdmin: () => req<{ user: MoyaiUser }>("/api/auth/setup", { method: "POST" }),
   passwordSignIn: (email: string, password: string) =>
     req<{ user: MoyaiUser }>("/api/auth/password", { method: "POST", body: JSON.stringify({ email, password }) }),
+  desktopSignIn: (request: DesktopSignInRequest) =>
+    req<{ url: string }>("/api/auth/desktop", { method: "POST", body: JSON.stringify(request) }),
   personalGateway: () => req<{ enabled: boolean; connected: boolean; revision: string; url: string }>("/api/settings/gateway-key"),
   changeGatewayKey: (accountId: string, revision: string, token?: string) =>
     req<{ connected: boolean; modelCount?: number }>("/api/settings/gateway-key", {

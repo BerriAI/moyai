@@ -1,14 +1,16 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
-import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
+import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
 import type { Approval, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
+import "./desktop.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
+import { DesktopSignIn } from "./components/DesktopSignIn"
 import { Sidebar } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
@@ -34,6 +36,7 @@ import {
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
+import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
@@ -808,6 +811,13 @@ function App({ account, onAccountChange }: {
       item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
     ))
   }, [])
+  useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
+    newSession: () => navigateSession(null),
+    showSessions: () => {
+      setSessionsCollapsed(false)
+      if (activeTab !== "sessions") navigateSession(activeSessionId)
+    },
+  })
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
@@ -1109,10 +1119,14 @@ function App({ account, onAccountChange }: {
   )
 }
 
-function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackReturn> }) {
+function Root({ initialSlack, initialDesktop }: {
+  initialSlack: ReturnType<typeof readSlackReturn>; initialDesktop: ReturnType<typeof readDesktopRequest>
+}) {
   React.useLayoutEffect(initializeAppearance, [])
   const [slack, setSlack] = React.useState(initialSlack)
+  const [desktopRequest, setDesktopRequest] = React.useState(initialDesktop)
   return <GatewaySignIn>{(account, update) => {
+    if (desktopRequest) return <DesktopSignIn request={desktopRequest} account={account?.email || account?.name} onDone={() => setDesktopRequest(null)} />
     if (!slack) return <AccountQueries><App account={account} onAccountChange={update} /></AccountQueries>
     const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
     return slack.signIn ? <SlackSignIn {...props} surface={slack.surface} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
@@ -1146,10 +1160,14 @@ const slackReturn = readSlackReturn(slackFragment)
 // The private token must not stay in the address bar.
 if (parseSlackReturn(slackFragment)) history.replaceState(history.state, "", location.pathname + location.search)
 
+const desktopRequest = readDesktopRequest(location)
+if (location.pathname === DESKTOP_SIGN_IN_PATH) history.replaceState(history.state, "", "/")
+if (desktop) document.documentElement.dataset.desktop = desktop.platform
+
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={error => chunkReloadPending || (isChunkLoadError(error) && reloadOnceOnChunkError(chunkReloadDeps))}>
     <BrowserRouter>
-      <Root initialSlack={slackReturn} />
+      <Root initialSlack={slackReturn} initialDesktop={desktopRequest} />
     </BrowserRouter>
   </ErrorBoundary>,
 )
