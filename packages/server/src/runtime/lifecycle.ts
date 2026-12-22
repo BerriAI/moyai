@@ -3072,13 +3072,10 @@ export class SessionOrchestrator {
   async deleteSession(sessionId: string) {
     const session = await this.store.getSession(sessionId)
     if (!session) return false
-    // A checkpoint only saves the workspace for a later turn, so deleting the session supersedes it.
-    // An in-flight checkpoint then loses ownership when it tries to finish.
-    if (["allocating", "running", "waiting_approval"].includes(session.status)) {
+    if (["allocating", "running", "waiting_approval", "checkpointing"].includes(session.status)) {
       throw Object.assign(new Error("Stop the active task before deleting this session."), { statusCode: 409 })
     }
     if (session.sandboxId) await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint ?? undefined, sessionId)
-    this.idleCheckpointRetries.delete(sessionId)
     return this.store.deleteSession(sessionId)
   }
 
@@ -3955,11 +3952,13 @@ export class SessionOrchestrator {
     } catch (error) {
       if (!isUnusableSandbox(error) && !(error instanceof SandboxNotReady || error instanceof SessionBusy)) {
         // A workspace that cannot be archived fails the same way every time. Retrying each tick keeps the
-        // session in "checkpointing" almost continuously. Stay under the renewed lease so the sandbox survives.
+        // session in "checkpointing" almost continuously, which also blocks deletion. The delay starts when
+        // the attempt fails and stays under the renewed lease so the sandbox survives. Each replica keeps
+        // its own delays, so N replicas retry at most N times per delay.
         const failures = previousFailures + 1
         const capMs = Math.min(IDLE_CHECKPOINT_RETRY_MAX_MS, blueprint ? leaseSeconds(blueprint, runtime) * 500 : IDLE_CHECKPOINT_RETRY_MAX_MS)
         const delayMs = Math.min(IDLE_CHECKPOINT_RETRY_BASE_MS * 2 ** (failures - 1), capMs)
-        this.idleCheckpointRetries.set(s.id, { sandboxId: s.sandboxId, lastActiveAt: s.lastActiveAt, failures, retryAt: now + delayMs })
+        this.idleCheckpointRetries.set(s.id, { sandboxId: s.sandboxId, lastActiveAt: s.lastActiveAt, failures, retryAt: Date.now() + delayMs })
       }
       if (isUnusableSandbox(error)) {
         if (await this.forgetDeletedSandbox(s).catch(() => false)) {
@@ -4002,6 +4001,8 @@ export class SessionOrchestrator {
     for (const s of sessions) {
       if (await this.reapIdleSession(s, now)) released += 1
     }
+    const live = new Set(sessions.map(s => s.id))
+    for (const id of this.idleCheckpointRetries.keys()) if (!live.has(id)) this.idleCheckpointRetries.delete(id)
     return released
   }
 }
