@@ -10,6 +10,7 @@ import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import { equalSecret } from "./secret.js"
 import { SecretBox } from "../workspace/messages.js"
+import { changeGitLabMergeRequest, gitlabMergeRequestDetails, type GitLabClient } from "./gitlab-merge-request.js"
 import { repoKey, validRepoPath } from "./registry.js"
 import type {
   AccountFacet, ChangeDetails, ChangeFacet, ChangeRef, CredentialFacet, GitAccountStatus, GitEvent, GitProvider,
@@ -291,7 +292,26 @@ export class GitLabProvider implements GitProvider {
       forBranch: (userId, repo, branch) => this.forBranch(userId, repo, branch),
       open: (userId, input, push, assertActive, mode) => this.open(userId, input, push, assertActive, mode),
       urlToRef: url => this.urlToRef(url),
+      review: async (userId, ref) => {
+        const { settings, client } = await this.mergeRequestClient(ref.repo)
+        const user = await this.userToken(userId, settings)
+        return gitlabMergeRequestDetails(client, { read: user ?? await this.token(userId, "user-or-app", settings), user }, repoKey(ref.repo), ref)
+      },
+      // Never the bot: a merge or close carries the user's own name.
+      change: async (userId, ref, action) => {
+        const { settings, client } = await this.mergeRequestClient(ref.repo)
+        await changeGitLabMergeRequest(client, await this.token(userId, "linked-user", settings), ref, action)
+      },
     }
+  }
+
+  /** The connected instance's client. Refuses a repository on another host, so a token never goes to the wrong one. */
+  private async mergeRequestClient(repo: RepoRef): Promise<{ settings: StoredSettings; client: GitLabClient }> {
+    const settings = await this.requireSettings()
+    if (!this.matchesHost(settings, repo)) {
+      throw new GitAccessError("GitLab instance configuration changed. Retry the request.", 409)
+    }
+    return { settings, client: { origin: settings.url, api: (path, token, init) => this.api(settings.url, path, token, init), apiError } }
   }
 
   private requireSecret(): void {
