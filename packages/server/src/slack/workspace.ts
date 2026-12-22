@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
@@ -23,7 +24,7 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { HarnessPolicyConfig } from "../harness-policy.js"
 import type { Store } from "../db/store.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, WorkspaceAccessRevoked, WorkspaceError, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, WorkspaceAccessRevoked, WorkspaceError, type WorkspaceContext, type WorkspaceMessages, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
 import { AgentChatSurface } from "../agentchat/surface.js"
 import type { AgentChatReceipt, AgentChatReply, ConversationRef } from "../agentchat/types.js"
 import { slackDefinition } from "./definition.js"
@@ -328,7 +329,16 @@ const controlThread = ({ channel, threadTs }: Pick<SlackClick, "channel" | "thre
 const ownedBy = (session: Pick<Session, "userId" | "teamId">, viewer: Pick<AuthUser, "id" | "teamId">) =>
   session.userId === viewer.id && session.teamId === viewer.teamId
 
+const listedTtlMs = 60_000
+const unlistedTtlMs = 10_000
+const listedPassMs = 5_000
+const listedDeadlineMs = 2_000
+const chunk = <T>(items: T[], size: number) =>
+  Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size))
+
 export class SlackWorkspace extends AgentChatSurface {
+  private readonly listed = new Map<string, { allowed: boolean; until: number }>()
+  private readonly listing = new Map<string, Promise<void>>()
   readonly managed: ManagedApps
   private readonly threads: SlackThreadEvents
   private readonly notices: SlackNotices
@@ -474,6 +484,46 @@ export class SlackWorkspace extends AgentChatSurface {
     return { thread: { ...thread, threadTs: thread.threadTs }, sender }
   }
 
+  // The sessions this viewer may still open, for their sidebar. It refreshes often, so each answer is kept
+  // briefly. Opening a session or sending a message checks again. A slow Slack must not hold up the viewer's
+  // own sessions: past the deadline the rest are `pending`, and the check goes on for the next request.
+  async participating<T extends Pick<Session, "id" | "userId" | "teamId">>(viewer: Pick<AuthUser, "id" | "teamId">, sessions: T[]) {
+    const now = Date.now()
+    for (const [key, { until }] of this.listed) if (until < now) this.listed.delete(key)
+    const viewerKey = JSON.stringify([viewer.id, viewer.teamId])
+    const known = new Map(sessions.map(session => [session.id, this.listed.get(viewerKey + session.id)?.allowed]))
+    const unchecked = () => sessions.filter(session => (known.get(session.id) ?? this.listed.get(viewerKey + session.id)) === undefined)
+    let pending: string[] = []
+    if (unchecked().length) {
+      const running = this.listing.get(viewerKey)
+      const check = running ?? this.checkListed(viewer, unchecked(), viewerKey).finally(() => this.listing.delete(viewerKey))
+      if (!running) this.listing.set(viewerKey, check)
+      const late = await Promise.race([check.then(() => false), delay(listedDeadlineMs, true)])
+      // Another request's check may not have covered every session. A failed one is retried on the next refresh.
+      if (late || running) pending = unchecked().map(session => session.id)
+    }
+    return { sessions: sessions.filter(session => known.get(session.id) ?? this.listed.get(viewerKey + session.id)?.allowed), pending }
+  }
+
+  private async checkListed(viewer: Pick<AuthUser, "id" | "teamId">, sessions: Pick<Session, "id" | "userId" | "teamId">[], viewerKey: string) {
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId) return
+    const { installation } = settings
+    const sender = await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })
+    if (!sender) return
+    // Reading an owner's conversations is the expensive part, so read them once per owner.
+    const owners = new Map<string, ReturnType<WorkspaceMessages["conversations"]>>()
+    for (const batch of chunk(sessions, 10)) await Promise.all(batch.map(async session => {
+      const owner = JSON.stringify([session.userId, session.teamId])
+      if (!owners.has(owner)) owners.set(owner, this.messages.conversations(installation, { id: session.userId, teamId: session.teamId }))
+      const thread = this.boundThread(settings, session.id, await owners.get(owner)!)
+      // Reuse a membership answer only within this pass, so the two caches never add up. An error is not an answer.
+      const allowed = thread ? await this.steering.mayJoin(thread, session, sender, { maxAgeMs: listedPassMs }).catch(() => undefined) : false
+      if (allowed === undefined) return
+      this.listed.set(viewerKey + session.id, { allowed, until: Date.now() + (allowed ? listedTtlMs : unlistedTtlMs) })
+    }))
+  }
+
   // A participant's web message takes the same path as their Slack reply: post it in the thread
   // under their name, then admit that post as if they had mentioned the bot there.
   async participantMessage(
@@ -567,9 +617,14 @@ export class SlackWorkspace extends AgentChatSurface {
   async threadFor(session: Pick<Session, "id" | "userId" | "teamId">): Promise<SlackThread | null> {
     const settings = await this.current()
     if (!settings?.botToken || !settings.workspaceId) return null
-    const owner = { id: session.userId, teamId: session.teamId }
-    const bindings = await this.messages.conversations(settings.installation, owner)
-    const binding = bindings.find(b => b.sessionId === session.id && !b.conversationId.startsWith("bot-"))
+    return this.boundThread(settings, session.id, await this.messages.conversations(settings.installation, { id: session.userId, teamId: session.teamId }))
+  }
+
+  private boundThread(
+    settings: SlackSettings, sessionId: string, bindings: Awaited<ReturnType<WorkspaceMessages["conversations"]>>,
+  ): SlackThread | null {
+    if (!settings.workspaceId) return null
+    const binding = bindings.find(b => b.sessionId === sessionId && !b.conversationId.startsWith("bot-"))
     if (!binding) return null
     const [channel, threadTs] = binding.conversationId.split(":")
     const openingTs = binding.openingMessageId?.split(":")[1]

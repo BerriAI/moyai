@@ -31,7 +31,7 @@ import { canUseBot } from "../runtime/bot-access.js"
 import type { SkillsHub } from "../gateway/skills.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
-import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
+import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { captureSessionFeedback } from "../session-feedback.js"
@@ -110,6 +110,21 @@ export function registerSessionRoutes(
     const owner = await findDirectoryUser(store, session.userId)
     return { sharedBy: owner?.name || owner?.email || "a teammate",
       folderId: null, pinned: false, boardStage: null, backlogDraft: null }
+  }
+  // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
+  async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
+    if (!slack) return { sessions: [], pending: [] }
+    try {
+      const { sessions: joined, pending } = await slack.participating(user, await store.participatedSessions(user.id, PARTICIPATED_LIMIT))
+      const owners = new Map<string, ReturnType<typeof sharedFields>>()
+      return { pending, sessions: await Promise.all(joined.map(async session => {
+        if (!owners.has(session.userId)) owners.set(session.userId, sharedFields(session))
+        return { ...session, ...await owners.get(session.userId) }
+      })) }
+    } catch (error) {
+      console.warn("Shared sessions are missing from a session list", error)
+      return { sessions: [], pending: [] }
+    }
   }
   let draining = false
   app.addHook("preClose", async () => {
@@ -211,10 +226,13 @@ export function registerSessionRoutes(
   app.get("/api/sessions", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const [sessions, folders] = await Promise.all([
-      store.listSessions(user.id, { sidebar: true }).then(attachGoals), store.listFolders(user.id),
+    const [owned, shared, folders] = await Promise.all([
+      store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })) }
+    const sessions = await attachGoals([...owned, ...shared.sessions])
+    return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
+      // Slack was slow about these. The client asks again shortly.
+      ...(shared.pending.length && { sharedPending: shared.pending }) }
   })
 
   app.get("/api/sessions/stream", async (request, reply) => {

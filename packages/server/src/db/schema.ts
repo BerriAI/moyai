@@ -515,6 +515,8 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
   AND NULLIF(legacy.payload->'source'->>'senderId', '') IS NOT NULL
   AND (legacy.payload->'source'->>'ownerId' IS NULL
     OR legacy.payload->'source'->>'ownerId' = legacy.payload->'source'->>'senderId')`,
+`CREATE INDEX IF NOT EXISTS runs_initiator ON runs (initiator_user_id, session_id) WHERE initiator_user_id IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS sessions_linked_from ON sessions (linked_from_session_id) WHERE linked_from_session_id IS NOT NULL`,
 `CREATE TABLE IF NOT EXISTS request_budgets (
   subject TEXT NOT NULL,
   bucket TEXT NOT NULL,

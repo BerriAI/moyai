@@ -12,6 +12,8 @@ Install the Moyai bot in your Slack workspace. You need a Moyai admin who can in
 
 Anyone who can steer a channel session by replying in its thread can also open its Moyai link: a member of that channel with a linked Slack profile, unless the owner chose **Only me** and has not allowed them. They see the whole session, including tool activity, files, and messages from before it was synced to Slack.
 
+Once they send a message, from Slack or the web, the session appears under **Recent** in their sidebar as **Started by** its owner for as long as they can open it.
+
 Their web messages are posted in the Slack thread under their name and handled like a mention there. Settings, approvals, previews, Computer, and stopping or deleting the session stay with the owner. DM sessions and individual bot sessions are never shared this way.
 
 ## Install an individual bot

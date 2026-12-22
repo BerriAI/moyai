@@ -3,7 +3,7 @@ import { createHmac, randomUUID } from "node:crypto"
 import { test } from "node:test"
 import Fastify from "fastify"
 import fastifyCookie from "@fastify/cookie"
-import { ATTACHMENT_PROMPT, BotSchema, RunSchema } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, BotSchema, RunSchema, type Session } from "@moyai/shared"
 import { WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError, WebAPIRequestError, WebClient, type KnownBlock } from "@slack/web-api"
 import { SlackNotices } from "./notices.js"
 import { postWebMessage } from "./sync.js"
@@ -116,6 +116,7 @@ async function setup(
       starts.push(params)
       const run = RunSchema.parse({
         ...params, id: randomUUID(), status: "completed", modelId: config.defaultModel,
+        initiatorUserId: params.initiator?.userId ?? null, initiatorSource: params.initiator?.source,
         harnessId: "codex", writerEpoch: 1, startedAt: now,
       })
       if (params.operationKey) runsByOp.set(`${params.sessionId}:${params.operationKey}`, run)
@@ -5523,8 +5524,8 @@ async function sharedWeb(t: import("node:test").TestContext) {
   registerSessionRoutes(app, dev, store, sessions, new LiteLLMGateway(config, login).skills, async () => null, workspace, workspace)
   t.after(() => app.close())
   const id = starts[0].sessionId
-  const as = (person: { id: string; subject: string; teamId: string }) => (method: "GET" | "POST" | "PATCH" | "DELETE", path = "", payload?: object) =>
-    app.inject({ method, url: `/api/sessions/${id}${path}`, payload, headers: { authorization: `Bearer ${signSessionToken({
+  const as = (person: { id: string; subject: string; teamId: string }) => (method: "GET" | "POST" | "PATCH" | "DELETE", path: string | null = "", payload?: object) =>
+    app.inject({ method, url: path === null ? "/api/sessions" : `/api/sessions/${id}${path}`, payload, headers: { authorization: `Bearer ${signSessionToken({
       ...person, name: person.id, email: `${person.id}@example.test`, role: "member" }, config.sessionSecret)}` } })
   const until = async (check: () => boolean) => {
     for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10))
@@ -5795,4 +5796,71 @@ test("a refusal names the session the thread moved to while the catalog loaded",
   }
   assert.match((await send(reply("1700.101", "!model missing-model", "U2")))!,
     /couldn’t find model `missing-model`.*Your session stays on Codex with model `openai\/gpt-5`\./)
+})
+
+test("the session list includes a teammate's session once this person has messaged it, while they can still open it", async t => {
+  const { id, guest, owner, slack, workspace, installation, send, reply, store } = await sharedWeb(t)
+  const list = async (person: typeof guest) => (await person("GET", null)).json().sessions as Session[]
+  assert.deepEqual(await list(guest), [])
+  await send(reply("1700.150", "from Slack"))
+  await store.updateSession(id, { pinned: true })
+  const [shared] = await list(guest)
+  assert.equal(shared.id, id)
+  assert.equal(shared.sharedBy, "a teammate")
+  assert.equal(shared.pinned, false)
+  assert.equal(shared.sandboxEndpoint, null)
+  const [own] = await list(owner)
+  assert.equal(own.sharedBy, undefined)
+  assert.equal(own.pinned, true)
+  const expire = () => { workspace["listed"].clear(); workspace.steering["recentMembers"].clear() }
+  slack.down = true
+  assert.equal((await list(guest)).length, 1, "a recent answer survives a Slack outage")
+  expire()
+  assert.deepEqual(await list(guest), [])
+  assert.equal((await list(owner)).length, 1)
+  slack.down = false
+  expire()
+  assert.equal((await list(guest)).length, 1)
+  expire()
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  assert.deepEqual(await list(guest), [])
+})
+
+test("a slow Slack holds up neither this person's own sessions nor the finished check that follows", async t => {
+  const { id, guest, send, reply, workspace, controls, store, sessions, teammate } = await sharedWeb(t)
+  await send(reply("1700.150", "from Slack"))
+  await sessions.createSession({ title: "Mine", userId: teammate.id, teamId: teammate.teamId })
+  workspace.steering["recentMembers"].clear()
+  let release!: () => void
+  controls.lookup = () => new Promise(resolve => { release = resolve })
+  const list = async () => (await guest("GET", null)).json() as { sessions: Session[]; sharedPending?: string[] }
+  const started = Date.now()
+  const early = await list()
+  assert.ok(Date.now() - started < 4_000)
+  assert.deepEqual([early.sessions.map(session => session.title), early.sharedPending], [["Mine"], [id]])
+  release()
+  controls.lookup = async () => {}
+  const complete = await list()
+  assert.equal(complete.sessions.length, 2)
+  assert.equal(complete.sharedPending, undefined)
+  // A sidebar recheck that fails leaves the answer that opening the session relies on.
+  const recent = workspace.steering["recentMembers"]
+  for (const entry of recent.values()) entry.checkedAt -= 10_000
+  workspace["listed"].clear()
+  controls.lookup = async () => { throw new Error("Slack is unavailable") }
+  assert.equal((await list()).sessions.length, 1)
+  assert.equal((await guest("GET")).statusCode, 200)
+  controls.lookup = async () => {}
+  // A participant's list also wakes when the owner's goal changes, which leaves the session row alone.
+  const received: Session[][] = []
+  const stop = sessions.watchSessions(teammate.id, next => { received.push(next) }, () => {})
+  t.after(stop)
+  const settle = () => new Promise(resolve => setTimeout(resolve, 30))
+  await settle()
+  const before = received.length
+  const shared = complete.sessions.find(session => session.sharedBy)!
+  t.mock.method(store, "listGoals", async () => [{ sessionId: shared.id, userId: user.id, updatedAt: "2026-12-22T00:00:00Z" }] as never)
+  store["notifyUserSessions"](teammate.id)
+  await settle()
+  assert.equal(received.length, before + 1)
 })

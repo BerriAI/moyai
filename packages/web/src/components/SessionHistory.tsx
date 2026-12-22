@@ -84,7 +84,7 @@ export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
   return sessions.map(session => {
     const message = session.lastUserMessage
     const sent = new Date(message?.at ?? session.createdAt)
-    const isSlack = slack.has(session.id)
+    const isSlack = Boolean(session.sharedBy) || slack.has(session.id)
     const text = message?.text ?? ""
     const title = session.titleEdited ? session.title : displayTitle(session.title, isSlack, text)
     // An automatic title is usually just the beginning of the first message.
@@ -154,12 +154,14 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       <span className="session-byline">
         <time className="session-state" data-tone={tone} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
+        {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
         {prs > 0 && <span className="session-prs" aria-label={`${prs} pull request${prs === 1 ? "" : "s"}`}>
           <GitPullRequest size={12} aria-hidden />{prs}</span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
     </button>
-    <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}
+    {/* Only the owner organizes, renames or deletes a session. */}
+    {!session.sharedBy && <><button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}
       aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
       {session.pinned ? <PinOff size={14} /> : <Pin size={14} />}
     </button>
@@ -168,7 +170,7 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to folder", session })}><FolderInput size={15} />Move to folder</DropdownMenu.Item>
       <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
       <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
-    </ActionsMenu>
+    </ActionsMenu></>}
   </div>
 }
 
