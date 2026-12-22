@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import type { TeamsSetupView, TeamsStatus, TeamsSubscription } from "@moyai/shared"
+import { stripTrailingSlashes } from "../gateway/url.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { TeamsAppInput, TeamsChat } from "./index.js"
 import { teamsAppPackage } from "./package.js"
@@ -93,7 +94,7 @@ export class TeamsSetup {
 
   constructor(private readonly teams: Teams, options: TeamsSetupOptions) {
     this.clientId = (options.clientId ?? TEAMS_SETUP_CLIENT_ID).trim()
-    this.publicUrl = options.publicUrl.replace(/\/+$/, "")
+    this.publicUrl = stripTrailingSlashes(options.publicUrl)
     this.fetcher = options.fetch ?? fetch
     this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)))
     this.now = options.now ?? Date.now
