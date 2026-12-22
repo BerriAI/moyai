@@ -45,23 +45,21 @@ final class DemoTests: XCTestCase {
     pause(1)
 
     // Move around the app from the sidebar.
-    for destination in ["Board", "All Bots", "Integrations"] {
+    for destination in ["Board", "All Bots", "Skills", "Integrations"] {
       openSidebar()
-      element(destination, types: [.button]).tap()
-      pause(2.2)
+      visit(destination)
     }
 
     // The app's chrome follows the UI's theme.
     openSidebar()
-    element("Light mode", types: [.button]).tap()
-    pause(2)
-    element("Home", types: [.button]).tap()
-    pause(2.5)
+    visit("Light mode")
     openSidebar()
-    element("Dark mode", types: [.button]).tap()
-    pause(1.5)
-    element("Home", types: [.button]).tap()
-    pause(2)
+    visit("Home")
+    pause(1)
+    openSidebar()
+    visit("Dark mode")
+    openSidebar()
+    visit("Home")
 
     try quickActionSearch()
   }
@@ -84,10 +82,26 @@ final class DemoTests: XCTestCase {
     pause(2.5)
   }
 
+  /// The mobile header's sidebar button ("Moyai: Expand sidebar", or "Open sidebar" in older builds).
   private func openSidebar() {
-    let toggle = web.buttons["Open sidebar"]
-    if toggle.waitForExistence(timeout: 5) { toggle.tap() }
+    let toggle = web.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'expand sidebar' OR label CONTAINS[c] 'open sidebar'")).firstMatch
+    // Absent while the sidebar is already open.
+    if toggle.waitForExistence(timeout: 3) { toggle.tap() }
     pause(0.9)
+  }
+
+  /// Taps a sidebar item when this server has it. Feature flags change the list.
+  private func visit(_ label: String) {
+    let item = web.buttons.matching(NSPredicate(format: "label ==[c] %@", label)).firstMatch
+    guard item.waitForExistence(timeout: 3) else { return closeSidebar() }
+    item.tap()
+    pause(2.2)
+  }
+
+  private func closeSidebar() {
+    let close = web.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'close sidebar' OR label CONTAINS[c] 'collapse sidebar'")).firstMatch
+    if close.waitForExistence(timeout: 1) { close.tap() }
+    pause(0.6)
   }
 
   /// A web element by its accessible name, whichever role WebKit reports for it.
