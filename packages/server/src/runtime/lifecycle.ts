@@ -1413,11 +1413,12 @@ export class SessionOrchestrator {
       const current = await tx.getRun(run.id)
       if (!current || current.finishedAt) return
       if (reclaimed && currentSession.sandboxId === session.sandboxId && currentSession.writerEpoch === session.writerEpoch) {
-        await tx.updateSession(session.id, lostWorkspace(currentSession))
+        await tx.updateSession(session.id, lostWorkspace(currentSession, timedOut ? undefined : sandboxReleasedMessage(currentSession)))
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
-      await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`)
+      await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`,
+        { submitted })
     })
   }
 
@@ -1459,7 +1460,7 @@ export class SessionOrchestrator {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
       await finish(run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
-        preserveSessionStatus: true,
+        preserveSessionStatus: true, submitted: true,
       })
       await tx.reconcileSessionStatusFromNewestRun(session.id)
       if (run.status !== "queued") return session
@@ -1595,7 +1596,7 @@ export class SessionOrchestrator {
         ),
       })
     } catch {
-      throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
+      throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.", 502, "runner_unreachable")
     }
     const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown } | null
     if (response.ok) return body
@@ -1607,7 +1608,8 @@ export class SessionOrchestrator {
         throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
-    throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
+    throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status,
+      response.status === 401 ? "runner_unauthorized" : undefined)
   }
 
   private async pushSessionBranch(
@@ -1673,7 +1675,7 @@ export class SessionOrchestrator {
       }
       const parsed = RunnerGitRebaseResult.safeParse(rebased)
       if (!parsed.success) {
-        throw new GitHubAccessError("The session workspace returned an invalid rebase response.")
+        throw new GitHubAccessError("The session workspace returned an invalid rebase response.", 502, "invalid_rebase_response")
       }
       commit = parsed.data.commit
       options.span?.setAttribute("moyai.pull_request.rebased", true)
@@ -2254,7 +2256,19 @@ export class SessionOrchestrator {
       : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     await store.expirePendingApprovals(run.id)
-    if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
+    // The next turn may run in a fresh native session that sees only the unanswered prompt, so tell it this turn died.
+    // Skip it when a later turn already completed, e.g. an older workflow's failure landing late.
+    const superseded = failed && submitted && (await store.listRuns(sessionId)).some(other =>
+      other.id !== run.id && other.status === "completed" && other.startedAt > run.startedAt)
+    const workspaceRestartNotice = failed && submitted && !superseded
+      ? failedTurnNotice(text, (await store.getSession(sessionId))?.workspaceRestartNotice)
+      : undefined
+    if (!preserveSessionStatus || workspaceRestartNotice) {
+      await store.updateSession(sessionId, {
+        ...(!preserveSessionStatus && { status: failed ? "failed" : "idle" }),
+        ...(workspaceRestartNotice && { workspaceRestartNotice }),
+      })
+    }
     const task = await store.getSession(sessionId)
     if (task?.automationId && task.taskKey === run.operationKey) {
       const completed = status === "completed"
@@ -3850,7 +3864,13 @@ function lostWorkspace(session: Session, workspaceRestartNotice?: string):
     sandboxEndpoint: null,
     sandboxBootId: null,
     nativeSessionId: session.latestCheckpointKey ? session.checkpointNativeSessionId ?? null : null,
-    ...(workspaceRestartNotice && { workspaceRestartNotice }),
+    ...(workspaceRestartNotice && {
+      // Keep pending notices; the newest loss notice goes last.
+      workspaceRestartNotice: [
+        ...(session.workspaceRestartNotice?.split("\n\n") ?? []).filter(part => part !== workspaceRestartNotice),
+        workspaceRestartNotice,
+      ].join("\n\n"),
+    }),
   }
 }
 
@@ -3862,6 +3882,24 @@ function sandboxRestartMessage(session: Session): string {
   return session.latestCheckpointKey
     ? "The sandbox restarted. Workspace changes since the last checkpoint were lost; the workspace will be restored from that checkpoint."
     : "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+}
+
+const failedTurnPrefix = "The previous turn stopped before it finished:"
+
+function failedTurnNotice(failure: string, existing?: string | null): string {
+  // One paragraph, so a later notice can replace it by prefix.
+  const notice = `${failedTurnPrefix} ${failure.replace(/\s+/g, " ").trim() || "Run failed."} ` +
+    "Its work may be incomplete, and unsaved workspace changes may be lost. " +
+    "Tell the user that turn did not finish, and check the workspace before relying on its work."
+  // Keep restart notices, but only the latest failed-turn notice.
+  const kept = existing?.split("\n\n").filter(part => !part.startsWith(failedTurnPrefix)) ?? []
+  return [...kept, notice].join("\n\n")
+}
+
+function sandboxReleasedMessage(session: Session): string {
+  return session.latestCheckpointKey
+    ? "The cancelled turn's sandbox was released. Workspace changes since the last checkpoint were lost."
+    : "The cancelled turn's sandbox was released before a checkpoint was saved. The workspace was lost."
 }
 
 function redactTokens(value: string, ...tokens: string[]): string {
