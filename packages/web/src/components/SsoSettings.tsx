@@ -123,7 +123,7 @@ function OidcSteps({ provider, settings }: { provider: "okta" | "other"; setting
   </>
 }
 
-export function SsoSettings() {
+export function SsoSettings({ active }: { active: boolean }) {
   const { data: settings, setData, error } = useLoad<SsoSettingsView>(api.ssoSettings)
   const { data: gateway, error: gatewayError } = useLoad(api.gatewaySettings)
   const [picked, setPicked] = React.useState<SsoProvider | "choose">()
@@ -134,6 +134,10 @@ export function SsoSettings() {
   const [saved, setSaved] = React.useState(false)
   const [confirmRemove, setConfirmRemove] = React.useState(false)
   const [removeError, setRemoveError] = React.useState("")
+
+  React.useEffect(() => {
+    if (!active) setConfirmRemove(false)
+  }, [active])
 
   const current = settings?.configured ? savedProvider(settings) : undefined
   const provider = picked === "choose" ? undefined : picked ?? current
@@ -209,7 +213,7 @@ export function SsoSettings() {
         </footer>
       </form>}
     </>}
-    {confirmRemove && <ManagementDialog open onOpenChange={open => { if (!open && !busy) setConfirmRemove(false) }} title="Turn off single sign-on?"
+    {active && confirmRemove && <ManagementDialog open onOpenChange={open => { if (!open && !busy) setConfirmRemove(false) }} title="Turn off single sign-on?"
       description="People who use SSO are signed out and can no longer sign in until you turn it back on. Password accounts keep working."
       footer={<><Button variant="outline" disabled={busy} onClick={() => setConfirmRemove(false)}>Cancel</Button><Button variant="destructive" disabled={busy} onClick={() => void remove()}>Turn off SSO</Button></>}>
       {removeError ? <ErrorNotice>{removeError}</ErrorNotice> : <p className="management-muted">Your saved settings are removed.</p>}

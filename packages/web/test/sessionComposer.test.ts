@@ -127,7 +127,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       onSelectBoardScope: noop, onMoveSessionToFolder: async () => {}, ...props,
     }))))
   }
-  const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "section" | "peopleTab" | "onSelectSection">) => {
+  const renderSettings = async (props: Pick<React.ComponentProps<typeof Settings>, "account" | "section" | "peopleTab" | "onSelectSection">) => {
     const { default: Settings } = await server.ssrLoadModule("/components/Settings.tsx") as typeof import("../src/components/Settings")
     await act(() => root.render(React.createElement(Settings, {
       onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
@@ -1928,4 +1928,74 @@ test("clicking the current People & access sidebar item leaves the tab open", as
   assert.equal(onSelectSection.mock.callCount(), 0)
   await clickButton(container, "Profile")
   assert.deepEqual(onSelectSection.mock.calls.map(call => call.arguments), [["profile"]])
+})
+
+test("switching People & access tabs keeps an in-progress Entra setup", { timeout: 15_000 }, async t => {
+  const { renderSettings, container } = await sessionView(t)
+  let finishStarted!: (signal: AbortSignal) => void
+  const finishing = new Promise<AbortSignal>(resolve => { finishStarted = resolve })
+  let ssoLoads = 0
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/admin/sso") {
+      ssoLoads++
+      return Response.json({ configured: false })
+    }
+    if (path === "/api/admin/integrations/gateway") return Response.json({ method: "token-exchange" })
+    if (path === "/api/admin/sso/entra/start") return Response.json({ attempt: "attempt", userCode: "test code", intervalSeconds: 0 })
+    if (path === "/api/admin/sso/entra/finish") {
+      const signal = init?.signal
+      assert.ok(signal)
+      finishStarted(signal)
+      return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+    }
+    return Response.json({})
+  })
+  const props = {
+    account: { id: "ada", name: "Ada", email: "ada@example.test", teamId: null, role: "admin", mode: "accounts", signIn: "password" } as const,
+    onSelectSection: () => {},
+  }
+  await renderSettings({ ...props, section: "people-and-access", peopleTab: "roles" })
+  assert.equal(ssoLoads, 0)
+  await renderSettings({ ...props, section: "people-and-access", peopleTab: "sso" })
+  await clickButton(container, "Microsoft Entra ID (Azure AD)")
+  const signal = await finishing
+  const code = container.querySelector('[aria-label="Microsoft code"]')
+  assert.equal(code?.textContent, "test code")
+
+  await renderSettings({ ...props, section: "people-and-access", peopleTab: "roles" })
+  assert.equal(signal.aborted, false, "switching tabs must not abort the Entra finish request")
+  assert.ok(code?.closest("[hidden]"))
+  await renderSettings({ ...props, section: "people-and-access", peopleTab: "sso" })
+  assert.equal(container.querySelector('[aria-label="Microsoft code"]'), code)
+  assert.equal(code?.closest("[hidden]"), null)
+  assert.equal(signal.aborted, false)
+
+  await renderSettings({ ...props, section: "profile" })
+  assert.equal(signal.aborted, true, "leaving People & access still cancels setup")
+})
+
+test("switching People & access tabs dismisses the SSO confirmation", async t => {
+  const { renderSettings, container } = await sessionView(t)
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    if (path === "/api/admin/sso") return Response.json({ configured: true, issuer: "https://sso.example.test" })
+    if (path === "/api/admin/integrations/gateway") return Response.json({ method: "token-exchange" })
+    return Response.json({})
+  })
+  const props = {
+    account: { id: "ada", name: "Ada", email: "ada@example.test", teamId: null, role: "admin", mode: "accounts", signIn: "password" } as const,
+    section: "people-and-access" as const,
+    onSelectSection: () => {},
+  }
+  const dialog = () => document.querySelector('[role="dialog"]')
+  await renderSettings({ ...props, peopleTab: "sso" })
+  await clickButton(container, "Turn off SSO")
+  assert.match(dialog()?.textContent ?? "", /Turn off single sign-on\?/)
+  assert.equal(container.contains(dialog()), false, "the confirmation is portaled outside Settings")
+
+  await renderSettings({ ...props, peopleTab: "roles" })
+  assert.ok(!dialog(), "leaving the SSO tab must dismiss the confirmation")
+  await renderSettings({ ...props, peopleTab: "sso" })
+  assert.ok(!dialog(), "returning to the SSO tab must not reopen the confirmation")
+  await clickButton(container, "Turn off SSO")
+  assert.match(dialog()?.textContent ?? "", /Turn off single sign-on\?/)
 })
