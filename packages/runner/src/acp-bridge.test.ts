@@ -2906,16 +2906,28 @@ describe("ACP process reuse", () => {
       { name: "slack: start_thread", reason: "slack.access_denied", errorClass: "slack.access_denied",
         terminal: { content: content(output("Moyai tool error: slack.access_denied\nSlack access unavailable")) },
       },
-      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured",
+      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured", errorClass: "skills.management_network_error",
         terminal: { content: content("HTTP 503: Security scanning is not configured") } },
-      { name: "Manage Skills", reason: "HTTP 503: Security scanning is not configured",
+      { name: "Manage Skills", reason: "HTTP 503: Security scanning is not configured", errorClass: "skills.management_network_error",
         terminal: { _meta: { claudeCode: { toolName: "mcp__skills__manage_skills" } },
           content: content("HTTP 503: Security scanning is not configured") } },
-      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured",
+      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured", errorClass: "skills.management_network_error",
         start: { _meta: { is_mcp_tool_call: true }, rawInput: { server: "skills", tool: "manage_skills", arguments: {} } },
         terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
           { type: "text", text: "HTTP 503: Security scanning is not configured" },
         ] }, error: null } } },
+      { name: "skills: manage_skills", reason: "HTTP 503", errorClass: "skills.management_network_error",
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "Gateway returned HTTP 503. Check the current gateway state before retrying." },
+        ] } } } },
+      { name: "mcp__skills__manage_skills", reason: "network error", errorClass: "skills.management_network_error",
+        terminal: { rawOutput: { result: { content: [
+          { type: "text", text: "Could not verify the outcome due to a network error. Check gateway state before retrying." },
+        ] } } } },
+      { name: "Computer · browser", reason: "HTTP 504", errorClass: "computer.browser_navigation_network_error",
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "Moyai tool error: computer.browser_navigation_network_error\nBrowser network error (HTTP 504)." },
+        ] } } } },
       { name: "timeout", reason: "request timed out", errorClass: "TimeoutError", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },
@@ -2976,6 +2988,9 @@ describe("ACP process reuse", () => {
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], progress ? "Bash" : name)
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
+      if (errorClass?.endsWith("_network_error") && reason?.startsWith("HTTP ")) {
+        assert.equal(span.attributes["http.response.status_code"], Number(reason.slice(5, 8)))
+      }
       if (reason) {
         assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: reason }, name)
         assert.deepEqual(span.events.map(event => [event.name, event.attributes?.["exception.message"]]),
