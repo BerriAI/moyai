@@ -492,8 +492,8 @@ describe("control plane orchestration MCP", () => {
     })).result)
     const childId = created.session.id as string
 
-    // Wait until the child turn reaches the runner
-    for (let i = 0; i < 50 && turns.length === 0; i++) {
+    // Wait until the child turn reaches the runner. Starting it can take over a second on a busy machine.
+    for (let i = 0; i < 250 && turns.length === 0; i++) {
       await new Promise((r) => setTimeout(r, 20))
     }
     assert.equal(turns.length, 1)
@@ -1199,6 +1199,19 @@ describe("platform tools catalog and conversational automations", () => {
       const result = await call(id, undefined, "delete_automation", { id: created.automation.id })
       assert.ok(!result.result || result.result.isError)
       assert.ok(await store.getAutomation(created.automation.id))
+    }
+    // A Microsoft Teams turn from the owner's linked account is the owner's turn,
+    // like Slack; a teammate's turn there stays shared.
+    const teams = { kind: "teams", senderId: "aad-2", linkId: "link-2" }
+    for (const [id, source, owner] of [["teams-owner", teams, true], ["teams-participant", { ...teams, ownerId: "aad-1" }, false]] as const) {
+      await activeRun(store, aliceSession.id, id)
+      await store.appendEvent(aliceSession.id, id, "user_message", { text: "list", source })
+      const listed = parseJson((await call(id, undefined, "list_automations")).result)
+      assert.equal(listed.automations[0].prompt === undefined, !owner, id)
+      // Teams turns don't record the owner's tool choice, so children never inherit the owner's grant.
+      const spawned = parseJson((await call(id, undefined, "create_session", { title: `child of ${id}`, prompt: "work" })).result)
+      const childStart = await store.turnStart(spawned.session.id, spawned.run.id)
+      assert.equal((childStart?.taskOrigin as { delegateMcp?: boolean } | undefined)?.delegateMcp, undefined, id)
     }
     const child = await orchestrator.createSession({ userId: "alice", parentSessionId: aliceSession.id })
     await activeRun(store, child.id, "run-child")

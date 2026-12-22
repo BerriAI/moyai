@@ -52,7 +52,8 @@ export function needsTokenRefresh(expires: number | undefined, now: number): boo
 }
 
 export class GitHubAccessError extends Error {
-  constructor(message: string, readonly statusCode = 502, readonly reason?: string) {
+  constructor(message: string, readonly statusCode = 502, readonly reason?: string,
+    readonly upstream?: { errorClass: "http" | "timeout" | "transport" | "invalid_response" | "identity_mismatch"; statusCode?: number }) {
     super(message)
   }
 }
@@ -274,6 +275,7 @@ export class GitHubConnections {
     const key = linkKey(userId)
     let result: Link | null = null
     let expired = false
+    let expiredUpstream: GitHubAccessError["upstream"]
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.decode<Link>(key, raw)
       if (!current || current.clientId !== client.id) return raw
@@ -293,12 +295,13 @@ export class GitHubConnections {
       } catch (error) {
         if (error instanceof GitHubAccessError && error.statusCode === 401) {
           expired = true
+          expiredUpstream = error.upstream
           return this.box.seal(key, { ...current, refreshToken: undefined, refreshExpires: undefined })
         }
         throw error
       }
     })
-    if (expired) throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 403, "github_auth_expired")
+    if (expired) throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 403, "github_auth_expired", expiredUpstream)
     return result
   }
 
@@ -386,7 +389,7 @@ export class GitHubConnections {
   }
 
   private async request<T>(url: string, schema: z.ZodType<T>, init: RequestInit, refresh = false): Promise<T> {
-    let response: Response
+    let response: Response | undefined
     let raw: unknown
     try {
       response = await this.fetcher(url, {
@@ -394,14 +397,19 @@ export class GitHubConnections {
         headers: { accept: "application/json", "content-type": "application/json", "user-agent": "Moyai", ...init.headers },
       })
       raw = await response.json()
-    } catch {
-      throw new GitHubAccessError("GitHub could not be reached or returned an unreadable response. Try again shortly.")
+    } catch (error) {
+      const timeout = error instanceof DOMException && error.name === "TimeoutError"
+      throw new GitHubAccessError("GitHub could not be reached or returned an unreadable response. Try again shortly.", 502,
+        timeout ? "github_timeout" : response ? "invalid_github_response" : "github_transport_error",
+        { errorClass: timeout ? "timeout" : response ? "invalid_response" : "transport", statusCode: response?.status })
     }
     if (refresh && z.object({ error: z.enum(["bad_refresh_token", "expired_token", "invalid_grant"]) }).safeParse(raw).success) {
-      throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 401, "github_auth_expired")
+      throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 401, "github_auth_expired",
+        { errorClass: "http", statusCode: response.status })
     }
     const parsed = schema.safeParse(raw)
-    if (!response.ok || !parsed.success) throw new GitHubAccessError("GitHub could not complete authorization. Please try connecting again.")
+    if (!response.ok || !parsed.success) throw new GitHubAccessError("GitHub could not complete authorization. Please try connecting again.",
+      502, "github_oauth_failed", { errorClass: response.ok ? "invalid_response" : "http", statusCode: response.status })
     return parsed.data
   }
 }

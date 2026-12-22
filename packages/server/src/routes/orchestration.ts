@@ -16,6 +16,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
 import type { OutcomeService } from "../runtime/outcomes.js"
+import { isChatSurfaceId } from "../agentchat/types.js"
 import { SessionWakeError } from "../runtime/session-wakes.js"
 
 const MAX_LIST_LIMIT = 50
@@ -130,7 +131,7 @@ export function registerOrchestration(
     // A live Slack steer leaves the opening event unchanged. Recheck the
     // participant grants on each MCP request, including calls after tools/list.
     const source = turn?.source as Record<string, string> | undefined
-    const shared = Boolean(source && (source.kind !== "slack" || !source.senderId || !source.linkId || source.ownerId))
+    const shared = Boolean(source && (!isChatSurfaceId(source.kind) || !source.senderId || !source.linkId || source.ownerId))
       || (await store.listGatewayGrants(`slack:turn:${run.id}:participant:`)).length > 0
     // Keep delegated turns inside their own subtree so they cannot steer a
     // root session into exercising the owner's account permissions.
@@ -145,7 +146,10 @@ export function registerOrchestration(
     // the grant delegate nothing, and bot turns delegate only for the bot's
     // owner.
     const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean } | undefined
-    const inheritMcp = !shared
+    // A live turn from another chat surface doesn't record whether the owner
+    // allowed personal tools there, so it passes no grant to its children.
+    const unrecordedTools = !background && !!source && isChatSurfaceId(source.kind) && source.kind !== "slack"
+    const inheritMcp = !shared && !unrecordedTools
       && (!background
         || turn?.interactive === true
         || (run.initiatorSource === "automation" && caller.taskKey === run.operationKey)

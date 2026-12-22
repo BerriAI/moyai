@@ -467,9 +467,9 @@ export const api = {
     sessionWakes?: LiveSessionWake[]
   }>("/api/automations"),
   createAutomation: (body: Partial<Automation>) =>
-    req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
+    req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
-    req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+    req<{ automation: Automation; webhookUrl?: string | null }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteAutomation: (id: string) =>
     req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),
   cancelSessionWake: (id: string) =>
@@ -505,6 +505,15 @@ export const api = {
     req<{ ok: true; allowOrganization: boolean }>("/api/integrations/slack/link", {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
     }).then(slackChanged),
+  /** AgentChat surfaces with the shared linking routes, such as Microsoft Teams. 404 when the surface is off. */
+  chatSurfaceStatus: (surface: string) =>
+    req<{ available: boolean; linked: boolean }>(`/api/integrations/${encodeURIComponent(surface)}`),
+  linkChatSurface: (surface: string, code: string, allowTools: boolean) =>
+    req<{ ok: true; allowOrganization: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/link`, {
+      method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
+    }),
+  confirmChatSignIn: (surface: string, token: string) =>
+    req<{ ok: true; resuming?: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/sign-in`, { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackSignIn: (token: string) =>
     req<{ ok: true; resuming?: boolean }>("/api/integrations/slack/sign-in", { method: "POST", body: JSON.stringify({ token }) }),
   previewSlackProfileLink: (token: string) =>
@@ -530,6 +539,7 @@ export const api = {
       feature?: UsageAnalyticsFeature
       teamId?: string
       harnessId?: string
+      timeZone?: string
       refresh?: boolean
     } = {},
     signal?: AbortSignal,
@@ -540,6 +550,7 @@ export const api = {
     if (params.feature) query.set("feature", params.feature)
     if (params.teamId) query.set("teamId", params.teamId)
     if (params.harnessId) query.set("harnessId", params.harnessId)
+    if (params.timeZone) query.set("timeZone", params.timeZone)
     if (params.refresh) query.set("refresh", "1")
     const suffix = query.toString() ? `?${query.toString()}` : ""
     return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })

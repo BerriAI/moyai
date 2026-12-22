@@ -1,6 +1,6 @@
 # Commit
 
-Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
+Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, Pi, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
 **Installing Commit?** [Deploy Commit](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
@@ -320,6 +320,12 @@ For an existing app, open **Settings → Slack → Manage**. Add the `message.ch
 If a mention starts a session in an existing thread, Moyai includes a bounded excerpt of earlier thread messages in the first prompt. If Slack does not let the bot read the thread, Moyai starts with the mention alone.
 
 For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and Slack must be able to POST to `/hooks/slack/events` without interactive proxy authentication. PostgreSQL and a persistent `MOYAI_SESSION_SECRET` are required for encrypted storage. To supply an app ahead of time, optionally set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the server. No Slack environment variables are needed when setting up an app in Moyai.
+
+### Microsoft Teams (preview)
+
+Moyai can also run as a Microsoft Teams bot. Register an Azure Bot, set its messaging endpoint to `https://<moyai>/hooks/teams/messages`, and set `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD` on the server. For a single-tenant bot, also set `TEAMS_TENANT_ID`. Only that tenant is accepted unless `TEAMS_ALLOWED_TENANTS` lists others. Teams needs PostgreSQL and `MOYAI_SESSION_SECRET` too.
+
+In Teams, mention Moyai in a channel or chat, or DM it. Moyai replies in the same chat or reply chain. Send `link` to the bot in a DM to get a private code, then open **Integrations → Link Microsoft Teams** in Moyai and paste it. Send `unlink` to remove it. If your Moyai sign-in lapses, the bot sends a button that signs you back in. Approval requests link back to Moyai.
 
 ## Accounts, roles, and single sign-on
 

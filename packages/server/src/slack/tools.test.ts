@@ -20,6 +20,7 @@ import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { registerHttpTelemetry } from "../telemetry.js"
 import { SecretBox, WorkspaceError, type SenderLogin, type WorkspaceReply } from "../workspace/messages.js"
+import { slackBlocks } from "./cards.js"
 import { SlackTools } from "./access.js"
 import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -2655,7 +2656,7 @@ test("search reuses the active turn and both members’ channel access", async t
 
 function assertApprovalNotice(notice: WorkspaceReply) {
   assert.match(notice.text, /needs your approval/)
-  const actions = notice.blocks?.find(block => block.type === "actions")
+  const actions = slackBlocks(notice).blocks?.find(block => block.type === "actions")
   assert.deepEqual(actions?.elements.map(element => element.action_id), ["approve_once", "deny"])
 }
 
@@ -2693,11 +2694,45 @@ test("concurrent approval cards identify the same requests as the session withou
     const notice = privateNotices.find(item => item.text.includes(reference))
     assert.ok(notice)
     assert.doesNotMatch(JSON.stringify(notice), /private\.csv|private details/)
-    const section = notice.blocks?.find(block => block.type === "section")
+    const blocks = slackBlocks(notice).blocks
+    const section = blocks?.find(block => block.type === "section")
     assert.ok(section?.text?.text.includes(reference))
-    const actions = notice.blocks?.find(block => block.type === "actions")
+    const actions = blocks?.find(block => block.type === "actions")
     assert.deepEqual(actions?.elements.map(element => element.type === "button" && element.value), [id, id])
   }
+})
+
+test("channel approval posts log the Slack API result under the approval ID", async t => {
+  const { store, start, workspace, sessions } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await workspace.close()
+  const worker = new SlackWorkspace(store, config, sessions)
+  t.after(() => worker.close())
+  const info = t.mock.method(console, "info", (_line: string) => {})
+  const warn = t.mock.method(console, "warn", (_line: string) => {})
+  const apiCall = WebClient.prototype.apiCall
+  let attempts = 0
+  t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
+    if (method !== "chat.postEphemeral") return apiCall.call(this, method, args)
+    const failure = { ok: false, error: "user_not_in_channel", detail: "private detail" }
+    if (attempts++ === 0) throw new WebAPIPlatformError(failure)
+    return { ok: true, message_ts: "1800.101" }
+  })
+  const id = "12345678-abcd-4000-8000-000000000001"
+  await store.createApproval(ApprovalSchema.parse({
+    id, runId, sessionId, toolName: "private.csv", summary: "private details", createdAt: new Date().toISOString(),
+  }))
+  await worker.recover()
+  await worker.recover()
+  await worker.recover()
+  assert.equal(attempts, 2)
+  const results = (calls: typeof info.mock.calls) => calls.map(call => JSON.parse(call.arguments[0]))
+    .filter(log => log["moyai.approval_id"] === id)
+  const common = { message: "Slack approval post result", "moyai.approval_id": id, "slack.post.method": "chat.postEphemeral" }
+  assert.deepEqual(results(warn.mock.calls), [
+    { ...common, "slack.post.outcome": "failed", "error.type": "WebAPIPlatformError", "slack.api.error": "user_not_in_channel" },
+  ])
+  assert.deepEqual(results(info.mock.calls), [{ ...common, "slack.post.outcome": "accepted" }])
 })
 
 test("after restart, approval notices remain private, deduplicated and independent of posting", async t => {

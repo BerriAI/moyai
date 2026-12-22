@@ -21,7 +21,8 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   app.post("/api/internal/gateway/v1/skills", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-skills")
     calls.push(request.body)
-    if (offline) return reply.code(503).send("upstream detail")
+    const body = request.body as { action: string; skill?: { name: string } }
+    if (offline || (body.action === "load" && body.skill?.name === "broken")) return reply.code(503).send("upstream detail")
     if ((request.body as { action: string }).action === "search") {
       return { skills: [{ ...ref, description: "Shift notes", portable: true }, { name: "legacy", portable: false }], nextOffset: 5 }
     }
@@ -95,7 +96,23 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.equal((await probe()).statusCode, 403)
   await skills.end()
   offline = true
-  await assert.rejects(skills.begin(selected, new AbortController().signal), /Select it again/)
+  const warnings: string[] = []
+  const failed = await skills.begin(selected, new AbortController().signal, message => warnings.push(message))
+  assert.deepEqual(warnings, ["Couldn’t load /handoff. Select it again or send without it."])
+  assert.match(failed!.prompt, /skill \/handoff failed to load.*\n\nUser request:\nPrepare a handoff/s)
+  assert.doesNotMatch(failed!.prompt + warnings.join(" "), /upstream detail|example-skills/)
+  assert.ok(failed?.skillServer)
+  await skills.end()
+  // Cancellation is not downgraded to a recoverable failed load.
+  await assert.rejects(skills.begin(selected, AbortSignal.abort()), { name: "AbortError" })
+  await skills.end()
+  offline = false
+  const mixed = { ...request, skills: { ...authorized.skills, selected: [ref, { ...ref, name: "broken", id: "two" }] } }
+  const partialWarnings: string[] = []
+  const partial = await skills.begin(mixed, new AbortController().signal, message => partialWarnings.push(message))
+  assert.deepEqual(partialWarnings, ["Couldn’t load /broken. Select it again or send without it."])
+  assert.match(partial!.prompt, /Use notes\.txt[\s\S]*skill \/broken failed to load[\s\S]*User request:\nPrepare a handoff/)
+  await skills.end()
 })
 
 it("filters management schemas on discovery and refuses hidden calls after revocation", async t => {

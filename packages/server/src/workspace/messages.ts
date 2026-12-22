@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { DEFAULT_HARNESSES, readableTitle, resolveSessionPreference, type InputFiles, type Session, type SessionEvent } from "@moyai/shared"
-import type { KnownBlock } from "@slack/web-api"
+import type { AgentChatReply, ChatSurfaceId } from "../agentchat/types.js"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -27,20 +27,8 @@ export class WorkspaceAccessRevoked extends Error {
 }
 
 export const ownerSignIn = "The session owner needs to sign in to Moyai again."
-export const signInBlock = "moyai_sign_in"
-
-// Slack supplies a response URL for a private prompt only when its own button is pressed.
-export function signInBlocks(nonce: string, url: string, text: string, label: string): KnownBlock[] {
-  return [
-    { type: "section", text: { type: "mrkdwn", text } },
-    { type: "actions", block_id: `${signInBlock}:${nonce}`, elements: [{
-      type: "button", action_id: "sign_in", style: "primary", url, text: { type: "plain_text", text: label },
-    }] },
-  ]
-}
-
-export function invalidProfileLink() {
-  return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
+export function invalidProfileLink(surface = "Slack") {
+  return new WorkspaceError(`This ${surface} link is invalid or expired. Mention Moyai again for a new one.`)
 }
 
 class WatchError extends Error {}
@@ -122,11 +110,8 @@ export interface SenderProfile {
   policyId: string
 }
 
-/** A workspace reply with optional native layout (e.g. Slack Block Kit); text is the fallback. */
-export interface WorkspaceReply {
-  text: string
-  blocks?: KnownBlock[]
-}
+/** A chat reply: fallback text plus an optional neutral card or surface-native layout. */
+export type WorkspaceReply = AgentChatReply
 
 export interface ConversationRoute {
   owner: SenderProfile
@@ -249,7 +234,7 @@ export class WorkspaceMessages {
   private readonly defaultModel: string
 
   constructor(
-    private readonly channel: { id: string; name: string },
+    private readonly channel: { id: ChatSurfaceId; name: string },
     private readonly store: Store,
     private readonly config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel"> & HarnessPolicyConfig,
     private readonly sessions: WorkspaceSessions,
@@ -391,7 +376,7 @@ export class WorkspaceMessages {
     })
     const link = `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`
     const notice = (button?: boolean) => signInNotice(this.channel.name, this.publicUrl, status, link, resuming, button)
-    return { text: notice(), blocks: signInBlocks(nonce, link, notice(true), "Sign in to Moyai") }
+    return { text: notice(), card: { kind: "signIn", nonce, url: link, text: notice(true), label: "Sign in to Moyai" } }
   }
 
   async storedLinkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
@@ -566,7 +551,7 @@ export class WorkspaceMessages {
     const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number; messageId?: string }>(
       `${this.channel.id}:sign-in:${installation}`, token,
     )
-    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
+    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink(this.channel.name)
     // The same person may have signed back in under another team. Move the stopped
     // link to that sign-in first, as their next mention would. A working link never
     // moves. Whichever request moves it, the answer comes from the one read after.
@@ -577,7 +562,7 @@ export class WorkspaceMessages {
     }
     const sender = await this.linkedSender(installation, { userId: user.id, teamId: user.teamId }, pending.senderId)
     if (!sender || sender.linkId !== pending.linkId) {
-      throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
+      throw new WorkspaceError(`Sign in with the Moyai account linked to your ${this.channel.name} profile, then reopen the link.`, 403)
     }
     const { senderId, linkId } = sender
     const receipt = `${this.channel.id}:sign-in:${pending.nonce}`
@@ -591,7 +576,7 @@ export class WorkspaceMessages {
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const current = this.sender(key, raw)
       // A relink since the check above makes this prompt stale: its message must not start under another account.
-      if (current?.linkId !== linkId) throw invalidProfileLink()
+      if (current?.linkId !== linkId) throw invalidProfileLink(this.channel.name)
       first = !await tx.hasWebhookDelivery(receipt)
       if (first && pending.messageId) dispatch = await resume?.(tx, pending.messageId, pending.nonce, linkId, afterCommit)
       if (first) await this.recordSignIn(tx, receipt, !!dispatch)
@@ -1100,7 +1085,7 @@ export class WorkspaceMessages {
             const authored = source && { text: prompt, source, ...(message.files && { files: message.files }) }
             const turn = {
               userId, sessionId: session.id, teamId: session.teamId,
-              initiator: { source: "slack" as const, userId: author?.account.userId ?? null },
+              initiator: { source: this.channel.id, userId: author?.account.userId ?? null },
               onQueued: onQueued ? (tx: Store, id: string, cursor: number) => onQueued(tx, id, cursor, owner.senderId, owner.linkId) : undefined,
               message: authored, userAuthored: !!authored,
               prompt: [author && threadContext, author && message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,

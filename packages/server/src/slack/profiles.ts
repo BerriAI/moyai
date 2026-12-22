@@ -1,6 +1,7 @@
 import type { Button, ContextBlock, ExternalSelect, KnownBlock, PlainTextOption, SectionBlock, StaticSelect } from "@slack/web-api"
 import { profileHarnessPattern, profileModelPattern, profileNamePattern, ReasoningEffortSchema, type ReasoningEffort, type SessionProfile } from "@moyai/shared"
-import { signInBlock, type WorkspaceReply } from "../workspace/messages.js"
+import type { WorkspaceReply } from "../workspace/messages.js"
+import { signInBlock } from "./cards.js"
 
 export const profileActionBlock = "moyai_profile"
 export const pickAgentBlock = "moyai_pick"
