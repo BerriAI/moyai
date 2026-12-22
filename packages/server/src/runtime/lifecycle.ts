@@ -2784,7 +2784,7 @@ export class SessionOrchestrator {
             }
             throw new Error("Runner stream ended without a terminal result")
           }),
-          { kind: SpanKind.CLIENT },
+          { kind: SpanKind.CLIENT, earlyParent: true },
         )
         if (handoff) throw handoff.error
       } catch (error) {
@@ -2878,7 +2878,7 @@ export class SessionOrchestrator {
         this.dispatchTaskFollowup(followup)
         if (reapAfterTurn) void this.reapAfterTurn(sessionId)
       }
-    }), { parentContext })
+    }), { parentContext, earlyParent: true })
     if (handoff) throw handoff.error
   }
 

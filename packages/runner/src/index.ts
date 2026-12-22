@@ -192,6 +192,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const app = Fastify({ logger: false })
   app.addContentTypeParser(RUNNER_SCOPED_TURN_CONTENT_TYPE, { parseAs: "string" }, app.getDefaultJsonParser("error", "error"))
   registerRunnerHttpTelemetry(app, {
+    earlyParentRoutes: ["POST /turns"],
     resolveBodyTraceContext: (request) => {
       const body = request.body as { attribution?: { traceparent?: string; tracestate?: string } } | null | undefined
       const attribution = body?.attribution
@@ -1099,6 +1100,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               .catch(error => { throw redactRunnerError(error) }),
           )
         },
+        { earlyParent: true },
       ),
     )
       .catch((err) => {
