@@ -418,7 +418,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
           items.set(messageKey(completed.event.id), completed)
           return true
         }
-        if (previous?.text === text) return false
+        // A repeat is only a duplicate if nothing, such as a tool call, came between.
+        if (previous?.text === text && tail === messageKey(previous.event.id)) return false
       } else if (open && previous && tail === messageKey(previous.event.id)) {
         const next = { ...previous, text: previous.text + text }
         turn.messages[turn.messages.length - 1] = next

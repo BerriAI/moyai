@@ -3409,7 +3409,7 @@ test("Slack approval follow-up notices use the web watch and honor Slack retry d
     createdAt: new Date().toISOString(), decidedAt: null, decidedBy: null,
   })
   turns.decideApproval = sessions.decideApproval.bind(sessions)
-  const sends: { sender: string; text: string; blocks?: unknown[] }[] = []
+  const sends: { sender: string; text: string; blocks?: readonly unknown[] }[] = []
   let limited = true
   const notices = new SlackNotices(store, new SecretBox(config.sessionSecret), workspace, async (_, target, text) => {
     sends.push({ sender: target.senderId, text: typeof text === "string" ? text : text.text,

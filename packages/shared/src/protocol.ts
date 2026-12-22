@@ -190,6 +190,11 @@ export const RUNNER_BOOT_ID_HEADER = "x-moyai-runner-boot-id"
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
 export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
+// A 409 whose body carries this code was rejected before any admission or
+// workspace claim: the reservation (admission scope, session, writer epoch)
+// is intact and nothing ran, so the same submission may be retried once the
+// runner finishes its workspace operation. A STALE_WRITER 409 never is.
+export const RUNNER_BUSY_CODE = "RUNNER_BUSY"
 
 export const RunnerSteerRequestSchema = z.object({
   sessionId: z.string().min(1),
@@ -229,6 +234,7 @@ export const RunnerActivitySchema = z.object({
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),
+  resetting: z.boolean().optional(),
   turnAdmissionScope: z.string().uuid().optional(),
   supportsWorkspacePreparation: z.boolean().optional(),
   supportsPreparedMcpAttach: z.boolean().optional(),

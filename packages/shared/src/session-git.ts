@@ -93,9 +93,13 @@ export const RunnerGitRebaseResult = z.object({
 
 export const RunnerGitPushConflictReason = z.enum([
   "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",
-  "checkout_changed", "non_fast_forward", "rebase_dirty_worktree", "rebase_conflict", "rebase_failed",
+  "checkout_changed",
+  "non_fast_forward", "rebase_dirty_worktree", "rebase_conflict", "rebase_failed",
 ])
 export type RunnerGitPushConflictReason = z.infer<typeof RunnerGitPushConflictReason>
+
+export const RunnerGitCheckoutMismatch = z.enum(["checkout_path", "checkout_origin", "checkout_branch", "checkout_head"])
+export type RunnerGitCheckoutMismatch = z.infer<typeof RunnerGitCheckoutMismatch>
 
 /** Full file patches stay well above the 8 KiB transcript previews but bounded in memory. */
 export const SESSION_GIT_PATCH_LIMITS = { maxBytes: 1024 * 1024 }

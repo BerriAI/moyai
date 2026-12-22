@@ -46,7 +46,7 @@ import { GatewayAppOptions } from "./gateway/app-options.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
 import { ProfileStore } from "./profiles.js"
 import { registerProfileRoutes } from "./routes/profiles.js"
-import { SecretBox } from "./workspace/messages.js"
+import { SecretBox, WorkspaceAccessRevoked } from "./workspace/messages.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerUploads } from "./routes/uploads.js"
 import { registerPublications } from "./routes/publications.js"
@@ -71,6 +71,10 @@ import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
 import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
+import { AgentChatRegistry } from "./agentchat/registry.js"
+import { isChatSurfaceId } from "./agentchat/types.js"
+import { registerAgentChatRoutes } from "./routes/agentchat.js"
+import { TeamsChat } from "./teams/index.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { dispatchIssue } from "./github-issues.js"
@@ -78,6 +82,7 @@ import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
+import { PostgresWebAssets } from "./db/web-assets.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
 } from "./auth/auth.js"
@@ -182,9 +187,20 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
   let tools: SlackTools | undefined
+  const chats = new AgentChatRegistry()
   const orchestrator = new SessionOrchestrator(
     config, store, sandboxes, storage, gateway, github,
-    async (...args) => tools?.forTurn(...args),
+    async (session, run, actor, source) => {
+      // Another chat surface checks its own link; only Slack turns get Slack tools.
+      const kind = source && typeof source === "object" && "kind" in source ? source.kind : undefined
+      if (isChatSurfaceId(kind) && kind !== "slack") {
+        const surface = chats.get(kind)
+        if (!surface) throw new WorkspaceAccessRevoked()
+        await surface.turnAccess(session, source)
+        return undefined
+      }
+      return tools?.forTurn(session, run, actor, source)
+    },
     workloadIdentity,
     sandboxRegistry,
     runtimeSettings,
@@ -376,9 +392,21 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       registerSlackTools(app, tools, connectorFlow)
       registerSlackFiles(app, tools)
     }
-    app.addHook("onReady", async () => slack.start())
-    app.addHook("onClose", async () => slack.close())
   }
+  // Every chat surface starts and stops through the AgentChat registry.
+  // Webhook surfaces also get the shared /hooks/<id>/messages and linking routes.
+  if (slack) chats.register(slack)
+  // Microsoft Teams runs only with a bot registration and encrypted storage.
+  if (config.databaseUrl && config.teams) {
+    chats.register(new TeamsChat(config.teams, store, config, orchestrator, {
+      login: slackLogin?.senderLogin,
+      isActive: accounts && (id => accounts.isActive(id)),
+      listModels: (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
+    }))
+  }
+  registerAgentChatRoutes(app, config, chats)
+  app.addHook("onReady", async () => chats.start())
+  app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections,
     (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId))
@@ -438,7 +466,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
-    await registerStaticWeb(app, staticDir, config.previewDomain)
+    await registerStaticWeb(app, staticDir, config.previewDomain, mainPool && new PostgresWebAssets(mainPool))
   }
 
   let closing: Promise<void> | undefined
