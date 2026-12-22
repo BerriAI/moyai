@@ -1260,6 +1260,7 @@ createInterface({ input: process.stdin }).on("line", line => {
         })
         assert.equal(stale.statusCode, 409)
         assert.equal(stale.json().code, "STALE_WRITER")
+        assert.equal(stale.json().reason, "admission_scope_mismatch")
         assert.match(stale.json().error, /admission scope changed/)
         const legacy = await app.inject({ method: "POST", url: "/turns", payload: turnPayload })
         assert.equal(legacy.statusCode, 409)

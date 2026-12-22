@@ -43,6 +43,7 @@ import {
   Upload,
   readableTitle,
   RunnerActivitySchema,
+  RUNNER_ADMISSION_SCOPE_MISMATCH,
   RUNNER_BOOT_ID_HEADER,
   RUNNER_BUSY_CODE,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
@@ -2423,12 +2424,13 @@ export class SessionOrchestrator {
       let reapAfterTurn = false
       const finish = async (
         status: "completed" | "interrupted" | "failed", text: string,
-        completion?: { usage?: Record<string, number>; segments?: string[]; blankFinal?: boolean },
+        completion?: { usage?: Record<string, number>; segments?: string[]; blankFinal?: boolean; retireScopeMismatch?: boolean },
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
         releaseReclaimed = true,
         workspaceRestartNotice?: string,
       ): Promise<boolean> => {
+        const retireScopeMismatch = completion?.retireScopeMismatch === true
         let released: Session | undefined
         const apply = async (store: Store) => {
           const current = await store.getRun(run.id)
@@ -2440,7 +2442,9 @@ export class SessionOrchestrator {
           }
           if (reclaimed) {
             const session = await store.getSession(sessionId)
-            if (session && session.sandboxId === reclaimed.sandboxId && session.writerEpoch === reclaimed.writerEpoch) {
+            if (session && session.sandboxId === reclaimed.sandboxId && session.writerEpoch === reclaimed.writerEpoch &&
+                (!retireScopeMismatch || (session.sandboxEndpoint === reclaimed.sandboxEndpoint &&
+                  !(await store.listRuns(sessionId, { unfinishedOnly: true })).some(other => other.id !== run.id)))) {
               await store.updateSession(sessionId, lostWorkspace(session, workspaceRestartNotice))
               await this.record(store, sessionId, run.id, "sandbox_released", { sandboxId: reclaimed.sandboxId })
               released = session
@@ -2453,7 +2457,9 @@ export class SessionOrchestrator {
               await store.updateSession(sessionId, { workspaceRestartNotice: null })
             }
           }
-          followup = await this.finishRun(store, current, status, text, { ...completion, submitted })
+          followup = await this.finishRun(store, current, status, text, {
+            ...completion, submitted, preserveSessionStatus: retireScopeMismatch && !released,
+          })
           return true
         }
         // Commit the terminal event with the finished run and session, so its notification never precedes them.
@@ -2726,24 +2732,31 @@ export class SessionOrchestrator {
                 return
               }
             }
-            if (response.status === 409 && admissionScope) {
+            const conflict = response.status === 409 && admissionScope
+              ? await response.clone().json().catch(() => undefined) as { code?: string; reason?: string } | undefined
+              : undefined
+            if (conflict?.code === RUNNER_BUSY_CODE) {
               // A typed busy conflict was rejected before any admission on the runner:
               // our reservation (scope, session, writer epoch) is intact and nothing ran,
               // so the turn retries with admission backoff instead of failing. Every
               // other 409 keeps its stale-writer fencing semantics.
-              const conflict = await response.clone().json().catch(() => undefined) as { code?: string } | undefined
-              if (conflict?.code === RUNNER_BUSY_CODE) {
-                // Prepared MCP cancellation also fences this run ID, which must stay retryable.
-                cancelPreparedMcp = undefined
-                throw new RunnerBusy("The runner workspace is busy with a checkpoint or restore")
-              }
+              // Prepared MCP cancellation also fences this run ID, which must stay retryable.
+              cancelPreparedMcp = undefined
+              throw new RunnerBusy("The runner workspace is busy with a checkpoint or restore")
             }
             if (recovery?.submitted) {
               // The runner has discarded the cursor or reservation. Never replay it elsewhere.
               if (response.status === 409 || response.status === 415) {
                 const failure = await this.diagnoseRunnerLoss(session, signal)
                 turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: failure ?? unavailable })
-                if (await finish("failed", failure ?? unavailable) && !failure) await this.interruptRunner(session, run.id)
+                const scopeMismatch = !failure && conflict?.code === "STALE_WRITER" &&
+                  conflict.reason === RUNNER_ADMISSION_SCOPE_MISMATCH
+                const finished = scopeMismatch
+                  ? await finish("failed", unavailable, { retireScopeMismatch: true }, session)
+                  : await finish("failed", failure ?? unavailable)
+                if (finished && !failure && !scopeMismatch) {
+                  await this.interruptRunner(session, run.id)
+                }
                 return
               }
             }

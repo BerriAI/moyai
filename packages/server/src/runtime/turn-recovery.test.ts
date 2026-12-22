@@ -13,6 +13,8 @@ import { loadConfig } from "../config.js"
 import { PostgresStore, type SessionCommand } from "../db/store.js"
 import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 import { SessionOrchestrator } from "./lifecycle.js"
+import type { SandboxProvider } from "./opensandbox.js"
+import type { CheckpointStorage } from "./storage.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const reader = new class extends MetricReader {
@@ -39,6 +41,7 @@ async function fixture(
   t: TestContext, runner: (req: { method?: string; url?: string }, respond: (status: number, body: unknown) => void) => void,
   options: {
     taskOrigin?: { parentRunId: string | null }; oom?: boolean; temporal?: boolean; supportsPreparedMcpAttach?: boolean
+    sandbox?: Partial<SandboxProvider>; storage?: Partial<CheckpointStorage>
   } = {},
 ) {
   const database = `moyai_recovery_${randomUUID().replaceAll("-", "")}`
@@ -91,8 +94,9 @@ async function fixture(
       status: () => assert.fail("Unexpected pool status probe"),
       close: async () => {},
       ...(options.oom && { diagnoseFailure: async () => ({ kind: "oom" as const, memoryLimit: "4Gi" }) }),
+      ...options.sandbox,
     },
-    { getUploadUrl: async () => assert.fail("Unexpected upload"), getDownloadUrl: async () => assert.fail("Unexpected download") } as never,
+    { getUploadUrl: async () => assert.fail("Unexpected upload"), getDownloadUrl: async () => assert.fail("Unexpected download"), ...options.storage },
     {
       login: undefined,
       runnerAccess,
@@ -125,7 +129,7 @@ async function fixture(
   await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId, taskOrigin: options.taskOrigin })
   const turn: SessionCommand = { id: run.id, sessionId: session.id, runId: run.id, kind: "turn" }
   await store.enqueue(turn, session.userId, null)
-  return { store, sessions, session, run, turn, requests, runnerAccess, isolatedUrl }
+  return { store, sessions, session, run, turn, requests, runnerAccess, isolatedUrl, endpoint }
 }
 
 it("hands off a turn interrupted mid-stream by worker shutdown and resumes after its saved cursor", { skip: !databaseUrl }, async t => {
@@ -402,6 +406,67 @@ it("still fences a recovered turn whose runner reservation genuinely changed", {
     `GET /turns/${run.id}/events`, "POST /turns", `POST /turns/${run.id}/interrupt`,
   ])
 })
+
+for (const competing of [false, true]) {
+  it(`recovers a rejected admission scope ${competing ? "without retiring a competing run's binding" : "by retiring the binding for the next turn"}`, { skip: !databaseUrl }, async t => {
+    const checkpoint = "checkpoints/last-success.tar.gz"
+    const downloads: string[] = []
+    const released: unknown[] = []
+    const competingRunId = `run-${randomUUID()}`
+    const { store, sessions, session, run, turn, requests, endpoint } = await fixture(t, (req, respond) => {
+      if (req.url === "/replacement/turns") return respond(200, { type: "complete", text: "Restored." })
+      if (req.url?.endsWith("/interrupt")) return respond(200, { ok: true })
+      if (req.method === "GET") {
+        const finish = () => respond(404, {})
+        if (competing) {
+          void store.withSession(session.id, tx => tx.createRun({
+            ...run, id: competingRunId, operationKey: randomUUID(),
+          })).then(finish)
+        } else finish()
+        return
+      }
+      respond(409, { code: "STALE_WRITER", reason: "admission_scope_mismatch" })
+    }, {
+      sandbox: {
+        allocate: async () => ({ sandboxId: "sandbox-2", endpoint: `${endpoint}/replacement`, fromWarmPool: false, profile: session.runtimeProfile }),
+        release: async (id, url, owner) => { released.push([id, url, owner]) },
+      },
+      storage: { getDownloadUrl: async key => { downloads.push(key); return `${endpoint}/restore` } },
+    })
+    await store.updateSession(session.id, {
+      latestCheckpointKey: checkpoint, checkpointNativeSessionId: "checkpoint-native", nativeSessionId: "unsaved-native",
+    })
+
+    await assert.rejects(sessions.recoverTurn(turn, new AbortController().signal), /disconnect/i)
+    await sessions.recoverTurn(turn, new AbortController().signal)
+    const failed = await store.getRun(run.id)
+    assert.equal(failed?.status, "failed")
+    assert.match(failed?.error ?? "", /runner result unavailable/i)
+    assert.deepEqual(requests.slice(0, 3).map(request => request.split("?")[0]), [
+      "POST /turns", `GET /turns/${run.id}/events`, "POST /turns",
+    ])
+    const current = await store.getSession(session.id)
+    if (competing) {
+      assert.equal((await store.getRun(competingRunId))?.status, "running")
+      assert.equal(current?.sandboxId, run.sandboxId)
+      assert.deepEqual(released, [])
+      return
+    }
+
+    assert.equal(current?.sandboxId, null)
+    assert.equal(current?.sandboxEndpoint, null)
+    assert.equal(current?.latestCheckpointKey, checkpoint)
+    assert.equal(current?.nativeSessionId, "checkpoint-native")
+    assert.deepEqual(released, [[run.sandboxId, endpoint, session.id]])
+    const next = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Continue from checkpoint" })
+    await sessions.recoverTurn({ ...turn, id: next.run.id, runId: next.run.id }, new AbortController().signal)
+    const completed = await store.getRun(next.run.id)
+    assert.equal(completed?.status, "completed")
+    assert.equal(completed?.sandboxId, "sandbox-2")
+    assert.deepEqual(downloads, [checkpoint])
+    assert.deepEqual(requests.slice(3), ["POST /replacement/turns"])
+  })
+}
 
 it("persists the completed delegated result without continuing a disabled parent", { skip: !databaseUrl }, async t => {
   const { store, sessions, session, run, turn, requests } = await fixture(t, (_req, respond) =>
