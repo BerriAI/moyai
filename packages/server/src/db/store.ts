@@ -4,7 +4,7 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import type { Goal, GoalState } from "../runtime/goals.js"
@@ -220,6 +220,8 @@ export interface Store {
   deleteFolder(userId: string, id: string): Promise<boolean>
   moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
   listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
+  /** Sessions `userId` has sent messages to but does not own, most recently updated first. The caller checks current access. */
+  participatedSessions(userId: string, limit: number): Promise<Session[]>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
   searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
   /** Newest first, excluding non-conversation events. */
@@ -1291,23 +1293,35 @@ export class PostgresStore implements Store {
     })
   }
 
+  async participatedSessions(userId: string, limit: number) {
+    // A harness switch moves the conversation to a linked session, which keeps its participants.
+    return this.sidebarSessions(and(ne(sessionsTable.userId, userId), sql`${sessionsTable.id} IN (
+      WITH RECURSIVE joined AS (
+        SELECT DISTINCT session_id AS id FROM runs WHERE initiator_user_id = ${userId}
+        UNION
+        SELECT next.id FROM sessions next JOIN joined ON next.linked_from_session_id = joined.id
+      ) SELECT id FROM joined)`), limit)
+  }
+
+  private async sidebarSessions(where: SQL | undefined, limit?: number): Promise<Session[]> {
+    const query = this.db.select({
+      ...getTableColumns(sessionsTable),
+      lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
+    }).from(sessionsTable).where(where).orderBy(desc(sessionsTable.updatedAt))
+    const rows = limit === undefined ? await query : await query.limit(limit)
+    const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string }>(sql`
+      SELECT session_id AS "sessionId", repository, pr_number AS "prNumber", branch, status
+      FROM session_pull_requests WHERE session_id = ANY(${sql.param(rows.map(row => row.id))}::text[])
+      ORDER BY updated_at DESC, repository, pr_number`)
+    const bySession = groupPullRequestSummaries(pullRequests.rows)
+    return rows.map(({ lastUserMessage, ...row }) => ({
+      ...mapSession(row), ...(lastUserMessage && { lastUserMessage }),
+      pullRequests: bySession.get(row.id) ?? [],
+    }))
+  }
+
   async listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]> {
-    if (userId && options?.sidebar) {
-      const rows = await this.db.select({
-        ...getTableColumns(sessionsTable),
-        lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
-      }).from(sessionsTable).where(eq(sessionsTable.userId, userId))
-        .orderBy(desc(sessionsTable.updatedAt))
-      const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string }>(sql`
-        SELECT session_id AS "sessionId", repository, pr_number AS "prNumber", branch, status
-        FROM session_pull_requests WHERE session_id = ANY(${sql.param(rows.map(row => row.id))}::text[])
-        ORDER BY updated_at DESC, repository, pr_number`)
-      const bySession = groupPullRequestSummaries(pullRequests.rows)
-      return rows.map(({ lastUserMessage, ...row }) => ({
-        ...mapSession(row), ...(lastUserMessage && { lastUserMessage }),
-        pullRequests: bySession.get(row.id) ?? [],
-      }))
-    }
+    if (userId && options?.sidebar) return this.sidebarSessions(eq(sessionsTable.userId, userId))
     const rows = userId
       ? await this.db
           .select()
@@ -1415,6 +1429,8 @@ export class PostgresStore implements Store {
       startedAt: new Date(r.startedAt),
       finishedAt: r.finishedAt ? new Date(r.finishedAt) : null,
     })
+    // A first message adds the session to its sender's sidebar.
+    if (r.initiatorUserId) await this.notifyUserSessions(this.db, r.initiatorUserId)
     return r
   }
 
@@ -2629,7 +2645,17 @@ export class MemoryStore implements Store {
     const sessions = [...this.sessions.values()]
       .filter((s) => !userId || s.userId === userId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    if (!userId || !options?.sidebar) return sessions
+    return userId && options?.sidebar ? this.sidebarSessions(sessions) : sessions
+  }
+  async participatedSessions(userId: string, limit: number) {
+    const joined = new Set([...this.runs.values()].filter(run => run.initiatorUserId === userId).map(run => run.sessionId))
+    for (const id of joined) {
+      for (const session of this.sessions.values()) if (session.linkedFromSessionId === id) joined.add(session.id)
+    }
+    return this.sidebarSessions((await this.listSessions())
+      .filter(session => session.userId !== userId && joined.has(session.id)).slice(0, limit))
+  }
+  private async sidebarSessions(sessions: Session[]): Promise<Session[]> {
     const bySession = groupPullRequestSummaries(await this.listSessionPullRequests(sessions.map(session => session.id)))
     return sessions.map(session => {
       const message = this.sidebarMessages.get(session.id)
@@ -2705,6 +2731,7 @@ export class MemoryStore implements Store {
 
   async createRun(r: Run): Promise<Run> {
     this.runs.set(r.id, { ...r })
+    if (r.initiatorUserId) this.notifyUserSessions(r.initiatorUserId)
     return { ...r }
   }
   async getRun(id: string): Promise<Run | null> {
