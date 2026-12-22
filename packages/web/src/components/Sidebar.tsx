@@ -5,7 +5,7 @@ import {
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { Initials, MoyaiBrand, SidebarToggle } from "../brand"
+import { Initials, MoyaiBrand, SidebarLogo } from "../brand"
 import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
@@ -168,14 +168,11 @@ function PaneResizer({ width, onResize }: { width: number | null; onResize: (wid
     }} />
 }
 
-export function SidebarPane({ title, className, style, onCollapse, header, children }: {
-  title: string; className: string; style?: React.CSSProperties; onCollapse?: () => void; header?: React.ReactNode; children: React.ReactNode
+export function SidebarPane({ title, className, style, header, children }: {
+  title: string; className: string; style?: React.CSSProperties; header?: React.ReactNode; children: React.ReactNode
 }) {
   return <nav aria-label={title} className={`sidebar-pane ${className}`} style={style}>
-    {(header || onCollapse) && <header>
-      {header || <h2>{title}</h2>}
-      {onCollapse && <SidebarToggle collapsed={false} onToggle={onCollapse} />}
-    </header>}
+    {header && <header>{header}</header>}
     {children}
   </nav>
 }
@@ -229,14 +226,16 @@ export function Sidebar({
   const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
   const showList = (mobileOpen && activeTab !== "board") || (activeTab === "sessions" && !collapsed)
   const showBoardPane = activeTab === "board" && (mobileOpen || !collapsed)
+  const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
         <div className="sidebar-brand-row">
-          <MoyaiBrand compact={!mobileOpen} onClick={() => open(null)} />
-          {mobileOpen && <SidebarToggle collapsed={false} onToggle={onCloseMobile} />}
+          {mobileOpen ? <SidebarLogo expanded onToggle={onCloseMobile} />
+            : canTogglePane ? <SidebarLogo compact expanded={!collapsed} onToggle={onToggle} />
+            : <MoyaiBrand compact onClick={() => open(null)} />}
         </div>
         <nav aria-label="Main navigation">
           {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
@@ -247,7 +246,6 @@ export function Sidebar({
               }}>
               <Icon size={18} />
             </RailButton>)}
-          {!mobileOpen && collapsed && (activeTab === "sessions" || activeTab === "board" || activeTab === "settings") && <SidebarToggle collapsed onToggle={onToggle} />}
         </nav>
         <footer>
           <AppearanceButton />
@@ -261,7 +259,7 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} onCollapse={mobileOpen ? undefined : onToggle}>
+    {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen && <h2>Board</h2>}>
       <BoardSidebarContent
         folders={folders}
         summary={boardSummary}
@@ -273,10 +271,9 @@ export function Sidebar({
       />
     </SidebarPane>}
     {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
-      <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")}
-        collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
+      <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")} />
     </SidebarPane>}
-    {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle} onCollapse={mobileOpen ? undefined : onToggle}
+    {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle}
       header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
         aria-current={activeTab === "sessions" && !activeSessionId ? "page" : undefined}>
         <SquarePen size={14} />New session

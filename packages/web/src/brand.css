@@ -12,4 +12,3 @@ html[data-theme="light"] .moyai-brand-mark-light { display: block; }
   border-radius: 50%; background: var(--ui-secondary);
   color: var(--ui-foreground); font-size: 12px; font-weight: 580; letter-spacing: -.02em;
 }
-.sidebar-toggle { color: var(--ui-muted); }

@@ -15,7 +15,7 @@ import { Sidebar } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
-import { MoyaiBrand, SidebarToggle } from "./brand"
+import { SidebarLogo } from "./brand"
 import { ArtifactLibrary } from "./components/Artifacts"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
 import { Customizations } from "./components/Customizations"
@@ -902,8 +902,7 @@ function App({ account, onAccountChange }: {
       />
       <main className="main" inert={mobileOpen}>
         <div className="mobile-menu">
-          <SidebarToggle collapsed={!mobileOpen} onToggle={() => setMobileOpen(open => !open)} />
-          <MoyaiBrand onClick={() => selectSession(null)} />
+          <SidebarLogo expanded={mobileOpen} onToggle={() => setMobileOpen(open => !open)} />
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
@@ -1134,7 +1133,7 @@ function App({ account, onAccountChange }: {
                   skillsHubUrl: settings.url + "/ui/skills",
                 })
               }}
-              collapsed={settingsCollapsed} onCollapse={() => setSettingsCollapsed(true)} />
+              collapsed={settingsCollapsed} />
           </React.Suspense>
         )}
       </main>
