@@ -8,7 +8,7 @@ import { botMcpServers, hasInlineMcp, mcpRequest, selectedToolList } from "./bot
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { context, isSpanContextValid, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { z } from "zod"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SCRIPT_GATEWAY_PATHS, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
+import { applyModelPolicy, artifactToolName, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, ImageRequestSchema, SCRIPT_GATEWAY_PATHS, SkillName, SkillRefSchema, type GatewayMcpAuthFailure } from "@moyai/shared"
 import { GatewayCredentialRejected, type AccountLogin } from "../auth/account-login.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { scriptInput, scriptModels } from "../gateway/script-models.js"
@@ -59,7 +59,7 @@ function artifactPublishFallback(body: unknown): ArtifactPublishFallback | undef
   const params = rpc.params
   if (!params || typeof params !== "object" || Array.isArray(params)) return
   const { name, arguments: args } = params as Record<string, unknown>
-  if (typeof name !== "string" || (name !== "litellm_publish_artifact" && !name.endsWith("/litellm_publish_artifact"))) return
+  if (artifactToolName(name) !== "litellm_publish_artifact") return
   if (!args || typeof args !== "object" || Array.isArray(args)) return
   const argRecord = args as Record<string, unknown>
   if (typeof argRecord.artifact_id === "string" && argRecord.artifact_id.trim()) return

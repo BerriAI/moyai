@@ -1,5 +1,5 @@
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
-import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
+import { artifactToolName, githubActionFailures, githubChecksErrorClasses, imageFailureReasons, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { artifactClasses, artifactResultErrorClass, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
@@ -58,7 +58,7 @@ export function failedTool(errorClass: ToolErrorClass, message: string) {
 }
 
 function isArtifactCall(name: string) {
-  return isArtifactTool(/^(?:mcp__litellm__|litellm: )(.+)$/.exec(name)?.[1])
+  return artifactToolName(/^(?:mcp__litellm__|litellm: )(.+)$/.exec(name)?.[1]) !== undefined
 }
 
 export function readToolErrorClass(name: string, text: string | undefined) {

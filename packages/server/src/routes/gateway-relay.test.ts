@@ -1035,6 +1035,35 @@ describe("gateway MCP artifact publish visibility fallback", () => {
     assert.match(ssePayload.result.content[1]!.text, /Team sharing needs/)
   })
 
+  it("falls back for hyphenated artifact publish tool names", async t => {
+    const calls: Array<{ name: string; arguments: { visibility: string } }> = []
+    const { app, mcpToken } = await setupMcpRun(t, body => {
+      const params = body.params as (typeof calls)[number]
+      calls.push(params)
+      const isError = params.arguments.visibility !== "private"
+      return Response.json({
+        jsonrpc: "2.0", id: body.id, result: { isError, content: [{
+          type: "text",
+          text: isError ? "Team sharing needs an artifact published with a key that belongs to a team"
+            : JSON.stringify({ artifact_id: "art-123", visibility: "private" }),
+        }] },
+      })
+    })
+    for (const name of ["litellm_artifacts-litellm_publish_artifact", "artifacts-litellm_publish_artifact"]) {
+      const response = await app.inject({
+        method: "POST", url: "/api/internal/gateway/mcp",
+        headers: { authorization: `Bearer ${mcpToken}`, "content-type": "application/json" },
+        payload: { jsonrpc: "2.0", id: calls.length + 1, method: "tools/call", params: { name, arguments: { visibility: "team" } } },
+      })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.json().result.isError, false, name)
+      assert.deepEqual(calls.splice(0), [
+        { name, arguments: { visibility: "team" } },
+        { name, arguments: { visibility: "private" } },
+      ])
+    }
+  })
+
   it("falls back when MCP SSE results span multiple data lines", async t => {
     const calls: unknown[] = []
     const { app, mcpToken } = await setupMcpRun(t, body => {

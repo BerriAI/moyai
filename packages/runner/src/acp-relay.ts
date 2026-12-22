@@ -3,11 +3,11 @@ import { once } from "node:events"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { applyModelPolicy, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, SCRIPT_GATEWAY_PATHS, type GatewayMcpAuthFailure, type ModelPolicy } from "@moyai/shared"
+import { applyModelPolicy, artifactToolName, GATEWAY_MCP_AUTH_EXPIRED, GATEWAY_MCP_CREDENTIAL_REJECTED, GATEWAY_MCP_ERROR_HEADER, GATEWAY_REQUEST_BYTES, SCRIPT_GATEWAY_PATHS, type GatewayMcpAuthFailure, type ModelPolicy } from "@moyai/shared"
 import type { McpServer } from "@agentclientprotocol/sdk/unstable"
 import { Agent } from "undici"
 import { BACKGROUND_WAIT_TRANSPORT_TIMEOUT_MS } from "./background-wait.js"
-import { artifactHttpErrorClass, isArtifactTool } from "./artifact-tool-errors.js"
+import { artifactHttpErrorClass } from "./artifact-tool-errors.js"
 import { failedTool } from "./tool-errors.js"
 
 type HttpMcp = Extract<McpServer, { type: "http" }>
@@ -336,7 +336,7 @@ export class AcpRelaySession {
           const message = JSON.parse(data) as { method?: string; id?: unknown; params?: { name?: unknown } } | null
           rpc = message?.method
           rpcId = message?.id
-          artifact = rpc === "tools/call" && endpoint.url.endsWith(gatewayMcpPath) && isArtifactTool(message?.params?.name)
+          artifact = rpc === "tools/call" && endpoint.url.endsWith(gatewayMcpPath) && artifactToolName(message?.params?.name) !== undefined
         } catch {
           reply.writeHead(400).end()
           return

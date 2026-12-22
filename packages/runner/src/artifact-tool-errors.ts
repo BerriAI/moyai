@@ -6,10 +6,6 @@ const artifactErrorClasses = [
 export type ArtifactErrorClass = typeof artifactErrorClasses[number]
 export const artifactClasses = new Set<string>(artifactErrorClasses)
 
-export function isArtifactTool(name: unknown) {
-  return typeof name === "string" && /^(?:(?:artifacts|litellm_artifacts)[-/])?litellm_(?:publish_artifact|publish_files|share_artifact)$/.test(name)
-}
-
 export function artifactHttpErrorClass(status: number): ArtifactErrorClass {
   switch (status) {
     case 401: return "artifact.unauthorized"
