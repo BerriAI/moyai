@@ -1,0 +1,42 @@
+name: iOS
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - packages/ios/**
+      - packages/shared/src/desktop*.ts
+      - packages/web/src/desktop.ts
+      - .github/workflows/ios.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulator:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      # The tests run against a Moyai server built from this checkout.
+      - run: npm ci --include=dev --no-audit --no-fund
+      - run: npm run build
+      - run: brew install xcodegen
+      - run: packages/ios/scripts/simulator-test.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: moyai-ios-simulator
+          path: |
+            packages/ios/build/demo.mov
+            packages/ios/build/*.xcresult
+            packages/ios/build/server.log
+          retention-days: 7

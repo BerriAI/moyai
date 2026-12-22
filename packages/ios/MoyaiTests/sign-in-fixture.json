@@ -1,0 +1,15 @@
+{
+  "privateKey": "mGBAfKJuuF5Rchjo_GEbZF3TFfkuwA1F_yEt7clUhGc",
+  "state": "ios-fixture-state-0123456789abcdef0123456789",
+  "cookies": [
+    {
+      "name": "__Host-moyai_session",
+      "value": "session-value"
+    },
+    {
+      "name": "CF_Authorization",
+      "value": "a.eyJleHAiOjE5MDAwMDAwMDB9.c"
+    }
+  ],
+  "sealed": "hvzht1gW-Zoun842BLb8UJ0Za7uyRcUPmP0wTtnwfiA.5aQTt4mTOtYnRPD3H_rFYUgrRdhOMnFdKHon3PGoC_LCkTs73XXg8M69D4e6hSVMg1-Im04UylCBcfnOpDi_kA4ygEcAOvAF4tsAEXcu_vnOH0B5NqGX4-8MMLQQeoXTsqPegHSvL5klklVXc9uxlRyMRwA_nTli551K0uR9AEYGrslc9qqD7_rXohDeOUzlUA9DkU__AB4"
+}
