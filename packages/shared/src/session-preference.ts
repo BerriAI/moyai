@@ -12,6 +12,10 @@ export type SessionPreference = z.infer<typeof SessionPreferenceSchema>
 
 const chatModelName = /(?:^|[/.])(?:claude-(?:\d[\d.-]*-)?(?:haiku|sonnet|opus|fable)|gpt-(?:3\.5|4o?|[5-9]\d*)|o[1-9]|codex|gemini-\d+(?:\.\d+)?-(?:flash|pro)|antigravity-default)(?:$|[-.:])/i
 const nonChatVariant = /(?:^|[/_.-])(?:audio|realtime|live|transcribe|tts|image|imagen|embeddings?|moderation|search|robotics)(?:$|[/_.:-])/i
+// A geo-prefixed Bedrock inference profile (us., eu., ca., …) is only invokable from
+// its own AWS geography, while a wildcard gateway catalog advertises all of them;
+// elsewhere Bedrock rejects the id outright and the session fails on every turn.
+const regionBoundRoute = /^bedrock\/(?:us|us-gov|eu|apac|jp|au|in|ca)\./i
 
 export function resolveSessionPreference(
   choice: SessionPreference | null | undefined,
@@ -36,9 +40,10 @@ export function resolveSessionPreference(
         ? defaults.modelId : undefined
       // The configured default wins when it suits the harness: catalog order can lead with a route the gateway cannot call.
       const fits = (id: string) => preferredHarness(id) === choice.id
+      const portable = (candidates: typeof chat) => candidates.find(model => !regionBoundRoute.test(model.id)) ?? candidates[0]
       const model = (configured && fits(configured) ? { id: configured } : undefined)
-        ?? chat.find(model => fits(model.id)) ?? models.find(isRouter)
-      const modelId = model?.id ?? configured ?? chat[0]?.id
+        ?? portable(chat.filter(model => fits(model.id))) ?? models.find(isRouter)
+      const modelId = model?.id ?? configured ?? portable(chat)?.id
       return modelId ? { harnessId: choice.id, modelId } : undefined
     }
   }
