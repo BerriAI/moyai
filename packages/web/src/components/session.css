@@ -61,6 +61,7 @@
 .slack-message > a:hover { color: var(--ui-accent); }
 .slack-message > a strong { font-weight: 550; }
 .slack-message > a svg { flex: none; }
+.shared-message > strong { display: block; margin-bottom: 3px; font-size: 12px; font-weight: 550; color: var(--ui-muted); }
 .user-message {
   position: relative;
   align-self: flex-end; max-width: 80%; white-space: pre-wrap; padding: 10px 14px;

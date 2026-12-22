@@ -12,6 +12,7 @@ export type SlackCommand =
   | { action: "feedback"; expectations: string }
   | { action: "goal"; op: "status" | "pause" | "resume" | "cancel" }
   | { action: "profile"; op: "list" } | { action: "profile"; op: "apply" | "save" | "delete"; name: string }
+  | { action: "pin"; pinned: boolean }
   | { action: "sleep" }
   | { action: "help" }
 

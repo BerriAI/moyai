@@ -87,8 +87,9 @@ async function fixture(
     const events = controls.stream.length ? controls.stream : [{ type: "complete", text: "" }]
     return new Response(events.map(event => JSON.stringify(event) + "\n").join(""))
   })
+  const gateway = new LiteLLMGateway(config)
   const sessions = new SessionOrchestrator(
-    config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config), undefined,
+    config, store, sandboxes, createCheckpointStorage(config), gateway, undefined,
     async (...args) => {
       if (controls.unavailable || controls.offlineTools) throw new Error("MCP unavailable")
       return tools.forTurn(...args)
@@ -294,7 +295,7 @@ async function fixture(
     assert.equal((await store.getRun(runId))?.status, "completed")
     return store.listEvents(sessionId)
   }
-  return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files, tools, turns, receive }
+  return { store, gateway, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files, tools, turns, receive }
 }
 
 test("Slack tools classify platform access denials without exposing provider codes", async t => {
@@ -2960,6 +2961,57 @@ test("incoming files use the active run grant in every authenticated deployment"
   }
 })
 
+test("Slack connector consent resumes with fresh, scoped tools without another message", async t => {
+  const { store, gateway, sessions, turns, complete, start, workspace, controls } = await fixture(t, undefined, "channel", {
+    hasActiveGrant: async id => id === actor.userId,
+    account: async id => ({
+      user: { id, teamId: actor.teamId, email: "", name: "Owner", role: "member" }, revision: "test-sign-in",
+    }),
+  }, true)
+  const first = await start()
+  const { sessionId, runId: originRunId } = first
+  const source = (await store.turnStart(sessionId, originRunId))!.source as Record<string, string>
+  await complete()
+  const delegated = new LiteLLMGateway(config, {
+    account: async (id: string) => ({ revision: "test-sign-in", user: { subject: id } }),
+    publicUrl: config.publicUrl,
+    seal: (purpose: string, value: { userId: string; connectorId?: string }) =>
+      `${purpose}:${value.userId}:${value.connectorId}`,
+  } as unknown as NonNullable<LiteLLMGateway["login"]>)
+  t.mock.method(gateway, "runnerAccess", delegated.runnerAccess.bind(delegated))
+  const replies: string[] = []
+  t.mock.method(workspace, "prepareReply", async () => async (target: object, text: string) => {
+    assert.deepEqual(target, { channel: "C1", threadTs: "1700.123", senderId: "U2" })
+    replies.push(text)
+    return "1800.100"
+  })
+  controls.stream = [{ type: "complete", text: "Updated the issue." }]
+  const consent = {
+    id: "consent", sessionId, originRunId, ...actor, connectorId: "linear",
+    slack: { linkId: source.linkId, senderId: source.senderId },
+    prompt: "Continue the waiting task.", dueAt: new Date().toISOString(),
+  }
+  await store.saveWake(consent)
+  await sessions.wakes.tick()
+  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
+  const wake = turns[1]
+  assert.equal(wake.gatewayMcpToken, "run-mcp:owner:linear")
+  assert.ok(wake.gatewayMcpScope)
+  assert.equal(wake.slackScope, "wake")
+  assert.equal(wake.gatewayScriptToken, undefined)
+  assert.equal(wake.orchestration, undefined)
+  assert.equal(wake.sessionLookup, undefined)
+  assert.deepEqual(wake.personalSecrets, {})
+  await complete(wake)
+  await workspace.recover()
+  assert.ok(replies.includes("Updated the issue."))
+
+  await store.saveWake({ ...consent, id: "stale", slack: { ...consent.slack, linkId: "previous-link" } })
+  await sessions.wakes.tick()
+  assert.deepEqual(await store.sessionWakes({ sessionId }), [])
+  assert.equal(turns.length, 2)
+})
+
 for (const origin of ["channel", "dm"] as const) {
   test(`an owner-scheduled ${origin} timer retains the linked sender's tools`, async t => {
     const { store, sessions, turns, complete, start, controls, rpc, sends } = await fixture(t, undefined, origin, {
@@ -3432,6 +3484,11 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.equal(controls.ephemeralAuthors.length, answered + 1)
   assert.equal(turns.length, started)
   assert.equal((await store.getSession(turn.sessionId))!.modelId, thread.modelId)
+  assert.equal(await send("app_mention", undefined, undefined, "1700.127", "<@U42> !pin"), 200)
+  for (let i = 0; i < 100 && controls.ephemeralAuthors.length === answered + 1; i++) await delay(5)
+  assert.equal(controls.ephemeralAuthors.length, answered + 2)
+  assert.equal((await store.getSession(turn.sessionId))!.pinned, true)
+  assert.equal(turns.length, started)
   // After the Slack turn ends, a private message cannot start a task that
   // silently loses its destination or publishes to a past thread.
   await assert.rejects(sessions.startWebTurn({
@@ -3618,7 +3675,7 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   await workspace.recover()
   assert.deepEqual(notices, [])
   await managed.saveAccess(owner, bot.id, { ...revoked, audience: "shared" })
-  await send({ ts: "1800.104" })
+  await send({ ts: "1800.104", thread_ts: "1800.103" })
   for (let i = 0; i < 100 && !notices.length; i++) await delay(5)
   assert.deepEqual(notices, ["Answer."])
   assert.equal(turns[1].sessionId, dm.id)
@@ -3635,7 +3692,7 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   assert.deepEqual(notices, ["Answer.", "Answer.", "Answer."])
   await send({ ts: "1800.205", subtype: "message_changed" })
   await send({ ...room, ts: "1800.206", subtype: "message_deleted" })
-  await send({ ts: "1800.207", subtype: "file_share", text: "Check the attachment", files: [{ id: "F1" }] })
+  await send({ ts: "1800.207", thread_ts: "1800.103", subtype: "file_share", text: "Check the attachment", files: [{ id: "F1" }] })
   for (let i = 0; i < 100 && notices.length < 4; i++) await delay(5)
   await send({ ...room, ts: "1800.208", subtype: "thread_broadcast", text: "Broadcast follow-up" })
   for (let i = 0; i < 100 && notices.length < 5; i++) await delay(5)

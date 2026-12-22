@@ -525,6 +525,16 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
   AND NULLIF(legacy.payload->'source'->>'senderId', '') IS NOT NULL
   AND (legacy.payload->'source'->>'ownerId' IS NULL
     OR legacy.payload->'source'->>'ownerId' = legacy.payload->'source'->>'senderId')`,
+`CREATE INDEX IF NOT EXISTS runs_initiator ON runs (initiator_user_id, session_id) WHERE initiator_user_id IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS sessions_linked_from ON sessions (linked_from_session_id) WHERE linked_from_session_id IS NOT NULL`,
+// People who added someone else's session to their own sidebar. The owner's pin stays on the session.
+`CREATE TABLE IF NOT EXISTS session_members (
+  user_id TEXT NOT NULL,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  pinned BOOLEAN NOT NULL,
+  PRIMARY KEY (user_id, session_id)
+)`,
+`CREATE INDEX IF NOT EXISTS session_members_session ON session_members (session_id)`,
 `CREATE TABLE IF NOT EXISTS request_budgets (
   subject TEXT NOT NULL,
   bucket TEXT NOT NULL,

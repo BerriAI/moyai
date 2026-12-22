@@ -208,11 +208,22 @@ export class TeamsChat extends AgentChatSurface {
 
   override async editReply(receipt: AgentChatReceipt, reply: AgentChatReply) {
     if (!receipt.messageId) return
-    await this.connector(receipt.ref, "PUT", teamsActivity(reply), "update a message", receipt.messageId)
+    await this.connector(receipt.ref, "PUT", teamsActivity(reply), "update a message", `activities/${encodeURIComponent(receipt.messageId)}`)
   }
 
   override async showTyping(ref: ConversationRef) {
     await this.connector(ref, "POST", { type: "typing" }, "show typing")
+  }
+
+  /** Teams accepts the sender's Entra object ID here. A channel's members are looked up without its reply chain. */
+  override async isMember(ref: ConversationRef, senderId: string) {
+    try {
+      await this.connector({ ...ref, thread: undefined }, "GET", undefined, "check membership", `members/${encodeURIComponent(senderId)}`)
+      return true
+    } catch (error) {
+      if (error instanceof TeamsApiError && (error.status === 403 || error.status === 404)) return false
+      throw error
+    }
   }
 
   /** A 4xx (including 429) means the connector refused the activity. Timeouts, network errors and 5xx might have posted. */
@@ -232,21 +243,21 @@ export class TeamsChat extends AgentChatSurface {
   }
 
   /** One Bot Connector REST call into the conversation's reply chain. The bot token only goes to Microsoft hosts. */
-  private async connector(ref: ConversationRef, method: string, body: object, action: string, activityId?: string) {
+  private async connector(ref: ConversationRef, method: string, body: object | undefined, action: string, resource = "activities") {
     const base = trustedServiceUrl((await this.recallConversation<TeamsConversation>(ref))?.serviceUrl)
     // A conversation from a bot that was since disconnected or replaced can't be answered.
     const bot = await this.current()
     if (!base || !bot || bot.installation !== ref.installation) throw new TeamsApiError(404, action)
     const conversation = encodeURIComponent(connectorConversation(ref))
-    const path = `/v3/conversations/${conversation}/activities${activityId ? `/${encodeURIComponent(activityId)}` : ""}`
+    const path = `/v3/conversations/${conversation}/${resource}`
     // Nothing reached Teams if the bot token can't be fetched, so the send is safe to retry.
     const token = await bot.tokens.token().catch(error => {
       throw new UnpublishedDeliveryError(error instanceof Error ? error.message : "Microsoft sign-in failed for the Teams bot.", 503)
     })
     const response = await this.fetcher(base + path, {
       method,
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
+      headers: { authorization: `Bearer ${token}`, ...(body && { "content-type": "application/json" }) },
+      ...(body && { body: JSON.stringify(body) }),
       signal: AbortSignal.timeout(15_000),
     })
     if (!response.ok) throw new TeamsApiError(response.status, action, retryAfter(response.headers.get("retry-after")))
