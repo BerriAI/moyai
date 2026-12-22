@@ -781,6 +781,32 @@ describe("ACP process reuse", () => {
       { action: "provider.use", resource: "moyai", effect: "allow" },
     ])
     assert.ok(!lines.some(line => line.method === "session/set_model" || line.method === "session/set_config_option"))
+    assert.equal(config.mcp, undefined)
+  })
+
+  it("gives OpenCode the turn's MCP servers as tokenless relay routes in its config, not in session/new", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "opencode")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const log = join(root, "opencode-mcp.log")
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log },
+      additionalServers: { deploys: { url: "http://127.0.0.1:9/mcp", token: "deploy-token" } } },
+    root, new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+    const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+    const setup = lines.find(line => line.method === "session/new")
+    // OpenCode blocks session/new on ACP-supplied MCP servers; config servers connect afterwards.
+    assert.deepEqual(setup.mcpNames, [])
+    const config = JSON.parse(setup.openCodeConfig)
+    assert.equal(config.model, "moyai/openai/gpt-5.1")
+    assert.deepEqual(Object.keys(config.mcp.servers), ["deploys"])
+    assert.equal(config.mcp.servers.deploys.type, "remote")
+    assert.match(config.mcp.servers.deploys.url, /^http:\/\/127\.0\.0\.1:\d+\/[^/]+\/mcp\/deploys$/)
+    assert.ok(!setup.openCodeConfig.includes("deploy-token"))
   })
 
   it("routes Pi through a generated gateway-only agent directory without a redundant model switch", async t => {
