@@ -280,6 +280,7 @@ export class TeamsSetup {
     const { graph: graphToken, arm: armToken } = run.tokens!
     const tenant = run.tenant!
     const undo: { action: string; url: string; token: string }[] = []
+    let keep = false
     try {
       await this.step(run, "Creating the Moyai app in Microsoft Entra")
       const application = await this.call(graphToken, "POST", `${graph}/applications`, {
@@ -341,12 +342,16 @@ export class TeamsSetup {
       // Without Teams admin rights the admin uploads the package from Settings instead.
 
       await this.step(run, "Checking the bot with Microsoft")
+      // From here the credentials may be saved, so the bot must not be deleted.
+      keep = true
       const status = await this.save(run, { clientId: appId, clientSecret, tenantId: tenant })
       await this.publish(run, {
         id: run.id, state: "done", status: { ...status, oneClick: this.available },
         teamsUrl: catalogId ? `https://teams.microsoft.com/l/app/${encodeURIComponent(catalogId)}?tenantId=${tenant}` : null,
       }, false)
     } catch (error) {
+      // Only roll back when nothing was saved: verification or a revision conflict is refused before anything is stored.
+      if (keep && !(error instanceof WorkspaceError || error instanceof Cancelled)) throw error
       for (const { url, token } of undo.reverse()) {
         await this.fetcher(url, { method: "DELETE", headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) })
           .catch(() => undefined)

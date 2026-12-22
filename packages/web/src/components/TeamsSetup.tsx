@@ -31,6 +31,9 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
   const [error, setError] = React.useState("")
   const [copied, setCopied] = React.useState(false)
   const [subscription, setSubscription] = React.useState("")
+  const [busy, setBusy] = React.useState(false)
+  /** Only the latest start may show its code: an older response belongs to a run the server already replaced. */
+  const attempt = React.useRef(0)
   const connected = React.useRef(onConnected)
   connected.current = onConnected
   const state = view?.state
@@ -60,7 +63,16 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
     setError("")
     setView(undefined)
     setCopied(false)
-    try { setView(await api.startTeamsSetup(revision)) } catch (err) { setError(errorMessage(err)) }
+    const current = ++attempt.current
+    setBusy(true)
+    try {
+      const started = await api.startTeamsSetup(revision)
+      if (current === attempt.current) setView(started)
+    } catch (err) {
+      if (current === attempt.current) setError(errorMessage(err))
+    } finally {
+      if (current === attempt.current) setBusy(false)
+    }
   }
 
   async function signIn(code: string, url: string) {
@@ -70,13 +82,16 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
 
   async function choose(event: React.FormEvent) {
     event.preventDefault()
-    if (!view || !subscription) return
+    if (!view || !subscription || busy) return
     setError("")
-    try { setView(await api.chooseTeamsSubscription(view.id, subscription)) } catch (err) { setError(errorMessage(err)) }
+    setBusy(true)
+    try { setView(await api.chooseTeamsSubscription(view.id, subscription)) } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
   }
 
   function close() {
     if (state === "working") return
+    attempt.current++
+    setBusy(false)
     // Reported on close: the parent may unmount this once Teams is connected, which would hide the install buttons.
     if (view?.state === "done") connected.current(view.status)
     else if (view) void api.cancelTeamsSetup(view.id)
@@ -87,7 +102,7 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
 
   const title = view?.state === "done" ? "Moyai is ready in Teams" : view?.state === "failed" ? "Microsoft Teams setup stopped" : "Add Moyai to Microsoft Teams"
   return <>
-    <Button variant={variant} onClick={() => void start()}><TeamsLogo size={18} />Add to Microsoft Teams</Button>
+    <Button variant={variant} disabled={busy} onClick={() => void start()}><TeamsLogo size={18} />Add to Microsoft Teams</Button>
     {open && <ManagementDialog open onOpenChange={value => { if (!value) close() }} title={title}
       description={!view && !error ? "Starting Microsoft sign-in…"
         : view?.state === "sign_in" ? "Sign in as a Microsoft 365 admin and approve Moyai for your organization. Moyai creates the bot and adds it to Teams for you."
@@ -98,8 +113,8 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
         {!view.teamsUrl && <Button variant="outline" asChild><a href={api.teamsPackageUrl} download><Download />Download app</a></Button>}
         {view.teamsUrl && <Button asChild><a href={view.teamsUrl} target="_blank" rel="noreferrer"><TeamsLogo size={18} />Open in Teams</a></Button>}
         <Button variant={view.teamsUrl ? "outline" : "default"} onClick={close}>Done</Button>
-      </> : view?.state === "failed" || (error && view?.state !== "choose_subscription") ? <Button onClick={() => void start()}>Start again</Button>
-        : view?.state === "choose_subscription" ? <Button type="submit" form="teams-subscription" disabled={!subscription}>Continue</Button>
+      </> : view?.state === "failed" || (error && view?.state !== "choose_subscription") ? <Button disabled={busy} onClick={() => void start()}>Start again</Button>
+        : view?.state === "choose_subscription" ? <Button type="submit" form="teams-subscription" disabled={!subscription || busy}>Continue</Button>
         : undefined}>
       {view?.state === "sign_in" && <div className="teams-setup-code">
         <span className="management-muted">Your code</span>

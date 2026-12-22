@@ -340,6 +340,25 @@ test("Teams setup: starting again stops the earlier run and rolls back what it c
   }
 })
 
+test("Teams setup: a bot whose credentials were saved isn't rolled back when a later read fails", async () => {
+  const ms = microsoft({ pendingPolls: 0 })
+  const { teams, setup, settle } = setupWith(ms)
+  const status = teams.status.bind(teams)
+  let saved = false
+  const save = teams.save.bind(teams)
+  teams.save = async (revision, app) => { saved = true; return save(revision, app) }
+  teams.status = async () => { if (saved) throw new Error("database unavailable"); return status() }
+  try {
+    const failed = await settle((await setup.start("admin-1", null)).id)
+    assert.equal(failed.state, "failed")
+    assert.equal(ms.calls.filter(call => call.method === "DELETE").length, 0)
+    teams.status = status
+    assert.equal((await teams.status()).clientId, botAppId)
+  } finally {
+    await teams.close()
+  }
+})
+
 test("Teams setup routes: admins only; start, poll, package download", async () => {
   const ms = microsoft({ pendingPolls: 0 })
   const store = new MemoryStore()
