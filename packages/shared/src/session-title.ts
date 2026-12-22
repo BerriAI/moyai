@@ -48,9 +48,9 @@ export function readableTitle(text: string, max = SESSION_TITLE_MAX_CHARS): stri
       return shortLink(url.slice(0, end)) + url.slice(end)
     })
     .replace(/(^|\s):[a-z0-9][a-z0-9_+-]*:(?=\s|$)/gi, "$1")
-    // Unwrap *emphasis*, **bold** and ***both*** around words; globs like *.py* and "2 * 3" stay.
-    .replace(/(?<![\p{L}\p{N}*])(\*{1,3})([\p{L}\p{N}](?:[^*]*?[^*\s])?)\1(?![\p{L}\p{N}*])/gu, "$2")
     .replace(/`/g, "")
+    // Unwrap *emphasis*, **bold** and ***both*** around words; globs like *.py*, src/*foo* and "2 * 3" stay.
+    .replace(/(?<![\p{L}\p{N}*/])(\*{1,3})([\p{L}\p{N}#](?:[^*]*?[^*\s])?)\1(?![\p{L}\p{N}*/])/gu, "$2")
     .replace(/\s+/g, " ")
     .trim()
   const chars = Array.from(clean)

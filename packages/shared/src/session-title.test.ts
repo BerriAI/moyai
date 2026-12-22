@@ -23,6 +23,7 @@ describe("readableTitle", () => {
     assert.equal(readableTitle("<#C123> delete *.log files, 2 * 3 is *six*"), "delete *.log files, 2 * 3 is six")
     assert.equal(readableTitle("**Fix login** and ***now*** (*please*) \"*ok*\""), "Fix login and now (please) \"ok\"")
     assert.equal(readableTitle("list *.* files and *.py* too"), "list *.* files and *.py* too")
+    assert.equal(readableTitle("**`npm ci`** in *<#C1|eng>* for src/*test*/x"), "npm ci in #eng for src/*test*/x")
     assert.equal(readableTitle("see [PR](https://github.com/BerriAI/moyai/pull/12). Also https://github.com/BerriAI/moyai/issues/3, ok"),
       "see [PR](BerriAI/moyai#12). Also BerriAI/moyai#3, ok")
   })
