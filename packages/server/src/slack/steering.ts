@@ -125,7 +125,7 @@ export class SlackSteering {
     }
   }
 
-  // Opening a session in the web app makes many requests at once. Turns never use this cache.
+  // Opening a session in the web app makes many requests at once. Posts and turns never use this cache.
   private async recentMember(installation: string, workspaceId: string, channel: string, owner: string, participant: string) {
     const id = JSON.stringify([installation, workspaceId, channel, owner, participant])
     const now = Date.now()
@@ -147,7 +147,7 @@ export class SlackSteering {
   /** Whether a linked teammate may open this thread's session in Moyai: the same people who may steer it by replying. */
   async mayJoin(
     { installation, workspaceId, channel, threadTs, senderId }: SlackThread,
-    session: Pick<Session, "userId" | "teamId">, participant: Permitted,
+    session: Pick<Session, "userId" | "teamId">, participant: Permitted, { fresh = false } = {},
   ) {
     if (!threadTs || channel.startsWith("D")) return false
     const [owner, saved] = await Promise.all([
@@ -157,7 +157,8 @@ export class SlackSteering {
     if (!owner || (saved && (saved.owner.senderId !== senderId || saved.owner.userId !== session.userId
       || saved.owner.teamId !== session.teamId))) return false
     if (!permission(saved ?? { owner: expected, access: {} }, owner, participant, String(Date.now() / 1000))) return false
-    return this.recentMember(installation, workspaceId, channel, senderId, participant.senderId)
+    return fresh ? this.members(installation, workspaceId, channel, senderId, participant.senderId)
+      : this.recentMember(installation, workspaceId, channel, senderId, participant.senderId)
   }
 
   // A different person's failed renewal must not prompt the requester to sign in.
