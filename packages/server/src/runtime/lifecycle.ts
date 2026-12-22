@@ -2652,6 +2652,8 @@ export class SessionOrchestrator {
               // other 409 keeps its stale-writer fencing semantics.
               const conflict = await response.clone().json().catch(() => undefined) as { code?: string } | undefined
               if (conflict?.code === RUNNER_BUSY_CODE) {
+                // Prepared MCP cancellation also fences this run ID, which must stay retryable.
+                cancelPreparedMcp = undefined
                 throw new RunnerBusy("The runner workspace is busy with a checkpoint or restore")
               }
             }

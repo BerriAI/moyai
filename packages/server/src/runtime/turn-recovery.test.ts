@@ -20,6 +20,7 @@ const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 async function fixture(
   t: TestContext, runner: (req: { method?: string; url?: string }, respond: (status: number, body: unknown) => void) => void,
   taskOrigin?: { parentRunId: string | null },
+  supportsPreparedMcpAttach = false,
 ) {
   const database = `moyai_recovery_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
@@ -52,7 +53,10 @@ async function fixture(
   await once(server, "listening")
   t.after(() => { server.closeAllConnections(); server.close() })
   const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`
-  const runnerAccess = t.mock.fn(async () => ({ gatewayBaseUrl: `${endpoint}/v1`, gatewayApiKey: "test-key", teamId: null }))
+  const gatewayMcpToken = supportsPreparedMcpAttach ? randomUUID() : undefined
+  const runnerAccess = t.mock.fn(async (): Promise<{
+    gatewayBaseUrl: string; gatewayApiKey: string; teamId: null; gatewayMcpToken?: string
+  }> => ({ gatewayBaseUrl: `${endpoint}/v1`, gatewayApiKey: "test-key", teamId: null, gatewayMcpToken }))
 
   const sessions = new SessionOrchestrator(
     loadConfig({ DATABASE_URL: isolatedUrl.toString(), MOYAI_TEMPORAL_ENABLED: "true" }),
@@ -63,6 +67,7 @@ async function fixture(
       checkActivity: async () => ({
         activeTurns: 0, backgroundProcesses: 0, canRelease: true, canStartTurn: true,
         writerEpoch: 1, sessionId: null, turnAdmissionScope: "scope-1",
+        supportsPreparedMcpAttach,
       }),
       status: () => assert.fail("Unexpected pool status probe"),
       close: async () => {},
@@ -249,6 +254,32 @@ it("retries a recovered turn whose runner reports a busy checkpoint and admits i
     `GET /turns/${run.id}/events`,
     `GET /turns/${run.id}/events`, "POST /turns",
   ], "exactly one resubmission, only after the runner proved nothing was admitted")
+})
+
+it("does not fence a busy turn after preparing MCP", { skip: !databaseUrl }, async t => {
+  let prepared = false
+  const { store, sessions, run, turn, requests } = await fixture(t, (req, respond) => {
+    if (req.url === "/acp/prepared-mcp-attach" && req.method === "POST") {
+      prepared = true
+      return respond(200, { attached: true, servers: ["gateway-mcp"] })
+    }
+    if (req.url === "/acp/prepared-mcp-attach") return respond(200, { ok: true })
+    if (req.method === "GET") return respond(404, {})
+    if (prepared) {
+      prepared = false
+      return respond(409, { code: "RUNNER_BUSY", reason: "resetting" })
+    }
+    respond(200, { type: "complete", text: "Admitted after checkpoint." })
+  }, undefined, true)
+
+  await assert.rejects(sessions.recoverTurn(turn, new AbortController().signal), /busy/i)
+  assert.equal((await store.getRun(run.id))?.status, "running")
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  assert.equal((await store.getRun(run.id))?.status, "completed")
+  assert.deepEqual(requests.map(request => request.split("?")[0]), [
+    "POST /acp/prepared-mcp-attach", "POST /turns",
+    `GET /turns/${run.id}/events`, "POST /turns",
+  ])
 })
 
 // The same sequence with a genuine stale-writer conflict must keep fencing: the
