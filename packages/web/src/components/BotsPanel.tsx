@@ -16,17 +16,18 @@ const noBots: Bot[] = []
 type BotList = Awaited<ReturnType<typeof api.listBots>>
 
 /**
- * Every bot write ends here. The saved bot shows at once in the cached list, then every bot list is read again.
- * That read replaces one still in flight, so a response that started before the write never lands after it.
+ * Every bot write ends here. The saved bot shows at once in every cached bot list, then each list is read again.
+ * A read still in flight started before the write, so it is cancelled first: invalidating alone would reuse a
+ * first load, and its response could land without the saved bot.
  */
 export function useBotWrite() {
   const queryClient = useQueryClient()
   return React.useCallback((saved: Bot) => {
-    queryClient.setQueryData<BotList>(botsKey, list => list && {
-      ...list,
-      bots: list.bots.some(bot => bot.id === saved.id) ? list.bots.map(bot => bot.id === saved.id ? saved : bot) : [saved, ...list.bots],
-    })
-    void queryClient.invalidateQueries({ queryKey: botsKey })
+    const replace = (list: BotList | undefined) => list && { ...list, bots: list.bots.map(bot => bot.id === saved.id ? saved : bot) }
+    // Narrower lists (the home list of your own bots) only replace a bot they already hold; the read adds a new one.
+    queryClient.setQueriesData<BotList>({ queryKey: botsKey }, replace)
+    queryClient.setQueryData<BotList>(botsKey, list => list && (list.bots.some(bot => bot.id === saved.id) ? list : { ...list, bots: [saved, ...list.bots] }))
+    void queryClient.cancelQueries({ queryKey: botsKey }).then(() => queryClient.invalidateQueries({ queryKey: botsKey }))
   }, [queryClient])
 }
 

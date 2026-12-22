@@ -1069,6 +1069,27 @@ test("All Bots shows the last list at once on a revisit and then the fresh one",
   assert.match(container.textContent, /Renamed since the last visit/)
 })
 
+test("a bot created while the first list is loading is not lost to that older read", async t => {
+  const { bot } = botChat()
+  let respondFirst!: (response: Response) => void
+  const first = new Promise<Response>(resolve => { respondFirst = resolve })
+  let reads = 0
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots" && init?.method === "POST") return Response.json({ bot })
+    if (path === "/api/bots") return ++reads === 1 ? first : Response.json({ bots: [bot] })
+    return Response.json({})
+  })
+  const { window, container, renderCatalog } = await sessionView(t)
+  await renderCatalog()
+  await clickButton(container, "New bot")
+  await clickButton(document.querySelector('[aria-label="Product Engineer"]')!, "Use template")
+  const form = document.querySelector<HTMLFormElement>("#bot-editor")!
+  await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  await act(async () => { respondFirst(Response.json({ bots: [] })) })
+  assert.equal(reads, 2)
+  assert.match(container.querySelector('[aria-label="Mine"]')!.textContent, new RegExp(bot.name))
+})
+
 test("the Product Engineer template defaults to the portable sandbox", async t => {
   const { bot } = botChat()
   const created: string[] = []
