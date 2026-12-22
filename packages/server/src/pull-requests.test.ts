@@ -4,7 +4,7 @@ import { it } from "node:test"
 import { OpenSessionPullRequest } from "@moyai/shared"
 import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
-import { GitHubAccess, MOYAI_PR_ATTRIBUTION, withMoyaiPrAttribution } from "./github.js"
+import { GitHubAccess, GitHubAccessError, MOYAI_PR_ATTRIBUTION, withMoyaiPrAttribution } from "./github.js"
 
 const origin = "https://moyai.example.com"
 const user = { id: "member", email: "member@example.com", name: "Member", role: "member" as const, teamId: null }
@@ -40,6 +40,18 @@ it("falls back to the GitHub App installation token when opening a pull request 
   })
   assert.deepEqual(calls, ["installation", "grant", "repository", "push", "draft"])
   assert.deepEqual(result, { url: "https://github.com/Example/project/pull/19" })
+})
+
+it("names the GitHub identity used when the push is denied", async () => {
+  const denied = new GitHubAccessError("GitHub denied the push: the branch is protected.", 403)
+  const { github } = await setup()
+  await assert.rejects(github.openSessionPullRequest(user.id, input, async () => { throw denied }),
+    { statusCode: 403, message: "GitHub denied the push: the branch is protected. (pushed to Example/project as GitHub user member)" })
+  const { github: unlinked } = await setup(200, "", { appFallback: true })
+  await assert.rejects(unlinked.openSessionPullRequest("another-user", input, async () => { throw denied }),
+    { statusCode: 403, message: "GitHub denied the push: the branch is protected. (pushed to Example/project as the GitHub App installation)" })
+  const conflict = new GitHubAccessError("The remote branch has newer commits.", 409, "non_fast_forward")
+  await assert.rejects(github.openSessionPullRequest(user.id, input, async () => { throw conflict }), error => error === conflict)
 })
 
 it("falls back to the GitHub App for Git writes when unlinked and never grants writes to the default branch", async () => {

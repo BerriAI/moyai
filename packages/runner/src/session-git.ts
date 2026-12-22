@@ -442,12 +442,27 @@ async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
         throw new GitPushError("GitHub could not find this repository. Check your access and the GitHub App installation.", 404)
       }
       if (/permission|denied|403|protected branch|repository rule/i.test(output)) {
-        throw new GitPushError("GitHub denied the push. Check Contents write access and branch protection rules.", 403)
+        throw new GitPushError(pushDeniedMessage(output), 403)
       }
       throw new GitPushError("Could not push the branch to GitHub. Try again shortly.", 502)
     })
   })
   return true
+}
+
+export function pushDeniedMessage(output: string) {
+  const cause = /repository rule|GH013/i.test(output) ? "a repository rule blocked the push"
+    : /protected branch|GH006/i.test(output) ? "the branch is protected"
+    : "the credential lacks Contents write (push) access to this repository"
+  const remote = output.split("\n").filter(line => /^remote:/.test(line.trim()))
+    .map(line => line.trim().replace(/^remote:\s*/, "")
+      .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+      .replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, "<token>")
+      .replace(/\b(?:bearer|basic)\s+\S+|x-access-token:\S+/gi, "<token>")
+      .replace(/[^\x20-\x7e]/g, "").trim())
+    .filter(Boolean).join(" ")
+  const detail = remote.length > 300 ? `${remote.slice(0, 297)}...` : remote
+  return `GitHub denied the push: ${cause}.${detail ? ` GitHub said: ${detail}` : ""}`
 }
 
 function validateRelayUrl(relayUrl: string, repository: string) {
