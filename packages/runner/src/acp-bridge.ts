@@ -650,6 +650,13 @@ function spawnEnvironment(
 
 const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
 
+// The early attach runs before the turn arrives, so it may wait out a briefly
+// slow adapter instead of discarding the prepared process, but it must stay
+// short: a turn that lands immediately after queues behind it, so a hung
+// adapter would push time-to-first-response out by the whole deadline.
+export const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 3_000
+const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
+
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
 // OpenAI-compatible provider on the gateway. The key is read from the spawn env.
 const OPENCODE_PROVIDER = "moyai"
@@ -1169,16 +1176,20 @@ export class AcpBridge {
     if (!upstreamMcp.length) return none
     entry.relay.begin(undefined, upstreamMcp, traceHeaders, entry.connection.signal, undefined, true)
     const servers = upstreamMcp.map(server => server.name)
-    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "moyai.runner.acp.attach_prepared_mcp_early")
+    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "moyai.runner.acp.attach_prepared_mcp_early",
+      EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS)
     entry.earlyAttach = { key, routes, settled }
     this.earlyAttaches.set(key, entry)
     return await settled ? { attached: true, servers } : none
   }
 
-  private async attachPreparedRoutes(entry: LiveProcess, routes: Extract<McpServer, { type: "http" }>[], key: string, span: string) {
+  private async attachPreparedRoutes(
+    entry: LiveProcess, routes: Extract<McpServer, { type: "http" }>[], key: string, span: string,
+    deadlineMs: number = FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS,
+  ) {
     const mcpServers = entry.relay!.localMcp(routes)
     const names = mcpServers.map(server => server.name).sort()
-    const deadline = setTimeout(() => { void this.dispose(entry) }, 5_000).unref()
+    const deadline = setTimeout(() => { void this.dispose(entry) }, deadlineMs).unref()
     try {
       const result = await withRunnerSpan(span, {},
         () => entry.connection.agent.request<{ attached: boolean; servers?: string[] }>(
