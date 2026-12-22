@@ -117,10 +117,9 @@ function Rows({ data, edit, select }: {
   </div>
 }
 
-export function KnowledgeSettings() {
+export function KnowledgeSettings({ query, onQueryChange }: { query: string; onQueryChange: (query: string) => void }) {
   const [tab, setTab] = React.useState<Tab>("all")
   const [id, setId] = React.useState("")
-  const [query, setQuery] = React.useState("")
   const [page, setPage] = React.useState(1)
   const [reload, refresh] = React.useReducer(n => n + 1, 0)
   const [result, setResult] = React.useState<KnowledgeResult>()
@@ -130,6 +129,8 @@ export function KnowledgeSettings() {
   const [draft, edit] = React.useState<Draft>()
   const [shared, setShared] = React.useState(false)
   const botId = tab === "agent" ? id : undefined
+  const mounted = React.useRef(true)
+  React.useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
 
   React.useEffect(() => {
     const controller = new AbortController()
@@ -158,7 +159,7 @@ export function KnowledgeSettings() {
   }, [tab, id, query, page, shared, reload, botId])
 
   function select(next: Tab, destination = "") {
-    setTab(next); setId(destination); setQuery(""); setPage(1); setShared(false); setResult(undefined)
+    setTab(next); setId(destination); onQueryChange(""); setPage(1); setShared(false); setResult(undefined)
   }
   if (result && "setup" in result) return <Setup enabledVersion={result.setup === "enable"} retry={() => { setResult(undefined); refresh() }} />
   const data = result
@@ -175,7 +176,7 @@ export function KnowledgeSettings() {
       <div className="knowledge-toolbar">
         <nav aria-label="Knowledge categories">{(Object.keys(labels) as Tab[]).map(t =>
           <button key={t} aria-pressed={t === tab} onClick={() => select(t)}>{labels[t]}</button>)}</nav>
-        <SearchField value={query} onChange={q => { setQuery(q.slice(0, 300)); setPage(1) }} placeholder="Search knowledge" />
+        <SearchField value={query} onChange={q => { onQueryChange(q.slice(0, 300)); setPage(1) }} placeholder="Search knowledge" />
       </div>
       {tab !== "personal" && tab !== "all" && <div className="knowledge-chips">
         {tab !== "agent" && <button aria-pressed={!id} onClick={() => select(tab)}>All {labels[tab].toLowerCase()}</button>}
@@ -190,7 +191,7 @@ export function KnowledgeSettings() {
         : data?.memories.length ? <Rows data={data} edit={edit} select={s => select(s.scope, s.scope === "agent" ? botId : s.scope_id)} />
         : <EmptyState icon={BookOpenText} title={query ? "No matching knowledge" : "Nothing saved here yet"}
           description={query ? "Try a shorter phrase or clear the search." : target ? "Ask your agent to remember something, or add it here." : "No available " + labels[tab].toLowerCase() + "."}>
-          {query ? <Button variant="outline" onClick={() => setQuery("")}>Clear search</Button>
+          {query ? <Button variant="outline" onClick={() => { onQueryChange(""); setPage(1) }}>Clear search</Button>
             : target && <Button variant="outline" onClick={add}>Add knowledge</Button>}
         </EmptyState>}
       {data && (page > 1 || data.total > 50) && <div className="management-actions">
@@ -200,6 +201,9 @@ export function KnowledgeSettings() {
       </div>}
     </section>
     {draft && <Editor draft={draft} spaces={spaces} botId={botId} close={() => edit(undefined)}
-      done={() => { edit(undefined); setQuery(""); setPage(1); refresh() }} />}
+      done={() => {
+        if (!mounted.current) return
+        edit(undefined); onQueryChange(""); setPage(1); refresh()
+      }} />}
   </div>
 }

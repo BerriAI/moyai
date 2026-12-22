@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, BookOpen, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
+  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -23,9 +23,9 @@ const destinations = [
   ["sessions", "Home", House],
   ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
-  ["skills", "Skills", BookOpen],
+  ["customizations", "Customizations", SlidersHorizontal],
   ["artifacts", "Artifacts", PanelsTopLeft],
-  ["integrations", "Integrations", Plug],
+  ["connections", "Connections", Plug],
 ] as const
 
 interface SidebarProps {
@@ -240,7 +240,7 @@ export function Sidebar({
           {mobileOpen && <SidebarToggle collapsed={false} onToggle={onCloseMobile} />}
         </div>
         <nav aria-label="Main navigation">
-          {destinations.map(([id, label, Icon]) => (id !== "skills" || account?.skillsEnabled) && (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
+          {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
                 if (id === "sessions") return open(null)
@@ -301,7 +301,7 @@ export function Sidebar({
     {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
-        onSetup={() => { clearAction(); onSelectTab("integrations") }} />
+        onSetup={() => { clearAction(); onSelectTab("connections") }} />
       : activeAction && <OrganizeDialog action={activeAction} folders={folders} entity={activeTab === "board" ? "project" : "folder"} onClose={clearAction}
         onSaved={async () => { setSearch(""); await onOrganized() }} />}
     <ManagementDialog open={!!activeDeleting} onOpenChange={next => { if (!next && !busy) clearDeleting() }}

@@ -16,17 +16,19 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     }],
     ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, layout: "board", q: "", agent: null }],
     ["/board?project=folder%2F1&layout=list", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, layout: "list", q: "", agent: null }],
-    ["/settings/knowledge", { tab: "settings", section: "knowledge" }],
+    ["/customizations/knowledge", { tab: "customizations", section: "knowledge", q: "" }],
+    ["/customizations/knowledge?q=release", { tab: "customizations", section: "knowledge", q: "release" }],
     ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
     ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
     ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
     ["/bots?outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: false }],
-    ["/skills", { tab: "skills", skillName: null, q: "" }],
-    ["/skills?q=helper", { tab: "skills", skillName: null, q: "helper" }],
-    ["/skills/v1.0-helper%2F%E2%9C%A8", { tab: "skills", skillName: "v1.0-helper/✨", q: "" }],
-    ["/integrations", { tab: "integrations", category: "connectors", q: "" }],
-    ["/integrations?q=tickets", { tab: "integrations", category: "connectors", q: "tickets" }],
-    ["/integrations?tab=triggers&q=webhook", { tab: "integrations", category: "triggers", q: "webhook" }],
+    ["/customizations/skills", { tab: "customizations", section: "skills", skillName: null, q: "" }],
+    ["/customizations/skills?q=helper", { tab: "customizations", section: "skills", skillName: null, q: "helper" }],
+    ["/customizations/skills/v1.0-helper%2F%E2%9C%A8", { tab: "customizations", section: "skills", skillName: "v1.0-helper/✨", q: "" }],
+    ["/customizations/mcp", { tab: "customizations", section: "mcp", q: "" }],
+    ["/customizations/mcp?q=tickets", { tab: "customizations", section: "mcp", q: "tickets" }],
+    ["/connections", { tab: "connections", category: "connections", q: "" }],
+    ["/connections?tab=triggers&q=webhook", { tab: "connections", category: "triggers", q: "webhook" }],
     ["/settings", { tab: "settings", section: "profile" }],
   ]
   for (const [path, state] of routes) {
@@ -55,8 +57,14 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/board?view=attention&project=42", "/board?project=42"],
     ["/board?view=active&layout=unknown&q=triage", "/board?q=triage"],
     ["/automations?filter=paused&q=ping", "/bots"],
-    ["/integrations?tab=connectors", "/integrations"], ["/integrations?tab=unknown", "/integrations"],
-    ["/skills/%E0%A4%A?q=check", "/skills?q=check"], ["/skills/name/?q=list-only", "/skills/name"],
+    ["/customizations", "/customizations/knowledge"], ["/customizations/mcp/extra", "/"],
+    ["/settings/knowledge", "/customizations/knowledge"], ["/knowledge?q=release", "/customizations/knowledge?q=release"],
+    ["/integrations?tab=connectors", "/customizations/mcp"], ["/integrations?tab=unknown", "/customizations/mcp"],
+    ["/integrations", "/customizations/mcp"], ["/integrations?q=tickets", "/customizations/mcp?q=tickets"],
+    ["/connectors", "/customizations/mcp"], ["/connectors?q=search+%26+ship", "/customizations/mcp?q=search+%26+ship"],
+    ["/integrations?tab=triggers&q=webhook", "/connections?tab=triggers&q=webhook"],
+    ["/skills", "/customizations/skills"], ["/skills?q=check", "/customizations/skills?q=check"],
+    ["/skills/%E0%A4%A?q=check", "/customizations/skills?q=check"], ["/skills/name/?q=list-only", "/customizations/skills/name"],
     ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"],
     ["/settings/session-defaults", "/settings/harnesses"],
     ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
@@ -121,12 +129,15 @@ test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
     "/board?layout=list&q=triage&agent=codex", "/bots?q=triage",
-    "/settings/harnesses", "/sessions/sess-123", "/skills/helper", "/integrations?tab=triggers",
+    "/settings/harnesses", "/sessions/sess-123", "/customizations/skills/helper", "/connections?tab=triggers",
+    "/customizations/mcp?q=tickets", "/customizations/knowledge",
   ]) {
     savePendingRoute(path, storage)
     assert.equal(consumePendingRoute("/", storage), path)
     assert.equal(consumePendingRoute("/", storage), null)
   }
+  savePendingRoute("/connectors?q=tickets", storage)
+  assert.equal(consumePendingRoute("/", storage), "/customizations/mcp?q=tickets")
   savePendingRoute("/board/?view=active&signin=failed&local", storage)
   assert.equal(consumePendingRoute("/", storage), "/board")
   savePendingRoute("/bots", storage)

@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, GitBranch, Slack, KeyRound, MessageSquareWarning, MessagesSquare, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Activity, BarChart3, Blocks, Box, Brain, Check, Cloud, Cpu, Download, GitBranch, Slack, KeyRound, MessageSquareWarning, MessagesSquare, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -9,7 +9,6 @@ import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchFi
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
-import { KnowledgeSettings } from "./KnowledgeSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { SearchSelect } from "./SearchSelect"
@@ -81,7 +80,6 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   const groups: Array<{ label: string; items: Array<[SettingsSection, string, LucideIcon]> }> = [
     { label: "Account", items: [
       ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
-      ["knowledge", "Knowledge", BookOpenText],
       ...(!admin ? [["usage", "Usage", BarChart3], ["slack", "Slack", Slack], ["git", "Git", GitBranch]] as Array<[SettingsSection, string, LucideIcon]> : []),
     ] },
     ...(directory ? [{ label: "Team", items: [["team", "Team members", Users], ["roles", "Roles & permissions", ShieldCheck]] as Array<[SettingsSection, string, LucideIcon]> }] : []),
@@ -110,7 +108,6 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "profile" && account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
           harnesses={harnesses} models={models} profiles={profiles} />}
-        {active === "knowledge" && <KnowledgeSettings key={account?.id} />}
         {active === "secrets" && <>
           <PersonalSecrets />
           {admin && (passwordAccounts || account?.mode === "proxy") && <OnePasswordSettings />}
