@@ -233,17 +233,26 @@ async function requireReviewThread(
  * App's installation token. Writes also require the owner's own write access to
  * the repository, so the App never does more than the owner could.
  */
-export function actAsGitHubApp(github: GitHubAccess, ownerId: string): GitHubAccess {
-  const ownerCanWrite = new Map<string, Promise<boolean>>()
+// Owner write checks, shared across the separate tool calls of one run. Each
+// entry expires so a changed GitHub permission takes effect within minutes.
+const OWNER_WRITE_TTL_MS = 5 * 60_000
+const ownerWriteChecks = new Map<string, { expires: number; allowed: Promise<boolean> }>()
+
+export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: string): GitHubAccess {
   const canWrite = (repository: string) => {
-    const key = repository.toLowerCase()
-    let check = ownerCanWrite.get(key)
-    if (!check) {
-      check = github.linkedUserPermissions(ownerId, repository)
-        .then(permissions => permissions?.push === true || permissions?.maintain === true || permissions?.admin === true, () => false)
-      ownerCanWrite.set(key, check)
-    }
-    return check
+    const now = Date.now()
+    for (const [key, entry] of ownerWriteChecks) if (entry.expires <= now) ownerWriteChecks.delete(key)
+    const key = JSON.stringify([runId, ownerId, repository.toLowerCase()])
+    const cached = ownerWriteChecks.get(key)
+    if (cached) return cached.allowed
+    const allowed = github.linkedUserPermissions(ownerId, repository)
+      .then(permissions => permissions?.push === true || permissions?.maintain === true || permissions?.admin === true)
+    // Cache a definite answer only. A failed lookup is retried on the next call.
+    ownerWriteChecks.set(key, { expires: now + OWNER_WRITE_TTL_MS, allowed })
+    return allowed.catch(() => {
+      ownerWriteChecks.delete(key)
+      return false
+    })
   }
   const apiRequest: GitHubAccess["apiRequest"] = async (_userId, path, options) => {
     const method = (options.method ?? "GET").toUpperCase()

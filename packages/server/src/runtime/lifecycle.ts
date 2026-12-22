@@ -2177,7 +2177,14 @@ export class SessionOrchestrator {
     // owner's own write access (checked per call in the delegation route).
     const appGitHub = !delegationPayload && automation && taskMcp && session.sandboxId && bot?.githubIdentity === "app"
       && run.initiatorUserId && run.initiatorUserId === session.userId && policy?.isOwnedBy(run.initiatorUserId)
-      ? await this.credentials.github.appRepositories(run.initiatorUserId).catch(() => [])
+      ? await this.credentials.github.appRepositories(run.initiatorUserId).catch(async (error: unknown) => {
+        // Keep the turn running, but say why its GitHub tools are missing.
+        const reason = error instanceof Error ? error.message : "unknown error"
+        await this.writeRun(run, recovery, store => this.record(store, sessionId, run.id, "status", {
+          message: `GitHub tools unavailable: the Moyai GitHub App repository list could not be loaded (${reason}).`,
+        }))
+        return []
+      })
       : undefined
     const delegation = delegationPayload ?? (appGitHub?.length ? internalMcpAccess(this.config, "delegation", {
       sessionId, runId: run.id, userId: run.initiatorUserId ?? null, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,

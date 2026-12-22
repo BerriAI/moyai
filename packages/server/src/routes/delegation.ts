@@ -149,7 +149,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
     }))
 
     if (github && grant.repositories?.length) {
-      registerGitHubTools(server, grant.githubApp ? actAsGitHubApp(github, run.initiatorUserId) : github,
+      registerGitHubTools(server, grant.githubApp ? actAsGitHubApp(github, run.initiatorUserId, run.id) : github,
         run.initiatorUserId, grant.repositories)
     }
 
