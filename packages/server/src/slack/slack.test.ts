@@ -5410,6 +5410,11 @@ test("an owner's per-thread grant opens the session, and a Slack outage is not r
   assert.equal((await guest("GET")).statusCode, 503)
   slack.down = false
   assert.equal((await guest("GET")).statusCode, 200)
+  // The page check is cached now, but posting still asks Slack.
+  slack.down = true
+  const failed = await guest("POST", "/messages", { content: "hello" })
+  assert.equal(failed.statusCode, 503)
+  assert.doesNotMatch(failed.body, /Slack is unavailable/)
 })
 
 test("a teammate's web message is posted to Slack as them and handled like their Slack reply", async t => {
