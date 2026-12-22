@@ -111,7 +111,9 @@ export async function reportTask(store: Store, task: Session, parent: Session, r
   const start = await store.turnStart(task.id, run.id)
   const origin = (start?.taskOrigin ?? start?.reportToParent) as { parentRunId: string | null } | undefined
   if (origin?.parentRunId && (await store.getRun(origin.parentRunId))?.status === "interrupted") return
-  const followup = origin && (status === "completed" || status === "failed")
+  // A parent waiting on a plain child also wakes when the child's turn is interrupted.
+  const wakes = status === "completed" || status === "failed" || (status === "interrupted" && !!start?.reportToParent)
+  const followup = origin && wakes
     ? { sessionId: parent.id, parentRunId: origin.parentRunId, operationKey: taskFollowupPrefix + run.id }
     : undefined
   return store.appendEvent(parent.id, null, "task_result", {

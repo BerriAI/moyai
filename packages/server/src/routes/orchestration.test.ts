@@ -548,76 +548,106 @@ describe("control plane orchestration MCP", () => {
 
   it("reports each turn the parent starts in a plain child back to the parent", async (t) => {
     const turns: RunnerTurnRequest[] = []
-    const release: Array<() => void> = []
-    const fakeRunner = Fastify({ logger: false })
-    fakeRunner.get("/health", async () => ({ status: "ok" }))
-    fakeRunner.get("/activity", async () => ({ sessionId: null, writerEpoch: 0, activeTurns: 0, backgroundProcesses: 0 }))
-    fakeRunner.post("/reset", async () => ({ ok: true }))
-    fakeRunner.post("/turns", async (request, reply) => {
-      const body = request.body as RunnerTurnRequest
-      turns.push(body)
-      reply.raw.writeHead(200, { "content-type": "application/x-ndjson" })
-      await new Promise<void>(resolve => release.push(resolve))
-      reply.raw.write(`${JSON.stringify({ type: "complete", text: `Result ${turns.length}` })}\n`)
-      reply.raw.end()
-      reply.hijack()
+    const release: Array<(event?: object) => void> = []
+    let completed = 0
+    const runners = [Fastify({ logger: false }), Fastify({ logger: false })]
+    for (const fakeRunner of runners) {
+      fakeRunner.get("/health", async () => ({ status: "ok" }))
+      fakeRunner.get("/activity", async () => ({ sessionId: null, writerEpoch: 0, activeTurns: 0, backgroundProcesses: 0 }))
+      fakeRunner.post("/reset", async () => ({ ok: true }))
+      fakeRunner.post("/turns", async (request, reply) => {
+        const body = request.body as RunnerTurnRequest
+        turns.push(body)
+        reply.raw.writeHead(200, { "content-type": "application/x-ndjson" })
+        const event = await new Promise<object | undefined>(resolve => release.push(resolve))
+        reply.raw.write(`${JSON.stringify(event ?? { type: "complete", text: `Result ${++completed}` })}\n`)
+        reply.raw.end()
+        reply.hijack()
+      })
+      await fakeRunner.listen({ host: "127.0.0.1", port: 0 })
+    }
+    const urls = runners.map(runner => {
+      const addr = runner.server.address()
+      assert.ok(addr && typeof addr !== "string")
+      return `http://127.0.0.1:${addr.port}`
     })
-    await fakeRunner.listen({ host: "127.0.0.1", port: 0 })
-    const addr = fakeRunner.server.address()
-    assert.ok(addr && typeof addr !== "string")
-    const { app, store, orchestrator, config, close } = await fixture("dev", [`http://127.0.0.1:${addr.port}`])
+    const { app, store, orchestrator, config, close } = await fixture("dev", urls)
     t.after(async () => {
       for (const resolve of release) resolve()
       await close()
-      await fakeRunner.close()
+      for (const runner of runners) await runner.close()
     })
     const wait = async (check: () => Promise<boolean> | boolean) => {
       for (let i = 0; i < 250 && !(await check()); i++) await new Promise(r => setTimeout(r, 20))
       assert.ok(await check())
     }
     const results = async () => (await store.listEvents(parent.id)).filter(event => event.kind === "task_result")
-
-    const parent = await orchestrator.createSession({ userId: "alex", title: "Parent" })
-    await activeRun(store, parent.id, "run-parent")
+    const idle = (id: string) => wait(async () => !(await store.hasUnfinishedRun(id)) && (await store.getSession(id))?.status === "idle")
     const call = toolCaller(app, config, store)
-    const created = parseJson((await call("run-parent", undefined, "create_session", {
+    const parent = await orchestrator.createSession({ userId: "alex", title: "Parent" })
+    const parentTurn = async (operationKey: string) => {
+      const started = await orchestrator.startWebTurn({
+        sessionId: parent.id, prompt: "Orchestrate", operationKey, userId: "alex", interactive: true,
+        initiator: { source: "web", userId: "alex" },
+      })
+      await wait(() => turns.some(turn => turn.runId === started!.run.id))
+      return started!.run.id
+    }
+    const turnIndex = (runId: string) => turns.findIndex(turn => turn.runId === runId)
+
+    // The parent spawns a child, the child finishes first, then the parent ends its turn.
+    const firstParentRun = await parentTurn("parent-1")
+    const created = parseJson((await call(firstParentRun, undefined, "create_session", {
       title: "Repro lane", prompt: "Reproduce the bug",
     })).result)
     const childId = created.session.id as string
-    await wait(() => release.length === 1)
-    release[0]()
+    await wait(() => turnIndex(created.run.id) >= 0)
+    release[turnIndex(created.run.id)]()
     await wait(async () => (await results()).length === 1)
     const [first] = await results()
     assert.equal(first.payload.taskId, childId)
     assert.equal(first.payload.status, "completed")
     assert.equal(first.payload.text, "Result 1")
     assert.deepEqual(first.payload.followup, {
-      sessionId: parent.id, parentRunId: "run-parent", operationKey: `delegation-result:${created.run.id}`,
+      sessionId: parent.id, parentRunId: firstParentRun, operationKey: `delegation-result:${created.run.id}`,
     })
     // The parent wakes with the result only once the turn that spawned the child has ended.
-    assert.equal(await store.pendingTaskFollowup(parent.id), undefined)
-    await store.updateRun("run-parent", { status: "completed", finishedAt: new Date().toISOString() })
-    assert.equal((await store.pendingTaskFollowup(parent.id))?.taskId, childId)
-    await store.updateRun("run-parent", { status: "running", finishedAt: null })
+    assert.equal(turns.filter(turn => turn.sessionId === parent.id).length, 1)
+    release[turnIndex(firstParentRun)]()
+    await wait(() => turns.filter(turn => turn.sessionId === parent.id).length === 2)
+    const wake = turns.filter(turn => turn.sessionId === parent.id)[1]
+    assert.match(wake.prompt, /delegated task result/)
+    assert.match(wake.prompt, /Result 1/)
+    release[turnIndex(wake.runId)]()
+    await idle(parent.id)
+    assert.equal(turns.filter(turn => turn.sessionId === parent.id).length, 2)
 
-    // A later turn the parent starts with send_message reports too.
-    await wait(async () => !(await store.hasUnfinishedRun(childId)) && (await store.getSession(childId))?.status === "idle")
-    const sent = parseJson((await call("run-parent", undefined, "send_message", {
+    // A later turn the parent starts with send_message reports and wakes the parent too, even when interrupted.
+    await idle(childId)
+    const secondParentRun = await parentTurn("parent-2")
+    const sent = parseJson((await call(secondParentRun, undefined, "send_message", {
       sessionId: childId, prompt: "Try the older release", steerIfRunning: false,
     })).result)
     assert.equal(sent.delivery, "started")
-    await wait(() => release.length === 2)
-    release[1]()
+    await wait(() => turns.filter(turn => turn.sessionId === childId).length === 2)
+    const secondChildTurn = turns.filter(turn => turn.sessionId === childId)[1]
+    release[turnIndex(secondChildTurn.runId)]({ type: "interrupted" })
     await wait(async () => (await results()).length === 2)
-    assert.equal((await results())[1].payload.text, "Result 2")
+    assert.equal((await results())[1].payload.status, "interrupted")
+    release[turnIndex(secondParentRun)]()
+    await wait(() => turns.filter(turn => turn.sessionId === parent.id).length === 4)
+    const interruptedWake = turns.filter(turn => turn.sessionId === parent.id)[3]
+    assert.match(interruptedWake.prompt, /"status":"interrupted"/)
+    release[turnIndex(interruptedWake.runId)]()
+    await idle(parent.id)
 
     // A turn the owner starts in the child directly is not reported to the parent.
-    await wait(async () => !(await store.hasUnfinishedRun(childId)) && (await store.getSession(childId))?.status === "idle")
+    await idle(childId)
     const direct = await orchestrator.startWebTurn({
       sessionId: childId, prompt: "Owner check", operationKey: "owner-direct", userId: "alex", interactive: true,
     })
-    await wait(() => release.length === 3)
-    release[2]()
+    await wait(() => turnIndex(direct!.run.id) >= 0)
+    release[turnIndex(direct!.run.id)]()
     await wait(async () => !!(await store.getRun(direct!.run.id))?.finishedAt)
     assert.equal((await results()).length, 2)
   })
