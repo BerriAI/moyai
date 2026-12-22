@@ -1,5 +1,12 @@
 import assert from "node:assert/strict"
+import { createHmac, randomBytes } from "node:crypto"
 import { test } from "node:test"
+import Fastify from "fastify"
+import { loadConfig } from "./config.js"
+import { MemoryStore } from "./db/store.js"
+import { GitHubAccess } from "./github.js"
+import { registerGitHubHook } from "./routes/github.js"
+import type { PullRequestEvents } from "./runtime/pr-review-loop.js"
 import { AutomationSchema, type Automation } from "@moyai/shared"
 import { dispatchGitHubAutomations, githubEventContext, matchesGitHubTrigger, type GitHubAutomationDeps } from "./github-automations.js"
 
@@ -92,4 +99,51 @@ test("One failing automation or access check does not stop the others", async ()
   })
   assert.deepEqual(await dispatchGitHubAutomations(value, "pull_request_review", review), ["sess-auto-2"])
   assert.deepEqual(errors, ["auto-broken"])
+})
+
+async function hook(secret: string | null, dispatch: () => Promise<string[]>) {
+  const store = new MemoryStore()
+  const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
+  const { connections } = new GitHubAccess(config, fetch, Date.now, store)
+  if (secret) await connections.saveWebhookSecret(secret)
+  const calls = { handled: 0, dispatched: 0 }
+  const events = { handleWebhook: async () => { calls.handled++; return {} } } as unknown as PullRequestEvents
+  const app = Fastify()
+  registerGitHubHook(app, config, store, events, connections, undefined, async () => { calls.dispatched++; return dispatch() })
+  const send = (id: string, sign = true) => {
+    const body = JSON.stringify(review)
+    return app.inject({
+      method: "POST", url: "/hooks/github", payload: body,
+      headers: {
+        "content-type": "application/json", "x-github-event": "pull_request_review", "x-github-delivery": id,
+        ...(sign && secret ? { "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}` } : {}),
+      },
+    })
+  }
+  return { app, calls, send }
+}
+
+test("The GitHub hook dispatches automations only for signed, first-time deliveries", async t => {
+  const secret = randomBytes(32).toString("hex")
+  const signed = await hook(secret, async () => ["sess-1"])
+  t.after(() => signed.app.close())
+  assert.equal((await signed.send("d-unsigned", false)).statusCode, 401)
+  const first = await signed.send("d-1")
+  assert.deepEqual(first.json().triggeredSessions, ["sess-1"])
+  assert.equal((await signed.send("d-1")).json().deduplicated, true)
+  assert.deepEqual(signed.calls, { handled: 1, dispatched: 1 })
+
+  // Without a signing secret (allowed in dev), existing handling runs but no automation starts.
+  const unsigned = await hook(null, async () => ["sess-1"])
+  t.after(() => unsigned.app.close())
+  assert.equal((await unsigned.send("d-2", false)).statusCode, 200)
+  assert.deepEqual(unsigned.calls, { handled: 1, dispatched: 0 })
+})
+
+test("A failed automation dispatch keeps the delivery claim so PR handling is not repeated", async t => {
+  const failing = await hook(randomBytes(32).toString("hex"), async () => { throw new Error("scheduler down") })
+  t.after(() => failing.app.close())
+  assert.equal((await failing.send("d-3")).statusCode, 200)
+  assert.equal((await failing.send("d-3")).json().deduplicated, true)
+  assert.deepEqual(failing.calls, { handled: 1, dispatched: 1 })
 })

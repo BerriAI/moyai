@@ -188,7 +188,9 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
       cronExpression: trigger === "schedule" ? scheduleExpression : null,
       timezone: trigger === "schedule" ? scheduleTimezone : undefined,
       webhookProvider: trigger === "schedule" ? null : trigger,
-      triggerFilter: trigger === "github" ? { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } : null,
+      // Only GitHub triggers edit their filter here. Leaving it out keeps a webhook's
+      // API-set filter on ordinary edits; the server clears it when the kind changes.
+      ...(trigger === "github" ? { triggerFilter: { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } } : {}),
       enabled: editing?.enabled ?? true,
     })
   }
