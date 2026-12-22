@@ -34,6 +34,7 @@ function fakeGitHub(overrides: Record<string, () => Response> = {}) {
           file("new.png", { previous_filename: "old.png", status: "renamed", patch: undefined }),
         ])
         case "pulls/7/reviews?per_page=100&page=1": return Response.json([{ user: { login: "reviewer" }, state: "APPROVED" }])
+        case `actions/runs?head_sha=${sha}&per_page=100&page=1`: return Response.json({ workflow_runs: [] })
         case `commits/${sha}/check-runs?per_page=100&page=1`: return Response.json({ check_runs: [run(1, "verify", "success")] })
         case `commits/${sha}/status?per_page=100&page=1`: return Response.json({ state: "pending", statuses: [] })
         default: throw new Error(`Unexpected GitHub request: ${path}`)
@@ -70,9 +71,26 @@ it("does not pass GitHub's 401 on, which the web app reads as signed out", async
 })
 
 it("keeps only the newest run of a check, including a queued rerun", () => {
-  const states = (...runs: ReturnType<typeof run>[]) => latestChecks(runs, []).map(check => check.state)
-  assert.deepEqual(states(run(2, "verify", "success"), run(1, "verify", "cancelled")), ["passed"])
-  assert.deepEqual(states(run(1, "verify", "success"), run(3, "verify", null, "queued")), ["pending"])
+  const actions = (suite: number, ...args: Parameters<typeof run>) => ({ ...run(...args), app: { id: 15368 }, check_suite: { id: suite } })
+  const workflow = (check_suite_id: number, workflow_id: number, event = "pull_request") => ({ check_suite_id, workflow_id, event })
+  const states = (runs: Parameters<typeof latestChecks>[0], workflows: Parameters<typeof latestChecks>[2] = null) =>
+    latestChecks(runs, [], workflows).map(check => check.state)
+  const rerun = [actions(20, 2, "verify", "success"), actions(10, 1, "verify", "cancelled")]
+  assert.deepEqual(states(rerun, [workflow(10, 5), workflow(20, 5)]), ["passed"])
+  assert.deepEqual(states([actions(10, 1, "verify", "success"), actions(20, 3, "verify", null, "queued")], [workflow(10, 5), workflow(20, 5)]), ["pending"])
+  // Same job name in another workflow, another event, or a workflow GitHub did not list.
+  for (const workflows of [[workflow(10, 5), workflow(20, 6)], [workflow(10, 5, "push"), workflow(20, 5)], null]) {
+    assert.deepEqual(states(rerun, workflows).sort(), ["failed", "passed"])
+  }
+  const app = (id: number, ...args: Parameters<typeof run>) => ({ ...run(...args), app: { id } })
+  assert.deepEqual(states([app(1, 1, "lint", "failure"), app(2, 2, "lint", "success")]), ["failed", "passed"])
+  assert.deepEqual(states([app(1, 1, "lint", "failure"), app(1, 2, "lint", "success")]), ["passed"])
+})
+
+it("treats a list too long to read as unknown", async () => {
+  const full = () => Response.json(Array.from({ length: 100 }, () => ({ user: { login: "reviewer" }, state: "APPROVED" })))
+  const details = await pullRequestDetails(fakeGitHub({ "pulls/7/reviews": full }).github, "user-1", { repository: "example/project", number: 7 })
+  assert.equal(details.reviews, null)
 })
 
 it("finds a failed check beyond GitHub's first page", async () => {

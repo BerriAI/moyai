@@ -68,7 +68,13 @@ export function filesByFolder(files: PullRequestFile[]) {
   return [...folders].map(([folder, items]) => ({ folder, files: items }))
 }
 
-/** A file counts as viewed only while its contents are the ones that were viewed. */
+function textHash(text: string) {
+  let hash = 0
+  for (let index = 0; index < text.length; index++) hash = Math.imul(hash, 31) + text.charCodeAt(index) | 0
+  return hash
+}
+
+/** A file counts as viewed only while its diff is the one that was viewed. A new base branch can change it too. */
 export type ViewedFiles = Record<string, string>
-export const viewMark = (file: PullRequestFile) => `${file.status}:${file.sha ?? ""}`
+export const viewMark = (file: PullRequestFile) => [file.status, file.from ?? "", file.sha ?? "", textHash(file.patch ?? "")].join(":")
 export const isViewed = (viewed: ViewedFiles, file: PullRequestFile) => viewed[file.path] === viewMark(file)

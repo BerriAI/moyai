@@ -7,6 +7,7 @@ const PAGE = 100
 const MAX_FILES = 300
 const MAX_REVIEWS = 1_000
 const MAX_CHECKS = 1_000
+const GITHUB_ACTIONS_APP = 15368
 
 const PullSchema = z.object({
   number: z.number().int().positive(),
@@ -47,19 +48,35 @@ function checkState(status: string, conclusion: string | null): PullRequestCheck
 const CheckRunsSchema = z.object({
   check_runs: z.object({
     id: z.number(), name: z.string(), status: z.string(), conclusion: z.string().nullable(), html_url: z.string().nullish(),
+    app: z.object({ id: z.number() }).nullish(), check_suite: z.object({ id: z.number() }).nullish(),
   }).array(),
 }).transform(page => page.check_runs)
+const WorkflowRunsSchema = z.object({
+  workflow_runs: z.object({ check_suite_id: z.number().nullish(), workflow_id: z.number(), event: z.string() }).array(),
+}).transform(page => page.workflow_runs)
+type WorkflowRuns = z.output<typeof WorkflowRunsSchema>
 const StatusesSchema = z.object({
   statuses: z.object({ context: z.string(), state: z.string(), target_url: z.string().nullish() }).array(),
 }).transform(page => page.statuses)
 
-/** One entry per check. A rerun replaces the run it superseded, which GitHub still returns. */
-export function latestChecks(checkRuns: z.output<typeof CheckRunsSchema>, statuses: z.output<typeof StatusesSchema>): PullRequestCheck[] {
+/**
+ * One entry per check. A rerun replaces the run it superseded, which GitHub still returns. Different apps and
+ * workflows can use the same check name, so only a newer run of the same workflow, or from the same app, replaces one.
+ */
+export function latestChecks(checkRuns: z.output<typeof CheckRunsSchema>, statuses: z.output<typeof StatusesSchema>,
+  workflowRuns: WorkflowRuns | null): PullRequestCheck[] {
+  const suites = new Map(workflowRuns?.map(run => [run.check_suite_id, `${run.workflow_id}:${run.event}`]))
+  const source = (run: typeof checkRuns[number]) => {
+    const suite = run.check_suite?.id
+    // GitHub Actions opens a suite per workflow run. One it doesn't list stays separate, so its failure still shows.
+    return suites.get(suite) ?? (run.app?.id === GITHUB_ACTIONS_APP ? `suite:${suite}` : `app:${run.app?.id}`)
+  }
   const runs = new Map<string, typeof checkRuns[number]>()
   for (const run of checkRuns) {
-    const previous = runs.get(run.name)
+    const key = JSON.stringify([source(run), run.name])
+    const previous = runs.get(key)
     // Run IDs increase, while a queued rerun may not have a start time yet.
-    if (!previous || run.id > previous.id) runs.set(run.name, run)
+    if (!previous || run.id > previous.id) runs.set(key, run)
   }
   return [
     ...[...runs.values()].map(run => ({
@@ -101,25 +118,32 @@ export async function pullRequestDetails(github: Pick<GitHubAccess, "apiRequest"
     if (response.status === 401) throw new GitHubAccessError("GitHub rejected your connection. Reconnect your GitHub account and try again.", 403)
     return readApiJson(response)
   }
-  const pages = async <T>(path: string, schema: z.ZodType<T[], z.ZodTypeDef, unknown>, max: number) => {
+  const pages = async <T>(path: string, schema: z.ZodType<T[], z.ZodTypeDef, unknown>, max: number, query = "") => {
     const items: T[] = []
     for (let page = 1; items.length < max; page++) {
-      const next = parse(schema, await read(`${path}?per_page=${PAGE}&page=${page}`))
+      const next = parse(schema, await read(`${path}?${query}per_page=${PAGE}&page=${page}`))
       items.push(...next)
-      if (next.length < PAGE) break
+      if (next.length < PAGE) return { items, complete: true }
     }
+    return { items, complete: false }
+  }
+  /** For verdicts, where a missing page could hide a failure behind a pass. */
+  const every = async <T>(...args: Parameters<typeof pages<T>>) => {
+    const { items, complete } = await pages(...args)
+    if (!complete) throw new GitHubAccessError("GitHub returned too many results to read them all.")
     return items
   }
   // The rendered body carries signed links, so images in private repositories load.
   const pull = parse(PullSchema, await read(`pulls/${number}`, { accept: "application/vnd.github.full+json" }))
-  const [files, checks, reviews] = await Promise.all([
+  const [{ items: files }, checks, reviews] = await Promise.all([
     pages(`pulls/${number}/files`, FileSchema.array(), MAX_FILES),
     // Some repositories run more than one page of checks. A failure on a later page must still count.
     Promise.all([
-      pages(`commits/${pull.head.sha}/check-runs`, CheckRunsSchema, MAX_CHECKS),
-      pages(`commits/${pull.head.sha}/status`, StatusesSchema, MAX_CHECKS),
-    ]).then(([runs, statuses]) => latestChecks(runs, statuses), () => null),
-    pages(`pulls/${number}/reviews`, ReviewSchema.array(), MAX_REVIEWS).then(latestReviews, () => null),
+      every(`commits/${pull.head.sha}/check-runs`, CheckRunsSchema, MAX_CHECKS),
+      every(`commits/${pull.head.sha}/status`, StatusesSchema, MAX_CHECKS),
+      pages("actions/runs", WorkflowRunsSchema, MAX_CHECKS, `head_sha=${pull.head.sha}&`).then(result => result.items, () => null),
+    ]).then(([runs, statuses, workflows]) => latestChecks(runs, statuses, workflows), () => null),
+    every(`pulls/${number}/reviews`, ReviewSchema.array(), MAX_REVIEWS).then(latestReviews, () => null),
   ])
   return {
     repository: pull.base.repo.full_name,

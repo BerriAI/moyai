@@ -47,6 +47,7 @@ test("a viewed file becomes unviewed when it changes again", () => {
   const viewed = { "a.ts": viewMark(file("a.ts")) }
   assert.equal(isViewed(viewed, file("a.ts")), true)
   assert.equal(isViewed(viewed, file("a.ts", "2")), false)
+  assert.equal(isViewed(viewed, { ...file("a.ts"), patch: "@@ -1 +1 @@" }), false)
 })
 
 test("groups files under their folder", () => {
