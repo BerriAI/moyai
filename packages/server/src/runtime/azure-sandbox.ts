@@ -27,7 +27,7 @@ async function forward(socket: Socket, client: Client, id: string, port: number)
   const tunnel = await client.startPortForward(id, port, { abortSignal: abort.signal })
   try {
     const send = async () => {
-      for await (const chunk of socket) await tunnel.write(chunk)
+      for await (const chunk of socket.iterator({ destroyOnReturn: false })) await tunnel.write(chunk)
     }
     const receive = async () => {
       for await (const chunk of tunnel.read()) {
@@ -35,7 +35,14 @@ async function forward(socket: Socket, client: Client, id: string, port: number)
       }
       socket.end()
     }
-    await Promise.race([send(), receive()])
+    // A local FIN ends the request, not the response. Azure has no write-only
+    // shutdown, so let the remote end finish and bound idle half-open sockets.
+    const sending = send().then(() => {
+      if (!socket.destroyed) socket.setTimeout(120_000, () => socket.destroy())
+    }).catch(() => socket.destroy())
+    await receive()
+    socket.destroySoon()
+    await sending
   } finally {
     await tunnel.close()
   }
@@ -47,7 +54,7 @@ async function listen(client: Client, id: string, port: number, expire: () => vo
   const timer = setTimeout(() => {
     if (!sockets.size) expire()
   }, 600_000).unref()
-  const server = createServer(socket => {
+  const server = createServer({ allowHalfOpen: true }, socket => {
     sockets.add(socket)
     socket.on("error", () => socket.destroy())
     socket.once("close", () => {
@@ -174,15 +181,18 @@ export class AzureSandboxProvider implements SandboxProvider {
       }
     } catch (error) {
       await this.disconnect(sandboxId)
-      await this.remove(vm.id).catch(() => {})
+      await this.remove(vm.id).catch(() => {
+        console.warn(`Failed to delete Azure sandbox ${vm.id} after startup failure. Check the sandbox group for an orphaned VM.`)
+      })
       throw error
     }
   }
 
   async connect(sandboxId: string) {
     const vm = await this.lookup(sandboxId, AbortSignal.timeout(15_000))
-    if (!vm || vm.state === "Stopped") throw new StaleSandboxError(sandboxId, "Azure sandbox unavailable")
-    if (vm.state !== "Running") throw new SandboxNotReady(`Azure sandbox state: ${vm.state}`)
+    if (!vm) throw new StaleSandboxError(sandboxId, "Azure sandbox unavailable")
+    if (!vm.state || vm.state === "Creating") throw new SandboxNotReady("Azure sandbox is starting")
+    if (vm.state !== "Running") throw new StaleSandboxError(sandboxId, `Azure sandbox state: ${vm.state}`)
     return this.runner(sandboxId, vm.id)
   }
 

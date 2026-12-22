@@ -10,7 +10,7 @@ import { createRunnerApp } from "@moyai/runner"
 import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { AzureSandboxProvider } from "./azure-sandbox.js"
-import { createSandboxProvider, StaleRunnerIdentity, StaleSandboxError } from "./opensandbox.js"
+import { createSandboxProvider, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 
 const keys = runnerBindKeys()
@@ -86,28 +86,44 @@ it("forwards real runner HTTP, recovers a lost create response and reconnects on
   const bound = await first.allocate("s", blueprint, AbortSignal.timeout(5000))
   assert.equal(creates, 1)
   assert.match(bound.endpoint, /^http:\/\/127\.0\.0\.1:/)
+  const clientSocket = connect(Number(new URL(bound.endpoint).port), "127.0.0.1")
+  clientSocket.setTimeout(5000, () => clientSocket.destroy(new Error("half-close timeout")))
+  clientSocket.end("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+  let reply = ""
+  for await (const chunk of clientSocket) reply += chunk
+  assert.match(reply, /"role":"moyai-runner"/)
   await first.close()
   const runner = await next.connect(bound.sandboxId)
   const activity = await next.checkActivity(runner.endpoint, runner.headers)
   assert.equal(activity.sandboxId, bound.sandboxId)
   assert.ok(activity.turnAdmissionScope)
   await assert.rejects(next.checkActivity(runner.endpoint, { [RUNNER_SANDBOX_ID_HEADER]: "wrong" }), StaleRunnerIdentity)
+  vms[0]!.state = "Creating"
+  await assert.rejects(next.connect(bound.sandboxId), SandboxNotReady)
+  for (const state of ["Stopping", "StopFailed", "Stopped", "Failed", "Deleting"]) {
+    vms[0]!.state = state as Sandbox["state"]
+    await assert.rejects(next.connect(bound.sandboxId), StaleSandboxError)
+  }
   await next.release(bound.sandboxId)
   await next.release(bound.sandboxId)
   await assert.rejects(next.connect(bound.sandboxId), StaleSandboxError)
 })
 
-it("deletes a failed allocation without waiting for the orphan timeout", async () => {
+it("deletes a failed allocation without waiting for the orphan timeout", async t => {
+  const warn = t.mock.method(console, "warn", () => {})
   const removed: string[] = []
   const provider = new AzureSandboxProvider(config, config.azureSandbox!, undefined, undefined, {
     async create() { return { id: "dead", state: "Stopped", sourcesRef: {}, resources: { cpu: "1", memory: "4Gi" } } },
-    async delete(id) { removed.push(id) },
+    async delete(id) { removed.push(id); throw new Error("private detail") },
     async get() { throw new Error("unexpected get") },
     list() { throw new Error("unexpected list") },
     async startPortForward() { throw new Error("unexpected port forward") },
   })
   await assert.rejects(provider.allocate("s", blueprint), /failed to start/)
   assert.deepEqual(removed, ["dead"])
+  const warning = JSON.stringify(warn.mock.calls.map(call => call.arguments))
+  assert.match(warning, /dead/)
+  assert.doesNotMatch(warning, /private detail/)
   await provider.close()
 })
 
