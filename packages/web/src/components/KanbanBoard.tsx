@@ -23,11 +23,12 @@ import {
   Trash2,
   X,
 } from "lucide-react"
-import type { HarnessEntry, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
+import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
-import { draftSessionOptions, selectDraftDefaults, selectDraftHarness } from "../modelSelection"
+import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
+import { EffortSelect } from "./EffortSelect"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
 import { SlackSyncAction, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
@@ -367,6 +368,7 @@ function NewTaskDialog({
   models,
   defaults,
   modelsLoading,
+  personalDefaultStatus,
   modelError,
   signedIn,
   onFolderCreated,
@@ -380,6 +382,7 @@ function NewTaskDialog({
   models: ModelItem[]
   defaults?: SessionDefaults
   modelsLoading: boolean
+  personalDefaultStatus?: ReturnType<typeof draftPreferenceCatalogStatus>
   modelError: string
   signedIn: boolean
   onFolderCreated: (folder: SessionFolder) => void
@@ -404,6 +407,7 @@ function NewTaskDialog({
     setNewFolderName("")
     setPendingFolder(null)
     setDraftChoice(undefined)
+    setDraftEffort(null)
     setError("")
     setBusy(false)
     createdFolderIdRef.current = null
@@ -422,13 +426,16 @@ function NewTaskDialog({
   function selectModel(next: string) {
     setDraftChoice(current => ({ ...current, modelId: next }))
   }
+  const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
+  React.useEffect(() => setDraftEffort(null), [selectedModel])
 
   const folderOptions = React.useMemo(() => {
     if (!pendingFolder || folders.some(folder => folder.id === pendingFolder.id)) return folders
     return [...folders, pendingFolder]
   }, [folders, pendingFolder])
 
-  const catalogLoading = modelsLoading || (harnesses.length === 0 && !modelError)
+  const preferenceStatus = draftChoice ? undefined : personalDefaultStatus
+  const catalogLoading = modelsLoading || preferenceStatus === "loading" || (harnesses.length === 0 && !modelError)
   const needsNewFolder = folderChoice === "__new__"
   const disabled = busy || catalogLoading || !prompt.trim() || (needsNewFolder && !newFolderName.trim())
 
@@ -437,7 +444,7 @@ function NewTaskDialog({
     setBusy(true)
     setError("")
     try {
-      const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, signedIn, modelError)
+      const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, signedIn, modelError, preferenceStatus)
       let folderId: string | null = folderChoice && folderChoice !== "__new__" ? folderChoice : null
       let folderCreated = Boolean(createdFolderIdRef.current && folderId === createdFolderIdRef.current)
       if (needsNewFolder) {
@@ -454,6 +461,7 @@ function NewTaskDialog({
         prompt: prompt.trim(),
         harnessId: options.harnessId,
         modelId: options.modelId,
+        ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId,
         ...(backlog && { boardStage: "backlog" }),
         operationKey: `op-${crypto.randomUUID()}`,
@@ -560,6 +568,11 @@ function NewTaskDialog({
           </Field>
         )}
 
+        {selectedModel && (
+          <EffortSelect modelId={selectedModel} value={draftEffort} disabled={busy}
+            onChange={effort => setDraftEffort(effort)} />
+        )}
+
         {error && <ErrorNotice>{error}</ErrorNotice>}
       </form>
     </ManagementDialog>
@@ -573,6 +586,7 @@ export function KanbanBoard({
   models,
   defaults,
   modelsLoading,
+  personalDefaultStatus,
   modelError,
   signedIn,
   scope,
@@ -597,6 +611,7 @@ export function KanbanBoard({
   models: ModelItem[]
   defaults?: SessionDefaults
   modelsLoading: boolean
+  personalDefaultStatus?: ReturnType<typeof draftPreferenceCatalogStatus>
   modelError: string
   signedIn: boolean
   scope: BoardScope
@@ -911,6 +926,7 @@ export function KanbanBoard({
         models={models}
         defaults={defaults}
         modelsLoading={modelsLoading}
+        personalDefaultStatus={personalDefaultStatus}
         modelError={modelError}
         signedIn={signedIn}
         onFolderCreated={onFolderCreated}

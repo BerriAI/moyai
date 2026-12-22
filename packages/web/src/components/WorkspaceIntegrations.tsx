@@ -88,12 +88,27 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
 }) {
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
+  const [manifestReview, setManifestReview] = React.useState<{
+    checks?: ReturnType<typeof reviewSlackManifest>["checks"]
+    error?: string
+  }>({})
   const fields = slackCredentialFormState(status)
   const { editing } = fields
   const urls = { eventsUrl: status.eventsUrl, interactiveUrl: status.interactiveUrl, redirectUrl: status.redirectUrl }
   const template = reviewSlackManifest({ display_information: { name: "Commit" }, features: { bot_user: { display_name: "Commit" } } }, urls).updated
   const botRedirect = slackBotRedirectUrl(status.redirectUrl)
   const createUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(template))}`
+
+  function checkManifest(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const input = new FormData(event.currentTarget).get("manifest")
+    try {
+      const { checks } = reviewSlackManifest(JSON.parse(String(input)), urls)
+      setManifestReview({ checks })
+    } catch (err) {
+      setManifestReview({ error: err instanceof SyntaxError ? "Paste a valid JSON app manifest." : errorMessage(err) })
+    }
+  }
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -158,6 +173,16 @@ function SlackDialog({ status, disconnect, onSaved, onClose, onInstall, installi
         <summary>Existing app and URL verification</summary>
         <p>Add these permissions and events. After saving, retry URL verification in Slack Event Subscriptions.</p>
         <CopyValue value={JSON.stringify(template, null, 2)} multiline label="Commit app settings" />
+        <form className="management-form" onSubmit={checkManifest}>
+          <Field label="Existing app manifest" hint="Paste the JSON from your Slack app’s App Manifest page.">
+            <textarea name="manifest" rows={4} required onChange={() => setManifestReview({})} />
+          </Field>
+          <Button type="submit" variant="outline">Check app manifest</Button>
+        </form>
+        {manifestReview.error && <ErrorNotice>{manifestReview.error}</ErrorNotice>}
+        {manifestReview.checks && <ul aria-label="App manifest checks" aria-live="polite">
+          {manifestReview.checks.map(check => <li key={check.label}>{check.label}: {check.ok ? "Pass" : "Fail"}</li>)}
+        </ul>}
       </details>}
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </div>

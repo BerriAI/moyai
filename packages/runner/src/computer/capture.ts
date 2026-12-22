@@ -17,9 +17,24 @@ const format = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency
 const mp4 = ["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]
 type Part = Awaited<ReturnType<CaptureFiles["prepare"]>>
 
+type RecordingStatus =
+  | "Recording stopped during startup. Saved a partial clip in Computer."
+  | "Recording could not resume. Only the earlier part was saved."
+  | "Could not save the recording."
+  | "Recording stopped early. The last clip may be incomplete."
+  | "The recorder stopped early."
+  | "Could not join the recording. Saved the clips as separate videos."
+
+export class RecordingError extends Error {
+  constructor(message: RecordingStatus | "Already recording" | "No recording in progress"
+    | "Could not start the screen recorder" | "Recording contained no frames", savedClip?: Part) {
+    super(message + (savedClip ? " Saved in the sandbox at " + savedClip.publish() : ""))
+  }
+}
+
 export class Capture {
   readonly files: CaptureFiles
-  recordingError?: string
+  recordingError?: RecordingStatus
   private recorder?: { stop: () => Promise<void> }
   private clip?: { source: "agent" | "user"; parts: Part[] }
 
@@ -42,7 +57,7 @@ export class Capture {
   }
 
   async start(source: "agent" | "user") {
-    if (this.recording) throw new Error("Already recording")
+    if (this.recording) throw new RecordingError("Already recording")
     this.recordingError = undefined
     this.clip = { source, parts: [] }
     try {
@@ -53,7 +68,7 @@ export class Capture {
       this.clip = undefined
       if (part) {
         this.recordingError = "Recording stopped during startup. Saved a partial clip in Computer."
-        throw new Error(this.recordingError + " Saved in the sandbox at " + part.publish())
+        throw new RecordingError(this.recordingError, part)
       }
       throw error
     }
@@ -114,7 +129,7 @@ export class Capture {
     ready = !!await Promise.race([progress, closed.then(() => null)])
     if (!ready) {
       await this.pause()
-      throw new Error("Could not start the screen recorder")
+      throw new RecordingError("Could not start the screen recorder")
     }
     // A recorder that exits on its own must not block idle release.
     void closed.then(() => {
@@ -136,11 +151,11 @@ export class Capture {
   }
 
   async stop() {
-    if (!this.clip) throw new Error(this.recordingError ?? "No recording in progress")
+    if (!this.clip) throw new RecordingError(this.recordingError ?? "No recording in progress")
     await this.pause()
     const { parts } = this.clip
     this.clip = undefined
-    if (!parts.length) throw new Error("Recording contained no frames")
+    if (!parts.length) throw new RecordingError("Recording contained no frames")
     if (parts.length === 1) return [parts[0].publish()]
 
     let path: string

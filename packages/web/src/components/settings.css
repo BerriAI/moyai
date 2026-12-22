@@ -7,6 +7,8 @@
 .settings-content { max-width: 940px; }
 .settings-content-wide { max-width: 1240px; }
 .settings-section { display: flex; flex-direction: column; gap: 26px; overflow-wrap: anywhere; }
+.settings-section-group { display: flex; flex-direction: column; gap: 14px; }
+.settings-subheading { margin: 0; font-size: 15px; font-weight: 560; }
 .settings-card, .settings-card-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .settings-card-footer, .profile-summary, .settings-person { display: flex; align-items: center; gap: 12px; }
 .settings-card-footer { justify-content: flex-end; flex-wrap: wrap; }
@@ -70,3 +72,8 @@
 }
 
 .workload-subject-keys { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.settings-card-title { margin: 0; font-size: 14px; font-weight: 600; }
+.settings-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.settings-subsection { display: grid; gap: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.settings-subsection:first-of-type { padding-top: 0; border-top: none; }
+.settings-subsection h4 { margin: 0; font-size: 13px; font-weight: 600; }

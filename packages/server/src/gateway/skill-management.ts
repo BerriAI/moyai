@@ -52,12 +52,6 @@ export async function skillRequest(input: SkillOperation): Promise<ManagementReq
     case "upload": return { path: hub + "/upload", method: "POST", body: await upload(input) }
     case "import": return jsonRequest(hub + "/import", "POST", { ...input.source, version: input.version, metadata: input.metadata })
     case "register_reference": return jsonRequest(hub + "/import", "POST", { ...input.metadata, source: input.source })
-    case "scan_archive": return { path: hub + "/scan", method: "POST", body: await upload(input) }
-    case "scan_source": {
-      const body = new FormData()
-      body.set("source", JSON.stringify(input.source))
-      return { path: hub + "/scan", method: "POST", body }
-    }
     case "update": return jsonRequest(item, "PUT", { ...input.changes, expected_updated_at: input.expected_updated_at })
     case "replace_archive": return { path: item + "/upload", method: "PUT", body: await upload(input) }
     case "refresh": return jsonRequest(item + "/refresh", "POST", {
