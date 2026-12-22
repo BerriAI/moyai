@@ -98,15 +98,10 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
     const byKey = new Map(settings.rows.map(row => [row.key as string, row as { value: Record<string, unknown>; updated_at: Date }]))
     const stateRow = byKey.get(STATE_KEY)
     const state = (stateRow?.value ?? {}) as HeartbeatState
+    // Off means nothing is sent. Once it's back on, the next event covers the time since
+    // the last one, so no turn is lost or counted twice.
     if (byKey.get(TELEMETRY_SETTINGS_KEY)?.value.enabled === false) {
-      // While telemetry is off, keep moving the window boundary so turning it back on
-      // never reports activity from the time it was off.
-      if (state.windowEnd) {
-        await saveState(client, { ...state, windowEnd: new Date(now.getTime() - SETTLE_MS).toISOString() })
-        await client.query("COMMIT")
-      } else {
-        await client.query("ROLLBACK")
-      }
+      await client.query("ROLLBACK")
       return undefined
     }
     // Wait a full day after first start so admins can turn telemetry off before anything is sent.

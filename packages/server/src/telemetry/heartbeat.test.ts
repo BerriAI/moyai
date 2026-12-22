@@ -272,7 +272,7 @@ describe("usage heartbeat", () => {
       now = start + 3 * DAY + 3_600_000
       await sendHeartbeat(pool, options)
       assert.equal(sent.length, 2)
-      assert.equal(sent[1].body.properties.window_hours, 1, "the time telemetry was off is not reported")
+      assert.equal(sent[1].body.properties.window_hours, 49, "nothing was sent while off; the next event picks up where the last one ended")
       assert.equal(sent[1].body.distinct_id, event.distinct_id, "deployment id is stable")
     } finally {
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
