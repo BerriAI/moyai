@@ -620,8 +620,8 @@ export class SlackSessionCommands {
   private async setEffort(session: Session, raw: string, sender: SenderProfile): Promise<string> {
     const owner = sender.account.directoryId ?? sender.account.userId
     if (raw === effortDefault || raw === "off" || raw === "none" || raw === "reset") {
-      if (!session.reasoningEffort) return "Already using the model’s default reasoning effort."
       await rememberModel(this.store, owner, session.modelId, null)
+      if (!session.reasoningEffort) return "Already using the model’s default reasoning effort."
       const updated = await this.store.updateSession(session.id, { reasoningEffort: null })
       if (!updated) return "Start a session in this thread first."
       return "Back to the model’s default reasoning effort from the next turn."
@@ -634,8 +634,8 @@ export class SlackSessionCommands {
     if (!efforts.includes(parsed.data)) {
       return `\`${session.modelId}\` takes ${offered}. Pick one of those, or \`default\`.`
     }
-    if (parsed.data === session.reasoningEffort) return `Already using *${effortLabel(parsed.data)}* reasoning effort.`
     await rememberModel(this.store, owner, session.modelId, parsed.data)
+    if (parsed.data === session.reasoningEffort) return `Already using *${effortLabel(parsed.data)}* reasoning effort.`
     const updated = await this.store.updateSession(session.id, { reasoningEffort: parsed.data })
     if (!updated) return "Start a session in this thread first."
     return `Using *${effortLabel(parsed.data)}* reasoning effort from the next turn. Send \`!effort default\` to undo.`

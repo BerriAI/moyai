@@ -4413,8 +4413,20 @@ test("!effort distinguishes a model without levels from an unavailable catalog",
   assert.deepEqual(await readModelPreference(store, user.subject), {
     modelId: config.defaultModel, reasoningEffort: "high",
   })
-  assert.match((await command("1700.106", "!effort default"))!, /model’s default/)
+  // Repeating the session's current effort still updates a different saved default.
+  await rememberModel(store, user.subject, config.defaultModel, "low")
+  assert.match((await command("1700.106", "!effort high"))!, /Already using \*High\*/)
+  assert.deepEqual(await readModelPreference(store, user.subject), {
+    modelId: config.defaultModel, reasoningEffort: "high",
+  })
+  assert.match((await command("1700.107", "!effort default"))!, /model’s default/)
   assert.equal((await store.getSession(starts[0].sessionId))?.reasoningEffort, null)
+  assert.deepEqual(await readModelPreference(store, user.subject), {
+    modelId: config.defaultModel, reasoningEffort: null,
+  })
+  // Sending `!effort default` on a session already at model default still clears a saved effort override.
+  await rememberModel(store, user.subject, config.defaultModel, "high")
+  assert.match((await command("1700.108", "!effort default"))!, /Already using the model’s default/)
   assert.deepEqual(await readModelPreference(store, user.subject), {
     modelId: config.defaultModel, reasoningEffort: null,
   })
