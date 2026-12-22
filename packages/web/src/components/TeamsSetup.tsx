@@ -18,9 +18,11 @@ const pollMs = 2500
  * "Add to Microsoft Teams": the admin signs in with Microsoft and Moyai creates the
  * bot, publishes the Teams app and saves the credentials. Ends with "Open in Teams".
  */
-export function AddToTeams({ revision, onConnected }: {
+export function AddToTeams({ revision, canStart, onConnected, focusStatus }: {
   /** The saved Teams settings revision, or null when nothing is saved. */
   revision: string | null
+  canStart: boolean
+  focusStatus: () => void
   onConnected: (status: TeamsStatus) => void
 }) {
   const [view, setView] = React.useState<TeamsSetupView>()
@@ -31,8 +33,7 @@ export function AddToTeams({ revision, onConnected }: {
   const [busy, setBusy] = React.useState(false)
   /** Only the latest start may show its code: an older response belongs to a run the server already replaced. */
   const attempt = React.useRef(0)
-  const connected = React.useRef(onConnected)
-  connected.current = onConnected
+  const setupRevision = React.useRef(revision)
   const state = view?.state
 
   // Poll while Microsoft sign-in or provisioning is in progress.
@@ -56,6 +57,10 @@ export function AddToTeams({ revision, onConnected }: {
   }, [view])
 
   async function start() {
+    if (!open) {
+      if (!canStart) return
+      setupRevision.current = revision
+    }
     setOpen(true)
     setError("")
     setView(undefined)
@@ -64,7 +69,9 @@ export function AddToTeams({ revision, onConnected }: {
     const current = ++attempt.current
     setBusy(true)
     try {
-      const started = await api.startTeamsSetup(revision)
+      if (view) await api.cancelTeamsSetup(view.id)
+      if (current !== attempt.current) return
+      const started = await api.startTeamsSetup(setupRevision.current)
       if (current === attempt.current) setView(started)
     } catch (err) {
       if (current === attempt.current) setError(errorMessage(err))
@@ -80,10 +87,18 @@ export function AddToTeams({ revision, onConnected }: {
 
   async function choose(event: React.FormEvent) {
     event.preventDefault()
-    if (!view || !subscription || busy) return
+    if (view?.state !== "choose_subscription" || !subscription || busy) return
+    const current = attempt.current
     setError("")
     setBusy(true)
-    try { setView(await api.chooseTeamsSubscription(view.id, subscription)) } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
+    try {
+      const next = await api.chooseTeamsSubscription(view.id, subscription)
+      if (current === attempt.current) setView(next)
+    } catch (err) {
+      if (current === attempt.current) setError(errorMessage(err))
+    } finally {
+      if (current === attempt.current) setBusy(false)
+    }
   }
 
   function close() {
@@ -91,8 +106,7 @@ export function AddToTeams({ revision, onConnected }: {
     if (state === "working" && !error) return
     attempt.current++
     setBusy(false)
-    // Reported on close: the parent may unmount this once Teams is connected, which would hide the install buttons.
-    if (view?.state === "done") connected.current(view.status)
+    if (view?.state === "done") onConnected(view.status)
     else if (view) void api.cancelTeamsSetup(view.id)
     setOpen(false)
     setView(undefined)
@@ -101,8 +115,13 @@ export function AddToTeams({ revision, onConnected }: {
 
   const title = view?.state === "done" ? "Microsoft Teams connected" : view?.state === "failed" ? "Couldn’t connect Microsoft Teams" : "Connect Microsoft Teams"
   return <>
-    <Button disabled={busy} onClick={() => void start()}>Connect Microsoft Teams</Button>
+    {(canStart || open) && <Button disabled={!canStart || busy} onClick={() => void start()}>Connect Microsoft Teams</Button>}
     {open && <ManagementDialog open onOpenChange={value => { if (!value) close() }} title={title}
+      onCloseAutoFocus={event => {
+        if (canStart && view?.state !== "done") return
+        event.preventDefault()
+        focusStatus()
+      }}
       description={!view && !error ? "Starting Microsoft sign-in…"
         : view?.state === "sign_in" ? "Copy the code below, then paste it on Microsoft’s sign-in page. Sign in as a Microsoft 365 admin to approve Moyai for your organization."
         : view?.state === "choose_subscription" ? "Azure Bot Service registers the bot in an Azure subscription. The Teams channel is free."

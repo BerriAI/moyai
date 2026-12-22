@@ -18,6 +18,7 @@ export default function MicrosoftTeams() {
   const [busy, setBusy] = React.useState(false)
   const [dialog, setDialog] = React.useState<"credentials" | "disconnect" | "install">()
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
+  const statusHeading = React.useRef<HTMLHeadingElement>(null)
   React.useEffect(() => {
     let active = true
     setStatusError("")
@@ -54,6 +55,7 @@ export default function MicrosoftTeams() {
   const connected = Boolean(status?.revision || status?.deployment)
   const needsHttps = Boolean(status && !isHttps(status.endpoint))
   const editing = Boolean(status?.revision)
+  const canStartSetup = !editing && !needsHttps && Boolean(status?.oneClick)
   const disconnecting = dialog === "disconnect"
   const installing = dialog === "install"
   return <section className="settings-section">
@@ -63,7 +65,7 @@ export default function MicrosoftTeams() {
     {status && <div className="management-row integration-access">
       <TeamsLogo size={21} />
       <div className="management-row-copy">
-        <h2 className={`management-status${connected && !needsHttps ? " active" : ""}`}>{needsHttps && connected ? "Connection needs attention" : connected ? "Connected" : "Not connected"}</h2>
+        <h2 ref={statusHeading} tabIndex={-1} className={`management-status${connected && !needsHttps ? " active" : ""}`}>{needsHttps && connected ? "Connection needs attention" : connected ? "Connected" : "Not connected"}</h2>
         <p>{needsHttps ? (connected ? "Make Moyai reachable over HTTPS so your Teams bot can receive messages."
           : "Make Moyai reachable over HTTPS before connecting Teams.")
           : status.deployment ? "This bot is managed by your deployment."
@@ -76,12 +78,11 @@ export default function MicrosoftTeams() {
           <Button onClick={() => showDialog("install")}>Install in Teams</Button>
           <Button variant="outline" onClick={() => showDialog("credentials")}>Edit credentials</Button>
           <Button variant="ghost" onClick={() => showDialog("disconnect")}>Disconnect</Button>
-        </> : !needsHttps && (status.oneClick
-          ? <>
-              <Button variant="ghost" onClick={() => showDialog("credentials")}>Use an existing Azure Bot</Button>
-              <AddToTeams revision={status.revision} onConnected={setStatus} />
-            </>
+        </> : !needsHttps && (canStartSetup
+          ? <Button variant="ghost" onClick={() => showDialog("credentials")}>Use an existing Azure Bot</Button>
           : <Button onClick={() => showDialog("credentials")}>{status.deployment ? "Connect a different bot" : "Connect Microsoft Teams"}</Button>)}
+        <AddToTeams revision={status.revision} canStart={canStartSetup} onConnected={setStatus}
+          focusStatus={() => statusHeading.current?.focus()} />
         {needsHttps && <Button variant="outline" onClick={refresh}><RefreshCw />Check again</Button>}
       </div>
     </div>}

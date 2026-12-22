@@ -4,12 +4,13 @@ import { AlertCircle, Check, ChevronDown, Copy, Search, X, type LucideIcon } fro
 import { Button } from "@/components/ui/button"
 import "./management.css"
 
-export function ManagementDialog({ open, onOpenChange, title, description, icon, titleAction, children, footer, wide = false, onEscapeKeyDown, onOpenAutoFocus }: {
+export function ManagementDialog({ open, onOpenChange, title, description, icon, titleAction, children, footer, wide = false, onEscapeKeyDown, onOpenAutoFocus, onCloseAutoFocus }: {
   open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: string;
   icon?: React.ReactNode; titleAction?: React.ReactNode;
   children: React.ReactNode; footer?: React.ReactNode; wide?: boolean;
   onEscapeKeyDown?: React.ComponentProps<typeof Dialog.Content>["onEscapeKeyDown"];
   onOpenAutoFocus?: React.ComponentProps<typeof Dialog.Content>["onOpenAutoFocus"];
+  onCloseAutoFocus?: React.ComponentProps<typeof Dialog.Content>["onCloseAutoFocus"];
 }) {
   const descriptionId = React.useId()
   const returnFocus = React.useRef<HTMLElement | null>(null)
@@ -27,7 +28,10 @@ export function ManagementDialog({ open, onOpenChange, title, description, icon,
           onOpenAutoFocus?.(event)
           if (!event.defaultPrevented) { event.preventDefault(); close.current?.focus() }
         }}
-        onCloseAutoFocus={(event) => { event.preventDefault(); returnFocus.current?.focus() }}>
+        onCloseAutoFocus={event => {
+          onCloseAutoFocus?.(event)
+          if (!event.defaultPrevented) { event.preventDefault(); returnFocus.current?.focus() }
+        }}>
         <header className="management-dialog-header">
           <div className="management-dialog-heading">{icon}
             <div><Dialog.Title>{title}</Dialog.Title>{description && <Dialog.Description id={descriptionId}>{description}</Dialog.Description>}</div>
