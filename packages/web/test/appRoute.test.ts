@@ -16,18 +16,20 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     }],
     ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, layout: "board", q: "", harnessId: null }],
     ["/board?project=folder%2F1&layout=list", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, layout: "list", q: "", harnessId: null }],
-    ["/settings/knowledge", { tab: "settings", section: "knowledge" }],
+    ["/customizations/knowledge", { tab: "customizations", section: "knowledge", q: "" }],
+    ["/customizations/knowledge?q=helm", { tab: "customizations", section: "knowledge", q: "helm" }],
     ["/settings/connections?provider=microsoft-teams&view=workspace", { tab: "settings", section: "connections", provider: "microsoft-teams", workspace: true }],
     ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
     ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
     ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
     ["/bots?outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: false }],
-    ["/skills", { tab: "skills", skillName: null, q: "" }],
-    ["/skills?q=helper", { tab: "skills", skillName: null, q: "helper" }],
-    ["/skills/v1.0-helper%2F%E2%9C%A8", { tab: "skills", skillName: "v1.0-helper/✨", q: "" }],
+    ["/customizations/skills", { tab: "customizations", section: "skills", skillName: null, q: "" }],
+    ["/customizations/skills?q=helper", { tab: "customizations", section: "skills", skillName: null, q: "helper" }],
+    ["/customizations/skills/v1.0-helper%2F%E2%9C%A8", { tab: "customizations", section: "skills", skillName: "v1.0-helper/✨", q: "" }],
     ["/settings/connections", { tab: "settings", section: "connections" }],
     ["/settings/connections?provider=github&view=account", { tab: "settings", section: "connections", provider: "github" }],
-    ["/connectors?q=tickets", { tab: "connectors", q: "tickets" }],
+    ["/customizations/mcp", { tab: "customizations", section: "mcp", q: "" }],
+    ["/customizations/mcp?q=tickets", { tab: "customizations", section: "mcp", q: "tickets" }],
     ["/settings", { tab: "settings", section: "profile" }],
   ]
   for (const [path, state] of routes) {
@@ -38,13 +40,27 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
-    "personal-credentials", "usage", "team", "roles", "members", "teams", "sso",
-    "security-privacy", "gateway", "harnesses", "profiles",
+    "personal-credentials", "usage", "people-and-access",
+    "security-privacy", "gateway", "harnesses", "session-execution", "session-preferences",
   ]) {
     const path = "/settings/" + section
     assert.deepEqual(parseAppRoute(path), { tab: "settings", section })
     assert.equal(appRouteUrl(parseAppRoute(path)), path)
   }
+})
+
+test("former people settings links open the matching tab on People & access", () => {
+  for (const [old, peopleTab] of [
+    ["members", "users"], ["team", "team-members"], ["teams", "teams"], ["roles", "roles"], ["sso", "sso"],
+  ]) {
+    const route = parseAppRoute("/settings/" + old)
+    const canonical = "/settings/people-and-access?tab=" + peopleTab
+    assert.deepEqual(route, { tab: "settings", section: "people-and-access", peopleTab })
+    assert.equal(appRouteUrl(route), canonical)
+    const { pathname, search } = new URL(canonical, base)
+    assert.deepEqual(parseAppRoute(pathname, search), route)
+  }
+  assert.equal(appRouteUrl(parseAppRoute("/settings/people-and-access", "?tab=unknown")), "/settings/people-and-access")
 })
 
 test("canonicalization handles aliases, invalid values and conflicting parameters", () => {
@@ -59,12 +75,18 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/board?view=attention&project=42", "/board?project=42"],
     ["/board?view=active&layout=unknown&q=triage", "/board?q=triage"],
     ["/automations?filter=paused&q=ping", "/bots"],
-    ["/integrations", "/settings/connections"], ["/integrations?q=tickets", "/connectors?q=tickets"],
+    ["/customizations", "/customizations/knowledge"],
+    ["/integrations", "/settings/connections"], ["/integrations?q=tickets", "/customizations/mcp?q=tickets"],
     ["/integrations?tab=triggers&q=webhook", "/bots"], ["/settings/automation-triggers", "/bots"],
-    ["/integrations?tab=connectors", "/connectors"], ["/integrations?tab=unknown", "/settings/connections"],
-    ["/skills/%E0%A4%A?q=check", "/skills?q=check"], ["/skills/name/?q=list-only", "/skills/name"],
+    ["/integrations?tab=connectors", "/customizations/mcp"], ["/integrations?tab=unknown", "/settings/connections"],
+    ["/connectors", "/customizations/mcp"], ["/connectors?q=tickets", "/customizations/mcp?q=tickets"],
+    ["/skills", "/customizations/skills"], ["/skills?q=check", "/customizations/skills?q=check"],
+    ["/skills/%E0%A4%A?q=check", "/customizations/skills?q=check"], ["/skills/name/?q=list-only", "/customizations/skills/name"],
     ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"], ["/settings/memory", "/settings"],
+    ["/settings/knowledge", "/customizations/knowledge"], ["/settings/knowledge?q=helm", "/customizations/knowledge?q=helm"],
+    ["/knowledge?q=helm", "/customizations/knowledge?q=helm"],
     ["/settings/session-defaults", "/settings/harnesses"],
+    ["/settings/profiles", "/settings/session-preferences"],
     ["/settings/connections?provider=unknown", "/settings/connections"],
     ["/settings/connections?provider=microsoft-teams", "/settings/connections?provider=microsoft-teams&view=workspace"],
     ["/connections", "/settings/connections"],
@@ -73,6 +95,8 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/settings/secrets", "/settings/personal-credentials"],
     ["/settings/cloud-access", "/settings/security-privacy"],
     ["/settings/telemetry", "/settings/security-privacy"],
+    ["/settings/runtime", "/settings/session-execution"],
+    ["/settings/sandboxes", "/settings/session-execution"],
     ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
   ]) {
     const { pathname, search } = new URL(path, base)
@@ -81,6 +105,9 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
   assert.deepEqual(parseAppRoute("/made-up"), defaultRoute("sessions"))
   for (const legacy of ["github", "gitlab", "git", "slack", "microsoft-teams"]) {
     assert.deepEqual(parseAppRoute(`/settings/${legacy}`), { tab: "settings", section: "connections", provider: legacy === "git" ? "github" : legacy, workspace: true }, legacy)
+  }
+  for (const legacy of ["/settings/runtime", "/settings/sandboxes"]) {
+    assert.deepEqual(parseAppRoute(legacy), { tab: "settings", section: "session-execution" }, legacy)
   }
 })
 
@@ -144,7 +171,8 @@ test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
     "/board?layout=list&q=triage&harness=codex", "/bots?q=triage",
-    "/settings/harnesses", "/sessions/sess-123", "/skills/helper", "/settings/connections?provider=github&view=workspace",
+    "/settings/harnesses", "/settings/people-and-access?tab=team-members", "/sessions/sess-123", "/customizations/skills/helper",
+    "/customizations/knowledge?q=helm", "/customizations/mcp?q=tickets", "/settings/connections?provider=github&view=workspace",
   ]) {
     savePendingRoute(path, storage)
     assert.equal(consumePendingRoute("/", storage), path)

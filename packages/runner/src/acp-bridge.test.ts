@@ -4552,6 +4552,12 @@ describe("ACP process reuse", () => {
     assert.match(MOYAI_PRODUCT_PROMPT, /Promise unattended follow-up only after the wake is confirmed and can access the needed PR data/)
   })
 
+  it("guides artifact publishing and visibility recovery in the product prompt", () => {
+    assert.match(MOYAI_PRODUCT_PROMPT, /Publish new artifacts privately by default, then adjust sharing with litellm_share_artifact/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /When updating an existing artifact, omit visibility to preserve its current sharing/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /non-private visibility is refused.*republish once with private visibility, then use litellm_share_artifact/)
+  })
+
   it("includes the deployment web UI URL in the setup blurb only when MOYAI_PUBLIC_URL is a usable http(s) URL", () => {
     assert.equal(
       moyaiDeploymentBlurb("https://moyai.example.com/"),

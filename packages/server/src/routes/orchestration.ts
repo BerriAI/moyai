@@ -290,19 +290,20 @@ export function registerOrchestration(
     if (automations && turn && !restricted) {
       registerTool("create_automation", {
         title: "Create automation",
-        description: "Create a standalone scheduled (five-field cronExpression + IANA timezone) or webhook/Slack automation that spawns a fresh session on each run.",
+        description: "Create a standalone scheduled (five-field cronExpression + IANA timezone), webhook, Slack or GitHub event automation that spawns a fresh session on each run.",
         inputSchema: {
           name: z.string().trim().min(1).max(160).describe("Short descriptive name for the automation."),
           prompt: z.string().trim().min(1).describe("Self-contained instructions to run on each trigger."),
           triggerType: z.enum(["cron", "webhook"]).optional().describe("Trigger type: 'cron' (default) or 'webhook'."),
           cronExpression: z.string().trim().min(1).optional().describe("Five-field cron expression, e.g. '0 9 * * 1-5' for weekdays at 9am."),
           timezone: z.string().trim().min(1).optional().describe("IANA timezone for cron, e.g. 'America/Los_Angeles' or 'UTC' (default 'UTC')."),
-          webhookProvider: z.enum(["slack", "webhook"]).optional().describe("Required when triggerType is 'webhook'."),
+          webhookProvider: z.enum(["slack", "webhook", "github"]).optional().describe("Required when triggerType is 'webhook'. 'github' runs on Moyai GitHub App events for triggerFilter.repository."),
           triggerFilter: z.object({
             channelId: z.string().trim().min(1).optional().describe("Optional Slack channel ID to scope this trigger."),
-            eventType: z.string().trim().min(1).optional().describe("Optional webhook event type filter."),
+            eventType: z.string().trim().min(1).optional().describe("Optional event type filter. For GitHub, a comma-separated list of event or event.action names, e.g. 'pull_request.opened, pull_request_review.submitted, check_suite.completed'."),
             textContains: z.string().trim().min(1).optional().describe("Optional case-insensitive text substring filter."),
-          }).nullable().optional().describe("Optional filter to scope Slack or webhook events instead of matching all events."),
+            repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional().describe("GitHub owner/name repository. Required for GitHub triggers."),
+          }).nullable().optional().describe("Optional filter to scope Slack, webhook or GitHub events instead of matching all events."),
           botId: z.string().trim().min(1).nullable().optional().describe("Optional enabled bot ID to run the automation with."),
           maxConcurrency: z.number().int().min(1).optional().describe("Max concurrent runs (default 1)."),
           enabled: z.boolean().optional().describe("Whether the automation starts active (default true)."),
@@ -329,11 +330,12 @@ export function registerOrchestration(
           triggerType: z.enum(["cron", "webhook"]).optional(),
           cronExpression: z.string().trim().min(1).nullable().optional(),
           timezone: z.string().trim().min(1).optional(),
-          webhookProvider: z.enum(["slack", "webhook"]).nullable().optional(),
+          webhookProvider: z.enum(["slack", "webhook", "github"]).nullable().optional(),
           triggerFilter: z.object({
             channelId: z.string().trim().min(1).optional(),
             eventType: z.string().trim().min(1).optional(),
             textContains: z.string().trim().min(1).optional(),
+            repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional(),
           }).nullable().optional(),
           botId: z.string().trim().min(1).nullable().optional(),
           maxConcurrency: z.number().int().min(1).optional(),

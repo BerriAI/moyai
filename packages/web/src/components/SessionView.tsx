@@ -79,6 +79,8 @@ interface SessionViewProps {
   mentionsEnabled: boolean
   allowToolChoice?: boolean
   onOpenSlackSettings?: () => void
+  isAdmin?: boolean
+  onOpenGatewaySettings?: () => void
   onSkillInserted: () => void
   onManageRepositories: () => void
   onChangeHarness: (id: string) => void
@@ -127,7 +129,7 @@ export function SessionView({
   initialApprovalId,
   onViewBots,
   pendingSkill,
-  mentionsEnabled, allowToolChoice, onOpenSlackSettings,
+  mentionsEnabled, allowToolChoice, onOpenSlackSettings, isAdmin, onOpenGatewaySettings,
   onSkillInserted,
   onManageRepositories,
   onChangeHarness,
@@ -577,7 +579,7 @@ export function SessionView({
           <ArtifactViewer key={artifact + latestEvent} id={artifact} items={timeline.artifacts.map(([id]) => id)}
             select={setArtifact} close={() => setArtifact(undefined)} />}
         {!artifact && session.isBotChat && session.botId && (!panelOpen && !showDetails || botChat.view === "settings") && <BotChatSurface model={botChat} session={session} sessions={sessions}
-          onOpenSession={onSelectSession} onReview={approvalTarget.review} />}
+          onOpenSession={onSelectSession} onReview={approvalTarget.review} isAdmin={isAdmin} onOpenGatewaySettings={onOpenGatewaySettings} />}
         {rows && <React.Activity mode={showDetails ? "visible" : "hidden"}>
           <SessionDetails session={session} rows={rows} computer={computer}
             files={files} filesTruncated={filesTruncated} completedTurn={timeline.completedTurn}

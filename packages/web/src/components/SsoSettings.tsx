@@ -174,7 +174,7 @@ export function SsoSettings() {
   const guided = provider === "entra" && !manual
 
   return <section className="settings-section">
-    <PanelHeader title="Single sign-on">
+    <PanelHeader as="h2" title="Single sign-on">
       {settings?.configured && <span className="management-status active">Enabled</span>}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
