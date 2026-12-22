@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { readDesktopRequest, sessionAlerts } from "../src/desktop"
+import { readDesktopRequest, sessionAlerts, updateUnseen } from "../src/desktop"
 import { straightToSso } from "../src/sessionRecovery"
 
 const request = { key: "k".repeat(43), port: 50123, state: "s".repeat(32) }
@@ -44,4 +44,13 @@ test("the desktop app never loads the identity provider in its own window", () =
   const options = { mode: "accounts", ssoSignIn: true, passwordSignIn: true, setupRequired: false } as const
   assert.equal(straightToSso(options, "", false), true)
   assert.equal(straightToSso(options, "", true), false)
+})
+
+test("unread counts sessions once and only clears viewed, archived or removed sessions", () => {
+  const current = new Map([["a", "idle"], ["b", "waiting_approval"], ["c", "archived"]] as const)
+  const unread = updateUnseen(new Set(["b", "c", "removed"]), current, [{ id: "a" }, { id: "b" }], null)
+  assert.deepEqual(unread, new Set(["a", "b"]))
+  assert.equal(updateUnseen(unread, current, [], null), unread)
+  assert.deepEqual(updateUnseen(unread, current, [], "a"), new Set(["b"]))
+  assert.deepEqual(updateUnseen(unread, current, [{ id: "b" }], "b"), new Set(["a"]))
 })
