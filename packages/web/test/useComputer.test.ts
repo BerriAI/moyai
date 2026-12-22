@@ -183,3 +183,15 @@ test("createPollSync: real success (stable generation) propagates true", async (
   const result = await createPollSync(pending, generation, sync)()
   assert.equal(result, true, "real success with stable generation must propagate true (resets delay)")
 })
+
+test("Computer panel auto-opens only when the display starts during an active turn", async () => {
+  const { displayStarted } = await import("../src/components/useComputer")
+  // Display already running when the session loads or a new prompt is sent.
+  assert.equal(displayStarted(undefined, true, true), false)
+  assert.equal(displayStarted(true, true, true), false)
+  // Agent starts the display mid-turn.
+  assert.equal(displayStarted(false, true, true), true)
+  // Idle sessions and stopped displays never auto-open.
+  assert.equal(displayStarted(false, true, false), false)
+  assert.equal(displayStarted(false, false, true), false)
+})

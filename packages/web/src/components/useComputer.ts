@@ -74,6 +74,16 @@ export function createPollSync(
   }
 }
 
+/**
+ * Auto-open the Computer panel only when the agent starts the display during
+ * an active turn. A display left running from an earlier turn must not reopen
+ * the panel when the session loads or the user sends another prompt.
+ * `previous` is undefined until this view has observed the display once.
+ */
+export function displayStarted(previous: boolean | undefined, running: boolean, active: boolean): boolean {
+  return active && running && previous === false
+}
+
 // Polling is read-only. A regular coding turn must never start a display.
 // `supported` gates the interactive desktop (panel, control, auto-open); state
 // polling stays on for every session so saved captures remain reachable even
@@ -88,6 +98,9 @@ export function useComputer(session: Session | null, supported = true) {
   const [error, setError] = useState("")
   const generation = useRef(0)
   const pending = useRef(false)
+  // Last display state seen for this session binding. `stale` holds the
+  // previous binding's state until the reset below clears it from render.
+  const observed = useRef<{ running?: boolean; stale?: ComputerState }>({})
 
   const sync = useCallback(async (action?: ComputerAction) => {
     // A second click, keyboard shortcut or socket refresh can arrive before React renders.
@@ -124,6 +137,7 @@ export function useComputer(session: Session | null, supported = true) {
     setOpen(false)
     setExpanded(false)
     setState(undefined)
+    observed.current = { stale: state }
     pending.current = false
     setBusy(false)
     setError("")
@@ -156,8 +170,14 @@ export function useComputer(session: Session | null, supported = true) {
     if (!supported) {
       setOpen(false)
       setExpanded(false)
-    } else if (state?.running && active && window.innerWidth > 1000) setOpen(true)
-  }, [supported, state?.running, active])
+    }
+    // Skip until this binding's first poll lands, so a display that was
+    // already running when the session loaded is not treated as a new start.
+    if (state === undefined || state === observed.current.stale) return
+    const previous = observed.current.running
+    observed.current = { running: state.running }
+    if (supported && displayStarted(previous, state.running, active) && window.innerWidth > 1000) setOpen(true)
+  }, [supported, state, active])
 
   useEffect(() => {
     if (supported && state?.request) setOpen(true)
