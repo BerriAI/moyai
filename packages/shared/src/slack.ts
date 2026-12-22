@@ -220,9 +220,14 @@ export interface SlackThreadMessage {
 export interface SlackThreadPage {
   /** The session owner's new web messages are posted in this thread. */
   webMessages?: boolean
+  /** The answers to them are posted there too. */
+  webAnswers?: boolean
   channel: string
   threadTs?: string
+  /** The session owner. */
   senderId: string
+  /** The reader, when a channel member opened someone else's session. */
+  viewerId?: string
   botUserId: string
   messages: SlackThreadMessage[]
   nextCursor?: string
@@ -273,12 +278,12 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal"] as const
+export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal", "pin", "unpin"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
-  "Slack thread commands work as a thread reply, sent bare (`!model`) or tagged (`@Moyai !model`); the `!` prefix avoids Slack's own slash commands, and `/`-prefixed text goes to the coding harness as a prompt: " +
+  "Slack commands work in a thread or a DM with Moyai, sent bare (`!model`) or tagged (`@Moyai !model`); every command also takes `/` when tagged (`@Moyai /model`), but Slack intercepts a bare `/model`, so use `!` there, and other `/`-prefixed text such as `/review` goes to the coding harness as a prompt: " +
   "`!model` (show current harness and model, with a dropdown plus Save button), " +
-  "`!model <model-id>` (switch model from the next turn), " +
+  "`!model <model-id>` (switch model from the next turn; the provider prefix is optional), " +
   "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
   "`!harness <harness> [model-id]` (switch harnesses in a linked session), " +
   "`!effort` (show this session’s reasoning effort, with a dropdown plus Save button when the model supports levels), " +
@@ -287,6 +292,7 @@ export const SLACK_COMMANDS_SUMMARY =
   "`!profile save <name>`, `!profile <name>`, and `!profile delete <name>` (save, apply, or delete a profile), " +
   "`!allow @teammate` and `!revoke @teammate` (change who can steer), " +
   "`!goal <objective>` (work an objective persistently until it is met), with `!goal` or `!goal status`, `!goal pause`, `!goal resume`, and `!goal cancel` to inspect or control it, " +
+  "`!pin` and `!unpin` (pin this session in the sender’s own Moyai sidebar), " +
   "`!flag <what you expected>` (flag this session for admin review; alias `!feedback`), and " +
   "`!help` (list commands; alias `!commands`). " +
   "Send `@Moyai sleep` to pause replies in this thread; the bot confirms with a 💤 reaction on that message. Mention the bot again to resume. " +

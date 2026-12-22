@@ -101,6 +101,19 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   git("remote", "set-url", "origin", "https://example.com/example/project.git")
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
   await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path }), { reason: "checkout_changed", checkoutMismatch: "unresolved" })
+  // Another Git host counts once the server lists the repository in the workspace catalog.
+  await mkdir(join(root, ".moyai"), { recursive: true })
+  await writeFile(join(root, ".moyai/repositories.json"), JSON.stringify({
+    repositories: [{ fullName: "example.com/group/sub/project", defaultBranch: "main" }],
+  }))
+  for (const remote of ["https://example.com/group/sub/project.git", "git@example.com:group/sub/project.git", "ssh://git@example.com/group/sub/project"]) {
+    git("remote", "set-url", "origin", remote)
+    assert.equal((await workspaceRepositories(root, path)).repositories[0]?.repository, "example.com/group/sub/project", remote)
+  }
+  for (const remote of ["https://example.com/group/sub/other.git", "https://other.example.com/group/sub/project.git"]) {
+    git("remote", "set-url", "origin", remote)
+    assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false }, remote)
+  }
 })
 
 it("reports a non-fast-forward git push as a distinct conflict", async t => {
@@ -279,6 +292,26 @@ it("pushes only new objects after the remote moves past a shallow checkout's bas
   denyReads = true
   await assert.rejects(push("fallback"), { statusCode: 413, reason: "request_body_limit" })
   assert.ok(pushedBytes > treeBytes)
+  denyReads = false
+
+  // The remote's own reason reaches the caller, without the relay's address or credential.
+  const refuse = (message: string) => writeFile(join(origin, "hooks/pre-receive"),
+    `#!/bin/sh\nprintf '\\033[31m%s\\033[0m\\n' '${message}' >&2\nexit 1\n`, { mode: 0o755 })
+  const rejection = async (branch: string) => {
+    const error = await push(branch).then(() => assert.fail("expected a rejected push"), (error: Error & { statusCode: number }) => error)
+    assert.doesNotMatch(error.message, /127\.0\.0\.1|TEST_CAPABILITY|\u001b/)
+    return error
+  }
+  await mkdir(join(origin, "hooks"), { recursive: true })
+  await refuse("GH001: Large files detected.")
+  const large = await rejection("large-file")
+  assert.equal(large.statusCode, 502)
+  assert.match(large.message, /^Could not push the branch to GitHub\. Git said:\nremote: GH001: Large files detected\./)
+  assert.match(large.message, /pre-receive hook declined/)
+  await refuse("GH013: Repository rule violations found: <TEST_CAPABILITY>")
+  const denied = await rejection("rule")
+  assert.equal(denied.statusCode, 403)
+  assert.match(denied.message, /GH013: Repository rule violations found: \[redacted\]/)
 })
 
 it("labels checkouts with default branches from the workspace repository catalog", async t => {

@@ -29,6 +29,7 @@ import {
   WORKSPACE_PREPARATION_TTL_MS,
   workspacePreparationPayload,
   SessionGitBinding,
+  SESSION_WORKSPACE_LIMITS,
   type RunnerStreamEvent,
   type RunnerTurnRequest,
 } from "@moyai/shared"
@@ -291,7 +292,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   let turnAdmissionScope = randomUUID()
   let restorePending = false
   const admissions = new Map<string, "started" | "interrupted">()
-  const decisions = new Map<string, boolean>()
+  const decisions = new Map<string, string>()
   const sandboxShutdown = new Error("Sandbox runner is shutting down")
   type AttachBinding = { runId: string; sessionId: string; writerEpoch: number }
   let preparedMcp: { binding: AttachBinding; slackToken?: string; files?: ReturnType<typeof attachments.begin>;
@@ -574,14 +575,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.get("/workspace/file", async (request, reply) => {
-    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown }
+    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown; full?: unknown }
     const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
     if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
     if (typeof query.file !== "string") return reply.status(400).send({ error: "Invalid file path." })
     const file = query.file
+    // A parent sharing a file with a child needs the whole file, not a preview.
+    const maxBytes = query.full === "1" ? SESSION_WORKSPACE_LIMITS.sharedFileBytes : SESSION_WORKSPACE_LIMITS.fileBytes
     const { sessionId, writerEpoch } = parsed.data
     try {
-      return await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceFile(resolve(workspaceDir), file))
+      return await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceFile(resolve(workspaceDir), file, maxBytes))
     } catch (error) {
       if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
       throw error
@@ -853,12 +856,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(request.body as Record<string, unknown>),
       approvalId,
     })
+    // A replay must match the whole decision, including Always allow, to be acknowledged.
+    const decision = `${body.approved}:${body.approved && body.always === true}`
     if (decisions.has(approvalId)) {
-      const same = decisions.get(approvalId) === body.approved
+      const same = decisions.get(approvalId) === decision
       return reply.status(same ? 200 : 409).send({ ok: same })
     }
-    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason)
-    if (resolved) decisions.set(approvalId, body.approved)
+    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason, body.always)
+    if (resolved) decisions.set(approvalId, decision)
     return reply.status(resolved ? 200 : 404).send({ ok: resolved })
   })
 
@@ -992,6 +997,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
     const emit = (event: RunnerStreamEvent) => {
       if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
+      // Chat replies need every complete message. A personal-secret turn withholds
+      // its deltas, so a complete message (redacted as a whole) is the only way
+      // the transcript can place narration between that turn's tool calls.
+      if (event.type === "message" && !parsed.streamMessages) {
+        if (hasPersonalSecrets) stream.emit(event, secrets)
+        return
+      }
       if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
       if (event.type === "tool_call" && event.name === "Compact conversation") {
         reportLongWait("I’m compacting the conversation so I can continue.")

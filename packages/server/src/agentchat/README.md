@@ -105,6 +105,10 @@ Before each turn reply, including retries, it checks that the turn's owner is
 still linked with the same account link, so `unlink` stops a running turn's
 output.
 
+When the owner sends a message to the same session from the web app,
+`webMessage(session)` posts it in the conversation where the session started,
+then reports the turn there the same way.
+
 ## How inheritance works
 
 `AgentChatSurface` is an abstract class. A surface subclasses it and fills in
@@ -124,11 +128,12 @@ What each hook must do:
 | --- | --- |
 | `sendReply(ref, reply)` | Post `reply` into `ref`'s conversation and thread. Render `reply.card` natively when present, otherwise `reply.text`. Return the platform message ID. |
 | `isRejected(error)` | Return true only when the platform definitely refused the send, so nothing was posted and a retry is safe. Timeouts, network errors and 5xx must return false, or a retry can post twice. |
-| `installation` | The bot registration this surface serves. Used as the key for account links. |
+| `installation` | The bot registration this surface serves. Used as the key for account links. A surface an admin configures at runtime overrides `currentInstallation()` instead, returning undefined while it isn't set up. |
 | `verifyRequest(request)` | Check the platform's signature or token. Return false to answer 401. |
 | `parseRequest(request)` | Turn a verified request into `InboundEvent`s: `message`, `install`, `uninstall` or `ignored`. Strip the bot's own mention from the text. Store anything needed to reply later with `rememberConversation`. |
 | `editReply(receipt, reply)` | Replace a message the bot posted. |
 | `showTyping(ref)` | Show a typing indicator. Called on a timer while a turn runs when `capabilities.threadStatus` is `"typing"`. |
+| `isMember(ref, senderId)` | Whether that person can currently read a shared conversation. Checked before each reply to a web message. Without it, web messages are only shared in direct chats. |
 | `rejectionMessage(error)` | Friendlier text for a rejected send, or undefined to rethrow the original error. |
 | `retryAfterMs(error)` | How long the platform asked to wait before retrying a rejected send (for example a 429's `Retry-After`). The base class waits at least that long, up to a minute. |
 | `ack(events)` | The HTTP response to the webhook. Defaults to `200 {}`. |

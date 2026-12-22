@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, Run, Session, UserRole } from "@moyai/shared"
+import type { BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -28,6 +28,7 @@ export const sessionsTable = pgTable("sessions", {
   modelId: text("model_id").notNull(),
   reasoningEffort: text("reasoning_effort").$type<Session["reasoningEffort"]>(),
   runtimeProfile: text("runtime_profile").notNull().default("portable"),
+  permissionMode: text("permission_mode").$type<PermissionMode>().notNull().default("yolo"),
   status: text("status").notNull().default("idle"),
   boardStage: text("board_stage").$type<BoardStage>(),
   backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
@@ -107,6 +108,8 @@ export const approvalsTable = pgTable("approvals", {
   status: text("status").notNull().default("pending"),
   decidedBy: text("decided_by"),
   decidedAt: timestamp("decided_at", { withTimezone: true }),
+  // The decider chose Always allow; durable delivery forwards it to the runner.
+  always: boolean("always").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
@@ -334,6 +337,7 @@ $$`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS sandbox_boot_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_restart_notice TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS permission_mode TEXT NOT NULL DEFAULT 'yolo'`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
@@ -390,6 +394,7 @@ $$`,
 )`,
 `CREATE INDEX IF NOT EXISTS web_uploads_session ON web_uploads(session_id, id)`,
 `CREATE INDEX IF NOT EXISTS web_uploads_id ON web_uploads(id)`,
+`ALTER TABLE web_uploads ADD COLUMN IF NOT EXISTS staged BOOLEAN NOT NULL DEFAULT false`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
@@ -510,6 +515,16 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
   AND NULLIF(legacy.payload->'source'->>'senderId', '') IS NOT NULL
   AND (legacy.payload->'source'->>'ownerId' IS NULL
     OR legacy.payload->'source'->>'ownerId' = legacy.payload->'source'->>'senderId')`,
+`CREATE INDEX IF NOT EXISTS runs_initiator ON runs (initiator_user_id, session_id) WHERE initiator_user_id IS NOT NULL`,
+`CREATE INDEX IF NOT EXISTS sessions_linked_from ON sessions (linked_from_session_id) WHERE linked_from_session_id IS NOT NULL`,
+// People who added someone else's session to their own sidebar. The owner's pin stays on the session.
+`CREATE TABLE IF NOT EXISTS session_members (
+  user_id TEXT NOT NULL,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  pinned BOOLEAN NOT NULL,
+  PRIMARY KEY (user_id, session_id)
+)`,
+`CREATE INDEX IF NOT EXISTS session_members_session ON session_members (session_id)`,
 `CREATE TABLE IF NOT EXISTS request_budgets (
   subject TEXT NOT NULL,
   bucket TEXT NOT NULL,
@@ -550,6 +565,7 @@ WHERE kind = 'preview_published'`,
   decided_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`ALTER TABLE approvals ADD COLUMN IF NOT EXISTS always BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE TABLE IF NOT EXISTS bots (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

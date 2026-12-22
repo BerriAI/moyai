@@ -8,8 +8,17 @@ import { isDirectProvider } from "../gateway/identity.js"
 import type { AuthUser } from "./auth.js"
 import { AccountError, directoryId, findDirectoryUser } from "./accounts.js"
 import type { GatewaySettings } from "../gateway/settings.js"
+import { InferenceKeys } from "../gateway/inference-keys.js"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+// Exact inference routes that take the user's own login directly, so gateways that
+// do not let users create keys keep working. New endpoints do not belong here:
+// every other route uses a key that LiteLLM limits to inference.
+const identityRoutes = new Set([
+  "/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/embeddings",
+  "/v1/images/generations", "/v1/images/edits", "/v1/audio/transcriptions",
+])
 
 export class GatewayCredentialRejected extends Error {}
 
@@ -34,6 +43,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
   readonly mcpConnectUrl?: string
   readonly gatewayUiRoot?: string
   private readonly key: Buffer
+  private readonly inferenceKeys = new InferenceKeys()
   private readonly gatewayRoot?: string
 
   constructor(
@@ -227,6 +237,11 @@ export class AccountLogin implements DelegatedGatewayLogin {
 
   /** Sends a request with the signed-in user's own identity provider credential. Never uses a stored gateway credential. */
   async exchange(userId: string, path: string, init: RequestInit = {}, revision?: string): Promise<Response> {
+    const { login } = await this.exchangeAccount(userId, revision)
+    return login.request(userId, path, init, revision)
+  }
+
+  private async exchangeAccount(userId: string, revision?: string) {
     if ((await this.gateway?.current())?.method === "personal-key") {
       throw new AccountError("Use your personal virtual key for this gateway.", 403)
     }
@@ -234,8 +249,31 @@ export class AccountLogin implements DelegatedGatewayLogin {
       throw new AccountError("Sign in with single sign-on to test token exchange.", 403)
     }
     const login = await this.login()
-    await this.assertActive((await login.account(userId, revision)).user)
-    return login.request(userId, path, init, revision)
+    const account = await login.account(userId, revision)
+    await this.assertActive(account.user)
+    return { login, ...account }
+  }
+
+  /** Sends a script's request with a credential that LiteLLM itself keeps off its management routes. */
+  async scriptRequest(userId: string, path: string, init: RequestInit, revision?: string): Promise<Response> {
+    // Checked on every request, so a key is reused only while its exact sign-in and team are active.
+    const { login, user, revision: current } = await this.exchangeAccount(userId, revision)
+    if (identityRoutes.has(path.split("?", 1)[0]) || await login.routeLimited?.(userId, revision)) {
+      return login.request(userId, path, init, revision)
+    }
+    const connection = await this.gateway?.current()
+    const root = connection?.url ?? this.gatewayRoot
+    if (!root) throw new Error("LiteLLM gateway forwarding is not configured")
+    const owner = JSON.stringify([root, userId, current, user.teamId])
+    const pending = this.inferenceKeys.get(owner, user.teamId ?? null, (target, request) => this.exchange(userId, target, request, current))
+    const key = await pending
+    init.signal?.throwIfAborted()
+    const headers = new Headers(init.headers)
+    headers.set("authorization", `Bearer ${key}`)
+    const response = await fetch(root + path, { ...init, headers, redirect: "error" })
+    // The key may have been deleted in LiteLLM. The next request gets a new one.
+    if (response.status === 401) this.inferenceKeys.forget(owner, pending)
+    return response
   }
 
   private async assertActive(identity: AuthUser) {

@@ -7,6 +7,9 @@ import type { Store } from "../db/store.js"
 import type { GitHubAccess, GitHubWriteMode, RepositoryWorkspaceContext } from "../github.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import type { SecretBox } from "../workspace/messages.js"
+import { GitHubProvider } from "../git-providers/github.js"
+import { GitProviderRegistry, type RepoRoute } from "../git-providers/registry.js"
+import { emptyWorkspace, repositoryWorkspace } from "../git-providers/workspace.js"
 import { relayGraphql } from "./github-graphql.js"
 import { activeCredentialGrant, humanRunPrincipal, inheritedTaskScope, type CredentialGrant } from "./grants.js"
 
@@ -24,12 +27,16 @@ export function pullRequestApprovalId(text: string) {
 
 export class GitHubCredentials {
   constructor(private readonly config: AppConfig, private readonly store: Store, private readonly github: GitHubAccess,
-    private readonly box: SecretBox, private readonly gitBox: SecretBox) {}
+    private readonly box: SecretBox, private readonly gitBox: SecretBox,
+    private readonly providers = new GitProviderRegistry([new GitHubProvider(github)])) {}
 
   async context(run: Run): Promise<RepositoryWorkspaceContext> {
     const userId = humanRunPrincipal(run)
-    if (userId && !await inheritedTaskScope(this.store, run)) return this.github.workspaceContext(userId)
-    return { promptPrefix: "", workspaceFiles: { ".moyai/repositories.json": '{"organization":null,"repositories":[]}\n' }, env: {} }
+    if (userId && !await inheritedTaskScope(this.store, run)) {
+      const others = this.providers.all().filter(provider => provider.id !== "github")
+      return repositoryWorkspace(this.github.workspaceContext(userId), others, userId)
+    }
+    return emptyWorkspace()
   }
 
   workspaceEnv(session: Session, run: Run, context: RepositoryWorkspaceContext) {
@@ -39,7 +46,7 @@ export class GitHubCredentials {
     return {
       env: {
         ...(committer ? { MOYAI_GIT_COMMITTER: committer } : {}),
-        ...(relay ? { MOYAI_GIT_READ_RELAY: JSON.stringify(relay) } : {}),
+        ...(relay ? { MOYAI_GIT_READ_RELAY: JSON.stringify({ ...relay, identities: context.gitIdentities }) } : {}),
         ...(apiRelay ? { MOYAI_GITHUB_API_RELAY: JSON.stringify(apiRelay) } : {}),
       },
       redactions: [
@@ -53,7 +60,7 @@ export class GitHubCredentials {
     mode: GitHubWriteMode = "user-or-app") {
     const userId = humanRunPrincipal(run)
     if (!userId) throw new Error("Pull requests require a linked user.")
-    return this.github.openSessionPullRequest(userId, input, () => push(), assertActive, mode)
+    return this.providers.route(input.repository).provider.changes.open(userId, input, () => push(), assertActive, mode)
   }
 
   apiRelay(session: Session, run: Run, repositories: string[]) {
@@ -124,40 +131,47 @@ export class GitHubCredentials {
   gitRelay(session: Session, run: Run, repositories: string[]) {
     const userId = humanRunPrincipal(run)
     if (!userId || !session.sandboxId) return
-    const allowed = [...new Set(repositories.flatMap(repository => parseRepository(repository)?.key ?? []))]
+    const parsed = repositories.flatMap(repository => {
+      const route = this.providers.resolve(repository)
+      return route ? [{ ...route, key: repository.toLowerCase() }] : []
+    })
+    const allowed = [...new Set(parsed.map(repository => repository.key))]
     if (!allowed.length) return
     const grant: CredentialGrant & { repositories: string[] } = {
       runId: run.id, sessionId: session.id, userId, sandboxId: session.sandboxId,
       writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS, repositories: allowed,
     }
+    const hosts = [...new Set(parsed.flatMap(repository => repository.provider.id === "github" ? [] : [repository.provider.host]))]
     return {
       baseUrl: new URL("/api/internal/git/", this.config.internalUrl || this.config.publicUrl).toString(),
       token: this.gitBox.seal("git-read", grant),
+      // Non-GitHub hosts the runner rewrites to the relay as <baseUrl><host>/...
+      ...(hosts.length ? { hosts } : {}),
     }
   }
 
   gitReadRelay(session: Session, repository: string, run?: Run) {
     if (run && !humanRunPrincipal(run)) throw new Error("A Git read requires a human principal.")
-    const parsed = parseRepository(repository)
-    if (!parsed) throw new Error("Invalid GitHub repository.")
+    const parsed = this.providers.resolve(repository)
+    if (!parsed) throw new Error("Invalid Git repository.")
     const grant: GitReadGrant = {
       runId: run?.id, sessionId: session.id, userId: run?.initiatorUserId ?? session.userId,
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, expires: Date.now() + 120_000,
-      repositories: [parsed.key],
+      repositories: [repository.toLowerCase()],
     }
     return {
-      url: new URL(`/api/internal/git/${parsed.owner}/${parsed.name}.git`, this.config.internalUrl || this.config.publicUrl).href,
+      url: new URL(`/api/internal/git/${repository}.git`, this.config.internalUrl || this.config.publicUrl).href,
       capability: this.gitBox.seal("git-read", grant),
     }
   }
 
   async gitRead(token: string, repository: string, service: "info/refs" | "git-upload-pack", init: RequestInit) {
-    const parsed = parseRepository(repository)
+    const parsed = this.providers.resolve(repository)
     const push = this.gitBox.open<GitPushGrant>("git-write", token)
     // A push may read its own repository, so Git can negotiate which commits GitHub already has.
     const grant: GitReadGrant | null = push ? { ...push, repositories: [push.repository.toLowerCase()] }
       : this.gitBox.open<GitReadGrant>("git-read", token)
-    if (!parsed || !grant?.userId || !grant.repositories?.includes(parsed.key)) return
+    if (!parsed || !grant?.userId || !grant.repositories?.includes(repository.toLowerCase())) return
     const active = async (store: Store) => {
       if (grant.expires <= Date.now() || !grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
@@ -167,34 +181,31 @@ export class GitHubCredentials {
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
     }
     if (!await active(this.store)) return
-    const credential = await this.github.gitReadAccess(grant.userId, repository)
+    const credential = await parsed.provider.credentials.readToken(grant.userId, parsed.repo)
     if (!await active(this.store)) return
-    const url = new URL("https://github.com")
-    url.pathname = `/${parsed.owner}/${parsed.name}.git/${service === "info/refs" ? "info/refs" : "git-upload-pack"}`
+    const { url, headers } = gitUpstream(parsed, service === "info/refs" ? "info/refs" : "git-upload-pack", credential, init.headers)
     if (service === "info/refs") url.searchParams.set("service", "git-upload-pack")
-    const headers = new Headers(init.headers)
-    headers.set("authorization", `Basic ${Buffer.from(`x-access-token:${credential}`).toString("base64")}`)
     return fetch(url, { ...init, headers, redirect: "error" })
   }
 
   gitPushRelay(session: Session, input: OpenSessionPullRequest, run?: Run, mode: GitHubWriteMode = "user-or-app") {
     if (run && !humanRunPrincipal(run)) throw new Error("A Git write requires a human principal.")
-    const parsed = parseRepository(input.repository)
-    if (!parsed) throw new Error("Invalid GitHub repository.")
+    const parsed = this.providers.resolve(input.repository)
+    if (!parsed) throw new Error("Invalid Git repository.")
     const grant: GitPushGrant = {
       runId: run?.id, sessionId: session.id, userId: run?.initiatorUserId ?? session.userId,
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, expires: Date.now() + 120_000,
       repository: input.repository, branch: input.branch, commit: input.commit, nonce: randomUUID(), mode,
     }
     return {
-      url: new URL(`/api/internal/git/${parsed.owner}/${parsed.name}.git`, this.config.internalUrl || this.config.publicUrl).href,
+      url: new URL(`/api/internal/git/${input.repository}.git`, this.config.internalUrl || this.config.publicUrl).href,
       capability: this.gitBox.seal("git-write", grant),
     }
   }
 
   async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal,
     onFailure?: (kind: "github_access" | "upstream_timeout" | "upstream_fetch") => void) {
-    const parsed = parseRepository(repository)
+    const parsed = this.providers.resolve(repository)
     const grant = this.gitBox.open<GitPushGrant>("git-write", capability)
     const isProbe = body?.equals(receivePackProbe)
     if (!parsed || !grant || grant.repository !== repository || (body && !isProbe && !allowedGitPush(body, grant))) return
@@ -207,7 +218,7 @@ export class GitHubCredentials {
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
     }
     if (!await active(this.store)) return
-    const token = await this.github.gitWriteAccess(grant.userId, repository, grant.branch, grant.mode ?? "linked-user").catch(error => {
+    const token = await parsed.provider.credentials.writeToken(grant.userId, parsed.repo, grant.branch, grant.mode ?? "linked-user").catch(error => {
       onFailure?.("github_access")
       throw error
     })
@@ -221,9 +232,7 @@ export class GitHubCredentials {
       })
       if (!admitted) return
     }
-    const url = new URL("https://github.com")
-    url.pathname = `/${parsed.owner}/${parsed.name}.git/${body ? "git-receive-pack" : "info/refs"}`
-    const headers = new Headers({ authorization: `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` })
+    const { url, headers } = gitUpstream(parsed, body ? "git-receive-pack" : "info/refs", token)
     if (body) headers.set("content-type", "application/x-git-receive-pack-request")
     else url.searchParams.set("service", "git-receive-pack")
     return fetch(url, { method: body ? "POST" : "GET", body: body && new Uint8Array(body), headers, signal, redirect: "error" }).catch(error => {
@@ -330,6 +339,16 @@ type GitPushGrant = Omit<CredentialGrant, "runId" | "userId"> & {
   branch: string
   commit: string
   nonce: string
+}
+
+function gitUpstream({ provider, repo }: RepoRoute, service: "info/refs" | "git-upload-pack" | "git-receive-pack", token: string,
+  init?: ConstructorParameters<typeof Headers>[0]) {
+  const remote = provider.gitRemote(repo)
+  const url = new URL(remote.origin)
+  url.pathname = `${remote.path}/${service}`
+  const headers = new Headers(init)
+  headers.set("authorization", `Basic ${Buffer.from(`${remote.username}:${token}`).toString("base64")}`)
+  return { url, headers }
 }
 
 export function allowedGitPush(body: Buffer, grant: Pick<GitPushGrant, "branch" | "commit">) {
