@@ -86,7 +86,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       return reply.code(403).send()
     }
 
-    if (toolCall?.name === "open_pull_request") {
+    if (!grant.localHandoffOnly && toolCall?.name === "open_pull_request") {
       const checked = OpenPullRequestToolInput.safeParse(toolCall.arguments)
       if (!checked.success) {
         const fields = [...new Set(checked.error.issues.map(issue => String(issue.path[0] ?? "")).filter(field => prInputFields.has(field)))].sort()
@@ -118,6 +118,8 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         }
       })
     }
+
+    if (grant.localHandoffOnly) return serveMcp(server, request, reply)
 
     // Available to all active coding sessions with GitHub access configured.
     server.registerTool("open_pull_request", {

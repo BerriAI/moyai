@@ -2496,7 +2496,9 @@ describe("@moyai/server end-to-end lifecycle", () => {
   it("offers PR handoff to a linked participant without a repository catalog", async t => {
     const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
     const sessionId = await createSource("Start on the requester's account")
-    assert.equal(runnerRequests.get("Start on the requester's account")?.delegation, undefined)
+    const ownerTurn = runnerRequests.get("Start on the requester's account")
+    assert.ok(ownerTurn?.delegation)
+    assert.match(ownerTurn.workspaceInstructions ?? "", /export_local_handoff/)
     const owner = (await server.store.getSession(sessionId))!.userId
     const participant = crypto.randomUUID()
     const prompt = "Request approval from the original requester"
@@ -2508,6 +2510,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.ok(submitted)
     assert.equal(submitted.initiatorUserId, participant)
     assert.ok(submitted.delegation)
+    assert.doesNotMatch(submitted.workspaceInstructions ?? "", /export_local_handoff/)
     assert.equal(submitted.orchestration, undefined)
   })
 

@@ -286,6 +286,8 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
   const requestOnly = internalMcpAccess(config, "delegation", { ...binding, handoffOnly: true })
   assert.deepEqual((await call(requestOnly.token, true)).tools.map((tool: { name: string }) => tool.name), ["open_pull_request"])
   assert.match((await call(requestOnly.token)).content[0].text, /only request a handoff/)
+  const localOnly = internalMcpAccess(config, "delegation", { ...binding, localHandoffOnly: true })
+  assert.deepEqual((await call(localOnly.token, true)).tools.map((tool: { name: string }) => tool.name), ["export_local_handoff"])
   assert.equal(githubCalls.length, 0)
   assert.match((await call(legacy)).content[0].text, /\/pull\/42$/)
   assert.equal(pushBodies.length, 1)

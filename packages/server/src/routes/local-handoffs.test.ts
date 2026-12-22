@@ -72,7 +72,7 @@ for (const backend of ["memory", "postgres"]) it(`${backend} exports an owner-re
   const input = { path: ".", repository: "example/project", branch, base, commit: head }
   const call = async (changes: Partial<typeof input> = {}, runId = run.id, userId = ownerId) => {
     const { token, url } = internalMcpAccess(config, "delegation", {
-      runId, sessionId: session.id, userId, sandboxId: "sandbox", writerEpoch: 1,
+      runId, sessionId: session.id, userId, sandboxId: "sandbox", writerEpoch: 1, localHandoffOnly: true,
     })
     const response = await server.app.inject({
       method: "POST", url: new URL(url).pathname,
