@@ -61,7 +61,7 @@ export function createCheckpointStorage(config: AppConfig): CheckpointStorage {
     }
   }
 
-  if (backend === "postgres" || config.openSandboxDomain || (config.sandboxEndpoints && config.internalUrl !== "http://localhost:8787")) {
+  if (backend === "postgres" || config.openSandboxDomain || config.azureSandbox || (config.sandboxEndpoints && config.internalUrl !== "http://localhost:8787")) {
     const secret = checkpointSecret(config)
     let baseUrl = config.internalUrl
     while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1)

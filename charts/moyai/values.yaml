@@ -81,6 +81,18 @@ opensandbox:
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 
+# Alternative to OpenSandbox. Use an existing ACA Sandbox Group and a private
+# disk image built from the matching Moyai runner. See docs/azure-sandboxes.md.
+azureSandbox:
+  enabled: false
+  endpoint: ""
+  subscriptionId: ""
+  resourceGroup: ""
+  group: ""
+  diskImageId: ""
+  vnetConnection: ""
+  internalUrl: ""
+
 runnerBind:
   # Existing Secret in the release namespace containing an Ed25519 private PEM.
   existingSecret: ""

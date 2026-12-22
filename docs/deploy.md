@@ -1,6 +1,6 @@
 # Deploy Moyai
 
-Moyai runs on Kubernetes next to Temporal and OpenSandbox, and stores its data in PostgreSQL.
+Moyai runs on Kubernetes next to Temporal and stores its data in PostgreSQL. By default it uses OpenSandbox. To run the workspaces in an existing [Azure Container Apps Sandbox Group](azure-sandboxes.md) instead, follow the Azure setup before installing.
 
 During a rolling upgrade, any replica can serve fingerprinted web assets published by another replica using the same PostgreSQL database. Replicas publish their build before serving traffic and keep it available for seven days after its last renewal. HTML is revalidated and remains local to each replica.
 

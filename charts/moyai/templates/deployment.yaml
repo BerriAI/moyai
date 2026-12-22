@@ -1,3 +1,10 @@
+{{- $azure := .Values.azureSandbox | default dict -}}
+{{- if and $azure.enabled (or .Values.opensandbox.domain .Values.opensandbox.staticEndpoints .Values.opensandbox.readyReserve) -}}
+{{- fail "azureSandbox cannot be combined with OpenSandbox or static endpoints" -}}
+{{- end -}}
+{{- if and $azure.enabled (not .Values.runnerBind.existingSecret) -}}
+{{- fail "azureSandbox requires runnerBind.existingSecret" -}}
+{{- end -}}
 {{- $temporal := .Values.temporal | default dict -}}
 {{- $address := $temporal.address | default "" | trim -}}
 {{- $namespace := $temporal.namespace | default "default" -}}
@@ -144,8 +151,27 @@ spec:
               {{- else }}
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
               {{- end }}
+            {{- if $azure.enabled }}
+            - name: MOYAI_INTERNAL_URL
+              value: {{ required "azureSandbox.internalUrl is required" $azure.internalUrl | quote }}
+            - name: MOYAI_AZURE_SANDBOX_ENDPOINT
+              value: {{ required "azureSandbox.endpoint is required" $azure.endpoint | quote }}
+            - name: AZURE_SUBSCRIPTION_ID
+              value: {{ required "azureSandbox.subscriptionId is required" $azure.subscriptionId | quote }}
+            - name: MOYAI_AZURE_RESOURCE_GROUP
+              value: {{ required "azureSandbox.resourceGroup is required" $azure.resourceGroup | quote }}
+            - name: MOYAI_AZURE_SANDBOX_GROUP
+              value: {{ required "azureSandbox.group is required" $azure.group | quote }}
+            - name: MOYAI_AZURE_DISK_IMAGE_ID
+              value: {{ required "azureSandbox.diskImageId is required" $azure.diskImageId | quote }}
+            {{- with $azure.vnetConnection }}
+            - name: MOYAI_AZURE_VNET_CONNECTION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- else }}
             - name: MOYAI_INTERNAL_URL
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+            {{- end }}
             {{- with .Values.previews.domain }}
             - name: MOYAI_PREVIEW_DOMAIN
               value: {{ . | quote }}

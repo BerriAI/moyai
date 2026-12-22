@@ -670,7 +670,8 @@ export function registerOrchestration(
       }
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
-      const endpoint = target.sandboxEndpoint?.replace(/\/+$/, "")
+      // Azure forwards through a server-local listener, unreachable from peers.
+      const endpoint = config.azureSandbox ? undefined : target.sandboxEndpoint?.replace(/\/+$/, "")
       const peer = open?.run
       const acp = !background && endpoint && target.writerEpoch > 0 && peer?.initiatorUserId === principal
         && peer.status === "running" && !peer.finishedAt && peer.writerEpoch === target.writerEpoch && peer.sandboxId === target.sandboxId

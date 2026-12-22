@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, type KeyObject } from "node:crypto"
+import { createHash, createPublicKey, randomUUID, sign, type KeyObject } from "node:crypto"
 import {
   ConnectionConfig,
   DefaultAdapterFactory,
@@ -17,31 +17,17 @@ import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settin
 import { emptySandboxPoolsConfig, resolveSandboxBlueprint } from "./sandbox-pools.js"
 import { getMoyaiMetrics, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { LocalWarmSlots, type WarmSlot, type WarmSlots } from "./warm-slots.js"
+import { bindSigningKey, checkRunnerActivity, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError } from "./sandbox-runner.js"
+import { AzureSandboxProvider } from "./azure-sandbox.js"
 import { allowedCheckpointOrigins } from "./storage.js"
+
+export { bindSigningKey, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError } from "./sandbox-runner.js"
 
 const CREATE_ID_LABEL = "moyai.create-id"
 const MAX_WARM_ATTACH_ATTEMPTS = 3
 const WARM_ATTACH_TIMEOUT_MS = 10_000
 const TRANSITIONAL_SANDBOX_STATES = new Set(["Creating", "Pending", "Resuming", "Pausing", "Stopping"])
 const UNUSABLE_SANDBOX_STATES = new Set(["Failed", "Error", "Deleting", "Deleted", "Terminated", "Paused"])
-
-export class StaleSandboxError extends Error {
-  constructor(readonly sandboxId: string, detail: string) {
-    super(`Sandbox ${sandboxId} is no longer usable: ${detail}`)
-    this.name = "StaleSandboxError"
-  }
-}
-
-export class StaleRunnerIdentity extends StaleSandboxError {}
-
-export class SandboxNotReady extends Error {}
-
-export function bindSigningKey(pem?: string) {
-  if (!pem) return
-  const key = createPrivateKey(pem)
-  if (key.asymmetricKeyType !== "ed25519") throw new Error("Runner bind key must be Ed25519")
-  return key
-}
 
 function isConnectionRefused(error: unknown): boolean {
   if (!(error instanceof Error)) return false
@@ -283,7 +269,7 @@ export interface AllocatedSandbox extends RunnerEndpoint {
 }
 
 export interface PoolStatus {
-  provider: "opensandbox" | "warm-endpoints"
+  provider: "opensandbox" | "warm-endpoints" | "azure"
   profile: RuntimeProfile
   warmAvailable: number
   boundActive: number
@@ -967,20 +953,8 @@ export class OpenSandboxProvider implements SandboxProvider {
     )
   }
 
-  async checkActivity(endpoint: string, headers?: Record<string, string>, signal?: AbortSignal): Promise<RunnerActivity> {
-    const timeout = AbortSignal.timeout(3000)
-    const res = await fetch(`${endpoint}/activity`, {
-      headers: injectTraceHeaders(headers),
-      redirect: "error",
-      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
-    })
-    const sandboxId = headers?.[RUNNER_SANDBOX_ID_HEADER]
-    if (res.status === 409 && sandboxId) {
-      await res.body?.cancel()
-      throw new StaleRunnerIdentity(sandboxId, "its endpoint refused the sandbox identity")
-    }
-    if (!res.ok) throw new Error(`Activity probe failed (${res.status})`)
-    return (await res.json()) as RunnerActivity
+  checkActivity(endpoint: string, headers?: Record<string, string>, signal?: AbortSignal) {
+    return checkRunnerActivity(endpoint, headers, signal)
   }
 
   async status(): Promise<PoolStatus> {
@@ -1138,6 +1112,7 @@ export function createSandboxProvider(
   runtimeSettings?: RuntimeSettings,
   readSandboxPools?: ReadSandboxPoolsConfig,
 ): SandboxProvider {
+  if (config.azureSandbox) return new AzureSandboxProvider(config, config.azureSandbox, countBound, readSandboxPools)
   if (config.openSandboxDomain) {
     return new OpenSandboxProvider(config, countBound, slots, runtimeSettings, readSandboxPools)
   }

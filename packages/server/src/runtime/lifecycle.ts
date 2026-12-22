@@ -483,6 +483,7 @@ export class SessionOrchestrator {
   }
 
   listBlueprints(teamId?: string | null): Blueprint[] {
+    if (this.config.azureSandbox) return [this.getBlueprint("portable-default")]
     const byId = new Map<string, Blueprint>(this.runtime().blueprints)
     for (const blueprint of this.sandboxRegistry.listBlueprints(teamId !== undefined ? { teamId } : {})) {
       byId.set(blueprint.id, blueprint)
@@ -495,6 +496,9 @@ export class SessionOrchestrator {
   }
 
   getBlueprint(id = "portable-default", access?: { teamId?: string | null; isAdmin?: boolean; includeDisabled?: boolean }): Blueprint {
+    if (this.config.azureSandbox && id !== "portable-default") {
+      throw Object.assign(new Error("Azure sandboxes require portable-default"), { statusCode: 400 })
+    }
     const plugin = this.sandboxRegistry.get(id)
     if (plugin) {
       if (access && !this.sandboxRegistry.canUse(plugin, access)) {
@@ -2479,7 +2483,7 @@ export class SessionOrchestrator {
 
       const failRestartedTurn = (session: Session) => {
         const notice = sandboxRestartMessage(session)
-        return finish("failed", notice, undefined, session, false, Boolean(this.config.openSandboxDomain), notice)
+        return finish("failed", notice, undefined, session, false, Boolean(this.config.openSandboxDomain || this.config.azureSandbox), notice)
       }
 
       const runContext = context.active()
@@ -2492,8 +2496,8 @@ export class SessionOrchestrator {
         if (this.gateway.login && current.userId !== actor.userId) throw new Error("Session owner mismatch")
         recovery?.signal.throwIfAborted()
         const githubContext = !submitted ? this.prepareGitHubContext(current, run) : undefined
-        const openSandbox = Boolean(this.config.openSandboxDomain)
-        const checkAdmission = !submitted && Boolean(recovery || openSandbox)
+        const managedSandbox = Boolean(this.config.openSandboxDomain || this.config.azureSandbox)
+        const checkAdmission = !submitted && Boolean(recovery || managedSandbox)
         let workspace: Awaited<ReturnType<SessionOrchestrator["bindWorkspace"]>>
         let restoreUrl: string | null
         let activity: RunnerActivity | undefined
@@ -2515,14 +2519,14 @@ export class SessionOrchestrator {
             restoreUrl = restore && session.latestCheckpointKey
               ? await this.storage.getDownloadUrl(session.latestCheckpointKey)
               : null
-            if (openSandbox || checkAdmission || session.sandboxBootId || (!submitted && !restoreUrl && session.latestCheckpointKey)) {
+            if (managedSandbox || checkAdmission || session.sandboxBootId || (!submitted && !restoreUrl && session.latestCheckpointKey)) {
               const probe = () => this.sandboxes.checkActivity(target.endpoint, target.headers)
               activity = await withPreSubmitSpan("activity_probe", () =>
                 checkAdmission && !recovery ? probe().catch(probe) : probe()).catch(error => {
                 if (checkAdmission && !(error instanceof StaleRunnerIdentity)) throw new RunnerBusy()
                 throw error
               })
-              if (openSandbox) {
+              if (managedSandbox) {
                 const recoveryScope = recovery?.submitted && recovery.cursor === 0 ? recovery.turnAdmissionScope : undefined
                 this.assertRunnerIdentity(session, activity, freshlyBound, recoveryScope)
               }
@@ -2534,7 +2538,7 @@ export class SessionOrchestrator {
                 throw new SandboxRestarted(session.sandboxId!, sandboxRestartMessage(session))
               }
               if (checkAdmission && (!(activity.canStartTurn ?? activity.canRelease) ||
-                  (openSandbox && !activity.turnAdmissionScope))) {
+                  (managedSandbox && !activity.turnAdmissionScope))) {
                 if (recovery && !(activity.canStartTurn ?? activity.canRelease) && activity.sessionId !== session.id) {
                   await finish("failed", admissionUnavailable, undefined, unrestoredBinding())
                   return
@@ -2552,7 +2556,7 @@ export class SessionOrchestrator {
             if (submitted || replacement || !candidate.sandboxId || !isUnusableSandbox(error)) throw error
             recovery?.signal.throwIfAborted()
             const restartNotice = error instanceof SandboxRestarted ? sandboxRestartMessage(candidate) : undefined
-            const release = !(error instanceof StaleRunnerIdentity) && (openSandbox || !(error instanceof SandboxRestarted))
+            const release = !(error instanceof StaleRunnerIdentity) && (managedSandbox || !(error instanceof SandboxRestarted))
             current = await this.clearStaleBinding(candidate, run, release, recovery, restartNotice)
           }
         }
@@ -3289,7 +3293,7 @@ export class SessionOrchestrator {
             await tx.appendEvent(sessionId, null, "status", { code: "sandbox_restarted", message: restartNotice })
           }
         })
-        if (!restarted || this.config.openSandboxDomain) {
+        if (!restarted || this.config.openSandboxDomain || this.config.azureSandbox) {
           await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint, sessionId)
         }
         await this.emitEvent(sessionId, null, "sandbox_released", { sandboxId: session.sandboxId })

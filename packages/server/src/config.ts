@@ -116,6 +116,16 @@ const ConfigSchema = z.object({
   temporalWorkflowBundle: z.string().trim().min(1).optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
 
+  azureSandbox: z.object({
+    endpoint: z.string().url().refine(value => new URL(value).origin === value.replace(/\/$/, "") && value.startsWith("https://"),
+      "Use the HTTPS origin from the sandbox group's managementEndpoint"),
+    subscriptionId: z.string().uuid(),
+    resourceGroup: z.string().min(1),
+    group: z.string().min(1),
+    diskImageId: z.string().min(1),
+    vnetConnection: z.string().optional(),
+  }).optional(),
+
   // OpenSandbox control plane
   openSandboxDomain: z.string().optional(),
   openSandboxApiKey: z.string().optional(),
@@ -236,6 +246,10 @@ const ConfigSchema = z.object({
 }).refine(config => config.openSandboxWarmPoolMin <= config.openSandboxWarmPoolMax, {
   path: ["openSandboxWarmPoolMax"],
   message: "OpenSandbox warm pool maximum must be at least its minimum",
+}).refine(c => !c.azureSandbox || !(c.openSandboxDomain || c.sandboxEndpoints || c.openSandboxReadyReserve), {
+  message: "Azure sandboxes cannot be combined with OpenSandbox or static endpoints",
+}).refine(c => !c.azureSandbox || (c.runnerBindPrivateKey && c.runtimeProfile === "portable"), {
+  message: "Azure sandboxes require MOYAI_RUNNER_BIND_PRIVATE_KEY and the portable profile",
 })
 
 export type AppConfig = z.infer<typeof ConfigSchema>
@@ -297,6 +311,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     temporalTaskQueue: env.MOYAI_TEMPORAL_TASK_QUEUE,
     temporalWorkflowBundle: env.MOYAI_TEMPORAL_WORKFLOW_BUNDLE,
     runtimeProfile: env.MOYAI_RUNTIME_PROFILE,
+    azureSandbox: env.MOYAI_AZURE_SANDBOX_ENDPOINT === undefined ? undefined : {
+      endpoint: env.MOYAI_AZURE_SANDBOX_ENDPOINT.trim(),
+      subscriptionId: env.AZURE_SUBSCRIPTION_ID?.trim(),
+      resourceGroup: env.MOYAI_AZURE_RESOURCE_GROUP?.trim(),
+      group: env.MOYAI_AZURE_SANDBOX_GROUP?.trim(),
+      diskImageId: env.MOYAI_AZURE_DISK_IMAGE_ID?.trim(),
+      vnetConnection: env.MOYAI_AZURE_VNET_CONNECTION?.trim() || undefined,
+    },
     openSandboxDomain: env.OPENSANDBOX_DOMAIN,
     openSandboxApiKey: env.OPENSANDBOX_API_KEY,
     runnerBindPrivateKey: env.MOYAI_RUNNER_BIND_PRIVATE_KEY,

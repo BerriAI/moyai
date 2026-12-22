@@ -30,6 +30,20 @@ it("references chart-wide registry pull secrets in the server pod spec only when
   assert.match(deployment, /^ {6}imagePullSecrets:\n {8}- name: regcred\n {8}- name: other-regcred$/m)
 })
 
+it("enables Azure sandboxes only with an explicit group and runner identity", () => {
+  assert.doesNotMatch(renderDeployment([]), /MOYAI_AZURE_/)
+  const settings = ["azureSandbox.enabled=true", "azureSandbox.endpoint=https://region.example.test",
+    "azureSandbox.subscriptionId=subscription", "azureSandbox.resourceGroup=rg", "azureSandbox.group=group",
+    "azureSandbox.diskImageId=image", "azureSandbox.internalUrl=https://internal.example.test",
+    "azureSandbox.vnetConnection=vnet", "runnerBind.existingSecret=signing", "runnerBind.secretKey=private.pem"]
+  const deployment = renderDeployment(settings)
+  assert.match(deployment, /name: MOYAI_INTERNAL_URL\n\s+value: "https:\/\/internal.example.test"/)
+  assert.match(deployment, /name: MOYAI_AZURE_VNET_CONNECTION\n\s+value: "vnet"/)
+  assert.doesNotMatch(deployment, /OPENSANDBOX_DOMAIN/)
+  assert.throws(() => renderDeployment([...settings, "opensandbox.domain=other"]), /cannot be combined/)
+  assert.throws(() => renderDeployment(["azureSandbox.enabled=true"]), /requires runnerBind/)
+})
+
 it("renders the advertised A2A base URL only when configured", () => {
   assert.doesNotMatch(renderDeployment([]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
   assert.doesNotMatch(renderDeployment(["a2a=null"]), /MOYAI_A2A_ADVERTISED_BASE_URL/)
