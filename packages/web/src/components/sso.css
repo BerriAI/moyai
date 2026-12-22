@@ -22,3 +22,7 @@
 .sso-choice input { margin-top: 3px; }
 .sso-choice small { display: block; color: var(--ui-muted); font-size: 13px; }
 .sso-check { display: grid; gap: 14px; padding: 16px; border: 1px solid var(--ui-border); border-radius: 10px; }
+.sso-connect { display: grid; gap: 16px; font-size: 14px; }
+.sso-connect p { margin: 0; }
+.sso-code { font-family: var(--ui-font-mono); font-size: 28px; font-weight: 600; letter-spacing: 0.12em; }
+.sso-connect-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }

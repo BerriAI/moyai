@@ -37,6 +37,24 @@ export interface SsoSettingsView {
   updatedAt: string | null
 }
 
+export interface EntraConnectStart {
+  userCode: string
+  verificationUrl: string
+  intervalSeconds: number
+  /** Sealed by the server and returned unchanged while waiting for approval. */
+  attempt: string
+}
+
+export type EntraConnectResult = { status: "pending" } | {
+  status: "connected"
+  settings: SsoSettingsView
+  /** Where the admin chooses which groups can sign in. */
+  assignUrl: string
+  secretExpiresAt: string
+  /** The second app that lets LiteLLM accept each person's token. */
+  api?: { assignUrl: string; environment: string }
+}
+
 export interface AuthOptions {
   mode: string
   setupRequired: boolean

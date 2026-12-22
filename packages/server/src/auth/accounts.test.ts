@@ -264,7 +264,7 @@ describe("accounts, roles and settings", () => {
 
     const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
     for (const [method, url] of [["GET", "/api/admin/users"], ["POST", "/api/admin/users"], ["GET", "/api/admin/sso"],
-      ["PUT", "/api/admin/sso"], ["PATCH", `/api/admin/users/${grace.id}`], ["DELETE", `/api/admin/users/${grace.id}`],
+      ["PUT", "/api/admin/sso"], ["POST", "/api/admin/sso/entra/start"], ["POST", "/api/admin/sso/entra/finish"], ["PATCH", `/api/admin/users/${grace.id}`], ["DELETE", `/api/admin/users/${grace.id}`],
       ["GET", "/api/admin/integrations/slack"]] as const) {
       assert.equal((await call(method, url, member, method === "GET" || method === "DELETE" ? undefined : { role: "admin" })).statusCode, 403, `${method} ${url}`)
     }

@@ -63,6 +63,8 @@ import type {
   FeedbackStatus,
   MoyaiUser,
   SessionFeedbackSummary,
+  EntraConnectResult,
+  EntraConnectStart,
   SsoSettingsView,
   WorkloadIdentitySettingsInput,
   WorkloadIdentitySettingsView,
@@ -225,6 +227,8 @@ export const api = {
   ssoSettings: () => req<SsoSettingsView>("/api/admin/sso"),
   saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; removeClientSecret?: boolean; scopes?: string; teamClaim?: string; audience?: string }) =>
     req<SsoSettingsView>("/api/admin/sso", { method: "PUT", body: JSON.stringify(body) }),
+  startEntra: () => req<EntraConnectStart>("/api/admin/sso/entra/start", { method: "POST" }),
+  finishEntra: (attempt: string) => req<EntraConnectResult>("/api/admin/sso/entra/finish", { method: "POST", body: JSON.stringify({ attempt }) }),
   clearSso: () => req<SsoSettingsView>("/api/admin/sso", { method: "DELETE" }),
   workloadIdentity: () => req<WorkloadIdentitySettingsView>("/api/admin/workload-identity"),
   saveWorkloadIdentity: (body: WorkloadIdentitySettingsInput) =>
