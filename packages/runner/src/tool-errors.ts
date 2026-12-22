@@ -10,6 +10,7 @@ const imageLocalReasons = [
 type ImageErrorClass = `image.${keyof typeof imageFailureReasons | typeof imageLocalReasons[number]}`
 const slackFileErrorClasses = [
   "slack.file_invalid_metadata", "slack.file_unreadable", "slack.file_access_denied", "slack.file_destination_not_found",
+  "slack.file_destination_required",
   "slack.file_missing_scope", "slack.file_rate_limited", "slack.file_delivery_unconfirmed", "slack.file_transfer_timeout",
   "slack.file_transfer_failed", "slack.file_permission_check_failed",
 ] as const

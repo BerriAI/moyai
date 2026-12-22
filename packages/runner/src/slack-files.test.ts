@@ -58,7 +58,9 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const api = Fastify()
   const runner = Fastify()
   const shared: [string, string, string | undefined][] = []
+  let showInWeb = true
   const files = registerSlackFiles(runner, workspace, undefined, async (path, requestKey, text) => {
+    if (!showInWeb) return { ok: false, message: "Use attach_file for other files." }
     shared.push([path, requestKey, text])
     return { ok: true, kind: "image" }
   })
@@ -172,6 +174,21 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const recheck = await send()
   assert.equal(recheck.isError, true)
   assert.match(JSON.stringify(recheck), /Could not recheck Slack channel permissions\. No file was shared\./)
+  // Slack failing does not keep the file out of the web chat.
+  assert.match(JSON.stringify(recheck), /shown in the Moyai web chat/)
+  assert.deepEqual(shared.at(-1), [path, "file:" + (calls.at(-1) as { requestId: number }).requestId, "Report"])
+  // A web chat with no Slack thread shows the file in Moyai and reports success.
+  status = 400
+  uploadError = "destination_required"
+  const web = await call("send_file", { path })
+  assert.equal(web.isError, false)
+  assert.match(JSON.stringify(web), /Shown inline in the Moyai chat as an image/)
+  assert.equal(shared.at(-1)?.[0], path)
+  showInWeb = false
+  const unsupported = await call("send_file", { path })
+  assert.equal(unsupported.isError, true)
+  assert.match((unsupported.content as { text: string }[])[0].text, /^Moyai tool error: slack.file_destination_required\nUse attach_file/)
+  showInWeb = true
   uploadError = undefined
   const before = calls.length
   const invalid = await call("send_file", { path, text: "   " })

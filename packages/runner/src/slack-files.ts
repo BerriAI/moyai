@@ -17,6 +17,9 @@ async function failure(response: Response, upload = false) {
   await response.body?.cancel()
   if (upload) {
     const reason = response.headers.get("x-moyai-slack-upload-error")
+    if (response.status === 400 && reason === "destination_required") {
+      return failedTool("slack.file_destination_required", "This chat has no Slack thread. Choose a channel to post the file in Slack.")
+    }
     if (response.status === 504 && reason === "transfer_timeout") {
       return failedTool("slack.file_transfer_timeout", "Slack’s file upload server timed out. No file was shared.")
     }
@@ -106,7 +109,7 @@ function fileMcp(
   })
 
   server.registerTool("send_file", {
-    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Images and videos also show inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread. To put the file itself in the main channel, set topLevel. A link posted with send_message does not show a preview.",
+    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Images and videos also show inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread, or to show an image or video only in the Moyai web chat when there is no Slack thread. To put the file itself in the main channel, set topLevel. A link posted with send_message does not show a preview.",
     inputSchema: {
       ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text,
       topLevel: SlackUpload.shape.topLevel, requestTs: SlackUpload.shape.requestTs,
@@ -128,15 +131,22 @@ function fileMcp(
         },
         body,
       } as const
-      const response = await fetch(endpoint + "/upload", init)
-      if (!response.ok) return failure(response, true)
-      const { channel, fileId } = await response.json() as { channel: string; fileId: string }
-      // Slack delivery stands on its own. Only supported images and videos join the web chat; the same request
-      // key makes a retried call show them once.
+      const slack = await fetch(endpoint + "/upload", init).then(async response => {
+        const needsDestination = response.headers.get("x-moyai-slack-upload-error") === "destination_required"
+        if (!response.ok) return { failed: await failure(response, true), needsDestination }
+        const { channel, fileId } = await response.json() as { channel: string; fileId: string }
+        return { failed: undefined, channel, fileId }
+      }).catch(() => ({ failed: failedTool("slack.file_delivery_unconfirmed", deliveryUnconfirmed), needsDestination: false }))
+      // The web chat does not depend on Slack, so show the file there even when Slack fails. Only supported images
+      // and videos join it; the same request key makes a retried call show them once.
       const shown = await shareMedia?.(path, "file:" + extra.requestId, target.text, active).catch(() => undefined)
-      return result(JSON.stringify({ channel, fileId, ...(shown?.ok && { shownInMoyai: true }) }))
-    } catch {
-      return failedTool("slack.file_delivery_unconfirmed", deliveryUnconfirmed)
+      if (!slack.failed) return result(JSON.stringify({ channel: slack.channel, fileId: slack.fileId, ...(shown?.ok && { shownInMoyai: true }) }))
+      if (slack.needsDestination) {
+        if (shown?.ok) return result(`Shown inline in the Moyai chat as ${shown.kind === "video" ? "a video" : "an image"}. This chat has no Slack thread, so it was not sent to Slack.`)
+        if (shown) return failedTool("slack.file_destination_required", shown.message)
+      }
+      if (shown?.ok) slack.failed.content.push({ type: "text", text: "The file is shown in the Moyai web chat. This error is about the Slack copy only." })
+      return slack.failed
     } finally {
       await body.return(undefined).catch(() => {})
       await file.handle.close()
