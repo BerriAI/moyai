@@ -178,7 +178,10 @@ export class GitHubCredentials {
     // A push may read its own repository, so Git can negotiate which commits GitHub already has.
     const grant: GitReadGrant | null = push ? { ...push, repositories: [push.repository.toLowerCase()] }
       : this.gitBox.open<GitReadGrant>("git-read", token)
-    if (!parsed || !grant?.userId || !grant.repositories?.includes(repository.toLowerCase())) return
+    if (!parsed || !grant?.userId) return
+    // Outside the grant, a run read grant can still clone public GitHub repositories, anonymously.
+    const anonymous = !grant.repositories?.includes(repository.toLowerCase())
+    if (anonymous && (push || parsed.provider.id !== "github")) return
     const active = async (store: Store) => {
       if (grant.expires <= Date.now() || !grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
@@ -188,6 +191,15 @@ export class GitHubCredentials {
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
     }
     if (!await active(this.store)) return
+    if (anonymous) {
+      const { url, headers } = gitUpstream(parsed, service, undefined, init.headers)
+      if (service === "info/refs") url.searchParams.set("service", "git-upload-pack")
+      const response = await fetch(url, { ...init, headers, redirect: "error" })
+      if (response.ok) return response
+      await response.body?.cancel()
+      // GitHub answers 401 for private or missing repositories; 404 stops Git asking for credentials.
+      return new Response(null, { status: 404 })
+    }
     const credential = await parsed.provider.credentials.readToken(grant.userId, parsed.repo)
     if (!await active(this.store)) return
     const { url, headers } = gitUpstream(parsed, service === "info/refs" ? "info/refs" : "git-upload-pack", credential, init.headers)
@@ -348,13 +360,14 @@ type GitPushGrant = Omit<CredentialGrant, "runId" | "userId"> & {
   nonce: string
 }
 
-function gitUpstream({ provider, repo }: RepoRoute, service: "info/refs" | "git-upload-pack" | "git-receive-pack", token: string,
+function gitUpstream({ provider, repo }: RepoRoute, service: "info/refs" | "git-upload-pack" | "git-receive-pack", token: string | undefined,
   init?: ConstructorParameters<typeof Headers>[0]) {
   const remote = provider.gitRemote(repo)
   const url = new URL(remote.origin)
   url.pathname = `${remote.path}/${service}`
   const headers = new Headers(init)
-  headers.set("authorization", `Basic ${Buffer.from(`${remote.username}:${token}`).toString("base64")}`)
+  headers.delete("authorization")
+  if (token) headers.set("authorization", `Basic ${Buffer.from(`${remote.username}:${token}`).toString("base64")}`)
   return { url, headers }
 }
 

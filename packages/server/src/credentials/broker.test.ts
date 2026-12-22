@@ -97,8 +97,8 @@ test("a turn bundle uses the run principal, not the session owner", async () => 
   }
 })
 
-test("the Git upload-pack relay only reaches GitHub for repositories in its run grant", async t => {
-  const { broker, session, turn } = await fixture({
+test("the Git upload-pack relay only sends credentials for repositories in its run grant", async t => {
+  const { broker, session, turn, finish } = await fixture({
     async gitReadAccess(principal, repository) {
       assert.deepEqual([principal, repository], ["bob", "org/repo"])
       return randomBytes(32).toString("base64url")
@@ -106,20 +106,35 @@ test("the Git upload-pack relay only reaches GitHub for repositories in its run 
   })
   const run = await turn("bob-read", "bob")
   const { token } = (await broker.github.gitRelay(session, run, ["org/repo"]))!
-  const fetch = t.mock.method(globalThis, "fetch", async (url: URL) => {
-    assert.equal(url.href, "https://github.com/org/repo.git/info/refs?service=git-upload-pack")
-    return new Response("refs")
+  const fetch = t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    const authorization = new Headers(init.headers).get("authorization")
+    if (url.pathname.startsWith("/org/repo.git/")) {
+      assert.ok(authorization?.startsWith("Basic "))
+      return new Response("refs")
+    }
+    assert.equal(authorization, null)
+    return url.pathname.startsWith("/public/repo.git/") ? new Response("refs") : new Response("", { status: 401 })
   })
-  for (const repository of ["org/other", "org/repo\n", "org/..", "org/re.po..", "org/repo?x", "org/repo/path"]) {
+  for (const repository of ["org/repo\n", "org/..", "org/re.po..", "org/repo?x", "org/repo/path"]) {
     assert.equal(await broker.github.gitRead(token, repository, "info/refs", {}), undefined)
   }
+  assert.equal(await broker.github.gitRead("forged", "public/repo", "info/refs", {}), undefined)
   assert.equal(fetch.mock.callCount(), 0)
   assert.equal((await broker.github.gitRead(token, "org/repo", "info/refs", {}))?.ok, true)
-  assert.equal(fetch.mock.callCount(), 1)
+  // Public repositories outside the grant are fetched anonymously; private ones look missing.
+  const sandboxAuth = { authorization: "Bearer sandbox" }
+  const outside = await broker.github.gitRead(token, "public/repo", "info/refs", { headers: sandboxAuth })
+  assert.equal(outside?.ok, true)
+  assert.equal((fetch.mock.calls[1]!.arguments[0] as URL).href, "https://github.com/public/repo.git/info/refs?service=git-upload-pack")
+  assert.equal((await broker.github.gitRead(token, "org/private", "git-upload-pack", { method: "POST" }))?.status, 404)
+  assert.equal(fetch.mock.callCount(), 3)
   const runRelay = await broker.github.gitReadRelay(session, "org/repo", run)
-  assert.equal(await broker.github.gitRead(runRelay.capability, "org/other", "info/refs", {}), undefined)
   assert.equal((await broker.github.gitRead(runRelay.capability, "org/repo", "info/refs", {}))?.ok, true)
-  assert.equal(fetch.mock.callCount(), 2)
+  assert.equal(fetch.mock.callCount(), 4)
+  // An ended turn loses anonymous reads too, so the relay is never an open proxy.
+  await finish(run.id)
+  assert.equal(await broker.github.gitRead(token, "public/repo", "info/refs", {}), undefined)
+  assert.equal(fetch.mock.callCount(), 4)
 })
 
 test("the Git receive-pack relay uses the principal token server-side and consumes the write once", async t => {
@@ -422,6 +437,7 @@ test("a Git push capability can read only its own repository, for its own princi
   const { capability } = await broker.github.gitPushRelay(session, input, run)
   const fetch = t.mock.method(globalThis, "fetch", async () => new Response("refs"))
   assert.equal((await broker.github.gitRead(capability, "org/repo", "info/refs", {}))?.ok, true)
+  // A push capability never reads beyond its repository, not even public ones.
   assert.equal(await broker.github.gitRead(capability, "org/other", "info/refs", {}), undefined)
   // Reads leave the single-use write intact, and the used write still cannot be replayed.
   const command = `${"0".repeat(40)} ${input.commit} refs/heads/${input.branch}\0report-status`
