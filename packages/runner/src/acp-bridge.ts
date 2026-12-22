@@ -1858,8 +1858,10 @@ export class AcpBridge {
           let endedWithPlaceholder = false
           let messageId: string | undefined
           const flushHeldText = () => {
-            if (heldText) emit({ type: "delta", text: heldText })
+            const text = heldText
+            // Clear first: emitting can stop the turn, which flushes again.
             heldText = ""
+            if (text) emit({ type: "delta", text })
           }
           const isPlaceholder = () => isClaude && currentSegment.trim() === CLAUDE_BLANK_PLACEHOLDER
           const finishSegment = () => {
@@ -2216,6 +2218,7 @@ export class AcpBridge {
             requestTimer = undefined
             clearTimeout(promptDurationTimer)
             promptDurationTimer = undefined
+            if (!isPlaceholder()) flushHeldText()
             flushThought(true)
             cancelPermissions()
             if (!promptSent || !sessionId) {
@@ -2573,7 +2576,7 @@ export class AcpBridge {
               throw formatAcpError(error, req.modelId, gatewayError)
             } finally {
               if (streamingPrompt) {
-                // A failed or stopped turn never reaches finishSegment.
+                // A failed turn never reaches finishSegment.
                 if (!isPlaceholder()) flushHeldText()
                 flushThought(true)
                 flushUnfinishedTools()

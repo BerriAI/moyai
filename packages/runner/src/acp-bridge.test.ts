@@ -508,6 +508,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32603, message: "fixture failed" } })
       return
     }
+    if (text.startsWith("chunk-then-cancel:")) {
+      chunk(text.slice("chunk-then-cancel:".length))
+      update({ sessionUpdate: "plan", entries: [{ content: "Cancel now", status: "in_progress", priority: "medium" }] })
+      return
+    }
     if (text.startsWith("thought-exit:")) {
       thought("Buffered thought")
       if (text.endsWith("error")) send({ id, error: { code: -32603, message: "fixture failed" } })
@@ -1937,12 +1942,18 @@ describe("ACP process reuse", () => {
       { deltas: ["No response requested. CI is green."], messages: ["No response requested. CI is green."],
         text: "No response requested. CI is green.", blankFinal: false })
     assert.deepEqual(await run([["No", "a"]]), { deltas: ["No"], messages: ["No"], text: "No", blankFinal: false })
-    // A failed turn still streams a held short answer, but not the placeholder.
-    for (const [prompt, deltas] of [["No", ["No"]], ["No response requested.", []]] as const) {
-      const events: RunnerStreamEvent[] = []
-      const req = { ...request(), prompt: "chunk-then-fail:" + prompt, env: { ACP_TEST_LOG: join(root, "placeholder.log") } }
-      await assert.rejects(bridge.runTurn(req, root, new AbortController().signal, event => events.push(event)), /fixture failed/)
-      assert.deepEqual(events.filter(e => e.type === "delta").map(e => e.text), deltas)
+    // A failed or stopped turn still streams a held short answer once, but not the placeholder.
+    for (const exit of ["fail", "cancel"]) {
+      for (const [prompt, deltas] of [["No", ["No"]], ["No response requested.", []]] as const) {
+        const events: RunnerStreamEvent[] = []
+        const controller = new AbortController()
+        const req = { ...request(), prompt: `chunk-then-${exit}:${prompt}`, env: { ACP_TEST_LOG: join(root, "placeholder.log") } }
+        await assert.rejects(bridge.runTurn(req, root, controller.signal, event => {
+          events.push(event)
+          if (event.type === "plan") controller.abort()
+        }), exit === "cancel" ? { name: "AbortError" } : /fixture failed/)
+        assert.deepEqual(events.filter(e => e.type === "delta").map(e => e.text), deltas)
+      }
     }
     // Only Claude Code writes the placeholder.
     assert.equal((await run([["No response requested.", "a"]], codex)).text, "No response requested.")
