@@ -1173,6 +1173,8 @@ export class SessionOrchestrator {
       modelId = !session.botChatModelOverride && bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
+    // Once the opening message names the files they stay claimed, as a PostgreSQL commit would keep them.
+    let runId: string | undefined
     try {
       // A web model switch and its new effort arrive together on the first message.
       const reasoningEffort = modelId === session.modelId ? session.reasoningEffort ?? null
@@ -1202,6 +1204,7 @@ export class SessionOrchestrator {
         sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
         traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
+      runId = run.id
       const interactive = params.interactive === true && !params.background && (!params.followup || !!timer)
       const event = await store.appendEvent(session.id, run.id, "user_message", {
         ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
@@ -1236,7 +1239,9 @@ export class SessionOrchestrator {
       return { run, event, actor, deduplicated: false }
     } catch (error) {
       // A PostgreSQL rollback returns the claimed files; the memory store needs the same undo.
-      if (params.uploads && uploads && store instanceof MemoryStore) store.attachments.release(session.id, params.uploads)
+      if (params.uploads && uploads && store instanceof MemoryStore && !(runId && await store.turnStart(session.id, runId))) {
+        store.attachments.release(session.id, params.uploads)
+      }
       throw error
     }
   }

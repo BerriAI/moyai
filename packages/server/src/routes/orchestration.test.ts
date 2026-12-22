@@ -592,6 +592,31 @@ describe("control plane orchestration MCP", () => {
     const attached = (opening?.uploads as Array<{ id: string }>).map(file => file.id)
     assert.equal(attached.length, 1)
     assert.ok(!firstAttempt.includes(attached[0]!))
+
+    // A failure after the opening message is recorded keeps the files it names.
+    const appendEvent = store.appendEvent.bind(store)
+    let failAfterMessage = false
+    store.appendEvent = (async (...args: Parameters<typeof appendEvent>) => {
+      const event = await appendEvent(...args)
+      if (failAfterMessage && args[2] === "user_message" && args[0] !== parent.id) {
+        failAfterMessage = false
+        throw new Error("queue unavailable")
+      }
+      return event
+    }) as typeof store.appendEvent
+    const late = { prompt: "Build it after a late failure", files: ["mocks/catalog.html"], operationKey: "fails-late" }
+    const before = drafted.length
+    failAfterMessage = true
+    // The recorded turn is recovered as started, and a retry reuses it without copying again.
+    const lateFirst = parseJson((await call("run-parent-files", undefined, "create_session", late)).result)
+    const lateIds = drafted.slice(before)
+    const resumed = parseJson((await call("run-parent-files", undefined, "create_session", late)).result)
+    assert.equal(resumed.run.id, lateFirst.run.id)
+    const lateOpening = await store.turnStart(resumed.session.id as string, resumed.run.id as string)
+    assert.deepEqual((lateOpening?.uploads as Array<{ id: string }>).map(file => file.id), lateIds)
+    // The child can still download the files its recorded message names.
+    for (const id of lateIds) assert.ok(await store.attachments.read(resumed.session.id as string, id))
+    assert.equal(drafted.length, before + 1)
   })
 
   it("withholds delegation from a background turn that never held the owner's grant", async (t) => {
