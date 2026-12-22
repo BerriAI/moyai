@@ -150,7 +150,8 @@ test("Slack command summary documents every supported command keyword", () => {
 test("Slack session titles drop the bot mention and show mentioned names", () => {
   const title = "<@U0BOT> why is <@U0KRRISH> help debug"
   assert.equal(slackTitle(title, { botUserId: "U0BOT", users: { U0KRRISH: "Krrish" } }), "why is @Krrish help debug")
-  assert.equal(slackTitle(`Slack · ${title}`), "why is @U0KRRISH help debug")
+  assert.equal(slackTitle(`Slack · ${title}`), "@U0BOT why is @U0KRRISH help debug")
+  assert.equal(slackTitle("Slack · <@U9> review this"), "@U9 review this")
   assert.equal(slackTitle("<@U0BOT>", { botUserId: "U0BOT" }), "@Moyai")
   assert.equal(slackThreadUrl({ channel: "C1", threadTs: "1.2" }), "https://slack.com/archives/C1/p12")
   assert.equal(slackThreadUrl({ channel: "D1" }), "https://slack.com/archives/D1")

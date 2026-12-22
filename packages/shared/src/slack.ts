@@ -277,8 +277,8 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
 export function slackTitle(title: string, page?: Pick<SlackThreadPage, "botUserId" | "users">) {
   const bot = page?.botUserId
   const text = title.replace(/^Slack · /, "")
-  // Slack sessions start from a bot mention, so a leading mention is the bot when its ID is not known yet.
-  const lead = text.replace(new RegExp(`^<@${bot ?? "[A-Z0-9]+"}(?:\\|[^<>]*)?>\\s*`), "")
+  // Saved titles usually have the bot mention stripped already, so only drop a leading mention known to be the bot.
+  const lead = bot ? text.replace(new RegExp(`^<@${bot}(?:\\|[^<>]*)?>\\s*`), "") : text
   const visible = (value: string) => slackVisibleText(value.replace(/<@([A-Z0-9]+)\|[^<>]*>/g, "<@$1>"), bot, page?.users).trim()
   return visible(lead) || visible(text)
 }
