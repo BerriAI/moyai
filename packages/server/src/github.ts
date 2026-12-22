@@ -214,7 +214,7 @@ export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Moyai](https://github.
  * lines, so prose mentioning a harness is left alone.
  */
 export function withMoyaiPrAttribution(body: string): string {
-  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes|opencode)[.!]?\s*$/i
+  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes|opencode|commit)[.!]?\s*$/i
   const moyaiFooter = /^\s*(?:🤖\s*)?generated with (?:\[moyai\]\(https:\/\/github\.com\/BerriAI\/moyai\)|moyai)[.!]?\s*$/i
   const kept = body.split("\n").filter(line => !harnessFooter.test(line) || moyaiFooter.test(line)).join("\n").trimEnd()
   if (kept.split("\n").some(line => moyaiFooter.test(line))) return kept

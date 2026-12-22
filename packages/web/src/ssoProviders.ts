@@ -28,8 +28,9 @@ export function entraFields({ issuer, scopes, teamClaim, audience }: SsoConnecti
   return saved.size > 1 ? null : { tenantId, apiScope: [...saved][0] ?? "" }
 }
 
-export function savedProvider(settings: SsoConnection): SsoProvider {
-  if (entraFields(settings)) return "entra"
+/** The guided Entra form always needs a secret, so public clients keep the raw form. */
+export function savedProvider(settings: SsoConnection & Pick<SsoSettingsView, "hasClientSecret">): SsoProvider {
+  if (settings.hasClientSecret && entraFields(settings)) return "entra"
   try {
     return /\.(okta|oktapreview|okta-emea)\.com$/.test(new URL(settings.issuer).hostname) ? "okta" : "other"
   } catch {

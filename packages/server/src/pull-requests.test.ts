@@ -161,10 +161,9 @@ it("credits Moyai on published pull requests whichever harness wrote the descrip
     `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`,
   )
   // Descriptions published while the product was called Commit are updated, not double-credited.
-  assert.equal(
-    withMoyaiPrAttribution("Fix the bug.\n\n🤖 Generated with [Commit](https://github.com/BerriAI/commit)"),
-    `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`,
-  )
+  for (const footer of ["🤖 Generated with [Commit](https://github.com/BerriAI/commit)", "Generated with Commit"]) {
+    assert.equal(withMoyaiPrAttribution(`Fix the bug.\n\n${footer}`), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
+  }
   assert.equal(withMoyaiPrAttribution("Fix the bug.\n\nGenerated with Codex"), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)
   // An existing Moyai footer is kept as-is, and prose mentioning a harness is not a footer.
   assert.equal(withMoyaiPrAttribution(`Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`), `Fix the bug.\n\n${MOYAI_PR_ATTRIBUTION}`)

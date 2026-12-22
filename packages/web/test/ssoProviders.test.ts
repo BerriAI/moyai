@@ -10,13 +10,14 @@ test("Entra fields survive a save and reload", () => {
     const connection = entraConnection(tenantId, scope)
     assert.equal(connection.issuer, `https://login.microsoftonline.com/${tenantId}/v2.0`)
     assert.deepEqual(entraFields(connection), { tenantId, apiScope: scope })
-    assert.equal(savedProvider(connection), "entra")
+    assert.equal(savedProvider({ ...connection, hasClientSecret: true }), "entra")
   }
 })
 
 test("Entra connections the guided form cannot represent keep the raw fields", () => {
-  const connection = entraConnection(tenantId, "")
+  const connection = { ...entraConnection(tenantId, ""), hasClientSecret: true }
   for (const change of [
+    { hasClientSecret: false },
     { teamClaim: "roles" },
     { audience: "api://litellm" },
     { scopes: "openid email" },
@@ -26,7 +27,7 @@ test("Entra connections the guided form cannot represent keep the raw fields", (
 })
 
 test("Okta is recognised by its own domains only", () => {
-  const connection = { ...entraConnection(tenantId, ""), issuer: "" }
+  const connection = { ...entraConnection(tenantId, ""), issuer: "", hasClientSecret: true }
   assert.equal(savedProvider({ ...connection, issuer: "https://example.okta.com/oauth2/default" }), "okta")
   assert.equal(savedProvider({ ...connection, issuer: "https://okta.com.example.test" }), "other")
   assert.equal(savedProvider({ ...connection, issuer: "https://login.example.com" }), "other")
