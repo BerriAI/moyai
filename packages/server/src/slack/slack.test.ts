@@ -4065,6 +4065,19 @@ test("a merged PR marks the mid-thread message that started its session, not the
   assert.equal(reactions[1].timestamp, "1700.200")
 })
 
+test("a refused merge reaction logs Slack's reason, except when it is already there", async t => {
+  const { workspace, store } = await sharedThread(t)
+  const [session] = await store.listSessions()
+  const warn = t.mock.method(console, "warn", () => {})
+  let reason = "already_reacted"
+  t.mock.method(WebClient.prototype, "apiCall", async () => { throw new WebAPIPlatformError({ ok: false, error: reason }) })
+  await workspace.reactToMerge(session.id)
+  assert.equal(warn.mock.callCount(), 0)
+  reason = "missing_scope"
+  await workspace.reactToMerge(session.id)
+  assert.match(String(warn.mock.calls[0].arguments[0]), /missing_scope/)
+})
+
 test("a tagged sleep silently pauses just this thread until the next mention", async t => {
   const { starts, send, reply, reactions } = await sharedThread(t)
   assert.equal(await send(reply("1700.101", "sleep", "U2")), undefined)

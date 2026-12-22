@@ -791,8 +791,9 @@ export class SlackWorkspace extends AgentChatSurface {
     try {
       await bot.reactions.add({ channel: thread.channel, timestamp, name: "white_check_mark" })
     } catch (error) {
-      // Redeliveries (already_reacted) and installs predating reactions:write stay silent.
       if (!(error instanceof WebAPIPlatformError)) throw error
+      // Name the reason, such as missing_scope on installs predating reactions:write.
+      if (error.data.error !== "already_reacted") console.warn(`Slack refused the merged PR reaction: ${error.data.error}`)
     }
   }
 
