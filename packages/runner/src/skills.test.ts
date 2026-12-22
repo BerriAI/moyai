@@ -121,11 +121,28 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   const calls: object[] = []
   let allowed = ["upload", "get"]
   let mcp = ["request", "list"]
+  let statuses: number[] = []
+  let disconnect = false
+  let discoveryUnavailable = false
   app.post("/api/internal/gateway/v1/management", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer test-management")
     const body = request.body as { group: string }
-    if (body.group === "discover") return { skills: allowed, mcp }
+    if (body.group === "discover") {
+      if (discoveryUnavailable) {
+        discoveryUnavailable = false
+        return reply.code(503).send({ error: "Unavailable" })
+      }
+      return { skills: allowed, mcp }
+    }
     calls.push(body)
+    if (disconnect) {
+      disconnect = false
+      reply.hijack()
+      reply.raw.destroy()
+      return
+    }
+    const status = statuses.shift()
+    if (status) return reply.code(status).send({ error: "Unavailable" })
     if (allowed.includes("scan_submission")) return reply.code(503).send({ detail: "Security scanning is not configured" })
     if (allowed.includes("download")) return reply.type("application/zip").send(archive)
     return reply.send({ status: "pending_review" })
@@ -179,6 +196,34 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   const scan = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "scan_submission", submission_id: "pending" } } })
   assert.equal(scan.isError, true)
   assert.deepEqual(scan.content, [{ type: "text", text: "HTTP 503: Security scanning is not configured" }])
+  await t.test("retries transient Skills reads once and preserves status without retrying writes", async () => {
+    allowed = ["list", "get", "upload"]
+    const call = (operation: object) => client.callTool({ name: "manage_skills", arguments: { operation } })
+    const before = calls.length
+    statuses = [503]
+    assert.equal((await call({ action: "list" })).isError, false)
+    assert.equal(calls.length, before + 2)
+    statuses = [502, 504, 503]
+    const unavailable = await call({ action: "get", name: ref.name })
+    assert.equal(unavailable.isError, true)
+    assert.match(JSON.stringify(unavailable.content), /HTTP 504/)
+    assert.equal(calls.length, before + 4)
+    const mutation = await call(operation)
+    assert.equal(mutation.isError, true)
+    assert.match(JSON.stringify(mutation.content), /HTTP 503/)
+    assert.equal(calls.length, before + 5)
+    statuses = [403]
+    assert.equal((await call({ action: "list" })).isError, true)
+    assert.equal(calls.length, before + 6)
+    discoveryUnavailable = true
+    assert.ok(await skillTool())
+    disconnect = true
+    assert.equal((await call({ action: "get", name: ref.name })).isError, false)
+    assert.equal(calls.length, before + 8)
+    disconnect = true
+    assert.match(JSON.stringify((await call(operation)).content), /network error/)
+    assert.equal(calls.length, before + 9)
+  })
   allowed = ["download"]
   const result = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "download", name: ref.name } } })
   const text = (result.content as { text: string }[])[0].text

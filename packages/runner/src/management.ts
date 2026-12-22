@@ -2,38 +2,55 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
 import { mcpOperation, safeManagementErrorDetail, skillOperation } from "@moyai/shared"
 import { readSkillZip } from "@moyai/shared/skill-archive"
+import { isNetworkError, NetworkHttpError, retryNetworkRead } from "./network-errors.js"
 
 const catalog = z.object({ skills: z.array(z.string()), mcp: z.array(z.string()).default([]) })
 const rpc = z.object({ method: z.string(), params: z.object({ name: z.string().optional() }).passthrough().optional() })
 const relayError = z.object({ detail: z.unknown() })
 
 type Save = (name: string, bytes: Buffer) => Promise<string>
+type Send = <T>(body: object, read: (response: Response) => Promise<T>, safe: boolean) => Promise<T>
+const safeSkillReads = new Set([
+  "list", "get", "versions", "version", "submissions", "submission",
+  "submission_scan", "downloads", "export_downloads", "schedule",
+])
+
+class ManagementHttpError extends NetworkHttpError {
+  constructor(status: number, readonly detail?: string) {
+    super(status)
+  }
+}
 
 function message(text: string, isError = false) {
   return { content: [{ type: "text" as const, text }], isError }
 }
 
-async function execute(send: (body: object) => Promise<Response>, body: object, save: Save) {
+async function execute(send: Send, body: object, save: Save, safe = false) {
   try {
-    const response = await send(body)
-    if (!response.ok) {
-      const parsed = relayError.safeParse(await response.json().catch(() => undefined))
-      const detail = parsed.success ? safeManagementErrorDetail(parsed.data.detail) : undefined
-      if (detail) return message(`HTTP ${response.status}: ${detail}`, true)
-      const reason = response.status === 409 ? "Reload the latest revision before editing or reviewing."
-        : response.status === 403 ? "Check your gateway permissions."
-        : response.status === 401 ? "Sign in with SSO again."
-        : response.status === 400 || response.status === 422 ? "Check the supplied fields or archive."
+    const result = await send(body, async response => {
+      const type = response.headers.get("content-type")?.split(";")[0]
+      if (type === "application/zip" || type === "text/csv") {
+        return { name: type === "text/csv" ? "downloads.csv" : "skill.zip", bytes: await readSkillZip(response) }
+      }
+      return JSON.stringify(await response.json())
+    }, safe)
+    if (typeof result === "string") return message(result)
+    const path = await save(result.name, result.bytes)
+    return message("Downloaded to " + path + " for this turn.")
+  } catch (error) {
+    if (error instanceof ManagementHttpError) {
+      const { status, detail } = error
+      if (detail) return message(`HTTP ${status}: ${detail}`, true)
+      const reason = status === 409 ? "Reload the latest revision before editing or reviewing."
+        : status === 403 ? "Check your gateway permissions."
+        : status === 401 ? "Sign in with SSO again."
+        : status === 400 || status === 422 ? "Check the supplied fields or archive."
         : "Check the current gateway state before retrying."
-      return message("Gateway returned HTTP " + response.status + ". " + reason, true)
+      return message("Gateway returned HTTP " + status + ". " + reason, true)
     }
-    const type = response.headers.get("content-type")?.split(";")[0]
-    if (type === "application/zip" || type === "text/csv") {
-      const path = await save(type === "text/csv" ? "downloads.csv" : "skill.zip", await readSkillZip(response))
-      return message("Downloaded to " + path + " for this turn.")
+    if (isNetworkError(error)) {
+      return message("Could not verify the outcome due to a network error. Check gateway state before retrying.", true)
     }
-    return message(JSON.stringify(await response.json()))
-  } catch {
     return message("Could not verify the outcome. Check gateway state before retrying.", true)
   }
 }
@@ -45,15 +62,27 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
   if (!parsed.success) return
   const { method, params } = parsed.data
   if (method !== "tools/list" && !(method === "tools/call" && (params?.name === "manage_skills" || params?.name === "manage_mcp"))) return
-  const send = (request: object) => fetch(endpoint, {
-    method: "POST", redirect: "error", body: JSON.stringify(request),
-    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-    signal: AbortSignal.any([signal, AbortSignal.timeout("operation" in request ? 50_000 : 7500)]),
-  })
+  const send: Send = (request, read, safe) => {
+    const discovery = !("operation" in request)
+    const active = AbortSignal.any([signal, AbortSignal.timeout(discovery ? 7500 : 50_000)])
+    const attempt = async () => {
+      const response = await fetch(endpoint, {
+        method: "POST", redirect: "error", body: JSON.stringify(request),
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        signal: active,
+      })
+      if (response.ok) return read(response)
+      if (discovery) {
+        await response.body?.cancel().catch(() => undefined)
+        throw new ManagementHttpError(response.status)
+      }
+      const parsed = relayError.safeParse(await response.json().catch(() => undefined))
+      throw new ManagementHttpError(response.status, parsed.success ? safeManagementErrorDetail(parsed.data.detail) : undefined)
+    }
+    return safe ? retryNetworkRead(active, attempt) : attempt()
+  }
   try {
-    const response = await send({ group: "discover" })
-    if (!response.ok) return void await response.body?.cancel()
-    const allowed = catalog.parse(await response.json())
+    const allowed = await send({ group: "discover" }, async response => catalog.parse(await response.json()), true)
     const mcp = mcpOperation.options.filter(option => allowed.mcp.includes(option.shape.action.value))
     if (mcp.length) {
       const operation: z.ZodTypeAny = z.discriminatedUnion("action", [mcp[0], ...mcp.slice(1)])
@@ -68,7 +97,7 @@ export async function addManagement(server: McpServer, body: unknown, endpoint: 
       server.registerTool("manage_skills", {
         description: "Manage LiteLLM Skills Hub as the signed-in user. To save a skill, upload a complete SKILL.md with supporting files or import from a repository directly without a draft scan. Check for pending review before reporting success. Use the latest revision for edits and reviews. Publish makes a skill public.",
         inputSchema: { operation },
-      }, ({ operation }) => execute(send, { group: "skills", operation }, save))
+      }, ({ operation }) => execute(send, { group: "skills", operation }, save, safeSkillReads.has(operation.action)))
     }
   } catch {
     // Permission discovery is optional. Never infer access from a previous turn.
