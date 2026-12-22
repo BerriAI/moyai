@@ -16,8 +16,8 @@ const SLACK_DOCS = "https://docs.slack.dev/apis/events-api/using-http-request-ur
 const SLACK_SIGNATURE_DOCS = "https://docs.slack.dev/authentication/verifying-requests-from-slack/"
 
 const TRIGGERS = [
-  { provider: "slack", name: "Slack mentions", description: "Run automations when someone mentions the app.", icon: Hash },
-  { provider: "webhook", name: "Webhooks", description: "Run automations from an HTTP request.", icon: Webhook },
+  { provider: "slack", name: "Slack mentions", description: "Run legacy Slack automations when someone mentions the app.", icon: Hash },
+  { provider: "webhook", name: "Webhooks", description: "Run bot tasks from an HTTP request.", icon: Webhook },
 ] as const
 
 // Registry URLs can contain credentials. Show their host without echoing secrets.
@@ -256,7 +256,7 @@ export function IntegrationsPanel({
             <p>Each channel mention runs all active Slack automations. DMs and replies use the workspace bot.</p>
             <a className="integration-doc-link" href={SLACK_DOCS} target="_blank" rel="noreferrer">Slack Events API <ExternalLink size={13} /></a>
           </> : <>
-            <p>New webhook automations created in chat receive a dedicated endpoint (<code>POST /hooks/automations/&lt;id&gt;</code>) and bearer token returned at creation time. The shared URL below runs legacy webhook automations without a dedicated token. Use a unique <code>x-webhook-id</code> per delivery and reuse it for retries.</p>
+            <p>Add a webhook trigger in a bot's Settings to get a dedicated endpoint (<code>POST /hooks/automations/&lt;id&gt;</code>) and bearer token, shown once at creation. The shared URL below runs legacy webhook automations without a dedicated token. Use a unique <code>x-webhook-id</code> per delivery and reuse it for retries.</p>
             {endpoint && <CopyValue label="Example request" value={webhookExample} multiline />}
           </>}
           <details className="management-details">
