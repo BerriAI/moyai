@@ -746,10 +746,9 @@ describe("gateway MCP connector OAuth endpoints", () => {
 })
 
 describe("gateway MCP metadata cache", () => {
-  it("reuses connector visibility per user, revision and selection, and never caches failures", async t => {
-    let now = Date.now()
-    t.mock.method(Date, "now", () => now)
+  it("coalesces only concurrent connector visibility lookups per user, revision and selection", async () => {
     let fail = false
+    let connected = false
     const requests: string[] = []
     const login = {
       connectorRequest: async (_userId: string, path: string) => {
@@ -759,7 +758,7 @@ describe("gateway MCP metadata cache", () => {
           { server_id: "docs", alias: "docs" },
           { server_id: "linear", alias: "linear", auth_type: "oauth2", oauth2_flow: "authorization_code" },
         ])
-        if (path === "/v1/mcp/user-credentials") return Response.json([])
+        if (path === "/v1/mcp/user-credentials") return Response.json(connected ? [{ server_id: "linear", has_credential: true }] : [])
         if (path === "/v1/mcp/user-env-vars/status") return Response.json([])
         return new Response("not found", { status: 404 })
       },
@@ -767,21 +766,23 @@ describe("gateway MCP metadata cache", () => {
     const gateway = new LiteLLMGateway(config, login)
     const discoveries = () => requests.filter(path => path === "/v1/mcp/server").length
 
-    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs,linear"), "docs")
-    assert.equal(discoveries(), 1)
-    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs,linear"), "docs")
-    assert.equal(discoveries(), 1, "a fresh scope must be served without re-discovery")
-
-    assert.equal(await gateway.connectedMcpScope("user-2", "rev-1", "docs,linear"), "docs")
-    assert.equal(discoveries(), 2, "another user must never share a cached scope")
-    assert.equal(await gateway.connectedMcpScope("user-1", "rev-2", "docs,linear"), "docs")
-    assert.equal(discoveries(), 3, "a credential rotation must invalidate the cached scope")
-    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs"), "docs")
+    const first = gateway.connectedMcpScope("user-1", "rev-1", "docs,linear")
+    const duplicate = gateway.connectedMcpScope("user-1", "rev-1", "docs,linear")
+    assert.equal(discoveries(), 1, "identical concurrent requests must share a lookup")
+    const otherUser = gateway.connectedMcpScope("user-2", "rev-1", "docs,linear")
+    assert.equal(discoveries(), 2, "another user must resolve its own scope")
+    const otherRevision = gateway.connectedMcpScope("user-1", "rev-2", "docs,linear")
+    assert.equal(discoveries(), 3, "another credential revision must resolve its own scope")
+    const otherSelection = gateway.connectedMcpScope("user-1", "rev-1", "docs")
     assert.equal(discoveries(), 4, "a different requested selection must resolve its own scope")
+    assert.deepEqual(await Promise.all([first, duplicate, otherUser, otherRevision, otherSelection]),
+      ["docs", "docs", "docs", "docs", "docs"])
 
-    now += 30_001
+    connected = true
+    assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs,linear"), "docs,linear")
+    connected = false
     assert.equal(await gateway.connectedMcpScope("user-1", "rev-1", "docs,linear"), "docs")
-    assert.equal(discoveries(), 5, "an expired scope must be re-discovered")
+    assert.equal(discoveries(), 6, "each later request must see connector changes without a credential rotation")
 
     fail = true
     await assert.rejects(gateway.connectedMcpScope("user-3", "rev-1", "docs"), /MCP registry unavailable/)

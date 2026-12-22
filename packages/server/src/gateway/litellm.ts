@@ -204,7 +204,7 @@ export class LiteLLMGateway {
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
-  private readonly mcpScopes = new Map<string, { until: number; scope: string | undefined }>()
+  private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
   private readonly mcpToolLists = new Map<string, { until: number; tools: { name: string; description: string | undefined }[] }>()
 
   constructor(
@@ -582,15 +582,18 @@ export class LiteLLMGateway {
 
   /** Keep credential setup discoverable, but omit disconnected servers from executable tools. */
   async connectedMcpScope(userId: string, revision: string, requested?: string) {
-    // The caller authorizes the request first; the revision in the key drops
-    // entries from a credential that has since been replaced. Failures,
-    // including auth failures, are never cached.
+    // Connector grants can change independently of the login revision.
+    // Share only pending lookups; a later request must refresh visibility.
     const key = JSON.stringify([userId, revision, requested ?? null])
-    const cached = readFreshMcpMetadata(this.mcpScopes, key)
-    if (cached) return cached.scope
-    const scope = await this.loadConnectedMcpScope(userId, revision, requested)
-    storeFreshMcpMetadata(this.mcpScopes, key, { scope })
-    return scope
+    const pending = this.pendingMcpScopes.get(key)
+    if (pending) return pending
+    const lookup = this.loadConnectedMcpScope(userId, revision, requested)
+    this.pendingMcpScopes.set(key, lookup)
+    try {
+      return await lookup
+    } finally {
+      this.pendingMcpScopes.delete(key)
+    }
   }
 
   private async loadConnectedMcpScope(userId: string, revision: string, requested?: string) {

@@ -9,6 +9,7 @@ import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
+import { RepositoryPageCache } from "./repository-page-cache.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
@@ -224,12 +225,10 @@ export class GitHubAccess {
   readonly connections: GitHubConnections
   private readonly multiPageCatalogs = new Set<string>()
   private readonly installationTokens = new Map<string, { token: string; expires: number }>()
-  private readonly repositoryPages = new Map<string, {
-    etag: string
-    fetchedAt: number
+  private readonly repositoryPages: RepositoryPageCache<{
     repositories: z.infer<typeof RepositoryPageSchema>["repositories"]
     link: string | null
-  }>()
+  }>
   private legacyInstallationId?: number
   private readonly turnCredentials?: SecretBox
 
@@ -240,6 +239,7 @@ export class GitHubAccess {
     private readonly store: Store = new MemoryStore(),
   ) {
     this.connections = new GitHubConnections(config, store, fetcher, now)
+    this.repositoryPages = new RepositoryPageCache(REPOSITORY_PAGE_FRESH_MS, 256, now)
     const secret = githubDeploymentSecret(config, store)
     if (secret) this.turnCredentials = new SecretBox(secret, "moyai-github-turn-v1")
   }
@@ -1076,11 +1076,7 @@ export class GitHubAccess {
   }
 
   private evictRepositoryPages(token: string | undefined): void {
-    if (!token) return
-    const prefix = `${token}\0`
-    for (const key of this.repositoryPages.keys()) {
-      if (key.startsWith(prefix)) this.repositoryPages.delete(key)
-    }
+    if (token) this.repositoryPages.evictScope(token)
   }
 
   private evictToken(token: string | undefined): void {
@@ -1280,42 +1276,29 @@ export class GitHubAccess {
 
   private async repositoryPage(token: string, path: string, page: number, noEvict = false) {
     return withSpan("moyai.github.repositories.page", { "moyai.github.page": page }, async span => {
-      const cacheKey = `${token}\0${path}\0${page}`
-      const cached = this.repositoryPages.get(cacheKey)
-      if (cached && this.now() - cached.fetchedAt < REPOSITORY_PAGE_FRESH_MS) {
-        span.setAttribute("moyai.github.cache_hit", true)
-        span.setAttribute("moyai.github.repository_count", cached.repositories.length)
-        return { repositories: cached.repositories, link: cached.link }
-      }
-      const response = await this.request(
-        `${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict,
-        cached ? { "if-none-match": cached.etag } : undefined,
-      )
-      if (response.status === 304 && cached) {
-        cached.fetchedAt = this.now()
-        span.setAttribute("moyai.github.cache_hit", true)
-        span.setAttribute("moyai.github.repository_count", cached.repositories.length)
-        return { repositories: cached.repositories, link: cached.link }
-      }
-      if (!response.ok) {
-        const detail = response.status === 403 ? await response.text() : ""
-        throw new GitHubPageHttpError(
-          `Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`,
-          response.status, githubHttpFailureStatus(response, detail) === 429,
+      const { value, cacheHit } = await this.repositoryPages.read(token, `${path}\0${page}`, async validator => {
+        const response = await this.request(
+          `${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict,
+          validator ? { "if-none-match": validator } : undefined,
         )
-      }
-      const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
-      if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
-      const link = response.headers.get("link")
-      const etag = response.headers.get("etag")
-      if (etag) {
-        if (this.repositoryPages.size >= 256 && !this.repositoryPages.has(cacheKey)) {
-          this.repositoryPages.delete(this.repositoryPages.keys().next().value!)
+        if (response.status === 304 && validator) return null
+        if (!response.ok) {
+          const detail = response.status === 403 ? await response.text() : ""
+          throw new GitHubPageHttpError(
+            `Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`,
+            response.status, githubHttpFailureStatus(response, detail) === 429,
+          )
         }
-        this.repositoryPages.set(cacheKey, { etag, fetchedAt: this.now(), repositories: parsed.data.repositories, link })
-      }
-      span.setAttribute("moyai.github.repository_count", parsed.data.repositories.length)
-      return { repositories: parsed.data.repositories, link }
+        const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
+        if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
+        return {
+          value: { repositories: parsed.data.repositories, link: response.headers.get("link") },
+          validator: response.headers.get("etag"),
+        }
+      })
+      if (cacheHit) span.setAttribute("moyai.github.cache_hit", true)
+      span.setAttribute("moyai.github.repository_count", value.repositories.length)
+      return value
     })
   }
 
