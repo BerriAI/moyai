@@ -5415,6 +5415,19 @@ test("an owner's per-thread grant opens the session, and a Slack outage is not r
   const failed = await guest("POST", "/messages", { content: "hello" })
   assert.equal(failed.statusCode, 503)
   assert.doesNotMatch(failed.body, /Slack is unavailable/)
+  slack.down = false
+  // Neither a failed token refresh nor a failed lookup reaches the reader as its own error.
+  for (const [target, method, error] of [
+    [workspace, "botClient", new WorkspaceError("Reinstall the Slack app.", 502)],
+    [workspace, "threadFor", new Error("database detail")],
+  ] as const) {
+    const mock = t.mock.method(target as unknown as Record<string, () => Promise<never>>, method, async () => { throw error })
+    workspace.steering["recentMembers"].clear()
+    const response = await guest("GET")
+    assert.equal(response.statusCode, 503)
+    assert.match(response.body, /Couldn’t check your Slack channel access/)
+    mock.mock.restore()
+  }
 })
 
 test("a teammate's web message is posted to Slack as them and handled like their Slack reply", async t => {
