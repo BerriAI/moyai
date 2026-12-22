@@ -165,7 +165,10 @@ const ConfigSchema = z.object({
   // GitLab repository access (gitlab.com or self-managed). Users link through a GitLab OAuth
   // application; the optional bot token (group/project access token or service account) acts
   // for automations and signs bot activity.
-  gitlabUrl: z.string().url().optional(),
+  gitlabUrl: z.string().url().refine(value => {
+    const url = new URL(value)
+    return url.protocol === "https:" && url.pathname === "/" && !url.search && !url.hash && !url.username && !url.password
+  }, "GITLAB_URL must be the https:// root of the instance, such as https://gitlab.example.com. Plain HTTP and relative URL roots are not supported.").optional(),
   gitlabClientId: z.string().optional(),
   gitlabClientSecret: z.string().optional(),
   gitlabBotToken: z.string().optional(),

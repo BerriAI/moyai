@@ -11,7 +11,7 @@ Moyai works with GitLab.com or a self-managed GitLab instance next to GitHub. Us
 
 | Variable | Purpose |
 | --- | --- |
-| `GITLAB_URL` | Base URL, e.g. `https://gitlab.example.com`. Defaults to `https://gitlab.com` when a client ID or bot token is set. |
+| `GITLAB_URL` | Base URL, e.g. `https://gitlab.example.com`. Defaults to `https://gitlab.com` when a client ID or bot token is set. It must be the `https://` root of the instance: plain HTTP and instances served under a relative URL root (`https://example.com/gitlab`) are not supported. |
 | `GITLAB_CLIENT_ID`, `GITLAB_CLIENT_SECRET` | The OAuth application from step 1. |
 | `GITLAB_BOT_TOKEN` | Optional bot token from step 2. Used when the requester has no linked GitLab account. Moyai ignores merge request notes written by this identity. |
 | `GITLAB_WEBHOOK_SECRET` | Optional secret from step 3. Required for watches and merge request tracking outside dev mode. |

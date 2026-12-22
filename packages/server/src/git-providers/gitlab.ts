@@ -6,6 +6,8 @@ import type { Store } from "../db/store.js"
 // Load github.ts before github-connections.ts: that is the order the server uses, and the reverse hits an existing cycle.
 import { GitHubAccessError as GitAccessError, withMoyaiPrAttribution } from "../github.js"
 import { githubDeploymentSecret, needsTokenRefresh } from "../github-connections.js"
+import { isActiveDirectoryUser } from "../auth/accounts.js"
+import { usesDirectory } from "../auth/auth.js"
 import { equalSecret } from "./secret.js"
 import { SecretBox } from "../workspace/messages.js"
 import { repoKey, validRepoPath } from "./registry.js"
@@ -55,6 +57,7 @@ const MergeRequestResponse = z.object({
   web_url: z.string().url(),
   target_branch: z.string(),
   sha: sha.nullable(),
+  draft: z.boolean().optional(),
   source_project_id: z.number().int().nullable(),
   target_project_id: z.number().int(),
   detailed_merge_status: z.string().optional(),
@@ -240,7 +243,7 @@ export class GitLabProvider implements GitProvider {
     }
     this.repositories = {
       catalog: userId => this.catalog(userId),
-      isRegisteredLogin: async login => !!await this.store.getGatewayGrant(loginKey(login)),
+      isRegisteredLogin: login => this.isRegisteredLogin(login),
     }
     this.changes = {
       details: async (userId, ref) => this.details(await this.token(userId, "user-or-app"), ref),
@@ -288,7 +291,8 @@ export class GitLabProvider implements GitProvider {
       expires: token.expires_in ? this.now() + token.expires_in * 1000 : undefined,
     } satisfies Link))
     if (previous && previous.username.toLowerCase() !== me.data.username.toLowerCase()) {
-      await this.store.updateGatewayGrant(loginKey(previous.username), async () => null)
+      // Someone else may have claimed and linked the old username since.
+      await this.store.updateGatewayGrant(loginKey(previous.username), async raw => raw === user.id ? null : raw)
     }
     await this.store.updateGatewayGrant(loginKey(me.data.username), async () => user.id)
   }
@@ -305,6 +309,15 @@ export class GitLabProvider implements GitProvider {
       configured: true as const, host: this.host, url: this.origin, oauth: this.oauthConfigured, bot: this.botConfigured,
       webhook: !!this.config.gitlabWebhookSecret, connected: !!link, username: link?.username ?? null,
     }
+  }
+
+  /** The login index outlives a disconnect, a rename or a disabled account, so check the user behind it. */
+  private async isRegisteredLogin(login: string): Promise<boolean> {
+    const userId = await this.store.getGatewayGrant(loginKey(login))
+    if (!userId) return false
+    const link = await this.storedLink(userId).catch(() => undefined)
+    if (link?.username.toLowerCase() !== login.toLowerCase()) return false
+    return !usesDirectory(this.config) || isActiveDirectoryUser(this.store, userId)
   }
 
   private async storedLink(userId: string) {
@@ -474,10 +487,11 @@ export class GitLabProvider implements GitProvider {
       throw new GitAccessError("Create a feature branch and commit your changes before opening a merge request.", 422, "default_branch_head")
     }
     const description = withMoyaiPrAttribution(input.body)
-    const updateDescription = async (iid: number) => {
+    // GitLab reads draft state from the title, so a new title keeps the prefix of a request that is still a draft.
+    const updateDescription = async ({ iid, draft }: { iid: number; draft?: boolean }) => {
       await assertActive?.()
       const response = await this.api(`${this.projectPath(repo)}/merge_requests/${iid}`, token, {
-        method: "PUT", body: JSON.stringify({ title: input.title, description }),
+        method: "PUT", body: JSON.stringify({ title: draft ? `Draft: ${input.title}` : input.title, description }),
       })
       if (!response.ok) throw apiError(response.status)
     }
@@ -490,7 +504,7 @@ export class GitLabProvider implements GitProvider {
           throw new GitAccessError(`The existing merge request targets ${existing.target_branch}, not ${base}. Retarget it manually before updating the description.`, 422, "existing_pr_base_mismatch")
         }
         await push(token)
-        if (input.updateDescription) await updateDescription(existing.iid)
+        if (input.updateDescription) await updateDescription(existing)
         return { url: existing.web_url }
       }
     }
@@ -512,7 +526,7 @@ export class GitLabProvider implements GitProvider {
       const detail = await created.text().catch(() => "")
       const existing = /already exists/i.test(detail) ? await this.mergeRequestForBranch(repo, token, input.branch, base) : undefined
       if (!existing) throw apiError(created.status, detail)
-      if (input.updateDescription) await updateDescription(existing.iid)
+      if (input.updateDescription) await updateDescription(existing)
       return { url: existing.web_url }
     }
     if (!created.ok) throw apiError(created.status)

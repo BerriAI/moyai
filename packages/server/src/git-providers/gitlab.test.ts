@@ -83,7 +83,7 @@ function gitlabFixture(options: { bot?: boolean; oauth?: boolean; now?: () => nu
       return Response.json(state.mergeRequests.filter(item => item.source_branch === branch && (!target || item.target_branch === target)))
     }
     if (url.pathname === `${project}/merge_requests` && method === "POST") {
-      const created = mr(12, { source_branch: body.source_branch, target_branch: body.target_branch })
+      const created = mr(12, { source_branch: body.source_branch, target_branch: body.target_branch, draft: /^draft:/i.test(body.title) })
       state.mergeRequests.push(created)
       return Response.json(created, { status: 201 })
     }
@@ -98,6 +98,12 @@ function gitlabFixture(options: { bot?: boolean; oauth?: boolean; now?: () => nu
   }) as typeof fetch
   const gitlab = new GitLabProvider(config, store, fetcher, options.now ?? Date.now)
   const link = async () => {
+    if (!await store.getUser("alice")) {
+      await store.createUser({
+        id: "alice", email: "alice@example.test", name: "alice", role: "member", teamId: null, passwordHash: null,
+        disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+      })
+    }
     const authorize = new URL(gitlab.authorizeUrl(user, origin))
     await gitlab.completeOAuth("code", authorize.searchParams.get("state")!, user, origin)
   }
@@ -111,7 +117,7 @@ const input: OpenSessionPullRequest = {
 
 describe("GitLab provider", () => {
   it("links a user through OAuth and indexes their login", async () => {
-    const { gitlab, link, calls } = gitlabFixture()
+    const { gitlab, link, calls, store } = gitlabFixture()
     const authorize = new URL(gitlab.authorizeUrl(user, origin))
     assert.equal(authorize.origin, `https://${HOST}`)
     assert.equal(authorize.searchParams.get("redirect_uri"), `${origin}/api/gitlab/oauth/callback`)
@@ -123,6 +129,9 @@ describe("GitLab provider", () => {
     })
     assert.equal(await gitlab.repositories.isRegisteredLogin("alice.dev"), true)
     assert.equal(await gitlab.repositories.isRegisteredLogin("someone"), false)
+    await store.updateUser("alice", { disabled: true })
+    assert.equal(await gitlab.repositories.isRegisteredLogin("alice.dev"), false, "a disabled user's notes wake nothing")
+    await store.updateUser("alice", { disabled: false })
     assert.equal(await gitlab.token("alice", "linked-user"), "user-token-1")
     assert.ok(!calls.some(call => call.auth?.includes("client-secret")))
     await gitlab.disconnect("alice")
@@ -153,6 +162,14 @@ describe("GitLab provider", () => {
     assert.deepEqual(await gitlab.credentials.commitIdentity!(), bot)
   })
 
+  it("accepts only the https root of an instance as GITLAB_URL", () => {
+    const env = { MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: randomBytes(32).toString("hex"), GITLAB_BOT_TOKEN: "bot-token" }
+    assert.equal(loadConfig(env).gitlabUrl, "https://gitlab.com")
+    assert.equal(loadConfig({ ...env, GITLAB_URL: `https://${HOST}/` }).gitlabUrl, `https://${HOST}/`)
+    // The sandbox only routes https://<host>/ through the relay, and repository keys have no room for a path prefix.
+    for (const bad of [`http://${HOST}`, `https://${HOST}/gitlab`]) assert.throws(() => loadConfig({ ...env, GITLAB_URL: bad }), /GITLAB_URL/, bad)
+  })
+
   it("lists projects as host-qualified repository keys that the shared schema accepts", async () => {
     const { gitlab, link } = gitlabFixture()
     assert.deepEqual((await gitlab.repositories.catalog("alice")).repositories, [])
@@ -179,8 +196,12 @@ describe("GitLab provider", () => {
     const again = await gitlab.changes.open("alice", { ...input, updateExisting: true, updateDescription: true }, async token => { pushed.push(token) })
     assert.equal(again.url, opened.url)
     assert.equal(pushed.length, 2)
-    assert.ok(calls.some(call => call.method === "PUT" && call.path.endsWith("/merge_requests/12")))
+    const update = calls.find(call => call.method === "PUT" && call.path.endsWith("/merge_requests/12"))!
+    assert.equal((update.body as { title: string }).title, "Draft: Add retries", "a description update leaves a draft as a draft")
     assert.equal(state.mergeRequests.length, 1)
+    state.mergeRequests[0]!.draft = false
+    await gitlab.changes.open("alice", { ...input, updateExisting: true, updateDescription: true }, async () => {})
+    assert.equal((calls.findLast(call => call.method === "PUT")!.body as { title: string }).title, "Add retries")
 
     await assert.rejects(gitlab.changes.open("alice", { ...input, branch: "main" }, async () => assert.fail("pushed")), /feature branch/)
     await assert.rejects(gitlab.changes.open("alice", { ...input, branch: "other", baseBranch: "missing" }, async () => assert.fail("pushed")), /base branch does not exist/)
@@ -363,10 +384,6 @@ describe("GitLab through the git relay", () => {
   async function relayFixture() {
     const { config, store, gitlab, link } = gitlabFixture()
     await link()
-    await store.createUser({
-      id: "alice", email: "alice@example.test", name: "alice", role: "member", teamId: null, passwordHash: null,
-      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
-    })
     const broker = new CredentialBroker(config, store, {} as GitHubAccess, {} as never, undefined,
       new GitProviderRegistry([new GitHubProvider({} as GitHubAccess), gitlab]))
     const now = new Date().toISOString()

@@ -89,10 +89,12 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   ]
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
   const active = resolveSettingsSection(section, visible)
-  const gitReturn = React.useMemo(() => new URLSearchParams(window.location.search), [active])
+  // Read a provider's OAuth return once, then drop it from the URL so a reload does not show it again.
+  const [gitReturn] = React.useState(() => new URLSearchParams(window.location.search))
+  const hasGitReturn = gitProviders.some(provider => gitReturn.has(provider.id) || gitReturn.has(`${provider.id}_error`))
   React.useLayoutEffect(() => {
-    if (active !== section) onReplaceSection(active)
-  }, [active, onReplaceSection, section])
+    if (active !== section || (hasGitReturn && active === "git")) onReplaceSection(active)
+  }, [active, hasGitReturn, onReplaceSection, section])
   return <div className="settings-layout">
     <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} onCollapse={onCollapse}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
