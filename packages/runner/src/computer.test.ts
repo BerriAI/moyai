@@ -43,6 +43,7 @@ it("tracks desktop helper PIDs during startup and removes them on close or faile
     await rm(bin, { recursive: true, force: true })
   })
   await writeFile(join(bin, "xauth"), "#!/bin/sh\nread -r line\n", { mode: 0o700 })
+  await writeFile(join(bin, "xdpyinfo"), "#!/bin/sh\nexit 0\n", { mode: 0o700 })
   for (const name of ["Xvfb", "dbus-daemon", "openbox"]) {
     await writeFile(join(bin, name), "#!/bin/sh\nexec /bin/sleep 60\n", { mode: 0o700 })
   }
@@ -53,7 +54,6 @@ it("tracks desktop helper PIDs during startup and removes them on close or faile
       t.after(() => computer.close())
       assert.deepEqual([...computer.helperPids()], [])
       let pids: number[] = []
-      t.mock.method(Display.prototype, "run", async () => "")
       t.mock.method(Display.prototype, "page", async () => {
         pids = [...computer.helperPids()]
         if (fail) throw new Error("browser startup failed")
@@ -73,6 +73,23 @@ it("tracks desktop helper PIDs during startup and removes them on close or faile
       for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
     })
   }
+})
+
+it("fails immediately with a safe error if Xvfb exits before readiness", { timeout: 3000 }, async t => {
+  const bin = await mkdtemp(join(tmpdir(), "xvfb-exit-"))
+  const savedPath = process.env.PATH
+  t.after(async () => {
+    process.env.PATH = savedPath
+    await rm(bin, { recursive: true, force: true })
+  })
+  await Promise.all(Object.entries({
+    xauth: "read -r line",
+    Xvfb: "echo private-process-output >&2; exit 42",
+    xdpyinfo: "exec /bin/sleep 10",
+    "dbus-daemon": "exit 0",
+  }).map(([name, body]) => writeFile(join(bin, name), "#!/bin/sh\n" + body + "\n", { mode: 0o700 })))
+  process.env.PATH = bin
+  await assert.rejects(Display.start(), { message: "Xvfb exited before the display was ready (exit code 42)." })
 })
 
 it("allows MCP discovery only inside the current turn and never starts a desktop for discovery", async t => {
@@ -286,11 +303,22 @@ it("traces browser actions and exports only safe failure reasons", async t => {
     assert.deepEqual(browser.status, { code: SpanStatusCode.ERROR, message })
     assert.ok(!JSON.stringify([browser.attributes, browser.events, browser.status]).includes(url))
   }
+  t.mock.method(Capture.prototype, "screenshot", async () => { throw new Error(value) })
+  exporter.reset()
+  assert.equal((await client.callTool({ name: "capture", arguments: { action: "inspect" } })).isError, true)
+  const capture = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.computer.capture")
+  assert.ok(capture)
+  assert.deepEqual(capture.attributes, {
+    "moyai.tool.name": "capture", "moyai.tool.action": "inspect", "moyai.tool.outcome": "failed",
+    "moyai.tool.error.type": "Error",
+  })
+  assert.deepEqual(capture.status, { code: SpanStatusCode.ERROR })
+  assert.deepEqual(capture.events, [])
 })
 
 it("reports a cancelled handoff as a tool failure without suggesting a retry", async t => {
   const computer = new Computer()
-  t.mock.method(computer, "request", async () => false)
+  t.mock.method(computer, "request", async () => "cancelled")
   const server = computerMcp(computer, new AbortController().signal)
   const client = new Client({ name: "test-client", version: "1" })
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
@@ -350,7 +378,7 @@ it("distinguishes pending handoff, inspect-first, and closed desktop failures", 
   const request = (await computer.state()).request
   assert.ok(request)
   await computer.action({ action: "confirm", requestId: request.id, clientId: "viewer" })
-  assert.equal(await handoff, true)
+  assert.equal(await handoff, "confirmed")
   const inspect = await desktop()
   await computer.close()
   const closed = await desktop()
@@ -361,6 +389,134 @@ it("distinguishes pending handoff, inspect-first, and closed desktop failures", 
   ] as const) {
     assert.deepEqual(result, { isError: true, content: [{ type: "text", text: "Moyai tool error: " + reason }] })
   }
+})
+
+it("clears an expired or MCP-cancelled handoff and allows a browser snapshot", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  const computer = new Computer()
+  const turn = new AbortController()
+  const server = computerMcp(computer, turn.signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => {
+    await client.close()
+    await server.close()
+    await computer.close()
+    await provider.shutdown()
+    trace.disable()
+    context.disable()
+  })
+  const page = {
+    context: () => ({ pages: () => [page] }),
+    frames: () => [],
+    title: async () => "Demo",
+    ariaSnapshot: async () => "- heading Demo",
+  }
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
+  const reason = randomUUID()
+  const handoff = (signal?: AbortSignal) => client.callTool({
+    name: "request_handoff", arguments: { reason },
+  }, undefined, { signal, timeout: 300_000 })
+  const snapshot = async () => {
+    const result = await client.callTool({ name: "browser", arguments: { action: "snapshot" } })
+    assert.deepEqual(result, { content: [{ type: "text", text: "Tabs: 1* Demo\n- heading Demo" }] })
+  }
+
+  const previous = process.env.MOYAI_HANDOFF_TIMEOUT_MS
+  delete process.env.MOYAI_HANDOFF_TIMEOUT_MS
+  t.after(() => {
+    if (previous === undefined) delete process.env.MOYAI_HANDOFF_TIMEOUT_MS
+    else process.env.MOYAI_HANDOFF_TIMEOUT_MS = previous
+  })
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const endPause = t.mock.method(Capture.prototype, "endPause", async () => { throw new Error(reason) })
+  const expired = handoff()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const request = (await computer.state()).request
+  assert.ok(request)
+  t.mock.timers.tick(239_999)
+  assert.deepEqual((await computer.state()).request, request)
+  t.mock.timers.tick(1)
+  assert.deepEqual(await expired, {
+    content: [{ type: "text", text: "The handoff timed out. Desktop control returned. Inspect the screen before acting." }],
+  })
+  assert.equal((await computer.state()).request, null)
+  assert.deepEqual(endPause.mock.calls.map(call => call.arguments), [["stop"]])
+  assert.equal((await client.callTool({ name: "browser", arguments: { action: "press" } })).isError, true)
+  await snapshot()
+
+  const controller = new AbortController()
+  const interrupted = handoff(controller.signal)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.ok((await computer.state()).request)
+  controller.abort(new Error("Test MCP cancellation"))
+  await assert.rejects(interrupted, /Test MCP cancellation/)
+  assert.equal(turn.signal.aborted, false)
+  await snapshot()
+  assert.equal((await computer.state()).request, null)
+  assert.deepEqual(endPause.mock.calls.map(call => call.arguments), [["stop"], ["stop"]])
+
+  const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.computer.handoff")
+  assert.deepEqual(spans.map(span => span.attributes), ["timed_out", "cancelled"].map(outcome => ({
+    "moyai.tool.name": "request_handoff", "moyai.tool.action": "request_handoff", "moyai.tool.outcome": outcome,
+  })))
+  assert.ok(spans.every(span => span.status.code === SpanStatusCode.OK && !span.events.length))
+})
+
+it("keeps a private handoff protected after the tool stops waiting", async t => {
+  const computer = new Computer()
+  const server = computerMcp(computer, new AbortController().signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {} }))
+  const screenshot = t.mock.method(Capture.prototype, "screenshot", async () => ({ data: Buffer.from("screen") }))
+  const endPause = t.mock.method(Capture.prototype, "endPause", async () => {})
+  const previous = process.env.MOYAI_HANDOFF_TIMEOUT_MS
+  process.env.MOYAI_HANDOFF_TIMEOUT_MS = "1000"
+  t.after(() => {
+    if (previous === undefined) delete process.env.MOYAI_HANDOFF_TIMEOUT_MS
+    else process.env.MOYAI_HANDOFF_TIMEOUT_MS = previous
+  })
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+
+  const inspect = () => client.callTool({ name: "capture", arguments: { action: "inspect" } })
+  for (const outcome of ["timed_out", "cancelled"] as const) {
+    const controller = new AbortController()
+    const handoff = client.callTool({ name: "request_handoff", arguments: { signIn: true } },
+      undefined, { signal: controller.signal })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const request = (await computer.state()).request
+    assert.ok(request?.signIn)
+    if (outcome === "timed_out") {
+      t.mock.timers.tick(1000)
+      assert.deepEqual(await handoff, {
+        content: [{ type: "text", text: "The handoff timed out. Private sign-in is still active. Wait for the user to finish or dismiss it and end the handoff." }],
+      })
+    } else {
+      controller.abort(new Error("Test MCP cancellation"))
+      await assert.rejects(handoff, /Test MCP cancellation/)
+    }
+    assert.deepEqual(await inspect(), {
+      isError: true,
+      content: [{ type: "text", text: "Moyai tool error: computer.handoff_pending\nA handoff is already in progress." }],
+    })
+    assert.deepEqual((await computer.state()).request, request)
+    assert.equal(screenshot.mock.callCount(), outcome === "timed_out" ? 0 : 1)
+    assert.equal(endPause.mock.callCount(), outcome === "timed_out" ? 0 : 1)
+
+    await computer.action({ action: outcome === "timed_out" ? "confirm" : "cancel", requestId: request.id, clientId: "viewer" })
+    assert.equal((await computer.state()).request, null)
+    assert.equal((await inspect()).isError, undefined)
+  }
+  assert.deepEqual(endPause.mock.calls.map(call => call.arguments), [["resume"], ["stop"]])
+  assert.equal(screenshot.mock.callCount(), 2)
 })
 
 it("bounds a stalled browser call without running a late fill or releasing desktop control early", async t => {
