@@ -1,11 +1,12 @@
-import { setTimeout as sleep } from "node:timers/promises"
+import timers from "node:timers/promises"
 import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { GitHubRepoName, toolErrorContent, type GitHubActionErrorReason, type GitHubClassifiedAction } from "@moyai/shared"
+import { GitHubRepoName, toolErrorContent, type GitHubActionErrorReason, type GitHubChecksErrorClass, type GitHubClassifiedAction } from "@moyai/shared"
 import { z } from "zod"
 import { GitHubAccessError, GitHubApiError, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
 
 const MAX_POLL_TIMEOUT_SECONDS = 240
+const MAX_POLL_REQUEST_TIMEOUT_MS = 30_000
 
 const PR_TEMPLATE_PATHS = [
   ".github/pull_request_template.md",
@@ -29,6 +30,23 @@ function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }] }
 }
 
+function failedChecks(errorClass: GitHubChecksErrorClass, message: string) {
+  return { isError: true, content: [toolErrorContent(errorClass, message)] }
+}
+
+function prChecksError(error: unknown): GitHubChecksErrorClass {
+  const status = error instanceof GitHubApiError ? error.failureStatus
+    : error instanceof GitHubAccessError ? error.statusCode : undefined
+  switch (status) {
+    case 401:
+    case 403: return "github.checks_access_denied"
+    case 404: return "github.checks_not_found"
+    case 429: return "github.checks_rate_limited"
+    default: return status !== undefined && status >= 400 && status < 500
+      ? "github.checks_request_rejected" : "github.checks_unavailable"
+  }
+}
+
 function githubActionFailure(error: unknown, action: GitHubClassifiedAction): GitHubActionErrorReason {
   const status = error instanceof GitHubApiError ? error.failureStatus
     : error instanceof GitHubAccessError ? error.statusCode : undefined
@@ -45,10 +63,13 @@ function githubActionFailure(error: unknown, action: GitHubClassifiedAction): Gi
   }
 }
 
-function fail(error: unknown, action?: GitHubClassifiedAction) {
+type ClassifiedAction = GitHubClassifiedAction | "pr_checks"
+
+function fail(error: unknown, action?: ClassifiedAction) {
   const message = error instanceof GitHubAccessError
     ? error.message
     : error instanceof Error ? error.message : "GitHub request failed."
+  if (action === "pr_checks") return failedChecks(prChecksError(error), message)
   const content = action
     ? toolErrorContent(`github.${action}_${githubActionFailure(error, action)}`, message)
     : { type: "text" as const, text: message }
@@ -123,7 +144,10 @@ async function pollChecks(
   const intervalMs = Math.min(Math.max(pollIntervalSeconds, 2), 60) * 1_000
   let lastSnap: Awaited<ReturnType<typeof fetchChecksSnapshot>> | undefined
   for (;;) {
-    const signal = lastSnap ? AbortSignal.timeout(Math.min(30_000, Math.max(1, deadline - Date.now()))) : undefined
+    const remainingAtPollStart = deadline - Date.now()
+    const signal = lastSnap
+      ? AbortSignal.timeout(Math.min(MAX_POLL_REQUEST_TIMEOUT_MS, Math.max(1, remainingAtPollStart)))
+      : undefined
     try {
       const snapshot = fetchChecksSnapshot(github, userId, repository, ref, signal)
       lastSnap = await (signal ? Promise.race([
@@ -131,7 +155,9 @@ async function pollChecks(
         aborted(signal, snapshot).then(() => { throw signal.reason }),
       ]) : snapshot)
     } catch (error) {
-      if (lastSnap && Date.now() >= deadline && (signal?.aborted ||
+      const pollAborted = signal?.aborted
+      const deadlineReached = (pollAborted && remainingAtPollStart <= MAX_POLL_REQUEST_TIMEOUT_MS) || Date.now() >= deadline
+      if (lastSnap && deadlineReached && (pollAborted ||
         (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")))) {
         return { ...lastSnap, timedOut: true }
       }
@@ -140,7 +166,13 @@ async function pollChecks(
     if (wait === "none" || (wait === "failure" && lastSnap.failed) || !lastSnap.pending) return lastSnap
     const remaining = deadline - Date.now()
     if (remaining <= 0) return { ...lastSnap, timedOut: true }
-    await sleep(Math.min(intervalMs, remaining))
+    if (remaining <= intervalMs) {
+      for (let left = remaining; left > 0; left = deadline - Date.now()) {
+        await timers.setTimeout(left)
+      }
+      return { ...lastSnap, timedOut: true }
+    }
+    await timers.setTimeout(intervalMs)
     if (Date.now() >= deadline) return { ...lastSnap, timedOut: true }
   }
 }
@@ -198,11 +230,13 @@ async function requireReviewThread(
 
 export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {
   const allowed = new Set(repositories.map(repo => repo.toLowerCase()))
-  const wrap = <T>(fn: (input: T) => Promise<unknown>, action?: GitHubClassifiedAction) => async (input: T) => {
+  const wrap = <T>(fn: (input: T) => Promise<unknown>, action?: ClassifiedAction) => async (input: T) => {
     try {
       if (input && typeof input === "object" && "repository" in input &&
           (typeof input.repository !== "string" || !allowed.has(input.repository.toLowerCase()))) {
-        throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403)
+        const message = "This repository is outside the run's GitHub grant."
+        if (action === "pr_checks") return failedChecks("github.checks_repo_outside_grant", message)
+        throw new GitHubAccessError(message, 403)
       }
       return ok(await fn(input))
     } catch (error) {
@@ -793,7 +827,7 @@ export function registerGitHubTools(server: McpServer, github: GitHubAccess, use
     const prRes = await github.apiRequest(userId, `${repoPath(repository)}/pulls/${prNumber}`, { repository })
     const pr = await readApiJson<{ head: { sha: string } }>(prRes)
     return pollChecks(github, userId, repository, pr.head.sha, wait, deadline, pollIntervalSeconds)
-  }))
+  }, "pr_checks"))
 
   server.registerTool("github_commit_checks", {
     description: `Get CI check runs and commit statuses for a commit SHA or branch ref, with optional server-side polling (capped at ${MAX_POLL_TIMEOUT_SECONDS} seconds).`,

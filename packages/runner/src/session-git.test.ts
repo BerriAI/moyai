@@ -70,20 +70,25 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   await assert.rejects(pushWorkspaceBranch(root, {
     sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
     commit: git("rev-parse", "HEAD~"), relay,
-  }), { message: /The checkout changed/, reason: "checkout_head" })
-  const checkout = { sessionId: "session", writerEpoch: 1, path, repository: expected.repository, branch: expected.branch,
+  }), /The checkout changed/)
+  await assert.rejects(pushWorkspaceBranch(root, {
+    sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
+    commit: git("rev-parse", "HEAD~"), relay,
+  }), { reason: "checkout_changed", checkoutMismatch: "head" })
+  const checkout = { sessionId: "session", writerEpoch: 1, repository: expected.repository, branch: expected.branch,
     commit: expected.lastCommit.id, relay }
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: "missing" }), { checkoutMismatch: "path" })
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path, branch: "feature/other" }), { checkoutMismatch: "branch" })
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path, repository: "example/other" }), { checkoutMismatch: "repository" })
   await symlink(tmpdir(), join(root, "outside"))
   for (const invalidPath of ["../project", "/repositories/example/project", "repositories/link/project",
     "outside", "repositories/../repositories/example/project", "%2e%2e/project", "repositories\\example\\project"]) {
     assert.deepEqual(await workspaceRepositories(root, invalidPath), { repositories: [], truncated: false })
     await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: invalidPath }),
-      { message: /The checkout changed/, reason: "checkout_path" })
+      { message: /The checkout changed/, reason: "checkout_changed", checkoutMismatch: "path" })
   }
-  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, branch: "feature/other" }),
-    { reason: "checkout_branch" })
   git("remote", "set-url", "origin", "https://GITHUB.COM/Example/Project")
-  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, relay: { ...relay, url: "https://moyai.example" } }),
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path, relay: { ...relay, url: "https://moyai.example" } }),
     { message: "Invalid Git relay.", statusCode: 409 })
   git("remote", "set-url", "origin", "https://github.com/example/project.git")
   await mkdir(join(root, "repositories/aaa"), { recursive: true })
@@ -92,7 +97,7 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [expected], truncated: false })
   git("remote", "set-url", "origin", "https://example.com/example/project.git")
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
-  await assert.rejects(pushWorkspaceBranch(root, checkout), { reason: "checkout_origin" })
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path }), { reason: "checkout_changed", checkoutMismatch: "unresolved" })
 })
 
 it("reports a non-fast-forward git push as a distinct conflict", async t => {

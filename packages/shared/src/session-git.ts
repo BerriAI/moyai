@@ -32,6 +32,13 @@ export const SESSION_GIT_TIMEOUTS = {
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
   .refine(name => !name.endsWith("/.") && !name.endsWith("/.."), "Invalid GitHub repository name")
+
+export const githubChecksErrorClasses = [
+  "github.checks_repo_outside_grant", "github.checks_access_denied", "github.checks_not_found",
+  "github.checks_rate_limited", "github.checks_request_rejected", "github.checks_unavailable",
+] as const
+export type GitHubChecksErrorClass = typeof githubChecksErrorClasses[number]
+
 const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 const selection = z.object({
   path: z.string().min(1),
@@ -86,10 +93,13 @@ export const RunnerGitRebaseResult = z.object({
 
 export const RunnerGitPushConflictReason = z.enum([
   "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",
-  "checkout_changed", "checkout_path", "checkout_origin", "checkout_branch", "checkout_head",
+  "checkout_changed",
   "non_fast_forward", "rebase_dirty_worktree", "rebase_conflict", "rebase_failed",
 ])
 export type RunnerGitPushConflictReason = z.infer<typeof RunnerGitPushConflictReason>
+
+export const RunnerGitCheckoutMismatch = z.enum(["checkout_path", "checkout_origin", "checkout_branch", "checkout_head"])
+export type RunnerGitCheckoutMismatch = z.infer<typeof RunnerGitCheckoutMismatch>
 
 /** Full file patches stay well above the 8 KiB transcript previews but bounded in memory. */
 export const SESSION_GIT_PATCH_LIMITS = { maxBytes: 1024 * 1024 }

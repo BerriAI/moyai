@@ -136,6 +136,27 @@ test("the Git receive-pack relay uses the principal token server-side and consum
   assert.equal(fetch.mock.callCount(), 1)
 })
 
+test("a smart HTTP push probe does not consume the Git write grant", async t => {
+  const upstreamToken = randomBytes(32).toString("base64url")
+  const { broker, session, turn, finish } = await fixture({ async gitWriteAccess() { return upstreamToken } })
+  const run = await turn("bob-pr", "bob")
+  const input = { repository: "org/repo", path: "repo", branch: "feature", commit: "b".repeat(40), title: "Change", body: "" }
+  const { capability } = broker.github.gitPushRelay(session, input, run)
+  const probe = Buffer.from("0000")
+  const command = `${"0".repeat(40)} ${input.commit} refs/heads/${input.branch}\0report-status`
+  const pack = Buffer.from((Buffer.byteLength(command) + 4).toString(16).padStart(4, "0") + command + "0000PACK")
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("report"))
+  const signal = AbortSignal.timeout(2_000)
+  assert.equal(await broker.github.gitWrite(capability, "org/other", probe, signal), undefined)
+  assert.equal((await broker.github.gitWrite(capability, input.repository, probe, signal))?.ok, true)
+  assert.equal((await broker.github.gitWrite(capability, input.repository, pack, signal))?.ok, true)
+  assert.equal(await broker.github.gitWrite(capability, input.repository, pack, signal), undefined)
+  assert.equal(fetch.mock.callCount(), 2)
+  await finish(run.id)
+  assert.equal(await broker.github.gitWrite(capability, input.repository, probe, signal), undefined)
+  assert.equal(fetch.mock.callCount(), 2)
+})
+
 test("A → B → A validates only the current run and its principal", async () => {
   const { store, session, turn, finish } = await fixture()
   const grant = (runId: string, userId: string) => ({ runId, userId, sessionId: session.id, sandboxId: "sandbox",
