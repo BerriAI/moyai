@@ -301,7 +301,7 @@ If your profile is already linked and Moyai asks you to sign in again, choose **
 
 Linked teammates in the channel can direct your session by default. To keep a session to yourself, choose **Only me** under **Who can steer my Slack threads**; then reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. Teammates work in your session with your enabled tools. You keep control of approvals.
 
-In a Slack thread, send `!model` or `@Moyai !model` to see the current harness and model. Use `!model <model-id>` to change the model for the next turn and for new web and Slack sessions. Use `!harness <harness> [model-id]` to continue the thread in a linked session with another harness. Only the session owner can change the harness or model. Send `!help` for the full list. Slack may intercept slash commands. Moyai passes slash text it receives to the harness as a prompt.
+In a Slack thread, send `!model` or `@Moyai !model` to see the current harness and model. Use `!model <model-id>` to change the model for the next turn and for new web and Slack sessions. Use `!harness <harness> [model-id]` to continue the thread in a linked session with another harness. Only the session owner can change the harness or model. Send `!help` for the full list. Every command also takes `/` when you tag Moyai, for example `@Moyai /model`. Slack intercepts a bare `/model`, so use `!model` there. Other slash text, such as `@Moyai /review`, goes to the harness as a prompt.
 
 In the web composer, type `!help` or `/help` to see the available commands. Both prefixes work for `!model`, `!harness` and `!flag <what you expected>`. Use `!profile`, `!allow` and `!revoke` in Slack.
 

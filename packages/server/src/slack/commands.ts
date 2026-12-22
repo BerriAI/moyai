@@ -27,7 +27,7 @@ export type SlackEffortCatalog = (
 ) => ReturnType<LiteLLMGateway["supportedEfforts"]>
 
 export const slackCommandHelp = [
-  "Commands for this session (send them bare, like `!model`, or tagged, like `@Moyai !model` or `@Moyai /model`):",
+  "Commands for this session (send them bare, like `!model`, or tagged, like `@Moyai !model`; tagged commands also take `/`, like `@Moyai /model`):",
   "• `!model` — show this session’s harness and model, with a dropdown and a Save button to pick another model",
   "• `!model <model-id>` — use another model from the next turn and for your new sessions",
   "• `!harness` — pick a harness from a dropdown and tap Save to switch",
@@ -58,19 +58,18 @@ export function changesSettings(command: SlackCommand | undefined) {
 }
 
 const commandKeywords = new Set<string>(SLACK_COMMAND_KEYWORDS)
-/** The keywords that also work with `/`. Other slash text, such as /review or /goal, belongs to the agent. */
-const slashKeywords = new Set(["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands"])
 const profileOps = new Map<string, "save" | "delete">([
   ["save", "save"], ["delete", "delete"], ["remove", "delete"], ["rm", "delete"],
 ])
 const modelIdMax = 512
 
 /**
- * Parses a mention or a bare prefixed message into a session command. `!` is
- * the documented prefix because Slack intercepts a bare /model before it
- * reaches the bot; a tagged `@Moyai /model` does arrive, so the setting
- * keywords accept both. Only the keywords above are intercepted, so a prefixed prompt meant for the coding agent still becomes
- * a turn; a malformed known command replies with usage instead of starting one.
+ * Parses a mention or a bare prefixed message into a session command. Every
+ * keyword takes `!` or `/`. `!` is the documented prefix because Slack
+ * intercepts a bare /model before it reaches the bot; a tagged `@Moyai /model`
+ * does arrive. Only the keywords above are intercepted, so a prefixed prompt
+ * meant for the coding agent, such as /review, still becomes a turn; a
+ * malformed known command replies with usage instead of starting one.
  */
 export function parseSlackCommand(rawText: string, botUserId?: string): SlackCommand | undefined {
   const trimmed = rawText.trim()
@@ -79,12 +78,11 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
   const commandText = mention ? mention[2].trim() : trimmed
   if (mention && commandText.toLowerCase() === "sleep") return { action: "sleep" }
   const [keyword, ...rest] = commandText.split(/\s+/)
-  const slash = keyword.startsWith("/")
-  const prefixed = slash || keyword.startsWith("!")
+  const prefixed = keyword.startsWith("!") || keyword.startsWith("/")
   // Without the mention, only an explicit prefixed form is a command.
   if (!mention && !prefixed) return
   const action = (prefixed ? keyword.slice(1) : keyword).toLowerCase()
-  if (!(slash ? slashKeywords : commandKeywords).has(action)) return
+  if (!commandKeywords.has(action)) return
   if (action === "allow" || action === "revoke") {
     const target = rest.length === 1 ? /^<@([A-Z0-9]+)>$/i.exec(rest[0]) : null
     if (target) return { action, target: target[1] }
@@ -101,7 +99,7 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
     if (!rest.length) return { action: "goal", op: "status" }
     const op = rest.length === 1 ? rest[0].toLowerCase() : undefined
     if (op === "status" || op === "pause" || op === "resume" || op === "cancel") return { action: "goal", op }
-    // `!goal <objective>` is a prompt for the agent, which creates the goal itself.
+    // `!goal <objective>` or `/goal <objective>` is a prompt for the agent, which creates the goal itself.
     return
   }
   if (!prefixed) return
@@ -252,8 +250,8 @@ export class SlackSessionCommands {
 
   canResume({ command, message }: SlackRequest) {
     const text = message.text.trim()
-    // Top-level !flag is routed as text, but is still a Slack control. Slash
-    // and other unmatched prompts such as /review belong to the agent.
+    // Top-level !flag is routed as text, but is still a Slack control.
+    // Unmatched prompts such as /review belong to the agent.
     if (!text || command || parseSlackCommand(text) || this.isChatCommand(text)) return false
     // A single name like "use gpt-5" can resolve to a model only after sign-in.
     const chat = chatSwitch(text)

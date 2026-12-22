@@ -276,7 +276,7 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
 export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
-  "Slack commands work in a thread or a DM with Moyai, sent bare (`!model`) or tagged (`@Moyai !model`); Slack intercepts a bare `/model`, so use `!`, though a tagged `@Moyai /model` (also harness, effort, profile and help) works too, and other `/`-prefixed text goes to the coding harness as a prompt: " +
+  "Slack commands work in a thread or a DM with Moyai, sent bare (`!model`) or tagged (`@Moyai !model`); every command also takes `/` when tagged (`@Moyai /model`), but Slack intercepts a bare `/model`, so use `!` there, and other `/`-prefixed text such as `/review` goes to the coding harness as a prompt: " +
   "`!model` (show current harness and model, with a dropdown plus Save button), " +
   "`!model <model-id>` (switch model from the next turn; the provider prefix is optional), " +
   "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
