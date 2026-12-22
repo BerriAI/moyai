@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search } from "lucide-react"
-import type { Bot, SandboxPlugin, Session } from "@moyai/shared"
+import type { Blueprint, Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
@@ -22,11 +22,11 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
 }) {
   const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
   const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "portable-default")
-  const [sandboxes, setSandboxes] = React.useState<SandboxPlugin[]>([])
+  const [blueprints, setBlueprints] = React.useState<Blueprint[]>([])
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
   React.useEffect(() => {
-    void api.listSandboxes().then(res => { if (Array.isArray(res?.sandboxes)) setSandboxes(res.sandboxes) }).catch(() => {})
+    void api.blueprints().then(res => { if (Array.isArray(res?.blueprints)) setBlueprints(res.blueprints) }).catch(() => {})
   }, [])
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -67,11 +67,10 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
         <Field label="Sandbox" hint="Execution environment, privilege level, and cleanup policy for this bot.">
           <select value={blueprintId} onChange={e => setBlueprintId(e.target.value)}>
-            {sandboxes.length === 0 && <option value={blueprintId}>{blueprintId}</option>}
-            {sandboxes.map(s => <option key={s.id} value={s.id}>
-              {s.name} ({s.security.runAsRoot ? "root" : s.security.allowSudo ? "sudo" : "non-root"})
+            {blueprints.map(blueprint => <option key={blueprint.id} value={blueprint.id}>
+              {blueprint.name}{blueprint.security && ` (${blueprint.security.runAsRoot ? "root" : blueprint.security.allowSudo ? "sudo" : "non-root"})`}
             </option>)}
-            {sandboxes.length > 0 && !sandboxes.some(s => s.id === blueprintId) && (
+            {!blueprints.some(blueprint => blueprint.id === blueprintId) && (
               <option value={blueprintId}>{blueprintId}</option>
             )}
           </select>
