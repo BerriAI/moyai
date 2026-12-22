@@ -19,9 +19,11 @@ interface Watch extends Destination {
 const leaseMs = 60_000
 
 // The runner's wording for a gateway refusal. Only the model id and status are repeated: the upstream text stays in Moyai.
-function modelFailure(error: string | null | undefined) {
+function modelFailure(error: string | null | undefined, managed: boolean) {
   const [, model, status] = /^Model '([^'`\s]+)' request failed \(HTTP (\d{3})\)/.exec(error ?? "") ?? []
-  return model && `The task failed: model \`${model}\` rejected the request (HTTP ${status}). Send \`!model\` to pick another model, or open the session in Moyai for details.`
+  // A managed bot's model is set by its owner, so `!model` is refused there.
+  const fix = managed ? "Ask the bot’s owner to pick another model" : "Send `!model` to pick another model"
+  return model && `The task failed: model \`${model}\` rejected the request (HTTP ${status}). ${fix}, or open the session in Moyai for details.`
 }
 
 const messages = {
@@ -188,7 +190,7 @@ export class SlackNotices {
         ],
       }, approval.id)
     } else {
-      return notify((notice === "failed" && modelFailure(run.error)) || messages[notice])
+      return notify((notice === "failed" && modelFailure(run.error, !!watch.managedBotId)) || messages[notice])
     }
   }
 
