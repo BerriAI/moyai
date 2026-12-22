@@ -74,7 +74,7 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   await assert.rejects(pushWorkspaceBranch(root, {
     sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
     commit: git("rev-parse", "HEAD~"), relay,
-  }), { checkoutMismatch: "head" })
+  }), { reason: "checkout_changed", checkoutMismatch: "head" })
   const checkout = { sessionId: "session", writerEpoch: 1, repository: expected.repository, branch: expected.branch,
     commit: expected.lastCommit.id, relay }
   await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: "missing" }), { checkoutMismatch: "path" })
@@ -84,14 +84,20 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   for (const invalidPath of ["../project", "/repositories/example/project", "repositories/link/project",
     "outside", "repositories/../repositories/example/project", "%2e%2e/project", "repositories\\example\\project"]) {
     assert.deepEqual(await workspaceRepositories(root, invalidPath), { repositories: [], truncated: false })
-    await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: invalidPath }), /The checkout changed/)
+    await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path: invalidPath }),
+      { message: /The checkout changed/, reason: "checkout_changed", checkoutMismatch: "path" })
   }
+  git("remote", "set-url", "origin", "https://GITHUB.COM/Example/Project")
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path, relay: { ...relay, url: "https://moyai.example" } }),
+    { message: "Invalid Git relay.", statusCode: 409 })
+  git("remote", "set-url", "origin", "https://github.com/example/project.git")
   await mkdir(join(root, "repositories/aaa"), { recursive: true })
   await Promise.all(Array.from({ length: 160 }, (_, i) => mkdir(join(root, "repositories/aaa", String(i)))))
   assert.deepEqual(await workspaceRepositories(root), { repositories: [], truncated: true })
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [expected], truncated: false })
   git("remote", "set-url", "origin", "https://example.com/example/project.git")
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
+  await assert.rejects(pushWorkspaceBranch(root, { ...checkout, path }), { reason: "checkout_changed", checkoutMismatch: "unresolved" })
 })
 
 it("reports a non-fast-forward git push as a distinct conflict", async t => {
@@ -686,6 +692,10 @@ it("rejects rebase on dirty tracked worktree and cleanly aborts on merge conflic
     repository: "example/project", branch: "feature/conflict", commit: localCommit,
     relay: { url: relay.url, capability },
   }
+
+  await assert.rejects(rebaseWorkspaceBranch(workspace, { ...baseInput, branch: "feature/stale" }), {
+    statusCode: 409, reason: "checkout_changed",
+  })
 
   // Dirty tracked file blocks rebase before touching git history.
   await writeFile(join(checkout, "conflict.txt"), "uncommitted\n")

@@ -16,6 +16,7 @@ import {
   joinTextSegments,
   redactRunnerEvent,
   RunnerStreamEventSchema,
+  RunnerGitCheckoutMismatch,
   RunnerGitPushConflictReason,
   RunnerGitRebaseResult,
   type Blueprint,
@@ -1582,7 +1583,8 @@ export class SessionOrchestrator {
   }
 
   private async gitRequest(
-    session: Session, path: string, init?: RequestInit, onPushConflict?: (reason: RunnerGitPushConflictReason) => void,
+    session: Session, path: string, init?: RequestInit,
+    onPushConflict?: (reason: RunnerGitPushConflictReason, mismatch?: RunnerGitCheckoutMismatch) => void,
   ) {
     let response: Response
     try {
@@ -1599,13 +1601,14 @@ export class SessionOrchestrator {
     } catch {
       throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.", 502, "runner_unreachable")
     }
-    const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown } | null
+    const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown; checkoutMismatch?: unknown } | null
     if (response.ok) return body
     const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
     if (onPushConflict && (path === "/git/push" || path === "/git/rebase") && response.status === 409) {
       const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
       if (reason.success) {
-        onPushConflict(reason.data)
+        const mismatch = reason.data === "checkout_changed" ? RunnerGitCheckoutMismatch.safeParse(body?.checkoutMismatch) : undefined
+        onPushConflict(reason.data, mismatch?.success ? mismatch.data : undefined)
         throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
@@ -1639,7 +1642,10 @@ export class SessionOrchestrator {
             relay: this.credentials.github.gitPushRelay(session, { ...input, commit }, options.run, options.mode),
             ...(options.run ? { runId: options.run.id } : {}),
           }),
-        }, reason => { conflictReason = reason })
+        }, (reason, mismatch) => {
+          conflictReason = reason
+          if (mismatch) options.span?.setAttribute("moyai.pull_request.checkout_mismatch", mismatch)
+        })
         return commit
       } catch (error) {
         if (conflictReason !== "non_fast_forward" || attempt >= maxRebaseRetries) {

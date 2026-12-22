@@ -1674,6 +1674,12 @@ setInterval(() => {}, 1000)
     assert.match(afterFinish.json().error, /no longer active|workspace has changed/i)
     assert.deepEqual([stale.json().reason, ...checkoutReasons, afterInterrupt.json().reason, afterFinish.json().reason],
       ["stale_writer", "checkout_changed", "checkout_changed", "run_inactive", "run_inactive"])
+    const missingCheckout = await app.inject({
+      method: "POST", url: "/git/push", payload: { ...push, path: "repositories/example/missing" },
+    })
+    assert.equal(missingCheckout.statusCode, 409)
+    assert.equal(missingCheckout.json().reason, "checkout_changed")
+    assert.equal(missingCheckout.json().checkoutMismatch, "checkout_path")
   })
 
   it("rejects concurrent /git/push calls regardless of admission mode", async t => {

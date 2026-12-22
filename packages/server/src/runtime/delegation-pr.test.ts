@@ -51,7 +51,7 @@ const installation = {
 }
 
 async function makeRunnerServer(
-  pushError?: { error: string; reason?: string; attempts?: number },
+  pushError?: { error: string; reason?: string; checkoutMismatch?: string; attempts?: number },
   rebaseResult?: { status?: number; body: Record<string, unknown> },
 ) {
   const pushBodies: unknown[] = []
@@ -73,7 +73,7 @@ async function makeRunnerServer(
         pushBodies.push(JSON.parse(body))
         const failLimit = pushError?.attempts ?? 1
         const conflict = pushError && pushBodies.length <= failLimit
-          ? { error: pushError.error, reason: pushError.reason }
+          ? { error: pushError.error, reason: pushError.reason, checkoutMismatch: pushError.checkoutMismatch }
           : false
         res.writeHead(conflict ? 409 : 200, { "content-type": "application/json" })
         res.end(JSON.stringify(conflict || { ok: true }))
@@ -112,7 +112,7 @@ async function setup(options: {
   repositoryStatus?: () => number
   repositoryName?: () => string
   createStatus?: () => number
-  pushError?: { error: string; reason?: string; attempts?: number }
+  pushError?: Parameters<typeof makeRunnerServer>[0]
   rebaseResult?: { status?: number; body: Record<string, unknown> }
 } = {}) {
   const sandboxId = "sandbox-abc"
@@ -677,6 +677,33 @@ it("does not PATCH via the duplicate-422 recovery path without explicit update_d
   assert.equal(pushBodies.length, 1, "must push exactly once")
   assert.ok(githubCalls.includes("pr-create"), "POST must have been attempted")
   assert.equal(patchBodies.length, 0, "must not PATCH without explicit opt-in")
+})
+
+it("records a checkout mismatch without changing the checkout conflict reason", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+  const { config, sessions, run, store, runnerServer } = await setup({
+    pushError: { error: "The checkout changed.", reason: "checkout_changed", checkoutMismatch: "checkout_branch" },
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+  })
+  assert.equal(response.json().result.content[0].text, "The checkout changed. (checkout_changed)")
+  const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
+  assert.equal(span?.attributes["moyai.pull_request.push_reason"], "checkout_changed")
+  assert.equal(span?.attributes["moyai.pull_request.checkout_mismatch"], "checkout_branch")
 })
 
 it("rebases and retries with a fresh relay capability when a push fails with non_fast_forward", async t => {

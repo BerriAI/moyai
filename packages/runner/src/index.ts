@@ -14,6 +14,7 @@ import {
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
   RunnerGitRebase,
+  type RunnerGitCheckoutMismatch,
   type RunnerGitPushConflictReason,
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
@@ -625,7 +626,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     } catch (error) {
       if (error instanceof GitPushError) {
         recordGitFailure("push", error.reason ?? "invalid_relay", "GitPushError", error.checkoutMismatch)
-        return reply.status(error.statusCode).send({ error: error.message, reason: error.statusCode === 409 ? error.reason : undefined })
+        const mismatch = error.checkoutMismatch
+        const checkoutMismatch: RunnerGitCheckoutMismatch | undefined = mismatch && mismatch !== "unresolved"
+          ? mismatch === "repository" ? "checkout_origin" : `checkout_${mismatch}`
+          : undefined
+        return reply.status(error.statusCode).send({
+          error: error.message, reason: error.statusCode === 409 ? error.reason : undefined, checkoutMismatch,
+        })
       }
       recordGitFailure("push", "unexpected_error", "Error")
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
