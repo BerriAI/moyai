@@ -7,7 +7,7 @@ import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, 
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
-import { setTimeout as delay } from "node:timers/promises"
+import { setImmediate as yieldToEventLoop, setTimeout as delay } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
 import {
   CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
@@ -548,6 +548,14 @@ createInterface({ input: process.stdin }).on("line", line => {
           await cancelled
         }
         const pid = Number(await readFile(started, "utf8"))
+        const exitDeadline = performance.now() + 1_000
+        while (performance.now() < exitDeadline) {
+          try { process.kill(pid, 0) } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ESRCH") break
+            throw error
+          }
+          await yieldToEventLoop()
+        }
         assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
       } finally {
         if (path === undefined) delete process.env.PATH
