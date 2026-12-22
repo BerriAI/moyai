@@ -68,6 +68,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
     mcpStartupWait: process.env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS, turnContext: params?._meta?.moyai, nodeEnv: process.env.NODE_ENV,
     claudeEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL,
+    codexLimits: basename(process.argv[1]) === "codex-acp" && method === "initialize"
+      ? (({ model_context_window, model_auto_compact_token_limit }) =>
+          ({ model_context_window, model_auto_compact_token_limit }))(JSON.parse(process.env.CODEX_CONFIG || "{}"))
+      : undefined,
     envSession: process.env.MOYAI_SESSION_ID, envRun: process.env.MOYAI_RUN_ID, envTrace: process.env.TRACEPARENT,
     hasGitCredentials: fs.existsSync(process.env.MOYAI_GITHUB_CREDENTIAL_FILE || ""),
     hasPersonalSecret: Boolean(process.env.MOYAI_SECRET_EXAMPLE),
@@ -644,7 +648,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number } })
   }
 
   function request() {
@@ -2424,6 +2428,36 @@ describe("ACP process reuse", () => {
     }])
   })
 
+  it("starts Codex with Anthropic context limits instead of claiming a prewarm without them", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const oldLog = process.env.ACP_TEST_LOG
+    const oldConfig = process.env.CODEX_CONFIG
+    process.env.ACP_TEST_LOG = log
+    process.env.CODEX_CONFIG = "{}"
+    t.after(() => {
+      if (oldLog === undefined) delete process.env.ACP_TEST_LOG
+      else process.env.ACP_TEST_LOG = oldLog
+      if (oldConfig === undefined) delete process.env.CODEX_CONFIG
+      else process.env.CODEX_CONFIG = oldConfig
+    })
+    const base = { ...request(), harness: codex, gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+    const before = (await messages()).length
+    assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
+    const idle = (await messages()).slice(before).find(line => line.command === codex.command && line.method === "initialize")!
+    assert.deepEqual(idle.codexLimits, {})
+
+    const modelId = "anthropic/claude-opus-5-5"
+    await turn(bridge, { ...base, modelId })
+    const started = (await messages()).findLast(line => line.command === codex.command && line.method === "initialize")!
+    assert.notEqual(started.pid, idle.pid)
+    assert.deepEqual(started.codexLimits, { model_context_window: 200_000, model_auto_compact_token_limit: 170_000 })
+
+    const custom = { model_context_window: 100_000, model_auto_compact_token_limit: 75_000 }
+    await turn(bridge, { ...base, runId: "custom-limits", modelId, env: { ...base.env, CODEX_CONFIG: JSON.stringify(custom) } })
+    assert.deepEqual((await messages()).findLast(line => line.command === codex.command && line.method === "initialize")?.codexLimits, custom)
+  })
+
   it("switches the prepared Codex session to an exact model ID from the authenticated gateway catalog", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -2478,7 +2512,8 @@ describe("ACP process reuse", () => {
       else process.env.ACP_TEST_LOG = oldLog
     })
     for (const selectDead of [true, false]) {
-      const req = { ...request(), modelId: "claude-model", gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
+      const req = { ...request(), modelId: selectDead ? "claude-model" : "gpt-5.4",
+        gatewayBaseUrl: "http://127.0.0.1/api/internal/gateway/v1" }
       const before = (await messages()).length
       assert.equal(await bridge.prewarm(root, false, AbortSignal.timeout(1000)), true)
       const idle = (await messages()).slice(before)

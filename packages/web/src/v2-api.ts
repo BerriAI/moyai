@@ -424,7 +424,8 @@ export const api = {
       { method: "POST" },
     ),
 
-  botSlack: (id: string, checkOnly = false) => req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`),
+  botSlack: (id: string, checkOnly = false, signal?: AbortSignal) =>
+    req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`, { signal }),
   addBotToSlack: (id: string, setup: BotSlackSetup) => req<{ url: string } | { name: string; appId: string }>(
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify(setup) }),
   botSlackChoices: (id: string, kind: BotSlackDirectory) =>
@@ -460,12 +461,12 @@ export const api = {
   runOutcome: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/outcomes/${encodeURIComponent(id)}/run`, { method: "POST" }),
 
-  listAutomations: () => req<{
+  listAutomations: (signal?: AbortSignal) => req<{
     automations: Automation[]
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
-  }>("/api/automations"),
+  }>("/api/automations", { signal }),
   createAutomation: (body: Partial<Automation>) =>
     req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
@@ -539,6 +540,7 @@ export const api = {
       feature?: UsageAnalyticsFeature
       teamId?: string
       harnessId?: string
+      timeZone?: string
       refresh?: boolean
     } = {},
     signal?: AbortSignal,
@@ -549,6 +551,7 @@ export const api = {
     if (params.feature) query.set("feature", params.feature)
     if (params.teamId) query.set("teamId", params.teamId)
     if (params.harnessId) query.set("harnessId", params.harnessId)
+    if (params.timeZone) query.set("timeZone", params.timeZone)
     if (params.refresh) query.set("refresh", "1")
     const suffix = query.toString() ? `?${query.toString()}` : ""
     return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })

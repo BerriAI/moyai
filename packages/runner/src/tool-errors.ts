@@ -29,10 +29,14 @@ const slackAvatarErrorClasses = [
   "slack.avatar_missing_scope", "slack.avatar_rate_limited", "slack.avatar_transfer_failed",
   "slack.avatar_interrupted",
 ] as const
-const browserNavigationErrorClasses = [
+const browserErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
   "computer.browser_navigation_failed",
+  "computer.browser_locator_ambiguous", "computer.browser_element_detached",
+  "computer.browser_element_not_actionable", "computer.browser_frame_unavailable", "computer.browser_target_closed",
+  "computer.browser_snapshot_timeout", "computer.browser_snapshot_failed",
 ] as const
+export type BrowserErrorClass = typeof browserErrorClasses[number]
 const computerErrorClasses = [
   "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
   "computer.capture_failed", "computer.cancelled", "computer.browser_timeout",
@@ -43,10 +47,10 @@ export type ComputerErrorClass = typeof computerErrorClasses[number]
 const computerClasses = new Set<string>(computerErrorClasses)
 
 type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
-  typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
+  typeof slackAvatarErrorClasses[number] | BrowserErrorClass
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
-const browserClasses = new Set<string>([...browserNavigationErrorClasses, ...computerErrorClasses])
+const browserClasses = new Set<string>([...browserErrorClasses, ...computerErrorClasses])
 const toolClasses = new Map([
   ["mcp__images__generate_image", imageClasses],
   ["images: generate_image", imageClasses],
