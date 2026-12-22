@@ -26,31 +26,35 @@ export function formatSlackBody(text: string) {
 }
 
 // Slack's own <target|label> syntax splits a table row at its pipe, so write it without one.
-function unpipeLinks(text: string) {
-  return text.replace(/<([^<>|]+?)\\?\|([^<>|]+)>/g, (match, target: string, label: string) => {
-    if (/^(?:https?:\/\/|mailto:)\S+$/.test(target)) {
-      const url = target.replaceAll("(", "%28").replaceAll(")", "%29")
-      return `[${label.replace(/\\?([[\]])/g, "\\$1")}](${url})`
-    }
-    // Slack fills in names for mentions. A date falls back to its label.
-    if (target.startsWith("!date^")) return label
-    return /^[@#!]/.test(target) ? `<${target}>` : match
-  })
+function unpipeLink(match: string, target: string, label: string) {
+  if (/^(?:https?:\/\/|mailto:)\S+$/.test(target)) {
+    const url = target.replaceAll("(", "%28").replaceAll(")", "%29")
+    return `[${label.replace(/\\?([[\]`*_~\\])/g, "\\$1")}](${url})`
+  }
+  // Slack fills in names for mentions. A date falls back to its label.
+  if (target.startsWith("!date^")) return label
+  return /^[@#!]/.test(target) ? `<${target}>` : match
 }
 
 // Inline code stays as typed. It runs from one string of backticks to the next of the same length.
 function unpipeRow(row: string) {
-  const pieces = row.split(/(`+)/)
+  const token = /(`+)|<([^<>|]+?)\\?\|([^<>|]+)>/g
+  const ticks = [...row.matchAll(/`+/g)]
   let result = ""
-  for (let i = 0; i < pieces.length; i++) {
-    const close = i % 2 ? pieces.indexOf(pieces[i], i + 1) : -1
-    result += close < 0 ? unpipeLinks(pieces[i]) : pieces.slice(i, close + 1).join("")
-    if (close > 0) i = close
+  let from = 0
+  for (let match = token.exec(row); match; match = token.exec(row)) {
+    const { 0: found, 1: open, 2: target, 3: label, index } = match
+    result += row.slice(from, index)
+    from = token.lastIndex
+    if (open) {
+      const close = ticks.find(run => run.index > index && run[0].length === open.length)
+      if (close) from = close.index + open.length
+      result += row.slice(index, from)
+    } else result += unpipeLink(found, target, label)
+    token.lastIndex = from
   }
-  return result
+  return result + row.slice(from)
 }
-
-const hasTable = (text: string) => parser.parse(text).children.some(node => node.type === "table")
 
 // Only table rows change. A split header row leaves its table parsed as a paragraph, so repair that if it makes a table.
 function unpipeTables(text: string) {
@@ -58,10 +62,14 @@ function unpipeTables(text: string) {
     if (type !== "table" && type !== "paragraph") continue
     const [start, end] = [position!.start.offset!, position!.end.offset!]
     const lines = text.slice(start, end).split("\n")
-    const delimiter = lines.findIndex((line, index) => index > 0 && /^[\s:|-]+$/.test(line) && line.includes("|") && line.includes("-"))
+    const delimiter = lines.findIndex((line, index) => index > 0 && /^[\s:|-]+$/.test(line) && line.includes("-"))
     if (delimiter < 0) continue
-    const repaired = lines.map((line, index) => index < delimiter - 1 ? line : unpipeRow(line)).join("\n")
-    if (type === "table" || hasTable(repaired)) text = text.slice(0, start) + repaired + text.slice(end)
+    const repaired = lines.map((line, index) => index < delimiter - 1 ? line : unpipeRow(line))
+    const table = parser.parse(repaired.join("\n")).children.find(node => node.type === "table")
+    if (!table) continue
+    // Lines past the end of the table are not rows.
+    const rows = table.position!.end.line
+    text = text.slice(0, start) + [...repaired.slice(0, rows), ...lines.slice(rows)].join("\n") + text.slice(end)
   }
   return text
 }
