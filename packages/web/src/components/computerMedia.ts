@@ -9,8 +9,13 @@ export function mediaName(item: ComputerMedia) {
   return item.id + (item.kind === "recording" ? ".mp4" : ".png")
 }
 
+/** The route sniffs the bytes and only returns raster images, up to 8 MB. */
+export function workspaceImageUrl(sessionId: string, file: string) {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/workspace/image?${new URLSearchParams({ file })}`
+}
+
 // A markdown image may point at a workspace file. Serve it through the session's
-// workspace image route, which sniffs the bytes and only returns small images.
+// workspace image route.
 function workspaceImage(sessionId: string, url: string) {
   let path: string
   try {
@@ -19,7 +24,7 @@ function workspaceImage(sessionId: string, url: string) {
     return undefined
   }
   if (!path || path.split("/").some(part => !part || part === "." || part === "..")) return undefined
-  return `/api/sessions/${encodeURIComponent(sessionId)}/workspace/image?${new URLSearchParams({ file: path })}`
+  return workspaceImageUrl(sessionId, path)
 }
 
 // An agent can link to a capture, or show a workspace image, using its sandbox

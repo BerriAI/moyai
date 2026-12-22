@@ -565,7 +565,8 @@ export function registerSessionRoutes(
     const session = await store.getSession(id)
     if (!session) return reply.code(404).send()
     const query = WorkspaceFileQuery.parse(request.query)
-    const file = await orchestrator.workspaceFile(session, query.file)
+    // Previews need every byte. The text preview limit is smaller than most screenshots.
+    const file = await orchestrator.sharedWorkspaceFile(session, query.file)
     if (file.truncated) return reply.code(404).send()
     const bytes = Buffer.from(file.content, "base64")
     const mediaType = imageType(bytes)

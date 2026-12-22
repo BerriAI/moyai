@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { defaultUrlTransform } from "react-markdown"
 import { api } from "../v2-api"
 import { tabHref, tabKey, previewAccessHref, previewAddress, relativeDocumentPath, type ArtifactTab } from "./artifactTabs"
+import { workspaceImageUrl } from "./computerMedia"
 import { decodeBase64Text } from "./diff"
 import { Markdown } from "./Markdown"
 import { errorMessage } from "./ManagementUI"
@@ -98,8 +99,8 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
 }) {
   const markdown = /\.(md|markdown|mdx)$/i.test(tab.name)
   const isWorkspace = tab.kind === "workspace"
-  const url = `/api/sessions/${session.id}/artifacts/${encodeURIComponent(tab.id)}`
-  const image = !isWorkspace && IMAGE_EXTENSIONS.test(tab.name)
+  const url = isWorkspace ? workspaceImageUrl(session.id, tab.id) : `/api/sessions/${session.id}/artifacts/${encodeURIComponent(tab.id)}`
+  const image = IMAGE_EXTENSIONS.test(tab.name)
   const [document, setDocument] = React.useState<{ text: string; truncated?: boolean } | null>()
   const [error, setError] = React.useState("")
   const [attempt, retry] = React.useReducer(at => at + 1, 0)
@@ -122,7 +123,7 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
   React.useEffect(() => {
     setError("")
     setDocument(undefined)
-    if (!isWorkspace && (image || !TEXT_EXTENSIONS.test(tab.name))) { setDocument(null); return }
+    if (image || (!isWorkspace && !TEXT_EXTENSIONS.test(tab.name))) { setDocument(null); return }
     const controller = new AbortController()
     const read = isWorkspace
       ? api.workspaceFile(session.id, tab.id, controller.signal).then(file => file.binary ? null : { text: decodeBase64Text(file.content), truncated: file.truncated })
@@ -137,7 +138,7 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
   React.useEffect(() => {
     setHeadings(Array.from(content.current?.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6") ?? []))
   }, [displayText, raw])
-  const download = isWorkspace ? undefined : `${url}?download=1`
+  const download = !isWorkspace ? `${url}?download=1` : image ? url : undefined
   const downloadText = () => {
     if (!document) return
     const blob = URL.createObjectURL(new Blob([document.text], { type: "text/plain" }))
@@ -188,7 +189,8 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
         onSelect(next)
       }}>
         {error ? <div className="workspace-error" role="alert">{error} <Button type="button" size="sm" variant="outline" onClick={retry}>Retry</Button></div>
-          : image ? <img className="artifact-image" key={attempt} src={url} alt={tab.name} onError={() => setError("This image is unavailable.")} />
+          : image ? <img className="artifact-image" key={attempt} src={url} alt={tab.name} onError={() => setError(isWorkspace
+              ? "This image can’t be shown. It may be over 8 MB, or the workspace may be paused." : "This image is unavailable.")} />
           : document === undefined ? <p className="workspace-note" role="status">Loading file…</p>
           : !document ? <p className="workspace-note">No inline preview for this file.</p>
           : !document.text ? <p className="workspace-note">This file is empty.</p>
@@ -200,7 +202,7 @@ function DocumentPreview({ session, tab, publications, onSelect }: {
               const next = resolveReference(safe)
               if (!next) return safe
               return next.kind === "artifact" ? artifactUrl(next.id)
-                : `/api/sessions/${session.id}/workspace/image?${new URLSearchParams({ file: next.id })}`
+                : workspaceImageUrl(session.id, next.id)
             }} /> : <pre>{displayText}</pre>}
           </>}
       </div>
