@@ -4,7 +4,7 @@ import type { PullRequestDetails, PullRequestMergeMethod, PullRequestRef } from 
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage, Field, ManagementDialog, Select } from "./ManagementUI"
-import { accessNotes, mergeLabels, reviewStatus } from "./pullRequestState"
+import { accessNote, changeNumber, mergeLabels, reviewStatus } from "./pullRequestState"
 
 type Action = "merge" | "close" | "reopen"
 const saving = { merge: "Merging…", close: "Closing…", reopen: "Reopening…" }
@@ -17,7 +17,7 @@ export function PullRequestActions({ sessionId, pullRequest, details, onChanged 
   const ask = (action: Action) => setConfirming({ action, details })
   if (details.state === "merged") return null
   const canWrite = details.access === "write"
-  const note = accessNotes[details.access]
+  const note = accessNote(details)
   const status = reviewStatus(details)
   const Icon = status.tone === "success" ? Check : status.tone === "danger" ? X : Clock
   return <footer className="pull-request-actions">
@@ -38,9 +38,9 @@ function Confirm({ sessionId, pullRequest, action, details, onClose, onDone }: {
   sessionId: string; pullRequest: PullRequestRef; action: Action; details: PullRequestDetails; onClose: () => void; onDone: () => void
 }) {
   const methods = details.mergeMethods ?? []
-  const name = `${details.repository.split("/")[1]}#${details.number}`
+  const name = `${details.repository.split("/").at(-1)}${changeNumber(details.repository, details.number)}`
   const [method, setMethod] = React.useState<PullRequestMergeMethod>(methods[0] ?? "squash")
-  const [commitTitle, setCommitTitle] = React.useState(`${details.title} (#${details.number})`.slice(0, 256))
+  const [commitTitle, setCommitTitle] = React.useState(`${details.title} (${changeNumber(details.repository, details.number)})`.slice(0, 256))
   const [error, setError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
   const formId = React.useId()
@@ -60,12 +60,12 @@ function Confirm({ sessionId, pullRequest, action, details, onClose, onDone }: {
       setBusy(false)
     }
   }
-  const label = action === "merge" ? mergeLabels[method] : action === "close" ? "Close pull request" : "Reopen pull request"
+  const label = action === "merge" ? mergeLabels[method] : action === "close" ? `Close ${details.noun}` : `Reopen ${details.noun}`
   const files = `${details.changedFiles} ${details.changedFiles === 1 ? "file" : "files"}`
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy) onClose() }}
     title={`${action === "merge" ? "Merge" : action === "close" ? "Close" : "Reopen"} ${name}?`}
-    description={action === "merge" ? `${files} will go from ${details.branch} into ${details.baseBranch}, using your GitHub account.`
-      : action === "close" ? "It won’t be merged. The branch stays, and you can reopen it later." : "It goes back to open on GitHub."}
+    description={action === "merge" ? `${files} will go from ${details.branch} into ${details.baseBranch}, using your ${details.provider} account.`
+      : action === "close" ? "It won’t be merged. The branch stays, and you can reopen it later." : `It goes back to open on ${details.provider}.`}
     footer={<>
       <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
       <Button type="submit" form={formId} variant={action === "close" ? "destructive" : "default"} disabled={busy || (hasTitle && !commitTitle.trim())}>

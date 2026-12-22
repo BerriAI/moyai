@@ -1,16 +1,25 @@
 import type { PullRequestBotReview, PullRequestCheck, PullRequestDetails, PullRequestFile, PullRequestMergeMethod, PullRequestRef, Session, SessionPullRequestSummary } from "@moyai/shared"
 
-/** GitHub keys are "owner/name". Other Git hosts start with a host and keep their plain links. */
+/** Every connected Git host opens in the panel. The server reads each through its own provider. */
 export function reviewablePullRequests(pullRequests: SessionPullRequestSummary[] = []): PullRequestRef[] {
-  return pullRequests.filter(pr => pr.repository.split("/").length === 2)
-    .map(pr => ({ repository: pr.repository, number: pr.prNumber }))
+  return pullRequests.map(pr => ({ repository: pr.repository, number: pr.prNumber }))
+}
+
+/** GitHub keys are "owner/name". Others start with their host, as GitLab's "host/group/project" does. */
+const onGitHub = (repository: string) => !repository.split("/")[0]!.includes(".")
+export const hostName = (repository: string) => onGitHub(repository) ? "GitHub" : "GitLab"
+/** "#7" on GitHub, "!7" on GitLab, as each host writes them. */
+export const changeNumber = (repository: string, number: number) => `${onGitHub(repository) ? "#" : "!"}${number}`
+export function pullRequestUrl({ repository, number }: PullRequestRef) {
+  const path = repository.split("/").map(encodeURIComponent).join("/")
+  return onGitHub(repository) ? `https://github.com/${path}/pull/${number}` : `https://${path}/-/merge_requests/${number}`
 }
 
 export const pullRequestKey = (pr: PullRequestRef) => `${pr.repository.toLowerCase()}#${pr.number}`
 
 /** The session's own record of a checkout's pull request, which is what the panel can open. */
 export function trackedPullRequest(session: Pick<Session, "pullRequests">, opened: { repository: string; url: string }) {
-  const number = Number(/\/pull\/(\d+)$/.exec(opened.url)?.[1])
+  const number = Number(/\/(?:pull|merge_requests)\/(\d+)$/.exec(opened.url)?.[1])
   return reviewablePullRequests(session.pullRequests)
     .find(pr => pullRequestKey(pr) === pullRequestKey({ repository: opened.repository, number }))
 }
@@ -18,8 +27,8 @@ export function trackedPullRequest(session: Pick<Session, "pullRequests">, opene
 type Tone = "success" | "danger" | "warning" | "muted"
 export interface Fact { value: string; detail: string; tone: Tone }
 
-export function checksFact(checks: PullRequestCheck[] | null): Fact {
-  if (!checks) return { value: "Unavailable", detail: "GitHub didn’t return them", tone: "muted" }
+export function checksFact(checks: PullRequestCheck[] | null, host = "GitHub"): Fact {
+  if (!checks) return { value: "Unavailable", detail: `${host} didn’t return them`, tone: "muted" }
   const counted = checks.filter(check => check.state !== "skipped")
   const failed = counted.filter(check => check.state === "failed")
   const pending = counted.filter(check => check.state === "pending").length
@@ -33,8 +42,8 @@ export function checksFact(checks: PullRequestCheck[] | null): Fact {
 /** GitHub reserves the suffix for apps. Their approval is not a person's, though their change request still blocks. */
 const isBot = (review: { author: string }) => review.author.endsWith("[bot]")
 
-export function reviewFact(reviews: PullRequestDetails["reviews"]): Fact {
-  if (!reviews) return { value: "Unavailable", detail: "GitHub didn’t return them", tone: "muted" }
+export function reviewFact(reviews: PullRequestDetails["reviews"], host = "GitHub"): Fact {
+  if (!reviews) return { value: "Unavailable", detail: `${host} didn’t return them`, tone: "muted" }
   const names = (state: string) => reviews.filter(review => review.state === state && !(state === "approved" && isBot(review))).map(review => review.author).join(", ")
   const blocked = names("changes_requested")
   if (blocked) return { value: "Changes requested", detail: blocked, tone: "danger" }
@@ -81,27 +90,30 @@ export const mergeLabels: Record<PullRequestMergeMethod, string> = {
 }
 
 /** Why Close, Reopen and Merge are off, whatever state the pull request is in. */
-export const accessNotes: Record<PullRequestDetails["access"], string | undefined> = {
-  write: undefined,
-  read: "You need write access to change this pull request",
-  not_connected: "Connect your GitHub account in Integrations to change this pull request",
-  unavailable: "Your GitHub access couldn’t be checked. Refresh to try again",
+export function accessNote({ access, provider = "GitHub", noun = "pull request" }: Pick<PullRequestDetails, "access"> & Partial<Pick<PullRequestDetails, "provider" | "noun">>) {
+  return {
+    write: undefined,
+    read: `You need write access to change this ${noun}`,
+    not_connected: `Connect your ${provider} account in Integrations to change this ${noun}`,
+    unavailable: `Your ${provider} access couldn’t be checked. Refresh to try again`,
+  }[access]
 }
 
 /** What the footer says, and whether Merge is offered. GitHub's verdict decides; checks and reviews only explain it. */
-export function mergeStatus(details: Pick<PullRequestDetails, "mergeState" | "mergeMethods" | "access" | "checks" | "reviews" | "baseBranch">): Fact & { canMerge: boolean } {
+export function mergeStatus(details: Pick<PullRequestDetails, "mergeState" | "mergeMethods" | "access" | "checks" | "reviews" | "baseBranch"> & Partial<Pick<PullRequestDetails, "provider">>): Fact & { canMerge: boolean } {
+  const host = details.provider ?? "GitHub"
   const blocked = (detail: string, value = "Merge blocked") => ({ value, detail, tone: "danger" as const, canMerge: false })
   const failed = details.checks?.filter(check => check.state === "failed").map(check => check.name).join(", ")
   const running = details.checks?.some(check => check.state === "pending")
   switch (details.mergeState) {
-    case "draft": return { value: "Draft", detail: "Mark it ready on GitHub before merging", tone: "muted", canMerge: false }
-    case "checking": return { value: "Checking", detail: "GitHub is working out whether it can merge", tone: "warning", canMerge: false }
+    case "draft": return { value: "Draft", detail: `Mark it ready on ${host} before merging`, tone: "muted", canMerge: false }
+    case "checking": return { value: "Checking", detail: `${host} is working out whether it can merge`, tone: "warning", canMerge: false }
     case "conflicts": return blocked(`Conflicts with ${details.baseBranch}`)
     case "behind": return blocked(`The branch is behind ${details.baseBranch}`)
     case "blocked": {
       const changes = details.reviews?.filter(review => review.state === "changes_requested").map(review => review.author).join(", ")
       return blocked(changes ? `${changes} requested changes` : failed ? `${failed} failed`
-        : running ? "Checks are still running" : "GitHub’s branch rules aren’t met, often a missing approval")
+        : running ? "Checks are still running" : `${host}’s branch rules aren’t met, often a missing approval`)
     }
   }
   const canMerge = details.access === "write" && Boolean(details.mergeMethods?.length)
@@ -112,14 +124,14 @@ export function mergeStatus(details: Pick<PullRequestDetails, "mergeState" | "me
   if (details.mergeState === "unstable") {
     return { value: "Can merge", detail: failed ? `${failed} failed, but isn’t required` : "Some optional checks haven’t finished", tone: "warning", canMerge }
   }
-  return { value: "Ready to merge", detail: "GitHub’s merge rules are met", tone: "success", canMerge }
+  return { value: "Ready to merge", detail: `${host}’s merge rules are met`, tone: "success", canMerge }
 }
 
 const names = (items: { name: string }[], max = 3) =>
   items.slice(0, max).map(item => item.name).join(", ") + (items.length > max ? ` and ${items.length - max} more` : "")
 
-export function botsFact(bots: PullRequestDetails["bots"]): Fact {
-  if (!bots) return { value: "Unavailable", detail: "GitHub didn’t return them", tone: "muted" }
+export function botsFact(bots: PullRequestDetails["bots"], host = "GitHub"): Fact {
+  if (!bots) return { value: "Unavailable", detail: `${host} didn’t return them`, tone: "muted" }
   if (!bots.length) return { value: "None", detail: "No bot has reviewed this", tone: "muted" }
   const findings = bots.filter(bot => bot.state === "findings")
   if (findings.length) return { value: "Found issues", detail: names(findings), tone: "danger" }
@@ -142,7 +154,7 @@ export function reviewStatus(details: Parameters<typeof mergeStatus>[0] & Pick<P
   const status = (value: string, detail: string, tone: Fact["tone"]) => ({ value, detail, tone, canMerge: merge.canMerge })
   // These need the author whatever the checks say.
   if (["draft", "conflicts", "behind"].includes(details.mergeState) || reviews?.some(review => review.state === "changes_requested" && !isBot(review))) return merge
-  if (!checks || !bots || !reviews) return status("Status unknown", "GitHub didn’t return the checks or reviews. Refresh to try again", "muted")
+  if (!checks || !bots || !reviews) return status("Status unknown", `${details.provider ?? "GitHub"} didn’t return the checks or reviews. Refresh to try again`, "muted")
   const failed = [...checks.filter(check => check.state === "failed"), ...bots.filter(bot => bot.state === "findings"),
     ...reviews.filter(review => review.state === "changes_requested").map(review => ({ name: review.author }))]
   if (failed.length) return status("Needs work", names(failed), "danger")

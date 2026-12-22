@@ -197,6 +197,8 @@ export async function pullRequestDetails(github: PullRequestGitHub, userId: stri
     github.linkedUserPermissions(userId, repository).catch(() => undefined),
   ])
   return {
+    provider: "GitHub",
+    noun: "pull request",
     repository: pull.base.repo.full_name,
     number: pull.number,
     url: pull.html_url,

@@ -9,7 +9,7 @@ import { PullRequestActions } from "./PullRequestActions"
 import { SearchSelect } from "./SearchSelect"
 import { DiffView, STATUS_LABELS } from "./WorkspacePanel"
 import { parseUnifiedDiff } from "./diff"
-import { botsFact, botStates, checksFact, descriptionImages, filesByFolder, isViewed, pullRequestKey, reviewFact, viewMark, type Fact, type ViewedFiles } from "./pullRequestState"
+import { botsFact, botStates, changeNumber, checksFact, descriptionImages, filesByFolder, hostName, isViewed, pullRequestKey, pullRequestUrl, reviewFact, viewMark, type Fact, type ViewedFiles } from "./pullRequestState"
 import "./workspace.css"
 import "./pull-request.css"
 
@@ -21,10 +21,9 @@ const states = {
   merged: { label: "Merged", Icon: GitMerge },
   closed: { label: "Closed", Icon: GitPullRequestClosed },
 }
-const shortName = (pr: PullRequestRef) => `${pr.repository.split("/")[1]}#${pr.number}`
+const shortName = (pr: PullRequestRef) => `${pr.repository.split("/").at(-1)}${changeNumber(pr.repository, pr.number)}`
 /** Name first, so a narrow picker cuts off the folder instead. */
 const fileLabel = (path: string) => path.replace(/^(.*)\/([^/]+)$/, "$2 · $1")
-const githubUrl = (pr: PullRequestRef) => `https://github.com/${pr.repository}/pull/${pr.number}`
 
 export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, completedTurn, expanded, onExpand, onClose }: {
   sessionId: string
@@ -98,8 +97,8 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
       </div>
       <Button size="icon" variant="ghost" aria-label="Refresh pull request" title="Refresh" disabled={loading}
         onClick={() => setRefresh(value => value + 1)}>{loading ? <LoaderCircle className="spinning" /> : <RefreshCw />}</Button>
-      <Button size="icon" variant="ghost" asChild><a href={details?.url ?? githubUrl(current)} target="_blank" rel="noreferrer"
-        aria-label="Open on GitHub" title="Open on GitHub"><ExternalLink /></a></Button>
+      <Button size="icon" variant="ghost" asChild><a href={details?.url ?? pullRequestUrl(current)} target="_blank" rel="noreferrer"
+        aria-label={`Open on ${hostName(current.repository)}`} title={`Open on ${hostName(current.repository)}`}><ExternalLink /></a></Button>
       <Button size="icon" variant="ghost" className="workspace-expand" title={expanded ? "Show chat" : "Expand pull request"}
         aria-label={expanded ? "Show chat" : "Expand pull request"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
       <Button size="icon" variant="ghost" aria-label="Close pull request panel" title="Close" onClick={onClose}><X /></Button>
@@ -139,15 +138,15 @@ function Overview({ details }: { details: PullRequestDetails }) {
   const { label, Icon } = states[details.state]
   const failed = details.checks?.filter(check => check.state === "failed") ?? []
   return <div className="workspace-body pull-request-overview">
-    <h2>{details.title} <span>#{details.number}</span></h2>
+    <h2>{details.title} <span>{changeNumber(details.repository, details.number)}</span></h2>
     <p className="pull-request-byline">
       <span className="pull-request-state" data-state={details.state}><Icon size={13} aria-hidden /> {details.draft && details.state === "open" ? "Draft" : label}</span>
       {" "}<code>{details.branch}</code> into <code>{details.baseBranch}</code> · {details.changedFiles} {details.changedFiles === 1 ? "file" : "files"} <Counts {...details} />
     </p>
     <ul className="pull-request-status" aria-label="Status">
-      <StatusRow label="Checks" fact={checksFact(details.checks)} />
-      <StatusRow label="Review bots" fact={botsFact(details.bots)} />
-      <StatusRow label="Approval" fact={reviewFact(details.reviews)} />
+      <StatusRow label="Checks" fact={checksFact(details.checks, details.provider)} />
+      <StatusRow label="Review bots" fact={botsFact(details.bots, details.provider)} />
+      <StatusRow label="Approval" fact={reviewFact(details.reviews, details.provider)} />
     </ul>
     {failed.length > 0 && <section aria-label="Failed checks">
       <h3>Failed checks</h3>
@@ -191,7 +190,7 @@ function Overview({ details }: { details: PullRequestDetails }) {
 
 function Omitted({ details }: { details: PullRequestDetails }) {
   const omitted = details.changedFiles - details.files.length
-  return omitted > 0 ? <p className="workspace-note">{omitted} more {omitted === 1 ? "file is" : "files are"} only on GitHub.</p> : null
+  return omitted > 0 ? <p className="workspace-note">{omitted} more {omitted === 1 ? "file is" : "files are"} only on {details.provider}.</p> : null
 }
 
 function useViewedFiles(details: PullRequestDetails) {
@@ -235,7 +234,7 @@ function Files({ details, path, onSelect, shortcuts }: {
     }
     return () => { shortcuts.current = null }
   })
-  if (!file) return <p className="workspace-note">{details.changedFiles ? "GitHub returned no files for this pull request." : "This pull request changes no files."}</p>
+  if (!file) return <p className="workspace-note">{details.changedFiles ? `${details.provider} returned no files for this ${details.noun}.` : `This ${details.noun} changes no files.`}</p>
   const query = filter.trim().toLowerCase()
   const shown = filesByFolder(query ? files.filter(item => item.path.toLowerCase().includes(query)) : files)
   return <div ref={review} className="pull-request-review" tabIndex={-1}>
@@ -266,7 +265,7 @@ function Files({ details, path, onSelect, shortcuts }: {
       <div className="workspace-body" ref={body}>
         {diff ? <DiffView diff={diff} />
           : <p className="workspace-note"><span>{file.status === "renamed" && !file.additions && !file.deletions ? "Renamed without changes."
-            : <>GitHub has no inline diff for this file. It may be binary or too large. <a href={`${details.url}/files`} target="_blank" rel="noreferrer">Open on GitHub</a></>}</span></p>}
+            : <>{details.provider} has no inline diff for this file. It may be binary or too large. <a href={`${details.url}/${details.provider === "GitLab" ? "diffs" : "files"}`} target="_blank" rel="noreferrer">Open on {details.provider}</a></>}</span></p>}
       </div>
     </div>
   </div>

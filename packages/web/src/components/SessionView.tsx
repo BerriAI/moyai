@@ -168,7 +168,7 @@ export function SessionView({
   const canShowFiles = Boolean(rows?.workspaceReady || rows?.changes || tabs.length)
   const filesOpen = !computer.open && panel === "files" && canShowFiles
   const mediaOpen = !computer.open && panel === "media"
-  // A teammate's session keeps plain GitHub links: the panel reads GitHub as the session owner.
+  // A teammate's session keeps plain links: the panel reads the Git host as the session owner.
   const pullRequests = shared ? [] : reviewablePullRequests(session?.pullRequests)
   const [pullRequest, setPullRequest] = React.useState<PullRequestRef>()
   const pullRequestOpen = !computer.open && panel === "pullRequest" && pullRequests.length > 0

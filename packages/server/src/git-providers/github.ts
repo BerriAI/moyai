@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto"
 import { z } from "zod"
 import type { GitHubAccess } from "../github.js"
+import { changePullRequest, pullRequestDetails } from "../github-pull-request.js"
 import { equalSecret } from "./secret.js"
 import type {
   ChangeFacet, ChangeRef, CredentialFacet, GitEvent, GitProvider, RepoRef, RepositoryFacet, WebhookFacet, WebhookHeaders,
@@ -164,6 +165,8 @@ export class GitHubProvider implements GitProvider {
       forBranch: (userId, repo, branch) => access.sessionPullRequestStatus(userId, repo.path, branch),
       open: (userId, input, push, assertActive, mode) => access.openSessionPullRequest(userId, input, push, assertActive, mode),
       urlToRef: githubChangeRef,
+      review: (userId, ref) => pullRequestDetails(access, userId, { repository: ref.repo.path, number: ref.number }),
+      change: (userId, ref, action) => changePullRequest(access, userId, { ...action, repository: ref.repo.path, number: ref.number }),
     }
   }
 

@@ -5,6 +5,7 @@ import { loadConfig } from "./config.js"
 import { MemoryStore } from "./db/store.js"
 import { changePullRequest, latestChecks, latestReviews, pullRequestDetails } from "./github-pull-request.js"
 import { createServer } from "./index.js"
+import type { PullRequestAction } from "@moyai/shared"
 import { GitHubAccessError, type GitHubAccess } from "./github.js"
 import { WarmEndpointPoolProvider } from "./runtime/opensandbox.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
@@ -197,7 +198,13 @@ it("serves only the owner's own pull requests from that session", async t => {
   const { github, calls } = fakeGitHub()
   const app = Fastify()
   t.after(() => app.close())
-  registerSessionRoutes(app, config, store, server.orchestrator, {} as never, async () => null, undefined, undefined, github)
+  // The route picks the provider from the registry. Point GitHub's at the fake.
+  Object.assign(server.orchestrator.git.registry.get("github")!.changes, {
+    review: (userId: string, ref: { repo: { path: string }; number: number }) => pullRequestDetails(github, userId, { repository: ref.repo.path, number: ref.number }),
+    change: (userId: string, ref: { repo: { path: string }; number: number }, action: PullRequestAction) =>
+      changePullRequest(github, userId, { ...action, repository: ref.repo.path, number: ref.number }),
+  })
+  registerSessionRoutes(app, config, store, server.orchestrator, {} as never, async () => null)
   const mine = await server.orchestrator.createSession({ userId: "user-dev", title: "Mine" })
   const other = await server.orchestrator.createSession({ userId: "user-dev", title: "Other" })
   const theirs = await server.orchestrator.createSession({ userId: "someone-else", title: "Theirs" })
@@ -211,7 +218,8 @@ it("serves only the owner's own pull requests from that session", async t => {
 
   assert.equal((await get(other.id, "example/project", 7)).statusCode, 404)
   assert.equal((await get(theirs.id, "example/project", 8)).statusCode, 404)
-  assert.equal((await get(mine.id, "gitlab.test/group/project", 9)).statusCode, 400)
+  // No GitLab is configured here, so its merge request has no host to read from.
+  assert.equal((await get(mine.id, "gitlab.test/group/project", 9)).statusCode, 404)
   const close = (id: string, number: number) => app.inject({ method: "POST", url: `/api/sessions/${id}/pull-request`,
     payload: { action: "close", repository: "example/project", number } })
   assert.equal((await close(other.id, 7)).statusCode, 404)

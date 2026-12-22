@@ -10,6 +10,7 @@ import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import { equalSecret } from "./secret.js"
 import { SecretBox } from "../workspace/messages.js"
+import { changeGitLabMergeRequest, gitlabMergeRequestDetails, type GitLabClient } from "./gitlab-merge-request.js"
 import { repoKey, validRepoPath } from "./registry.js"
 import type {
   AccountFacet, ChangeDetails, ChangeFacet, ChangeRef, CredentialFacet, GitEvent, GitProvider, GitRepository, RepoRef,
@@ -250,7 +251,17 @@ export class GitLabProvider implements GitProvider {
       forBranch: (userId, repo, branch) => this.forBranch(userId, repo, branch),
       open: (userId, input, push, assertActive, mode) => this.open(userId, input, push, assertActive, mode),
       urlToRef: url => this.urlToRef(url),
+      review: async (userId, ref) => {
+        const user = await this.userToken(userId)
+        return gitlabMergeRequestDetails(this.client, { read: user ?? await this.token(userId, "user-or-app"), user }, repoKey(ref.repo), ref)
+      },
+      // Never the bot: a merge or close carries the user's own name.
+      change: async (userId, ref, action) => changeGitLabMergeRequest(this.client, await this.token(userId, "linked-user"), ref, action),
     }
+  }
+
+  private get client(): GitLabClient {
+    return { origin: this.origin, api: (path, token, init) => this.api(path, token, init), apiError }
   }
 
   /** Projects sit under one group and up to 20 nested subgroups. */

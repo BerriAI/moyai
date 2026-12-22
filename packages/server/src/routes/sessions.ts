@@ -40,8 +40,7 @@ import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.
 import { findDirectoryUser } from "../auth/accounts.js"
 import { captureSessionFeedback } from "../session-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
-import { GitHubAccessError, type GitHubAccess } from "../github.js"
-import { changePullRequest, pullRequestDetails } from "../github-pull-request.js"
+import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
 
@@ -100,7 +99,6 @@ export function registerSessionRoutes(
   authenticate: Authenticator,
   chats?: Pick<AgentChatRegistry, "webMessage">,
   slack?: SlackWorkspace,
-  github?: Pick<GitHubAccess, "apiRequest" | "linkedUserPermissions">,
 ): void {
   const eventStreams = new Set<ServerResponse>()
 
@@ -582,33 +580,31 @@ export function registerSessionRoutes(
       .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
   })
 
-  // Owner only: these act on GitHub as the caller, and only for pull requests this session opened.
-  if (github) {
-    const requireTracked = async (id: string, ref: PullRequestRef) => {
-      const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
-      if (tracked?.sessionId !== id) throw new GitHubAccessError("This session has no such pull request.", 404)
-      if (ref.repository.split("/").length !== 2) throw new GitHubAccessError("Only GitHub pull requests open in Moyai.", 400)
-    }
-    app.get("/api/sessions/:id/pull-request", async (request, reply) => {
-      const { id } = request.params as { id: string }
-      const user = getRequestUser(request, config)
-      if (!user) return reply.status(401).send({ error: "Not authenticated" })
-      const ref = PullRequestRefSchema.parse(request.query)
-      await requireTracked(id, ref)
-      reply.header("cache-control", "private, no-store")
-      return pullRequestDetails(github, user.id, ref)
-    })
-    app.post("/api/sessions/:id/pull-request", async (request, reply) => {
-      const { id } = request.params as { id: string }
-      const user = getRequestUser(request, config)
-      if (!user) return reply.status(401).send({ error: "Not authenticated" })
-      const input = PullRequestActionSchema.parse(request.body)
-      await requireTracked(id, input)
-      // The webhook records the new state and announces a merge, as for one made on GitHub.
-      await changePullRequest(github, user.id, input)
-      return { ok: true }
-    })
+  // Owner only: these act on the Git host as the caller, and only for pull requests this session opened.
+  const trackedChange = async (id: string, ref: PullRequestRef) => {
+    const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
+    if (tracked?.sessionId !== id) throw new GitHubAccessError("This session has no such pull request.", 404)
+    const { provider, repo } = orchestrator.git.registry.route(ref.repository)
+    return { provider, ref: { repo, number: ref.number } }
   }
+  app.get("/api/sessions/:id/pull-request", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { provider, ref } = await trackedChange(id, PullRequestRefSchema.parse(request.query))
+    reply.header("cache-control", "private, no-store")
+    return provider.changes.review(user.id, ref)
+  })
+  app.post("/api/sessions/:id/pull-request", async (request, reply) => {
+    const { id } = request.params as { id: string }
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const input = PullRequestActionSchema.parse(request.body)
+    const { provider, ref } = await trackedChange(id, input)
+    // The webhook records the new state and announces a merge, as for one made on the host.
+    await provider.changes.change(user.id, ref, input)
+    return { ok: true }
+  })
 
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {
     const { id } = request.params as { id: string }

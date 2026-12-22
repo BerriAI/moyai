@@ -4,7 +4,7 @@ import { createRequire } from "node:module"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { GitHubHtml } from "../src/components/Markdown"
-import { checksFact, descriptionImages, filesByFolder, isViewed, mergeStatus, reviewablePullRequests, reviewFact, reviewStatus, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
+import { checksFact, descriptionImages, filesByFolder, isViewed, mergeStatus, pullRequestUrl, reviewablePullRequests, reviewFact, reviewStatus, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom")
 const file = (path: string, sha = "1") => ({ path, status: "modified" as const, additions: 1, deletions: 0, sha })
@@ -34,10 +34,14 @@ test("one request for changes outweighs an approval", () => {
   assert.equal(reviewFact([]).value, "None yet")
 })
 
-test("only GitHub pull requests open in the panel", () => {
+test("GitHub and GitLab pull requests both open in the panel", () => {
   const pr = (repository: string, prNumber: number) => ({ repository, prNumber, branch: "b", status: "open" })
   const pullRequests = [pr("example/project", 7), pr("gitlab.test/group/project", 8)]
-  assert.deepEqual(reviewablePullRequests(pullRequests), [{ repository: "example/project", number: 7 }])
+  assert.deepEqual(reviewablePullRequests(pullRequests), [{ repository: "example/project", number: 7 }, { repository: "gitlab.test/group/project", number: 8 }])
+  assert.deepEqual(trackedPullRequest({ pullRequests }, { repository: "gitlab.test/group/project", url: "https://gitlab.test/group/project/-/merge_requests/8" }),
+    { repository: "gitlab.test/group/project", number: 8 })
+  assert.equal(pullRequestUrl({ repository: "gitlab.test/group/project", number: 8 }), "https://gitlab.test/group/project/-/merge_requests/8")
+  assert.equal(pullRequestUrl({ repository: "example/project", number: 7 }), "https://github.com/example/project/pull/7")
   assert.deepEqual(trackedPullRequest({ pullRequests }, { repository: "Example/Project", url: "https://github.com/Example/Project/pull/7" }),
     { repository: "example/project", number: 7 })
   assert.equal(trackedPullRequest({ pullRequests }, { repository: "example/project", url: "https://github.com/example/project/pull/9" }), undefined)

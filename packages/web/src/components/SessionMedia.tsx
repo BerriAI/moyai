@@ -2,7 +2,7 @@ import React from "react"
 import { Download, GitPullRequestArrow, Images, PanelRight, X } from "lucide-react"
 import type { ComputerMedia, PullRequestRef, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { reviewablePullRequests } from "./pullRequestState"
+import { pullRequestUrl, reviewablePullRequests } from "./pullRequestState"
 import { mediaName, mediaUrl } from "./computerMedia"
 
 /** `prCount` leaves out the pull requests that open in their own panel. */
@@ -55,7 +55,6 @@ export function SessionMediaPanel({ media, session, expanded, onExpand, onClose,
           {media.length > 0 && <h2>Pull requests</h2>}
           <ul className="session-media-prs">
             {pullRequests.map(pr => {
-              const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
               const content = <>
                 <GitPullRequestArrow size={15} aria-hidden />
                 <span className="session-media-pr-name">{pr.repository.split("/").at(-1)}#{pr.prNumber}</span>
@@ -66,7 +65,7 @@ export function SessionMediaPanel({ media, session, expanded, onExpand, onClose,
               return <li key={`${pr.repository}#${pr.prNumber}`}>
                 {reviewable && onOpenPullRequest
                   ? <button type="button" onClick={() => onOpenPullRequest(reviewable)}>{content}</button>
-                  : <a href={`https://github.com/${repositoryPath}/pull/${pr.prNumber}`} target="_blank" rel="noopener noreferrer">{content}</a>}
+                  : <a href={pullRequestUrl({ repository: pr.repository, number: pr.prNumber })} target="_blank" rel="noopener noreferrer">{content}</a>}
               </li>
             })}
           </ul>

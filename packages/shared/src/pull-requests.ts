@@ -60,6 +60,10 @@ export interface PullRequestReview {
 }
 
 export interface PullRequestDetails {
+  /** The Git host's product name, e.g. "GitHub" or "GitLab", for links and messages. */
+  provider: string
+  /** What the host calls it: "pull request" on GitHub, "merge request" on GitLab. */
+  noun: string
   repository: string
   number: number
   url: string
