@@ -135,9 +135,12 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening, retry }
 }
 
-export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, onSelectOutcome, toolsEnabled, openError }: {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, onSelectOutcome, archived = false, onArchivedChange, toolsEnabled, openError }: {
   accountId: string | undefined
   onSelectOutcome: (id: string) => void
+  // Kept in the route so returning from an outcome restores the same list.
+  archived?: boolean
+  onArchivedChange: (archived: boolean, search?: string) => void
   toolsEnabled?: boolean
   // Why the bots rail icon landed here instead of in a bot chat.
   openError?: string
@@ -150,7 +153,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [creating, setCreating] = React.useState(false)
-  const [archived, setArchived] = React.useState(false)
+  const setArchived = onArchivedChange
   const [restoring, setRestoring] = React.useState<string>()
   const [restoreError, setRestoreError] = React.useState("")
   const request = React.useRef(0)
@@ -199,8 +202,12 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
     </article>
     <BotOutcomeRows outcomes={outcomesOf(bot.id)} onSelect={onSelectOutcome} />
   </div>)}</div>
-  // Outcomes whose bot was deleted or isn't listed here still need a home.
-  const orphans = outcomes.outcomes?.filter(outcome => !bots.some(bot => bot.id === outcome.botId)) ?? []
+  // Outcomes whose bot was deleted, archived or failed to load still need a home on the Active view.
+  const listed = new Set(bots.filter(bot => bot.enabled).map(bot => bot.id))
+  const orphans = outcomes.outcomes?.filter(outcome => !listed.has(outcome.botId)) ?? []
+  const otherOutcomes = !archived && !search.trim() && orphans.length > 0 && <section className="bot-catalog-section" aria-label="Other outcomes">
+    <h2>{error ? "Outcomes" : "Other outcomes"}</h2><BotOutcomeRows showBot outcomes={orphans} onSelect={onSelectOutcome} />
+  </section>
   return <div className="management-panel"><div className="panel-content">
     <PanelHeader title="All Bots" description="Bots you create are private by default."><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
     <div className="management-toolbar">
@@ -216,7 +223,7 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
     {outcomes.error && <ErrorNotice>Couldn’t load outcomes: {outcomes.error}<Button variant="outline" onClick={() => void outcomes.reload()}>Retry</Button></ErrorNotice>}
     {chat.error && <ErrorNotice>{chat.error}{chat.retry && <Button variant="ghost" onClick={() => void chat.open(chat.retry!)}>Retry opening chat</Button>}</ErrorNotice>}
     {loading ? <p className="management-muted" role="status">Loading bots…</p>
-      : error ? null
+      : error ? otherOutcomes
       : !filtered.length && search.trim() ? <EmptyState icon={Search} title="No bots match your search" description="Try a different name or description." />
       : <>
         <section className="bot-catalog-section" aria-label="Mine"><h2>Mine</h2>{mine.length ? rows(mine)
@@ -225,16 +232,14 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
             <Button onClick={() => setCreating(true)}>New bot</Button>
           </EmptyState>}</section>
         {!archived && shared.length > 0 && <section className="bot-catalog-section" aria-label="Shared with me"><h2>Shared with me</h2>{rows(shared)}</section>}
-        {!archived && !search.trim() && orphans.length > 0 && <section className="bot-catalog-section" aria-label="Other outcomes">
-          <h2>Other outcomes</h2><BotOutcomeRows showBot outcomes={orphans} onSelect={onSelectOutcome} />
-        </section>}
+        {otherOutcomes}
       </>}
     <NewOutcome open={Boolean(outcomeFor)} botId={outcomeFor} onOpenChange={open => { if (!open) setOutcomeFor(undefined) }}
       onCreated={id => { setOutcomeFor(undefined); onSelectOutcome(id) }} />
     {creating && <BotEditor open toolsEnabled={toolsEnabled} onClose={() => setCreating(false)}
       onSaved={saved => {
         setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])
-        setArchived(false); onSearchChange("")
+        setArchived(false, "")
         void chat.open(saved)
         window.dispatchEvent(new Event("moyai:bots-updated"))
       }} />}

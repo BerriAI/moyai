@@ -1115,6 +1115,8 @@ function App({ account, onAccountChange }: {
             search={route.q}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
             onSelectOutcome={outcomeId => navigate({ ...route, outcomeId })}
+            archived={route.archived}
+            onArchivedChange={(archived, q = route.q) => navigate({ ...route, archived, q }, { replace: true })}
             onOpenSession={(id) => {
               setSessionsCollapsed(false)
               navigateSession(id)

@@ -470,7 +470,8 @@ export function BotOutcomeRows({ outcomes, onSelect, showBot = false }: {
       </span>
       <span className="outcome-metric">{outcome.primary
         ? <><b>{formatMetric(outcome.primary.latest?.value, outcome.primary.unit)}</b>
-          {outcome.primary.target != null && <small> / {formatMetric(outcome.primary.target, outcome.primary.unit)}</small>}</>
+          {outcome.primary.target != null && <small> / {formatMetric(outcome.primary.target, outcome.primary.unit)}</small>}
+          <small className="bot-outcome-metric-name">{outcome.primary.name}</small></>
         : <small>No metric yet</small>}</span>
       <span className="outcome-state" data-state={outcome.state}>{STATE_LABEL[outcome.state]}</span>
     </button></li>)}
