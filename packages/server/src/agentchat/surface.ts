@@ -118,6 +118,11 @@ export abstract class AgentChatSurface {
   /** Webhook surfaces: the one bot registration this surface serves. Used for account linking. */
   readonly installation?: string
 
+  /** The bot registration serving requests now. Surfaces configured at runtime override this; undefined means not set up. */
+  async currentInstallation(): Promise<string | undefined> {
+    return this.installation
+  }
+
   /** Webhook surfaces: checks the request really came from the platform. */
   verifyRequest?(request: RawRequest): Promise<boolean>
 
@@ -149,7 +154,7 @@ export abstract class AgentChatSurface {
   // ---------------------------------------------------------------------------
 
   get receivesWebhooks() {
-    return !!(this.installation && this.verifyRequest && this.parseRequest)
+    return !!(this.verifyRequest && this.parseRequest)
   }
 
   /** Handles one webhook POST. Turns keep running after the fast acknowledgement. */
@@ -229,8 +234,9 @@ export abstract class AgentChatSurface {
   async turnAccess(session: Session, source: unknown) {
     const { senderId, ownerId, linkId } = (source && typeof source === "object" ? source : {}) as Record<string, unknown>
     const owner = typeof ownerId === "string" ? ownerId : senderId
-    const sender = this.installation && typeof owner === "string" && typeof linkId === "string"
-      ? await this.messages.linkedSender(this.installation, { userId: session.userId, teamId: session.teamId }, owner)
+    const installation = await this.currentInstallation().catch(() => undefined)
+    const sender = installation && typeof owner === "string" && typeof linkId === "string"
+      ? await this.messages.linkedSender(installation, { userId: session.userId, teamId: session.teamId }, owner)
         .catch(() => undefined)
       : undefined
     if (!sender || sender.linkId !== linkId) throw new WorkspaceAccessRevoked()

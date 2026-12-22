@@ -1,11 +1,11 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
+import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, Github, Slack, KeyRound, MessageSquareWarning, MessagesSquare, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
-import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
@@ -19,6 +19,7 @@ import { RuntimeSettings } from "./RuntimeSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
 import { HindsightSettings } from "./HindsightSettings"
 import { SlackAccess } from "./SlackAccount"
+import { SsoSettings } from "./SsoSettings"
 import { SandboxesSettings } from "./SandboxesSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
@@ -26,6 +27,7 @@ import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecret
 import { resolveSettingsSection, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
+const MicrosoftTeams = React.lazy(() => import("./MicrosoftTeams"))
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
@@ -71,6 +73,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["memory", "Memory", Brain],
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
+    ["microsoft-teams", "Microsoft Teams", MessagesSquare],
     ["github", "GitHub", Github],
     ["cloud-access", "Cloud access", Cloud],
   ]
@@ -148,6 +151,9 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
               <PanelHeader title="Slack" />
               <SlackAccess allowToolChoice={account?.gatewaySignIn} />
             </section>)}
+        {active === "microsoft-teams" && admin && <React.Suspense fallback={<p role="status">Loading Teams settings…</p>}>
+          <MicrosoftTeams allowToolChoice={account?.gatewaySignIn} />
+        </React.Suspense>}
         {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
         {active === "github" && <section className="settings-section">
           <PanelHeader title="GitHub" />
@@ -389,7 +395,7 @@ const PERMISSIONS: Array<[string, boolean]> = [
   ["Add, edit, disable, and remove users", false],
   ["Change anyone’s role", false],
   ["Configure single sign-on", false],
-  ["Connect the Slack workspace", false],
+  ["Connect Slack and Microsoft Teams workspace bots", false],
 ]
 
 function RolesSettings() {
@@ -702,7 +708,7 @@ function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary
   const teams = data?.teams ?? []
   return <section className="settings-section">
     <PanelHeader title="Teams"
-      description="Give each team a readable alias. People see the alias wherever Commit shows their team; the team ID stays the identifier." />
+      description="Give each team a readable alias. People see the alias wherever Moyai shows their team; the team ID stays the identifier." />
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
     {data && !teams.length && <EmptyState icon={Tag} title="No teams yet"
       description="Teams appear here once a user belongs to one, from SSO or from the Users page." />}
@@ -1013,7 +1019,7 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
         Each user signs in with a password and adds a LiteLLM virtual key in Settings → Profile. Use HTTPS to protect keys in transit.
       </p>}
       {method === "token-exchange" && <p className="management-muted">
-        Commit sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
+        Moyai sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
         then sign in with SSO to test. Password accounts cannot use this method.
       </p>}
     </div>
@@ -1024,90 +1030,4 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
         disabled={busy || !settings.url || (settings.method === "token-exchange" && !signedInWithSso)}>Test saved connection</Button>}
     </footer>
   </form>
-}
-
-function SsoSettings() {
-  const { data: settings, setData, error } = useLoad<SsoSettingsView>(api.ssoSettings)
-  const [busy, setBusy] = React.useState(false)
-  const [saveError, setSaveError] = React.useState("")
-  const [saved, setSaved] = React.useState("")
-  const [confirmRemove, setConfirmRemove] = React.useState(false)
-  const [removeError, setRemoveError] = React.useState("")
-  const [editing, setEditing] = React.useState(false)
-
-  async function save(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const text = (key: string) => String(form.get(key) ?? "").trim()
-    setBusy(true); setSaveError(""); setSaved("")
-    try {
-      setData(await api.saveSso({
-        issuer: text("issuer"), clientId: text("clientId"), clientSecret: text("clientSecret") || undefined,
-        removeClientSecret: form.get("removeClientSecret") === "on",
-        teamClaim: text("teamClaim"), scopes: text("scopes"), audience: text("audience"),
-      }))
-      setSaved("Single sign-on is ready. People who open Commit now go straight to your identity provider.")
-    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  async function remove() {
-    setBusy(true); setRemoveError("")
-    try { setData(await api.clearSso()); setConfirmRemove(false); setSaved(""); setEditing(false) } catch (err) { setRemoveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  return <section className="settings-section">
-    <PanelHeader title="Single sign-on">
-      {settings?.configured && <span className="management-status active">Enabled</span>}
-    </PanelHeader>
-    {error && <ErrorNotice>{error}</ErrorNotice>}
-    {settings && !settings.configured && !editing && <EmptyState icon={KeyRound} title="No SSO connection yet"
-      description="Connect an OIDC identity provider so your team can sign in with their work accounts. Password accounts keep working.">
-      <Button onClick={() => setEditing(true)}><Plus size={14} /> Set up SSO</Button>
-    </EmptyState>}
-    {settings && (settings.configured || editing) && <>
-      <div className="settings-card">
-        <div className="settings-card-body">
-          <p className="management-muted">Use the authorization code flow in your OIDC app.</p>
-          <CopyValue label="Sign-in redirect URI" value={settings.callbackUrl} />
-        </div>
-      </div>
-      <form className="settings-card" onSubmit={save} key={settings.updatedAt ?? "new"}>
-        <div className="settings-card-body">
-          {saveError && <ErrorNotice>{saveError}</ErrorNotice>}
-          <div className="settings-form-grid">
-            <Field label="Issuer URL">
-              <input className="management-input" name="issuer" type="url" required defaultValue={settings.issuer} />
-            </Field>
-            <Field label="Client ID"><input className="management-input" name="clientId" required defaultValue={settings.clientId} autoComplete="off" /></Field>
-            <div><Field label="Client secret" hint={settings.hasClientSecret ? "Saved. Leave blank to keep it." : "Leave blank for a public client that uses PKCE only."}>
-              <input className="management-input" name="clientSecret" type="password" autoComplete="off" placeholder={settings.hasClientSecret ? "••••••••••••" : ""} />
-            </Field>
-              {settings.hasClientSecret && <label className="management-check"><input type="checkbox" name="removeClientSecret" /> Remove the saved secret</label>}
-            </div>
-            <Field label="Team claim" hint="Your identity provider must include this claim in the ID token with the LiteLLM team ID.">
-              <input className="management-input" name="teamClaim" defaultValue={settings.teamClaim} required />
-            </Field>
-          </div>
-          <details className="management-details">
-            <summary>Advanced</summary>
-            <div className="settings-form-grid">
-              <Field label="Scopes"><input className="management-input" name="scopes" defaultValue={settings.scopes} /></Field>
-              <Field label="Audience" hint="Only needed when your gateway expects a specific audience."><input className="management-input" name="audience" defaultValue={settings.audience} /></Field>
-            </div>
-          </details>
-        </div>
-        <footer className="settings-card-footer">
-          <span role="status" className="management-muted">{saved}</span>
-          {!settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => { setEditing(false); setSaveError("") }}>Cancel</Button>}
-          {settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => { setRemoveError(""); setConfirmRemove(true) }}>Turn off SSO</Button>}
-          <Button type="submit" disabled={busy}>{busy ? "Checking…" : settings.configured ? "Save changes" : "Enable SSO"}</Button>
-        </footer>
-      </form>
-    </>}
-    {confirmRemove && <ManagementDialog open onOpenChange={open => { if (!open && !busy) setConfirmRemove(false) }} title="Turn off single sign-on?"
-      description="People who use SSO are signed out and can no longer sign in until you turn it back on. Password accounts keep working."
-      footer={<><Button variant="outline" disabled={busy} onClick={() => setConfirmRemove(false)}>Cancel</Button><Button variant="destructive" disabled={busy} onClick={() => void remove()}>Turn off SSO</Button></>}>
-      {removeError ? <ErrorNotice>{removeError}</ErrorNotice> : <p className="management-muted">Your saved settings are removed.</p>}
-    </ManagementDialog>}
-  </section>
 }
