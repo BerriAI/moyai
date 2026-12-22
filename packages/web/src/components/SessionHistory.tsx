@@ -36,7 +36,8 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
   if (goal === "blocked") return { tone: "attention", label: goalStateLabel.blocked }
   if (goal === "active" || goal === "verifying") return { tone: "working", label: goalStateLabel[goal] }
   const lastActive = Date.parse(session.lastActiveAt)
-  if (session.status === "idle" && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
+  // A session nobody has prompted yet has nothing to have finished.
+  if (session.status === "idle" && session.lastUserMessage && now - lastActive < FINISHED_WINDOW_MS) return { tone: "finished", label: "Finished" }
   return { tone: "quiet", label: timeAgo(sent, now) }
 }
 
