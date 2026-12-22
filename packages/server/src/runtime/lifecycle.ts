@@ -115,6 +115,9 @@ export interface AuthoredMessage {
   files?: { id: string; name?: string }[]
 }
 
+/** Shared sessions in one sidebar. Each one costs an access check. */
+export const PARTICIPATED_LIMIT = 50
+
 interface TurnInput {
   initiator?: { source: "web" | ChatSurfaceId; userId: string | null }
   uploads?: string[]
@@ -612,10 +615,14 @@ export class SessionOrchestrator {
         if (state.closed || !state.viewers.size) return
         // The web client refreshes the sidebar on a frame, including folder-only edits
         // and goal-only changes (the SSE route re-attaches live goals per delivery).
+        // Sessions this person joined wake the client too. Its request checks access before listing them.
+        const joined = await this.store.participatedSessions(state.userId, PARTICIPATED_LIMIT)
+        const joinedIds = new Set(joined.map(session => session.id))
         const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
-          .filter(goal => goal.userId === state.userId)
+          .filter(goal => goal.userId === state.userId || joinedIds.has(goal.sessionId))
           .map(goal => [goal.sessionId, goal.updatedAt])
-        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals])
+        const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals,
+          joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt])])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)

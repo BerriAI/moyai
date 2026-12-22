@@ -7,7 +7,7 @@ import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
-import { botSessions } from "./SessionHistory"
+import { botChat, botSessions } from "./SessionHistory"
 import { BotOutcomeRows, NewOutcome, useOutcomes } from "./OutcomesPanel"
 import "./bots.css"
 
@@ -162,7 +162,8 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening, retry }
 }
 
-export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, onSelectOutcome, archived = false, onArchivedChange, toolsEnabled }: {
+export function BotsPanel({ accountId, sessions, search, onSearchChange, onOpenSession, onSelectOutcome, archived = false, onArchivedChange, toolsEnabled }: {
+  sessions: Session[]
   accountId: string | undefined
   onSelectOutcome: (id: string) => void
   // Kept in the route so returning from an outcome restores the same list.
@@ -208,11 +209,15 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
   const filtered = bots.filter(b => b.enabled !== archived && `${b.name} ${b.description}`.toLowerCase().includes(search.trim().toLowerCase()))
   const mine = filtered.filter(bot => bot.ownerId === accountId)
   const shared = filtered.filter(bot => bot.ownerId !== accountId)
-  const rows = (items: Bot[]) => <div>{items.map(bot => <div key={bot.id}>
+  const rows = (items: Bot[]) => <div>{items.map(bot => {
+    // An archived bot cannot start a chat. Its old one is off the session list, so it opens from here.
+    const old = bot.enabled ? undefined : botChat(bot.id, sessions)
+    return <div key={bot.id}>
     <article className="management-row bot-row">
       <BotAvatar bot={bot} />
       <div className="management-row-copy">
-        <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
+        <button disabled={bot.enabled ? Boolean(chat.opening) : !old}
+          onClick={() => old ? onOpenSession(old.id) : void chat.open(bot)}>{bot.name}</button>
         <p>{bot.description ? `${bot.description} · ` : ""}<span className="settings-tag">{bot.blueprintId}</span>
           {bot.visibility === "public" && <> · Public, everyone can edit</>}</p>
       </div>
@@ -222,13 +227,17 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
         </Button>}
         {bot.enabled ? <Button variant="ghost" size="sm" disabled={Boolean(chat.opening)} onClick={() => void chat.open(bot)}>
           {chat.opening === bot.id ? <LoaderCircle className="spinning" /> : <MessageSquare />}Open
-        </Button> : <Button variant="outline" size="sm" disabled={Boolean(restoring)} onClick={() => void restore(bot)}>
-          {restoring === bot.id ? "Restoring…" : "Restore bot"}
-        </Button>}
+        </Button> : <>
+          {old && <Button variant="ghost" size="sm" onClick={() => onOpenSession(old.id)}><MessageSquare />Open</Button>}
+          <Button variant="outline" size="sm" disabled={Boolean(restoring)} onClick={() => void restore(bot)}>
+            {restoring === bot.id ? "Restoring…" : "Restore bot"}
+          </Button>
+        </>}
       </div>
     </article>
     <BotOutcomeRows outcomes={outcomesOf(bot.id)} onSelect={onSelectOutcome} />
-  </div>)}</div>
+    </div>
+  })}</div>
   // Outcomes whose bot was deleted, archived or failed to load still need a home on the Active view.
   const listed = new Set(bots.filter(bot => bot.enabled).map(bot => bot.id))
   const orphans = outcomes.outcomes?.filter(outcome => !listed.has(outcome.botId)) ?? []

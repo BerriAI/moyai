@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises"
-import { hasVisibleText, type Session } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, hasVisibleText, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
@@ -25,6 +25,11 @@ export interface AgentChatDeps {
   login?: SenderLogin
   isActive?: (directoryId: string) => Promise<boolean>
   listModels?: ModelCatalog
+}
+
+export interface WebMessageShare {
+  onQueued(tx: Store, runId: string, seq: number): Promise<void>
+  publish(runId: string): void
 }
 
 const typingEveryMs = 3_000
@@ -66,9 +71,11 @@ export abstract class AgentChatSurface {
    * rejection, and a restart mid-wait leaves nothing stranded.
    */
   protected retryDelaysMs: readonly number[] = [1_000, 5_000]
+  /** Web turns this process is already reporting. */
+  private readonly following = new Set<string>()
   private readonly typing = new Map<string, ReturnType<typeof setInterval>>()
   /** The owner's account link when each watched turn was queued, so output stops if they unlink. */
-  protected readonly owners = new Map<string, { senderId: string; linkId: string }>()
+  protected readonly owners = new Map<string, { senderId: string; linkId: string; /** The turn came from the web app. */ web?: boolean }>()
 
   constructor(
     readonly definition: AgentChatDefinition,
@@ -111,6 +118,12 @@ export abstract class AgentChatSurface {
 
   /** Optional. Shows a typing indicator; called every few seconds while a turn runs. */
   showTyping?(ref: ConversationRef): Promise<void>
+
+  /**
+   * Optional. Whether a person can currently read a shared conversation. Web turns have no
+   * chat message showing the owner is there, so without this hook they only reach direct chats.
+   */
+  isMember?(ref: ConversationRef, senderId: string): Promise<boolean>
 
   /** Webhook surfaces: the one bot registration this surface serves. Used for account linking. */
   readonly installation?: string
@@ -201,6 +214,81 @@ export abstract class AgentChatSurface {
     if (result) await this.deliverReply(`${this.id}:reply:${ref.installation}:${message.id}`, ref, result)
   }
 
+  /**
+   * Shares a message the owner sends from the web app in the conversation where the
+   * session started, then posts the turn's output there as if it was sent from chat.
+   * `onQueued` runs with the message's event, `publish` once that has committed.
+   */
+  async webMessage(session: Pick<Session, "id" | "userId" | "teamId">): Promise<WebMessageShare | undefined> {
+    // Every web message asks, so a failure here must not block sending.
+    const thread = await this.startedConversation(session).catch(() => {
+      console.warn(`${this.displayName} conversation lookup failed; the web message stays in Moyai`)
+      return undefined
+    })
+    if (!thread) return
+    const { ref, ...owner } = thread
+    let seq = 0
+    return {
+      onQueued: async (_tx, runId, cursor) => {
+        seq = cursor
+        this.owners.set(runId, { ...owner, web: true })
+      },
+      publish: runId => void this.shareWebMessage(ref, session.id, runId, seq)
+        .catch(() => console.warn(`${this.displayName} could not share a web message`))
+        .then(() => this.followWebTurn(session.id, runId, seq, notice => this.notifyTurn(ref, runId, notice))),
+    }
+  }
+
+  /** Whether a web message sent now would be shared, for the composer's hint. */
+  async sharesWebMessages(session: Pick<Session, "id" | "userId" | "teamId">) {
+    const thread = await this.startedConversation(session)
+    return !!thread && this.canRead(thread.ref, thread.senderId)
+  }
+
+  private async canRead(ref: ConversationRef, senderId: string) {
+    return ref.direct || await this.isMember?.(ref, senderId) === true
+  }
+
+  /** The conversation this session is bound to, addressed by the last message it received from there. */
+  private async startedConversation(session: Pick<Session, "id" | "userId" | "teamId">) {
+    const installation = await this.currentInstallation()
+    if (!installation) return
+    const bindings = await this.messages.conversations(installation, { id: session.userId, teamId: session.teamId })
+    const binding = bindings.find(item => item.sessionId === session.id)
+    const sender = binding && await this.messages.storedLinkedSender(installation, session, binding.senderId)
+    if (!sender) return
+    const sources = (await this.store.listEvents(session.id)).map(event => event.payload.source as Record<string, string> | undefined)
+    const source = sources.findLast(item => item?.kind === this.id
+      && (item.threadTs ? `${item.channel}:${item.threadTs}` : item.channel) === binding.conversationId)
+    if (!source) return
+    const ref: ConversationRef = {
+      surface: this.id, installation, conversation: source.channel, direct: source.delivery === "dm",
+      ...(source.threadTs && { thread: source.threadTs }),
+    }
+    return { ref, senderId: sender.senderId, linkId: sender.linkId }
+  }
+
+  private async shareWebMessage(ref: ConversationRef, sessionId: string, runId: string, seq: number) {
+    const { text, uploads } = (await this.store.listEvents(sessionId, seq - 1, 1, seq))[0]?.payload ?? {}
+    // Attachments stay in Moyai. So does the text the composer fills in for a message with nothing else.
+    if (typeof text !== "string" || !text.trim() || (uploads && text === ATTACHMENT_PROMPT)) return
+    await this.deliverTurnReply(`${this.id}:turn:${runId}:web:${seq}`, ref, runId, `Sent from Moyai:\n\n${text.trim()}`)
+  }
+
+  /** Reports a web turn live. A follow-up steered into a turn already being reported joins it. */
+  protected async followWebTurn(sessionId: string, runId: string, cursor: number,
+    notify: (notice: TurnNotice | "started") => Promise<void>) {
+    if (this.following.has(runId)) return
+    this.following.add(runId)
+    try {
+      await this.messages.followTurn(sessionId, runId, cursor, this.abort.signal, (_, notice) => notify(notice))
+    } catch {
+      console.warn(`${this.displayName} delivery of a web turn failed`)
+    } finally {
+      this.following.delete(runId)
+    }
+  }
+
   /** Shows a turn's progress and output in the conversation it came from. */
   protected async notifyTurn(ref: ConversationRef, runId: string, notice: TurnNotice | "started") {
     if (notice === "started") return this.startTyping(ref, runId)
@@ -242,7 +330,8 @@ export abstract class AgentChatSurface {
   /**
    * Sends a turn's output only while the owner who queued it is still linked
    * with the same account link. Checked before every attempt, including retries,
-   * so `unlink` stops the rest of a running turn's replies.
+   * so `unlink` stops the rest of a running turn's replies. A web turn also needs the
+   * session to still hold the conversation and the owner to still be in it.
    */
   private deliverTurnReply(key: string, ref: ConversationRef, runId: string, reply: string | AgentChatReply) {
     return this.deliverReply(key, ref, reply, async () => {
@@ -251,7 +340,13 @@ export abstract class AgentChatSurface {
       const session = run && await this.store.getSession(run.sessionId)
       const sender = session && await this.messages.linkedSender(ref.installation,
         { userId: session.userId, teamId: session.teamId }, owner.senderId)
-      if (!owner || sender?.linkId !== owner.linkId) throw new OwnerUnlinked()
+      if (!owner || !session || sender?.linkId !== owner.linkId) throw new ReplyWithheld("The turn's owner is no longer linked.")
+      if (!owner.web) return
+      const conversationId = ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation
+      if (!await this.messages.ownsConversation(ref.installation, owner.senderId, conversationId, session)
+        || !await this.canRead(ref, owner.senderId)) {
+        throw new ReplyWithheld("The turn's owner no longer shares this conversation.")
+      }
     })
   }
 
@@ -343,8 +438,8 @@ export abstract class AgentChatSurface {
           released = error instanceof UnpublishedDeliveryError || this.isRejected(error)
           throw error
         }), beforeSend && (() => beforeSend().catch(error => {
-          // Nothing was sent. A transient check failure is retried; a definite unlink is not.
-          released = !(error instanceof OwnerUnlinked)
+          // Nothing was sent. A transient check failure is retried; a definite refusal is not.
+          released = !(error instanceof ReplyWithheld)
           throw error
         })))
       } catch (error) {
@@ -375,7 +470,5 @@ export abstract class AgentChatSurface {
   }
 }
 
-/** The turn's owner unlinked or relinked after it was queued, so its output stays in Moyai. */
-class OwnerUnlinked extends Error {
-  constructor() { super("The turn's owner is no longer linked.") }
-}
+/** The turn's owner unlinked, relinked or left the conversation after it was queued, so its output stays in Moyai. */
+class ReplyWithheld extends Error {}

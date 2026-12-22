@@ -163,3 +163,13 @@ test("prompts, other bots and unknown slash text never become commands", () => {
   assert.equal(parseSlackCommand("allow <@U3>", bot), undefined)
   assert.equal(parseSlackCommand("/deploy the fix", bot), undefined)
 })
+
+test("pin commands take either prefix, and a sentence after them stays a prompt", () => {
+  for (const [keyword, pinned] of [["pin", true], ["unpin", false]] as const) {
+    assert.deepEqual(parseSlackCommand(`!${keyword}`, bot), { action: "pin", pinned })
+    assert.deepEqual(parseSlackCommand(`/${keyword}`, bot), { action: "pin", pinned })
+    assert.deepEqual(parseSlackCommand(`<@U1> /${keyword}`, bot), { action: "pin", pinned })
+    assert.equal(parseSlackCommand(keyword, bot), undefined)
+    assert.equal(parseSlackCommand(`<@U1> /${keyword} the lodash version`, bot), undefined)
+  }
+})

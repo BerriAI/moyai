@@ -80,40 +80,56 @@ export function goalSessions(sessions: Session[]) {
     .sort((a, b) => b.goal.updatedAt.localeCompare(a.goal.updatedAt))
 }
 
+/** The session at the top of a parent chain. A missing or looping parent ends the walk. */
+function rootOf(session: Session, byId: ReadonlyMap<string, Session>) {
+  let root = session
+  for (const seen = new Set([root.id]); root.parentSessionId; seen.add(root.id)) {
+    const parent = byId.get(root.parentSessionId)
+    if (!parent || seen.has(parent.id)) break
+    root = parent
+  }
+  return root
+}
+
 /**
  * Sessions that belong on the list of personal work. A bot's chat, its tasks and the
  * threads it runs live on the bot's page, so anything rooted in a bot session is left out.
- * Work a personal session handed to a bot stays, nested under that session.
+ * Work a personal session handed to a bot stays, nested under that session. A teammate's
+ * session stays too: their bot's page does not list it for anyone else.
  */
 export function personalSessions(sessions: Session[]) {
   const byId = new Map(sessions.map(session => [session.id, session]))
   return sessions.filter(session => {
-    let root = session
-    for (const seen = new Set([root.id]); root.parentSessionId; seen.add(root.id)) {
-      const parent = byId.get(root.parentSessionId)
-      if (!parent || seen.has(parent.id)) break
-      root = parent
-    }
+    if (session.sharedBy) return true
+    const root = rootOf(session, byId)
     return !root.botId && !root.isBotChat
   })
 }
 
-/** The open session when it belongs beside its bot: the bot's chat, a task, or a thread kept off the list. */
+/** The open session when it is kept off the list above, so it opens beside its bot instead. */
 export function botSession(selected: Session | undefined, personal: readonly Session[]) {
-  return selected?.botId && (selected.isBotChat || selected.taskKey || !personal.includes(selected)) ? selected : null
+  return selected && !personal.includes(selected) ? selected : null
 }
 
-/** A bot's tasks, plus the open session when it is another thread the bot ran. */
+/** What the bot pane lists under a bot: its tasks that are off the personal list, plus the open session. */
 export function botSessions(current: Session, sessions: Session[]) {
-  return sessions.filter(session => !session.isBotChat && (session.id === current.id
-    || (session.taskKey && (session.botId === current.botId || session.parentSessionId === current.id))))
+  const personal = new Set(personalSessions(sessions))
+  // A session under a bot's chat or task may not name the bot itself.
+  const botId = current.botId ?? rootOf(current, new Map(sessions.map(session => [session.id, session]))).botId
+  return sessions.filter(session => !session.isBotChat && !personal.has(session) && (session.id === current.id
+    || (session.taskKey && (session.botId === botId || session.parentSessionId === current.id))))
+}
+
+/** This person's existing chat with a bot. An archived bot cannot start one, but its old chat still opens. */
+export function botChat(botId: string, sessions: Session[]) {
+  return sessions.find(session => session.isBotChat && session.botId === botId && !session.sharedBy)
 }
 
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
   return sessions.map(session => {
     const message = session.lastUserMessage
     const sent = new Date(message?.at ?? session.createdAt)
-    const isSlack = slack.has(session.id)
+    const isSlack = Boolean(session.sharedBy) || slack.has(session.id)
     const text = message?.text ?? ""
     const title = session.titleEdited ? session.title : displayTitle(session.title, isSlack, text)
     // An automatic title is usually just the beginning of the first message.
@@ -183,6 +199,7 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       <span className="session-byline">
         <time className="session-state" data-tone={tone} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
+        {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
         {prs > 0 && <span className="session-prs" aria-label={`${prs} pull request${prs === 1 ? "" : "s"}`}>
           <GitPullRequest size={12} aria-hidden />{prs}</span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
@@ -192,12 +209,13 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
       {session.pinned ? <PinOff size={14} /> : <Pin size={14} />}
     </button>
-    <ActionsMenu name={title}>
+    {/* Only the owner organizes, renames or deletes a session. */}
+    {!session.sharedBy && <ActionsMenu name={title}>
       <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
       <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to folder", session })}><FolderInput size={15} />Move to folder</DropdownMenu.Item>
       <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
       <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
-    </ActionsMenu>
+    </ActionsMenu>}
   </div>
 }
 

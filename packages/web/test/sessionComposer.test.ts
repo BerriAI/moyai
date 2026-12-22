@@ -74,8 +74,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
     })),
   )))
   const form = () => container.querySelector("form.composer")!
-  const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
-    React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop, onSelectOutcome: noop, onArchivedChange: noop }))))
+  const renderCatalog = (props: Partial<React.ComponentProps<typeof BotsPanel>> = {}) => act(() => root.render(React.createElement(MemoryRouter, null,
+    React.createElement(BotsPanel, { accountId: "alex", sessions: [], toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop, onSelectOutcome: noop, onArchivedChange: noop, ...props }))))
   const renderProfiles = (props: Partial<React.ComponentProps<typeof ProfilesSettings>> = {}) => act(() => root.render(
     React.createElement(ProfilesSettings, {
       profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,
@@ -1041,6 +1041,27 @@ test("All Bots separates the owner's bots from bots shared with them", async t =
   assert.doesNotMatch(container.querySelector('[aria-label="Mine"]')!.textContent, /Shared reviewer/)
   assert.match(container.querySelector('[aria-label="Shared with me"]')!.textContent, /Shared reviewer/)
   assert.doesNotMatch(container.textContent, /org-visible|Show all/)
+})
+
+test("an archived bot's old chat opens from the Archived list without restoring the bot", async t => {
+  const { bot, chat } = botChat()
+  const requests: string[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    requests.push(`${init?.method ?? "GET"} ${path}`)
+    return Response.json({ bots: [{ ...bot, enabled: false }, { ...bot, id: "quiet", name: "Quiet", enabled: false }] })
+  })
+  const opened: string[] = []
+  const { container, renderCatalog } = await sessionView(t)
+  await renderCatalog({ archived: true, sessions: [chat("alex")], onOpenSession: id => opened.push(id) })
+  const [scout, quiet] = [...container.querySelectorAll(".bot-row")]
+  await clickButton(scout, "Open")
+  await clickButton(scout, bot.name)
+  assert.deepEqual(opened, ["alex", "alex"])
+  // A bot this person never chatted with has nothing to open until it is restored.
+  assert.doesNotMatch(quiet.textContent, /Open/)
+  assert.equal([...quiet.querySelectorAll("button")].find(button => button.textContent === "Quiet")?.disabled, true)
+  assert.match(quiet.textContent, /Restore bot/)
+  assert.deepEqual(requests.filter(request => !request.startsWith("GET ")), [])
 })
 
 test("the Product Engineer template defaults to the portable sandbox", async t => {
