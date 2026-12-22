@@ -40,6 +40,7 @@ import {
   Upload,
   RunnerActivitySchema,
   RUNNER_BOOT_ID_HEADER,
+  RUNNER_BUSY_CODE,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
@@ -2670,6 +2671,18 @@ export class SessionOrchestrator {
                 turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: sandboxReclaimed })
                 await finish("failed", sandboxReclaimed, undefined, session)
                 return
+              }
+            }
+            if (response.status === 409 && admissionScope) {
+              // A typed busy conflict was rejected before any admission on the runner:
+              // our reservation (scope, session, writer epoch) is intact and nothing ran,
+              // so the turn retries with admission backoff instead of failing. Every
+              // other 409 keeps its stale-writer fencing semantics.
+              const conflict = await response.clone().json().catch(() => undefined) as { code?: string } | undefined
+              if (conflict?.code === RUNNER_BUSY_CODE) {
+                // Prepared MCP cancellation also fences this run ID, which must stay retryable.
+                cancelPreparedMcp = undefined
+                throw new RunnerBusy("The runner workspace is busy with a checkpoint or restore")
               }
             }
             if (recovery?.submitted) {
