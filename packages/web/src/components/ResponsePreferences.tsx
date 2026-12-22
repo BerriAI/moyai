@@ -78,7 +78,7 @@ export function TeamInstructions({ teams, onSaved }: { teams: TeamSummary[]; onS
   return <div className="settings-section-group">
     <h3 className="settings-subheading">Team instructions</h3>
     <Field label="Team">
-      <select aria-label="Team" value={team.id} onChange={event => setSelected(event.target.value)}>
+      <select className="management-input" aria-label="Team" value={team.id} onChange={event => setSelected(event.target.value)}>
         {teams.map(({ id, alias }) => <option key={id} value={id}>{alias ? `${alias} (${id})` : id}</option>)}
       </select>
     </Field>
