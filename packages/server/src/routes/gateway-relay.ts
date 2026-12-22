@@ -436,7 +436,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         }
         const armIdleTimeout = () => setTimeout(() => abort.abort(new GatewayIdleTimeout()), idleTimeoutMs)
         const idleError = () => abort.signal.reason instanceof GatewayIdleTimeout ? abort.signal.reason : undefined
-        const streamingModel = modelRelay && (gemini || (request.body as { stream?: unknown } | undefined)?.stream === true)
+        const streamRequested = requested?.input instanceof FormData
+          ? requested.input.get("stream") === "true"
+          : (request.body as { stream?: unknown } | undefined)?.stream === true
+        const streamingModel = modelRelay && (gemini || streamRequested)
         const onUpstreamRequest = streamingModel ? () => {
           abort.signal.throwIfAborted()
           const timer = armIdleTimeout()

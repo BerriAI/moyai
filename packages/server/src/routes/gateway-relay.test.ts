@@ -184,17 +184,38 @@ it("denies inline MCP for all service turns and applies the service model policy
 })
 
 it("preserves upstream media types, parameters and bytes for script transcriptions", async t => {
+  const previous = process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+  process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = "30"
+  t.after(() => {
+    if (previous === undefined) delete process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS
+    else process.env.MOYAI_GATEWAY_IDLE_TIMEOUT_MS = previous
+  })
   const server = await createServer({ config })
   t.after(() => server.close())
   const { app, store } = server
   const login = new GatewayLogin(config, store)
   const gateway = new LiteLLMGateway(config, delegated(login, store))
   let upstream: Response
-  t.mock.method(globalThis, "fetch", async (url: string) => {
+  let slow = false
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     if (url === `${issuer}/token`) return Response.json(token)
     if (url === `${issuer}/v1/models`) return Response.json({ data: [{ id: "whisper" }] })
     if (url === `${issuer}/model/info`) return Response.json({ data: [] })
     assert.equal(url, `${issuer}/v1/audio/transcriptions`)
+    if (slow) {
+      const signal = init.signal!
+      return new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", aborted)
+          resolve(Response.json({ text: "Café" }))
+        }, 120)
+        const aborted = () => {
+          clearTimeout(timer)
+          reject(signal.reason)
+        }
+        signal.addEventListener("abort", aborted, { once: true })
+      })
+    }
     return upstream
   })
   const { url, flow } = await login.begin()
@@ -235,6 +256,18 @@ it("preserves upstream media types, parameters and bytes for script transcriptio
     assert.equal(res.headers["x-content-type-options"], "nosniff")
     assert.equal(res.headers["content-security-policy"], "default-src 'none'; sandbox")
     assert.deepEqual(res.rawPayload, bytes)
+  }
+  slow = true
+  form.set("response_format", "json")
+  for (const [stream, status] of [["false", 200], ["true", 504]] as const) {
+    form.set("stream", stream)
+    const encoded = new Response(form)
+    const res = await app.inject({
+      method: "POST", url: "/api/internal/gateway/scripts/v1/audio/transcriptions",
+      headers: { authorization: `Bearer ${access.gatewayScriptToken}`, "content-type": encoded.headers.get("content-type")! },
+      payload: Buffer.from(await encoded.arrayBuffer()),
+    })
+    assert.equal(res.statusCode, status, res.body)
   }
 })
 
