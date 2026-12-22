@@ -440,7 +440,12 @@ export class LiteLLMGateway {
     userId?: string,
     revision?: string,
     scope?: "sender",
-    { includeAutoRouterLabels = true, fallbackDefaultModel }: { includeAutoRouterLabels?: boolean; fallbackDefaultModel?: string } = {},
+    { includeAutoRouterLabels = true, fallbackDefaultModel, fallback = true }: {
+      includeAutoRouterLabels?: boolean
+      fallbackDefaultModel?: string
+      /** False when absence from the list must mean the gateway lacks the model, so a failed discovery throws. */
+      fallback?: boolean
+    } = {},
   ): Promise<ModelEntry[]> {
     const connection = await this.settings?.current()
     if (this.settings && !connection) return []
@@ -461,7 +466,7 @@ export class LiteLLMGateway {
             if (!requestRevision.endsWith(":" + personal.revision)) throw new SignInRequired()
           }
           const key = JSON.stringify([account?.user.id ?? userId, account?.user.teamId, requestRevision,
-            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels, fallbackDefaultModel])
+            connection?.url ?? this.config.litellmApiUrl ?? this.baseUrl, connection?.revision, includeAutoRouterLabels, fallbackDefaultModel, fallback])
           const models = await this.cachedModelCatalog(key, async preventCaching => {
             const res = await this.catalog(userId, "/v1/models", requestRevision, () => { upstream = true })
             upstream = true
@@ -499,7 +504,7 @@ export class LiteLLMGateway {
                 if (!models.some((m) => m.id === extra.id)) models.unshift(extra)
               }
             }
-            if (!models.length) return this.fallbackModels(fallbackDefaultModel)
+            if (!models.length) return fallback ? this.fallbackModels(fallbackDefaultModel) : []
             const metadata = await this.modelMetadata()
             if (!metadata) preventCaching()
             return models.filter(({ id }) => metadata?.get(id)?.chat !== false)
@@ -524,6 +529,7 @@ export class LiteLLMGateway {
             console.warn("LiteLLM model discovery failed", { source, type, status })
             throw Object.assign(new Error("Could not load your LiteLLM models."), { statusCode: 502 })
           }
+          if (!fallback) throw error
           return this.fallbackModels(fallbackDefaultModel)
         }
       },

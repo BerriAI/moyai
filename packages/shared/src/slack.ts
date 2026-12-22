@@ -306,9 +306,9 @@ export function slackThreadUrl(page: Pick<SlackThreadPage, "channel" | "threadTs
 export const SLACK_COMMAND_KEYWORDS = ["model", "agent", "harness", "effort", "profile", "profiles", "help", "commands", "allow", "revoke", "flag", "feedback", "goal"] as const
 
 export const SLACK_COMMANDS_SUMMARY =
-  "Slack thread commands work as a thread reply, sent bare (`!model`) or tagged (`@Moyai !model`); the `!` prefix avoids Slack's own slash commands, and `/`-prefixed text goes to the coding harness as a prompt: " +
+  "Slack commands work in a thread or a DM with Moyai, sent bare (`!model`) or tagged (`@Moyai !model`); every command also takes `/` when tagged (`@Moyai /model`), but Slack intercepts a bare `/model`, so use `!` there, and other `/`-prefixed text such as `/review` goes to the coding harness as a prompt: " +
   "`!model` (show current harness and model, with a dropdown plus Save button), " +
-  "`!model <model-id>` (switch model from the next turn), " +
+  "`!model <model-id>` (switch model from the next turn; the provider prefix is optional), " +
   "`!harness` (pick a harness from a dropdown and tap Save to switch; legacy alias `!agent`), " +
   "`!harness <harness> [model-id]` (switch harnesses in a linked session), " +
   "`!effort` (show this session’s reasoning effort, with a dropdown plus Save button when the model supports levels), " +

@@ -4,6 +4,7 @@ import { watchTurn } from "./turn-watch.js"
 import { approvalReference, type Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice, WorkspaceReply } from "../workspace/messages.js"
+import { unthreadedDM } from "./sync.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
 import type { SlackClick } from "./profiles.js"
 import type { SlackWorkspaceSessions } from "./commands.js"
@@ -16,7 +17,6 @@ interface Watch extends Destination {
 }
 
 const leaseMs = 60_000
-const unthreadedDM = "0.0"
 
 const messages = {
   failed: "The task failed. Open the session in Moyai for details.",

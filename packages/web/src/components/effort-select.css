@@ -3,9 +3,23 @@
   flex-shrink: 0;
 }
 
+.effort-glyph rect {
+  fill: color-mix(in srgb, var(--ui-muted) 55%, transparent);
+  transition: fill 0.12s ease-out;
+}
+
+.effort-glyph rect.lit {
+  fill: var(--ui-muted);
+}
+
+.effort-trigger[aria-expanded="true"] .effort-glyph rect.lit,
+.effort-trigger:hover .effort-glyph rect.lit {
+  fill: var(--ui-foreground);
+}
+
 .effort-menu {
-  width: 220px;
-  padding: 12px 14px;
+  width: 248px;
+  padding: 14px 16px 16px;
 }
 
 .effort-head {
@@ -17,13 +31,13 @@
 
 .effort-current {
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--ui-accent);
 }
 
 .effort-reset {
   position: absolute;
-  right: 0;
+  right: -4px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -34,6 +48,7 @@
   background: none;
   color: var(--ui-muted);
   cursor: pointer;
+  transition: background 0.12s ease-out, color 0.12s ease-out;
 }
 
 .effort-reset:hover:not(:disabled) {
@@ -42,7 +57,7 @@
 }
 
 .effort-reset:disabled {
-  opacity: 0.4;
+  opacity: 0.35;
   cursor: default;
 }
 
@@ -56,79 +71,100 @@
   white-space: nowrap;
 }
 
+/* Codex-style slider: a thick pill rail with the stops inside it, a blue fill
+   gliding up to the chosen stop and a large white thumb over the rail edges. */
 .effort-track {
   position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin: 12px 2px 4px;
-  height: 20px;
+  height: 30px;
+  margin: 14px 0 0;
 }
 
 .effort-rail,
 .effort-fill {
   position: absolute;
   left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  height: 8px;
-  border-radius: 4px;
+  top: 3px;
+  bottom: 3px;
+  border-radius: 999px;
   pointer-events: none;
 }
 
 .effort-rail {
   right: 0;
-  background: var(--ui-hover);
+  background: var(--ui-secondary);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.08);
 }
 
 .effort-fill {
-  background: var(--ui-accent);
+  background: var(--ui-primary);
+  transition: width 0.16s ease-out;
+}
+
+.effort-thumb {
+  position: absolute;
+  top: 50%;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: #fff;
+  border: 1px solid rgb(0 0 0 / 0.08);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.24), 0 2px 8px rgb(0 0 0 / 0.16);
+  transform: translate(-50%, -50%);
+  transition: left 0.16s ease-out;
+  pointer-events: none;
+  z-index: 2;
 }
 
 .effort-stop {
-  position: relative;
-  z-index: 1;
+  position: absolute;
+  top: 50%;
+  z-index: 3;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: none;
   background: none;
   cursor: pointer;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+}
+
+.effort-stop:focus-visible {
+  /* The transparent outline stays invisible here but is repainted in a system
+     color under forced-colors mode, where the box shadow is dropped. */
+  outline: 2px solid transparent;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent) 70%, transparent);
 }
 
 .effort-stop .effort-dot {
-  width: 4px;
-  height: 4px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
-  background: var(--ui-muted);
-  transition: transform 0.1s ease;
+  background: color-mix(in srgb, var(--ui-muted) 70%, transparent);
+  transition: transform 0.12s ease-out, background 0.16s ease-out, opacity 0.16s ease-out;
 }
 
 .effort-stop.reached .effort-dot {
-  background: color-mix(in srgb, var(--ui-accent) 40%, white);
+  background: rgb(255 255 255 / 0.7);
 }
 
 .effort-stop.selected .effort-dot {
-  width: 16px;
-  height: 16px;
-  background: white;
-  box-shadow: 0 1px 3px rgb(0 0 0 / 0.35);
+  opacity: 0;
 }
 
-.effort-stop:hover .effort-dot {
-  transform: scale(1.5);
+.effort-stop:hover:not(.selected) .effort-dot {
+  transform: scale(1.7);
 }
 
-.effort-stop.selected:hover .effort-dot {
-  transform: none;
-}
-
-.effort-ends {
-  display: flex;
-  justify-content: space-between;
-  font-size: 11px;
-  color: var(--ui-muted);
+@media (prefers-reduced-motion: reduce) {
+  .effort-fill,
+  .effort-thumb,
+  .effort-stop .effort-dot,
+  .effort-glyph rect,
+  .effort-reset {
+    transition: none;
+  }
 }
