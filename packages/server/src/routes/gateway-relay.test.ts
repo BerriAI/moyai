@@ -988,6 +988,11 @@ describe("gateway-relay tracing", () => {
       "gen_ai.request.model": session.modelId, "url.path": "/v1/messages", "moyai.first_token.kind": "thinking",
     })
     assert.deepEqual(firstToken.endTime, relaySpan.events.find(event => event.name === "sse.first_content")?.time)
+    const modelFirst = exporter.getFinishedSpans().find(s => s.name === "moyai.run.model_first_token")
+    assert.equal(modelFirst?.attributes["moyai.first_token.kind"], "thinking")
+    assert.equal(modelFirst?.attributes["moyai.run_id"], run.id)
+    assert.equal(modelFirst?.events[0]?.name, "model_first_token")
+    assert.deepEqual(modelFirst?.startTime, firstToken.endTime)
 
     // No SSE body content, model names, thought text, or auth values must appear in span attributes or events.
     const spanJson = JSON.stringify({ attributes: relaySpan.attributes, events: relaySpan.events })

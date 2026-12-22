@@ -20,7 +20,7 @@ import { gatewayRoot } from "../gateway/url.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
-import { extractTraceContext, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
+import { extractTraceContext, getTracer, injectTraceHeaders, recordRunTiming, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
@@ -399,7 +399,10 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           firstTokenSpan = undefined
         }
         const abortFirstToken = () => endFirstToken(SpanStatusCode.ERROR)
-        const onFirstToken = (kind: string, receivedAt: number) => endFirstToken(SpanStatusCode.OK, kind, receivedAt)
+        const onFirstToken = (kind: string, receivedAt: number) => {
+          if (firstTokenSpan && !script) recordRunTiming(store, run, "model", kind, receivedAt, relayCtx)
+          endFirstToken(SpanStatusCode.OK, kind, receivedAt)
+        }
         let spanEnded = false
         const endSpan = (err?: unknown) => {
           if (spanEnded) return
