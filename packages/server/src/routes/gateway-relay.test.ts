@@ -287,6 +287,12 @@ it("relays every inference route to scripts and leaves management routes unreach
     "/skill-hub/skills/upload", "/v1/x/%2e%2e/%2e%2e/mcp", "/v1//mcp", "/v1/%5cmcp"]) {
     assert.equal((await send("POST", path, {})).statusCode, 403, path)
   }
+  // Moyai's own management and skills handlers use the login itself, so scripts must never enter them.
+  assert.equal(calls.length, 0)
+  for (const [path, body] of [["/v1/management", { group: "discover" }], ["/v1/skills", { action: "search", query: "", offset: 0 }]] as const) {
+    assert.equal((await send("POST", path, body)).json().id, "video_1", path)
+  }
+  assert.deepEqual(calls.splice(0).map(({ url }) => url), ["/v1/management", "/v1/skills"], "forwarded for LiteLLM to authorize")
   const smuggled = JSON.stringify({ model: "seedance", api_base: "https://example.test" })
   for (const type of ["text/plain", "application/octet-stream", "application/problem+json"]) {
     assert.equal((await send("POST", "/v1/videos", smuggled, type)).statusCode, 400, type)
@@ -321,7 +327,7 @@ it("relays every inference route to scripts and leaves management routes unreach
   calls.length = 0
 
   // The original routes keep using the login itself, with no key to create.
-  assert.equal((await send("POST", "/v1/embeddings", { model: "seedance" })).statusCode, 200)
+  assert.equal((await send("POST", "/v1/embeddings?user=a", { model: "seedance" })).statusCode, 200)
   assert.notEqual(calls[0].auth, "Bearer sk-inference")
   assert.equal(calls.length, 1)
   // A key deleted in LiteLLM is replaced on the next request.

@@ -291,7 +291,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const direct = script && !catalog && (!requested?.model || !path.startsWith("/v1/"))
         const modelId = requested?.model ?? run.modelId
 
-        if (path === managementPath) {
+        // A script's path is whatever it asked for, so only the registered route selects an internal handler.
+        if (route === managementPath) {
           const selection = session.botId ? (await BotPolicy.load(store, session))?.mcpSelection : undefined
           const mcpEnabled = !Array.isArray(selection)
           const permitted = async () => {
@@ -317,7 +318,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             })
         }
 
-        if (path === skillsPath) {
+        if (route === skillsPath) {
           reply.header("cache-control", "private, no-store")
           const input = skillRequest.parse(request.body)
           if (input.action === "search") {

@@ -258,7 +258,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
   async scriptRequest(userId: string, path: string, init: RequestInit, revision?: string): Promise<Response> {
     // Checked on every request, so a key is reused only while its exact sign-in and team are active.
     const { login, user, revision: current } = await this.exchangeAccount(userId, revision)
-    if (identityRoutes.has(path) || await login.routeLimited?.(userId, revision)) {
+    if (identityRoutes.has(path.split("?", 1)[0]) || await login.routeLimited?.(userId, revision)) {
       return login.request(userId, path, init, revision)
     }
     const connection = await this.gateway?.current()
