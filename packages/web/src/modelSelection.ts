@@ -1,5 +1,5 @@
 import { looksLikeAutoRouterModel } from "@moyai/shared"
-import type { SessionPreference, SessionProfiles } from "@moyai/shared"
+import type { ReasoningEffort, SessionPreference, SessionProfiles } from "@moyai/shared"
 import type { SessionDefaults } from "./v2-api"
 
 const NON_CHAT_MODEL = /(?:^|\/)(?:tts-|whisper|text-embedding|dall-e|gpt-image|gpt-audio|gpt-realtime|gpt-live|gpt-transcribe|omni-moderation|ft:|sora-|container$)/i
@@ -145,6 +145,18 @@ export function draftSessionOptions(
     harnessId: draftChoice?.harnessId ?? defaults?.harnessId,
     modelId: modelId || undefined,
   }
+}
+
+/** Returns the saved reasoning effort only when starting on the same model it was saved for (and the model still offers it). */
+export function preferredEffortForModel(
+  modelId: string,
+  preferredModelId?: string,
+  preferredReasoningEffort?: ReasoningEffort | null,
+  supportedEfforts?: readonly ReasoningEffort[],
+): ReasoningEffort | null {
+  if (!preferredReasoningEffort || !modelId || modelId !== preferredModelId) return null
+  if (supportedEfforts && !supportedEfforts.includes(preferredReasoningEffort)) return null
+  return preferredReasoningEffort
 }
 
 export function selectDraftHarness(

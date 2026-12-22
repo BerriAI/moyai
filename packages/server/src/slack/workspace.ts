@@ -355,7 +355,7 @@ export class SlackWorkspace extends AgentChatSurface {
     private readonly respondInteraction = respondToInteraction,
     listEfforts?: SlackEffortCatalog,
   ) {
-    super(slackDefinition, store, config, sessions, { login, isActive, listModels })
+    super(slackDefinition, store, config, sessions, { login, isActive, listModels, listEfforts })
     this.sessionSecret = config.sessionSecret
     this.providedApp = config.slackApp
     this.managed = new ManagedApps(store, this.box, this, this.publicUrl, this.sessionSecret)

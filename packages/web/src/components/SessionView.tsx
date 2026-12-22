@@ -79,6 +79,7 @@ interface SessionViewProps {
   onChangeModel: (id: string) => void | Promise<void>
   selectedEffort?: ReasoningEffort | null
   onChangeEffort?: (effort: ReasoningEffort | null) => void | Promise<void>
+  onEffortsChange?: (efforts: ReasoningEffort[] | undefined) => void
   onSubmitPrompt: (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => Promise<void>
   hasRuns: boolean
   onStartBacklog: (draft: NonNullable<Session["backlogDraft"]>) => Promise<void>
@@ -126,6 +127,7 @@ export function SessionView({
   onChangeModel,
   selectedEffort = null,
   onChangeEffort,
+  onEffortsChange,
   onSubmitPrompt,
   hasRuns,
   onStartBacklog,
@@ -402,7 +404,8 @@ export function SessionView({
             }))}
             onChange={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }} />
           {onChangeEffort && <EffortSelect modelId={selectedModel} value={selectedEffort}
-            disabled={blocked} onChange={effort => void perform(async () => onChangeEffort(effort))} />}
+            disabled={blocked} onEffortsChange={onEffortsChange}
+            onChange={effort => void perform(async () => onChangeEffort(effort))} />}
         </div>
         {controls.stop.visible &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}

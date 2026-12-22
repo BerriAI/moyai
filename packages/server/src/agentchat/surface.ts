@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises"
-import { hasVisibleText, type Session } from "@moyai/shared"
+import { hasVisibleText, type ReasoningEffort, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
@@ -20,11 +20,14 @@ export { defineChatSurface, type AgentChatDefinition, type ReplyContext } from "
 export type AgentChatConfig = Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel"> & HarnessPolicyConfig
 export type ModelCatalog = (userId: string, revision?: string, options?: { includeAutoRouterLabels?: boolean }) =>
   Promise<readonly { id: string }[]>
+export type EffortCatalog = (modelId: string, userId: string, revision?: string) =>
+  Promise<ReasoningEffort[] | undefined>
 
 export interface AgentChatDeps {
   login?: SenderLogin
   isActive?: (directoryId: string) => Promise<boolean>
   listModels?: ModelCatalog
+  listEfforts?: EffortCatalog
 }
 
 const typingEveryMs = 3_000
@@ -80,7 +83,7 @@ export abstract class AgentChatSurface {
     this.box = new SecretBox(config.sessionSecret)
     this.publicUrl = stripTrailingSlashes(config.publicUrl)
     this.messages = new WorkspaceMessages({ id: definition.id, name: definition.displayName },
-      store, config, sessions, deps.login, deps.isActive, deps.listModels)
+      store, config, sessions, deps.login, deps.isActive, deps.listModels, deps.listEfforts)
   }
 
   get id(): ChatSurfaceId { return this.definition.id }

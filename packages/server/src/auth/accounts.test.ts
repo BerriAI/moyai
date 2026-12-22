@@ -115,12 +115,20 @@ describe("accounts, roles and settings", () => {
       assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, choice)
       assert.equal((await call("GET", "/api/me", admin)).json().sessionPreference, null)
     }
-    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "another-model" })).statusCode, 200)
+    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "another-model", reasoningEffort: "high" })).statusCode, 200)
     assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, profile)
     assert.equal((await save(null)).statusCode, 200)
     const me = (await call("GET", "/api/me", member)).json()
     assert.equal(me.sessionPreference, null)
     assert.equal(me.preferredModelId, "another-model")
+    assert.equal(me.preferredReasoningEffort, "high")
+    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "another-model", reasoningEffort: null })).statusCode, 200)
+    assert.equal((await call("GET", "/api/me", member)).json().preferredReasoningEffort, null)
+    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "another-model", reasoningEffort: "xhigh" })).statusCode, 200)
+    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "third-model" })).statusCode, 200)
+    const afterSwitch = (await call("GET", "/api/me", member)).json()
+    assert.equal(afterSwitch.preferredModelId, "third-model")
+    assert.equal(afterSwitch.preferredReasoningEffort, null)
   })
 
   it("refuses to start without a database, so a restart cannot reopen first-run setup", async () => {

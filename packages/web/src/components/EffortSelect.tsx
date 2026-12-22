@@ -13,6 +13,7 @@ interface EffortSelectProps {
   modelId: string
   value: ReasoningEffort | null
   onChange: (value: ReasoningEffort | null) => void | Promise<void>
+  onEffortsChange?: (efforts: ReasoningEffort[] | undefined) => void
   disabled?: boolean
 }
 
@@ -21,20 +22,31 @@ interface EffortSelectProps {
  * and renders nothing when it takes none. The picked level rides on the session
  * (or the new-session draft); "default" hands control back to the model.
  */
-export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelectProps) {
+export function EffortSelect({ modelId, value, onChange, onEffortsChange, disabled }: EffortSelectProps) {
   const [efforts, setEfforts] = React.useState<ReasoningEffort[]>()
   const [open, setOpen] = React.useState(false)
   const group = React.useId()
+  const onEffortsChangeRef = React.useRef(onEffortsChange)
+  onEffortsChangeRef.current = onEffortsChange
 
   React.useEffect(() => {
     setEfforts(undefined)
+    onEffortsChangeRef.current?.(undefined)
     if (!modelId) return
     // The server caches metadata by gateway and account revision. Reopening the
     // composer after changing settings must consult that cache again.
     const controller = new AbortController()
     api.modelEfforts(modelId, controller.signal).then(
-      result => { if (!controller.signal.aborted) setEfforts(result.efforts) },
-      () => { if (!controller.signal.aborted) setEfforts([]) },
+      result => {
+        if (controller.signal.aborted) return
+        setEfforts(result.efforts)
+        onEffortsChangeRef.current?.(result.efforts)
+      },
+      () => {
+        if (controller.signal.aborted) return
+        setEfforts([])
+        onEffortsChangeRef.current?.([])
+      },
     )
     return () => controller.abort()
   }, [modelId])

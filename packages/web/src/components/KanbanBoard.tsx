@@ -26,7 +26,7 @@ import {
 import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
-import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
+import { draftSessionOptions, preferredEffortForModel, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
 import { EffortSelect } from "./EffortSelect"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
@@ -367,6 +367,8 @@ function NewTaskDialog({
   harnesses,
   models,
   defaults,
+  preferredModelId,
+  preferredReasoningEffort,
   modelsLoading,
   personalDefaultStatus,
   modelError,
@@ -381,6 +383,8 @@ function NewTaskDialog({
   harnesses: HarnessEntry[]
   models: ModelItem[]
   defaults?: SessionDefaults
+  preferredModelId?: string
+  preferredReasoningEffort?: ReasoningEffort | null
   modelsLoading: boolean
   personalDefaultStatus?: ReturnType<typeof draftPreferenceCatalogStatus>
   modelError: string
@@ -407,7 +411,7 @@ function NewTaskDialog({
     setNewFolderName("")
     setPendingFolder(null)
     setDraftChoice(undefined)
-    setDraftEffort(null)
+    setDraftEffort(undefined)
     setError("")
     setBusy(false)
     createdFolderIdRef.current = null
@@ -426,8 +430,12 @@ function NewTaskDialog({
   function selectModel(next: string) {
     setDraftChoice(current => ({ ...current, modelId: next }))
   }
-  const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
-  React.useEffect(() => setDraftEffort(null), [selectedModel])
+  const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null | undefined>(undefined)
+  const [supportedEfforts, setSupportedEfforts] = React.useState<ReasoningEffort[] | undefined>(undefined)
+  React.useEffect(() => setDraftEffort(undefined), [selectedModel])
+  const resolvedDraftEffort = draftEffort !== undefined
+    ? draftEffort
+    : preferredEffortForModel(selectedModel, preferredModelId, preferredReasoningEffort, supportedEfforts)
 
   const folderOptions = React.useMemo(() => {
     if (!pendingFolder || folders.some(folder => folder.id === pendingFolder.id)) return folders
@@ -461,7 +469,7 @@ function NewTaskDialog({
         prompt: prompt.trim(),
         harnessId: options.harnessId,
         modelId: options.modelId,
-        ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
+        ...(resolvedDraftEffort ? { reasoningEffort: resolvedDraftEffort } : {}),
         folderId,
         ...(backlog && { boardStage: "backlog" }),
         operationKey: `op-${crypto.randomUUID()}`,
@@ -569,8 +577,8 @@ function NewTaskDialog({
         )}
 
         {selectedModel && (
-          <EffortSelect modelId={selectedModel} value={draftEffort} disabled={busy}
-            onChange={effort => setDraftEffort(effort)} />
+          <EffortSelect modelId={selectedModel} value={resolvedDraftEffort} disabled={busy}
+            onEffortsChange={setSupportedEfforts} onChange={effort => setDraftEffort(effort)} />
         )}
 
         {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -585,6 +593,8 @@ export function KanbanBoard({
   harnesses,
   models,
   defaults,
+  preferredModelId,
+  preferredReasoningEffort,
   modelsLoading,
   personalDefaultStatus,
   modelError,
@@ -610,6 +620,8 @@ export function KanbanBoard({
   harnesses: HarnessEntry[]
   models: ModelItem[]
   defaults?: SessionDefaults
+  preferredModelId?: string
+  preferredReasoningEffort?: ReasoningEffort | null
   modelsLoading: boolean
   personalDefaultStatus?: ReturnType<typeof draftPreferenceCatalogStatus>
   modelError: string
@@ -925,6 +937,8 @@ export function KanbanBoard({
         harnesses={harnesses}
         models={models}
         defaults={defaults}
+        preferredModelId={preferredModelId}
+        preferredReasoningEffort={preferredReasoningEffort}
         modelsLoading={modelsLoading}
         personalDefaultStatus={personalDefaultStatus}
         modelError={modelError}

@@ -1,4 +1,4 @@
-import { DEFAULT_HARNESSES, preferredHarness, SessionPreferenceSchema, type SessionPreference } from "@moyai/shared"
+import { DEFAULT_HARNESSES, preferredHarness, ReasoningEffortSchema, SessionPreferenceSchema, type ReasoningEffort, type SessionPreference } from "@moyai/shared"
 import { z } from "zod"
 import { findDirectoryUser } from "./auth/accounts.js"
 import type { AppConfig } from "./config.js"
@@ -10,7 +10,16 @@ export const SESSION_DEFAULTS_KEY = "session_defaults"
 const HarnessId = z.string().trim().refine(id => !id || DEFAULT_HARNESSES.some(harness => harness.id === id))
 const ModelId = z.string().trim().max(512)
 
-export const ModelPreferenceInput = z.object({ accountId: z.string().min(1), modelId: ModelId.min(1) })
+export const ModelPreferenceInput = z.object({
+  accountId: z.string().min(1),
+  modelId: ModelId.min(1),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
+})
+
+export interface ModelPreference {
+  modelId: string
+  reasoningEffort: ReasoningEffort | null
+}
 
 /** Where a person's last model pick is kept. Their web and Slack sign-in IDs resolve to one directory row. */
 async function modelPreferenceKey(store: Store, id: string) {
@@ -29,14 +38,23 @@ export async function writeSessionPreference(store: Store, id: string, choice: S
   await store.putSetting(await sessionPreferenceKey(store, id), choice)
 }
 
-/** The model this person last picked on the web or in Slack. */
-export async function preferredModel(store: Store, id: string) {
-  return ModelId.min(1).safeParse((await store.getSetting(await modelPreferenceKey(store, id)))?.value.modelId).data
+/** The model (and optional reasoning effort for it) this person last picked on the web or in Slack. */
+export async function readModelPreference(store: Store, id: string): Promise<ModelPreference | undefined> {
+  const value = (await store.getSetting(await modelPreferenceKey(store, id)))?.value
+  const modelId = ModelId.min(1).safeParse(value?.modelId).data
+  if (!modelId) return undefined
+  const reasoningEffort = ReasoningEffortSchema.safeParse(value?.reasoningEffort).data ?? null
+  return { modelId, reasoningEffort }
 }
 
-/** Makes a model this person picked their starting model for new sessions. */
-export async function rememberModel(store: Store, id: string, modelId: string) {
-  await store.putSetting(await modelPreferenceKey(store, id), { modelId })
+/** The model this person last picked on the web or in Slack. */
+export async function preferredModel(store: Store, id: string) {
+  return (await readModelPreference(store, id))?.modelId
+}
+
+/** Makes a model (and optional reasoning effort for it) this person picked their starting default for new sessions. */
+export async function rememberModel(store: Store, id: string, modelId: string, reasoningEffort?: ReasoningEffort | null) {
+  await store.putSetting(await modelPreferenceKey(store, id), reasoningEffort ? { modelId, reasoningEffort } : { modelId })
 }
 
 export const SessionDefaultsInput = z.object({
