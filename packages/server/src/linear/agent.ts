@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import type { Bot, SessionEvent } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import { stripTrailingSlashes } from "../gateway/url.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { SessionBusy } from "../runtime/lifecycle.js"
 import { SecretBox } from "../workspace/messages.js"
@@ -64,7 +65,7 @@ export class LinearAgent {
   constructor(private readonly options: LinearAgentOptions, private readonly store: Store, private readonly sessions: LinearOrchestrator) {
     this.api = options.api ?? new LinearApi(options.app)
     this.box = new SecretBox(options.sessionSecret, "moyai-linear-v1")
-    this.publicUrl = options.publicUrl.replace(/\/+$/, "")
+    this.publicUrl = stripTrailingSlashes(options.publicUrl)
     this.busyPollMs = options.busyPollMs ?? BUSY_POLL_MS
   }
 
