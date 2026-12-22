@@ -527,7 +527,7 @@ export function registerSessionRoutes(
     const shared = await slack?.webMessage({ id, userId: user.id, teamId: user.teamId })
     const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
-      modelId: input.modelId, onQueued: shared?.onQueued,
+      modelId: input.modelId, reasoningEffort: input.reasoningEffort, onQueued: shared?.onQueued,
     })
     if (steered) {
       if (steered.outcome === "injected") {
