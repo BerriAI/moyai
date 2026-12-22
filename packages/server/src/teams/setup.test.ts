@@ -84,24 +84,25 @@ function microsoft(options: {
   return { fetcher, calls }
 }
 
-function setupWith(ms: ReturnType<typeof microsoft>) {
+const tick = () => new Promise<void>(resolve => setTimeout(resolve, 1))
+
+function setupWith(ms: Pick<ReturnType<typeof microsoft>, "fetcher">) {
   const store = new MemoryStore()
   const teams = new TeamsChat(undefined, store, config, {} as WorkspaceSessions, {}, ms.fetcher)
-  let clock = Date.now()
-  const setup = new TeamsSetup(teams, { clientId: setupClient, publicUrl, fetch: ms.fetcher, sleep: async () => {}, now: () => clock })
+  const replica = () => new TeamsSetup(teams, { clientId: setupClient, publicUrl, fetch: ms.fetcher, sleep: async () => {}, pause: tick })
+  const setup = replica()
   /** Polls like the admin's page until the run needs the admin or ends. */
-  const settle = async (id: string, owner = "admin-1") => {
+  const settle = async (id: string, owner = "admin-1", on = setup) => {
     let view: TeamsSetupView
     for (let i = 0; ; i++) {
-      clock += 6000
-      view = await setup.view(id, owner)
+      view = await on.view(id, owner)
       assert.doesNotMatch(JSON.stringify(view), secrets)
       if (view.state !== "sign_in" && view.state !== "working") return view
-      assert.ok(i < 200, "setup didn't settle")
-      await new Promise(resolve => setTimeout(resolve, 1))
+      assert.ok(i < 500, "setup didn't settle")
+      await tick()
     }
   }
-  return { teams, setup, settle }
+  return { teams, setup, settle, replica }
 }
 
 const provisioning = (calls: Call[]) => calls
@@ -119,11 +120,7 @@ test("Teams setup: device code sign-in, then the bot is created, published and s
     const device = ms.calls[0]
     assert.deepEqual(device.form, { client_id: setupClient, scope: "https://graph.microsoft.com/.default offline_access" })
 
-    // Before the polling interval passes, the page's checks don't reach Microsoft.
-    assert.equal((await setup.view(started.id, "admin-1")).state, "sign_in")
-    assert.equal((await setup.view(started.id, "admin-1")).state, "sign_in")
     const polls = () => ms.calls.filter(call => call.form?.grant_type === "urn:ietf:params:oauth:grant-type:device_code").length
-    assert.equal(polls(), 1)
     await assert.rejects(setup.view(started.id, "another-admin"), /has ended/)
 
     const done = await settle(started.id)
@@ -235,8 +232,8 @@ test("Teams setup: with several subscriptions the admin picks one; with none, se
     const { id } = await setup.start("admin-1", null)
     const choose = await settle(id)
     assert.deepEqual(choose, { id, state: "choose_subscription", subscriptions: [{ id: "sub-1", name: "Engineering" }, { id: "sub-2", name: "Sandbox" }] })
-    assert.throws(() => setup.chooseSubscription(id, "admin-1", "sub-3"), /Choose one of your Azure subscriptions/)
-    setup.chooseSubscription(id, "admin-1", "sub-2")
+    await assert.rejects(setup.chooseSubscription(id, "admin-1", "sub-3"), /Choose one of your Azure subscriptions/)
+    await setup.chooseSubscription(id, "admin-1", "sub-2")
     const done = await settle(id)
     assert.equal(done.state, "done")
     assert.ok(ms.calls.some(call => call.url.startsWith("https://management.azure.com/subscriptions/sub-2/resourceGroups/moyai/")))
@@ -267,12 +264,88 @@ test("Teams setup: declined or expired sign-in ends the run", async () => {
   }
 })
 
+test("Teams setup: another replica can show, continue and cancel a run", async () => {
+  const ms = microsoft({ subscriptions: [
+    { subscriptionId: "sub-1", displayName: "Engineering", state: "Enabled" },
+    { subscriptionId: "sub-2", displayName: "Sandbox", state: "Enabled" },
+  ] })
+  const { teams, setup, settle, replica } = setupWith(ms)
+  const other = replica()
+  try {
+    const { id } = await setup.start("admin-1", null)
+    assert.equal((await other.view(id, "admin-1")).state, "sign_in")
+    assert.equal((await settle(id, "admin-1", other)).state, "choose_subscription")
+    await other.chooseSubscription(id, "admin-1", "sub-2")
+    const done = await settle(id, "admin-1", other)
+    assert.equal(done.state, "done", JSON.stringify(done))
+    assert.equal((await teams.status()).clientId, botAppId)
+
+    const next = await setup.start("admin-1", (await teams.status()).revision)
+    await other.cancel(next.id, "admin-1")
+    await assert.rejects(setup.view(next.id, "admin-1"), /has ended/)
+  } finally {
+    await teams.close()
+  }
+})
+
+test("Teams setup: cancelling while Microsoft finishes sign-in creates and saves nothing", async () => {
+  const ms = microsoft({ pendingPolls: 0 })
+  let release!: () => void
+  const released = new Promise<void>(resolve => { release = resolve })
+  let signingIn!: () => void
+  const inFlight = new Promise<void>(resolve => { signingIn = resolve })
+  const held: typeof fetch = async (input, init) => {
+    if (init?.body instanceof URLSearchParams && init.body.get("device_code")) { signingIn(); await released }
+    return ms.fetcher(input, init)
+  }
+  const { teams, setup } = setupWith({ fetcher: held })
+  try {
+    const { id } = await setup.start("admin-1", null)
+    await inFlight
+    await setup.cancel(id, "admin-1")
+    release()
+    for (let i = 0; i < 20; i++) await tick()
+    assert.equal(ms.calls.some(call => call.url.startsWith("https://graph.microsoft.com/")), false)
+    assert.equal((await teams.status()).revision, null)
+    await assert.rejects(setup.view(id, "admin-1"), /has ended/)
+  } finally {
+    await teams.close()
+  }
+})
+
+test("Teams setup: starting again stops the earlier run and rolls back what it created", async () => {
+  const ms = microsoft({ pendingPolls: 0 })
+  let release!: () => void
+  const released = new Promise<void>(resolve => { release = resolve })
+  let creating!: () => void
+  const inFlight = new Promise<void>(resolve => { creating = resolve })
+  let first = true
+  const held: typeof fetch = async (input, init) => {
+    if (first && String(input).endsWith("/servicePrincipals")) { first = false; creating(); await released }
+    return ms.fetcher(input, init)
+  }
+  const { teams, setup, settle } = setupWith({ fetcher: held })
+  try {
+    const old = await setup.start("admin-1", null)
+    await inFlight
+    const fresh = await setup.start("admin-1", null)
+    release()
+    await assert.rejects(setup.view(old.id, "admin-1"), /has ended/)
+    const done = await settle(fresh.id)
+    assert.equal(done.state, "done", JSON.stringify(done))
+    assert.deepEqual(ms.calls.filter(call => call.method === "DELETE").map(call => call.url), ["https://graph.microsoft.com/v1.0/applications/object-1"])
+    assert.equal(ms.calls.filter(call => call.method === "POST" && call.url.endsWith("/v1.0/applications")).length, 2)
+  } finally {
+    await teams.close()
+  }
+})
+
 test("Teams setup routes: admins only; start, poll, package download", async () => {
   const ms = microsoft({ pendingPolls: 0 })
   const store = new MemoryStore()
   const teams = new TeamsChat(undefined, store, config, {} as WorkspaceSessions, {}, ms.fetcher)
   const app = Fastify()
-  registerTeamsRoutes(app, config, teams, { fetch: ms.fetcher, sleep: async () => {} })
+  registerTeamsRoutes(app, config, teams, { fetch: ms.fetcher, sleep: async () => {}, pause: tick })
   const session = (role: "admin" | "member") => `Bearer ${signSessionToken({
     id: `${role}-1`, subject: role, teamId: "team", name: role, email: `${role}@example.test`, role,
   }, config.sessionSecret)}`

@@ -51,7 +51,6 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
 
   React.useEffect(() => {
     if (view?.state !== "done") return
-    connected.current(view.status)
     // Browsers may block this outside a click; the "Open in Teams" button stays.
     if (view.teamsUrl) window.open(view.teamsUrl, "_blank", "noopener,noreferrer")
   }, [view])
@@ -78,7 +77,9 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
 
   function close() {
     if (state === "working") return
-    if (view && state !== "done") void api.cancelTeamsSetup(view.id)
+    // Reported on close: the parent may unmount this once Teams is connected, which would hide the install buttons.
+    if (view?.state === "done") connected.current(view.status)
+    else if (view) void api.cancelTeamsSetup(view.id)
     setOpen(false)
     setView(undefined)
     setError("")
@@ -96,7 +97,7 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
       footer={view?.state === "done" ? <>
         {!view.teamsUrl && <Button variant="outline" asChild><a href={api.teamsPackageUrl} download><Download />Download app</a></Button>}
         {view.teamsUrl && <Button asChild><a href={view.teamsUrl} target="_blank" rel="noreferrer"><TeamsLogo size={18} />Open in Teams</a></Button>}
-        {!view.teamsUrl && <Button onClick={close}>Done</Button>}
+        <Button variant={view.teamsUrl ? "outline" : "default"} onClick={close}>Done</Button>
       </> : view?.state === "failed" || (error && view?.state !== "choose_subscription") ? <Button onClick={() => void start()}>Start again</Button>
         : view?.state === "choose_subscription" ? <Button type="submit" form="teams-subscription" disabled={!subscription}>Continue</Button>
         : undefined}>

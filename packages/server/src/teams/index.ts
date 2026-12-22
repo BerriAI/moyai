@@ -11,6 +11,7 @@ import {
 } from "./activity.js"
 import { TeamsTokenClient, TeamsTokenVerifier } from "./auth.js"
 import { teamsDefinition } from "./definition.js"
+import type { SetupRuns, SharedRun } from "./setup.js"
 
 /** A Bot Connector response. `status` decides whether a failed send is safe to retry. */
 export class TeamsApiError extends Error {
@@ -31,6 +32,7 @@ function retryAfter(header: string | null, now = Date.now()) {
 type TeamsConversation = { serviceUrl: string }
 
 const settingsKey = "teams:workspace"
+const setupPrefix = "teams:setup:"
 
 /** The single-tenant Azure Bot an admin connected in Settings, stored encrypted. */
 export interface TeamsSettings {
@@ -64,6 +66,18 @@ export class TeamsChat extends AgentChatSurface {
   private bot?: { key: string; verifier: Pick<TeamsTokenVerifier, "verify">; tokens: Pick<TeamsTokenClient, "token"> }
   /** The bot each webhook was verified for, so parsing can't switch to a bot saved in between. */
   private readonly verified = new WeakMap<RawRequest, string>()
+  /** "Add to Microsoft Teams" runs, encrypted in PostgreSQL so every replica sees the same run. */
+  readonly setupRuns: SetupRuns = {
+    get: async id => this.box.open<SharedRun>(setupPrefix + id, await this.store.getGatewayGrant(setupPrefix + id)) ?? undefined,
+    update: (id, change) => this.store.updateGatewayGrant(setupPrefix + id, async raw => {
+      const next = change(this.box.open<SharedRun>(setupPrefix + id, raw) ?? undefined)
+      return next ? this.box.seal(setupPrefix + id, next) : null
+    }),
+    list: async () => (await this.store.listGatewayGrants(setupPrefix)).flatMap(({ key, encrypted }) => {
+      const run = this.box.open<SharedRun>(key, encrypted)
+      return run ? [{ id: key.slice(setupPrefix.length), run }] : []
+    }),
+  }
 
   constructor(
     teams: AppConfig["teams"], store: Store, config: AgentChatConfig, sessions: WorkspaceSessions,

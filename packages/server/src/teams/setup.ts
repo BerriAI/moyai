@@ -56,21 +56,39 @@ function errorCode(body: Json): string | undefined {
   return typeof aadsts === "number" ? `AADSTS${aadsts}` : undefined
 }
 
+/** What every replica can read about a run. The device code and Microsoft tokens stay on the replica doing the work. */
+export interface SharedRun {
+  owner: string
+  expires: number
+  view: TeamsSetupView
+  /** The subscription the admin chose, possibly through another replica. */
+  subscription?: string
+}
+
+/** Shared run state. Deleting a run cancels it: the replica doing the work stops and rolls back at its next step. */
+export interface SetupRuns {
+  get(id: string): Promise<SharedRun | undefined>
+  /** Atomically replaces the run. Returning undefined deletes it. */
+  update(id: string, change: (run: SharedRun | undefined) => SharedRun | undefined): Promise<void>
+  list(): Promise<{ id: string; run: SharedRun }[]>
+}
+
+/** The work on the replica that started the run. */
 interface Run {
   id: string
   owner: string
   /** The saved Teams settings revision when the admin started, so a concurrent change isn't overwritten. */
   revision: string | null
-  expires: number
-  view: TeamsSetupView
   deviceCode?: string
+  codeExpires: number
   interval: number
-  nextPoll: number
-  polling?: Promise<void>
   tenant?: string
   /** Delegated tokens. Dropped when the run finishes. */
   tokens?: { graph: string; arm: string }
 }
+
+/** The admin cancelled the run or started another one. */
+class Cancelled extends Error {}
 
 export interface TeamsSetupOptions {
   /** The setup client ID. Defaults to TEAMS_SETUP_CLIENT_ID. */
@@ -79,25 +97,34 @@ export interface TeamsSetupOptions {
   fetch?: Fetch
   /** Waits between retries while Microsoft replicates new objects. */
   sleep?: (ms: number) => Promise<void>
+  /** Waits between background checks for sign-in and the admin's subscription choice. */
+  pause?: (ms: number) => Promise<void>
   now?: () => number
 }
 
-type Teams = Pick<TeamsChat, "save" | "status">
+type Teams = Pick<TeamsChat, "save" | "status" | "setupRuns">
+
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms).unref())
 
 export class TeamsSetup {
   readonly clientId: string
   private readonly publicUrl: string
   private readonly fetcher: Fetch
   private readonly sleep: (ms: number) => Promise<void>
+  private readonly pause: (ms: number) => Promise<void>
   private readonly now: () => number
-  private readonly runs = new Map<string, Run>()
 
   constructor(private readonly teams: Teams, options: TeamsSetupOptions) {
     this.clientId = (options.clientId ?? TEAMS_SETUP_CLIENT_ID).trim()
     this.publicUrl = stripTrailingSlashes(options.publicUrl)
     this.fetcher = options.fetch ?? fetch
-    this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)))
+    this.sleep = options.sleep ?? wait
+    this.pause = options.pause ?? wait
     this.now = options.now ?? Date.now
+  }
+
+  private get runs() {
+    return this.teams.setupRuns
   }
 
   /** Teams can only reach an HTTPS endpoint, and sign-in needs the setup client. */
@@ -109,89 +136,69 @@ export class TeamsSetup {
     return { ...await this.teams.status(), oneClick: this.available }
   }
 
-  /** Starts a device code sign-in for this admin. */
+  /** Starts a device code sign-in for this admin, cancelling any setup they already started on any replica. */
   async start(owner: string, revision: string | null): Promise<TeamsSetupView> {
     if (!this.clientId) throw new WorkspaceError("Add to Microsoft Teams isn't available on this server. Use an existing Azure Bot instead.", 503)
     if (!this.publicUrl.startsWith("https://")) throw new WorkspaceError("Microsoft Teams needs Moyai on a public HTTPS URL. Set MOYAI_PUBLIC_URL.", 400)
-    this.prune()
-    for (const run of this.runs.values()) if (run.owner === owner) this.drop(run)
-    if (this.runs.size >= maxRuns) throw new WorkspaceError("Too many Microsoft Teams setups are in progress. Try again in a few minutes.", 429)
+    const now = this.now()
+    let active = 0
+    for (const { id, run } of await this.runs.list()) {
+      if (run.owner === owner || run.expires < now) await this.runs.update(id, () => undefined)
+      else active++
+    }
+    if (active >= maxRuns) throw new WorkspaceError("Too many Microsoft Teams setups are in progress. Try again in a few minutes.", 429)
     const code = await this.token("organizations", "devicecode", { scope: signInScope }, "start Microsoft sign-in")
     if (typeof code.device_code !== "string" || typeof code.user_code !== "string") {
       throw new WorkspaceError("Microsoft sign-in didn't start. Try again.", 502)
     }
-    const now = this.now()
     const expiresIn = Number(code.expires_in) > 0 ? Number(code.expires_in) * 1000 : 15 * 60_000
     const interval = Number(code.interval) > 0 ? Number(code.interval) * 1000 : 5000
     const id = randomUUID()
-    const run: Run = {
-      id, owner, revision, expires: now + Math.max(expiresIn, runTtlMs), deviceCode: code.device_code,
-      interval, nextPoll: now,
-      view: {
-        id, state: "sign_in", userCode: code.user_code,
-        verificationUri: typeof code.verification_uri === "string" && code.verification_uri.startsWith("https://")
-          ? code.verification_uri : "https://microsoft.com/devicelogin",
-        expiresAt: new Date(now + expiresIn).toISOString(),
-      },
+    const view: TeamsSetupView = {
+      id, state: "sign_in", userCode: code.user_code,
+      verificationUri: typeof code.verification_uri === "string" && code.verification_uri.startsWith("https://")
+        ? code.verification_uri : "https://microsoft.com/devicelogin",
+      expiresAt: new Date(now + expiresIn).toISOString(),
     }
-    this.runs.set(id, run)
-    return run.view
+    await this.runs.update(id, () => ({ owner, expires: now + Math.max(expiresIn, runTtlMs), view }))
+    const run: Run = { id, owner, revision, deviceCode: code.device_code, codeExpires: now + expiresIn, interval }
+    void this.work(run)
+    return view
   }
 
-  /** The run's state. While waiting for sign-in, this also checks with Microsoft (at most once per its polling interval). */
+  /** The run's state, from whichever replica is doing the work. */
   async view(id: string, owner: string): Promise<TeamsSetupView> {
-    const run = this.find(id, owner)
-    if (run.view.state === "sign_in") {
-      if (this.now() > Date.parse(run.view.expiresAt)) this.fail(run, "The sign-in code expired. Start again.")
-      else if (!run.polling && this.now() >= run.nextPoll) {
-        run.polling = this.poll(run).finally(() => { run.polling = undefined })
-        await run.polling
-      }
-    }
-    return run.view
+    return (await this.find(id, owner)).view
   }
 
   /** Continues with the subscription the admin chose for the Azure Bot. */
-  chooseSubscription(id: string, owner: string, subscriptionId: string): TeamsSetupView {
-    const run = this.find(id, owner)
-    if (run.view.state !== "choose_subscription") throw new WorkspaceError("This step is already done. Refresh and try again.", 409)
-    if (!run.view.subscriptions.some(subscription => subscription.id === subscriptionId)) {
-      throw new WorkspaceError("Choose one of your Azure subscriptions.")
-    }
-    this.work(run, () => this.provision(run, subscriptionId))
-    return run.view
+  async chooseSubscription(id: string, owner: string, subscriptionId: string): Promise<TeamsSetupView> {
+    await this.find(id, owner)
+    let chosen: TeamsSetupView | undefined
+    await this.runs.update(id, run => {
+      if (!run || run.owner !== owner) throw new WorkspaceError("This Microsoft Teams setup has ended. Start again.", 404)
+      if (run.view.state !== "choose_subscription") throw new WorkspaceError("This step is already done. Refresh and try again.", 409)
+      if (!run.view.subscriptions.some(subscription => subscription.id === subscriptionId)) {
+        throw new WorkspaceError("Choose one of your Azure subscriptions.")
+      }
+      chosen = { id, state: "working", step: "Working" }
+      return { ...run, subscription: subscriptionId, view: chosen }
+    })
+    return chosen!
   }
 
-  cancel(id: string, owner: string) {
-    const run = this.runs.get(id)
-    if (run?.owner === owner && run.view.state !== "working") this.drop(run)
+  /** Ends a run that isn't creating resources. The replica doing the work stops at its next check. */
+  async cancel(id: string, owner: string) {
+    await this.runs.update(id, run => run?.owner === owner && run.view.state !== "working" ? undefined : run)
   }
 
-  // Sign-in -------------------------------------------------------------------
+  // Background work --------------------------------------------------------------
 
-  private async poll(run: Run) {
-    run.nextPoll = this.now() + run.interval
-    const response = await this.fetcher(`${login}/organizations/oauth2/v2.0/token`, this.form({
-      grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: run.deviceCode!,
-    })).catch(() => undefined)
-    // A network blip: try again on the next poll.
-    if (!response) return
-    const body = await response.json().catch(() => ({})) as Json
-    if (!response.ok) {
-      if (body.error === "authorization_pending") return
-      if (body.error === "slow_down") { run.interval += 5000; run.nextPoll = this.now() + run.interval; return }
-      if (body.error === "authorization_declined") return this.fail(run, "Microsoft sign-in was cancelled. Start again.")
-      if (body.error === "expired_token") return this.fail(run, "The sign-in code expired. Start again.")
-      const code = errorCode(body)
-      return this.fail(run, `Microsoft sign-in failed${code ? ` (${code})` : ""}. Sign in as an admin who can consent for your organization, then start again.`)
-    }
-    run.deviceCode = undefined
-    if (typeof body.access_token !== "string" || typeof body.refresh_token !== "string") {
-      return this.fail(run, "Microsoft sign-in didn't return the access Moyai needs. Start again.")
-    }
-    const signedIn = { graph: body.access_token, refresh: body.refresh_token }
-    this.work(run, async () => {
-      this.step(run, "Checking your Azure subscriptions")
+  /** Signs in, then provisions. Runs on the replica that started the run; every step first checks it wasn't cancelled. */
+  private async work(run: Run) {
+    try {
+      const signedIn = await this.signIn(run)
+      await this.step(run, "Checking your Azure subscriptions")
       const organization = await this.call(signedIn.graph, "GET", `${graph}/organization?$select=id`, undefined, "read your organization")
       const tenant = organization.value?.[0]?.id
       if (typeof tenant !== "string" || !/^[0-9a-f-]{36}$/i.test(tenant)) throw new WorkspaceError("Microsoft didn't return your organization.")
@@ -209,12 +216,61 @@ export class TeamsSetup {
       if (!subscriptions.length) {
         throw new WorkspaceError("Your Microsoft account has no active Azure subscription. Azure Bot needs one (its Teams channel is free on the F0 tier). Create one at portal.azure.com, then start again.")
       }
+      let subscription = subscriptions[0].id
       if (subscriptions.length > 1) {
-        run.view = { id: run.id, state: "choose_subscription", subscriptions }
-        return
+        await this.publish(run, { id: run.id, state: "choose_subscription", subscriptions })
+        subscription = await this.chosen(run)
       }
-      await this.provision(run, subscriptions[0].id)
-    })
+      await this.provision(run, subscription)
+    } catch (error) {
+      if (!(error instanceof Cancelled)) {
+        await this.publish(run, { id: run.id, state: "failed", error: error instanceof MicrosoftSetupError || error instanceof WorkspaceError
+          ? error.message : "Microsoft Teams setup failed. Start again." }).catch(() => undefined)
+      }
+    } finally {
+      run.deviceCode = undefined
+      run.tokens = undefined
+    }
+  }
+
+  /** Polls Microsoft at its interval until the admin finishes the device code sign-in. */
+  private async signIn(run: Run): Promise<{ graph: string; refresh: string }> {
+    for (;;) {
+      await this.pause(run.interval)
+      await this.check(run)
+      if (this.now() > run.codeExpires) throw new WorkspaceError("The sign-in code expired. Start again.")
+      const response = await this.fetcher(`${login}/organizations/oauth2/v2.0/token`, this.form({
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: run.deviceCode!,
+      })).catch(() => undefined)
+      // A network blip: try again on the next poll.
+      if (!response) continue
+      const body = await response.json().catch(() => ({})) as Json
+      if (!response.ok) {
+        if (body.error === "authorization_pending") continue
+        if (body.error === "slow_down") { run.interval += 5000; continue }
+        if (body.error === "authorization_declined") throw new WorkspaceError("Microsoft sign-in was cancelled. Start again.")
+        if (body.error === "expired_token") throw new WorkspaceError("The sign-in code expired. Start again.")
+        const code = errorCode(body)
+        throw new WorkspaceError(`Microsoft sign-in failed${code ? ` (${code})` : ""}. Sign in as an admin who can consent for your organization, then start again.`)
+      }
+      run.deviceCode = undefined
+      // The admin may have cancelled while Microsoft answered.
+      await this.check(run)
+      if (typeof body.access_token !== "string" || typeof body.refresh_token !== "string") {
+        throw new WorkspaceError("Microsoft sign-in didn't return the access Moyai needs. Start again.")
+      }
+      return { graph: body.access_token, refresh: body.refresh_token }
+    }
+  }
+
+  /** Waits for the admin to choose a subscription, which another replica may record. */
+  private async chosen(run: Run) {
+    for (;;) {
+      await this.pause(2000)
+      const shared = await this.check(run)
+      if (shared.subscription) return shared.subscription
+      if (shared.expires < this.now()) throw new WorkspaceError("Microsoft Teams setup timed out. Start again.")
+    }
   }
 
   // Provisioning ----------------------------------------------------------------
@@ -225,7 +281,7 @@ export class TeamsSetup {
     const tenant = run.tenant!
     const undo: { action: string; url: string; token: string }[] = []
     try {
-      this.step(run, "Creating the Moyai app in Microsoft Entra")
+      await this.step(run, "Creating the Moyai app in Microsoft Entra")
       const application = await this.call(graphToken, "POST", `${graph}/applications`, {
         displayName: "Moyai", signInAudience: "AzureADMyOrg",
       }, "create the Moyai app")
@@ -240,7 +296,7 @@ export class TeamsSetup {
       // A new app can take a few seconds to replicate.
       await this.retry(() => this.call(graphToken, "POST", `${graph}/servicePrincipals`, { appId }, "create the bot's service principal"))
 
-      this.step(run, "Registering the Azure Bot")
+      await this.step(run, "Registering the Azure Bot")
       const sub = `${arm}/subscriptions/${encodeURIComponent(subscription)}`
       let provider = await this.call(armToken, "POST", `${sub}/providers/Microsoft.BotService/register?api-version=2021-04-01`, undefined, "enable Azure Bot Service")
       for (let i = 0; provider.registrationState !== "Registered" && i < 20; i++) {
@@ -264,12 +320,12 @@ export class TeamsSetup {
       }, "register the Azure Bot"))
       undo.push({ action: "remove the Azure Bot", url: `${bot}?api-version=2022-09-15`, token: armToken })
 
-      this.step(run, "Turning on the Microsoft Teams channel")
+      await this.step(run, "Turning on the Microsoft Teams channel")
       await this.call(armToken, "PUT", `${bot}/channels/MsTeamsChannel?api-version=2022-09-15`, {
         location: "global", properties: { channelName: "MsTeamsChannel", properties: { isEnabled: true } },
       }, "turn on the Microsoft Teams channel")
 
-      this.step(run, "Adding Moyai to your Teams apps")
+      await this.step(run, "Adding Moyai to your Teams apps")
       let catalogId: string | undefined
       const published = await this.fetcher(`${graph}/appCatalogs/teamsApps`, {
         method: "POST", headers: { authorization: `Bearer ${graphToken}`, "content-type": "application/zip" },
@@ -284,12 +340,12 @@ export class TeamsSetup {
       }
       // Without Teams admin rights the admin uploads the package from Settings instead.
 
-      this.step(run, "Checking the bot with Microsoft")
+      await this.step(run, "Checking the bot with Microsoft")
       const status = await this.save(run, { clientId: appId, clientSecret, tenantId: tenant })
-      run.view = {
+      await this.publish(run, {
         id: run.id, state: "done", status: { ...status, oneClick: this.available },
         teamsUrl: catalogId ? `https://teams.microsoft.com/l/app/${encodeURIComponent(catalogId)}?tenantId=${tenant}` : null,
-      }
+      }, false)
     } catch (error) {
       for (const { url, token } of undo.reverse()) {
         await this.fetcher(url, { method: "DELETE", headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) })
@@ -308,6 +364,7 @@ export class TeamsSetup {
         const unverified = error instanceof WorkspaceError && error.statusCode === 400
         if (!unverified || attempt >= 12) throw error
         await this.sleep(5000)
+        await this.check(run)
       }
     }
   }
@@ -352,42 +409,30 @@ export class TeamsSetup {
     return json
   }
 
-  private find(id: string, owner: string) {
-    this.prune()
-    const run = this.runs.get(id)
-    if (!run || run.owner !== owner) throw new WorkspaceError("This Microsoft Teams setup has ended. Start again.", 404)
+  private async find(id: string, owner: string) {
+    const run = await this.runs.get(id)
+    if (!run || run.owner !== owner || run.expires < this.now()) throw new WorkspaceError("This Microsoft Teams setup has ended. Start again.", 404)
     return run
   }
 
-  private step(run: Run, step: string) {
-    run.view = { id: run.id, state: "working", step }
+  /** Throws Cancelled once the run was deleted (cancelled, replaced or expired). */
+  private async check(run: Run) {
+    const shared = await this.runs.get(run.id)
+    if (!shared || shared.owner !== run.owner) throw new Cancelled()
+    return shared
   }
 
-  /** Runs a step in the background; the admin's page polls view(). */
-  private work(run: Run, task: () => Promise<void>) {
-    this.step(run, "Working")
-    void task().catch(error => {
-      this.fail(run, error instanceof MicrosoftSetupError || error instanceof WorkspaceError
-        ? error.message : "Microsoft Teams setup failed. Start again.")
-    }).finally(() => {
-      if (run.view.state !== "choose_subscription") run.tokens = undefined
+  /** Shows a new state to every replica. Throws Cancelled if the run is gone, unless `strict` is false. */
+  private async publish(run: Run, view: TeamsSetupView, strict = true) {
+    let found = false
+    await this.runs.update(run.id, shared => {
+      found = !!shared && shared.owner === run.owner
+      return found ? { ...shared!, view } : shared
     })
+    if (!found && strict) throw new Cancelled()
   }
 
-  private fail(run: Run, error: string) {
-    run.deviceCode = undefined
-    run.tokens = undefined
-    run.view = { id: run.id, state: "failed", error }
-  }
-
-  private drop(run: Run) {
-    run.deviceCode = undefined
-    run.tokens = undefined
-    this.runs.delete(run.id)
-  }
-
-  private prune() {
-    const now = this.now()
-    for (const run of this.runs.values()) if (run.expires < now && run.view.state !== "working") this.drop(run)
+  private async step(run: Run, step: string) {
+    await this.publish(run, { id: run.id, state: "working", step })
   }
 }

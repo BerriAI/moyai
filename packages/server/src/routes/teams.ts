@@ -22,7 +22,7 @@ const setupId = z.object({ id: z.string().uuid() })
  * The client secret is write-only. The webhook and account linking are the shared AgentChat routes.
  */
 export function registerTeamsRoutes(app: FastifyInstance, config: AppConfig, teams?: TeamsChat,
-  setupOptions: Pick<TeamsSetupOptions, "fetch" | "sleep"> = {},
+  setupOptions: Pick<TeamsSetupOptions, "fetch" | "sleep" | "pause"> = {},
 ) {
   app.register(async routes => {
     // Avoid reflecting credentials through parser or database errors.
@@ -85,7 +85,7 @@ export function registerTeamsRoutes(app: FastifyInstance, config: AppConfig, tea
     })
     routes.delete(`${admin}/setup/:id`, async (request, reply) => {
       const params = setupId.safeParse(request.params)
-      if (params.success) setup.cancel(params.data.id, owner(request))
+      if (params.success) await setup.cancel(params.data.id, owner(request))
       return reply.code(204).send()
     })
   })
