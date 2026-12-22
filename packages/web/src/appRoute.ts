@@ -1,7 +1,7 @@
 import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
-  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
+  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "slack", "microsoft-teams", "github",
   "cloud-access", "gateway", "harnesses", "sandboxes", "runtime", "memory", "feedback", "telemetry",
 ] as const
 

@@ -1,8 +1,8 @@
-# Commit
+# Moyai
 
 Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, Pi, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
-**Installing Commit?** [Deploy Commit](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
+**Installing Moyai?** [Deploy Moyai](docs/deploy.md) on Kubernetes with one script, then connect [Microsoft Entra ID](docs/connect-entra.md) or [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
 ## Architecture
 
@@ -11,7 +11,7 @@ packages/
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
   server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
-  web/      # Commit React 19 / Vite / Tailwind / shadcn UI
+  web/      # Moyai React 19 / Vite / Tailwind / shadcn UI
 charts/
   moyai/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
 ```
@@ -19,7 +19,7 @@ charts/
 ### Runtime Profiles
 
 - **Portable Kubernetes (`portable`, default)**: Warm Kubernetes Pod pool via OpenSandbox (`@alibaba-group/opensandbox`) or namespace-local StatefulSet warm endpoints. Works on any standard EKS/GKE/AKS cluster without KVM or privileged host access.
-- **Fast Sandbox (`fast-sandbox`, optional)**: Same Commit control plane and runner protocol backed by Firecracker microVM slots (`charts/moyai/values-fast-sandbox.yaml`).
+- **Fast Sandbox (`fast-sandbox`, optional)**: Same Moyai control plane and runner protocol backed by Firecracker microVM slots (`charts/moyai/values-fast-sandbox.yaml`).
 
 ### Core Guarantees
 
@@ -38,7 +38,7 @@ npm test
 npm run build
 ```
 
-Commit runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
+Moyai runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
 
 ```bash
 export DATABASE_URL=postgresql://localhost:5432/moyai
@@ -55,7 +55,7 @@ In a Codex or Claude Code chat, use **Computer** to watch the sandbox desktop, t
 
 ### Skills and connectors
 
-Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select **Add skill** to see how to register a skill in LiteLLM Skills Hub. A LiteLLM proxy admin reviews submissions from internal users. After publication, select **Refresh** in Commit.
+Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select **Add skill** to see how to register a skill in LiteLLM Skills Hub. A LiteLLM proxy admin reviews submissions from internal users. After publication, select **Refresh** in Moyai.
 
 Select a skill to preview it, then choose **Use in chat**. You can also type `/` to pick a skill or `@` to mention a connector. Check that its name appears in blue before sending.
 
@@ -281,7 +281,7 @@ Moyai uses authorization code with S256 PKCE and signs hosted requests with a pe
 
 In an interactive session with delegated LiteLLM access, the harness keeps its selected chat model. Scripts can use `MOYAI_LITELLM_BASE_URL` (already includes `/v1`) and `MOYAI_LITELLM_API_KEY` as a bearer token. These connect to a runner-local relay that checks the current turn and the user's model list for each request. A shared service account or a password login cannot grant script access.
 
-Use `GET /models` to discover available models. The relay accepts `POST` requests to `/responses`, `/chat/completions`, `/messages`, `/embeddings`, `/images/generations`, `/images/edits` and `/audio/transcriptions`. Use multipart form data for edits and transcriptions. Scripts handle their own output files. Use `generate_image` for a private preview in the transcript.
+Use `GET /models` to discover available models. Scripts can call any inference endpoint the gateway serves, including `/videos`, `/audio/speech` and `/rerank`. Provider passthroughs such as `/fal_ai` also work from the same host without `/v1`. LiteLLM decides which routes count as inference, so new endpoints need no Moyai update. Sign-in through your own identity provider carries the user's full gateway role, so for routes beyond chat, embeddings, images and transcription Moyai uses a one-hour LiteLLM key limited to inference (`key_type: llm_api`). Those users must be allowed to create keys: LiteLLM denies this to team members by default, so grant the team the `/key/generate` member permission. LiteLLM can also require `allowed_passthrough_routes` on the team for a passthrough. The key appears in LiteLLM as `moyai-scripts-…` and never enters the sandbox. MCP and gateway administration are never available here. Realtime WebSockets are not supported. Scripts handle their own output files. Use `generate_image` for a private preview in the transcript.
 
 ## Slack workspace bot
 
@@ -301,7 +301,7 @@ If your profile is already linked and Moyai asks you to sign in again, choose **
 
 Linked teammates in the channel can direct your session by default. To keep a session to yourself, choose **Only me** under **Who can steer my Slack threads**; then reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. Teammates work in your session with your enabled tools. You keep control of approvals.
 
-In a Slack thread, send `!model` or `@Moyai !model` to see the current harness and model. Use `!model <model-id>` to change the model for the next turn and for new web and Slack sessions. Use `!harness <harness> [model-id]` to continue the thread in a linked session with another harness. Only the session owner can change the harness or model. Send `!help` for the full list. Slack may intercept slash commands. Moyai passes slash text it receives to the harness as a prompt.
+In a Slack thread, send `!model` or `@Moyai !model` to see the current harness and model. Use `!model <model-id>` to change the model for the next turn and for new web and Slack sessions. Use `!harness <harness> [model-id]` to continue the thread in a linked session with another harness. Only the session owner can change the harness or model. Send `!help` for the full list. Every command also takes `/` when you tag Moyai, for example `@Moyai /model`. Slack intercepts a bare `/model`, so use `!model` there. Other slash text, such as `@Moyai /review`, goes to the harness as a prompt.
 
 In the web composer, type `!help` or `/help` to see the available commands. Both prefixes work for `!model`, `!harness` and `!flag <what you expected>`. Use `!profile`, `!allow` and `!revoke` in Slack.
 
@@ -323,7 +323,26 @@ For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and
 
 ### Microsoft Teams (preview)
 
-Moyai can also run as a Microsoft Teams bot. Register an Azure Bot, set its messaging endpoint to `https://<moyai>/hooks/teams/messages`, and set `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD` on the server. For a single-tenant bot, also set `TEAMS_TENANT_ID`. Only that tenant is accepted unless `TEAMS_ALLOWED_TENANTS` lists others. Teams needs PostgreSQL and `MOYAI_SESSION_SECRET` too.
+Moyai can also run as a Microsoft Teams bot. Teams needs PostgreSQL, `MOYAI_SESSION_SECRET`, and Moyai on a public HTTPS URL.
+
+**Add to Microsoft Teams.** An admin opens **Settings → Microsoft Teams** (or **Integrations**) and chooses **Add to Microsoft Teams**. Moyai shows a code; the admin copies it, signs in at microsoft.com/devicelogin, and approves Moyai for the organization. Moyai then, with that sign-in:
+
+1. creates a single-tenant Entra app for the bot, a client secret and its service principal (Microsoft Graph);
+2. registers a free (F0) Azure Bot in a `moyai` resource group, with the messaging endpoint `https://<moyai>/hooks/teams/messages`, and turns on its Microsoft Teams channel (Azure Resource Manager). If the admin has more than one Azure subscription, Moyai asks which to use;
+3. adds the Moyai app to the organization's Teams app catalog;
+4. checks the bot with Microsoft, stores its credentials encrypted, and starts answering without a restart.
+
+It ends with **Open in Teams**. The admin needs to be able to consent for the organization and create app registrations (Global Administrator, or Cloud Application Administrator with Teams Administrator), and Contributor on an Azure subscription. Without Teams admin rights, the bot is still connected and Moyai offers the app package to upload instead. If a step fails, Moyai removes what it created and saves nothing. Tenants whose Conditional Access blocks the device code flow need the manual setup below.
+
+Sign-in uses BerriAI's multi-tenant public client app, because each self-hosted Moyai has its own URL and can't have a redirect URI registered for it. A deployment can use its own app instead with `MOYAI_TEAMS_SETUP_CLIENT_ID`. That app needs:
+
+- Supported account types: **Accounts in any organizational directory (multitenant)**.
+- Authentication → **Allow public client flows: Yes** (device code flow). No redirect URI or client secret.
+- API permissions, all **delegated**: Microsoft Graph `Application.ReadWrite.All`, `AppCatalog.ReadWrite.All`, `offline_access`; Azure Service Management `user_impersonation`. Each customer's admin consents to them during sign-in.
+
+**Use an existing Azure Bot.** Under **Advanced**, an admin can instead create a single-tenant Azure Bot with the Microsoft Teams channel, copy the messaging endpoint into it, and enter the Microsoft app ID, tenant ID and client secret value. Choose **App package** to download the Teams app and upload it as a custom app.
+
+Enter a new secret for the same app and tenant to rotate it. Changing the app or tenant ID means everyone links again. Instead of the in-app setup, a deployment can set `TEAMS_APP_ID`, `TEAMS_APP_PASSWORD`, and optionally `TEAMS_TENANT_ID` and `TEAMS_ALLOWED_TENANTS` on the server; settings saved in Moyai take precedence.
 
 In Teams, mention Moyai in a channel or chat, or DM it. Moyai replies in the same chat or reply chain. Send `link` to the bot in a DM to get a private code, then open **Integrations → Link Microsoft Teams** in Moyai and paste it. Send `unlink` to remove it. If your Moyai sign-in lapses, the bot sends a button that signs you back in. Approval requests link back to Moyai.
 

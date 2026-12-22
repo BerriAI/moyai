@@ -153,7 +153,7 @@ export class ConnectorOAuth {
       throw new ConnectorOAuthError("This connector sign-in link expired. Start again from the Connect button.")
     }
     if (state.userId !== userId) {
-      throw new ConnectorOAuthError("This connector sign-in belongs to a different Commit account.", 403)
+      throw new ConnectorOAuthError("This connector sign-in belongs to a different Moyai account.", 403)
     }
     if (!await this.store.recordWebhookDelivery(`connector-oauth:${state.nonce}`, "connector-oauth")) {
       throw new ConnectorOAuthError("This connector sign-in link was already used. Start again from the Connect button.")

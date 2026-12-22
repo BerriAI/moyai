@@ -66,7 +66,7 @@ main{text-align:center;max-width:26rem;padding:2rem}
 p{color:#9a9ba1;font-size:.92rem;line-height:1.5}
 a{display:inline-block;margin-top:1.1rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:.92rem;padding:.6rem 1.2rem;border-radius:.5rem}</style></head>
 <body><main><div class="badge">${ok ? "✓" : "✕"}</div><h1>${esc(heading)}</h1><p>${esc(detail)}</p>
-<a href="${esc(backUrl)}">Back to Commit</a></main></body></html>`
+<a href="${esc(backUrl)}">Back to Moyai</a></main></body></html>`
 }
 
 function collectStringValues(value: unknown, out: string[] = []): string[] {
@@ -181,7 +181,7 @@ export function registerIntegrationRoutes(
       const user = getRequestUser(request, config)
       if (!user) {
         return reply.status(401).type("text/html").send(page(
-          "Sign in to Commit first", "Open Commit in this browser, sign in, then use the Connect button again.", false))
+          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
       }
       const { serverId } = request.params as { serverId: string }
       try {
@@ -200,7 +200,7 @@ export function registerIntegrationRoutes(
       const user = getRequestUser(request, config)
       if (!user) {
         return reply.status(401).type("text/html").send(page(
-          "Sign in to Commit first", "Open Commit in this browser, sign in, then use the Connect button again.", false))
+          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
       }
       const query = request.query as Record<string, unknown>
       const sendError = (status: number, detail: string) =>

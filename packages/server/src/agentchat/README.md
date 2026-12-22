@@ -124,7 +124,7 @@ What each hook must do:
 | --- | --- |
 | `sendReply(ref, reply)` | Post `reply` into `ref`'s conversation and thread. Render `reply.card` natively when present, otherwise `reply.text`. Return the platform message ID. |
 | `isRejected(error)` | Return true only when the platform definitely refused the send, so nothing was posted and a retry is safe. Timeouts, network errors and 5xx must return false, or a retry can post twice. |
-| `installation` | The bot registration this surface serves. Used as the key for account links. |
+| `installation` | The bot registration this surface serves. Used as the key for account links. A surface an admin configures at runtime overrides `currentInstallation()` instead, returning undefined while it isn't set up. |
 | `verifyRequest(request)` | Check the platform's signature or token. Return false to answer 401. |
 | `parseRequest(request)` | Turn a verified request into `InboundEvent`s: `message`, `install`, `uninstall` or `ignored`. Strip the bot's own mention from the text. Store anything needed to reply later with `rememberConversation`. |
 | `editReply(receipt, reply)` | Replace a message the bot posted. |

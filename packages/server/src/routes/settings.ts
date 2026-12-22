@@ -1,8 +1,9 @@
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { Accounts } from "../auth/accounts.js"
+import { EntraFinishInput, EntraSetup } from "../auth/entra-setup.js"
 import { SsoInput, type SsoConfiguration } from "../auth/sso.js"
 import { GatewayInput, type GatewaySettings } from "../gateway/settings.js"
 import type { AccountLogin } from "../auth/account-login.js"
@@ -10,8 +11,8 @@ import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
 import {
-  DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HARNESS_SETTINGS_KEY, HarnessRoleScope, HarnessSettingsInput,
-  readHarnessConfigs, readHarnessSettings, sameHarnessRole,
+  DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HARNESS_PERMISSIONS_KEY, HARNESS_SETTINGS_KEY, HarnessPermissionsInput,
+  HarnessRoleScope, HarnessSettingsInput, readHarnessConfigs, readHarnessSettings, readYoloAllowed, sameHarnessRole,
 } from "../harness-policy.js"
 import { DEFAULT_HARNESSES } from "@moyai/shared"
 import { readTeamAliases, TeamAliasInput, writeTeamAlias } from "../team-aliases.js"
@@ -150,6 +151,15 @@ export function registerSettingsRoutes(
       return harnessesView((await readHarnessSettings(store)).global, documents)
     })
 
+    const permissionsPath = "/api/admin/settings/harness-permissions"
+    routes.get(permissionsPath, async () => ({ allowYolo: await readYoloAllowed(store) }))
+    routes.put(permissionsPath, async request => {
+      const { allowYolo } = HarnessPermissionsInput.parse(request.body)
+      // The default needs no stored row.
+      await store.putSetting(HARNESS_PERMISSIONS_KEY, allowYolo ? null : { allowYolo })
+      return { allowYolo }
+    })
+
     routes.get("/api/settings/team", async request => accounts.team(getRequestUser(request, config)!.teamId))
 
     routes.get("/api/admin/teams", async () => {
@@ -203,6 +213,15 @@ export function registerSettingsRoutes(
       routes.get("/api/admin/sso", async () => sso.view())
       routes.put("/api/admin/sso", async request => sso.save(SsoInput.parse(request.body)))
       routes.delete("/api/admin/sso", async () => sso.clear())
+      const entra = new EntraSetup(config, sso, async () => (await gateway?.current())?.method === "token-exchange")
+      const admin = (request: FastifyRequest) => getRequestUser(request, config)!.id
+      routes.post("/api/admin/sso/entra/start", async request => entra.start(admin(request)))
+      routes.post("/api/admin/sso/entra/finish", async (request, reply) => {
+        // A proxy timeout cancels too: that admin sees an error, so SSO must not turn on behind it.
+        const abort = new AbortController()
+        reply.raw.once("close", () => abort.abort())
+        return entra.finish(admin(request), EntraFinishInput.parse(request.body).attempt, abort.signal)
+      })
     }
     if (gateway && gatewayLogin) {
       const personalPath = "/api/settings/gateway-key"

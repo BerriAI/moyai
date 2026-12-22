@@ -1,6 +1,7 @@
 import { AccountError } from "../auth/accounts.js"
 import { SignInRequired } from "./login.js"
 import { Readable } from "node:stream"
+import { setTimeout as delay } from "node:timers/promises"
 import type { FastifyReply } from "fastify"
 import { z } from "zod"
 import { mcpActions, mcpOperation, safeManagementErrorDetail, skillActions, skillOperation, type GatewayRole } from "@moyai/shared"
@@ -16,6 +17,16 @@ const profile = z.object({
   user_info: z.object({ user_role: z.string(), user_id: z.string().min(1) }),
 })
 const gatewayError = z.object({ detail: z.unknown() })
+const MAX_SKILL_RETRIES = 2
+const SKILL_BACKOFF_BUDGET_MS = 5000
+
+function skillBackoff(response: Response, attempt: number) {
+  const header = response.headers.get("retry-after")
+  const retryAfterMs = !header ? 0 : /^\d+$/.test(header)
+    ? Number(header) * 1000
+    : Math.max(0, Date.parse(header) - Date.now())
+  return Math.max(250 * 2 ** attempt, retryAfterMs || 0) + Math.random() * 100
+}
 
 function managementErrorDetail(body: string) {
   try {
@@ -131,10 +142,23 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     }
     if (!await active()) return reply.code(403).send({ error: "Inactive management grant." })
     const { path, method, body: payload, file } = target
-    const response = await send(path, {
-      method, body: payload, signal: AbortSignal.timeout(35_000),
+    const signal = AbortSignal.any([reply.request.signal, AbortSignal.timeout(35_000)])
+    const sendAction = () => send(path, {
+      method, body: payload, signal,
       headers: typeof payload === "string" ? { "content-type": "application/json" } : undefined,
     })
+    let response = await sendAction()
+    let remainingBackoff = SKILL_BACKOFF_BUDGET_MS
+    for (let attempt = 0; group === "skills" && response.status === 429 && attempt < MAX_SKILL_RETRIES; attempt++) {
+      const wait = skillBackoff(response, attempt)
+      if (wait > remainingBackoff) break
+      remainingBackoff -= wait
+      await response.body?.cancel()
+      await delay(wait, undefined, { signal })
+      if (!await active()) return reply.code(403).send({ error: "Inactive management grant." })
+      signal.throwIfAborted()
+      response = await sendAction()
+    }
     if (!response.ok) {
       const detail = managementErrorDetail(await readGatewayErrorText(response.body))
       if (detail) setHttpErrorDetail(reply, detail)

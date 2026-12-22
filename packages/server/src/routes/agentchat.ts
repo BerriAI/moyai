@@ -34,9 +34,14 @@ const signIn = z.object({ token: z.string().max(1024).regex(/^[\w-]+$/) }).stric
  */
 export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig, surfaces: AgentChatRegistry) {
   for (const surface of surfaces.list()) {
-    const installation = surface.installation
-    if (!surface.receivesWebhooks || !installation) continue
+    if (!surface.receivesWebhooks) continue
     const { id, displayName } = surface
+    // Read per request: an admin can connect or disconnect the bot while the server runs.
+    const installation = async () => {
+      const current = await surface.currentInstallation()
+      if (!current) throw new WorkspaceError(`Ask an admin to connect ${displayName} first.`, 409)
+      return current
+    }
 
     // The platform authenticates with its own credentials, so the webhook skips user auth.
     app.register(async hooks => {
@@ -60,20 +65,22 @@ export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig,
       })
       routes.get(`/api/integrations/${id}`, async request => {
         const user = getRequestUser(request, config)!
-        return { available: true, linked: await surface.messages.isLinked(installation, user.id) }
+        const current = await surface.currentInstallation()
+        if (!current) return { available: false, linked: false }
+        return { available: true, linked: await surface.messages.isLinked(current, user.id) }
       })
       routes.post(`/api/integrations/${id}/link`, { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
         const parsed = link.safeParse(request.body)
         if (!parsed.success) throw new WorkspaceError(`Paste the private code from your ${displayName} chat with Moyai.`)
         const { allowOrganization } = await surface.messages.link(
-          installation, parsed.data.code, getRequestUser(request, config)!, parsed.data.allowTools,
+          await installation(), parsed.data.code, getRequestUser(request, config)!, parsed.data.allowTools,
           parsed.data.allowChannelTools ?? parsed.data.allowTools)
         return { ok: true, allowOrganization }
       })
       routes.post(`/api/integrations/${id}/sign-in`, { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
         const parsed = signIn.safeParse(request.body)
         if (!parsed.success) throw invalidProfileLink(displayName)
-        await surface.messages.confirmSignIn(installation, parsed.data.token, getRequestUser(request, config)!)
+        await surface.messages.confirmSignIn(await installation(), parsed.data.token, getRequestUser(request, config)!)
         return { ok: true, resuming: false }
       })
     })

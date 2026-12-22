@@ -346,14 +346,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
       const permissionBridge = new AcpBridge()
       let approvals = 0
-      await permissionBridge.runTurn({ ...request, runId: "permission-once" }, root, new AbortController().signal, (event) => {
+      await permissionBridge.runTurn({ ...request, runId: "permission-once", permissionMode: "ask" }, root, new AbortController().signal, (event) => {
         if (event.type === "approval_request") {
           approvals++
           queueMicrotask(() => permissionBridge.resolveApproval(event.approvalId, true))
         }
       })
       assert.equal(approvals, 1)
-      await permissionBridge.runTurn({ ...request, runId: "persistent-only" }, root, new AbortController().signal, event => {
+      await permissionBridge.runTurn({ ...request, runId: "persistent-only", permissionMode: "ask" }, root, new AbortController().signal, event => {
         if (event.type === "approval_request") {
           approvals++
           permissionBridge.resolveApproval(event.approvalId, true)
