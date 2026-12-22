@@ -5438,6 +5438,38 @@ test("a teammate's web message is posted to Slack as them and handled like their
   assert.equal(starts.length, 3)
 })
 
+test("a retry that overlaps the first request neither posts nor starts a turn again", async t => {
+  const { guest, posts, starts, until, store } = await sharedWeb(t)
+  const message = { content: "once please", operationKey: "op-overlap" }
+  const seen = store.hasWebhookDelivery.bind(store)
+  let hold: Promise<unknown> | undefined
+  // The retry reads "not sent yet", then waits while the first request runs to completion.
+  t.mock.method(store, "hasWebhookDelivery", async (key: string) => {
+    const result = await seen(key)
+    if (hold && key.startsWith("slack:web-reply:")) await [hold, hold = undefined][0]
+    return result
+  })
+  let finish!: () => void
+  hold = new Promise<void>(resolve => { finish = resolve })
+  const retry = guest("POST", "/messages", message)
+  await until(() => !hold)
+  assert.equal((await guest("POST", "/messages", message)).statusCode, 202)
+  finish()
+  assert.equal((await retry).statusCode, 202)
+  await until(() => starts.length === 2)
+  assert.equal(posts.length, 1)
+  assert.equal(starts.length, 2)
+})
+
+test("a teammate who just left the channel cannot post, even while pages still use a recent check", async t => {
+  const { guest, posts, controls } = await sharedWeb(t)
+  assert.equal((await guest("GET")).statusCode, 200)
+  controls.member = false
+  assert.equal((await guest("GET")).statusCode, 200)
+  assert.equal((await guest("POST", "/messages", { content: "still here" })).statusCode, 404)
+  assert.equal(posts.length, 0)
+})
+
 test("a teammate's web message is refused before it reaches Slack when it cannot be handled", async t => {
   const { guest, posts, starts, send, reply } = await sharedWeb(t)
   assert.equal((await guest("POST", "/messages", { content: "!model gpt-5" })).statusCode, 403)
