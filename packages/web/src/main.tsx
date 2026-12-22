@@ -36,7 +36,7 @@ import {
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
-import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
+import { desktop, readDesktopRequest, UnseenSessions, useDesktopApp } from "./desktop"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
@@ -827,7 +827,7 @@ function App({ account, onAccountChange }: {
       item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
     ))
   }, [])
-  useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
+  const unseen = useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
     newSession: () => navigateSession(null),
     showSessions: () => {
       setSessionsCollapsed(false)
@@ -840,7 +840,7 @@ function App({ account, onAccountChange }: {
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
-    <SlackSessions.Provider value={slackSessions}><div className="app">
+    <SlackSessions.Provider value={slackSessions}><UnseenSessions.Provider value={unseen}><div className="app">
       <Sidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : activeTab === "board" ? boardCollapsed : sessionsCollapsed}
@@ -1135,7 +1135,7 @@ function App({ account, onAccountChange }: {
           </React.Suspense>
         )}
       </main>
-    </div></SlackSessions.Provider>
+    </div></UnseenSessions.Provider></SlackSessions.Provider>
   )
 }
 

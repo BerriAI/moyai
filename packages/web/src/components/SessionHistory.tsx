@@ -2,6 +2,7 @@ import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitPullRequest, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
+import { UnseenSessions } from "../desktop"
 import { sessionStatus } from "./SessionStatus"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
@@ -135,6 +136,12 @@ function ActionsMenu({ name, children }: { name: string; children: React.ReactNo
   </DropdownMenu.Root>
 }
 
+const unseenDot = <span className="session-unseen" role="img" aria-label="Unread update" />
+
+export function UnseenDot({ id }: { id: string }) {
+  return React.useContext(UnseenSessions).has(id) ? unseenDot : null
+}
+
 function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
   row: Row; child?: boolean
 }) {
@@ -149,6 +156,7 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       title={[session.title, preview, sessionStatus[session.status], day, clock].filter(Boolean).join(" · ")}>
       <span className="sidebar-session-heading">
         {child && tone === "working" && <LoaderCircle className="session-spinner" size={13} aria-hidden />}
+        <UnseenDot id={session.id} />
         <span className="session-title">{title}</span>{linked}
       </span>
       <span className="session-byline">
@@ -175,6 +183,7 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
 }
 
 function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFolder; rows: Row[] }) {
+  const unseen = React.useContext(UnseenSessions)
   const active = rows.some(row => row.session.id === actions.selected)
   const [open, setOpen] = React.useState(active)
   React.useEffect(() => { if (active) setOpen(true) }, [active, actions.selected])
@@ -182,6 +191,7 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
     <div className="sidebar-session">
       <button className="sidebar-link folder-link" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<Folder size={15} />
+        {!open && rows.some(row => unseen.has(row.session.id)) && unseenDot}
         <span title={folder.name}>{folder.name}</span><small>{rows.length}</small>
       </button>
       <ActionsMenu name={folder.name}>
