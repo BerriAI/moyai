@@ -31,12 +31,14 @@ for (const [scenario, expected] of [
 ] as const) it(`reports a submitted turn's runner loss: ${scenario}`, { skip: !databaseUrl }, async t => {
   const store = new PostgresStore(databaseUrl!)
   await store.init()
-  const config = loadConfig({
-    DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
-    OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { memory: "4Gi" } }),
-  })
+  const config = {
+    ...loadConfig({
+      DATABASE_URL: databaseUrl,
+      MOYAI_TEMPORAL_ENABLED: "true",
+      OPENSANDBOX_DOMAIN: "opensandbox.test",
+    }),
+    blueprintResources: { "portable-default": { memory: "4Gi" } },
+  }
   const provider = new OpenSandboxProvider(config)
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
   const session = await sessions.createSession({ userId: "sandbox-oom-test" })
@@ -299,10 +301,13 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   assert.equal(submit.mock.callCount(), 1)
   const spans = exporter.getFinishedSpans()
   const runSpan = spans.find(span => span.name === "moyai.session.run")!
+  const runStart = spans.find(span => span.name === "moyai.session.run.start")
   const admissionSpan = spans.find(span => span.name === "moyai.session.admission")
+  assert.ok(runStart)
   assert.ok(admissionSpan)
+  assert.ok(atSubmit.includes(runStart.name))
   assert.ok(atSubmit.includes(admissionSpan.name))
-  assert.equal(admissionSpan.parentSpanId, runSpan.spanContext().spanId)
+  assert.equal(admissionSpan.parentSpanId, runStart.spanContext().spanId)
   const requestSpan = spans.find(span => span.name === "moyai.session.build_request")
   const stages = ["bind_persist", "lease_renew.initial", "activity_probe", "build_request", "submit_write",
     "build_request.slack_auth", "build_request.gateway_access", "build_request.github_context"].map(name => "moyai.session." + name)
@@ -376,12 +381,15 @@ it("rejects an admission-unready warm sandbox and falls back to a fresh one", { 
   t.after(() => store.close())
   await store.init()
   const slots = new LocalWarmSlots()
-  const config = loadConfig({
-    DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
-    OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1",
-  })
+  const config = {
+    ...loadConfig({
+      DATABASE_URL: databaseUrl,
+      MOYAI_TEMPORAL_ENABLED: "true",
+      OPENSANDBOX_DOMAIN: "opensandbox.test",
+    }),
+    openSandboxWarmPoolMin: 1,
+    openSandboxWarmPoolMax: 1,
+  }
   const provider = new OpenSandboxProvider(config, async () => 0, slots)
   t.after(() => provider.close())
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
@@ -461,12 +469,15 @@ for (const [description, sameSession] of [
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
-  const config = loadConfig({
-    DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
-    OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-  })
+  const config = {
+    ...loadConfig({
+      DATABASE_URL: databaseUrl,
+      MOYAI_TEMPORAL_ENABLED: "true",
+      OPENSANDBOX_DOMAIN: "opensandbox.test",
+    }),
+    openSandboxWarmPoolMin: 0,
+    openSandboxWarmPoolMax: 0,
+  }
   const provider = new OpenSandboxProvider(config)
   t.after(() => provider.close())
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
@@ -521,12 +532,15 @@ for (const [description, checkpointNativeSessionId] of [
   const store = new PostgresStore(databaseUrl!)
   t.after(() => store.close())
   await store.init()
-  const config = loadConfig({
-    DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
-    OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-  })
+  const config = {
+    ...loadConfig({
+      DATABASE_URL: databaseUrl,
+      MOYAI_TEMPORAL_ENABLED: "true",
+      OPENSANDBOX_DOMAIN: "opensandbox.test",
+    }),
+    openSandboxWarmPoolMin: 0,
+    openSandboxWarmPoolMax: 0,
+  }
   const provider = new OpenSandboxProvider(config)
   t.after(() => provider.close())
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
@@ -565,12 +579,15 @@ for (const failure of ["create timeout", "endpoint failure"] as const) {
     const store = new PostgresStore(databaseUrl!)
     t.after(() => store.close())
     await store.init()
-    const config = loadConfig({
-      DATABASE_URL: databaseUrl,
-      MOYAI_TEMPORAL_ENABLED: "true",
-      OPENSANDBOX_DOMAIN: "opensandbox.test",
-      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-    })
+    const config = {
+      ...loadConfig({
+        DATABASE_URL: databaseUrl,
+        MOYAI_TEMPORAL_ENABLED: "true",
+        OPENSANDBOX_DOMAIN: "opensandbox.test",
+      }),
+      openSandboxWarmPoolMin: 0,
+      openSandboxWarmPoolMax: 0,
+    }
     const provider = new OpenSandboxProvider(config)
     t.after(() => provider.close())
     const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))

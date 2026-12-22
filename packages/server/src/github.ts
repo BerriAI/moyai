@@ -9,6 +9,7 @@ import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
+import { RepositoryPageCache } from "./repository-page-cache.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
@@ -24,7 +25,7 @@ export function githubHttpFailureStatus(response: Response, detail: string) {
 }
 
 class GitHubPageHttpError extends GitHubAccessError {
-  constructor(message: string, readonly httpStatus: number) { super(message) }
+  constructor(message: string, readonly httpStatus: number, readonly rateLimited = false) { super(message) }
 }
 
 function jobLogErrorDetail(error: unknown, downloadUrl?: URL): string {
@@ -70,6 +71,8 @@ const RepositoryPageSchema = z.object({
 const maxRepositoryPages = 10_000
 const repositoryPageConcurrency = 8
 const installationTokenCacheLimit = 128
+/** A page this fresh is served without a conditional GET; after that the stored ETag revalidates it. */
+const REPOSITORY_PAGE_FRESH_MS = 60_000
 const runnerGitHubAuthorizationMaxAgeMs = 5_000
 
 function lastRepositoryPage(link: string | null, path: string): number | undefined {
@@ -222,11 +225,10 @@ export class GitHubAccess {
   readonly connections: GitHubConnections
   private readonly multiPageCatalogs = new Set<string>()
   private readonly installationTokens = new Map<string, { token: string; expires: number }>()
-  private readonly repositoryPages = new Map<string, {
-    etag: string
+  private readonly repositoryPages: RepositoryPageCache<{
     repositories: z.infer<typeof RepositoryPageSchema>["repositories"]
     link: string | null
-  }>()
+  }>
   private legacyInstallationId?: number
   private readonly turnCredentials?: SecretBox
 
@@ -237,6 +239,7 @@ export class GitHubAccess {
     private readonly store: Store = new MemoryStore(),
   ) {
     this.connections = new GitHubConnections(config, store, fetcher, now)
+    this.repositoryPages = new RepositoryPageCache(REPOSITORY_PAGE_FRESH_MS, 256, now)
     const secret = githubDeploymentSecret(config, store)
     if (secret) this.turnCredentials = new SecretBox(secret, "moyai-github-turn-v1")
   }
@@ -363,6 +366,50 @@ export class GitHubAccess {
   async repositoryCatalog(userId?: string) {
     const { repositories, scopeLabel } = await this.repositoryAccess(userId)
     return { organization: scopeLabel, repositories }
+  }
+
+  async issueRepositoryAccess(repository: string, repositoryId: number, installationId: number) {
+    const [owner, name] = repository.split("/")
+    if (!owner || !name || name === "." || name === ".." || !this.matchesOrganization(owner)) return null
+    const settings = await this.connections.settings()
+    const app = this.connections.app(settings)
+    if (!app || (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installationId))) return null
+    const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
+    const response = await this.request(`${repoPath}/installation`, this.appJwt(app))
+    if (response.status === 404) return null
+    if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
+    const { data } = InstallationSchema.safeParse(await this.readJson(response))
+    if (!data || data.id !== installationId || String(data.app_id) !== app.id ||
+      data.account.login.toLowerCase() !== owner.toLowerCase() || data.suspended_at ||
+      permission(data.permissions.issues) === "none") return null
+
+    const client = this.connections.client(settings)
+    const matches = (repo: GitHubRepository) =>
+      repo.id === String(repositoryId) && repo.fullName.toLowerCase() === repository && !repo.archived
+    let sharedAccess: Promise<boolean> | undefined
+    const checkSharedAccess = async () => {
+      const token = await this.createInstallationToken(app, installationId, {
+        repository_ids: [repositoryId], permissions: { issues: "read" },
+      })
+      const result = await this.request(repoPath, token)
+      if (result.status === 404) return false
+      if (!result.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
+      const repo = UserRepoSchema.parse(await this.readJson(result))
+      return repo.id === repositoryId && `${repo.owner.login}/${repo.name}`.toLowerCase() === repository && !repo.archived
+    }
+    return async (userId: string) => {
+      const link = await this.connections.token(userId, client)
+      if (!link) return sharedAccess ??= checkSharedAccess()
+      if (!settings || this.connections.legacyClient) {
+        return (await this.repositoriesForUserToken(link.token)).some(matches)
+      }
+      try {
+        return (await this.repositoriesForToken(link.token, `/user/installations/${installationId}/repositories`, owner)).some(matches)
+      } catch (error) {
+        if (error instanceof GitHubPageHttpError && !error.rateLimited && [401, 403, 404].includes(error.httpStatus)) return false
+        throw error
+      }
+    }
   }
 
   async isRegisteredGitHubLogin(login: string): Promise<boolean> {
@@ -1029,11 +1076,7 @@ export class GitHubAccess {
   }
 
   private evictRepositoryPages(token: string | undefined): void {
-    if (!token) return
-    const prefix = `${token}\0`
-    for (const key of this.repositoryPages.keys()) {
-      if (key.startsWith(prefix)) this.repositoryPages.delete(key)
-    }
+    if (token) this.repositoryPages.evictScope(token)
   }
 
   private evictToken(token: string | undefined): void {
@@ -1233,30 +1276,29 @@ export class GitHubAccess {
 
   private async repositoryPage(token: string, path: string, page: number, noEvict = false) {
     return withSpan("moyai.github.repositories.page", { "moyai.github.page": page }, async span => {
-      const cacheKey = `${token}\0${path}\0${page}`
-      const cached = this.repositoryPages.get(cacheKey)
-      const response = await this.request(
-        `${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict,
-        cached ? { "if-none-match": cached.etag } : undefined,
-      )
-      if (response.status === 304 && cached) {
-        span.setAttribute("moyai.github.cache_hit", true)
-        span.setAttribute("moyai.github.repository_count", cached.repositories.length)
-        return { repositories: cached.repositories, link: cached.link }
-      }
-      if (!response.ok) throw new GitHubPageHttpError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`, response.status)
-      const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
-      if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
-      const link = response.headers.get("link")
-      const etag = response.headers.get("etag")
-      if (etag) {
-        if (this.repositoryPages.size >= 256 && !this.repositoryPages.has(cacheKey)) {
-          this.repositoryPages.delete(this.repositoryPages.keys().next().value!)
+      const { value, cacheHit } = await this.repositoryPages.read(token, `${path}\0${page}`, async validator => {
+        const response = await this.request(
+          `${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict,
+          validator ? { "if-none-match": validator } : undefined,
+        )
+        if (response.status === 304 && validator) return null
+        if (!response.ok) {
+          const detail = response.status === 403 ? await response.text() : ""
+          throw new GitHubPageHttpError(
+            `Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`,
+            response.status, githubHttpFailureStatus(response, detail) === 429,
+          )
         }
-        this.repositoryPages.set(cacheKey, { etag, repositories: parsed.data.repositories, link })
-      }
-      span.setAttribute("moyai.github.repository_count", parsed.data.repositories.length)
-      return { repositories: parsed.data.repositories, link }
+        const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
+        if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
+        return {
+          value: { repositories: parsed.data.repositories, link: response.headers.get("link") },
+          validator: response.headers.get("etag"),
+        }
+      })
+      if (cacheHit) span.setAttribute("moyai.github.cache_hit", true)
+      span.setAttribute("moyai.github.repository_count", value.repositories.length)
+      return value
     })
   }
 
