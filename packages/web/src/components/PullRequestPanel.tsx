@@ -269,7 +269,7 @@ function Files({ details, path, onSelect, shortcuts }: {
       <div className="pull-request-omitted"><Omitted details={details} /></div>
       <div className="workspace-body" ref={body}>
         {diff ? <DiffView diff={diff} />
-          : <p className="workspace-note"><span>{file.status === "renamed" && !file.additions && !file.deletions ? "Renamed without changes."
+          : <p className="workspace-note"><span>{file.status === "renamed" && file.additions === 0 && file.deletions === 0 ? "Renamed without changes."
             : <>{details.provider} has no inline diff for this file. It may be binary or too large. <a href={`${details.url}/${details.provider === "GitLab" ? "diffs" : "files"}`} target="_blank" rel="noreferrer">Open on {details.provider}</a></>}</span></p>}
       </div>
     </div>
