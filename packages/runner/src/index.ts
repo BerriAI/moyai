@@ -30,7 +30,7 @@ import {
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { agentIsolation, isolatedHarness, resetAgent } from "./agent-isolation.js"
+import { agentIsolation, isolatedHarness, resetAgent, signalIsolatedHarness } from "./agent-isolation.js"
 import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
@@ -49,6 +49,7 @@ import { harnessSettingsWrites } from "./harness-settings.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
 import { startMemoryMonitor } from "./memory-monitor.js"
+import { startOomGuard } from "./oom-guard.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
@@ -221,10 +222,24 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
   const bridge = new AcpBridge()
   let memoryMonitor: ReturnType<typeof startMemoryMonitor> | undefined
+  let oomGuard: ReturnType<typeof startOomGuard> | undefined
   app.addHook("onReady", async () => {
     if (agentIsolation) process.umask(0o002)
     await resetAgent()
     memoryMonitor = startMemoryMonitor({
+      logger: {
+        warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
+      },
+    })
+    const runnerUid = process.getuid?.()
+    oomGuard = startOomGuard({
+      // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
+      protectUid: agentIsolation ? runnerUid : undefined,
+      kill: ({ pgid, uid }) => {
+        if (uid === runnerUid) process.kill(-pgid, "SIGKILL")
+        else if (agentIsolation) signalIsolatedHarness(pgid, "SIGKILL")
+        else throw new Error("Cannot signal another UID")
+      },
       logger: {
         warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
       },
@@ -283,6 +298,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.addHook("preClose", async () => {
     memoryMonitor?.stop()
+    oomGuard?.stop()
     if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
     if (preparedMcp) await dropPreparedMcp(preparedMcp)
     await bridge.close()
