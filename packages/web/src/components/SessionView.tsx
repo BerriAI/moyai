@@ -406,8 +406,8 @@ export function SessionView({
             }))}
             onChange={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }} />
           {onChangeEffort && <EffortSelect modelId={selectedModel} revision={effortsRevision} value={selectedEffort}
-            disabled={blocked} onEffortsChange={onEffortsChange}
-            onChange={effort => void perform(async () => onChangeEffort(effort))} />}
+            disabled={blocked || busy} onEffortsChange={onEffortsChange}
+            onChange={effort => perform(async () => onChangeEffort(effort))} />}
         </div>
         {controls.stop.visible &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
