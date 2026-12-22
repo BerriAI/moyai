@@ -207,5 +207,7 @@ test("a teammate's session names who started it and offers no owner actions", ()
   assert.match(markup, /<summary>Recent/)
   assert.match(markup, /Started by Olivia Owner</)
   assert.match(markup, /From Slack/)
-  assert.doesNotMatch(markup, /Actions for|Pin session/)
+  // They can pin it for themselves, but not rename, move or delete it.
+  assert.match(markup, /Pin session: Fix billing/)
+  assert.doesNotMatch(markup, /Actions for/)
 })

@@ -622,7 +622,7 @@ export class SessionOrchestrator {
           .filter(goal => goal.userId === state.userId || joinedIds.has(goal.sessionId))
           .map(goal => [goal.sessionId, goal.updatedAt])
         const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals,
-          joined.map(({ id, title, status, updatedAt }) => [id, title, status, updatedAt])])
+          joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt])])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)

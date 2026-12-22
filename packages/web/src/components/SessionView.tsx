@@ -236,8 +236,9 @@ export function SessionView({
   const trimmed = message.trim()
   const leading = prompt.length - prompt.trimStart().length
   const mentions = draft.mentions.map(item => ({ ...item, start: item.start - leading }))
-  // The server refuses a participant's commands, as Slack does.
-  const command = shared ? undefined : composerCommand(trimmed, mentions, harnesses)
+  // A participant can pin. The server refuses their other commands, as Slack does.
+  const parsed = composerCommand(trimmed, mentions, harnesses)
+  const command = shared && parsed?.action !== "pin" ? undefined : parsed
   // Commands never enqueue a turn. Keep Stop available and check agent switches separately.
   const local = command !== undefined || feedbackCommand(trimmed, mentions) !== undefined
   const flags = { running, busy, submitting: submitting || uploads.pending, checkpointing: session?.status === "checkpointing",

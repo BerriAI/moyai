@@ -334,6 +334,15 @@ export class SlackSteering {
       if (!session) return "Start a session in this thread first."
       return this.sessionCommands.recordFeedback(session, command.expectations, request)
     }
+    if (command?.action === "pin") {
+      // Anyone who may open this session can keep it in their own sidebar.
+      if (!owner || !isOwner(thread.owner, owner)) return "The owner needs to reconnect this session."
+      if (!permissionId || !await this.members(installation, workspaceId, channel, owner.senderId, sender.senderId)) return denied
+      const session = await this.messages.conversationSession(
+        installation, owner.senderId, owner.account.userId, `${channel}:${threadTs}`,
+      )
+      return session ? this.sessionCommands.pin(session, sender, command.pinned) : "Start a session in this thread first."
+    }
     if (command || chatCommand) {
       return steers ? "Only the session owner can change who can steer."
         : "Only the session owner can change the harness or model."

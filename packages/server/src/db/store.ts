@@ -220,8 +220,13 @@ export interface Store {
   deleteFolder(userId: string, id: string): Promise<boolean>
   moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
   listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
-  /** Sessions `userId` has sent messages to but does not own, most recently updated first. The caller checks current access. */
+  /**
+   * Sessions `userId` has messaged or pinned but does not own, with their own pin: pinned first, then most recently updated.
+   * The caller checks current access.
+   */
   participatedSessions(userId: string, limit: number): Promise<Session[]>
+  /** Pins a session in one person's sidebar. Pinning or unpinning someone else's session also joins it. */
+  pinSession(id: string, userId: string, pinned: boolean): Promise<boolean>
   /** Sessions `userId` owns whose title or conversation text contains `query` (case-insensitive), most recently active first. */
   searchSessions(userId: string, query: string, limit: number): Promise<SessionTextMatch[]>
   /** Newest first, excluding non-conversation events. */
@@ -1295,19 +1300,39 @@ export class PostgresStore implements Store {
 
   async participatedSessions(userId: string, limit: number) {
     // A harness switch moves the conversation to a linked session, which keeps its participants.
-    return this.sidebarSessions(and(ne(sessionsTable.userId, userId), sql`${sessionsTable.id} IN (
+    const pinned = sql`COALESCE((SELECT member.pinned FROM session_members member
+      WHERE member.user_id = ${userId} AND member.session_id = ${sessionsTable.id}), FALSE)`
+    const sessions = await this.sidebarSessions(and(ne(sessionsTable.userId, userId), sql`${sessionsTable.id} IN (
       WITH RECURSIVE joined AS (
-        SELECT DISTINCT session_id AS id FROM runs WHERE initiator_user_id = ${userId}
+        SELECT session_id AS id FROM runs WHERE initiator_user_id = ${userId}
+        UNION
+        SELECT session_id FROM session_members WHERE user_id = ${userId}
         UNION
         SELECT next.id FROM sessions next JOIN joined ON next.linked_from_session_id = joined.id
-      ) SELECT id FROM joined)`), limit)
+      ) SELECT id FROM joined)`), limit, pinned)
+    const pins = await this.db.execute<{ id: string }>(sql`SELECT session_id AS id FROM session_members WHERE user_id = ${userId} AND pinned`)
+    const own = new Set(pins.rows.map(row => row.id))
+    return sessions.map(session => ({ ...session, pinned: own.has(session.id) }))
   }
 
-  private async sidebarSessions(where: SQL | undefined, limit?: number): Promise<Session[]> {
+  async pinSession(id: string, userId: string, pinned: boolean) {
+    const owned = await this.db.update(sessionsTable).set({ pinned })
+      .where(and(eq(sessionsTable.id, id), eq(sessionsTable.userId, userId))).returning({ id: sessionsTable.id })
+    if (!owned.length) {
+      const joined = await this.db.execute(sql`INSERT INTO session_members (user_id, session_id, pinned)
+        SELECT ${userId}, id, ${pinned} FROM sessions WHERE id = ${id}
+        ON CONFLICT (user_id, session_id) DO UPDATE SET pinned = EXCLUDED.pinned`)
+      if (!joined.rowCount) return false
+    }
+    await this.notifyUserSessions(this.db, userId)
+    return true
+  }
+
+  private async sidebarSessions(where: SQL | undefined, limit?: number, first?: SQL): Promise<Session[]> {
     const query = this.db.select({
       ...getTableColumns(sessionsTable),
       lastUserMessage: sql<Session["lastUserMessage"] | null>`last_user_message - 'slackTs'`,
-    }).from(sessionsTable).where(where).orderBy(desc(sessionsTable.updatedAt))
+    }).from(sessionsTable).where(where).orderBy(...(first ? [desc(first)] : []), desc(sessionsTable.updatedAt))
     const rows = limit === undefined ? await query : await query.limit(limit)
     const pullRequests = await this.db.execute<SessionPullRequestSummary & { sessionId: string }>(sql`
       SELECT session_id AS "sessionId", repository, pr_number AS "prNumber", branch, status
@@ -2529,6 +2554,8 @@ export class MemoryStore implements Store {
   private sessionUpdates = new Map<string, Promise<unknown>>()
   private runs = new Map<string, Run>()
   private sidebarMessages = new Map<string, SidebarMessage>()
+  /** Pins on other people's sessions, by user and then session. */
+  private memberPins = new Map<string, Map<string, boolean>>()
   private events = new Map<string, SessionEvent[]>()
   private images = new Map<string, Map<string, Buffer>>()
   private approvals = new Map<string, Approval>()
@@ -2648,12 +2675,24 @@ export class MemoryStore implements Store {
     return userId && options?.sidebar ? this.sidebarSessions(sessions) : sessions
   }
   async participatedSessions(userId: string, limit: number) {
+    const pins = this.memberPins.get(userId) ?? new Map<string, boolean>()
     const joined = new Set([...this.runs.values()].filter(run => run.initiatorUserId === userId).map(run => run.sessionId))
+    for (const id of pins.keys()) joined.add(id)
     for (const id of joined) {
       for (const session of this.sessions.values()) if (session.linkedFromSessionId === id) joined.add(session.id)
     }
     return this.sidebarSessions((await this.listSessions())
-      .filter(session => session.userId !== userId && joined.has(session.id)).slice(0, limit))
+      .filter(session => session.userId !== userId && joined.has(session.id))
+      .map(session => ({ ...session, pinned: pins.get(session.id) === true }))
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned)).slice(0, limit))
+  }
+  async pinSession(id: string, userId: string, pinned: boolean) {
+    const session = this.sessions.get(id)
+    if (!session) return false
+    if (session.userId === userId) session.pinned = pinned
+    else this.memberPins.set(userId, new Map(this.memberPins.get(userId)).set(id, pinned))
+    this.notifyUserSessions(userId)
+    return true
   }
   private async sidebarSessions(sessions: Session[]): Promise<Session[]> {
     const bySession = groupPullRequestSummaries(await this.listSessionPullRequests(sessions.map(session => session.id)))
@@ -2704,6 +2743,7 @@ export class MemoryStore implements Store {
     for (const [key, w] of this.wakes) if (w.sessionId === id) this.wakes.delete(key)
     this.goals.delete(id)
     this.sidebarMessages.delete(id)
+    for (const pins of this.memberPins.values()) pins.delete(id)
     this.events.delete(id)
     this.images.delete(id)
     this.media.delete(id)

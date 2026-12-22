@@ -38,6 +38,7 @@ export const slackCommandHelp = [
   "• `!profile save <name>`, `!profile <name>`, `!profile delete <name>` — save, apply, or delete a profile",
   "• `!allow @teammate` and `!revoke @teammate` — change who can steer",
   "• `!goal <objective>` — work an objective persistently until it is met; `!goal` or `!goal status`, `!goal pause`, `!goal resume`, `!goal cancel` to inspect or control it",
+  "• `!pin` and `!unpin` — pin this session in your own Moyai sidebar, or remove the pin",
   "• `!flag <what you expected>` — flag this session for admin review",
   "• `!help` — show this list",
   "Send `@Moyai sleep` to pause replies in this thread. I confirm with a 💤 reaction. Mention me again to resume.",
@@ -56,6 +57,9 @@ export function opensSession(command: SlackCommand | undefined): command is Open
 export function changesSettings(command: SlackCommand | undefined) {
   return command?.action === "model" || command?.action === "agent" || command?.action === "effort" || command?.action === "profile"
 }
+
+export const pinnedReply = (pinned: boolean) => pinned
+  ? "Pinned in your Moyai sidebar." : "Unpinned. It’s still in your Moyai sidebar."
 
 const commandKeywords = new Set<string>(SLACK_COMMAND_KEYWORDS)
 const profileOps = new Map<string, "save" | "delete">([
@@ -103,6 +107,8 @@ export function parseSlackCommand(rawText: string, botUserId?: string): SlackCom
     return
   }
   if (!prefixed) return
+  // `/pin the dependency versions` is a prompt for the agent.
+  if (action === "pin" || action === "unpin") return rest.length ? undefined : { action: "pin", pinned: action === "pin" }
   // Slack may wrap a pasted identifier in code formatting.
   const args = rest.map(arg => {
     let start = 0
@@ -445,6 +451,9 @@ export class SlackSessionCommands {
     if (command?.action === "goal") {
       return session ? this.goalCommand(session, command.op) : startFirst
     }
+    if (command?.action === "pin") {
+      return session ? this.pin(session, sender, command.pinned) : startFirst
+    }
     if (command && !changesSettings(command)) return slackCommandHelp
     const scope = controlScope(request)
     if (!scope) return
@@ -551,6 +560,12 @@ export class SlackSessionCommands {
   }
 
   /** Files a !flag report for this thread's session. Any linked sender in the thread may report. */
+  /** A pin belongs to the person who sent the command, not to the session's owner. */
+  async pin(session: Pick<Session, "id">, sender: SenderProfile, pinned: boolean) {
+    if (!await this.store.pinSession(session.id, sender.account.userId, pinned)) return "This session is no longer available."
+    return pinnedReply(pinned)
+  }
+
   async recordFeedback(session: Session, expectations: string, request: SlackRequest) {
     const trimmed = expectations.trim().slice(0, FEEDBACK_EXPECTATIONS_MAX)
     if (!trimmed) return FEEDBACK_USAGE

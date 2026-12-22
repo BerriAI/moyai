@@ -3484,6 +3484,11 @@ test("managed bot installation and signed mentions keep public threads separate 
   assert.equal(controls.ephemeralAuthors.length, answered + 1)
   assert.equal(turns.length, started)
   assert.equal((await store.getSession(turn.sessionId))!.modelId, thread.modelId)
+  assert.equal(await send("app_mention", undefined, undefined, "1700.127", "<@U42> !pin"), 200)
+  for (let i = 0; i < 100 && controls.ephemeralAuthors.length === answered + 1; i++) await delay(5)
+  assert.equal(controls.ephemeralAuthors.length, answered + 2)
+  assert.equal((await store.getSession(turn.sessionId))!.pinned, true)
+  assert.equal(turns.length, started)
   // After the Slack turn ends, a private message cannot start a task that
   // silently loses its destination or publishes to a past thread.
   await assert.rejects(sessions.startWebTurn({

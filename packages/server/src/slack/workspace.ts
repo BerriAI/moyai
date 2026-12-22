@@ -535,7 +535,12 @@ export class SlackWorkspace extends AgentChatSurface {
     const access = await this.participant(viewer, session, { fresh: true })
     if (!access) throw new WorkspaceError("Session not found", 404)
     const { thread: { installation, workspaceId, channel, threadTs }, sender: { senderId, linkId } } = access
-    if (parseSlackCommand(text) || this.commands.isChatCommand(text)) {
+    const command = parseSlackCommand(text)
+    if (command?.action === "pin") {
+      await this.store.pinSession(session.id, viewer.id, command.pinned)
+      return
+    }
+    if (command || this.commands.isChatCommand(text)) {
       throw new WorkspaceError("Only the session owner can change this session’s settings.", 403)
     }
     if (await this.steering.asleep(installation, channel, threadTs)) {
@@ -1366,8 +1371,8 @@ export class SlackWorkspace extends AgentChatSurface {
     const text = stripBotMention(rawText, botUserId)
       || (files.length ? "Shared a file" : shares.length ? "Shared a message link" : isMention && rawText.trim() ? greeting : "")
     const parsed = parseSlackCommand(rawText, botUserId)
-    // An individual bot only answers setting changes, and a DM has no thread to put to sleep. The rest stay prompts.
-    const command = managedBotId ? (changesSettings(parsed) ? parsed : undefined)
+    // An individual bot only answers pins and setting changes, and a DM has no thread to put to sleep. The rest stay prompts.
+    const command = managedBotId ? (changesSettings(parsed) || parsed?.action === "pin" ? parsed : undefined)
       : direct && parsed?.action === "sleep" ? undefined : parsed
     const request: SlackRequest = {
       installation: settings.installation, managedBotId, channel, ts, threadTs, userId, isMention, direct, isChannelReply, telemetry,
@@ -1610,7 +1615,11 @@ export class SlackWorkspace extends AgentChatSurface {
           if (!await this.managed.admit(settings, app, bot.ownerId, owner.account.userId, userId)) {
             return isChannelReply ? undefined : "Ask the bot owner to share this bot with you in Slack settings."
           }
-          if (request.command) return "This bot’s model and harness are set by its owner."
+          const { command } = request
+          if (command?.action === "pin") {
+            return { owner, configure: async session => session ? this.commands.pin(session, owner, command.pinned) : "Start a session first." }
+          }
+          if (command) return "This bot’s model and harness are set by its owner."
           return { owner, openingSettings: async () => ({
             botId: id, harnessId: bot.harnessId, modelId: bot.modelId, blueprintId: bot.blueprintId,
           }) }
