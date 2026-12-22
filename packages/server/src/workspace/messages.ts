@@ -504,7 +504,9 @@ export class WorkspaceMessages {
         return held ?? this.box.seal(slot(toSessionId), { conversationId })
       })
       if (!rebound) return raw
-      if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async () => null)
+      // A DM thread can share its session with the main chat, which keeps its own claim.
+      if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async held =>
+        this.box.open<{ conversationId: string }>(slot(fromSessionId), held)?.conversationId === conversationId ? null : held)
       await onBound?.(tx)
       return this.box.seal(key, { ...binding, id: toSessionId })
     })
