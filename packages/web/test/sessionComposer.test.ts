@@ -1145,7 +1145,7 @@ test("General settings offer only distinct visibility choices, and only to the o
   const settings = () => [...container.querySelectorAll("button")].find(button => button.textContent === "Settings")!
   await render(false, chat("alex"))
   await act(async () => settings().click())
-  assert.deepEqual([...document.querySelectorAll('[role="dialog"] select option')].map(item => item.textContent),
+  assert.deepEqual([...document.querySelectorAll('[role="dialog"] [aria-label="Bot sharing"] select option')].map(item => item.textContent),
     ["Private", "Everyone in this workspace · Chat only", "Public · Everyone can edit"])
   await render(false, chat("sam"))
   await act(async () => settings().click())
@@ -1153,7 +1153,7 @@ test("General settings offer only distinct visibility choices, and only to the o
   canShareWithTeam = true
   await render(false, chat("alex"))
   await act(async () => settings().click())
-  const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
+  const select = document.querySelector<HTMLSelectElement>('[role="dialog"] [aria-label="Bot sharing"] select')!
   assert.deepEqual([...select.options].map(item => item.textContent),
     ["Private", "My team · Chat only", "Everyone in this workspace · Chat only", "Public · Everyone can edit"])
   await act(async () => {
