@@ -19,6 +19,7 @@ import { registerGitHubTools } from "./github-tools.js"
 
 const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
+const prWriteDenialReasons = new Set(["repo_write_denied", "app_not_installed", "app_missing_contents_write", "user_lacks_push"])
 const openPullRequestInputSchema = {
   path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
   repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
@@ -129,6 +130,9 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
             "moyai.pull_request.error_class": "GitHubAccessError",
             "moyai.pull_request.status_code": error.statusCode,
           })
+          if (error.reason && prWriteDenialReasons.has(error.reason)) {
+            span.setAttribute("moyai.pull_request.repository", input.repository)
+          }
           if (error.upstream) {
             span.setAttribute("moyai.pull_request.upstream_error_class", error.upstream.errorClass)
             if (error.upstream.statusCode !== undefined) span.setAttribute("moyai.pull_request.upstream_status_code", error.upstream.statusCode)

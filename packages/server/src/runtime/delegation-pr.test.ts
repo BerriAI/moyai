@@ -374,6 +374,58 @@ it("diagnoses managed GitHub App pull request write denials without retrying the
   assert.equal(pushBodies.length, 1)
 })
 
+it("records the repository only on linked pull request write denials", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+
+  let push = false
+  let lookup = () => new Response(null, { status: 404 })
+  const { config, sessions, run, store, runnerServer } = await setup({
+    repositoryPushPermission: () => push,
+    managedInstallation: () => lookup(),
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { url, token } = internalMcpAccess(config, "delegation", {
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch, repositories: [prInput.repository],
+  })
+  const call = async (args = prInput) => {
+    const response = await app.inject({
+      method: "POST", url: new URL(url).pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: args } },
+    })
+    assert.equal(response.statusCode, 200)
+  }
+
+  await call()
+  lookup = () => Response.json({ ...installation, permissions: { contents: "read" } })
+  await call()
+  lookup = () => Response.json(installation)
+  await call()
+  lookup = () => new Response(null, { status: 503 })
+  await call()
+  await call({ ...prInput, repository: "Example/other" })
+  push = true
+  await call()
+
+  const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.open_pull_request")
+  assert.deepEqual(spans.map(({ attributes }) => [
+    attributes["moyai.pull_request.failure_reason"], attributes["moyai.pull_request.repository"],
+  ]), [
+    ["app_not_installed", prInput.repository],
+    ["app_missing_contents_write", prInput.repository],
+    ["user_lacks_push", prInput.repository],
+    ["repo_write_denied", prInput.repository],
+    ["repo_outside_grant", undefined],
+    [undefined, undefined],
+  ])
+})
+
 it("checks the requesting and approving scopes before creating, notifying or consuming a handoff", async t => {
   const { sessions, run, githubCalls, pushBodies, runnerServer } = await setup()
   t.after(() => { runnerServer.close() })
