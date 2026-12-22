@@ -134,7 +134,7 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening, retry }
 }
 
-export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, onSelectOutcome, archived = false, onArchivedChange, toolsEnabled, openError }: {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, onSelectOutcome, archived = false, onArchivedChange, toolsEnabled }: {
   accountId: string | undefined
   onSelectOutcome: (id: string) => void
   // Kept in the route so returning from an outcome restores the same list.
@@ -142,7 +142,6 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
   onArchivedChange: (archived: boolean, search?: string) => void
   toolsEnabled?: boolean
   // Why the bots rail icon landed here instead of in a bot chat.
-  openError?: string
   search: string
   onSearchChange: (search: string) => void
   onOpenSession: (id: string) => void
@@ -216,7 +215,6 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, on
       </div>
       <SearchField value={search} onChange={onSearchChange} placeholder="Search bots" />
     </div>
-    {openError && !chat.error && <ErrorNotice>Couldn’t open a bot chat: {openError} Pick a bot below to try again.</ErrorNotice>}
     {error && <ErrorNotice>{error}<Button variant="outline" onClick={() => void load()}>Retry</Button></ErrorNotice>}
     {restoreError && <ErrorNotice>{restoreError}</ErrorNotice>}
     {outcomes.error && <ErrorNotice>Couldn’t load outcomes: {outcomes.error}<Button variant="outline" onClick={() => void outcomes.reload()}>Retry</Button></ErrorNotice>}

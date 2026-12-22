@@ -8,6 +8,7 @@ import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
 import websocket from "@fastify/websocket"
+import { trace } from "@opentelemetry/api"
 import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
@@ -82,6 +83,7 @@ export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
 export interface ComputerHandle {
   readonly busy: boolean
   readonly hasHumanControl: boolean
+  helperPids(): Iterable<number>
   readCapture: ReadCapture
   reset(): Promise<void>
   begin(req: RunnerTurnRequest, signal: AbortSignal): { url: string; token: string } | undefined
@@ -217,6 +219,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const peer = request.raw.socket.remoteAddress?.replace(/^::ffff:/, "")
     if (target === undefined && (peer === "::1" || peer === "127.0.0.1") && route && localMcpRoutes.has(route)) return
     if (route === "/git/push" || route === "/git/rebase") {
+      recordGitFailure(route === "/git/push" ? "push" : "rebase", "sandbox_mismatch", "WorkspaceConflict")
       return reply.status(409).send({ error: "Request is addressed to another sandbox", code: "STALE_WRITER",
         reason: "sandbox_mismatch" satisfies RunnerGitPushConflictReason })
     }
@@ -238,6 +241,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
       protectUid: agentIsolation ? runnerUid : undefined,
       harnessPids: () => bridge.harnessPids(),
+      protectedPids: () => computer?.helperPids() ?? [],
       kill: ({ pgid, uid }) => {
         if (uid === runnerUid) {
           process.kill(-pgid, "SIGKILL")
@@ -583,11 +587,26 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     }
   })
 
+  const recordGitFailure = (stage: "push" | "rebase", reason: string, errorClass: string, mismatch?: string) => {
+    const span = trace.getActiveSpan()
+    span?.setAttributes({
+      "moyai.pull_request.stage": stage,
+      "moyai.pull_request.failure_reason": reason,
+      "moyai.pull_request.error_class": errorClass,
+    })
+    if (mismatch) span?.setAttribute("moyai.pull_request.checkout_mismatch", mismatch)
+  }
+
   app.post("/git/push", async (request, reply) => {
     const parsed = RunnerGitPush.safeParse(request.body)
-    if (!parsed.success) return reply.status(400).send({ error: "Invalid branch push request." })
-    const conflict = (reason: RunnerGitPushConflictReason, error: string) =>
-      reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    if (!parsed.success) {
+      recordGitFailure("push", "invalid_arguments", "ValidationError")
+      return reply.status(400).send({ error: "Invalid branch push request." })
+    }
+    const conflict = (reason: RunnerGitPushConflictReason, error: string) => {
+      recordGitFailure("push", reason, "WorkspaceConflict")
+      return reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    }
     if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
     if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
@@ -604,7 +623,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await pushWorkspaceBranch(resolve(workspaceDir), parsed.data)
       return { ok: true }
     } catch (error) {
-      if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message, reason: error.reason })
+      if (error instanceof GitPushError) {
+        recordGitFailure("push", error.reason ?? "invalid_relay", "GitPushError", error.checkoutMismatch)
+        return reply.status(error.statusCode).send({ error: error.message, reason: error.statusCode === 409 ? error.reason : undefined })
+      }
+      recordGitFailure("push", "unexpected_error", "Error")
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
     } finally {
       pushing = false
@@ -614,9 +637,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/git/rebase", async (request, reply) => {
     const parsed = RunnerGitRebase.safeParse(request.body)
-    if (!parsed.success) return reply.status(400).send({ error: "Invalid branch rebase request." })
-    const conflict = (reason: RunnerGitPushConflictReason, error: string) =>
-      reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    if (!parsed.success) {
+      recordGitFailure("rebase", "invalid_arguments", "ValidationError")
+      return reply.status(400).send({ error: "Invalid branch rebase request." })
+    }
+    const conflict = (reason: RunnerGitPushConflictReason, error: string) => {
+      recordGitFailure("rebase", reason, "WorkspaceConflict")
+      return reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    }
     if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
     if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
@@ -633,7 +661,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       const commit = await rebaseWorkspaceBranch(resolve(workspaceDir), parsed.data)
       return { ok: true, commit }
     } catch (error) {
-      if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message, reason: error.reason })
+      if (error instanceof GitPushError) {
+        recordGitFailure("rebase", error.reason ?? "invalid_relay", "GitPushError", error.checkoutMismatch)
+        return reply.status(error.statusCode).send({ error: error.message, reason: error.statusCode === 409 ? error.reason : undefined })
+      }
+      recordGitFailure("rebase", "unexpected_error", "Error")
       return reply.status(502).send({ error: "The workspace branch could not be rebased." })
     } finally {
       pushing = false

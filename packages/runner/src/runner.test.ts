@@ -9,6 +9,8 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import {
   CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
   DEFAULT_HARNESSES, RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
@@ -1576,6 +1578,11 @@ setInterval(() => {}, 1000)
   })
 
   it("allows browser and agent pushes during a turn and rejects stale callers", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await provider.shutdown(); trace.disable() })
+
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-guard-"))
     let runStarted!: () => void
     const turnReachedGateway = new Promise<void>(r => { runStarted = r })
@@ -1618,10 +1625,24 @@ setInterval(() => {}, 1000)
     // The empty workspace should reach checkout validation for both callers.
     const checkoutReasons: unknown[] = []
     for (const payload of [push, { ...push, runId }]) {
-      const response = await app.inject({ method: "POST", url: "/git/push", payload })
+      const response = await app.inject({
+        method: "POST", url: "/git/push", payload,
+        headers: { traceparent: "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01" },
+      })
       assert.equal(response.statusCode, 409)
       assert.match(response.json().error, /checkout changed/i)
       checkoutReasons.push(response.json().reason)
+    }
+
+    const checkoutSpans = exporter.getFinishedSpans().filter(span => span.name === "POST /git/push" &&
+      span.attributes["moyai.pull_request.failure_reason"] === "checkout_changed")
+    assert.equal(checkoutSpans.length, 2)
+    for (const { attributes } of checkoutSpans) {
+      assert.equal(attributes["moyai.pull_request.stage"], "push")
+      assert.equal(attributes["moyai.pull_request.error_class"], "GitPushError")
+      assert.equal(attributes["moyai.pull_request.checkout_mismatch"], "unresolved")
+      assert.equal(attributes["http.response.status_code"], 409)
+      assert.ok(!JSON.stringify(attributes).includes(push.relay.capability))
     }
 
     // Interrupt the turn — controller is aborted but finishRun hasn't run yet.
@@ -1724,6 +1745,7 @@ setInterval(() => {}, 1000)
     const stubComputer: ComputerHandle = {
       get busy() { return true },
       get hasHumanControl() { return humanControl },
+      helperPids() { return [] },
       readCapture(_path: string) { return undefined },
       async reset() {},
       begin(_req, _signal: AbortSignal) { return undefined },

@@ -17,7 +17,7 @@ import { parseSlackCommand, SlackSessionCommands, type SlackEffortCatalog, type 
 import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
 import { ProfileStore } from "../profiles.js"
 import { SlackSteering } from "./steering.js"
-import { slackDecision, slackPostDelivered, slackRouting, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
+import { slackApprovalPostResult, slackDecision, slackPostDelivered, slackRouting, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
 import { checkMembership, replyPage, slackFiles, slackShares, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -1046,13 +1046,23 @@ export class SlackWorkspace extends AgentChatSurface {
     await this.notifyRequester(thread.installation, { channel: thread.channel, threadTs: thread.threadTs, senderId: userId }, message)
   }
 
-  private async notifyRequester(installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
+  private async notifyRequester(
+    installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string, approvalId?: string,
+  ) {
     const { token, author } = await this.replyIdentity(installation, managedBotId)
     if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
     const { text, blocks } = slackBlocks(reply)
-    if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks, author, sessionId)
-    else await this.deliverEphemeral(token, target, text, link, blocks, author)
+    const dm = target.channel.startsWith("D")
+    const method = dm ? "chat.postMessage" : "chat.postEphemeral"
+    try {
+      if (dm) await this.deliver(token, target, text, link, blocks, author, sessionId)
+      else await this.deliverEphemeral(token, target, text, link, blocks, author)
+    } catch (error) {
+      if (approvalId) slackApprovalPostResult(approvalId, method, { outcome: "failed", error })
+      throw error
+    }
+    if (approvalId) slackApprovalPostResult(approvalId, method, { outcome: "accepted" })
   }
 
   /**

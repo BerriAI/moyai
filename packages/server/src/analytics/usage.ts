@@ -26,14 +26,13 @@ const MS_PER_DAY = 86_400_000
 
 interface DateWindow {
   days: UsageAnalyticsDays
+  timeZone: string
   startDate: string
   endDate: string
   previousStartDate: string
   previousEndDate: string
-  currentStartMs: number
-  currentEndMs: number
+  /** Lower bound for "could have spent since the previous window started"; padded so any zone is covered. */
   previousStartMs: number
-  previousEndMs: number
   dateKeys: string[]
 }
 
@@ -44,31 +43,52 @@ interface SessionSpendAccumulator {
   completionTokens: number
 }
 
-function formatUtcDate(date: Date): string {
-  return date.toISOString().slice(0, 10)
+const ZONE_PAD_MS = 14 * 60 * 60 * 1000
+
+export function resolveTimeZone(timeZone: string | undefined): string {
+  if (!timeZone) return "UTC"
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone }).resolvedOptions().timeZone
+  } catch {
+    return "UTC"
+  }
 }
 
-function buildDateWindow(days: UsageAnalyticsDays, now = new Date()): DateWindow {
-  const endUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
-  const startUtc = new Date(endUtc.getTime() - (days - 1) * MS_PER_DAY)
-  const prevEndUtc = new Date(startUtc.getTime() - MS_PER_DAY)
-  const prevStartUtc = new Date(prevEndUtc.getTime() - (days - 1) * MS_PER_DAY)
+const dateKeyFormatters = new Map<string, Intl.DateTimeFormat>()
+
+/** YYYY-MM-DD calendar date of an instant in the given IANA zone. */
+export function dateKeyInZone(instant: Date | number | string, timeZone: string): string {
+  let formatter = dateKeyFormatters.get(timeZone)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
+    dateKeyFormatters.set(timeZone, formatter)
+  }
+  const date = instant instanceof Date ? instant : new Date(instant)
+  if (Number.isNaN(date.getTime())) return ""
+  return formatter.format(date)
+}
+
+function shiftDateKey(key: string, deltaDays: number): string {
+  return new Date(Date.parse(`${key}T00:00:00Z`) + deltaDays * MS_PER_DAY).toISOString().slice(0, 10)
+}
+
+function buildDateWindow(days: UsageAnalyticsDays, now: Date, timeZone: string): DateWindow {
+  const endDate = dateKeyInZone(now, timeZone)
+  const startDate = shiftDateKey(endDate, -(days - 1))
+  const previousEndDate = shiftDateKey(startDate, -1)
+  const previousStartDate = shiftDateKey(previousEndDate, -(days - 1))
 
   const dateKeys: string[] = []
-  for (let i = 0; i < days; i++) {
-    dateKeys.push(formatUtcDate(new Date(startUtc.getTime() + i * MS_PER_DAY)))
-  }
+  for (let i = 0; i < days; i++) dateKeys.push(shiftDateKey(startDate, i))
 
   return {
     days,
-    startDate: formatUtcDate(startUtc),
-    endDate: formatUtcDate(endUtc),
-    previousStartDate: formatUtcDate(prevStartUtc),
-    previousEndDate: formatUtcDate(prevEndUtc),
-    currentStartMs: startUtc.getTime(),
-    currentEndMs: endUtc.getTime() + MS_PER_DAY - 1,
-    previousStartMs: prevStartUtc.getTime(),
-    previousEndMs: prevEndUtc.getTime() + MS_PER_DAY - 1,
+    timeZone,
+    startDate,
+    endDate,
+    previousStartDate,
+    previousEndDate,
+    previousStartMs: Date.parse(`${previousStartDate}T00:00:00Z`) - ZONE_PAD_MS,
     dateKeys,
   }
 }
@@ -148,7 +168,14 @@ export class UsageAnalyticsService {
   async getUsage(user: AuthUser, query: UsageAnalyticsQuery): Promise<UsageAnalyticsResponse> {
     const canViewAll = user.role === "admin"
     const effectiveScope: UsageAnalyticsScope = canViewAll && query.scope === "all" ? "all" : "mine"
-    const window = buildDateWindow(query.days, this.now())
+    const timeZone = resolveTimeZone(query.timeZone)
+    const now = this.now()
+    const window = buildDateWindow(query.days, now, timeZone)
+    // LiteLLM rolls spend up by UTC day. When UTC is already past the viewer's today, fetch that
+    // UTC day too and count it toward the viewer's today so in-progress spend isn't dropped.
+    const utcToday = now.toISOString().slice(0, 10)
+    const spendEndDate = utcToday > window.endDate ? utcToday : window.endDate
+    const spendDateKey = (date: string) => (date > window.endDate ? window.endDate : date)
 
     const [allScopedSessions, directoryUsers, teamAliases] = await Promise.all([
       this.store.listSessions(effectiveScope === "mine" ? user.id : undefined),
@@ -170,19 +197,20 @@ export class UsageAnalyticsService {
       .map(session => session.id)
     const spendResult = await this.spendClient.fetchSpend({
       startDate: window.previousStartDate,
-      endDate: window.endDate,
+      endDate: spendEndDate,
       sessionIds: spendSessionIds,
       userId: user.id,
       refresh: query.refresh,
     })
 
+    const createdDayBySession = new Map(filteredSessions.map(session => [session.id, dateKeyInZone(session.createdAt, timeZone)]))
     const currentSessions = filteredSessions.filter(session => {
-      const created = Date.parse(session.createdAt)
-      return created >= window.currentStartMs && created <= window.currentEndMs
+      const day = createdDayBySession.get(session.id)!
+      return day >= window.startDate && day <= window.endDate
     })
     const previousSessions = filteredSessions.filter(session => {
-      const created = Date.parse(session.createdAt)
-      return created >= window.previousStartMs && created <= window.previousEndMs
+      const day = createdDayBySession.get(session.id)!
+      return day >= window.previousStartDate && day <= window.previousEndDate
     })
 
     const currentSessionIds = currentSessions.map(session => session.id)
@@ -226,7 +254,8 @@ export class UsageAnalyticsService {
 
     const isUnfilteredAllScope = effectiveScope === "all" && !query.feature && !query.teamId && !query.harnessId
 
-    for (const entry of spendResult.entries) {
+    for (const rawEntry of spendResult.entries) {
+      const entry = { ...rawEntry, date: spendDateKey(rawEntry.date) }
       const inCurrent = entry.date >= window.startDate && entry.date <= window.endDate
       const inPrevious = entry.date >= window.previousStartDate && entry.date <= window.previousEndDate
       if (!inCurrent && !inPrevious) continue
@@ -282,7 +311,7 @@ export class UsageAnalyticsService {
     }
 
     for (const row of spendResult.sessionModels ?? []) {
-      if (row.date < window.startDate || row.date > window.endDate) continue
+      if (row.date < window.startDate || spendDateKey(row.date) > window.endDate) continue
       addModelSpend(row.model, row.provider, row.spendUsd, row.totalTokens)
     }
 
@@ -385,7 +414,7 @@ export class UsageAnalyticsService {
       else if (row.origin === "bot") botSessionsCount++
       else manualSessionsCount++
 
-      const dayKey = row.createdAt.slice(0, 10)
+      const dayKey = createdDayBySession.get(row.id) ?? dateKeyInZone(row.createdAt, timeZone)
       const dayPoint = dailyMap.get(dayKey)
       if (dayPoint) {
         dayPoint.sessionsCount++
@@ -522,6 +551,7 @@ export class UsageAnalyticsService {
         endDate: window.endDate,
         previousStartDate: window.previousStartDate,
         previousEndDate: window.previousEndDate,
+        timeZone,
       },
       scope: {
         effective: effectiveScope,
