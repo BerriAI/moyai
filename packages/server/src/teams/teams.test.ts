@@ -393,6 +393,51 @@ test("Teams end to end: link from a DM, start a session, reply in the same chat"
   }
 })
 
+test("Teams: a web message and its answers are posted in the chat where the session started", async () => {
+  const { teams, bf, post, starts, store, signIn } = harness()
+  try {
+    await signIn()
+    await post(activity("link"))
+    await until(() => bf.sent.length === 1, "link code")
+    const code = /`([^`]+)`/.exec(String(bf.sent[0].body.text))![1]
+    await teams.messages.link((await teams.currentInstallation())!, code, user, false, false)
+    await post(activity("fix the flaky test", { channel: true, mention: true, id: "1700" }))
+    await until(() => bf.sent.some(sent => sent.body.text === "answer to fix the flaky test"), "turn reply")
+    const session = (await store.getSession(starts[0].sessionId))!
+    // The harness starts turns without recording their message, so add it as the engine does.
+    await store.appendEvent(session.id, null, "user_message", { text: "fix the flaky test", source: starts[0].message!.source })
+    assert.equal(await teams.webMessage({ ...session, userId: "other" }), undefined)
+    assert.equal(await teams.webMessage({ ...session, id: "other" }), undefined)
+
+    const ask = async (text: string) => {
+      const run = RunSchema.parse({
+        id: randomUUID(), sessionId: session.id, operationKey: text, status: "completed", prompt: text,
+        modelId: config.defaultModel, harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+      })
+      await store.createRun(run)
+      const event = await store.appendEvent(session.id, run.id, "user_message", { text, userId: user.id })
+      const shared = await teams.webMessage(session)
+      await shared?.onQueued(store, run.id, event.seq)
+      await store.appendEvent(session.id, run.id, "assistant_message", { text: `answer to ${text}` })
+      shared?.publish(run.id)
+      return shared
+    }
+    const before = bf.sent.length
+    assert.ok(await ask("go on"))
+    const messages = () => bf.sent.slice(before).filter(sent => sent.body.type === "message")
+    await until(() => messages().length === 2, "web message and answer")
+    assert.deepEqual(messages().map(sent => sent.body.text), ["Sent from Moyai:\n\ngo on", "answer to go on"])
+    const thread = `${serviceUrl}v3/conversations/${encodeURIComponent("19:channel@thread.tacv2;messageid=1700")}/activities`
+    assert.deepEqual([...new Set(messages().map(sent => sent.url))], [thread])
+
+    await post(activity("unlink", { id: "unlink-1" }))
+    await until(() => bf.sent.some(sent => /unlinked/.test(String(sent.body.text))), "unlink reply")
+    assert.equal(await ask("after unlink"), undefined)
+  } finally {
+    await teams.close()
+  }
+})
+
 test("Teams end to end: a signed-out user gets a sign-in card that the web page confirms", async () => {
   const { app, teams, bf, post, prompts, store, signIn, login } = harness()
   try {

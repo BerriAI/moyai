@@ -105,6 +105,10 @@ Before each turn reply, including retries, it checks that the turn's owner is
 still linked with the same account link, so `unlink` stops a running turn's
 output.
 
+When the owner sends a message to the same session from the web app,
+`webMessage(session)` posts it in the conversation where the session started,
+then reports the turn there the same way.
+
 ## How inheritance works
 
 `AgentChatSurface` is an abstract class. A surface subclasses it and fills in

@@ -1,3 +1,4 @@
+import type { Session } from "@moyai/shared"
 import type { AgentChatSurface } from "./surface.js"
 import type { ChatSurfaceId } from "./types.js"
 
@@ -17,6 +18,14 @@ export class AgentChatRegistry {
 
   list(): AgentChatSurface[] {
     return [...this.surfaces.values()]
+  }
+
+  /** The surface whose conversation shares this session's web messages, if any. */
+  async webMessage(session: Pick<Session, "id" | "userId" | "teamId">) {
+    for (const surface of this.surfaces.values()) {
+      const shared = await surface.webMessage(session)
+      if (shared) return shared
+    }
   }
 
   start() {

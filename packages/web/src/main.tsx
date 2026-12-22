@@ -166,7 +166,7 @@ function App({ account, onAccountChange }: {
   const [streamState, setStreamState] = React.useState<StreamState>("open")
   const transcriptRef = React.useRef<ReturnType<typeof openSessionTranscript> | null>(null)
   const slackSessions = useSlackSessions(sessions, activeSessionId)
-  const { project, changed, failed: threadFailed, retry: retryThread, destination: slackDestination } = useSlackThread(
+  const { project, changed, failed: threadFailed, retry: retryThread, destination: slackDestination, repliesShared } = useSlackThread(
     activeSessionId, Boolean(activeSessionId && slackSessions.has(activeSessionId)),
   )
   // A session refresh started before a decision may still list it as pending.
@@ -895,6 +895,7 @@ function App({ account, onAccountChange }: {
           <SessionView
             key={activeSessionId}
             slackDestination={slackDestination}
+            slackReplies={repliesShared}
             session={activeSession && listed ? {
               ...activeSession,
               // Only the sidebar response includes pull request summaries.

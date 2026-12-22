@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises"
-import { hasVisibleText, type Session } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, hasVisibleText, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
@@ -25,6 +25,11 @@ export interface AgentChatDeps {
   login?: SenderLogin
   isActive?: (directoryId: string) => Promise<boolean>
   listModels?: ModelCatalog
+}
+
+export interface WebMessageShare {
+  onQueued(tx: Store, runId: string, seq: number): Promise<void>
+  publish(runId: string): void
 }
 
 const typingEveryMs = 3_000
@@ -66,6 +71,8 @@ export abstract class AgentChatSurface {
    * rejection, and a restart mid-wait leaves nothing stranded.
    */
   protected retryDelaysMs: readonly number[] = [1_000, 5_000]
+  /** Web turns this process is already reporting. */
+  private readonly following = new Set<string>()
   private readonly typing = new Map<string, ReturnType<typeof setInterval>>()
   /** The owner's account link when each watched turn was queued, so output stops if they unlink. */
   protected readonly owners = new Map<string, { senderId: string; linkId: string }>()
@@ -199,6 +206,71 @@ export abstract class AgentChatSurface {
       notifyTurn: (runId, notice) => this.notifyTurn(ref, runId, notice),
     }, ref.direct)
     if (result) await this.deliverReply(`${this.id}:reply:${ref.installation}:${message.id}`, ref, result)
+  }
+
+  /**
+   * Shares a message the owner sends from the web app in the conversation where the
+   * session started, then posts the turn's output there as if it was sent from chat.
+   * `onQueued` runs with the message's event, `publish` once that has committed.
+   */
+  async webMessage(session: Pick<Session, "id" | "userId" | "teamId">): Promise<WebMessageShare | undefined> {
+    // Every web message asks, so a failure here must not block sending.
+    const thread = await this.startedConversation(session).catch(() => {
+      console.warn(`${this.displayName} conversation lookup failed; the web message stays in Moyai`)
+      return undefined
+    })
+    if (!thread) return
+    const { ref, ...owner } = thread
+    let seq = 0
+    return {
+      onQueued: async (_tx, runId, cursor) => {
+        seq = cursor
+        this.owners.set(runId, owner)
+      },
+      publish: runId => void this.shareWebMessage(ref, session.id, runId, seq)
+        .catch(() => console.warn(`${this.displayName} could not share a web message`))
+        .then(() => this.followWebTurn(session.id, runId, seq, notice => this.notifyTurn(ref, runId, notice))),
+    }
+  }
+
+  /** The conversation this session is bound to, addressed by the last message it received from there. */
+  private async startedConversation(session: Pick<Session, "id" | "userId" | "teamId">) {
+    const installation = await this.currentInstallation()
+    if (!installation) return
+    const bindings = await this.messages.conversations(installation, { id: session.userId, teamId: session.teamId })
+    const binding = bindings.find(item => item.sessionId === session.id)
+    const sender = binding && await this.messages.storedLinkedSender(installation, session, binding.senderId)
+    if (!sender) return
+    const sources = (await this.store.listEvents(session.id)).map(event => event.payload.source as Record<string, string> | undefined)
+    const source = sources.findLast(item => item?.kind === this.id
+      && (item.threadTs ? `${item.channel}:${item.threadTs}` : item.channel) === binding.conversationId)
+    if (!source) return
+    const ref: ConversationRef = {
+      surface: this.id, installation, conversation: source.channel, direct: source.delivery === "dm",
+      ...(source.threadTs && { thread: source.threadTs }),
+    }
+    return { ref, senderId: sender.senderId, linkId: sender.linkId }
+  }
+
+  private async shareWebMessage(ref: ConversationRef, sessionId: string, runId: string, seq: number) {
+    const { text, uploads } = (await this.store.listEvents(sessionId, seq - 1, 1, seq))[0]?.payload ?? {}
+    // Attachments stay in Moyai. So does the text the composer fills in for a message with nothing else.
+    if (typeof text !== "string" || !text.trim() || (uploads && text === ATTACHMENT_PROMPT)) return
+    await this.deliverTurnReply(`${this.id}:turn:${runId}:web:${seq}`, ref, runId, `Sent from Moyai:\n\n${text.trim()}`)
+  }
+
+  /** Reports a web turn live. A follow-up steered into a turn already being reported joins it. */
+  protected async followWebTurn(sessionId: string, runId: string, cursor: number,
+    notify: (notice: TurnNotice | "started") => Promise<void>) {
+    if (this.following.has(runId)) return
+    this.following.add(runId)
+    try {
+      await this.messages.followTurn(sessionId, runId, cursor, this.abort.signal, (_, notice) => notify(notice))
+    } catch {
+      console.warn(`${this.displayName} delivery of a web turn failed`)
+    } finally {
+      this.following.delete(runId)
+    }
   }
 
   /** Shows a turn's progress and output in the conversation it came from. */
