@@ -7,7 +7,7 @@
 .settings-content { max-width: 940px; }
 .settings-content-wide { max-width: 1240px; }
 .settings-section { display: flex; flex-direction: column; gap: 26px; overflow-wrap: anywhere; }
-.settings-subsection { display: flex; flex-direction: column; gap: 14px; }
+.settings-section-group { display: flex; flex-direction: column; gap: 14px; }
 .settings-subheading { margin: 0; font-size: 15px; font-weight: 560; }
 .settings-card, .settings-card-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .settings-card-footer, .profile-summary, .settings-person { display: flex; align-items: center; gap: 12px; }

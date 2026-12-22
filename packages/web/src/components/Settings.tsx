@@ -555,7 +555,7 @@ function HarnessAvailability({ onChanged }: { onChanged: () => Promise<void> }) 
   const [role, setRole] = React.useState<UserRole>("member")
   const scope = React.useMemo(() => teamId ? { teamId, role } : undefined, [teamId, role])
 
-  return <div className="settings-subsection">
+  return <div className="settings-section-group">
     <h3 className="settings-subheading">Harness configuration</h3>
     <p className="management-muted">Enable harnesses globally or restrict them for a role on a team. Settings merge into the harness's own config in every sandbox before it starts — for Claude Code, the workspace .claude/settings.json (for example extraKnownMarketplaces). At least one harness stays enabled.</p>
     {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -807,7 +807,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     modelOptions.push({ value: data.modelId, label: data.modelId + " (unavailable)" })
   }
 
-  return <div className="settings-subsection">
+  return <div className="settings-section-group">
     <h3 className="settings-subheading">Session defaults</h3>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
