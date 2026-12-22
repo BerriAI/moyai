@@ -1194,13 +1194,14 @@ export class SessionOrchestrator {
     let runId: string | undefined
     try {
       // A web model switch and its new effort arrive together on the first message.
-      const reasoningEffort = modelId === session.modelId ? session.reasoningEffort ?? null
-        : modelId === params.modelId ? params.reasoningEffort ?? null : null
+      const pickedEffort = modelId === (params.modelId ?? session.modelId) ? params.reasoningEffort : undefined
+      const reasoningEffort = pickedEffort ?? (modelId === session.modelId ? session.reasoningEffort ?? null : null)
+      const settingsChanged = modelId !== session.modelId || reasoningEffort !== (session.reasoningEffort ?? null)
       const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
-      if (modelId !== session.modelId || clearStage || session.backlogDraft) {
+      if (settingsChanged || clearStage || session.backlogDraft) {
         await store.updateSession(session.id, {
           modelId,
-          ...(modelId !== session.modelId && { reasoningEffort }),
+          ...(settingsChanged && { reasoningEffort }),
           ...(clearStage && { boardStage: null }),
           ...(session.backlogDraft && { backlogDraft: null }),
         })
@@ -1582,12 +1583,17 @@ export class SessionOrchestrator {
     userAuthored?: boolean
     onQueued?: TurnInput["onQueued"]
     sessionId: string; userId: string; teamId: string | null;
-    operationKey: string; prompt: string; modelId?: string;
+    operationKey: string; prompt: string; modelId?: string; reasoningEffort?: TurnInput["reasoningEffort"]
   }): Promise<{ outcome: "injected" | "promptRequired" | "pending" | "uncertain"; activeRun: Run } | undefined> {
     const turn = await this.store.openTurn(params.sessionId)
     if (!turn || turn.run.status !== "running") return
-    const modelId = params.modelId ?? (await this.store.getSession(params.sessionId))?.modelId
-    if (modelId !== turn.run.modelId) return
+    // Steering skips admission, so it cannot save a model switch or change
+    // the effort already in use by the active run.
+    if (params.modelId !== undefined && params.modelId !== turn.run.modelId) return
+    const session = await this.store.getSession(params.sessionId)
+    if (!session || session.modelId !== turn.run.modelId) return
+    const effort = params.reasoningEffort ?? session.reasoningEffort ?? null
+    if (effort !== (turn.run.reasoningEffort ?? null) || effort !== (session.reasoningEffort ?? null)) return
     const outcome = await steer(
       this.store, this.box,
       { ...params, initiatorUserId: params.userId, message: { text: params.prompt }, webFollowup: true, expectedRunId: turn.run.id },
