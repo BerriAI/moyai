@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { registerKnowledge } from "./knowledge.js"
 import { registerArtifacts } from "./artifacts.js"
 import { gatewayPermissions, manageGateway } from "../gateway/management.js"
 import { GATEWAY_REQUEST_BYTES, SkillDraftSchema, SkillName, resourceId } from "@moyai/shared"
@@ -9,7 +10,7 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { Store } from "../db/store.js"
-import { resolveSessionDefaults } from "../session-defaults.js"
+import { readSessionDefaults, resolveSessionDefaults } from "../session-defaults.js"
 import { readHarnessPolicy, readYoloAllowed } from "../harness-policy.js"
 
 export function registerCatalogRoutes(
@@ -21,6 +22,7 @@ export function registerCatalogRoutes(
   store: Store,
 ): void {
   registerArtifacts(app, config, gateway)
+  registerKnowledge(app, config, gateway, store)
   app.get("/api/harnesses", async (request, reply) => {
     const user = getRequestUser(request, config)
     const { disabled } = await readHarnessPolicy(store, user ? { userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" } : undefined, config)
@@ -42,9 +44,23 @@ export function registerCatalogRoutes(
     }
   })
 
-  app.get("/api/models", async (request) => ({
-    models: await gateway.listModels(getRequestUser(request, config)?.id),
-  }))
+  app.get("/api/models", async (request) => {
+    const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
+    return {
+      models: await gateway.listModels(getRequestUser(request, config)?.id, undefined, undefined, { fallbackDefaultModel }),
+    }
+  })
+
+  // Lazy lookup for effort pickers: levels the named model accepts, empty when
+  // it takes none (or the gateway does not say).
+  app.get("/api/models/efforts", async (request, reply) => {
+    const query = z.object({ model: z.string().min(1).max(512) }).safeParse(request.query)
+    if (!query.success) return reply.code(400).send({ error: "Name a model to look up." })
+    reply.header("cache-control", "private, no-store")
+    return {
+      efforts: await gateway.supportedEfforts(query.data.model, getRequestUser(request, config)?.id) ?? [],
+    }
+  })
 
   // Browser and agent actions use the same schemas, role checks and gateway routes.
   app.post("/api/management", { bodyLimit: GATEWAY_REQUEST_BYTES }, async (request, reply) => {

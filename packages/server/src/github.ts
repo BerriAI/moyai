@@ -9,11 +9,33 @@ import { isActiveDirectoryUser } from "./auth/accounts.js"
 import { withSpan } from "./telemetry.js"
 import { SecretBox } from "./workspace/messages.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./runtime/turn-limits.js"
+import { RepositoryPageCache } from "./repository-page-cache.js"
 
 export { GitHubAccessError } from "./github-connections.js"
 
+export class GitHubApiError extends GitHubAccessError {
+  constructor(message: string, statusCode: number, readonly failureStatus = statusCode) {
+    super(message, statusCode)
+  }
+}
+
+export function githubHttpFailureStatus(response: Response, detail: string) {
+  return response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" ||
+    response.headers.has("retry-after") || /rate limit|abuse detection/i.test(detail)) ? 429 : response.status
+}
+
 class GitHubPageHttpError extends GitHubAccessError {
-  constructor(message: string, readonly httpStatus: number) { super(message) }
+  constructor(message: string, readonly httpStatus: number, readonly rateLimited = false) { super(message) }
+}
+
+function jobLogErrorDetail(error: unknown, downloadUrl?: URL): string {
+  if (!(error instanceof Error)) return "Unknown error"
+  const detail = `${error.name}: ${error.message}`.replace(/https?:\/\/[^\s"'<>]+/gi, "[redacted URL]")
+  if (downloadUrl) {
+    const sensitive = [downloadUrl.pathname.slice(1), downloadUrl.search.slice(1), downloadUrl.hash.slice(1), ...downloadUrl.searchParams.values()]
+    if (sensitive.some(part => part && detail.includes(part))) return "Error details contained a download URL"
+  }
+  return detail
 }
 
 const UserRepoSchema = z.object({
@@ -49,6 +71,8 @@ const RepositoryPageSchema = z.object({
 const maxRepositoryPages = 10_000
 const repositoryPageConcurrency = 8
 const installationTokenCacheLimit = 128
+/** A page this fresh is served without a conditional GET; after that the stored ETag revalidates it. */
+const REPOSITORY_PAGE_FRESH_MS = 60_000
 const runnerGitHubAuthorizationMaxAgeMs = 5_000
 
 function lastRepositoryPage(link: string | null, path: string): number | undefined {
@@ -111,16 +135,16 @@ function repositoryPermissions(installation: Installation, access: RepositoryAcc
     for (const key of ["contents", "pull_requests", "issues", "checks", "actions", "statuses", "deployments", "administration", "metadata"]) {
       if (permission(granted[key]) !== "none") requested[key] = "read"
     }
-    if (!Object.keys(requested).length) throw pullRequestError(403)
+    if (!Object.keys(requested).length) throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
   } else if (access === "git-read" || access === "pr-read") {
     const key = access === "git-read" ? "contents" : "pull_requests"
-    if (permission(granted[key]) === "none") throw pullRequestError(403)
+    if (permission(granted[key]) === "none") throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
     requested[key] = "read"
   } else {
     const scope = access === "comment" ? (granted.issues === "write" ? "issues" : "pull_requests") : access
     const keys = scope === "open-pr" || scope === "auto-merge" ? ["contents", "pull_requests"] : [scope]
     for (const key of keys) {
-      if (granted[key] !== "write") throw pullRequestError(403)
+      if (granted[key] !== "write") throw new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "app_permission_missing")
       requested[key] = "write"
     }
   }
@@ -190,7 +214,7 @@ export const MOYAI_PR_ATTRIBUTION = "🤖 Generated with [Commit](https://github
  * lines, so prose mentioning a harness is left alone.
  */
 export function withMoyaiPrAttribution(body: string): string {
-  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes)[.!]?\s*$/i
+  const harnessFooter = /^\s*(?:🤖\s*)?generated with (?:\[[^\]]+\]\([^)]*\)|claude(?: code)?|(?:openai )?codex|cursor|hermes|opencode)[.!]?\s*$/i
   const commitFooter = /^\s*(?:🤖\s*)?generated with (?:\[commit\]\(https:\/\/github\.com\/BerriAI\/commit\)|commit)[.!]?\s*$/i
   const kept = body.split("\n").filter(line => !harnessFooter.test(line) || commitFooter.test(line)).join("\n").trimEnd()
   if (kept.split("\n").some(line => commitFooter.test(line))) return kept
@@ -201,11 +225,10 @@ export class GitHubAccess {
   readonly connections: GitHubConnections
   private readonly multiPageCatalogs = new Set<string>()
   private readonly installationTokens = new Map<string, { token: string; expires: number }>()
-  private readonly repositoryPages = new Map<string, {
-    etag: string
+  private readonly repositoryPages: RepositoryPageCache<{
     repositories: z.infer<typeof RepositoryPageSchema>["repositories"]
     link: string | null
-  }>()
+  }>
   private legacyInstallationId?: number
   private readonly turnCredentials?: SecretBox
 
@@ -216,6 +239,7 @@ export class GitHubAccess {
     private readonly store: Store = new MemoryStore(),
   ) {
     this.connections = new GitHubConnections(config, store, fetcher, now)
+    this.repositoryPages = new RepositoryPageCache(REPOSITORY_PAGE_FRESH_MS, 256, now)
     const secret = githubDeploymentSecret(config, store)
     if (secret) this.turnCredentials = new SecretBox(secret, "moyai-github-turn-v1")
   }
@@ -344,6 +368,50 @@ export class GitHubAccess {
     return { organization: scopeLabel, repositories }
   }
 
+  async issueRepositoryAccess(repository: string, repositoryId: number, installationId: number) {
+    const [owner, name] = repository.split("/")
+    if (!owner || !name || name === "." || name === ".." || !this.matchesOrganization(owner)) return null
+    const settings = await this.connections.settings()
+    const app = this.connections.app(settings)
+    if (!app || (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installationId))) return null
+    const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
+    const response = await this.request(`${repoPath}/installation`, this.appJwt(app))
+    if (response.status === 404) return null
+    if (!response.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
+    const { data } = InstallationSchema.safeParse(await this.readJson(response))
+    if (!data || data.id !== installationId || String(data.app_id) !== app.id ||
+      data.account.login.toLowerCase() !== owner.toLowerCase() || data.suspended_at ||
+      permission(data.permissions.issues) === "none") return null
+
+    const client = this.connections.client(settings)
+    const matches = (repo: GitHubRepository) =>
+      repo.id === String(repositoryId) && repo.fullName.toLowerCase() === repository && !repo.archived
+    let sharedAccess: Promise<boolean> | undefined
+    const checkSharedAccess = async () => {
+      const token = await this.createInstallationToken(app, installationId, {
+        repository_ids: [repositoryId], permissions: { issues: "read" },
+      })
+      const result = await this.request(repoPath, token)
+      if (result.status === 404) return false
+      if (!result.ok) throw new GitHubAccessError("GitHub repository access could not be checked. Try again shortly.")
+      const repo = UserRepoSchema.parse(await this.readJson(result))
+      return repo.id === repositoryId && `${repo.owner.login}/${repo.name}`.toLowerCase() === repository && !repo.archived
+    }
+    return async (userId: string) => {
+      const link = await this.connections.token(userId, client)
+      if (!link) return sharedAccess ??= checkSharedAccess()
+      if (!settings || this.connections.legacyClient) {
+        return (await this.repositoriesForUserToken(link.token)).some(matches)
+      }
+      try {
+        return (await this.repositoriesForToken(link.token, `/user/installations/${installationId}/repositories`, owner)).some(matches)
+      } catch (error) {
+        if (error instanceof GitHubPageHttpError && !error.rateLimited && [401, 403, 404].includes(error.httpStatus)) return false
+        throw error
+      }
+    }
+  }
+
   async isRegisteredGitHubLogin(login: string): Promise<boolean> {
     return this.connections.isRegisteredGitHubLogin(login)
   }
@@ -351,23 +419,28 @@ export class GitHubAccess {
   private async repositoryCredential(userId: string | undefined, repository: string, access: RepositoryAccess, mode: GitHubWriteMode = "user-or-app") {
     const settings = await this.connections.settings()
     const link = userId ? await this.connections.token(userId, this.connections.client(settings)) : null
-    if (mode === "linked-user" && !link?.token) throw new GitHubAccessError("Connect your GitHub account to write to GitHub.", 403)
+    if (mode === "linked-user" && !link?.token) throw new GitHubAccessError("Connect your GitHub account to write to GitHub.", 403, "github_not_connected")
     const app = this.connections.app(settings)
-    if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403)
+    if (!link && !app) throw new GitHubAccessError("Connect your GitHub account or ask an administrator to configure the GitHub App.", 403, "github_not_connected")
     const [owner, name] = repository.split("/")
     const repoPath = `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`
     if (!this.matchesOrganization(owner!)) {
-      throw new GitHubAccessError("This repository is outside the configured GitHub organization.", 403)
+      throw new GitHubAccessError("This repository is outside the configured GitHub organization.", 403, "repo_outside_org")
     }
     const installationToken = async () => {
       const installed = await this.request(`${repoPath}/installation`, this.appJwt(app!))
       if (!installed.ok) throw await pullRequestLookupError(installed)
       const installation = InstallationSchema.safeParse(await this.readJson(installed))
-      if (!installation.success || installation.data.suspended_at ||
+      if (!installation.success) {
+        throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
+          404, "invalid_github_response", { errorClass: "invalid_response", statusCode: installed.status })
+      }
+      if (installation.data.suspended_at ||
           String(installation.data.app_id) !== app!.id ||
           installation.data.account.login.toLowerCase() !== owner!.toLowerCase() ||
           (!this.connections.legacyApp && !settings?.installations.some(item => item.id === installation.data.id))) {
-        throw pullRequestError(404)
+        throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
+          404, "installation_not_authorized")
       }
       return this.createInstallationToken(app!, installation.data.id, {
         repositories: [name!], permissions: repositoryPermissions(installation.data, access),
@@ -381,7 +454,7 @@ export class GitHubAccess {
   async apiRequest(
     userId: string | undefined,
     path: string,
-    options: { repository: string; method?: string; graphqlMutation?: GraphqlWrite; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal },
+    options: { repository: string; method?: string; graphqlMutation?: GraphqlWrite; body?: string | Uint8Array | null; headers?: Record<string, string>; signal?: AbortSignal; redirect?: RequestInit["redirect"] },
   ): Promise<Response> {
     const { repository, method = "GET" } = options
     const pathname = path.split("?")[0]!
@@ -401,6 +474,7 @@ export class GitHubAccess {
     const resource = pathname.slice(prefix.length + 1)
     const access = graphql ? options.graphqlMutation ?? "api-read" : apiOperation(method, resource)
     const { token } = await this.repositoryCredential(userId, repository, access)
+    options.signal?.throwIfAborted()
     const headers: Record<string, string> = {
       accept: "application/vnd.github+json",
       "user-agent": "moyai",
@@ -414,11 +488,39 @@ export class GitHubAccess {
     return this.fetcher(`https://api.github.com${path}`, {
       method,
       // Only the GitHub job log download uses a redirect. Never follow repository moves.
-      redirect: method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(resource) ? "follow" : "error",
+      redirect: options.redirect ?? (method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(resource) ? "follow" : "error"),
       headers,
       body: options.body ?? undefined,
       signal: options.signal ?? AbortSignal.timeout(30_000),
     })
+  }
+
+  async fetchJobLogs(userId: string | undefined, repository: string, jobId: number): Promise<string | Response> {
+    let response: Response
+    try {
+      response = await this.apiRequest(userId, `/repos/${repository}/actions/jobs/${jobId}/logs`, { repository, redirect: "manual" })
+      if (response.ok) return await response.text()
+    } catch (error) {
+      if (error instanceof GitHubAccessError) throw error
+      throw new GitHubAccessError(`GitHub API request failed: ${jobLogErrorDetail(error)}`, 502)
+    }
+    if (response.status < 300 || response.status >= 400) return response
+
+    const location = response.headers.get("location")
+    const url = location ? URL.parse(location) : null
+    if (!url || url.protocol !== "https:" || url.username || url.password) {
+      throw new GitHubAccessError("GitHub API returned an invalid job log download URL.", 502)
+    }
+
+    const failure = `GitHub job log download failed on ${url.host}`
+    let download: Response
+    try {
+      download = await this.fetcher(url.toString(), { method: "GET", redirect: "error", signal: AbortSignal.timeout(30_000) })
+      if (download.ok) return await download.text()
+    } catch (error) {
+      throw new GitHubAccessError(`${failure}: ${jobLogErrorDetail(error, url)}`, 502)
+    }
+    throw new GitHubAccessError(`${failure}: HTTP ${download.status}`, 502)
   }
 
   async graphql<T = unknown>(
@@ -433,13 +535,18 @@ export class GitHubAccess {
       method: "POST",
       body: JSON.stringify({ query, variables }),
     })
-    const payload = await this.readJson(response) as { data?: T; errors?: Array<{ message?: string }> }
+    const payload = await this.readJson(response) as { data?: T; message?: string; errors?: Array<{ message?: string; type?: string }> }
     if (!response.ok) {
       const msg = payload?.errors?.map(e => e.message).filter(Boolean).join("; ") || `GitHub GraphQL error (${response.status})`
-      throw new GitHubAccessError(msg, response.status >= 400 && response.status < 500 ? response.status : 502)
+      throw new GitHubApiError(msg, response.status >= 400 && response.status < 500 ? response.status : 502,
+        githubHttpFailureStatus(response, typeof payload?.message === "string" ? payload.message : msg))
     }
     if (payload?.errors?.length) {
-      throw new GitHubAccessError(payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error", 422)
+      const message = payload.errors.map(e => e.message).filter(Boolean).join("; ") || "GitHub GraphQL error"
+      const type = payload.errors[0]?.type
+      const failureStatus = type === "RATE_LIMITED" || /\brate limit\b/i.test(message) ? 429 : type === "FORBIDDEN" ? 403
+        : type === "NOT_FOUND" ? 404 : type === "INTERNAL" ? 502 : 422
+      throw new GitHubApiError(message, 422, failureStatus)
     }
     if (payload?.data == null) throw new GitHubAccessError("GitHub returned no GraphQL data.")
     return payload.data
@@ -454,7 +561,7 @@ export class GitHubAccess {
     if (base !== undefined) query.set("base", base)
     const response = await this.request(`${repoPath}/pulls?${query}`, token)
     if (!response.ok) throw pullRequestError(response.status)
-    return this.readJson(response)
+    return response
   }
 
   async sessionPullRequestStatus(userId: string, repository: string, branch: string) {
@@ -479,11 +586,12 @@ export class GitHubAccess {
   private async findSessionPullRequest(
     repoPath: string, token: string, owner: string, branch: string, prUrl: (number: number) => { url: string },
   ) {
+    const response = await this.openPullRequestsForHead(repoPath, token, owner, branch)
     const parsed = z.object({
       number: z.number().int().positive(),
       base: z.object({ ref: z.string() }),
       head: z.object({ sha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/) }),
-    }).array().safeParse(await this.openPullRequestsForHead(repoPath, token, owner, branch))
+    }).array().safeParse(await this.readJson(response))
     if (!parsed.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
     const pr = parsed.data[0]
     if (pr) return { ...prUrl(pr.number), baseBranch: pr.base.ref, commit: pr.head.sha }
@@ -536,21 +644,30 @@ export class GitHubAccess {
     if (!response.ok) throw pullRequestError(response.status)
     const parsedRepo = UserRepoSchema.extend({ permissions: z.object({ push: z.boolean() }).optional() })
       .safeParse(await this.readJson(response))
-    if (!parsedRepo.success) throw new GitHubAccessError("GitHub returned invalid repository details.")
+    if (!parsedRepo.success) throw new GitHubAccessError("GitHub returned invalid repository details.", 502, "invalid_github_response",
+      { errorClass: "invalid_response", statusCode: response.status })
     const repo = parsedRepo.data
-    if (`${repo.owner.login}/${repo.name}`.toLowerCase() !== input.repository.toLowerCase()) throw pullRequestError(404)
-    if ((link && repo.permissions?.push !== true) || repo.archived) {
-      throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403)
+    if (`${repo.owner.login}/${repo.name}`.toLowerCase() !== input.repository.toLowerCase()) {
+      throw new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.",
+        404, "github_repository_mismatch", { errorClass: "identity_mismatch", statusCode: response.status })
+    }
+    if (repo.archived) {
+      throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403, "repo_archived")
+    }
+    if (link && repo.permissions?.push !== true) {
+      throw new GitHubAccessError("Your GitHub identity needs write access to a repository that is not archived.", 403, "repo_write_denied")
     }
     const base = input.baseBranch ?? repo.default_branch
     if (input.branch === base || input.branch === repo.default_branch) {
-      throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422)
+      throw new GitHubAccessError("Create a feature branch and commit your changes before opening a pull request.", 422, "default_branch_head")
     }
     const prSchema = z.object({ number: z.number().int().positive(), base: z.object({ ref: z.string() }) })
     const body = withMoyaiPrAttribution(input.body)
     const findOpenPullRequest = async (baseFilter?: string) => {
-      const existing = prSchema.array().safeParse(await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter))
-      if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.")
+      const response = await this.openPullRequestsForHead(repoPath, token, repo.owner.login, input.branch, baseFilter)
+      const existing = prSchema.array().safeParse(await this.readJson(response))
+      if (!existing.success) throw new GitHubAccessError("GitHub returned invalid pull request details.", 502, "invalid_github_response",
+        { errorClass: "invalid_response", statusCode: response.status })
       return existing.data[0]
     }
     if (input.updateExisting) {
@@ -560,7 +677,7 @@ export class GitHubAccess {
       if (existing !== undefined) {
         if (input.updateDescription) {
           if (existing.base.ref !== base) {
-            throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+            throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422, "existing_pr_base_mismatch")
           }
           await push(token)
           await assertActive?.()
@@ -573,14 +690,17 @@ export class GitHubAccess {
       }
     }
     if (input.baseBranch !== undefined) {
-      const missingBase = () => new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422)
+      const missingBase = (statusCode?: number) => new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422,
+        "base_branch_not_found", statusCode === undefined ? undefined : { errorClass: "http", statusCode })
       if (base === "." || base === "..") throw missingBase()
       const branch = await this.request(`${repoPath}/branches/${encodeURIComponent(base)}`, token)
-      if (branch.status === 404) throw missingBase()
+      if (branch.status === 404) throw missingBase(branch.status)
       if (!branch.ok) throw pullRequestError(branch.status)
       const parsedBranch = z.object({ name: z.string() }).safeParse(await this.readJson(branch))
-      if (!parsedBranch.success) throw new GitHubAccessError("GitHub returned invalid branch details.")
-      if (parsedBranch.data.name !== base) throw missingBase()
+      if (!parsedBranch.success) throw new GitHubAccessError("GitHub returned invalid branch details.", 502, "invalid_github_response",
+        { errorClass: "invalid_response", statusCode: branch.status })
+      if (parsedBranch.data.name !== base) throw new GitHubAccessError("The base branch does not exist in this GitHub repository.", 422,
+        "base_branch_not_found", { errorClass: "identity_mismatch", statusCode: branch.status })
     }
     await push(token)
     await assertActive?.()
@@ -594,7 +714,7 @@ export class GitHubAccess {
         if (existing !== undefined) {
           if (input.updateDescription) {
             if (existing.base.ref !== base) {
-              throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422)
+              throw new GitHubAccessError(`The existing pull request targets ${existing.base.ref}, not ${base}. Retarget it manually before updating the description.`, 422, "existing_pr_base_mismatch")
             }
             await assertActive?.()
             const patched = await this.request(`${repoPath}/pulls/${existing.number}`, token, "PATCH", JSON.stringify({ title: input.title, body }))
@@ -607,7 +727,8 @@ export class GitHubAccess {
     }
     if (!created.ok) throw pullRequestError(created.status)
     const result = z.object({ number: z.number().int().positive() }).safeParse(await this.readJson(created))
-    if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.")
+    if (!result.success) throw new GitHubAccessError("GitHub returned an invalid pull request response.", 502, "invalid_github_response",
+      { errorClass: "invalid_response", statusCode: created.status })
     return prUrl(result.data.number)
   }
 
@@ -971,11 +1092,7 @@ export class GitHubAccess {
   }
 
   private evictRepositoryPages(token: string | undefined): void {
-    if (!token) return
-    const prefix = `${token}\0`
-    for (const key of this.repositoryPages.keys()) {
-      if (key.startsWith(prefix)) this.repositoryPages.delete(key)
-    }
+    if (token) this.repositoryPages.evictScope(token)
   }
 
   private evictToken(token: string | undefined): void {
@@ -1008,8 +1125,10 @@ export class GitHubAccess {
         this.evictToken(token)
       }
       return response
-    } catch {
-      throw new GitHubAccessError("GitHub could not be reached. Try again shortly.")
+    } catch (error) {
+      const timeout = error instanceof DOMException && error.name === "TimeoutError"
+      throw new GitHubAccessError("GitHub could not be reached. Try again shortly.", 502, timeout ? "github_timeout" : "github_transport_error",
+        { errorClass: timeout ? "timeout" : "transport" })
     }
   }
 
@@ -1155,10 +1274,12 @@ export class GitHubAccess {
   }): Promise<{ token: string; expires: number }> {
     return withSpan("moyai.github.create_installation_token", { "moyai.github.installation_id": installationId }, async () => {
       const response = await this.request(`/app/installations/${installationId}/access_tokens`, this.appJwt(app), "POST", JSON.stringify(scope))
-      if (!response.ok) throw new GitHubAccessError(`GitHub repository credentials could not be issued (${response.status}). Ask your organization administrator to check the app installation.`)
+      if (!response.ok) throw new GitHubAccessError(`GitHub repository credentials could not be issued (${response.status}). Ask your organization administrator to check the app installation.`,
+        502, "github_installation_token_failed", { errorClass: "http", statusCode: response.status })
       const parsed = z.object({ token: z.string().min(1), expires_at: z.string().datetime() }).safeParse(await this.readJson(response))
       if (!parsed.success || Date.parse(parsed.data.expires_at) <= this.now()) {
-        throw new GitHubAccessError("GitHub returned invalid repository credentials. Try again shortly.")
+        throw new GitHubAccessError("GitHub returned invalid repository credentials. Try again shortly.", 502, "invalid_github_response",
+          { errorClass: "invalid_response", statusCode: response.status })
       }
       return { token: parsed.data.token, expires: Date.parse(parsed.data.expires_at) }
     })
@@ -1175,30 +1296,29 @@ export class GitHubAccess {
 
   private async repositoryPage(token: string, path: string, page: number, noEvict = false) {
     return withSpan("moyai.github.repositories.page", { "moyai.github.page": page }, async span => {
-      const cacheKey = `${token}\0${path}\0${page}`
-      const cached = this.repositoryPages.get(cacheKey)
-      const response = await this.request(
-        `${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict,
-        cached ? { "if-none-match": cached.etag } : undefined,
-      )
-      if (response.status === 304 && cached) {
-        span.setAttribute("moyai.github.cache_hit", true)
-        span.setAttribute("moyai.github.repository_count", cached.repositories.length)
-        return { repositories: cached.repositories, link: cached.link }
-      }
-      if (!response.ok) throw new GitHubPageHttpError(`Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`, response.status)
-      const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
-      if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
-      const link = response.headers.get("link")
-      const etag = response.headers.get("etag")
-      if (etag) {
-        if (this.repositoryPages.size >= 256 && !this.repositoryPages.has(cacheKey)) {
-          this.repositoryPages.delete(this.repositoryPages.keys().next().value!)
+      const { value, cacheHit } = await this.repositoryPages.read(token, `${path}\0${page}`, async validator => {
+        const response = await this.request(
+          `${path}?per_page=100&page=${page}`, token, "GET", "{}", "Bearer", noEvict,
+          validator ? { "if-none-match": validator } : undefined,
+        )
+        if (response.status === 304 && validator) return null
+        if (!response.ok) {
+          const detail = response.status === 403 ? await response.text() : ""
+          throw new GitHubPageHttpError(
+            `Authorized GitHub repositories could not be loaded (${response.status}). Try again shortly.`,
+            response.status, githubHttpFailureStatus(response, detail) === 429,
+          )
         }
-        this.repositoryPages.set(cacheKey, { etag, repositories: parsed.data.repositories, link })
-      }
-      span.setAttribute("moyai.github.repository_count", parsed.data.repositories.length)
-      return { repositories: parsed.data.repositories, link }
+        const parsed = RepositoryPageSchema.safeParse(await this.readJson(response))
+        if (!parsed.success) throw new GitHubAccessError("GitHub returned an invalid repository list. Try again shortly.")
+        return {
+          value: { repositories: parsed.data.repositories, link: response.headers.get("link") },
+          validator: response.headers.get("etag"),
+        }
+      })
+      if (cacheHit) span.setAttribute("moyai.github.cache_hit", true)
+      span.setAttribute("moyai.github.repository_count", value.repositories.length)
+      return value
     })
   }
 
@@ -1264,7 +1384,8 @@ export class GitHubAccess {
     try {
       return await response.json()
     } catch {
-      throw new GitHubAccessError("GitHub returned an unreadable response. Try again shortly.")
+      throw new GitHubAccessError("GitHub returned an unreadable response. Try again shortly.", 502, "invalid_github_response",
+        { errorClass: "invalid_response", statusCode: response.status })
     }
   }
 }
@@ -1275,23 +1396,28 @@ async function pullRequestLookupError(response: Response) {
     const { headers } = response
     const limited = headers.get("x-ratelimit-remaining") === "0" || headers.has("retry-after") ||
       /rate limit|abuse detection/i.test(await response.text().catch(() => ""))
-    if (limited) return new GitHubAccessError("GitHub rate limit reached. Try again shortly.", 429)
+    if (limited) return new GitHubAccessError("GitHub rate limit reached. Try again shortly.", 429, "github_rate_limited",
+      { errorClass: "http", statusCode: response.status })
   }
   return pullRequestError(response.status)
 }
 
 function pullRequestError(status: number, validation = "") {
+  const upstream = { errorClass: "http" as const, statusCode: status }
   switch (status) {
-    case 401: return new GitHubAccessError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403)
-    case 403: return new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403)
-    case 404: return new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404)
+    case 401: return new GitHubAccessError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403, "github_auth_expired", upstream)
+    case 403: return new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "github_access_denied", upstream)
+    case 404: return new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404, "repo_not_found", upstream)
     case 422: {
-      const message = /no commits between/i.test(validation) ? "There are no commits to open a pull request with. Commit changes on your branch first."
-        : /pull request already exists/i.test(validation) ? "A pull request is already open for this branch on GitHub."
-        : "GitHub could not open the pull request. Check the branch, its commits, and the pull request title."
-      return new GitHubAccessError(message, 422)
+      if (/no commits between/i.test(validation)) {
+        return new GitHubAccessError("There are no commits to open a pull request with. Commit changes on your branch first.", 422, "no_commits", upstream)
+      }
+      if (/pull request already exists/i.test(validation)) {
+        return new GitHubAccessError("A pull request is already open for this branch on GitHub.", 422, "pr_already_exists", upstream)
+      }
+      return new GitHubAccessError("GitHub could not open the pull request. Check the branch, its commits, and the pull request title.", 422, "github_validation_failed", upstream)
     }
-    default: return new GitHubAccessError("GitHub could not complete the pull request request. Try again shortly.")
+    default: return new GitHubAccessError("GitHub could not complete the pull request request. Try again shortly.", 502, "github_api_error", upstream)
   }
 }
 

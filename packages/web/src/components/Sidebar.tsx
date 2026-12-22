@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, BookOpen, Clock3, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
+  PanelsTopLeft, Bot, BookOpen, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -23,7 +23,6 @@ const destinations = [
   ["sessions", "Home", House],
   ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
-  ["automations", "Automations", Clock3],
   ["skills", "Skills", BookOpen],
   ["artifacts", "Artifacts", PanelsTopLeft],
   ["integrations", "Integrations", Plug],
@@ -272,7 +271,7 @@ export function Sidebar({
       />
     </SidebarPane>}
     {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
-      <BotSidebar current={botChat} sessions={sessions} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")}
+      <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")}
         collapse={!mobileOpen && <SidebarToggle collapsed={false} onToggle={onToggle} />} />
     </SidebarPane>}
     {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle} onCollapse={mobileOpen ? undefined : onToggle}

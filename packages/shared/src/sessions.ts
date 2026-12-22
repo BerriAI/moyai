@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { Mentions } from "./skills.js"
 import { PermissionModeSchema, RuntimeProfileSchema } from "./catalog.js"
+import { ReasoningEffortSchema } from "./model-policy.js"
 import { UploadIds } from "./uploads.js"
 
 export const SessionStatusSchema = z.enum([
@@ -43,6 +44,25 @@ export type SessionPullRequestSummary = z.infer<typeof SessionPullRequestSummary
 
 export type SessionFolder = { id: string; name: string; isDefault?: boolean }
 
+export const SessionGoalCriterionSchema = z.object({
+  text: z.string(),
+  status: z.enum(["pending", "passed", "failed"]),
+  evidence: z.string().optional(),
+})
+export type SessionGoalCriterion = z.infer<typeof SessionGoalCriterionSchema>
+
+export const SessionGoalSchema = z.object({
+  objective: z.string(),
+  criteria: z.array(SessionGoalCriterionSchema),
+  state: z.enum(["active", "verifying", "paused", "blocked", "done", "cancelled", "expired"]),
+  note: z.string(),
+  ticks: z.number().int().min(0),
+  maxTicks: z.number().int().min(1).nullable(),
+  expiresAt: z.string().nullable(),
+  updatedAt: z.string(),
+})
+export type SessionGoal = z.infer<typeof SessionGoalSchema>
+
 export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -58,11 +78,15 @@ export const SessionSchema = z.object({
   botChatModelOverride: z.boolean().optional(),
   // Computed on authenticated session detail responses. Never accepted as input.
   botPersonalTools: z.boolean().optional(),
+  // Computed on authenticated session detail and list responses. Never accepted as input.
+  goal: SessionGoalSchema.nullable().optional(),
   automationId: z.string().nullable().optional(),
   taskKey: z.string().nullable().optional(),
   harnessId: z.string(),
   blueprintId: z.string(),
   modelId: z.string(),
+  // Null or absent means the model's default; set only for models that support it.
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   runtimeProfile: RuntimeProfileSchema.default("portable"),
   // Absent means the harness default from harnesses.json.
   permissionMode: PermissionModeSchema.optional(),
@@ -76,6 +100,7 @@ export const SessionSchema = z.object({
   sandboxBootId: z.string().uuid().nullable().optional(),
   workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
+  checkpointStartedAt: z.string().nullable().optional(),
   latestCheckpointKey: z.string().nullable().default(null),
   // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint
   // published before this was recorded, or one inherited from another harness.
@@ -94,11 +119,13 @@ export const RunSchema = z.object({
   sessionId: z.string(),
   operationKey: z.string(),
   initiatorUserId: z.string().nullable().optional(),
-  initiatorSource: z.enum(["web", "slack", "automation", "system"]).optional(),
+  initiatorSource: z.enum(["web", "slack", "teams", "automation", "system"]).optional(),
   status: RunStatusSchema,
   prompt: z.string(),
   harnessId: z.string(),
   modelId: z.string(),
+  // Snapshot at admission so queued and recovered turns keep their original settings.
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   sandboxId: z.string().nullable().default(null),
   writerEpoch: z.number().int().min(0),
   traceId: z.string().nullable().default(null),
@@ -121,6 +148,9 @@ export const SessionEventKindSchema = z.enum([
   "tool_call",
   "tool_result",
   "generated_image",
+  "artifact_published",
+  "shared_file",
+  "preview_published",
   "gateway_artifact",
   "approval_request",
   "approval_decision",
@@ -162,6 +192,11 @@ export const ApprovalSchema = z.object({
 })
 export type Approval = z.infer<typeof ApprovalSchema>
 
+// The runner assigns a random UUID. Share its first two groups for display only.
+export function approvalReference(id: string) {
+  return `Tool request #${id.slice(0, 13)}`
+}
+
 export const CreateSessionInputSchema = z.object({
   title: z.string().min(1).max(200).optional(),
   prompt: z.string().optional(),
@@ -169,6 +204,7 @@ export const CreateSessionInputSchema = z.object({
   harnessId: z.string().optional(),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
   folderId: z.string().nullable().optional(),
   boardStage: z.literal("backlog").optional(),
   parentSessionId: z.string().nullable().optional(),
@@ -182,6 +218,7 @@ export const SendMessageInputSchema = z.object({
   content: z.string().min(1),
   mentions: Mentions.optional(),
   modelId: z.string().optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
   operationKey: z.string().optional(),
   uploadIds: UploadIds,
 })

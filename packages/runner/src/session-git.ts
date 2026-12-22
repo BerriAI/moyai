@@ -4,9 +4,11 @@ import { chmod, lstat, mkdtemp, open, opendir, realpath, rm, writeFile } from "n
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
-import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type RunnerGitPushConflictReason, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { trace } from "@opentelemetry/api"
+import { GitHubRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness } from "./agent-isolation.js"
+import { injectRunnerTraceHeaders } from "./telemetry.js"
 
 const exec = promisify(execFile)
 const gitEnv = {
@@ -364,13 +366,17 @@ export async function workspaceFilePatch(root: string, path: string, file: strin
   return patch
 }
 
+type CheckoutMismatch = "path" | "repository" | "branch" | "head" | "unresolved"
+
 export class GitPushError extends Error {
-  constructor(message: string, statusCode: 409, reason?: RunnerGitPushConflictReason)
-  constructor(message: string, statusCode: 403 | 404 | 502)
-  constructor(message: string, readonly statusCode: number, readonly reason?: RunnerGitPushConflictReason) { super(message) }
+  constructor(message: string, statusCode: 409, reason?: RunnerGitPushConflictReason, checkoutMismatch?: CheckoutMismatch)
+  constructor(message: string, statusCode: 403 | 404 | 502, reason: "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed")
+  constructor(message: string, readonly statusCode: number,
+    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed",
+    readonly checkoutMismatch?: CheckoutMismatch) { super(message) }
 }
 
-export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string, env: NodeJS.ProcessEnv) => Promise<T>, signal?: AbortSignal, operation: "push" | "diff" = "push") {
+export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string, env: NodeJS.ProcessEnv) => Promise<T>, signal?: AbortSignal, operation: "push" | "diff" | "rebase" = "push") {
   const [objects, format, shallow] = await Promise.all([
     git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "objects"], gitEnv, undefined, signal),
     git(cwd, ["rev-parse", "--show-object-format"], gitEnv, undefined, signal),
@@ -407,7 +413,7 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
       }
       await writeFile(join(bare, "shallow"), boundary, { mode: agentFileMode })
     }
-    if (agentIsolation && operation === "diff") await chmod(bare, agentDirectoryMode)
+    if (agentIsolation && (operation === "diff" || operation === "rebase")) await chmod(bare, agentDirectoryMode)
     return await use(bare, { ...gitEnv, HOME: bare, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects.trimEnd() })
   } finally {
     await rm(bare, { recursive: true, force: true })
@@ -416,11 +422,61 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
 
 export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>) {
   const pushed = await withCheckout(root, input.path, cwd => pushCheckout(cwd, input))
-  if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed")
+  if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", "path")
 }
 
 async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  await verifyCheckoutHead(cwd, input, signal)
+  const url = validateRelayUrl(input.relay.url, input.repository)
+  await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
+    const headers = injectRunnerTraceHeaders()
+    const env = { ...isolatedEnv, GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
+      GIT_CONFIG_COUNT: String(1 + Object.keys(headers).length), GIT_CONFIG_KEY_0: "http.extraHeader",
+      GIT_CONFIG_VALUE_0: `Authorization: Bearer ${input.relay.capability}` }
+    Object.entries(headers).forEach(([name, value], index) => {
+      Object.assign(env, { [`GIT_CONFIG_KEY_${index + 1}`]: "http.extraHeader", [`GIT_CONFIG_VALUE_${index + 1}`]: `${name}: ${value}` })
+    })
+    await git(bare, [
+      "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "push", "--porcelain", "--",
+      url.href, `${input.commit}:refs/heads/${input.branch}`,
+    ], env, SESSION_GIT_TIMEOUTS.pushMs, undefined, true).catch((error: {
+      stderr?: string; stdout?: string; killed?: boolean; signal?: NodeJS.Signals
+    }) => {
+      const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`
+      if (/non-fast-forward|fetch first/i.test(output)) {
+        throw new GitPushError("The remote branch has newer commits. Update your branch before opening a pull request.", 409, "non_fast_forward")
+      }
+      const relayStatus = /(?:requested URL returned error:|RPC failed; HTTP) ([45]\d\d)\b/i.exec(output)?.[1]
+      if (relayStatus === "401" || (!relayStatus && /authentication failed/i.test(output))) {
+        throw new GitPushError("GitHub rejected the push credentials. Reconnect your GitHub account and try again.", 403, "relay_authentication")
+      }
+      if (relayStatus === "404" || (!relayStatus && /repository not found/i.test(output))) {
+        throw new GitPushError("GitHub could not find this repository. Check your access and the GitHub App installation.", 404, "relay_not_found")
+      }
+      if (relayStatus === "403" || (!relayStatus && /permission|denied|protected branch|repository rule/i.test(output))) {
+        throw new GitPushError("GitHub denied the push. Check Contents write access and branch protection rules.", 403, "relay_denied")
+      }
+      const span = trace.getActiveSpan()
+      if (relayStatus) span?.setAttribute("moyai.git.push.relay_status", Number(relayStatus))
+      span?.setAttribute("moyai.git.push.error_class", relayStatus === "413" ? "request_body_limit"
+        : relayStatus ? "relay_http" : error.killed && error.signal === "SIGTERM" ? "git_timeout"
+          : /failed to connect|could not resolve|connection reset|timed out|early EOF|unexpected disconnect|remote end hung up/i.test(output)
+            ? "relay_transport" : "git_exit")
+      throw new GitPushError("Could not push the branch to GitHub. Try again shortly.", 502, "git_failed")
+    })
+  })
+  return true
+}
+
+function validateRelayUrl(relayUrl: string, repository: string) {
+  const url = new URL(relayUrl)
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+    url.pathname !== `/api/internal/git/${repository}.git`) throw new GitPushError("Invalid Git relay.", 409)
+  return url
+}
+
+async function verifyCheckoutHead(cwd: string, input: Pick<z.infer<typeof RunnerGitPush>, "repository" | "branch" | "commit">, signal: AbortSignal) {
   const repository = await repositoryIdentity(cwd, signal).catch(() => undefined)
   const [branch, commit] = repository?.toLowerCase() === input.repository.toLowerCase()
     ? await Promise.all([
@@ -428,35 +484,129 @@ async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
       git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitEnv, undefined, signal),
     ]).catch(() => [])
     : []
-  if (branch?.trimEnd() !== `refs/heads/${input.branch}` || commit?.trimEnd() !== input.commit) {
-    throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed")
+  const mismatch = !repository ? "unresolved"
+    : repository.toLowerCase() !== input.repository.toLowerCase() ? "repository"
+    : !branch || !commit ? "unresolved"
+    : branch.trimEnd() !== `refs/heads/${input.branch}` ? "branch"
+    : commit.trimEnd() !== input.commit ? "head" : undefined
+  if (mismatch) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", mismatch)
+}
+
+export async function rebaseWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitRebase>): Promise<string> {
+  const commit = await withCheckout(root, input.path, cwd => rebaseCheckout(cwd, input))
+  if (!commit) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", "path")
+  return commit
+}
+
+async function rebaseCheckout(cwd: string, input: z.infer<typeof RunnerGitRebase>): Promise<string> {
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  await verifyCheckoutHead(cwd, input, signal)
+  const url = validateRelayUrl(input.relay.url, input.repository)
+  const dirtyTracked = (await git(cwd, [
+    "status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=dirty",
+  ], gitEnv, undefined, signal)).trim()
+  if (dirtyTracked) {
+    throw new GitPushError(
+      "The remote branch has newer commits and the checkout has uncommitted changes. Commit or stash your changes, rebase onto the remote branch, and try again.",
+      409, "rebase_dirty_worktree",
+    )
   }
-  const url = new URL(input.relay.url)
-  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
-    url.pathname !== `/api/internal/git/${input.repository}.git`) throw new GitPushError("Invalid Git relay.", 409)
-  await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
-    const env = { ...isolatedEnv, GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
-      GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraHeader",
-      GIT_CONFIG_VALUE_0: `Authorization: Bearer ${input.relay.capability}` }
+  const committer = (await git(cwd, ["log", "-1", "--format=%cn%x00%ce", input.commit], gitEnv, undefined, signal).catch(() => "")).trimEnd()
+  const [committerName, committerEmail] = committer.split("\0")
+  return withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
+    const fetchEnv = {
+      ...isolatedEnv,
+      GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "http.extraHeader",
+      GIT_CONFIG_VALUE_0: `Authorization: Bearer ${input.relay.capability}`,
+    }
     await git(bare, [
-      "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "push", "--porcelain", "--",
-      url.href, `${input.commit}:refs/heads/${input.branch}`,
-    ], env, SESSION_GIT_TIMEOUTS.pushMs, undefined, true).catch((error: { stderr?: string; stdout?: string }) => {
+      "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null",
+      "fetch", "--no-tags", "--", url.href, `refs/heads/${input.branch}:refs/heads/moyai-remote`,
+    ], fetchEnv, SESSION_GIT_TIMEOUTS.pushMs, undefined, true).catch((error: { stderr?: string; stdout?: string }) => {
       const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`
-      if (/non-fast-forward|fetch first/i.test(output)) {
-        throw new GitPushError("The remote branch has newer commits. Update your branch before opening a pull request.", 409, "non_fast_forward")
-      }
       if (/authentication failed|requested URL returned error: 401/i.test(output)) {
-        throw new GitPushError("GitHub rejected the push credentials. Reconnect your GitHub account and try again.", 403)
+        throw new GitPushError("GitHub rejected the credentials while fetching the remote branch. Reconnect your GitHub account and try again.", 403, "relay_authentication")
       }
       if (/repository not found|requested URL returned error: 404/i.test(output)) {
-        throw new GitPushError("GitHub could not find this repository. Check your access and the GitHub App installation.", 404)
+        throw new GitPushError("GitHub could not find this repository. Check your access and the GitHub App installation.", 404, "relay_not_found")
       }
-      if (/permission|denied|403|protected branch|repository rule/i.test(output)) {
-        throw new GitPushError("GitHub denied the push. Check Contents write access and branch protection rules.", 403)
+      if (/permission|denied|403/i.test(output)) {
+        throw new GitPushError("GitHub denied read access while fetching the remote branch.", 403, "relay_denied")
       }
-      throw new GitPushError("Could not push the branch to GitHub. Try again shortly.", 502)
+      throw new GitPushError(
+        `The remote branch has newer commits and automatic fetch failed. Fetch, rebase onto origin/${input.branch}, and try again.`,
+        409, "rebase_failed",
+      )
     })
-  })
-  return true
+    const remoteTip = (await git(bare, ["rev-parse", "--verify", "refs/heads/moyai-remote^{commit}"], isolatedEnv, undefined, undefined, true)).trim()
+    const alreadyAncestor = await git(bare, ["merge-base", "--is-ancestor", remoteTip, input.commit], isolatedEnv, undefined, undefined, true)
+      .then(() => true, () => false)
+    if (alreadyAncestor) return input.commit
+    const localMerge = (await git(bare, ["rev-list", "--merges", "--max-count=1", `${remoteTip}..${input.commit}`], isolatedEnv, undefined, undefined, true)).trim()
+    if (localMerge) {
+      throw new GitPushError(
+        `The remote branch has newer commits and the local branch contains merge commits that automatic rebase cannot preserve safely. Fetch, rebase or merge origin/${input.branch} manually, and try again.`,
+        409, "rebase_failed",
+      )
+    }
+    const bundlePath = join(bare, "remote.bundle")
+    await git(bare, ["bundle", "create", bundlePath, "refs/heads/moyai-remote", `^${input.commit}`], isolatedEnv, SESSION_GIT_TIMEOUTS.pushMs, undefined, true)
+      .catch(() => {
+        throw new GitPushError(
+          `The remote branch has newer commits and automatic rebase could not prepare remote commits. Fetch, rebase onto origin/${input.branch}, and try again.`,
+          409, "rebase_failed",
+        )
+      })
+    await chmod(bundlePath, agentFileMode)
+    // Re-check HEAD right before mutating the checkout in case the agent committed during fetch.
+    await verifyCheckoutHead(cwd, input, AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs))
+    await git(cwd, ["-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--", bundlePath, "refs/heads/moyai-remote"], gitEnv, SESSION_GIT_TIMEOUTS.pushMs)
+      .catch(() => {
+        throw new GitPushError(
+          `The remote branch has newer commits and automatic rebase could not import remote commits. Fetch, rebase onto origin/${input.branch}, and try again.`,
+          409, "rebase_failed",
+        )
+      })
+    await git(cwd, ["update-ref", `refs/remotes/origin/${input.branch}`, remoteTip], gitEnv, SESSION_GIT_TIMEOUTS.commandMs).catch(() => {})
+    const rebaseEnv = {
+      ...gitEnv,
+      GIT_COMMITTER_NAME: committerName || "Moyai",
+      GIT_COMMITTER_EMAIL: committerEmail || "moyai@users.noreply.github.com",
+    }
+    try {
+      await git(cwd, [
+        "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+        "rebase", "--", remoteTip, input.commit,
+      ], rebaseEnv, SESSION_GIT_TIMEOUTS.pushMs)
+    } catch (error) {
+      await git(cwd, ["-c", "core.hooksPath=/dev/null", "rebase", "--abort"], rebaseEnv, SESSION_GIT_TIMEOUTS.commandMs).catch(() => {})
+      const attached = await git(cwd, ["symbolic-ref", "-q", "HEAD"], gitEnv, SESSION_GIT_TIMEOUTS.commandMs).then(() => true, () => false)
+      if (!attached) {
+        await git(cwd, ["-c", "core.hooksPath=/dev/null", "switch", input.branch], gitEnv, SESSION_GIT_TIMEOUTS.commandMs).catch(() => {})
+      }
+      const failure = error as { stdout?: string; stderr?: string }
+      const output = `${failure.stdout ?? ""}\n${failure.stderr ?? ""}`
+      if (/CONFLICT|could not apply|merge conflict|fix all conflicts/i.test(output)) {
+        throw new GitPushError(
+          `The remote branch has newer commits and automatic rebase hit conflicts. Fetch, rebase onto origin/${input.branch}, resolve conflicts, and try again.`,
+          409, "rebase_conflict",
+        )
+      }
+      throw new GitPushError(
+        `The remote branch has newer commits and automatic rebase failed. Fetch, rebase onto origin/${input.branch}, and try again.`,
+        409, "rebase_failed",
+      )
+    }
+    const rebasedHead = (await git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitEnv, SESSION_GIT_TIMEOUTS.commandMs)).trim()
+    const casUpdated = await git(cwd, ["update-ref", `refs/heads/${input.branch}`, rebasedHead, input.commit], gitEnv, SESSION_GIT_TIMEOUTS.commandMs)
+      .then(() => true, () => false)
+    if (!casUpdated) {
+      await git(cwd, ["-c", "core.hooksPath=/dev/null", "switch", input.branch], gitEnv, SESSION_GIT_TIMEOUTS.commandMs).catch(() => {})
+      throw new GitPushError("The checkout changed while rebasing. Refresh the Git status and try again.", 409, "checkout_changed", "head")
+    }
+    await git(cwd, ["symbolic-ref", "HEAD", `refs/heads/${input.branch}`], gitEnv, SESSION_GIT_TIMEOUTS.commandMs)
+    return rebasedHead
+  }, undefined, "rebase")
 }

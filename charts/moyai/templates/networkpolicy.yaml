@@ -17,6 +17,10 @@ spec:
     - ports:
         - protocol: TCP
           port: 8787
+        {{- with .Values.previews.domain }}
+        - protocol: TCP
+          port: 8789
+        {{- end }}
   egress:
     - {}
 {{- if .Values.networkPolicy.sandbox.enabled }}

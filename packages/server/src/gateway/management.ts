@@ -3,8 +3,10 @@ import { SignInRequired } from "./login.js"
 import { Readable } from "node:stream"
 import type { FastifyReply } from "fastify"
 import { z } from "zod"
-import { mcpActions, mcpOperation, skillActions, skillOperation, type GatewayRole } from "@moyai/shared"
+import { mcpActions, mcpOperation, safeManagementErrorDetail, skillActions, skillOperation, type GatewayRole } from "@moyai/shared"
+import { setHttpErrorDetail } from "../telemetry.js"
 import { connectorStartPath } from "./connector-oauth.js"
+import { readGatewayErrorText } from "./errors.js"
 import { mcpRequest, mcpResult } from "./mcp-management.js"
 import { skillRequest } from "./skill-management.js"
 import type { ManagementRequest } from "./management-request.js"
@@ -13,6 +15,16 @@ type Send = (path: string, init: RequestInit) => Promise<Response>
 const profile = z.object({
   user_info: z.object({ user_role: z.string(), user_id: z.string().min(1) }),
 })
+const gatewayError = z.object({ detail: z.unknown() })
+
+function managementErrorDetail(body: string) {
+  try {
+    const parsed = gatewayError.safeParse(JSON.parse(body))
+    return parsed.success ? safeManagementErrorDetail(parsed.data.detail) : undefined
+  } catch {
+    return undefined
+  }
+}
 
 interface McpContext {
   personalKey?: boolean
@@ -77,11 +89,20 @@ const request = z.discriminatedUnion("group", [
   z.object({ group: z.literal("mcp"), operation: mcpOperation }).strict(),
   z.object({ group: z.literal("skills"), operation: skillOperation }).strict(),
 ])
+const draftScanRequest = z.object({
+  group: z.literal("skills"),
+  operation: z.object({ action: z.enum(["scan_archive", "scan_source"]) }),
+})
 
 export async function manageGateway(body: unknown, send: Send, reply: FastifyReply, active: () => Promise<boolean>, mcp: McpContext) {
   reply.header("cache-control", "private, no-store")
   const input = request.safeParse(body)
-  if (!input.success) return reply.code(400).send({ error: "Invalid management action." })
+  if (!input.success) {
+    if (draftScanRequest.safeParse(body).success) {
+      return reply.code(403).send({ error: "Action unavailable.", detail: "Draft scanning is not available in Moyai. Upload or import the skill directly without a draft scan." })
+    }
+    return reply.code(400).send({ error: "Invalid management action." })
+  }
   try {
     const allowed = await gatewayPermissions(send, mcp)
     if (!allowed) return reply.code(403).send({ error: "Gateway permissions unavailable." })
@@ -115,8 +136,9 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
       headers: typeof payload === "string" ? { "content-type": "application/json" } : undefined,
     })
     if (!response.ok) {
-      await response.body?.cancel()
-      return reply.code(response.status >= 400 ? response.status : 502).send({ error: "Gateway rejected the action." })
+      const detail = managementErrorDetail(await readGatewayErrorText(response.body))
+      if (detail) setHttpErrorDetail(reply, detail)
+      return reply.code(response.status >= 400 ? response.status : 502).send({ error: "Gateway rejected the action.", detail })
     }
     if (file && response.body) {
       return reply.type(file === "zip" ? "application/zip" : "text/csv").send(Readable.fromWeb(response.body))

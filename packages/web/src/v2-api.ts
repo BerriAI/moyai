@@ -1,26 +1,48 @@
 import type {
   Approval,
   Automation,
+  Outcome,
+  OutcomeDetail,
+  OutcomeSummary,
   Blueprint,
   Bot,
   BotActivity,
+  BotChatAccessChange,
+  BotSlackAccess,
+  BotSlackDirectory,
+  BotSlackOption,
+  BotSlackSetup,
+  BotSlackStatus,
   Connection,
   ComputerAction,
   ComputerState,
+  CatalogConnector,
   GatewayMcpServer,
+  GatewayOptionsInput,
+  GatewayOptionsView,
   GatewaySettingsInput,
   GatewaySettingsView,
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
+  KnowledgeResult,
+  HindsightEntryInput,
+  HindsightSettingsView,
   LiveSessionWake,
   ManualBoardStage,
+  ReasoningEffort,
   Run,
   SandboxPlugin,
+  SandboxPoolsUpdate,
+  SandboxPoolsView,
   CreateSandboxPluginInput,
   InstallGitSandboxPluginInput,
   UpdateSandboxPluginInput,
+  RuntimeSettingsInput,
+  RuntimeSettingsView,
   Session,
+  SessionGoal,
+  SessionPreference,
   SessionProfile,
   SessionProfiles,
   SessionFolder,
@@ -65,6 +87,12 @@ export interface ModelItem {
   isAutoRouter?: boolean
 }
 
+export interface TelemetrySettingsView {
+  enabled: boolean
+  /** False when this server can't run the daily heartbeat (no DATABASE_URL). */
+  available: boolean
+}
+
 export interface SessionDefaults {
   harnessId: string
   modelId: string
@@ -77,7 +105,11 @@ export interface SessionDefaultsView {
 }
 
 export interface HarnessSettingsView {
-  harnesses: Array<{ id: string; name: string; description: string; disabled: boolean; inherited?: boolean }>
+  harnesses: Array<{
+    id: string; name: string; description: string; disabled: boolean; inherited?: boolean
+    settings: Record<string, unknown> | null
+    settingsFile: string | null
+  }>
   disabledHarnessIds: string[]
 }
 
@@ -142,13 +174,20 @@ function slackChanged<T>(result: T) {
   return result
 }
 
-export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>, modelId?: string) {
-  return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`)
+export function startBacklogTask(sessionId: string, draft: NonNullable<Session["backlogDraft"]>, modelId?: string, reasoningEffort?: ReasoningEffort) {
+  return api.sendMessage(sessionId, draft.content, modelId, draft.mentions, undefined, `board-start-${sessionId}`, reasoningEffort)
 }
 
 export const api = {
+  knowledge: (params: URLSearchParams, signal: AbortSignal) =>
+    req<KnowledgeResult>("/api/knowledge?" + params, { signal }),
+  saveKnowledge: (method: "POST" | "PUT" | "DELETE", id?: string, input?: object, botId?: string) =>
+    req<{ ok: true }>("/api/knowledge" + (id ? "/" + encodeURIComponent(id) : "") + (botId ? "?botId=" + encodeURIComponent(botId) : ""), { method, body: JSON.stringify(input) }),
   artifact: <T>(path: string, init?: RequestInit) => req<T>("/api/artifacts" + path, { ...init, cache: "no-store" }),
   secretNames: () => req<{ names: string[] }>("/api/settings/secrets"),
+  onePassword: () => req<{ vaults: string[] }>("/api/admin/onepassword"),
+  changeOnePassword: (token: string | null) =>
+    req<{ vaults: string[] }>("/api/admin/onepassword", { method: "PUT", body: JSON.stringify({ token }) }),
   changeSecret: (name: string, value: string | null) =>
     req<{ ok: true }>("/api/settings/secrets", { method: "PUT", body: JSON.stringify({ name, value }) }),
   authConfig: (signal?: AbortSignal) => req<AuthOptions>("/api/auth/config", { signal }),
@@ -165,6 +204,8 @@ export const api = {
   team: () => req<TeamView>("/api/settings/team"),
   saveModelPreference: (accountId: string, modelId: string) =>
     req<{ ok: true }>("/api/me/model-preference", { method: "PUT", body: JSON.stringify({ accountId, modelId }), keepalive: true }),
+  saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
+    req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
   profiles: () => req<{ profiles: SessionProfiles }>("/api/profiles"),
   saveProfile: (name: string, profile: SessionProfile) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, {
@@ -200,9 +241,28 @@ export const api = {
   harnessSettings: (scope?: HarnessRoleScope) => req<HarnessSettingsView>(harnessSettingsPath(scope)),
   saveHarnessSettings: (disabledHarnessIds: string[], scope?: HarnessRoleScope) =>
     req<HarnessSettingsView>(harnessSettingsPath(scope), { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
+  saveHarnessConfig: (harnessId: string, settings: Record<string, unknown> | null) =>
+    req<HarnessSettingsView>(`/api/admin/settings/harnesses/${encodeURIComponent(harnessId)}/settings`,
+      { method: "PUT", body: JSON.stringify({ settings }) }),
+  telemetrySettings: () => req<TelemetrySettingsView>("/api/admin/settings/telemetry"),
+  saveTelemetrySettings: (enabled: boolean) =>
+    req<TelemetrySettingsView>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
+  runtimeSettings: () => req<RuntimeSettingsView>("/api/admin/settings/runtime"),
+  saveRuntimeSettings: (body: RuntimeSettingsInput) =>
+    req<RuntimeSettingsView>("/api/admin/settings/runtime", { method: "PUT", body: JSON.stringify(body) }),
+  resetRuntimeSettings: () => req<RuntimeSettingsView>("/api/admin/settings/runtime", { method: "DELETE" }),
+  gatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options"),
+  saveGatewayOptions: (body: GatewayOptionsInput) =>
+    req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "PUT", body: JSON.stringify(body) }),
+  resetGatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "DELETE" }),
+  hindsightSettings: () => req<HindsightSettingsView>("/api/admin/settings/hindsight"),
+  saveHindsightEntry: (body: HindsightEntryInput) =>
+    req<HindsightSettingsView>("/api/admin/settings/hindsight", { method: "PUT", body: JSON.stringify(body) }),
+  deleteHindsightEntry: (userId: string, botId: string) =>
+    req<HindsightSettingsView>(`/api/admin/settings/hindsight/${encodeURIComponent(userId)}/${encodeURIComponent(botId)}`, { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {
@@ -248,6 +308,8 @@ export const api = {
     `/api/session-folders/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ isDefault }) }),
   editSession: (id: string, change: { title: string } | { folderId: string | null } | { boardStage: ManualBoardStage | null }) =>
     req<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(change) }),
+  controlGoal: (id: string, op: "pause" | "resume" | "cancel") =>
+    req<{ ok: true; goal: SessionGoal | null }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { method: "PATCH", body: JSON.stringify({ op }) }),
   listSessions: () => req<{ sessions: Session[]; folders: SessionFolder[] }>("/api/sessions"),
   getSession: (id: string, metadataOnly = false) =>
     req<{ session: Session; events: SessionEvent[]; runs: Run[]; approvals: Approval[] }>(
@@ -279,6 +341,9 @@ export const api = {
     req<SessionWorkspaceListing>(`/api/sessions/${id}/workspace/files?${new URLSearchParams({ dir })}`, { signal }),
   workspaceFile: (id: string, file: string, signal?: AbortSignal) =>
     req<SessionWorkspaceFile>(`/api/sessions/${id}/workspace/file?${new URLSearchParams({ file })}`, { signal }),
+  previewAccess: (id: string, previewId: string, query: URLSearchParams, signal?: AbortSignal) =>
+    req<{ stopped: true } | { stopped: false; origin: string; url: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/previews/${encodeURIComponent(previewId)}/access?${query}`, { method: "POST", signal }),
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -289,6 +354,7 @@ export const api = {
     harnessId?: string
     blueprintId?: string
     modelId?: string
+    reasoningEffort?: ReasoningEffort
     folderId?: string | null
     boardStage?: "backlog"
     operationKey?: string
@@ -298,10 +364,14 @@ export const api = {
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   setSessionPinned: (id: string, pinned: boolean) =>
     req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ pinned }) }),
-  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`) =>
+  setSessionEffort: (id: string, reasoningEffort: ReasoningEffort | null) =>
+    req<{ session: Session }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ reasoningEffort }) }),
+  modelEfforts: (modelId: string, signal?: AbortSignal) =>
+    req<{ efforts: ReasoningEffort[] }>(`/api/models/efforts?${new URLSearchParams({ model: modelId })}`, { signal }),
+  sendMessage: (sessionId: string, content: string, modelId?: string, mentions?: Mention[], uploads?: MessageFiles, operationKey = `op-${crypto.randomUUID()}`, reasoningEffort?: ReasoningEffort) =>
     req<{ run?: Run; deduplicated?: boolean; steered?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, modelId, mentions, operationKey, ...uploads }),
+      body: JSON.stringify({ content, modelId, reasoningEffort, mentions, operationKey, ...uploads }),
     }),
   sendSessionFeedback: (sessionId: string, expectations: string) =>
     req<{ feedback: SessionFeedbackSummary }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
@@ -339,6 +409,9 @@ export const api = {
     }),
 
   listSandboxes: () => req<{ sandboxes: SandboxPlugin[] }>("/api/sandboxes"),
+  getSandboxPools: () => req<SandboxPoolsView>("/api/admin/sandboxes/pools"),
+  updateSandboxPools: (body: SandboxPoolsUpdate) =>
+    req<SandboxPoolsView>("/api/admin/sandboxes/pools", { method: "PUT", body: JSON.stringify(body) }),
   getSandbox: (id: string) => req<{ sandbox: SandboxPlugin }>(`/api/sandboxes/${encodeURIComponent(id)}`),
   createSandbox: (body: CreateSandboxPluginInput) =>
     req<{ sandbox: SandboxPlugin }>("/api/admin/sandboxes", { method: "POST", body: JSON.stringify(body) }),
@@ -356,17 +429,22 @@ export const api = {
       { method: "POST" },
     ),
 
-  botSlack: (id: string, checkOnly = false) => req<{
-    available: boolean; owner?: boolean; name?: string | null; appId?: string | null; reauthorize?: boolean; migrating?: boolean
-  }>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`),
-  addBotToSlack: (id: string, sessionId: string) => req<{ url: string } | { name: string; appId: string }>(
-    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify({ sessionId }) }),
+  botSlack: (id: string, checkOnly = false, signal?: AbortSignal) =>
+    req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`, { signal }),
+  addBotToSlack: (id: string, setup: BotSlackSetup) => req<{ url: string } | { name: string; appId: string }>(
+    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify(setup) }),
+  botSlackChoices: (id: string, kind: BotSlackDirectory) =>
+    req<BotSlackOption[]>(`/api/bots/${encodeURIComponent(id)}/slack/choices?kind=${kind}`),
+  saveBotSlackAccess: (id: string, access: BotSlackAccess) => req<BotSlackAccess>(
+    `/api/bots/${encodeURIComponent(id)}/slack`, { method: "PATCH", body: JSON.stringify(access) }),
+  joinBotSlackChannel: (id: string, channel: string) => req<{ ok: boolean }>(
+    `/api/bots/${encodeURIComponent(id)}/slack/channels`, { method: "POST", body: JSON.stringify({ channel }) }),
   listBots: (scope?: "mine") => req<{ bots: Bot[]; canShareWithTeam?: boolean }>(scope ? "/api/bots?scope=mine" : "/api/bots"),
   botActivity: (id: string, offset: number, limit: number) =>
     req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
-  updateBot: (bot: Bot, body: Partial<Bot>) =>
+  updateBot: (bot: Bot, body: Partial<Bot> & { chatAccess?: BotChatAccessChange; expectedWorkspaceEdit?: string }) =>
     req<{ bot: Bot }>(`/api/bots/${encodeURIComponent(bot.id)}`, {
       method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: bot.updatedAt }),
     }),
@@ -378,16 +456,26 @@ export const api = {
       body: JSON.stringify({ prompt, operationKey, parentSessionId, mentions, ...uploads }),
     }),
 
-  listAutomations: () => req<{
+  listOutcomes: () => req<{ outcomes: OutcomeSummary[] }>("/api/outcomes"),
+  outcome: (id: string) => req<OutcomeDetail>(`/api/outcomes/${encodeURIComponent(id)}`),
+  createOutcome: (body: { statement: string; botId: string; cronExpression: string; timezone: string }) =>
+    req<{ outcome: Outcome }>("/api/outcomes", { method: "POST", body: JSON.stringify(body) }),
+  updateOutcome: (id: string, body: Partial<Pick<Outcome, "statement" | "state" | "cronExpression" | "timezone">>) =>
+    req<{ outcome: Outcome }>(`/api/outcomes/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteOutcome: (id: string) => req<{ ok: boolean }>(`/api/outcomes/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runOutcome: (id: string) =>
+    req<{ ok: boolean; sessionId: string | null }>(`/api/outcomes/${encodeURIComponent(id)}/run`, { method: "POST" }),
+
+  listAutomations: (signal?: AbortSignal) => req<{
     automations: Automation[]
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
-  }>("/api/automations"),
+  }>("/api/automations", { signal }),
   createAutomation: (body: Partial<Automation>) =>
-    req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
+    req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
-    req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+    req<{ automation: Automation; webhookUrl?: string | null }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteAutomation: (id: string) =>
     req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),
   cancelSessionWake: (id: string) =>
@@ -423,6 +511,15 @@ export const api = {
     req<{ ok: true; allowOrganization: boolean }>("/api/integrations/slack/link", {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
     }).then(slackChanged),
+  /** AgentChat surfaces with the shared linking routes, such as Microsoft Teams. 404 when the surface is off. */
+  chatSurfaceStatus: (surface: string) =>
+    req<{ available: boolean; linked: boolean }>(`/api/integrations/${encodeURIComponent(surface)}`),
+  linkChatSurface: (surface: string, code: string, allowTools: boolean) =>
+    req<{ ok: true; allowOrganization: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/link`, {
+      method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
+    }),
+  confirmChatSignIn: (surface: string, token: string) =>
+    req<{ ok: true; resuming?: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/sign-in`, { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackSignIn: (token: string) =>
     req<{ ok: true; resuming?: boolean }>("/api/integrations/slack/sign-in", { method: "POST", body: JSON.stringify({ token }) }),
   previewSlackProfileLink: (token: string) =>
@@ -432,7 +529,7 @@ export const api = {
       method: "POST", body: JSON.stringify({ token, allowTools }),
     }).then(slackChanged),
   listGatewayMcps: (signal?: AbortSignal, botId?: string) =>
-    req<{ mcps: GatewayMcpServer[]; dashboardUrl?: string; connectUrl?: string }>(
+    req<{ mcps: GatewayMcpServer[]; catalog?: CatalogConnector[]; dashboardUrl?: string; connectUrl?: string }>(
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
@@ -448,6 +545,7 @@ export const api = {
       feature?: UsageAnalyticsFeature
       teamId?: string
       harnessId?: string
+      timeZone?: string
       refresh?: boolean
     } = {},
     signal?: AbortSignal,
@@ -458,6 +556,7 @@ export const api = {
     if (params.feature) query.set("feature", params.feature)
     if (params.teamId) query.set("teamId", params.teamId)
     if (params.harnessId) query.set("harnessId", params.harnessId)
+    if (params.timeZone) query.set("timeZone", params.timeZone)
     if (params.refresh) query.set("refresh", "1")
     const suffix = query.toString() ? `?${query.toString()}` : ""
     return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })

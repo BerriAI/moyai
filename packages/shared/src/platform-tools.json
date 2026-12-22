@@ -59,6 +59,21 @@
           "name": "cancel_scheduled_task",
           "access": "write",
           "description": "Cancel a pending timer, recurring task, or watch in this session."
+        },
+        {
+          "name": "goal_create",
+          "access": "write",
+          "description": "Create this session's persistent goal: an objective plus externally checkable acceptance criteria it works until met, with optional turn or time budgets."
+        },
+        {
+          "name": "goal_update",
+          "access": "write",
+          "description": "Report goal progress (continue, blocked, or done) at the end of a working turn; the server schedules the next check."
+        },
+        {
+          "name": "goal_status",
+          "access": "read",
+          "description": "Read this session's persistent goal, if any."
         }
       ]
     },
@@ -120,6 +135,49 @@
           "name": "delegate_to_bot",
           "access": "write",
           "description": "Start a background child task on an enabled bot whose result reports back."
+        }
+      ]
+    },
+    "outcomes": {
+      "label": "Outcomes",
+      "description": "Measure and report on a long-running outcome a bot owns: its metrics, dashboards and feed.",
+      "readAllowed": ["interactive_user", "bot", "background"],
+      "writeAllowed": ["bot", "background"],
+      "tools": [
+        {
+          "name": "list_outcomes",
+          "access": "read",
+          "description": "List the owner's outcomes with their bot, state and primary metric."
+        },
+        {
+          "name": "outcome_state",
+          "access": "read",
+          "description": "Read an outcome: its statement, metrics with recent points, and dashboards."
+        },
+        {
+          "name": "read_feed",
+          "access": "read",
+          "description": "Read an outcome's feed posts, newest first."
+        },
+        {
+          "name": "define_metric",
+          "access": "write",
+          "description": "Create or update a metric for the outcome this bot owns, with how it's computed."
+        },
+        {
+          "name": "record_metric",
+          "access": "write",
+          "description": "Record one or more dated values for a metric."
+        },
+        {
+          "name": "upsert_dashboard",
+          "access": "write",
+          "description": "Create or replace a dashboard of stat, line, bar, table and note panels."
+        },
+        {
+          "name": "post_feed",
+          "access": "write",
+          "description": "Post an update, finding, blocker, win or lesson to the outcome's feed."
         }
       ]
     }

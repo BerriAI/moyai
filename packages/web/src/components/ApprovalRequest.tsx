@@ -1,7 +1,7 @@
 import React from "react"
 import { Check, ChevronDown, FileCode, Terminal, Wrench, Zap } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
-import type { Approval } from "@moyai/shared"
+import { approvalReference, type Approval } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
 
@@ -100,6 +100,7 @@ export function ApprovalRequest({ approval, onDecide, yoloAllowed = true }: {
     <header className="approval-header">
       <Icon size={16} aria-hidden />
       <h2>{title}</h2>
+      <small className="management-muted">{approvalReference(approval.id)}</small>
       <span className="approval-status">Needs approval</span>
     </header>
     {description && <p className="approval-summary">{summary}</p>}

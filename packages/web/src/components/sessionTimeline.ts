@@ -1,5 +1,5 @@
 import {
-  GeneratedImageName, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
+  ArtifactPublication, PreviewPublication, GeneratedImageName, SharedFile, joinTextSegments, PLAN_LIMITS, PlanEntrySchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, ToolActivityDetailsSchema,
   type PlanEntry, type SessionEvent, type ToolActivityDetails,
 } from "@moyai/shared"
 
@@ -28,6 +28,9 @@ interface Activity {
 
 type Message = { kind: "message"; event: SessionEvent; text: string; reasoningTokens?: number }
 type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string; name: string }
+  | { kind: "media"; id: string; sessionId: string; file: SharedFile }
+  | { kind: "artifact"; id: string; artifact: ArtifactPublication }
+  | { kind: "preview"; id: string; preview: PreviewPublication }
 interface Turn {
   activities: string[]
   messages: Message[]
@@ -168,6 +171,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   let filesTruncated = false
   const pendingTasks = new Map<unknown, string>()
   const finishedTasks = new Set<unknown>()
+  // A retried send_file can write the same file twice. Show it once.
+  const sharedFiles = new Set<string>()
   let lastUserMessageId: string | undefined
   let completedTurn: string | undefined
   let tail: string | undefined
@@ -253,6 +258,18 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   function append(event: SessionEvent) {
     const { kind, payload, runId } = event
     if (kind === "user_message" && payload.automatic === true) return false
+    if (kind === "artifact_published") {
+      const artifact = ArtifactPublication.safeParse(payload)
+      if (!artifact.success) return false
+      insert(messageKey(event.id), { kind: "artifact", id: event.id, artifact: artifact.data })
+      return true
+    }
+    if (kind === "preview_published") {
+      const preview = PreviewPublication.safeParse(payload)
+      if (!preview.success) return false
+      insert(messageKey(event.id), { kind: "preview", id: event.id, preview: preview.data })
+      return true
+    }
     if (kind === "task_result") {
       finishedTasks.add(payload.taskId)
       const pending = pendingTasks.get(payload.taskId)
@@ -261,7 +278,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (kind === "task_started") {
       if (finishedTasks.has(payload.taskId)) return false
       pendingTasks.set(payload.taskId, event.id)
-    } else if (!["user_message", "generated_image", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
+    } else if (!["user_message", "generated_image", "shared_file", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
     const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
@@ -292,6 +309,13 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const sessionId = typeof payload.sourceSession === "string" ? payload.sourceSession : event.sessionId
       if (!name.success) return false
       insert(messageKey(event.id), { kind: "image", id: event.id, sessionId, name: name.data })
+      return true
+    }
+    if (kind === "shared_file") {
+      const file = SharedFile.safeParse(payload)
+      if (!file.success || sharedFiles.has(file.data.name)) return false
+      sharedFiles.add(file.data.name)
+      insert(messageKey(event.id), { kind: "media", id: event.id, sessionId: event.sessionId, file: file.data })
       return true
     }
     if (kind === "tool_call" || kind === "tool_result") {
@@ -394,7 +418,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
           items.set(messageKey(completed.event.id), completed)
           return true
         }
-        if (previous?.text === text) return false
+        // A repeat is only a duplicate if nothing, such as a tool call, came between.
+        if (previous?.text === text && tail === messageKey(previous.event.id)) return false
       } else if (open && previous && tail === messageKey(previous.event.id)) {
         const next = { ...previous, text: previous.text + text }
         turn.messages[turn.messages.length - 1] = next

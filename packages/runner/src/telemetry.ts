@@ -187,6 +187,13 @@ export function injectRunnerTraceHeaders(
 export interface WithRunnerSpanOptions {
   kind?: SpanKind
   parentContext?: Context
+  earlyParent?: boolean
+}
+
+function earlyParentContext(name: string, attributes: Attributes, parent: Context): Context {
+  const start = getRunnerTracer().startSpan(`${name}.start`, { attributes }, parent)
+  start.end()
+  return trace.setSpan(parent, start)
 }
 
 export async function withRunnerSpan<T>(
@@ -196,11 +203,15 @@ export async function withRunnerSpan<T>(
   options: WithRunnerSpanOptions = {},
 ): Promise<T> {
   const parent = options.parentContext ?? context.active()
-  return getRunnerTracer().startActiveSpan(
+  const spanParent = options.earlyParent ? earlyParentContext(name, attributes, parent) : parent
+  const span = getRunnerTracer().startSpan(
     name,
     { kind: options.kind ?? SpanKind.INTERNAL, attributes },
-    parent,
-    async (span) => {
+    spanParent,
+  )
+  return context.with(
+    options.earlyParent ? spanParent : trace.setSpan(parent, span),
+    async () => {
       try {
         const result = await fn(span)
         span.setStatus({ code: SpanStatusCode.OK })
@@ -224,12 +235,14 @@ export function registerRunnerHttpTelemetry(
   app: FastifyInstance,
   options: {
     ignoredPaths?: string[]
+    earlyParentRoutes?: readonly string[]
     resolveBodyTraceContext?: (
       request: FastifyRequest,
     ) => { traceparent?: string; tracestate?: string } | undefined
   } = {},
 ): void {
   const ignored = new Set(options.ignoredPaths ?? ["/health", "/activity"])
+  const earlyParentRoutes = new Set(options.earlyParentRoutes)
   const spans = new WeakMap<FastifyRequest, Span>()
   const ended = new WeakSet<FastifyRequest>()
 
@@ -237,7 +250,7 @@ export function registerRunnerHttpTelemetry(
     request: FastifyRequest,
     reply: { raw: { once: (event: string, cb: () => void) => void; statusCode?: number } },
     fallback?: { traceparent?: string; tracestate?: string },
-  ): { span: Span; parentCtx: Context } => {
+  ): { span: Span; activeContext: Context } => {
     const path = request.url.split("?")[0]
     const parentCtx = extractRunnerTraceContext(
       request.headers,
@@ -245,17 +258,18 @@ export function registerRunnerHttpTelemetry(
       fallback?.tracestate,
     )
     const route = request.routeOptions?.url || path
+    const name = `${request.method} ${route}`
+    const attributes = {
+      "http.request.method": request.method,
+      "http.route": route,
+      "url.path": path,
+    }
+    const earlyParent = earlyParentRoutes.has(name)
+    const spanParent = earlyParent ? earlyParentContext(name, attributes, parentCtx) : parentCtx
     const span = getRunnerTracer().startSpan(
-      `${request.method} ${route}`,
-      {
-        kind: SpanKind.SERVER,
-        attributes: {
-          "http.request.method": request.method,
-          "http.route": route,
-          "url.path": path,
-        },
-      },
-      parentCtx,
+      name,
+      { kind: SpanKind.SERVER, attributes },
+      spanParent,
     )
     spans.set(request, span)
     reply.raw.once("close", () => {
@@ -269,7 +283,7 @@ export function registerRunnerHttpTelemetry(
         pending.end()
       }
     })
-    return { span, parentCtx }
+    return { span, activeContext: earlyParent ? spanParent : trace.setSpan(parentCtx, span) }
   }
 
   app.addHook("onRequest", (request, reply, done) => {
@@ -282,8 +296,8 @@ export function registerRunnerHttpTelemetry(
       done()
       return
     }
-    const { span, parentCtx } = startHttpSpan(request, reply)
-    context.with(trace.setSpan(parentCtx, span), () => done())
+    const { activeContext } = startHttpSpan(request, reply)
+    context.with(activeContext, done)
   })
 
   if (options.resolveBodyTraceContext) {
@@ -294,8 +308,8 @@ export function registerRunnerHttpTelemetry(
         return
       }
       const fallback = options.resolveBodyTraceContext?.(request)
-      const { span, parentCtx } = startHttpSpan(request, reply, fallback)
-      context.with(trace.setSpan(parentCtx, span), () => done())
+      const { activeContext } = startHttpSpan(request, reply, fallback)
+      context.with(activeContext, done)
     })
   }
 

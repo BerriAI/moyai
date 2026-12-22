@@ -1,15 +1,56 @@
 import { Readable } from "node:stream"
+import { trace } from "@opentelemetry/api"
+import { OnePasswordRequest } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { getRequestUser } from "../auth/auth.js"
+import { getRequestUser, usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { CredentialBroker } from "../credentials/broker.js"
 import { GitHubAccessError } from "../github.js"
+import { WorkspaceError } from "../workspace/messages.js"
 
 const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
 const GitRepository = z.string().regex(/^[a-z\d-]+\/[\w.-]+\.git$/i)
 
 export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig, broker: CredentialBroker) {
+  if (usesDirectory(config)) {
+    void app.register(async routes => {
+      routes.addHook("onRequest", async (request, reply) => {
+        reply.header("cache-control", "no-store")
+        if (getRequestUser(request, config)?.role !== "admin") return reply.code(403).send()
+      })
+      const connection = "/api/admin/onepassword"
+      routes.get(connection, () => broker.onePassword.status())
+      routes.put(connection, { bodyLimit: 16_384 }, async (request, reply) => {
+        const body = z.object({ token: z.string().trim().startsWith("ops_").max(12_000).nullable() }).strict().safeParse(request.body)
+        if (!body.success) return reply.code(400).send({ error: "Enter a 1Password service account token." })
+        try {
+          const status = await broker.onePassword.change(body.data.token)
+          if (!status) return reply.code(400).send({ error: "Give the service account read access to at least one vault." })
+          return status
+        } catch (error) {
+          if (error instanceof WorkspaceError) return reply.code(error.statusCode).send({ error: error.message })
+          return reply.code(502).send({ error: "Could not update 1Password. Check the service account token and vault access." })
+        }
+      })
+    })
+    app.post("/api/internal/onepassword", { bodyLimit: 8192 }, async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      const auth = request.headers.authorization
+      if (!auth?.startsWith("Bearer ")) return reply.code(401).send()
+      const parsed = OnePasswordRequest.safeParse(request.body)
+      if (!parsed.success) return reply.code(400).send()
+      try {
+        const result = await broker.onePassword.request(auth.slice(7), parsed.data)
+        if (!result) return reply.code(403).send()
+        if ("missing" in result) return reply.code(404).send()
+        return result
+      } catch {
+        return reply.code(502).send()
+      }
+    })
+  }
+
   const path = "/api/settings/secrets"
   app.get(path, async (request, reply) => {
     const user = getRequestUser(request, config)
@@ -34,6 +75,11 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     for (const [method, service] of [["GET", "info/refs"], ["POST", "git-upload-pack"], ["POST", "git-receive-pack"]] as const) {
       routes.route<{ Params: { owner: string; repo: string }; Querystring: { service?: string }; Body: Buffer }>({
         method, url: `/api/internal/git/:owner/:repo/${service}`, bodyLimit: service === "git-receive-pack" ? 64 * 1024 * 1024 : 4_194_304,
+        async onError(_request, _reply, error) {
+          if (service === "git-receive-pack" && error.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
+            trace.getActiveSpan()?.setAttribute("moyai.git.relay.error_class", "request_body_limit")
+          }
+        },
         async handler(request, reply) {
           const token = request.headers.authorization
           if (!token?.startsWith("Bearer ")) return reply.code(401).send()
@@ -47,22 +93,37 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
           const headers = new Headers()
           if (method === "POST") headers.set("content-type", "application/x-git-upload-pack-request")
           if (request.headers["git-protocol"] === "version=2") headers.set("git-protocol", "version=2")
+          const span = receive ? trace.getActiveSpan() : undefined
+          let failureClass = "relay_internal"
           try {
             const signal = AbortSignal.timeout(120_000)
             const repo = repository.data.slice(0, -4)
-            const response = receive ? await broker.github.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal)
+            const response = receive ? await broker.github.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal,
+              kind => { failureClass = kind })
               : await broker.github.gitRead(token.slice(7), repo, method === "GET" ? "info/refs" : "git-upload-pack", {
               method, headers, body: method === "POST" ? new Uint8Array(request.body) : undefined,
               signal,
             })
             if (!response) return reply.code(403).send()
+            span?.setAttribute("moyai.git.relay.upstream_status", response.status)
             if (!response.ok || !response.body) {
               await response.body?.cancel()
+              span?.setAttribute("moyai.git.relay.error_class", response.ok ? "upstream_missing_body" : "upstream_http")
               return reply.code(response.status >= 400 && response.status < 500 ? response.status : 502).send()
             }
             reply.header("cache-control", "no-store").type(`application/x-${operation}-${method === "GET" ? "advertisement" : "result"}`)
-            return reply.send(Readable.fromWeb(response.body))
+            const source = Readable.fromWeb(response.body)
+            if (!receive) return reply.send(source)
+            return reply.send(Readable.from((async function* () {
+              try {
+                yield* source
+              } catch {
+                span?.setAttribute("moyai.git.relay.error_class", signal.aborted ? "upstream_timeout" : "upstream_stream")
+                throw new Error("Git upstream response interrupted.")
+              }
+            })()))
           } catch (error) {
+            span?.setAttribute("moyai.git.relay.error_class", failureClass)
             return reply.code(error instanceof GitHubAccessError ? error.statusCode : 502).send()
           }
         },
