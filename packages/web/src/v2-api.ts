@@ -238,6 +238,9 @@ export const api = {
   saveTeamAlias: (teamId: string, alias: string | null) =>
     req<{ team: { id: string; alias: string | null } }>("/api/admin/teams/alias",
       { method: "PUT", body: JSON.stringify({ teamId, alias }) }),
+  saveTeamInstructions: (teamId: string, text: string | null) =>
+    req<{ team: { id: string; instructions: string | null } }>("/api/admin/teams/instructions",
+      { method: "PUT", body: JSON.stringify({ teamId, text }) }),
   createUser: (body: { name: string; email: string; role: UserRole; teamId: string | null; password: string }) =>
     req<{ user: MoyaiUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(body) }),
   updateUser: (id: string, change: { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }) =>

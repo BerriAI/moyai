@@ -1,4 +1,5 @@
 import React from "react"
+import type { TeamSummary } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
@@ -67,5 +68,24 @@ export function OrganizationInstructions() {
       placeholder="Link the Linear ticket in every pull request description."
       current={data.text ?? ""}
       onSave={async text => setData(await api.saveOrganizationInstructions(text))} />}
+  </div>
+}
+
+export function TeamInstructions({ teams, onSaved }: { teams: TeamSummary[]; onSaved: (team: Pick<TeamSummary, "id" | "instructions">) => void }) {
+  const [selected, setSelected] = React.useState("")
+  const team = teams.find(({ id }) => id === selected) ?? teams[0]
+  if (!team) return null
+  return <div className="settings-section-group">
+    <h3 className="settings-subheading">Team instructions</h3>
+    <Field label="Team">
+      <select className="management-input" aria-label="Team" value={team.id} onChange={event => setSelected(event.target.value)}>
+        {teams.map(({ id, alias }) => <option key={id} value={id}>{alias ? `${alias} (${id})` : id}</option>)}
+      </select>
+    </Field>
+    <InstructionsForm key={team.id} title="Always-on team instructions" label="Instructions"
+      description="Moyai follows these on every turn a member of this team sends. They win over the organization's instructions, and a person's own preferences win on reply style."
+      placeholder="Tag the platform on-call in every incident summary."
+      current={team.instructions ?? ""}
+      onSave={async text => onSaved((await api.saveTeamInstructions(team.id, text)).team)} />
   </div>
 }

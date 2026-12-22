@@ -2108,7 +2108,9 @@ export class SessionOrchestrator {
         ? knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)
         : undefined,
       // A turn another turn started keeps the owner principal for its grants, but nobody sent it.
-      responsePreferencePrompt(this.store, agentStarted ? null : userId),
+      // A participant in someone else's thread gets their own team's instructions, not the owner's.
+      (async () => responsePreferencePrompt(this.store, agentStarted ? null : userId, !userId ? null
+        : userId === actor.userId ? teamId ?? null : (await findDirectoryUser(this.store, userId))?.teamId ?? null))(),
     ])
     const access = policy ? policy.withholdUnusable(granted) : granted
     if ((workspace?.slackToken || access.gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
