@@ -6,6 +6,7 @@ import { ATTACHMENT_PROMPT, ApprovalSchema, BotSchema, HarnessEntrySchema, Sessi
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
+import type { KanbanBoard } from "../src/components/KanbanBoard"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
@@ -73,8 +74,51 @@ async function sessionView(t: TestContext, initialPath = "/") {
   ))
   const renderGitHub = () => act(() => root.render(React.createElement(GitHubAccess, { admin: true })))
   const renderSandboxes = () => act(() => root.render(React.createElement(SandboxesSettings)))
-  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderSandboxes, submit, startBacklog, createSessionTimeline }
+  const renderBoard = async (props: Partial<React.ComponentProps<typeof KanbanBoard>>) => {
+    const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
+    await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(KanbanBoard, {
+      sessions: [], folders: [], harnesses: [], models: [], modelsLoading: false, modelError: "", signedIn: true,
+      scope: { kind: "all" }, search: "", harnessFilter: null, layout: "board", sidebarCollapsed: false,
+      onSelectScope: noop, onSearchChange: noop, onHarnessFilterChange: noop, onLayoutChange: noop, onClearFilters: noop,
+      onOpenSession: noop, onOrganized: async () => {}, onFolderCreated: noop, onAction: noop, onDeleteSession: noop,
+      ...props,
+    }))))
+  }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderGitHub, renderSandboxes, renderBoard, submit, startBacklog, createSessionTimeline }
 }
+
+test("a board task waits for the personal profile and submits its harness and model", async t => {
+  const requests: object[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sessions" && init?.method === "POST") {
+      requests.push(JSON.parse(String(init.body)))
+      return Response.json({ session: { id: "task", title: "Review the release" } })
+    }
+    return Response.json({})
+  })
+  const { window, container, renderBoard } = await sessionView(t, "/board")
+  const modelId = "openai/gpt-5.5"
+  const organization = { harnessId: "claude-code", modelId: "claude-opus" }
+  const props = {
+    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
+    models: [organization.modelId, modelId].map(id => ({ id, provider: "test" })),
+  }
+  await renderBoard({ ...props, defaults: organization, personalDefaultStatus: "loading" })
+  await clickButton(container, "New task")
+  const input = document.querySelector<HTMLTextAreaElement>("#kanban-new-task textarea")!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Review the release")
+    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  const start = () => document.querySelector<HTMLButtonElement>('button[form="kanban-new-task"]')!
+  assert.equal(start().disabled, true)
+  await renderBoard({ ...props, defaults: { harnessId: "codex", modelId } })
+  assert.equal(start().disabled, false)
+  await act(async () => start().click())
+  assert.deepEqual(requests.map(request => ({ ...request, operationKey: undefined })), [{
+    prompt: "Review the release", harnessId: "codex", modelId, operationKey: undefined, folderId: null,
+  }])
+})
 
 test("an attachment chip opens rendered Markdown and switches to the source", async t => {
   const largeId = crypto.randomUUID()
@@ -754,8 +798,8 @@ test("the visible Weekly account brief starter fills a new bot schedule", async 
   const { container, render } = await sessionView(t)
   await render(false, chat(bot.ownerId))
   await clickButton(container, "Settings")
-  await clickButton(document.body, "Automations")
-  await clickButton(document.body, "New schedule")
+  await clickButton(document.body, "Triggers")
+  await clickButton(document.body, "New trigger")
   const modal = [...document.querySelectorAll('[role="dialog"]')].at(-1)!
   const starter = [...modal.querySelectorAll("button")].find(button => button.textContent === "Weekly account brief")
   assert.ok(starter)
@@ -764,6 +808,51 @@ test("the visible Weekly account brief starter fills a new bot schedule", async 
   assert.equal(modal.querySelector("input")?.value, "Weekly account brief")
   assert.match(modal.textContent, /Every Monday/)
   assert.match(modal.querySelector("textarea")?.value ?? "", /upcoming customer conversations/)
+})
+
+test("a bot webhook trigger shows its dedicated URL and token once", async t => {
+  const { bot, chat } = botChat()
+  const created: unknown[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/automations" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body))
+      created.push(body)
+      return Response.json({
+        automation: { ...body, id: "auto-1", ownerId: bot.ownerId, enabled: true, webhookToken: "secret-token", lastRunAt: null, createdAt: "", updatedAt: "" },
+        webhookUrl: "https://moyai.example/hooks/automations/auto-1",
+      }, { status: 201 })
+    }
+    if (path === "/api/automations") return Response.json({ automations: [] })
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat(bot.ownerId))
+  await clickButton(container, "Settings")
+  await clickButton(document.body, "Triggers")
+  await clickButton(document.body, "New trigger")
+  const modal = [...document.querySelectorAll('[role="dialog"]')].at(-1)!
+  const trigger = [...modal.querySelectorAll<HTMLElement>("button, [role=combobox]")].find(el => el.textContent?.trim() === "Schedule")!
+  await act(async () => trigger.click())
+  const option = [...document.querySelectorAll<HTMLElement>("[role=option]")].find(el => el.textContent?.trim() === "Webhook")!
+  await act(async () => option.click())
+  assert.match(modal.textContent ?? "", /dedicated URL and token/)
+  const setValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    const proto = el instanceof window.HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, value)
+    el.dispatchEvent(new window.Event("input", { bubbles: true }))
+  }
+  await act(async () => {
+    setValue(modal.querySelector("input")!, "Deploy triage")
+    setValue(modal.querySelector("textarea")!, "Investigate the failed deploy.")
+  })
+  await clickButton(document.body, "Create trigger")
+  assert.deepEqual(created.map(body => (body as Record<string, unknown>).triggerType), ["webhook"])
+  assert.equal((created[0] as Record<string, unknown>).webhookProvider, "webhook")
+  assert.equal((created[0] as Record<string, unknown>).botId, bot.id)
+  assert.match(document.body.textContent ?? "", /hooks\/automations\/auto-1/)
+  assert.match(document.body.textContent ?? "", /secret-token/)
+  assert.match(document.body.textContent ?? "", /"prompt":/)
 })
 
 test("a failed bot lookup offers a retry that restores Work without losing the draft", async t => {

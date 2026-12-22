@@ -6,6 +6,7 @@ import { z } from "zod"
 import { GitHubAccessError, GitHubApiError, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
 
 const MAX_POLL_TIMEOUT_SECONDS = 240
+const MAX_POLL_REQUEST_TIMEOUT_MS = 30_000
 
 const PR_TEMPLATE_PATHS = [
   ".github/pull_request_template.md",
@@ -143,7 +144,10 @@ async function pollChecks(
   const intervalMs = Math.min(Math.max(pollIntervalSeconds, 2), 60) * 1_000
   let lastSnap: Awaited<ReturnType<typeof fetchChecksSnapshot>> | undefined
   for (;;) {
-    const signal = lastSnap ? AbortSignal.timeout(Math.min(30_000, Math.max(1, deadline - Date.now()))) : undefined
+    const remainingAtPollStart = deadline - Date.now()
+    const signal = lastSnap
+      ? AbortSignal.timeout(Math.min(MAX_POLL_REQUEST_TIMEOUT_MS, Math.max(1, remainingAtPollStart)))
+      : undefined
     try {
       const snapshot = fetchChecksSnapshot(github, userId, repository, ref, signal)
       lastSnap = await (signal ? Promise.race([
@@ -151,7 +155,9 @@ async function pollChecks(
         aborted(signal, snapshot).then(() => { throw signal.reason }),
       ]) : snapshot)
     } catch (error) {
-      if (lastSnap && Date.now() >= deadline && (signal?.aborted ||
+      const pollAborted = signal?.aborted
+      const deadlineReached = (pollAborted && remainingAtPollStart <= MAX_POLL_REQUEST_TIMEOUT_MS) || Date.now() >= deadline
+      if (lastSnap && deadlineReached && (pollAborted ||
         (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")))) {
         return { ...lastSnap, timedOut: true }
       }

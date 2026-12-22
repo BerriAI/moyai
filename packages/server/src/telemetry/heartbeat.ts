@@ -7,8 +7,8 @@ import { TELEMETRY_SETTINGS_KEY } from "./settings.js"
 // LiteLLM's PostHog project key. Capture keys are write-only and public by design;
 // docs.litellm.ai and litellm.ai ship the same key in their page scripts.
 export const POSTHOG_PROJECT_KEY = "phc_upsFA5iBuDFKnznEdV9pA5HYW8fwsLMJ8pF2p4xZzzpD"
-// Tried in order. telemetry.litellm.ai proxies PostHog capture; PostHog direct is the fallback.
-export const CAPTURE_ENDPOINTS = ["https://telemetry.litellm.ai", "https://us.i.posthog.com"] as const
+// LiteLLM's telemetry host, which proxies PostHog capture.
+export const CAPTURE_ENDPOINT = "https://telemetry.litellm.ai"
 
 const STATE_KEY = "telemetry.heartbeat"
 // Any constant works; it only keeps replicas from claiming the same day twice.
@@ -21,7 +21,7 @@ export const SETTLE_MS = 10 * 60_000
 
 export interface HeartbeatOptions {
   version: string
-  endpoints?: readonly string[]
+  endpoint?: string
   apiKey?: string
   intervalMs?: number
   fetch?: typeof fetch
@@ -55,23 +55,20 @@ async function saveState(client: Pick<pg.PoolClient, "query">, state: HeartbeatS
 }
 
 async function post(event: CaptureEvent, options: HeartbeatOptions): Promise<void> {
-  const body = JSON.stringify({ api_key: options.apiKey ?? POSTHOG_PROJECT_KEY, ...event })
-  const errors: string[] = []
-  for (const endpoint of options.endpoints ?? CAPTURE_ENDPOINTS) {
-    try {
-      const response = await (options.fetch ?? fetch)(`${endpoint.replace(/\/+$/, "")}/i/v0/e/`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body,
-        signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
-      })
-      if (response.ok) return
-      errors.push(`${endpoint}: HTTP ${response.status}`)
-    } catch (error) {
-      errors.push(`${endpoint}: ${error instanceof Error ? error.message : String(error)}`)
-    }
+  const endpoint = (options.endpoint ?? CAPTURE_ENDPOINT).replace(/\/+$/, "")
+  const timeout = AbortSignal.timeout(10_000)
+  let response: Response
+  try {
+    response = await (options.fetch ?? fetch)(`${endpoint}/i/v0/e/`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ api_key: options.apiKey ?? POSTHOG_PROJECT_KEY, ...event }),
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+    })
+  } catch (error) {
+    throw new Error(`telemetry was not accepted (${endpoint}: ${error instanceof Error ? error.message : String(error)})`)
   }
-  throw new Error(`telemetry was not accepted (${errors.join("; ")})`)
+  if (!response.ok) throw new Error(`telemetry was not accepted (${endpoint}: HTTP ${response.status})`)
 }
 
 /**

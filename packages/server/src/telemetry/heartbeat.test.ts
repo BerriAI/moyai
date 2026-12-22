@@ -120,7 +120,7 @@ describe("usage heartbeat", () => {
     }
   })
 
-  it("resends the same event until an endpoint accepts it", async t => {
+  it("resends the same event until the endpoint accepts it", async t => {
     const database = process.env.MOYAI_TEST_DATABASE_URL
     if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
     const pool = new pg.Pool({ connectionString: database, max: 2 })
@@ -131,13 +131,13 @@ describe("usage heartbeat", () => {
       const { sent, fetch } = recorder()
       const start = Date.parse("2026-12-01T12:00:00Z")
       let now = start
-      const down = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://down.test"], fetch, now: () => new Date(now) }
+      const down = { version: "2.0.0", apiKey: "phc_test", endpoint: "https://down.test", fetch, now: () => new Date(now) }
       await sendHeartbeat(pool, down)
       now = start + DAY
       await assert.rejects(sendHeartbeat(pool, down), /not accepted/)
       const pendingUuid = (await pool.query("SELECT value->'pending'->'event'->>'uuid' AS uuid FROM app_settings WHERE key = 'telemetry.heartbeat'")).rows[0].uuid
       assert.ok(pendingUuid)
-      const up = { ...down, endpoints: ["https://example.test"] }
+      const up = { ...down, endpoint: "https://example.test" }
       now = start + DAY + 3_600_000
       assert.ok(await sendHeartbeat(pool, up), "retried after the failed send")
       assert.equal(sent.length, 1)
@@ -168,7 +168,7 @@ describe("usage heartbeat", () => {
       )
       const { sent, fetch } = recorder()
       let now = at("2025-06-01T12:00:00Z")
-      const options = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://example.test"], fetch, now: () => new Date(now) }
+      const options = { version: "2.0.0", apiKey: "phc_test", endpoint: "https://example.test", fetch, now: () => new Date(now) }
       await sendHeartbeat(pool, options)
       await store.putSetting(USAGE_KEYS.mcp, { at: "2025-06-02T11:55:00.000Z" })
       now = at("2025-06-02T12:00:00Z")
@@ -219,7 +219,7 @@ describe("usage heartbeat", () => {
       // The old code counted the 24 hours before it claimed the day, when it wrote this row.
       await pool.query("UPDATE app_settings SET updated_at = '2025-07-02T12:00:00Z' WHERE key = 'telemetry.heartbeat'")
       const { sent, fetch } = recorder()
-      const options = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://example.test"], fetch, now: () => new Date("2025-07-03T12:00:00Z") }
+      const options = { version: "2.0.0", apiKey: "phc_test", endpoint: "https://example.test", fetch, now: () => new Date("2025-07-03T12:00:00Z") }
       assert.ok(await sendHeartbeat(pool, options))
       assert.equal(sent[0].body.properties.window_hours, 23.8, "from the legacy send at 07-02 12:00 to 07-03 11:50")
     } finally {
@@ -239,7 +239,7 @@ describe("usage heartbeat", () => {
       const { sent, fetch } = recorder()
       const start = Date.parse("2026-12-01T12:00:00Z")
       let now = start
-      const options = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://down.test", "https://example.test"], fetch, now: () => new Date(now) }
+      const options = { version: "2.0.0", apiKey: "phc_test", endpoint: "https://example.test", fetch, now: () => new Date(now) }
 
       assert.equal(await sendHeartbeat(pool, options), undefined, "first start only records the install time")
       now = start + DAY - 1
@@ -250,7 +250,7 @@ describe("usage heartbeat", () => {
       const event = await sendHeartbeat(pool, options)
       assert.ok(event)
       assert.equal(sent.length, 1)
-      assert.equal(sent[0].url, "https://example.test/i/v0/e/", "falls back to the next endpoint")
+      assert.equal(sent[0].url, "https://example.test/i/v0/e/")
       assert.equal(sent[0].body.event, HEARTBEAT_EVENT)
       assert.equal(sent[0].body.distinct_id, event.distinct_id)
       assert.equal(sent[0].body.properties.$process_person_profile, false)
