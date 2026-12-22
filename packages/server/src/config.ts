@@ -176,6 +176,8 @@ const ConfigSchema = z.object({
     tenantId: z.string().min(1).optional(),
     allowedTenants: z.array(z.string().min(1)),
   }).optional(),
+  /** Jira agent app (Atlassian Forge). Off unless the app ID is set. */
+  jira: z.object({ appId: z.string().startsWith("ari:cloud:ecosystem::app/"), installUrl: z.string().url().optional() }).optional(),
   /** Linear agent app (OAuth app with agent session webhooks). Off unless all three are set. */
   linear: z.object({
     clientId: z.string().min(1),
@@ -323,6 +325,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         allowedTenants: [...new Set([env.TEAMS_TENANT_ID?.trim(), ...parseIdList(env.TEAMS_ALLOWED_TENANTS)].filter(id => !!id))] as string[],
       }
       : undefined,
+    jira: env.JIRA_FORGE_APP_ID?.trim()
+      ? { appId: env.JIRA_FORGE_APP_ID.trim(), installUrl: env.JIRA_FORGE_INSTALL_URL?.trim() || undefined } : undefined,
     linear: env.LINEAR_CLIENT_ID?.trim() && env.LINEAR_CLIENT_SECRET && env.LINEAR_WEBHOOK_SECRET
       ? { clientId: env.LINEAR_CLIENT_ID.trim(), clientSecret: env.LINEAR_CLIENT_SECRET, webhookSecret: env.LINEAR_WEBHOOK_SECRET }
       : undefined,

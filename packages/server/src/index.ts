@@ -85,6 +85,9 @@ import { registerStaticWeb } from "./static-web.js"
 import { LinearAgent } from "./linear/agent.js"
 import { registerLinearRoutes } from "./routes/linear.js"
 import { PostgresWebAssets } from "./db/web-assets.js"
+import { JiraAgent } from "./jira/agent.js"
+import { ForgeTokenVerifier } from "./jira/token.js"
+import { registerJiraRoutes } from "./routes/jira.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
 } from "./auth/auth.js"
@@ -407,6 +410,13 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }))
   }
   registerAgentChatRoutes(app, config, chats)
+  // Jira agent app: off unless its Forge app ID is set. Site links are stored encrypted, so it needs PostgreSQL.
+  if (config.databaseUrl && config.jira) {
+    const jira = new JiraAgent({ publicUrl: config.publicUrl, sessionSecret: config.sessionSecret }, store, orchestrator)
+    registerJiraRoutes(app, config, store, jira, new ForgeTokenVerifier(config.jira.appId))
+    app.addHook("onReady", async () => { void jira.start().catch(error => app.log.warn({ err: error }, "Jira recovery failed")) })
+    app.addHook("onClose", async () => jira.close())
+  }
   // Linear agent app: off unless the OAuth app's secrets are set. Tokens are stored encrypted, so it needs PostgreSQL.
   if (config.databaseUrl && config.linear) {
     const linear = new LinearAgent({ app: config.linear, publicUrl: config.publicUrl, sessionSecret: config.sessionSecret }, store, orchestrator)

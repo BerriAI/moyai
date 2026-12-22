@@ -159,6 +159,12 @@ export interface LinearInstallation {
   installedAt: string
 }
 
+export interface JiraStatus {
+  canManage: boolean
+  installUrl: string | null
+  sites: { cloudId: string; botId: string | null; botName: string | null; botAvailable: boolean; installedAt: string }[]
+}
+
 export interface LinearStatus {
   available: boolean
   canManage: boolean
@@ -529,6 +535,11 @@ export const api = {
     req<{ ok: true; allowOrganization: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/link`, {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
     }),
+  /** Jira agent app. 404 when the server has no Jira app configured. */
+  jiraStatus: () => req<JiraStatus>("/api/integrations/jira"),
+  setJiraBot: (cloudId: string, botId: string) =>
+    req<{ ok: true }>(`/api/integrations/jira/${encodeURIComponent(cloudId)}`, { method: "PUT", body: JSON.stringify({ botId }) }),
+  removeJira: (cloudId: string) => req<{ ok: true }>(`/api/integrations/jira/${encodeURIComponent(cloudId)}`, { method: "DELETE" }),
   /** Linear agent app. 404 when the server has no Linear app configured. */
   linearStatus: () => req<LinearStatus>("/api/integrations/linear"),
   installLinear: (botId: string) =>

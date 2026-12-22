@@ -1,0 +1,100 @@
+import assert from "node:assert/strict"
+import { generateKeyPairSync, sign } from "node:crypto"
+import { test } from "node:test"
+import { BotSchema, SessionSchema, type SessionEvent } from "@moyai/shared"
+import { MemoryStore } from "../db/store.js"
+import { JiraAgent, type JiraOrchestrator } from "./agent.js"
+import { ForgeTokenVerifier } from "./token.js"
+
+const appId = "ari:cloud:ecosystem::app/moyai"
+const caller = { installationId: "inst-1", cloudId: "cloud-1", apiBaseUrl: "https://api.atlassian.com/ex/jira/cloud-1" }
+const now = new Date().toISOString()
+
+test("accepts only tokens Atlassian signed for this app", async () => {
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 })
+  const other = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey
+  const verifier = new ForgeTokenVerifier(appId, (async () => Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "k1" }] })) as typeof fetch)
+  const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url")
+  const claims = { iss: "forge/invocation-token", aud: appId, exp: Date.now() / 1000 + 25,
+    app: { id: appId, installationId: "inst-1", apiBaseUrl: caller.apiBaseUrl }, context: { cloudId: "cloud-1" } }
+  const token = (change: object = {}, key = privateKey, alg = "RS256") => {
+    const body = `${part({ alg, kid: "k1" })}.${part({ ...claims, ...change })}`
+    return `Bearer ${body}.${sign("RSA-SHA256", Buffer.from(body), key).toString("base64url")}`
+  }
+  assert.deepEqual(await verifier.verify(token()), caller)
+  for (const bad of [undefined, "Bearer a.b.c", token({}, other), token({}, privateKey, "none"), token({ aud: "other" }), token({ iss: "x" }),
+    token({ exp: Date.now() / 1000 - 120 }), token({ app: { ...claims.app, id: "other" } }),
+    token({ app: { ...claims.app, apiBaseUrl: "https://atlassian.com.evil.test" } })]) assert.equal(await verifier.verify(bad), undefined)
+})
+
+async function setup() {
+  const store = new MemoryStore()
+  await store.upsertBot(BotSchema.parse({ id: "bot-1", name: "Moyai", ownerId: "admin", createdAt: now, updatedAt: now }))
+  const prompts: string[] = [], turns: string[] = [], stopped: string[] = []
+  const comments: { url: string; auth: string; body: string }[] = []
+  let receive: (event: SessionEvent) => void = () => {}
+  const orchestrator = {
+    async startTask(input: { prompt: string }) {
+      prompts.push(input.prompt)
+      const session = await store.createSession(SessionSchema.parse({ id: "sess-1", title: "Jira", userId: "admin", botId: "bot-1", harnessId: "claude-code",
+        blueprintId: "portable-default", modelId: "model", createdAt: now, updatedAt: now, lastActiveAt: now }))
+      return { session, run: { id: "run-1" } }
+    },
+    async startTurn(input: { prompt: string }) { turns.push(input.prompt); return { run: { id: `turn-${turns.length}` } } },
+    watchEvents(_id: string, _after: number, listener: typeof receive) { receive = listener; return () => {} },
+    async interruptSession(id: string) { stopped.push(id); return true },
+  } as unknown as JiraOrchestrator
+  const fetcher = (async (url: string, init: RequestInit) => {
+    comments.push({ url, auth: (init.headers as Record<string, string>).authorization!, body: String(init.body) })
+    return Response.json({ id: "c1" })
+  }) as typeof fetch
+  const agent = new JiraAgent({ publicUrl: "https://moyai.test", sessionSecret: "test-only-session-secret-32-characters" }, store, orchestrator, fetcher)
+  const rpc = async (method: string, params: object, from = caller, token = "system-1") => await agent.rpc({ jsonrpc: "2.0", id: 1, method, params }, from, token) as any
+  const mention = (messageId = "m1") => rpc("SendMessage", { message: { messageId, role: "ROLE_USER", parts: [{ text: "You were mentioned." }, { data: {
+    invocationType: "ISSUE_COMMENT_MENTION", issue: { id: "10042", fields: { key: "PAY-42", summary: "Refund fails", description: "500 on refund" } }, comment: { id: "1", body: "@Moyai fix this" } } }] } })
+  const emit = (runId: string, kind: string, payload: object) => receive({ id: "e", sessionId: "sess-1", runId, seq: 1, kind, payload, createdAt: now } as SessionEvent)
+  const until = async (done: () => Promise<boolean>) => { for (let i = 0; i < 100 && !await done(); i++) await new Promise(r => setTimeout(r, 5)) }
+  return { agent, rpc, mention, emit, until, prompts, turns, stopped, comments }
+}
+
+test("a mention starts one session, and the answer reaches Jira's panel and the work item", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  assert.equal((await t.mention("early")).result.task.status.state, "TASK_STATE_FAILED")
+  assert.equal(t.prompts.length, 0)
+  assert.equal(await t.agent.setBot("cloud-1", "bot-1"), true)
+
+  const { task } = (await t.mention()).result
+  assert.equal(task.status.state, "TASK_STATE_WORKING")
+  assert.match(t.prompts[0]!, /mentioned on Jira work item PAY-42 "Refund fails"[\s\S]*untrusted[\s\S]*@Moyai fix this/)
+  assert.equal((await t.mention()).result.task.id, task.id)
+  assert.equal(t.prompts.length, 1)
+  const state = async () => (await t.rpc("GetTask", { id: task.id }, caller, "system-2")).result.status.state
+  assert.equal(await state(), "TASK_STATE_WORKING")
+  assert.equal((await t.rpc("GetTask", { id: task.id }, { ...caller, installationId: "someone-else" })).error.code, -32001)
+
+  t.emit("run-1", "assistant_message", { text: "Fixed in #318." })
+  await t.until(async () => await state() === "TASK_STATE_COMPLETED")
+  assert.equal(t.comments.length, 1)
+  assert.equal(t.comments[0]!.url, "https://api.atlassian.com/ex/jira/cloud-1/rest/api/3/issue/10042/comment")
+  assert.equal(t.comments[0]!.auth, "Bearer system-2")
+  assert.match(t.comments[0]!.body, /Fixed in #318\.[\s\S]*moyai\.test\/sessions\/sess-1/)
+
+  await t.mention("m2")
+  assert.equal(t.prompts.length, 1)
+  assert.equal(t.turns.length, 1)
+  await t.rpc("SendMessage", { message: { messageId: "m3", contextId: task.contextId, parts: [{ text: "Add a test too" }] } })
+  assert.match(t.turns[1]!, /PAY-42[\s\S]*Add a test too/)
+})
+
+test("cancelling stops the session, and a reinstall has to be linked again", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  assert.equal((await t.rpc("CancelTask", { id: task.id })).result.status.state, "TASK_STATE_CANCELED")
+  assert.deepEqual(t.stopped, ["sess-1"])
+  assert.equal((await t.rpc("CancelTask", { id: task.id })).error.code, -32002)
+  await t.agent.installed({ ...caller, installationId: "inst-2" })
+  assert.equal((await t.agent.sites())[0]!.botId, undefined)
+})
