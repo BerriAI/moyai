@@ -22,7 +22,6 @@ Run the Moyai scheme. Enter your Moyai address, or set `MOYAI_IOS_URL` in the sc
 | --- | --- |
 | New session, Search sessions, Change server | Touch and hold the app icon |
 | Cmd+N, Cmd+K, Cmd+1 to Cmd+9 | iPad with a keyboard, as on the desktop |
-| Back and forward | Swipe from the screen edge |
 
 Notifications arrive while the app is open or was just in use. iOS suspends apps soon after they leave the screen, so the app doesn't notify you about sessions that finish later.
 

@@ -27,7 +27,7 @@ struct RootView: View {
     @Bindable var model = model
     ZStack {
       model.background.ignoresSafeArea()
-      WebView(webView: model.web.webView)
+      WebView(webView: model.web.webView).ignoresSafeArea()
       if model.screen != .web && model.screen != .starting {
         ShellView().transition(.opacity)
       }
@@ -62,10 +62,27 @@ struct AppCommands: Commands {
   }
 }
 
-struct WebView: UIViewRepresentable {
+/// Hosts the app's one web view. SwiftUI owns the container, so the web view keeps its state and its own gestures
+/// when SwiftUI rebuilds the hierarchy. Handing the web view itself to SwiftUI crashed in UIKit's gesture graph on iOS 18.
+struct WebView: UIViewControllerRepresentable {
   let webView: WKWebView
-  func makeUIView(context: Context) -> WKWebView { webView }
-  func updateUIView(_ view: WKWebView, context: Context) {}
+
+  func makeUIViewController(context: Context) -> UIViewController {
+    let controller = UIViewController()
+    controller.view.backgroundColor = .clear
+    webView.removeFromSuperview()
+    webView.translatesAutoresizingMaskIntoConstraints = false
+    controller.view.addSubview(webView)
+    NSLayoutConstraint.activate([
+      webView.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor),
+      webView.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor),
+      webView.topAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.topAnchor),
+      webView.bottomAnchor.constraint(equalTo: controller.view.keyboardLayoutGuide.topAnchor),
+    ])
+    return controller
+  }
+
+  func updateUIViewController(_ controller: UIViewController, context: Context) {}
 }
 
 /// A server page over the app. Connect flows close it once they land back on the server.

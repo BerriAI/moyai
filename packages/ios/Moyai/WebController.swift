@@ -21,7 +21,6 @@ final class WebController: NSObject {
     configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: Bridge.handlerName)
     webView.navigationDelegate = self
     webView.uiDelegate = self
-    webView.allowsBackForwardNavigationGestures = true
     webView.allowsLinkPreview = false
     webView.isOpaque = false
     webView.backgroundColor = .clear
