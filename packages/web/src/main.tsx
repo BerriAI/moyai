@@ -17,6 +17,7 @@ import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { ArtifactLibrary } from "./components/Artifacts"
+import { KnowledgePanel } from "./components/KnowledgeSettings"
 import { SkillsPanel } from "./components/Skills"
 import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
@@ -963,6 +964,8 @@ function App({ account, onAccountChange }: {
             onSkillInserted={() => setPendingSkillState(null)}
             mentionsEnabled={Boolean(account?.skillsEnabled && !activeSession?.sharedBy && (!activeSession?.botId || activeSession.botPersonalTools))}
             onOpenSlackSettings={openSlackSettings}
+            isAdmin={account?.role === "admin"}
+            onOpenGatewaySettings={() => openSettings("gateway")}
             allowToolChoice={account?.gatewaySignIn}
             onManageRepositories={openGitHubSettings}
             onChangeHarness={setSelectedHarness}
@@ -1055,6 +1058,12 @@ function App({ account, onAccountChange }: {
             onAction={setBoardAction}
             onDeleteSession={setBoardDeleting}
           />
+        )}
+        {route.tab === "knowledge" && account && (
+          <KnowledgePanel key={account.id} query={route.q}
+            onQueryChange={q => navigate({ ...route, q }, { replace: true })}
+            isAdmin={account.role === "admin"}
+            onOpenGatewaySettings={() => openSettings("gateway")} />
         )}
         {route.tab === "artifacts" && <ArtifactLibrary id={route.artifactId} query={route.q}
           open={artifactId => navigate({ ...route, artifactId })}
