@@ -38,7 +38,7 @@ import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
-import { keepSharedSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
+import { keepPendingSessions, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import { AccountQueries } from "./queries"
 import { installChunkReloadHandlers, isChunkLoadError, reloadOnceOnChunkError, type ChunkReloadDeps } from "./chunkReload"
@@ -342,26 +342,21 @@ function App({ account, onAccountChange }: {
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
 
   const sharedRetry = React.useRef<number | undefined>(undefined)
-  const sharedPending = React.useRef(false)
   React.useEffect(() => () => window.clearTimeout(sharedRetry.current), [])
 
   const refreshSessions = React.useCallback(
     (accept: () => boolean = () => true) =>
       refreshRecentSessions(
-        async () => {
-          const result = await api.listSessions()
-          window.clearTimeout(sharedRetry.current)
-          sharedPending.current = Boolean(result.sharedPending)
-          if (result.sharedPending) sharedRetry.current = window.setTimeout(() => void refreshSessions(accept).catch(() => {}), 3_000)
-          return result
-        },
+        () => api.listSessions(),
         recentSessionsGeneration,
         accept,
-        (nextSessions, nextFolders) => {
+        (nextSessions, nextFolders, pending) => {
           setFolders(nextFolders)
           setFoldersLoaded(true)
           lastAppliedSessionsGeneration.current = recentSessionsGeneration.current
-          setSessions(previous => keepSharedSessions(previous, nextSessions, sharedPending.current))
+          setSessions(previous => keepPendingSessions(previous, nextSessions, pending))
+          window.clearTimeout(sharedRetry.current)
+          if (pending.length) sharedRetry.current = window.setTimeout(() => void refreshSessions(accept).catch(() => {}), 3_000)
           onSessionsAppliedRef.current?.()
         },
         setRecentSessionsError,

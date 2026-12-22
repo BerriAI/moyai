@@ -143,7 +143,11 @@ export class SlackSteering {
       entry.until = entry.checkedAt + (member ? memberTtlMs : nonMemberTtlMs)
       return member
     } catch (error) {
-      if (this.recentMembers.get(id) === entry) this.recentMembers.delete(id)
+      // A failed recheck says nothing new, so an earlier answer keeps the time it has left.
+      if (this.recentMembers.get(id) === entry) {
+        if (cached && cached.until > Date.now()) this.recentMembers.set(id, cached)
+        else this.recentMembers.delete(id)
+      }
       throw error
     }
   }

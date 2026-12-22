@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { runStartupFetches } from "../src/startup"
-import { keepSharedSessions, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
+import { keepPendingSessions, RECENT_SESSIONS_ERROR, refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "../src/sessionAlerts"
 
 test("sessions failure preserves models and selection", async () => {
   let onModelErrorCalled = false
@@ -211,9 +211,21 @@ test("a detail-only revision increment does not drop the pending recent sessions
   assert.equal(recentSessionsError, "")
 })
 
-test("a list sent before Slack answered keeps the shared rows already shown", () => {
-  const mine = { id: "mine" }, gone = { id: "gone" }, shared = { id: "shared", sharedBy: "Olivia" }
-  assert.deepEqual(keepSharedSessions([mine, gone, shared], [mine], true), [mine, shared])
-  assert.deepEqual(keepSharedSessions([mine, shared], [mine, shared], true), [mine, shared])
-  assert.deepEqual(keepSharedSessions([mine, shared], [mine]), [mine])
+test("only rows Slack has not answered about yet outlive the next list", () => {
+  const mine = { id: "mine" }, deleted = { id: "deleted" }, slow = { id: "slow" }
+  assert.deepEqual(keepPendingSessions([mine, deleted, slow], [mine], ["slow", "never-shown"]), [mine, slow])
+  assert.deepEqual(keepPendingSessions([mine, slow], [mine], []), [mine])
+})
+
+test("a superseded list never reports its pending sessions", async () => {
+  const generation = { current: 0 }
+  const applied: string[][] = []
+  let answer!: (list: { sessions: never[]; sharedPending: string[] }) => void
+  const older = refreshRecentSessions(() => new Promise<{ sessions: never[]; sharedPending: string[] }>(resolve => { answer = resolve }),
+    generation, () => true, (_sessions, _folders, pending) => { applied.push(pending) }, () => {})
+  await refreshRecentSessions(async () => ({ sessions: [], sharedPending: ["slow"] }),
+    generation, () => true, (_sessions, _folders, pending) => { applied.push(pending) }, () => {})
+  answer({ sessions: [], sharedPending: [] })
+  await older
+  assert.deepEqual(applied, [["slow"]])
 })

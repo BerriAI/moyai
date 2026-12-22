@@ -5529,22 +5529,30 @@ test("the session list includes a teammate's session once this person has messag
 })
 
 test("a slow Slack holds up neither this person's own sessions nor the finished check that follows", async t => {
-  const { guest, send, reply, workspace, controls, store, sessions, teammate } = await sharedWeb(t)
+  const { id, guest, send, reply, workspace, controls, store, sessions, teammate } = await sharedWeb(t)
   await send(reply("1700.150", "from Slack"))
   await sessions.createSession({ title: "Mine", userId: teammate.id, teamId: teammate.teamId })
   workspace.steering["recentMembers"].clear()
   let release!: () => void
   controls.lookup = () => new Promise(resolve => { release = resolve })
-  const list = async () => (await guest("GET", null)).json() as { sessions: Session[]; sharedPending?: boolean }
+  const list = async () => (await guest("GET", null)).json() as { sessions: Session[]; sharedPending?: string[] }
   const started = Date.now()
   const early = await list()
   assert.ok(Date.now() - started < 4_000)
-  assert.deepEqual([early.sessions.map(session => session.title), early.sharedPending], [["Mine"], true])
+  assert.deepEqual([early.sessions.map(session => session.title), early.sharedPending], [["Mine"], [id]])
   release()
   controls.lookup = async () => {}
   const complete = await list()
   assert.equal(complete.sessions.length, 2)
   assert.equal(complete.sharedPending, undefined)
+  // A sidebar recheck that fails leaves the answer that opening the session relies on.
+  const recent = workspace.steering["recentMembers"]
+  for (const entry of recent.values()) entry.checkedAt -= 10_000
+  workspace["listed"].clear()
+  controls.lookup = async () => { throw new Error("Slack is unavailable") }
+  assert.equal((await list()).sessions.length, 1)
+  assert.equal((await guest("GET")).statusCode, 200)
+  controls.lookup = async () => {}
   // A participant's list also wakes when the owner's goal changes, which leaves the session row alone.
   const received: Session[][] = []
   const stop = sessions.watchSessions(teammate.id, next => { received.push(next) }, () => {})

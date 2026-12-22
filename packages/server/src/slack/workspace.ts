@@ -476,21 +476,21 @@ export class SlackWorkspace extends AgentChatSurface {
 
   // The sessions this viewer may still open, for their sidebar. It refreshes often, so each answer is kept
   // briefly. Opening a session or sending a message checks again. A slow Slack must not hold up the viewer's
-  // own sessions: past the deadline this returns what is known, and the check goes on for the next request.
+  // own sessions: past the deadline the rest are `pending`, and the check goes on for the next request.
   async participating<T extends Pick<Session, "id" | "userId" | "teamId">>(viewer: Pick<AuthUser, "id" | "teamId">, sessions: T[]) {
     const now = Date.now()
     for (const [key, { until }] of this.listed) if (until < now) this.listed.delete(key)
     const viewerKey = JSON.stringify([viewer.id, viewer.teamId])
     const known = new Map(sessions.map(session => [session.id, this.listed.get(viewerKey + session.id)?.allowed]))
     const unchecked = () => sessions.filter(session => (known.get(session.id) ?? this.listed.get(viewerKey + session.id)) === undefined)
-    let pending = false
+    let pending: string[] = []
     if (unchecked().length) {
       const running = this.listing.get(viewerKey)
       const check = running ?? this.checkListed(viewer, unchecked(), viewerKey).finally(() => this.listing.delete(viewerKey))
       if (!running) this.listing.set(viewerKey, check)
       const late = await Promise.race([check.then(() => false), delay(listedDeadlineMs, true)])
       // Another request's check may not have covered every session. A failed one is retried on the next refresh.
-      pending = late || Boolean(running && unchecked().length)
+      if (late || running) pending = unchecked().map(session => session.id)
     }
     return { sessions: sessions.filter(session => known.get(session.id) ?? this.listed.get(viewerKey + session.id)?.allowed), pending }
   }

@@ -108,8 +108,8 @@ export function registerSessionRoutes(
       folderId: null, pinned: false, boardStage: null, backlogDraft: null }
   }
   // Sessions this person joined from Slack or by link. A failed check leaves out the shared ones, never their own.
-  async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: boolean }> {
-    if (!slack) return { sessions: [], pending: false }
+  async function sharedSessions(user: AuthUser): Promise<{ sessions: Session[]; pending: string[] }> {
+    if (!slack) return { sessions: [], pending: [] }
     try {
       const { sessions: joined, pending } = await slack.participating(user, await store.participatedSessions(user.id, PARTICIPATED_LIMIT))
       const owners = new Map<string, ReturnType<typeof sharedFields>>()
@@ -119,7 +119,7 @@ export function registerSessionRoutes(
       })) }
     } catch (error) {
       console.warn("Shared sessions are missing from a session list", error)
-      return { sessions: [], pending: false }
+      return { sessions: [], pending: [] }
     }
   }
   let draining = false
@@ -223,8 +223,8 @@ export function registerSessionRoutes(
     ])
     const sessions = await attachGoals([...owned, ...shared.sessions])
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
-      // Slack was slow. The client asks again shortly for the rest.
-      ...(shared.pending && { sharedPending: true }) }
+      // Slack was slow about these. The client asks again shortly.
+      ...(shared.pending.length && { sharedPending: shared.pending }) }
   })
 
   app.get("/api/sessions/stream", async (request, reply) => {
