@@ -280,7 +280,7 @@ export class TeamsSetup {
     const { graph: graphToken, arm: armToken } = run.tokens!
     const tenant = run.tenant!
     const undo: { action: string; url: string; token: string }[] = []
-    let keep = false
+    let stored = false
     try {
       await this.step(run, "Creating the Moyai app in Microsoft Entra")
       const application = await this.call(graphToken, "POST", `${graph}/applications`, {
@@ -342,16 +342,15 @@ export class TeamsSetup {
       // Without Teams admin rights the admin uploads the package from Settings instead.
 
       await this.step(run, "Checking the bot with Microsoft")
-      // From here the credentials may be saved, so the bot must not be deleted.
-      keep = true
-      const status = await this.save(run, { clientId: appId, clientSecret, tenantId: tenant })
+      // Once the credentials are stored the bot must not be deleted.
+      const status = await this.save(run, { clientId: appId, clientSecret, tenantId: tenant }, () => { stored = true })
       await this.publish(run, {
         id: run.id, state: "done", status: { ...status, oneClick: this.available },
         teamsUrl: catalogId ? `https://teams.microsoft.com/l/app/${encodeURIComponent(catalogId)}?tenantId=${tenant}` : null,
       }, false)
     } catch (error) {
-      // Only roll back when nothing was saved: verification or a revision conflict is refused before anything is stored.
-      if (keep && !(error instanceof WorkspaceError || error instanceof Cancelled)) throw error
+      // Only roll back when nothing was stored, including when the database rejects the write.
+      if (stored) throw error
       for (const { url, token } of undo.reverse()) {
         await this.fetcher(url, { method: "DELETE", headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) })
           .catch(() => undefined)
@@ -361,10 +360,10 @@ export class TeamsSetup {
   }
 
   /** A new secret can take a minute to work, so verification is retried before giving up. */
-  private async save(run: Run, app: TeamsAppInput) {
+  private async save(run: Run, app: TeamsAppInput, onStored: () => void) {
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.teams.save(run.revision, app)
+        return await this.teams.save(run.revision, app, onStored)
       } catch (error) {
         const unverified = error instanceof WorkspaceError && error.statusCode === 400
         if (!unverified || attempt >= 12) throw error

@@ -136,8 +136,9 @@ export class TeamsChat extends AgentChatSurface {
   /**
    * Saves (after Microsoft issues a token for them) or, with null, removes the bot credentials.
    * `revision` must match the saved one. Same app and tenant keep links, so a new secret is a rotation.
+   * `onStored` runs once the write has committed, before the status is read back.
    */
-  async save(revision: string | null, app: TeamsAppInput | null): Promise<TeamsStatus> {
+  async save(revision: string | null, app: TeamsAppInput | null, onStored?: () => void): Promise<TeamsStatus> {
     if (app) {
       assertWorkspaceEncryptionSecret(this.sessionSecret)
       const { clientId: appId, clientSecret: appPassword, tenantId } = app
@@ -154,6 +155,7 @@ export class TeamsChat extends AgentChatSurface {
         ...app, installation: same ? prior.installation : randomUUID(), revision: randomUUID(),
       } satisfies TeamsSettings)
     })
+    onStored?.()
     return this.status()
   }
 

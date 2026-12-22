@@ -346,7 +346,7 @@ test("Teams setup: a bot whose credentials were saved isn't rolled back when a l
   const status = teams.status.bind(teams)
   let saved = false
   const save = teams.save.bind(teams)
-  teams.save = async (revision, app) => { saved = true; return save(revision, app) }
+  teams.save = async (revision, app, onStored) => { saved = true; return save(revision, app, onStored) }
   teams.status = async () => { if (saved) throw new Error("database unavailable"); return status() }
   try {
     const failed = await settle((await setup.start("admin-1", null)).id)
@@ -354,6 +354,21 @@ test("Teams setup: a bot whose credentials were saved isn't rolled back when a l
     assert.equal(ms.calls.filter(call => call.method === "DELETE").length, 0)
     teams.status = status
     assert.equal((await teams.status()).clientId, botAppId)
+  } finally {
+    await teams.close()
+  }
+})
+
+test("Teams setup: a credential write the database rejects still removes what was created", async () => {
+  const ms = microsoft({ pendingPolls: 0 })
+  const { teams, setup, settle } = setupWith(ms)
+  teams.save = async () => { throw new Error("database unavailable") }
+  try {
+    const failed = await settle((await setup.start("admin-1", null)).id)
+    assert.equal(failed.state, "failed")
+    const deleted = ms.calls.filter(call => call.method === "DELETE").map(call => call.url.replace(/moyai-[0-9a-f]+/, "moyai-x"))
+    assert.ok(deleted.includes("https://graph.microsoft.com/v1.0/applications/object-1"), JSON.stringify(deleted))
+    assert.ok(deleted.some(url => url.includes("botServices/moyai-x")), JSON.stringify(deleted))
   } finally {
     await teams.close()
   }
