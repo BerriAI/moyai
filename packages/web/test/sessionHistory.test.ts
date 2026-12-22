@@ -185,16 +185,19 @@ test("rows say whether work is in progress, needs you, or just finished", () => 
   assert.equal(timeAgo(new Date(now - 2 * 3600_000), now), "2 hours ago")
 })
 
-test("pull requests show as a count and history is one recent list", () => {
+test("pull requests show as a count per state and history is one recent list", () => {
   const withPrs = { ...first, pullRequests: [
     { repository: "o/r", prNumber: 1, branch: "a", status: "open" },
     { repository: "o/r", prNumber: 2, branch: "b", status: "merged" },
+    { repository: "o/r", prNumber: 3, branch: "c", status: "merged" },
   ] }
   const older = { ...first, id: "older", createdAt: "2026-10-01T12:00:00Z", lastUserMessage: { at: "2026-10-01T12:00:00Z", text: "Old" } }
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([withPrs, older], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
-  assert.match(markup, /aria-label="2 pull requests"/)
+  assert.match(markup, /data-status="open" aria-label="1 open pull request"/)
+  assert.match(markup, /data-status="merged" aria-label="2 merged pull requests"/)
+  assert.doesNotMatch(markup, /closed pull request/)
   assert.equal(markup.match(/<summary>/g)?.length, 1)
   assert.match(markup, /<summary>Recent<small>2<\/small>/)
 })
