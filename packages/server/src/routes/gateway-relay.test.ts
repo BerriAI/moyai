@@ -430,20 +430,23 @@ async function mcpRelay(t: TestContext) {
   const begun = await login.begin()
   const cookie = await login.finish(begun.flow, new URL(begun.url).searchParams.get("state"), "code")
   const user = await login.identify(cookie)
-  const session = await server.orchestrator.createSession({ userId: user.id })
-  await store.updateSession(session.id, { sandboxId: "mcp-shared-sandbox" })
-  const run = await store.createRun({
-    id: "mcp-shared-run", sessionId: session.id, operationKey: "mcp-shared-op", status: "running", prompt: "list tools",
-    initiatorUserId: user.id, initiatorSource: "web",
-    harnessId: session.harnessId, modelId: session.modelId, sandboxId: "mcp-shared-sandbox", writerEpoch: session.writerEpoch,
-    traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
-  })
-  const access = await gateway.runnerAccess(user.id, run.id, "mcp-shared-trace", true)
-  const send = (payload: object, headers: Record<string, string> = {}) => app.inject({
-    method: "POST", url: "/api/internal/gateway/mcp",
-    headers: { authorization: `Bearer ${access.gatewayMcpToken}`, ...headers }, payload,
-  })
-  return { send }
+  const caller = async (runId: string) => {
+    const session = await server.orchestrator.createSession({ userId: user.id })
+    await store.updateSession(session.id, { sandboxId: "mcp-shared-sandbox" })
+    const run = await store.createRun({
+      id: runId, sessionId: session.id, operationKey: "mcp-shared-op", status: "running", prompt: "list tools",
+      initiatorUserId: user.id, initiatorSource: "web",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: "mcp-shared-sandbox", writerEpoch: session.writerEpoch,
+      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
+    })
+    const access = await gateway.runnerAccess(user.id, run.id, "mcp-shared-trace", true)
+    return (payload: object, headers: Record<string, string> = {}) => app.inject({
+      method: "POST", url: "/api/internal/gateway/mcp",
+      headers: { authorization: `Bearer ${access.gatewayMcpToken}`, ...headers }, payload,
+    })
+  }
+  const runId = "mcp-shared-run"
+  return { send: await caller(runId), runId, caller, login, relayLogin, store, user }
 }
 
 it("lowers only newer date-based MCP protocol versions to the supported revision", () => {
@@ -495,9 +498,11 @@ it("coalesces concurrent equivalent tools/list calls and keeps shared failures o
     discovered.push(body.id)
     await new Promise<void>(resolve => gates.push(resolve))
     if (failing) return Response.json({ error: { message: "upstream exploded" } }, { status: 500 })
-    return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools } })
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools } }, { headers: { "mcp-session-id": "leader-session" } })
   })
-  const { send } = await mcpRelay(t)
+  const { send, runId, caller, relayLogin } = await mcpRelay(t)
+  const otherRun = "other-mcp-run"
+  const other = await caller(otherRun)
   let now = Date.now()
   t.mock.method(Date, "now", () => now)
   const upstreamInFlight = async () => {
@@ -507,7 +512,7 @@ it("coalesces concurrent equivalent tools/list calls and keeps shared failures o
   // and each caller keeps its own JSON-RPC id.
   const first = send({ jsonrpc: "2.0", id: 21, method: "tools/list" })
   await upstreamInFlight()
-  const second = send({ jsonrpc: "2.0", id: 22, method: "tools/list" })
+  const second = other({ jsonrpc: "2.0", id: 22, method: "tools/list" })
   await new Promise(resolve => setTimeout(resolve, 100))
   assert.equal(discovered.length, 1, "concurrent equivalent discovery must share one upstream call")
   releaseAll()
@@ -516,6 +521,10 @@ it("coalesces concurrent equivalent tools/list calls and keeps shared failures o
   assert.deepEqual(replayedFirst.json(), { jsonrpc: "2.0", id: 21, result: { tools } })
   assert.equal(replayedSecond.statusCode, 200, replayedSecond.body)
   assert.deepEqual(replayedSecond.json(), { jsonrpc: "2.0", id: 22, result: { tools } })
+  const leaderHandle = String(replayedFirst.headers["mcp-session-id"])
+  assert.deepEqual(relayLogin.open(`mcp-session:${runId}`, leaderHandle), { id: "leader-session" })
+  assert.equal(replayedSecond.headers["mcp-session-id"], undefined)
+  assert.equal((await other({ jsonrpc: "2.0", id: 26, method: "tools/list" }, { "mcp-session-id": leaderHandle })).statusCode, 404)
   // A shared upstream failure reaches every concurrent waiter once but is
   // never stored: the next discovery goes upstream again and succeeds.
   now += 60_001
@@ -538,6 +547,56 @@ it("coalesces concurrent equivalent tools/list calls and keeps shared failures o
   assert.equal(retried.statusCode, 200, retried.body)
   assert.deepEqual(retried.json(), { jsonrpc: "2.0", id: 25, result: { tools } })
   assert.equal(discovered.length, 3, "a failed shared result must not be served from the cache")
+})
+
+it("does not replay tools/list for a revoked or changed gateway login grant", async t => {
+  const tools = [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }]
+  let calls = 0
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    calls++
+    const { id } = JSON.parse(String(init?.body)) as { id: number }
+    return Response.json({ jsonrpc: "2.0", id, result: { tools } })
+  })
+  const { send, runId, store, login, user } = await mcpRelay(t)
+  const list = (id: number) => send({ jsonrpc: "2.0", id, method: "tools/list" })
+  assert.equal((await list(1)).statusCode, 200)
+  assert.equal((await list(2)).statusCode, 200)
+  assert.equal(calls, 1)
+
+  const purpose = `grant:${user.id}`
+  const grant = login.open<object>(purpose, await store.getGatewayGrant(user.id))
+  assert.ok(grant)
+  const parked = login.seal(purpose, { ...grant, awaitingSignIn: true })
+  const rotated = login.seal(purpose, { ...grant, revision: "rotated" })
+  for (const replacement of [parked, rotated, null]) {
+    await store.updateGatewayGrant(user.id, async () => replacement)
+    const refused = await list(3)
+    assert.equal(refused.statusCode, 401, refused.body)
+    assert.equal((await store.getRun(runId))?.status, "running")
+  }
+  assert.equal(calls, 1, "credential rechecks do not contact the upstream gateway")
+})
+
+it("closes an upstream MCP session when shared discovery cannot deliver a tool list", async t => {
+  const closed: Array<string | null> = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url === `${issuer}/token`) return Response.json(token)
+    if (url === `${issuer}/model/info`) return Response.json({ data: [] })
+    assert.equal(url, `${issuer}/mcp`)
+    if (init?.method === "DELETE") {
+      closed.push(new Headers(init.headers).get("mcp-session-id"))
+      return new Response(null, { status: 204 })
+    }
+    return Response.json({}, { headers: { "mcp-session-id": "undeliverable-session" } })
+  })
+  const { send } = await mcpRelay(t)
+  const response = await send({ jsonrpc: "2.0", id: 1, method: "tools/list" })
+  assert.equal(response.statusCode, 500)
+  assert.equal(response.headers["mcp-session-id"], undefined)
+  assert.deepEqual(closed, ["undeliverable-session"])
 })
 
 it("streams native Gemini only for the active Antigravity run and forces the run model", async t => {

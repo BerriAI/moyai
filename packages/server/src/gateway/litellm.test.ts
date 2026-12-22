@@ -791,14 +791,16 @@ describe("gateway MCP metadata cache", () => {
     assert.equal(await gateway.connectedMcpScope("user-3", "rev-1", "docs"), "docs")
   })
 
-  it("reuses listed MCP tools for 30 seconds without replaying the discovery session", async t => {
-    let now = Date.now()
-    t.mock.method(Date, "now", () => now)
-    let revision = "rev-1"
+  it("refreshes listed MCP tools after a connector change without a login revision change", async () => {
+    let connected = false
     const discovered: string[] = []
+    const terminated: Array<string | null> = []
     const mcpServer = async (_userId: string, path: string, init: RequestInit) => {
       assert.equal(path, "/mcp")
-      if (init.method === "DELETE") return new Response(null, { status: 200 })
+      if (init.method === "DELETE") {
+        terminated.push(new Headers(init.headers).get("mcp-session-id"))
+        return new Response(null, { status: 200 })
+      }
       const body = JSON.parse(String(init.body)) as { id?: number; method: string }
       if (body.method === "initialize") {
         return Response.json({ jsonrpc: "2.0", id: body.id, result: {
@@ -810,34 +812,26 @@ describe("gateway MCP metadata cache", () => {
       const server = new Headers(init.headers).get("x-mcp-servers")!
       discovered.push(server)
       return Response.json({ jsonrpc: "2.0", id: body.id, result: {
-        tools: [{ name: `${server}_search`, description: "Search", inputSchema: { type: "object" } }],
+        tools: connected ? [{ name: `${server}_search`, description: "Search", inputSchema: { type: "object" } }] : [],
       } })
     }
     const login = {
       publicUrl: "https://moyai.example.test",
-      account: async (userId: string) => catalogAccount(userId, revision),
+      account: async (userId: string) => catalogAccount(userId, "rev-1"),
       request: mcpServer,
       connectorRequest: mcpServer,
     } as unknown as DelegatedGatewayLogin
     const gateway = new LiteLLMGateway(config, login)
 
-    const first = await gateway.listMcpTools("user-1", "docs")
-    assert.deepEqual(first, [{ name: "docs_search", description: "Search" }])
-    assert.deepEqual(await gateway.listMcpTools("user-1", "docs"), first)
-    assert.equal(discovered.length, 1, "a fresh tool list must be served without a new MCP session")
-
-    assert.deepEqual(await gateway.listMcpTools("user-1", "linear"), [{ name: "linear_search", description: "Search" }])
-    assert.equal(discovered.length, 2, "each server keeps its own tool list")
-    await gateway.listMcpTools("user-1", "docs", "bound-rev")
-    assert.equal(discovered.length, 3, "a connector-bound lookup must not reuse the login-scoped entry")
-
-    revision = "rev-2"
-    await gateway.listMcpTools("user-1", "docs")
-    assert.equal(discovered.length, 4, "a rotated credential revision must re-discover")
-
-    revision = "rev-1"
-    now += 30_001
-    await gateway.listMcpTools("user-1", "docs")
-    assert.equal(discovered.length, 5, "an expired tool list must be re-discovered")
+    for (const boundRevision of [undefined, "rev-1"]) {
+      connected = false
+      assert.deepEqual(await gateway.listMcpTools("user-1", "docs", boundRevision), [])
+      connected = true
+      assert.deepEqual(await gateway.listMcpTools("user-1", "docs", boundRevision), [{ name: "docs_search", description: "Search" }])
+      connected = false
+      assert.deepEqual(await gateway.listMcpTools("user-1", "docs", boundRevision), [])
+    }
+    assert.deepEqual(discovered, Array(6).fill("docs"))
+    assert.deepEqual(terminated, discovered.map((_, index) => `discovery-${index}`))
   })
 })
