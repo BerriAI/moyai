@@ -121,6 +121,33 @@ describe("accounts, roles and settings", () => {
     assert.equal(me.sessionPreference, null)
   })
 
+  it("saves personal preferences per account and lets only admins set organization instructions", async t => {
+    const { call, cookieFrom } = await moyai(t)
+    const cookie = "__Host-moyai_account"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), cookie)
+    const created = await call("POST", "/api/admin/users", admin,
+      { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), cookie)
+    const adminId = (await call("GET", "/api/me", admin)).json().user.id
+    const accountId = created.json().user.id
+    const save = (text: string | null, id = accountId) => call("PUT", "/api/me/response-preference", member, { accountId: id, text })
+    assert.equal((await save("Short replies", adminId)).statusCode, 409)
+    assert.equal((await save("x".repeat(4001))).statusCode, 400)
+    assert.deepEqual((await save("  Short replies  ")).json(), { responsePreference: "Short replies" })
+    assert.equal((await call("GET", "/api/me", member)).json().responsePreference, "Short replies")
+    assert.equal((await call("GET", "/api/me", admin)).json().responsePreference, null)
+    assert.deepEqual((await save("  ")).json(), { responsePreference: null })
+    assert.equal((await call("GET", "/api/me", member)).json().responsePreference, null)
+
+    const path = "/api/admin/settings/organization-instructions"
+    assert.equal((await call("GET", path)).statusCode, 401)
+    assert.equal((await call("PUT", path, member, { text: "Cite sources" })).statusCode, 403)
+    assert.deepEqual((await call("GET", path, admin)).json(), { text: null })
+    assert.deepEqual((await call("PUT", path, admin, { text: "Cite sources" })).json(), { text: "Cite sources" })
+    assert.deepEqual((await call("GET", path, admin)).json(), { text: "Cite sources" })
+    assert.deepEqual((await call("PUT", path, admin, { text: null })).json(), { text: null })
+  })
+
   it("hands a signed-in browser's session to the desktop app and nobody else", async t => {
     const { app, call, cookieFrom } = await moyai(t)
     const cookie = "__Host-moyai_account"

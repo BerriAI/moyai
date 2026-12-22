@@ -1,4 +1,5 @@
 import { workspaceOutput } from "./workspace/output.js"
+import { writeOrganizationInstructions, writeResponsePreference } from "./response-preferences.js"
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
@@ -2557,6 +2558,32 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(submitted.initiatorUserId, participant)
     assert.ok(submitted.delegation)
     assert.equal(submitted.orchestration, undefined)
+  })
+
+  it("applies the sender's saved preferences, not the session owner's", async t => {
+    const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start on the owner's account")
+    const owner = (await server.store.getSession(sessionId))!.userId
+    const participant = crypto.randomUUID()
+    await writeOrganizationInstructions(server.store, "Link the ticket in every pull request.")
+    await writeResponsePreference(server.store, owner, "Reply to me in under 25 words.")
+    await writeResponsePreference(server.store, participant, "Reply to me in French.")
+    const sent = async (prompt: string, initiator?: { userId: string; source: "web" | "slack" }) => {
+      const { run } = await server.orchestrator.startTurn({ sessionId, userId: owner, prompt, initiator })
+      await waitForTurn(sessionId, run.id, "completed")
+      const request = [...runnerRequests.values()].find(turn => turn.prompt.endsWith(prompt))
+      assert.ok(request)
+      assert.match(request.prompt, /organization's admins[^\n]*\nLink the ticket in every pull request\./)
+      return request.prompt
+    }
+    const fromOwner = await sent("Owner asks", { userId: owner, source: "web" })
+    assert.match(fromOwner, /person who sent this message[^\n]*\nReply to me in under 25 words\./)
+    assert.ok(!fromOwner.includes("French"))
+    const fromParticipant = await sent("Participant asks", { userId: participant, source: "slack" })
+    assert.match(fromParticipant, /person who sent this message[^\n]*\nReply to me in French\./)
+    assert.ok(!fromParticipant.includes("25 words"))
+    const unattended = await sent("Nobody asks")
+    assert.ok(!unattended.includes("person who sent this message"))
   })
 
   it("retries a failed handoff notice without duplicating the requested action", async t => {

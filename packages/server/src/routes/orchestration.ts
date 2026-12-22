@@ -221,7 +221,7 @@ export function registerOrchestration(
     const inheritInteractive = inheritMcp && (!background || turn?.interactive === true)
     const childGrant = (targetIsBot: boolean) => inheritMcp && !targetIsBot
       ? {
-          taskOrigin: { parentRunId: run.id, delegateMcp: true },
+          taskOrigin: { parentRunId: run.id, delegateMcp: true, agentStarted: true },
           initiator: { source: "web" as const, userId: principal },
           ...(inheritInteractive ? { interactive: true, background: false } : {}),
         }

@@ -9,6 +9,7 @@ import { GatewayInput, type GatewaySettings } from "../gateway/settings.js"
 import type { AccountLogin } from "../auth/account-login.js"
 import { DisplayName, Email, Password } from "./auth.js"
 import type { Store } from "../db/store.js"
+import { readOrganizationInstructions, ResponsePreferenceText, writeOrganizationInstructions } from "../response-preferences.js"
 import { deploymentSessionDefaults, readSessionDefaults, SESSION_DEFAULTS_KEY, SessionDefaultsInput } from "../session-defaults.js"
 import {
   DISABLED_HARNESSES_KEY, DisabledHarnessesInput, HARNESS_PERMISSIONS_KEY, HARNESS_SETTINGS_KEY, HarnessPermissionsInput,
@@ -60,6 +61,13 @@ export function registerSessionDefaultsRoutes(
         return { harnessId, modelId, fallback: deploymentSessionDefaults(config) }
       })
     })
+
+    const instructionsPath = "/api/admin/settings/organization-instructions"
+    const InstructionsInput = z.object({ text: ResponsePreferenceText.nullable() }).strict()
+    routes.get(instructionsPath, async () => ({ text: await readOrganizationInstructions(store) }))
+    routes.put(instructionsPath, async request => ({
+      text: await writeOrganizationInstructions(store, InstructionsInput.parse(request.body).text),
+    }))
   })
 }
 

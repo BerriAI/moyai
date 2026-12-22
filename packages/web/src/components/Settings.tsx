@@ -12,6 +12,7 @@ import { HarnessLogo } from "./HarnessLogo"
 import { HarnessSettings } from "./HarnessSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
+import { OrganizationInstructions, PersonalResponsePreferences } from "./ResponsePreferences"
 import { SearchSelect } from "./SearchSelect"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { SessionExecutionSettings } from "./SessionExecutionSettings"
@@ -100,6 +101,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
         {active === "personal-credentials" && <>
           <PanelHeader title="Personal credentials" description="Only you can use these credentials in Moyai." />
           <PersonalSecrets />
@@ -149,7 +151,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
               </section>
         )}
         {active === "harnesses" && admin && <HarnessSettings directory={directory} onChanged={onCatalogChange}
-          defaults={<SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />} />}
+          defaults={<><SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} /><OrganizationInstructions /></>} />}
         {active === "session-execution" && admin && <SessionExecutionSettings />}
         {active === "connections" && connections}
         {active === "security-privacy" && admin && <>
