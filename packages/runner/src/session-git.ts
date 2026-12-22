@@ -416,12 +416,16 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
 
 export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>) {
   const pushed = await withCheckout(root, input.path, cwd => pushCheckout(cwd, input))
-  if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed")
+  if (!pushed) throw checkoutConflict("checkout_path")
+}
+
+function checkoutConflict(reason: "checkout_changed" | "checkout_path" | "checkout_origin" | "checkout_branch" | "checkout_head") {
+  return new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, reason)
 }
 
 async function pushCheckout(cwd: string, input: z.infer<typeof RunnerGitPush>) {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
-  await verifyCheckoutHead(cwd, input, signal)
+  await verifyCheckoutHead(cwd, input, signal, "push")
   const url = validateRelayUrl(input.relay.url, input.repository)
   await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
     const env = { ...isolatedEnv, GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1),
@@ -457,16 +461,21 @@ function validateRelayUrl(relayUrl: string, repository: string) {
   return url
 }
 
-async function verifyCheckoutHead(cwd: string, input: Pick<z.infer<typeof RunnerGitPush>, "repository" | "branch" | "commit">, signal: AbortSignal) {
+async function verifyCheckoutHead(cwd: string, input: Pick<z.infer<typeof RunnerGitPush>, "repository" | "branch" | "commit">,
+  signal: AbortSignal, operation: "push" | "rebase") {
   const repository = await repositoryIdentity(cwd, signal).catch(() => undefined)
-  const [branch, commit] = repository?.toLowerCase() === input.repository.toLowerCase()
-    ? await Promise.all([
-      git(cwd, ["symbolic-ref", "--quiet", "HEAD"], gitEnv, undefined, signal),
-      git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitEnv, undefined, signal),
-    ]).catch(() => [])
-    : []
-  if (branch?.trimEnd() !== `refs/heads/${input.branch}` || commit?.trimEnd() !== input.commit) {
-    throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed")
+  if (repository?.toLowerCase() !== input.repository.toLowerCase()) {
+    throw checkoutConflict(operation === "push" ? "checkout_origin" : "checkout_changed")
+  }
+  const [branch, commit] = await Promise.all([
+    git(cwd, ["symbolic-ref", "--quiet", "HEAD"], gitEnv, undefined, signal).catch(() => undefined),
+    git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitEnv, undefined, signal).catch(() => undefined),
+  ])
+  if (branch?.trimEnd() !== `refs/heads/${input.branch}`) {
+    throw checkoutConflict(operation === "push" ? "checkout_branch" : "checkout_changed")
+  }
+  if (commit?.trimEnd() !== input.commit) {
+    throw checkoutConflict(operation === "push" ? "checkout_head" : "checkout_changed")
   }
 }
 
@@ -478,7 +487,7 @@ export async function rebaseWorkspaceBranch(root: string, input: z.infer<typeof 
 
 async function rebaseCheckout(cwd: string, input: z.infer<typeof RunnerGitRebase>): Promise<string> {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
-  await verifyCheckoutHead(cwd, input, signal)
+  await verifyCheckoutHead(cwd, input, signal, "rebase")
   const url = validateRelayUrl(input.relay.url, input.repository)
   const dirtyTracked = (await git(cwd, [
     "status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=dirty",
@@ -539,7 +548,7 @@ async function rebaseCheckout(cwd: string, input: z.infer<typeof RunnerGitRebase
       })
     await chmod(bundlePath, agentFileMode)
     // Re-check HEAD right before mutating the checkout in case the agent committed during fetch.
-    await verifyCheckoutHead(cwd, input, AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs))
+    await verifyCheckoutHead(cwd, input, AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs), "rebase")
     await git(cwd, ["-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--", bundlePath, "refs/heads/moyai-remote"], gitEnv, SESSION_GIT_TIMEOUTS.pushMs)
       .catch(() => {
         throw new GitPushError(

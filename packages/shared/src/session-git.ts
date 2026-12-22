@@ -93,7 +93,8 @@ export const RunnerGitRebaseResult = z.object({
 
 export const RunnerGitPushConflictReason = z.enum([
   "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",
-  "checkout_changed", "non_fast_forward", "rebase_dirty_worktree", "rebase_conflict", "rebase_failed",
+  "checkout_changed", "checkout_path", "checkout_origin", "checkout_branch", "checkout_head",
+  "non_fast_forward", "rebase_dirty_worktree", "rebase_conflict", "rebase_failed",
 ])
 export type RunnerGitPushConflictReason = z.infer<typeof RunnerGitPushConflictReason>
 
