@@ -10,7 +10,7 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { botSession, filterHistoryRows, historyRows, personalSessions, SessionHistory, type OrganizationAction } from "./SessionHistory"
 import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
@@ -198,7 +198,8 @@ export function Sidebar({
   const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
   const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
-  const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
+  const personal = React.useMemo(() => personalSessions(sessions), [sessions])
+  const rows = React.useMemo(() => historyRows(personal, slack), [personal, slack])
   const results = filterHistoryRows(rows, term)
   const boardSummary = React.useMemo(
     () => summarizeBoard(boardTasks(sessions, folders, slack), folders),
@@ -227,7 +228,7 @@ export function Sidebar({
   }
 
   const selected = sessions.find(item => item.id === activeSessionId)
-  const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
+  const botChat = activeTab === "sessions" ? botSession(selected, personal) : null
   const showList = (mobileOpen && activeTab !== "board") || (activeTab === "sessions" && !collapsed)
   const showBoardPane = activeTab === "board" && (mobileOpen || !collapsed)
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.

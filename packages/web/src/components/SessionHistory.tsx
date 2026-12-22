@@ -80,6 +80,51 @@ export function goalSessions(sessions: Session[]) {
     .sort((a, b) => b.goal.updatedAt.localeCompare(a.goal.updatedAt))
 }
 
+/** The session at the top of a parent chain. A missing or looping parent ends the walk. */
+function rootOf(session: Session, byId: ReadonlyMap<string, Session>) {
+  let root = session
+  for (const seen = new Set([root.id]); root.parentSessionId; seen.add(root.id)) {
+    const parent = byId.get(root.parentSessionId)
+    if (!parent || seen.has(parent.id)) break
+    root = parent
+  }
+  return root
+}
+
+/**
+ * Sessions that belong on the list of personal work. A bot's chat, its tasks and the
+ * threads it runs live on the bot's page, so anything rooted in a bot session is left out.
+ * Work a personal session handed to a bot stays, nested under that session. A teammate's
+ * session stays too: their bot's page does not list it for anyone else.
+ */
+export function personalSessions(sessions: Session[]) {
+  const byId = new Map(sessions.map(session => [session.id, session]))
+  return sessions.filter(session => {
+    if (session.sharedBy) return true
+    const root = rootOf(session, byId)
+    return !root.botId && !root.isBotChat
+  })
+}
+
+/** The open session when it is kept off the list above, so it opens beside its bot instead. */
+export function botSession(selected: Session | undefined, personal: readonly Session[]) {
+  return selected && !personal.includes(selected) ? selected : null
+}
+
+/** What the bot pane lists under a bot: its tasks that are off the personal list, plus the open session. */
+export function botSessions(current: Session, sessions: Session[]) {
+  const personal = new Set(personalSessions(sessions))
+  // A session under a bot's chat or task may not name the bot itself.
+  const botId = current.botId ?? rootOf(current, new Map(sessions.map(session => [session.id, session]))).botId
+  return sessions.filter(session => !session.isBotChat && !personal.has(session) && (session.id === current.id
+    || (session.taskKey && (session.botId === botId || session.parentSessionId === current.id))))
+}
+
+/** This person's existing chat with a bot. An archived bot cannot start one, but its old chat still opens. */
+export function botChat(botId: string, sessions: Session[]) {
+  return sessions.find(session => session.isBotChat && session.botId === botId && !session.sharedBy)
+}
+
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
   return sessions.map(session => {
     const message = session.lastUserMessage

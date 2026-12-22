@@ -1068,6 +1068,7 @@ function App({ account, onAccountChange }: {
         {route.tab === "bots" && !route.outcomeId && (
           <BotsPanel
             accountId={accountId}
+            sessions={sessions}
             toolsEnabled={account?.skillsEnabled}
             search={route.q}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}

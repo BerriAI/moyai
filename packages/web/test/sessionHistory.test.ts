@@ -3,7 +3,7 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema } from "@moyai/shared"
-import { filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
+import { botChat, botSession, botSessions, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -197,6 +197,44 @@ test("pull requests show as a count and history is one recent list", () => {
   assert.match(markup, /aria-label="2 pull requests"/)
   assert.equal(markup.match(/<summary>/g)?.length, 1)
   assert.match(markup, /<summary>Recent<small>2<\/small>/)
+})
+
+test("bot chats, their tasks and bot-run threads stay off the personal session list", () => {
+  const chat = { ...first, id: "chat", botId: "bot", isBotChat: true }
+  const task = { ...first, id: "task", botId: "bot", taskKey: "weekly", parentSessionId: "chat" }
+  const followUp = { ...first, id: "follow-up", parentSessionId: "task" }
+  const thread = { ...first, id: "thread", botId: "bot" }
+  const delegated = { ...first, id: "delegated", botId: "bot", taskKey: "handed", parentSessionId: "first" }
+  const orphan = { ...first, id: "orphan", botId: "bot", parentSessionId: "gone" }
+  // A teammate's bot page lists none of their work for anyone else, so the session list keeps it.
+  const joined = { ...first, id: "joined", botId: "theirs", sharedBy: "Olivia Owner" }
+  const kept = personalSessions([first, chat, task, followUp, thread, delegated, orphan, joined])
+  assert.deepEqual(kept.map(session => session.id), ["first", "delegated", "joined"])
+})
+
+test("a session opens beside its bot exactly when the session list leaves it out", () => {
+  const chat = { ...first, id: "chat", botId: "bot", isBotChat: true }
+  const task = { ...first, id: "task", botId: "bot", taskKey: "weekly", parentSessionId: "chat" }
+  const followUp = { ...first, id: "follow-up", parentSessionId: "task" }
+  const thread = { ...first, id: "thread", botId: "bot" }
+  const delegated = { ...first, id: "delegated", botId: "bot", taskKey: "handed", parentSessionId: "first" }
+  const sessions = [first, chat, task, followUp, thread, delegated]
+  const personal = personalSessions(sessions)
+  assert.deepEqual([chat, task, followUp, thread].map(session => botSession(session, personal)), [chat, task, followUp, thread])
+  // A task a personal session handed to a bot is listed under that session, so opening it keeps the list.
+  assert.deepEqual([first, delegated, undefined].map(session => botSession(session, personal)), [null, null, null])
+  // The bot pane lists the bot's own tasks and the open session, never a row the session list already has.
+  assert.deepEqual(botSessions(chat, sessions).map(session => session.id), ["task"])
+  assert.deepEqual(botSessions(thread, sessions).map(session => session.id), ["task", "thread"])
+  assert.deepEqual(botSessions(followUp, sessions).map(session => session.id), ["task", "follow-up"])
+})
+
+test("an archived bot's old chat is found without starting a new one", () => {
+  const chat = { ...first, id: "chat", botId: "bot", isBotChat: true }
+  const theirs = { ...first, id: "theirs", botId: "bot", isBotChat: true, sharedBy: "Olivia Owner" }
+  const task = { ...first, id: "task", botId: "bot", taskKey: "weekly" }
+  assert.equal(botChat("bot", [task, theirs, chat])?.id, "chat")
+  assert.equal(botChat("other", [task, theirs, chat]), undefined)
 })
 
 test("a teammate's session names who started it and offers no owner actions", () => {
