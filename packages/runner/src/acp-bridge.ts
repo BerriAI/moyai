@@ -2175,8 +2175,11 @@ export class AcpBridge {
                   approvalSpan.setStatus({ code: SpanStatusCode.OK })
                   approvalSpan.end()
                 }
-                return { outcome: approved && !signal.aborted
-                  ? { outcome: "selected", optionId: once.optionId }
+                // Hermes treats "cancelled" as unanswered and keeps waiting, so select the reject option for a denial.
+                const answered = streamingPrompt && !tracked?.expired
+                const option = approved ? once : answered && params.options.find(option => option.kind === "reject_once")
+                return { outcome: option && !signal.aborted
+                  ? { outcome: "selected", optionId: option.optionId }
                   : { outcome: "cancelled" } }
               } finally {
                 if (tracked) {
