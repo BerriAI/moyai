@@ -43,11 +43,6 @@ Builds go to `packages/desktop/release`.
 
 ## Release and update
 
-Publishing a stable `vMAJOR.MINOR.PATCH` GitHub release triggers the Desktop workflow. It uses the tag as the app version and attaches signed, notarized Apple silicon and Intel DMGs, update ZIPs, blockmaps and `latest-mac.yml` to that release. Publish with a user or GitHub App token: releases created by Actions' default `GITHUB_TOKEN` do not trigger another workflow.
-
-Configure these Actions secrets before releasing:
-
-- `CSC_LINK`: base64-encoded Developer ID Application certificate and private key (.p12), and `CSC_KEY_PASSWORD`: its password.
-- `APPLE_API_KEY`: the contents of the App Store Connect .p8 file, plus `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`.
+The release pipeline builds and signs the app from the same commit as the server and attaches the installers and update files to the GitHub release. Signing credentials belong in the release repository, not here.
 
 Install the matching DMG from the [latest release](https://github.com/BerriAI/moyai/releases/latest) first, including if you used an ad hoc build. Move Moyai to Applications. The app checks at startup and every six hours. Once macOS verifies the update, click **Update and restart Moyai** above the theme toggle. The button requires a deployment with the updated sidebar.

@@ -1,8 +1,6 @@
 name: Desktop
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
   pull_request:
     paths:
@@ -19,7 +17,6 @@ concurrency:
 
 jobs:
   mac:
-    if: github.event_name != 'release'
     runs-on: macos-latest
     timeout-minutes: 30
     defaults:
@@ -46,49 +43,3 @@ jobs:
           name: moyai-desktop-unsigned
           path: packages/desktop/release/*.dmg
           retention-days: 7
-
-  release:
-    if: github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-latest
-    timeout-minutes: 60
-    permissions:
-      contents: write
-    defaults:
-      run:
-        working-directory: packages/desktop
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: packages/desktop/package-lock.json
-      - run: npm ci --no-audit --no-fund
-      - run: npm run typecheck
-      - run: npm test
-      - name: Sign and notarize both Mac builds
-        env:
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: |
-          : "${CSC_LINK:?}" "${CSC_KEY_PASSWORD:?}" "${APPLE_API_KEY_P8:?}" "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER:?}"
-          export APPLE_API_KEY="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
-          trap 'rm -f "$APPLE_API_KEY"' EXIT
-          printf '%s' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY"
-          npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
-          npm run package -- --mac -c.forceCodeSigning=true
-          for app in release/mac{,-arm64}/Moyai.app; do
-            codesign --verify --deep --strict "$app"
-            xcrun stapler validate "$app"
-          done
-      - name: Attach installers and updates, publishing the manifest last
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$GITHUB_REF_NAME" release/*.dmg release/*.zip release/*.blockmap --clobber
-          gh release upload "$GITHUB_REF_NAME" release/latest-mac.yml --clobber
