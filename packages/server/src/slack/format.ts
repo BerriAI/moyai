@@ -25,10 +25,9 @@ export function formatSlackBody(text: string) {
   return toMrkdwn(text) || text
 }
 
-// Slack's own <target|label> syntax splits a table row at its pipe, so write it without one. Inline code stays as typed.
-function unpipeRow(row: string) {
-  return row.replace(/(`[^`]*`)|<([^<>|]+?)\\?\|([^<>|]+)>/g, (match, code?: string, target = "", label = "") => {
-    if (code) return match
+// Slack's own <target|label> syntax splits a table row at its pipe, so write it without one.
+function unpipeLinks(text: string) {
+  return text.replace(/<([^<>|]+?)\\?\|([^<>|]+)>/g, (match, target: string, label: string) => {
     if (/^(?:https?:\/\/|mailto:)\S+$/.test(target)) {
       const url = target.replaceAll("(", "%28").replaceAll(")", "%29")
       return `[${label.replace(/\\?([[\]])/g, "\\$1")}](${url})`
@@ -39,16 +38,30 @@ function unpipeRow(row: string) {
   })
 }
 
-// Only table rows change. A split header row leaves its table parsed as a paragraph, so repair those too.
+// Inline code stays as typed. It runs from one string of backticks to the next of the same length.
+function unpipeRow(row: string) {
+  const pieces = row.split(/(`+)/)
+  let result = ""
+  for (let i = 0; i < pieces.length; i++) {
+    const close = i % 2 ? pieces.indexOf(pieces[i], i + 1) : -1
+    result += close < 0 ? unpipeLinks(pieces[i]) : pieces.slice(i, close + 1).join("")
+    if (close > 0) i = close
+  }
+  return result
+}
+
+const hasTable = (text: string) => parser.parse(text).children.some(node => node.type === "table")
+
+// Only table rows change. A split header row leaves its table parsed as a paragraph, so repair that if it makes a table.
 function unpipeTables(text: string) {
   for (const { type, position } of parser.parse(text).children.reverse()) {
     if (type !== "table" && type !== "paragraph") continue
     const [start, end] = [position!.start.offset!, position!.end.offset!]
     const lines = text.slice(start, end).split("\n")
-    const delimiter = lines.findIndex(line => /^[\s:|-]+$/.test(line) && line.includes("|") && line.includes("-"))
-    if (delimiter < 1) continue
-    const rows = lines.map((line, index) => index < delimiter - 1 ? line : unpipeRow(line))
-    text = text.slice(0, start) + rows.join("\n") + text.slice(end)
+    const delimiter = lines.findIndex((line, index) => index > 0 && /^[\s:|-]+$/.test(line) && line.includes("|") && line.includes("-"))
+    if (delimiter < 0) continue
+    const repaired = lines.map((line, index) => index < delimiter - 1 ? line : unpipeRow(line)).join("\n")
+    if (type === "table" || hasTable(repaired)) text = text.slice(0, start) + repaired + text.slice(end)
   }
   return text
 }

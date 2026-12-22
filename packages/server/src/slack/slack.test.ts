@@ -291,6 +291,8 @@ test("Slack table cells keep Slack links and mentions in one column, and hidden 
     ["<https://example.com|PR>", "<@U1|sam> in <#C1\\|eng>", "[PR](https://example.com)", "<@U1> in <#C1>"],
     ["PR", "<!date^1700^{date} at {time}|Nov 14>", "PR", "Nov 14"],
     ["PR", "`<https://example.com\\|Fix>`", "PR", "`<https://example.com\\|Fix>`"],
+    ["PR", "``<https://example.com\\|Fix>`` ` <@U1\\|sam>", "PR", "``<https://example.com\\|Fix>`` ` <@U1>"],
+    ["---", "<@U1\\|sam>", "---", "<@U1>"],
   ]
   for (const [header, cell, shownHeader, shownCell] of cases) {
     assert.deepEqual(slackTableBlocks(`<!-- note -->\n\n${cells(header, cell)}`), [{ type: "markdown", text: cells(shownHeader, shownCell) }])
@@ -299,9 +301,10 @@ test("Slack table cells keep Slack links and mentions in one column, and hidden 
 
 test("Slack links outside table rows are left alone when a reply has a table", () => {
   const link = "<https://example.com|my_docs_page>"
-  const blocks = slackTableBlocks(`Ask <@U1|sam>.\n\n~~~\n${link}\n~~~\n\n${table}`)
+  const prose = `Ask <@U1|sam>.\n\n${link}\n| - | - | - |\n\n~~~\n${link}\n~~~`
+  const blocks = slackTableBlocks(`${prose}\n\n${table}`)
   assert.deepEqual(blocks?.[0], {
-    type: "section", expand: true, text: { type: "mrkdwn", text: formatSlackReply(`Ask <@U1|sam>.\n\n~~~\n${link}\n~~~`) },
+    type: "section", expand: true, text: { type: "mrkdwn", text: formatSlackReply(prose) },
   })
   assert.match(JSON.stringify(blocks), /<https:\/\/example\.com\|my_docs_page>/)
 })
