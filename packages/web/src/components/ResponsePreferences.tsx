@@ -71,7 +71,7 @@ export function OrganizationInstructions() {
   </div>
 }
 
-export function TeamInstructions({ teams, onSaved }: { teams: TeamSummary[]; onSaved: () => Promise<void> }) {
+export function TeamInstructions({ teams, onSaved }: { teams: TeamSummary[]; onSaved: (team: Pick<TeamSummary, "id" | "instructions">) => void }) {
   const [selected, setSelected] = React.useState("")
   const team = teams.find(({ id }) => id === selected) ?? teams[0]
   if (!team) return null
@@ -86,6 +86,6 @@ export function TeamInstructions({ teams, onSaved }: { teams: TeamSummary[]; onS
       description="Moyai follows these on every turn a member of this team sends. They win over the organization's instructions, and a person's own preferences win on reply style."
       placeholder="Tag the platform on-call in every incident summary."
       current={team.instructions ?? ""}
-      onSave={async text => { await api.saveTeamInstructions(team.id, text); await onSaved() }} />
+      onSave={async text => onSaved((await api.saveTeamInstructions(team.id, text)).team)} />
   </div>
 }

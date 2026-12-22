@@ -549,7 +549,7 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
 }
 
 function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary, "id" | "alias">) => void }) {
-  const { data, error, refresh } = useLoad(api.listTeams)
+  const { data, setData, error, refresh } = useLoad(api.listTeams)
   const teams = data?.teams ?? []
   return <section className="settings-section">
     <PanelHeader as="h2" title="Teams"
@@ -566,7 +566,9 @@ function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary
         }} />)}</tbody>
       </table>
     </div>}
-    <TeamInstructions teams={teams} onSaved={refresh} />
+    <TeamInstructions teams={teams} onSaved={saved => setData(current => current && {
+      teams: current.teams.map(team => team.id === saved.id ? { ...team, instructions: saved.instructions } : team),
+    })} />
   </section>
 }
 
