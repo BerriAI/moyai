@@ -451,14 +451,20 @@ export class SlackWorkspace extends AgentChatSurface {
     }
   }
 
-  /** Someone else's channel session, for a linked member of that channel who may steer it from Slack. */
+  /** Someone else's channel session, for a linked member of that channel who may steer it from Slack. An outage is not a denial. */
   async participant(
     viewer: Pick<AuthUser, "id" | "teamId">, session: Pick<Session, "id" | "userId" | "teamId">, options?: { fresh?: boolean },
   ) {
     const thread = await this.threadFor(session)
     if (!thread?.threadTs) return
     const sender = await this.messages.storedLinkedSender(thread.installation, { userId: viewer.id, teamId: viewer.teamId })
-    if (!sender || !await this.steering.mayJoin(thread, session, sender, options)) return
+    if (!sender) return
+    const allowed = await this.steering.mayJoin(thread, session, sender, options).catch(error => {
+      if (error instanceof WorkspaceError) throw error
+      console.warn("Slack channel access check failed", error)
+      throw new WorkspaceError("Couldn’t check your Slack channel access. Try again.", 503)
+    })
+    if (!allowed) return
     return { thread: { ...thread, threadTs: thread.threadTs }, sender }
   }
 

@@ -32,7 +32,6 @@ import type { SlackWorkspace } from "../slack/workspace.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
-import { WorkspaceError } from "../workspace/messages.js"
 import { captureSessionFeedback } from "../session-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
 
@@ -128,15 +127,8 @@ export function registerSessionRoutes(
     draining = true
     for (const stream of eventStreams) stream.end()
   })
-  // Slack channel members may open a session whose thread they can steer. A Slack outage is not a denial.
-  async function isParticipant(user: AuthUser, session: Session) {
-    try {
-      return Boolean(await slack?.participant(user, session))
-    } catch (error) {
-      console.warn("Slack channel access check failed", error)
-      throw new WorkspaceError("Couldn’t check your Slack channel access. Try again.", 503)
-    }
-  }
+  // Slack channel members may open a session whose thread they can steer.
+  const isParticipant = async (user: AuthUser, session: Session) => Boolean(await slack?.participant(user, session))
   // All operations on a session, including replay, switching and approvals, use its owner's grant.
   app.addHook("preHandler", async (request, reply) => {
     const path = request.routeOptions.url
