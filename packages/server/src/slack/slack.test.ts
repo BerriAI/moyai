@@ -133,6 +133,10 @@ async function setup(
       }
       if (params.prompt === "interrupt") {
         await store.appendEvent(params.sessionId, run.id, "status", { status: "interrupted" })
+      } else if (params.prompt === "bad model") {
+        const message = `Model 'bedrock/ca.anthropic.claude-haiku-5-5' request failed (HTTP 400): upstream detail`
+        await store.updateRun(run.id, { status: "failed", error: message })
+        await store.appendEvent(params.sessionId, run.id, "error", { message, status: "failed" })
       } else {
         if (params.prompt === "expire-renewal") {
           await store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
@@ -3868,6 +3872,26 @@ test("an interruption privately notifies the requester without mirroring assista
   const events = await store.listEvents(starts[0].sessionId)
   assert.equal(events.some(e => e.payload.mirrored), false)
   assert.deepEqual(notices, [{ channel: "C1", threadTs: "1700.100", senderId: "U2" }])
+})
+
+test("a turn the gateway refused names the model privately, and a reply tagged for someone else starts no turn", async t => {
+  const { send, signIn, link, workspace, store, turns, login, starts } = await setup()
+  const notices: string[] = []
+  const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
+    async () => { assert.fail("Unexpected public delivery") },
+    async (_token, _target, text) => { notices.push(text) }, async () => {})
+  t.after(async () => { await workspace.close(); await replica.close() })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await replica.handleEvent(slackEvent("bad model", "channel", "U2", { ts: "1700.100" }))
+  assert.equal(notices.length, 1)
+  assert.match(notices[0], /^The task failed: model `bedrock\/ca\.anthropic\.claude-haiku-5-5` rejected the request \(HTTP 400\)\. Send `!model`/)
+  assert.doesNotMatch(notices[0], /upstream detail/)
+  const before = starts.length
+  await replica.handleEvent(slackEvent("<@U9OTHER> update support router", "channel", "U2", { ts: "1700.101", threadTs: "1700.100", type: "message" }))
+  assert.equal(starts.length, before)
+  await replica.handleEvent(slackEvent("thanks <@U9OTHER>, keep going", "channel", "U2", { ts: "1700.102", threadTs: "1700.100", type: "message" }))
+  assert.equal(starts.length, before + 1)
 })
 
 test("a turn without a reply tool sends one private notice and keeps its final text in Moyai", async t => {

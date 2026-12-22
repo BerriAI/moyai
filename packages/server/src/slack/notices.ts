@@ -18,6 +18,12 @@ interface Watch extends Destination {
 
 const leaseMs = 60_000
 
+// The runner's wording for a gateway refusal. Only the model id and status are repeated: the upstream text stays in Moyai.
+function modelFailure(error: string | null | undefined) {
+  const [, model, status] = /^Model '([^'`\s]+)' request failed \(HTTP (\d{3})\)/.exec(error ?? "") ?? []
+  return model && `The task failed: model \`${model}\` rejected the request (HTTP ${status}). Send \`!model\` to pick another model, or open the session in Moyai for details.`
+}
+
 const messages = {
   failed: "The task failed. Open the session in Moyai for details.",
   interrupted: "The task was interrupted in Moyai.",
@@ -182,7 +188,7 @@ export class SlackNotices {
         ],
       }, approval.id)
     } else {
-      return notify(messages[notice])
+      return notify((notice === "failed" && modelFailure(run.error)) || messages[notice])
     }
   }
 
