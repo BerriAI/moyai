@@ -6,11 +6,9 @@ import { Button } from "@/components/ui/button"
 import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import "./integrations.css"
 
-/** A Microsoft Teams-style tile. */
 export function TeamsLogo({ size = 20 }: { size?: number }) {
-  return <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-    <rect width="24" height="24" rx="5" fill="#5B5FC7" />
-    <path d="M6.5 7.5h11v2.4h-4.2V18h-2.6V9.9H6.5z" fill="#fff" />
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+    <path d="M20.625 8.127q-.55 0-1.025-.205-.475-.205-.832-.563-.358-.357-.563-.832Q18 6.053 18 5.502q0-.54.205-1.02t.563-.837q.357-.358.832-.563.474-.205 1.025-.205.54 0 1.02.205t.837.563q.358.357.563.837.205.48.205 1.02 0 .55-.205 1.025-.205.475-.563.832-.357.358-.837.563-.48.205-1.02.205zm0-3.75q-.469 0-.797.328-.328.328-.328.797 0 .469.328.797.328.328.797.328.469 0 .797-.328.328-.328.328-.797 0-.469-.328-.797-.328-.328-.797-.328zM24 10.002v5.578q0 .774-.293 1.46-.293.685-.803 1.194-.51.51-1.195.803-.686.293-1.459.293-.445 0-.908-.105-.463-.106-.85-.329-.293.95-.855 1.729-.563.78-1.319 1.336-.756.557-1.67.861-.914.305-1.898.305-1.148 0-2.162-.398-1.014-.399-1.805-1.102-.79-.703-1.312-1.664t-.674-2.086h-5.8q-.411 0-.704-.293T0 16.881V6.873q0-.41.293-.703t.703-.293h8.59q-.34-.715-.34-1.5 0-.727.275-1.365.276-.639.75-1.114.475-.474 1.114-.75.638-.275 1.365-.275t1.365.275q.639.276 1.114.75.474.475.75 1.114.275.638.275 1.365t-.275 1.365q-.276.639-.75 1.113-.475.475-1.114.75-.638.276-1.365.276-.188 0-.375-.024-.188-.023-.375-.058v1.078h10.875q.469 0 .797.328.328.328.328.797zM12.75 2.373q-.41 0-.78.158-.368.158-.638.434-.27.275-.428.639-.158.363-.158.773 0 .41.158.78.159.368.428.638.27.27.639.428.369.158.779.158.41 0 .773-.158.364-.159.64-.428.274-.27.433-.639.158-.369.158-.779 0-.41-.158-.773-.159-.364-.434-.64-.275-.275-.639-.433-.363-.158-.773-.158zM6.937 9.814h2.25V7.94H2.814v1.875h2.25v6h1.875zm10.313 7.313v-6.75H12v6.504q0 .41-.293.703t-.703.293H8.309q.152.809.556 1.5.405.691.985 1.19.58.497 1.318.779.738.281 1.582.281.926 0 1.746-.352.82-.351 1.436-.966.615-.616.966-1.43.352-.815.352-1.752zm5.25-1.547v-5.203h-3.75v6.855q.305.305.691.452.387.146.809.146.469 0 .879-.176.41-.175.715-.48.304-.305.48-.715t.176-.879Z" />
   </svg>
 }
 
@@ -20,11 +18,10 @@ const pollMs = 2500
  * "Add to Microsoft Teams": the admin signs in with Microsoft and Moyai creates the
  * bot, publishes the Teams app and saves the credentials. Ends with "Open in Teams".
  */
-export function AddToTeams({ revision, onConnected, variant = "default" }: {
+export function AddToTeams({ revision, onConnected }: {
   /** The saved Teams settings revision, or null when nothing is saved. */
   revision: string | null
   onConnected: (status: TeamsStatus) => void
-  variant?: "default" | "outline"
 }) {
   const [view, setView] = React.useState<TeamsSetupView>()
   const [open, setOpen] = React.useState(false)
@@ -63,6 +60,7 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
     setError("")
     setView(undefined)
     setCopied(false)
+    setSubscription("")
     const current = ++attempt.current
     setBusy(true)
     try {
@@ -101,19 +99,19 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
     setError("")
   }
 
-  const title = view?.state === "done" ? "Moyai is ready in Teams" : view?.state === "failed" ? "Microsoft Teams setup stopped" : "Add Moyai to Microsoft Teams"
+  const title = view?.state === "done" ? "Microsoft Teams connected" : view?.state === "failed" ? "Couldn’t connect Microsoft Teams" : "Connect Microsoft Teams"
   return <>
-    <Button variant={variant} disabled={busy} onClick={() => void start()}><TeamsLogo size={18} />Add to Microsoft Teams</Button>
+    <Button disabled={busy} onClick={() => void start()}>Connect Microsoft Teams</Button>
     {open && <ManagementDialog open onOpenChange={value => { if (!value) close() }} title={title}
       description={!view && !error ? "Starting Microsoft sign-in…"
-        : view?.state === "sign_in" ? "Sign in as a Microsoft 365 admin and approve Moyai for your organization. Moyai creates the bot and adds it to Teams for you."
+        : view?.state === "sign_in" ? "Copy the code below, then paste it on Microsoft’s sign-in page. Sign in as a Microsoft 365 admin to approve Moyai for your organization."
         : view?.state === "choose_subscription" ? "Azure Bot Service registers the bot in an Azure subscription. The Teams channel is free."
         : view?.state === "working" ? "This usually takes under a minute. Keep this window open."
         : undefined}
       footer={view?.state === "done" ? <>
-        {!view.teamsUrl && <Button variant="outline" asChild><a href={api.teamsPackageUrl} download><Download />Download app</a></Button>}
+        {!view.teamsUrl && <Button asChild><a href={api.teamsPackageUrl} download><Download />Download app package</a></Button>}
         {view.teamsUrl && <Button asChild><a href={view.teamsUrl} target="_blank" rel="noreferrer"><TeamsLogo size={18} />Open in Teams</a></Button>}
-        <Button variant={view.teamsUrl ? "outline" : "default"} onClick={close}>Done</Button>
+        <Button variant="outline" onClick={close}>Done</Button>
       </> : view?.state === "failed" || (error && view?.state !== "choose_subscription") ? <Button disabled={busy} onClick={() => void start()}>Start again</Button>
         : view?.state === "choose_subscription" ? <Button type="submit" form="teams-subscription" disabled={!subscription || busy}>Continue</Button>
         : undefined}>
@@ -121,7 +119,7 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
         <span className="management-muted">Your code</span>
         <strong aria-label="Sign-in code">{view.userCode}</strong>
         <Button onClick={() => void signIn(view.userCode, view.verificationUri)}>
-          {copied ? <Check /> : <Copy />}Copy code and sign in with Microsoft<ExternalLink />
+          {copied ? <Check /> : <Copy />}{copied ? "Code copied · Open Microsoft sign-in" : "Copy code & open Microsoft sign-in"}<ExternalLink />
         </Button>
         <p role="status" className="management-muted"><Loader2 className="spinning" size={14} /> Waiting for you to sign in…</p>
       </div>}
@@ -141,23 +139,4 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </ManagementDialog>}
   </>
-}
-
-/** The Integrations entry point for admins: shown while Teams isn't connected and this server can add it. */
-export function TeamsSetupRow({ onConnected }: { onConnected: () => void }) {
-  const [status, setStatus] = React.useState<TeamsStatus>()
-  React.useEffect(() => {
-    let active = true
-    void api.teamsStatus().then(s => { if (active) setStatus(s) }).catch(() => {})
-    return () => { active = false }
-  }, [])
-  if (!status?.oneClick || status.revision || status.deployment) return null
-  return <section className="management-row integration-access" aria-label="Microsoft Teams">
-    <TeamsLogo size={21} />
-    <div className="management-row-copy">
-      <h2>Microsoft Teams</h2>
-      <p>Sign in with Microsoft to add Moyai to your organization’s Teams.</p>
-    </div>
-    <AddToTeams revision={null} onConnected={onConnected} />
-  </section>
 }

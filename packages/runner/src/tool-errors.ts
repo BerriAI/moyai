@@ -31,7 +31,7 @@ const slackAvatarErrorClasses = [
 ] as const
 const browserErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
-  "computer.browser_navigation_failed",
+  "computer.browser_navigation_failed", "computer.browser_network_error",
   "computer.browser_locator_ambiguous", "computer.browser_element_detached",
   "computer.browser_element_not_actionable", "computer.browser_frame_unavailable", "computer.browser_target_closed",
   "computer.browser_snapshot_timeout", "computer.browser_snapshot_failed",
@@ -39,7 +39,7 @@ const browserErrorClasses = [
 export type BrowserErrorClass = typeof browserErrorClasses[number]
 const computerErrorClasses = [
   "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
-  "computer.capture_failed", "computer.cancelled", "computer.browser_timeout",
+  "computer.capture_failed", "computer.capture_network_error", "computer.cancelled", "computer.browser_timeout",
   "computer.browser_action_failed", "computer.handoff_failed",
   "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
 ] as const

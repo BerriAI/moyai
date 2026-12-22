@@ -56,24 +56,24 @@ test("useAppRoute derives route state from React Router and supports back/forwar
   try {
     assert.deepEqual(harness.nav.route, { tab: "sessions", sessionId: "sess-1" })
 
-    act(() => harness.nav.navigate({ tab: "board", scope: { kind: "project", folderId: "proj-1" }, layout: "list", q: "bug", agent: "codex" }))
+    act(() => harness.nav.navigate({ tab: "board", scope: { kind: "project", folderId: "proj-1" }, layout: "list", q: "bug", harnessId: "codex" }))
     assert.equal(harness.nav.pathname, "/board")
-    assert.equal(harness.nav.search, "?project=proj-1&layout=list&q=bug&agent=codex")
+    assert.equal(harness.nav.search, "?project=proj-1&layout=list&q=bug&harness=codex")
     assert.deepEqual(harness.nav.route, {
       tab: "board",
       scope: { kind: "project", folderId: "proj-1" },
       layout: "list",
       q: "bug",
-      agent: "codex",
+      harnessId: "codex",
     })
 
-    act(() => harness.nav.navigate({ tab: "settings", section: "git" }))
-    assert.equal(harness.nav.pathname, "/settings/git")
-    assert.deepEqual(harness.nav.route, { tab: "settings", section: "git" })
+    act(() => harness.nav.navigate({ tab: "settings", section: "connections" }))
+    assert.equal(harness.nav.pathname, "/settings/connections")
+    assert.deepEqual(harness.nav.route, { tab: "settings", section: "connections" })
 
     act(() => harness.rawNavigate(-1))
     assert.equal(harness.nav.pathname, "/board")
-    assert.equal(harness.nav.search, "?project=proj-1&layout=list&q=bug&agent=codex")
+    assert.equal(harness.nav.search, "?project=proj-1&layout=list&q=bug&harness=codex")
 
     act(() => harness.rawNavigate(-1))
     assert.equal(harness.nav.pathname, "/sessions/sess-1")
@@ -81,6 +81,19 @@ test("useAppRoute derives route state from React Router and supports back/forwar
 
     act(() => harness.rawNavigate(1))
     assert.equal(harness.nav.pathname, "/board")
+  } finally {
+    harness.unmount()
+  }
+})
+
+test("useAppRoute replaces a legacy Board filter URL with its canonical harness URL", () => {
+  const harness = mountWithRouter(["/board?layout=list&agent=codex#top"])
+  try {
+    assert.equal(harness.nav.search, "?layout=list&harness=codex")
+    assert.equal(harness.nav.hash, "#top")
+    assert.deepEqual(harness.nav.route, {
+      tab: "board", scope: { kind: "all" }, layout: "list", q: "", harnessId: "codex",
+    })
   } finally {
     harness.unmount()
   }
@@ -98,8 +111,8 @@ test("useAppRoute canonicalizes /settings/profile and normalizes OAuth return pa
 
   const oauth = mountWithRouter(["/?github=connected"])
   try {
-    assert.equal(oauth.nav.pathname, "/settings/git")
-    assert.equal(oauth.nav.search, "")
+    assert.equal(oauth.nav.pathname, "/settings/connections")
+    assert.equal(oauth.nav.search, "?provider=github&view=account")
     assert.deepEqual(oauth.nav.githubReturn, { result: "connected", error: null })
   } finally {
     oauth.unmount()
@@ -107,13 +120,99 @@ test("useAppRoute canonicalizes /settings/profile and normalizes OAuth return pa
 
   const slackErr = mountWithRouter(["/?slack_error=denied"], true)
   try {
-    assert.equal(slackErr.nav.pathname, "/settings/slack")
-    assert.equal(slackErr.nav.search, "?slack_error=denied")
+    assert.equal(slackErr.nav.pathname, "/settings/connections")
+    assert.equal(slackErr.nav.search, "?provider=slack&view=workspace&slack_error=denied")
     assert.equal(slackErr.nav.slackError, "denied")
     act(() => slackErr.nav.clearSlackError())
-    assert.equal(slackErr.nav.search, "")
+    assert.equal(slackErr.nav.search, "?provider=slack&view=workspace")
     assert.equal(slackErr.nav.slackError, null)
   } finally {
     slackErr.unmount()
+  }
+})
+
+test("old settings links redirect to Connections and provider navigation keeps Connections selected", () => {
+  for (const [path, provider, admin] of [
+    ["/settings/git", "github", false], ["/settings/slack", "slack", true],
+    ["/settings/connections?provider=microsoft-teams", "microsoft-teams", false],
+    ["/settings/connections?provider=microsoft-teams", "microsoft-teams", true],
+  ] as const) {
+    const harness = mountWithRouter([path], admin)
+    const expected = { tab: "settings", section: "connections", provider, ...(admin && { workspace: true }) }
+    try {
+      assert.equal(harness.nav.pathname, "/settings/connections")
+      assert.deepEqual(harness.nav.route, expected)
+
+      act(() => harness.nav.navigate({ tab: "settings", section: "connections", provider: "gitlab" }))
+      assert.equal(harness.nav.pathname, "/settings/connections")
+      assert.equal(harness.nav.search, "?provider=gitlab&view=account")
+      assert.deepEqual(harness.nav.route, { tab: "settings", section: "connections", provider: "gitlab" })
+
+      act(() => harness.rawNavigate(-1))
+      assert.deepEqual(harness.nav.route, expected)
+    } finally {
+      harness.unmount()
+    }
+  }
+})
+
+test("GitLab OAuth notices stay on the return visit and do not replay when reopening GitLab", () => {
+  for (const [param, result, error] of [
+    ["gitlab=connected", "connected", null],
+    ["gitlab_error=denied", null, "denied"],
+  ] as const) {
+    const harness = mountWithRouter([`/settings/git?${param}`])
+    try {
+      assert.equal(harness.nav.pathname, "/settings/connections")
+      assert.equal(harness.nav.search, "?provider=gitlab&view=account")
+      assert.deepEqual(harness.nav.gitLabReturn, { result, error })
+
+      act(() => harness.nav.navigate({ tab: "settings", section: "connections" }))
+      act(() => harness.nav.navigate({ tab: "settings", section: "connections", provider: "gitlab" }))
+      assert.deepEqual(harness.nav.gitLabReturn, { result: null, error: null })
+    } finally {
+      harness.unmount()
+    }
+  }
+})
+
+test("legacy Integrations and automation links replace their history entries", () => {
+  for (const [legacy, destination, search] of [
+    ["/connections", "/settings/connections", ""],
+    ["/connections?provider=slack", "/settings/connections", "?provider=slack&view=account"],
+    ["/integrations", "/settings/connections", ""],
+    ["/integrations?tab=connectors&q=tickets", "/connectors", "?q=tickets"],
+    ["/integrations?tab=triggers", "/bots", ""],
+    ["/settings/automation-triggers", "/bots", ""],
+    ["/automations", "/bots", ""],
+  ]) {
+    const harness = mountWithRouter(["/board", legacy + "#top"], true)
+    try {
+      assert.equal(harness.nav.pathname, destination)
+      assert.equal(harness.nav.search, search)
+      assert.equal(harness.nav.hash, "#top")
+      act(() => harness.rawNavigate(-1))
+      assert.equal(harness.nav.pathname, "/board")
+    } finally {
+      harness.unmount()
+    }
+  }
+})
+
+test("useAppRoute replaces legacy credential settings URLs and preserves OAuth returns", () => {
+  const harness = mountWithRouter(["/", "/settings/cloud-access#targets"], true)
+  try {
+    assert.equal(harness.nav.pathname, "/settings/security-privacy")
+    assert.equal(harness.nav.hash, "#targets")
+    act(() => harness.rawNavigate(-1))
+    assert.equal(harness.nav.pathname, "/")
+    act(() => harness.rawNavigate("/settings/secrets"))
+    assert.equal(harness.nav.pathname, "/settings/personal-credentials")
+    act(() => harness.rawNavigate("/settings/cloud-access?github=connected"))
+    assert.equal(harness.nav.pathname, "/settings/connections")
+    assert.equal(harness.nav.search, "?provider=github&view=account")
+    assert.deepEqual(harness.nav.githubReturn, { result: "connected", error: null })
+  } finally {
+    harness.unmount()
   }
 })

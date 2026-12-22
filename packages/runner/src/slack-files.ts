@@ -22,6 +22,8 @@ const uploadRecovery: Record<z.infer<typeof SlackUploadDenial> | z.infer<typeof 
   destination_mismatch: "If this turn started in Slack, omit channel and threadTs to reply in the originating conversation. Otherwise, choose a shared Slack channel instead of a DM.",
   channel_access_denied: "Check that Moyai and the requester have access to the Slack channel before trying again.",
   thread_paused: "Replies are paused in this Slack thread. Wait for the user to resume replies.",
+  bot_not_in_channel: "This bot isn’t in that Slack channel, so no file was shared. Ask its owner to add it to the channel, then try again.",
+  bot_update_required: "This bot can’t share files yet, so no file was shared. Ask its owner to open the bot’s Slack settings in Moyai and select Update app.",
   upload_url_rejected: "Slack did not return an acceptable upload URL. No file was shared.",
   invalid_framing: "Moyai could not read the file upload. Check that the workspace file is saved and readable before trying again.",
   invalid_metadata: "Check the filename, destination, and file comment before trying again.",
@@ -128,7 +130,7 @@ function fileMcp(
   })
 
   server.registerTool("send_file", {
-    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Images and videos also show inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread. To put the file itself in the main channel, set topLevel. A link posted with send_message does not show a preview.",
+    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) in Slack. Images and videos also show inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread. To put the file itself in the main channel, set topLevel. A link posted with send_message does not show a preview.",
     inputSchema: {
       ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text,
       topLevel: SlackUpload.shape.topLevel, requestTs: SlackUpload.shape.requestTs,

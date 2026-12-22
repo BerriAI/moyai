@@ -268,12 +268,18 @@ async function upload(
 ) {
   const input = await readMetadata(stream, length)
   const { filename, requestId, text, ...target } = input
-  const { bot, channel, threadTs, check } = await access.fileTarget(target)
+  const { publisher, channel, threadTs, check } = await access.fileTarget(target)
   const span = trace.getActiveSpan()
   span?.setAttributes({ "moyai.session_id": access.sessionId, "moyai.run_id": access.runId })
   const receipt = await access.once("file:" + requestId, { channel, threadTs, filename, size, text }, async () => {
     span?.setAttribute("moyai.slack.upload_stage", "ticket")
-    const ticket = await bot.files.getUploadURLExternal({ filename, length: size })
+    const ticket = await publisher.client.files.getUploadURLExternal({ filename, length: size }).catch(error => {
+      // Bots added before file sharing need their owner to approve the new permissions.
+      if (publisher.managed && error instanceof WebAPIPlatformError && error.data.error === "missing_scope") {
+        throw new SlackAccessDenied("bot_update_required", "Update this bot in Slack before sharing files.")
+      }
+      throw error
+    })
     if (!ticket.ok || !ticket.file_id) throw new Error("Slack did not accept the upload.")
     const url = slackUrl(ticket.upload_url, "/upload/")
     const init = {
@@ -300,7 +306,7 @@ async function upload(
     span?.setAttribute("moyai.slack.upload_stage", "permission_recheck")
     const recheck = async () => {
       const current = await access.fileTarget(target)
-      await current.check?.()
+      await current.check()
       return current
     }
     const current = await recheck().catch(error => {
@@ -312,9 +318,9 @@ async function upload(
     // Completion waits for Slack to process the file. Use the upload's
     // cancellation signal instead of the short metadata request timeout.
     span?.setAttribute("moyai.slack.upload_stage", "complete")
-    const publisher = filePublisher(current.bot, signal)
+    const client = filePublisher(current.publisher.client, signal)
     try {
-      await publisher.files.completeUploadExternal({
+      await client.files.completeUploadExternal({
         files: [{ id: ticket.file_id, title: filename }], channel_id: channel,
         ...(threadTs && { thread_ts: threadTs }),
         initial_comment: current.sessionLink ? [text, current.sessionLink].filter(Boolean).join(" ") : text,
@@ -332,7 +338,7 @@ async function upload(
   // attempt, including replays while Slack is still processing the upload.
   span?.setAttribute("moyai.slack.upload_stage", "verify")
   if (!receipt.fileId) throw new WorkspaceError("Slack file share unconfirmed.", 409)
-  await confirmFileShare(bot, receipt.fileId, channel, threadTs, signal)
+  await confirmFileShare(publisher.client, receipt.fileId, channel, threadTs, signal)
   span?.setAttribute("moyai.slack.upload_stage", "confirmed")
   return receipt
 }

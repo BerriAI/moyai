@@ -185,12 +185,12 @@ export class AccountLogin implements DelegatedGatewayLogin {
       if (connection.method === "personal-key") {
         if (!password) throw new AccountError("Sign in with your password to use personal virtual keys.", 403)
         const personal = await gateway.personal(userId, connection)
-        if (!personal) throw new AccountError("Connect your virtual key in Settings → Profile.", 403)
+        if (!personal) throw new AccountError("Connect your virtual key in Settings → Personal credentials.", 403)
         if (!password.revision.endsWith(":" + personal.revision)) throw new SignInRequired()
         const response = await request({ ...connection, token: personal.token })
         if (response.status === 401) {
           await response.body?.cancel()
-          throw new AccountError("Gateway access denied. Check your virtual key and its route permissions in Settings → Profile.", 403)
+          throw new AccountError("Gateway access denied. Check your virtual key and its route permissions in Settings → Personal credentials.", 403)
         }
         return response
       }

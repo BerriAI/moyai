@@ -18,13 +18,14 @@ import { goalStateLabel, type OrganizationAction } from "./components/SessionHis
 import { MoyaiBrand, SidebarToggle } from "./brand"
 import { ArtifactLibrary } from "./components/Artifacts"
 import { SkillsPanel } from "./components/Skills"
+import { Connections } from "./components/Connections"
 import { SessionOpening } from "./components/SessionOpening"
 import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
   BotsPanel,
-  IntegrationsPanel,
+  ConnectorsPanel,
   OutcomeDetailPanel,
 } from "./components/Panels"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
@@ -34,6 +35,7 @@ import {
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
+import type { ConnectionProvider } from "./appRoute"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
@@ -60,6 +62,7 @@ function App({ account, onAccountChange }: {
     route,
     githubReturn,
     setGitHubReturn,
+    gitLabReturn,
     slackError,
     clearSlackError,
     navigate: navigateRoute,
@@ -316,7 +319,7 @@ function App({ account, onAccountChange }: {
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     if (routeRef.current.tab === tab) return
-    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", agent: null })
+    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", harnessId: null })
     else if (tab === "settings") navigate({ tab, section: lastSettingsSection.current })
     else navigate(defaultRoute(tab))
   }
@@ -328,6 +331,10 @@ function App({ account, onAccountChange }: {
   function openSettings(section: SettingsSection) {
     navigate({ tab: "settings", section })
   }
+  function openConnection(provider?: ConnectionProvider, workspace?: true) {
+    setMobileOpen(false)
+    navigate({ tab: "settings", section: "connections", provider, workspace })
+  }
   const replaceSettingsSection = React.useCallback((section: SettingsSection) => {
     if (routeRef.current.tab === "settings") navigate({ tab: "settings", section }, { replace: true })
   }, [navigate])
@@ -335,8 +342,8 @@ function App({ account, onAccountChange }: {
     const current = routeRef.current
     if (current.tab === "board") navigate({ ...current, scope })
   }
-  const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
-  const openGitHubSettings = () => openSettings("git")
+  const openSlackSettings = isAdmin ? () => openConnection("slack", true) : undefined
+  const openGitHubSettings = () => openConnection("github", isAdmin ? true : undefined)
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
@@ -669,7 +676,7 @@ function App({ account, onAccountChange }: {
     return match.id
   }
 
-  // Executes a !model / !agent / !help composer command instead of starting a turn.
+  // Executes a !model / !harness / !help composer command instead of starting a turn.
   const runComposerCommand = async (command: ComposerCommand) => {
     setFeedbackNotice("")
     if (command.action === "help") {
@@ -748,7 +755,7 @@ function App({ account, onAccountChange }: {
     )
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => {
-    // !flag files a report about this session instead of starting a turn.
+    // !flag sends feedback instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
       setFeedbackNotice("")
@@ -758,10 +765,10 @@ function App({ account, onAccountChange }: {
         throw new Error(`Keep feedback to ${FEEDBACK_EXPECTATIONS_MAX} characters or fewer.`)
       }
       await api.sendSessionFeedback(activeSessionId, expectations)
-      setFeedbackNotice("Thanks — this session is flagged for admin review.")
+      setFeedbackNotice("Thanks for your feedback.")
       return
     }
-    // !model, !agent and !help act on this session instead of starting a turn.
+    // !model, !harness and !help act on this session instead of starting a turn.
     const shared = Boolean(activeSession?.id === activeSessionId && activeSession?.sharedBy)
     const parsed = composerCommand(prompt, mentions, harnesses)
     const command = shared && parsed?.action !== "pin" ? undefined : parsed
@@ -844,6 +851,7 @@ function App({ account, onAccountChange }: {
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
+        onOpenSlackConnection={workspace => openConnection("slack", workspace && isAdmin ? true : undefined)}
         folders={folders}
         onOrganized={() => refreshSessions().catch(() => {})}
         sessions={sessions}
@@ -873,7 +881,7 @@ function App({ account, onAccountChange }: {
             await api.editSession(sessionId, { folderId })
             await refreshSessions()
           } catch (error) {
-            setSessionError(error instanceof Error ? error.message : "Could not move this task.")
+            setSessionError(error instanceof Error ? error.message : "Could not move this session.")
           }
         }}
         externalAction={boardAction}
@@ -898,7 +906,7 @@ function App({ account, onAccountChange }: {
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
-            {modelError && <div className="action-toast" role="alert">{modelError}{account?.personalGateway && <button onClick={() => openSettings("profile")}>Virtual key</button>}<button onClick={() => location.reload()}>Retry</button></div>}
+            {modelError && <div className="action-toast" role="alert">{modelError}{account?.personalGateway && <button onClick={() => openSettings("personal-credentials")}>Virtual key</button>}<button onClick={() => location.reload()}>Retry</button></div>}
             {feedbackNotice && <div className="action-toast" role="status">
               <span style={{ whiteSpace: "pre-line" }}>{feedbackNotice}</span>
               <button onClick={() => setFeedbackNotice("")}>Dismiss</button>
@@ -1030,12 +1038,12 @@ function App({ account, onAccountChange }: {
             sidebarCollapsed={boardCollapsed}
             onSelectScope={selectBoardScope}
             search={route.q}
-            harnessFilter={route.agent}
+            harnessFilter={route.harnessId}
             layout={route.layout}
             onLayoutChange={layout => navigate({ ...route, layout })}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
-            onHarnessFilterChange={agent => navigate({ ...route, agent })}
-            onClearFilters={() => navigate({ ...route, q: "", agent: null }, { replace: !route.agent })}
+            onHarnessFilterChange={harnessId => navigate({ ...route, harnessId })}
+            onClearFilters={() => navigate({ ...route, q: "", harnessId: null }, { replace: !route.harnessId })}
             onOpenSession={(id) => {
               navigateSession(id)
               void refreshSessions().catch(() => {})
@@ -1089,25 +1097,20 @@ function App({ account, onAccountChange }: {
             }}
           />
         )}
-        {route.tab === "integrations" && (
-          <IntegrationsPanel
+        {route.tab === "connectors" && (
+          <ConnectorsPanel
             query={route.q}
-            category={route.category}
             onQueryChange={q => navigate({ ...route, q }, { replace: true })}
-            onCategoryChange={(category, options) => navigate(
-              { ...route, category, q: options?.clearQuery ? "" : route.q },
-              { replace: category === route.category },
-            )}
-            onOpenSlackSettings={openSlackSettings}
-            onOpenGitHubSettings={openGitHubSettings}
-            gatewaySignIn={Boolean(account?.gatewaySignIn)}
-            teamsAdmin={account?.role === "admin"}
           />
         )}
         {route.tab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
+              connections={route.section === "connections" && <Connections provider={route.provider} workspace={route.workspace}
+                admin={isAdmin} allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
+                githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
+                gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}
               harnesses={harnesses} models={models} modelsError={modelError}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
               onCatalogChange={refreshHarnessCatalog}
@@ -1124,8 +1127,6 @@ function App({ account, onAccountChange }: {
                   skillsHubUrl: settings.url + "/ui/skills",
                 })
               }}
-              githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
-              slackError={slackError} onSlackReturnHandled={clearSlackError}
               collapsed={settingsCollapsed} onCollapse={() => setSettingsCollapsed(true)} />
           </React.Suspense>
         )}
