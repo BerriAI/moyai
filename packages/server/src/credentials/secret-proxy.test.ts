@@ -7,8 +7,9 @@ import { test } from "node:test"
 import { ItemFieldType, ItemState } from "@1password/sdk"
 import { RunSchema, SessionSchema, parseSecretHosts, type Run } from "@moyai/shared"
 import Fastify from "fastify"
+import pg from "pg"
 import { loadConfig } from "../config.js"
-import { MemoryStore } from "../db/store.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
 import { registerCredentialRoutes } from "../routes/credentials.js"
 import { SecretBox } from "../workspace/messages.js"
 import { CredentialBroker } from "./broker.js"
@@ -168,6 +169,22 @@ test("replacing a token with a database login never hands the old token over as 
   }
 })
 
+test("concurrent secret reads finish on a small PostgreSQL pool", { skip: !process.env.MOYAI_TEST_DATABASE_URL }, async t => {
+  const pool = new pg.Pool({ connectionString: process.env.MOYAI_TEST_DATABASE_URL, max: 2, connectionTimeoutMillis: 10_000 })
+  const store = new PostgresStore(pool)
+  const user = `user-${randomBytes(8).toString("hex")}`
+  await store.init()
+  const { config } = await fixture()
+  const secrets = new PersonalSecrets(config, store, new SecretBox(config.sessionSecret))
+  t.after(async () => {
+    await secrets.change(user, "KEY", null)
+    await store.close()
+  })
+  await secrets.change(user, "KEY", "real-key", { hosts: ["api.example.com"] })
+  const results = await Promise.all(Array.from({ length: 12 }, () => secrets.list(user)))
+  for (const result of results) assert.deepEqual(result, [{ name: "KEY", value: "real-key", type: "token", hosts: ["api.example.com"] }])
+})
+
 test("changing a secret's type or hosts keeps its value and applies to the running turn", async () => {
   const { app, ask, personalSecrets, secretProxy, session, store, turn } = await fixture()
   await personalSecrets.change("member", "KEY", "real-key", { hosts: ["api.example.com"] })
@@ -230,6 +247,15 @@ test("a 1Password field becomes a placeholder that survives alongside others and
   const foreign = (await secretProxy.forTurn(session, other, { personal: true, fields: true }))!.grant!
   assert.equal((await use("key", foreign.token)).statusCode, 403)
   assert.deepEqual((await ask(foreign.token)).json<ProxyConfig>().secrets, [])
+  // The newer run's field survives a late request from the older one.
+  t.mock.timers.setTime(Date.now() + 1_000)
+  const newest = await turn("newest")
+  const newestGrant = (await secretProxy.forTurn(session, newest, { personal: true, fields: true }))!.grant!
+  const reference = { connectionId: "c", vault: "v", item: "i", field: "key" }
+  assert.ok(await secretProxy.addField(newestGrant.token, "newest", reference, []))
+  assert.equal(await secretProxy.addField(foreign.token, "other", reference, []), undefined)
+  assert.ok(await secretProxy.addField(newestGrant.token, "newest", { ...reference, field: "second" }, []))
+
   const withoutFields = (await secretProxy.forTurn(session, run, { personal: true, fields: false }))!
   assert.equal(withoutFields.grant, undefined)
   await onePassword.change(null)

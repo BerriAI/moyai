@@ -25,19 +25,18 @@ export class PersonalSecrets {
 
   /** Values with the type and hosts that decide how each one reaches a turn. */
   async list(userId: string): Promise<(SavedSecret & { value: string })[]> {
-    const [key, settingKey] = [valuesKey(userId), settingsKey(userId)]
-    let raw = await this.store.getGatewayGrant(key)
-    let rawSettings: string | null
-    // A value paired with another value's type could reach the sandbox for real. Both change in one
-    // transaction and sealing is randomized, so unchanged values mean the settings between them match.
-    for (;;) {
-      rawSettings = await this.store.getGatewayGrant(settingKey)
-      const latest = await this.store.getGatewayGrant(key)
-      if (latest === raw) break
-      raw = latest
-    }
-    const values = this.open<string>(key, raw)
-    const settings = this.open<SecretSettings>(settingKey, rawSettings)
+    let values: Record<string, string> = {}
+    let settings: Record<string, SecretSettings> = {}
+    // Take both locks in the order changes do, so no value is paired with another value's type.
+    // The nested call shares the transaction's connection. A plain read would need a second one from the pool.
+    await this.store.updateGatewayGrant(valuesKey(userId), async (raw, store) => {
+      await store.updateGatewayGrant(settingsKey(userId), async current => {
+        values = this.open(valuesKey(userId), raw)
+        settings = this.open(settingsKey(userId), current)
+        return current
+      })
+      return raw
+    })
     return Object.entries(values).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => {
       const saved = Object.hasOwn(settings, name) ? settings[name] : undefined
       return { name, value, type: saved?.type ?? detectSecretType(name, value), hosts: saved?.hosts ?? [] }
