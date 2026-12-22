@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Activity, BarChart3, Blocks, BookOpenText, Box, Check, Cloud, Cpu, Download, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plug, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Activity, BarChart3, Blocks, BookOpenText, Box, Check, Cpu, Download, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -65,11 +65,11 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["runtime", "Runtime", Cpu],
     ["feedback", "Feedback", MessageSquareWarning],
     ["connections", "Connections", Plug],
-    ["cloud-access", "Cloud access", Cloud],
+    ["security-privacy", "Security & privacy", Shield],
   ]
   const groups: Array<{ label: string; items: SettingsNavItem[] }> = [
     { label: "Account", items: [
-      ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["secrets", "Secrets", KeyRound],
+      ["profile", "Profile", UserRound], ["profiles", "Profiles", SlidersHorizontal], ["personal-credentials", "Personal credentials", KeyRound],
       ["knowledge", "Knowledge", BookOpenText],
       ...(!admin ? [["usage", "Usage", BarChart3], ["connections", "Connections", Plug]] as SettingsNavItem[] : []),
     ] },
@@ -92,14 +92,14 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     </SidebarPane>
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
-        {active === "profile" && account?.personalGateway && <PersonalGateway accountId={account.id} />}
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "profile" && account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
           harnesses={harnesses} models={models} profiles={profiles} />}
         {active === "knowledge" && <KnowledgeSettings key={account?.id} />}
-        {active === "secrets" && <>
+        {active === "personal-credentials" && <>
+          <PanelHeader title="Personal credentials" description="Only you can use these credentials in Moyai." />
           <PersonalSecrets />
-          {admin && (passwordAccounts || account?.mode === "proxy") && <OnePasswordSettings />}
+          {account?.personalGateway && <PersonalGateway key={account.id} accountId={account.id} />}
         </>}
         {active === "profiles" && <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
           onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />}
@@ -117,7 +117,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "sso" && admin && <SsoSettings />}
         {active === "gateway" && admin && (
           account?.mode === "accounts"
-            ? <GatewaySettings accountId={account.id} onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />
+            ? <GatewaySettings onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />
             : <section className="settings-section">
                 <PanelHeader title="AI Gateway"
                   description={account?.mode === "litellm"
@@ -133,7 +133,11 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "runtime" && admin && <RuntimeSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
         {active === "connections" && connections}
-        {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
+        {active === "security-privacy" && admin && <>
+          <PanelHeader title="Security & privacy" description="Manage your organization’s shared credentials and cloud access." />
+          {(passwordAccounts || account?.mode === "proxy") && <OnePasswordSettings />}
+          <WorkloadIdentitySettings />
+        </>}
       </div>
     </div>
   </div>
@@ -171,7 +175,7 @@ function OnePasswordSettings() {
   }
 
   return <section className="settings-section">
-    <PanelHeader title="1Password" description="Everyone in your organization can use all items in the connected vaults in chat.">
+    <PanelHeader as="h2" title="Shared 1Password vaults" description="Only admins can connect vaults. Everyone in your organization can use all items in the connected vaults in chat.">
       {connected && <Button variant="outline" onClick={() => setDialog("disconnect")}>Disconnect</Button>}
       {data && <Button onClick={() => setDialog("token")}>{action}</Button>}
     </PanelHeader>
@@ -227,7 +231,7 @@ function PersonalSecrets() {
     }
   }
   return <section className="settings-section">
-    <PanelHeader title="Secrets" description="Your secrets are available only in turns you start, as MOYAI_SECRET_<NAME>. Saved values cannot be viewed." />
+    <PanelHeader as="h2" title="Session secrets" description="Your secrets are available only in turns you start, as MOYAI_SECRET_<NAME>. Saved values cannot be viewed." />
     {error && <p role="alert">{error}</p>}
     {names.length > 0 && <div className="settings-card"><table className="settings-table">
       <thead><tr><th>Name</th><th>Action</th></tr></thead>
@@ -923,7 +927,7 @@ function PersonalGateway({ accountId }: { accountId: string }) {
     }
   }
   return <section className="settings-section">
-    <PanelHeader title="Personal virtual key">
+    <PanelHeader as="h2" title="Personal virtual key">
       {data.connected && <span className="management-status active">Key saved</span>}
     </PanelHeader>
     <form className="settings-card" onSubmit={event => {
@@ -931,7 +935,7 @@ function PersonalGateway({ accountId }: { accountId: string }) {
       if (key.trim()) void change(key.trim())
     }}>
       <div className="settings-card-body">
-        <Field label="LiteLLM virtual key" hint={"Used only for your account on " + data.url + ". Use a personal key, never the gateway master key."}>
+        <Field label="LiteLLM virtual key" hint={"Used only for your account on " + data.url + ". The saved key cannot be viewed. Use a personal key, never the gateway master key."}>
           <input type="password" required autoComplete="new-password" value={key} onChange={e => setKey(e.target.value)} />
         </Field>
         {problem && <ErrorNotice>{problem}</ErrorNotice>}
@@ -944,8 +948,7 @@ function PersonalGateway({ accountId }: { accountId: string }) {
   </section>
 }
 
-function GatewaySettings({ accountId, onSave, signedInWithSso }: {
-  accountId: string
+function GatewaySettings({ onSave, signedInWithSso }: {
   onSave: (settings: GatewaySettingsView) => void
   signedInWithSso: boolean
 }) {
@@ -956,7 +959,6 @@ function GatewaySettings({ accountId, onSave, signedInWithSso }: {
       {settings?.url && <span className="management-status active">Configured</span>}
     </PanelHeader>
     {error && <ErrorNotice>{error}</ErrorNotice>}
-    {settings?.method === "personal-key" && !signedInWithSso && <PersonalGateway accountId={accountId} key={settings.updatedAt} />}
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
     <GatewayOptionsCard showLoginRegistration={false} />
@@ -1019,7 +1021,7 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
         </Field>}
       </div>
       {method === "personal-key" && <p className="management-muted">
-        Each user signs in with a password and adds a LiteLLM virtual key in Settings → Profile. Use HTTPS to protect keys in transit.
+        Each user signs in with a password and adds a LiteLLM virtual key in Settings → Personal credentials. Use HTTPS to protect keys in transit.
       </p>}
       {method === "token-exchange" && <p className="management-muted">
         Moyai sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,

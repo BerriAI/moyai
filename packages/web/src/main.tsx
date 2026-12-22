@@ -906,7 +906,7 @@ function App({ account, onAccountChange }: {
         </div>
         {(modelError || sessionAlert || feedbackNotice || (activeTab === "sessions" && threadFailed)) && (
           <div className="app-alerts">
-            {modelError && <div className="action-toast" role="alert">{modelError}{account?.personalGateway && <button onClick={() => openSettings("profile")}>Virtual key</button>}<button onClick={() => location.reload()}>Retry</button></div>}
+            {modelError && <div className="action-toast" role="alert">{modelError}{account?.personalGateway && <button onClick={() => openSettings("personal-credentials")}>Virtual key</button>}<button onClick={() => location.reload()}>Retry</button></div>}
             {feedbackNotice && <div className="action-toast" role="status">
               <span style={{ whiteSpace: "pre-line" }}>{feedbackNotice}</span>
               <button onClick={() => setFeedbackNotice("")}>Dismiss</button>

@@ -198,3 +198,21 @@ test("legacy Integrations and automation links replace their history entries", (
     }
   }
 })
+
+test("useAppRoute replaces legacy credential settings URLs and preserves OAuth returns", () => {
+  const harness = mountWithRouter(["/", "/settings/cloud-access#targets"], true)
+  try {
+    assert.equal(harness.nav.pathname, "/settings/security-privacy")
+    assert.equal(harness.nav.hash, "#targets")
+    act(() => harness.rawNavigate(-1))
+    assert.equal(harness.nav.pathname, "/")
+    act(() => harness.rawNavigate("/settings/secrets"))
+    assert.equal(harness.nav.pathname, "/settings/personal-credentials")
+    act(() => harness.rawNavigate("/settings/cloud-access?github=connected"))
+    assert.equal(harness.nav.pathname, "/settings/connections")
+    assert.equal(harness.nav.search, "?provider=github&view=account")
+    assert.deepEqual(harness.nav.githubReturn, { result: "connected", error: null })
+  } finally {
+    harness.unmount()
+  }
+})

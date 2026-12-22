@@ -38,8 +38,8 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
-    "secrets", "usage", "team", "roles", "members", "teams", "sso",
-    "cloud-access", "gateway", "harnesses", "profiles", "feedback",
+    "personal-credentials", "usage", "team", "roles", "members", "teams", "sso",
+    "security-privacy", "gateway", "harnesses", "profiles", "feedback",
   ]) {
     const path = "/settings/" + section
     assert.deepEqual(parseAppRoute(path), { tab: "settings", section })
@@ -70,6 +70,8 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/connections", "/settings/connections"],
     ["/connections?provider=github", "/settings/connections?provider=github&view=account"],
     ["/connections?provider=slack&view=workspace", "/settings/connections?provider=slack&view=workspace"],
+    ["/settings/secrets", "/settings/personal-credentials"],
+    ["/settings/cloud-access", "/settings/security-privacy"],
     ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
   ]) {
     const { pathname, search } = new URL(path, base)
@@ -133,6 +135,8 @@ test("known settings sections fall back to profile when hidden for this account"
   assert.equal(resolveSettingsSection("harnesses", ["profile", "harnesses"]), "harnesses")
   assert.equal(resolveSettingsSection("harnesses", ["profile", "usage"]), "profile")
   assert.equal(resolveSettingsSection("harnesses", []), "profile")
+  assert.equal(resolveSettingsSection("security-privacy", ["profile", "personal-credentials"]), "profile")
+  assert.equal(resolveSettingsSection("security-privacy", ["profile", "personal-credentials", "security-privacy"]), "security-privacy")
 })
 
 test("SSO round-trips the whole app route and consumes it only once", () => {
@@ -149,6 +153,8 @@ test("SSO round-trips the whole app route and consumes it only once", () => {
   assert.equal(consumePendingRoute("/", storage), "/board?layout=list&q=triage&harness=codex")
   savePendingRoute("/integrations?tab=triggers", storage)
   assert.equal(consumePendingRoute("/", storage), "/bots")
+  savePendingRoute("/settings/cloud-access#targets", storage)
+  assert.equal(consumePendingRoute("/", storage), "/settings/security-privacy#targets")
   savePendingRoute("/board/?view=active&signin=failed&local", storage)
   assert.equal(consumePendingRoute("/", storage), "/board")
   savePendingRoute("/bots", storage)

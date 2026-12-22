@@ -6,7 +6,7 @@ Each token carries the session's identity: `user_id`, `user_email` (only when th
 
 ## Enable the issuer
 
-Open **Settings → Cloud access** as an admin and turn on **Enable workload identity**. Alternatively, set `MOYAI_WORKLOAD_IDENTITY=true` on the server — the environment value is the default until an admin saves the setting, and saved settings win. Either way the requirements are the same:
+Open **Settings → Security & privacy** as an admin and turn on **Enable workload identity** under **Cloud access**. Alternatively, set `MOYAI_WORKLOAD_IDENTITY=true` on the server — the environment value is the default until an admin saves the setting, and saved settings win. Either way the requirements are the same:
 
 - `MOYAI_PUBLIC_URL` must be HTTPS (cloud providers only trust HTTPS issuers) and reachable by the provider, which fetches `/.well-known/openid-configuration` and `/.well-known/jwks.json` from it.
 - `MOYAI_SESSION_SECRET` must be set to a random string of at least 32 characters. The RSA signing key is generated on first use and stored encrypted with this secret in the existing database (`app_settings`); in development with an in-memory store it lasts only as long as the server process.
@@ -15,7 +15,7 @@ The issuer URL is your public URL, for example `https://moyai.example.com`. Both
 
 ## Configure targets in Settings
 
-On the same **Settings → Cloud access** page, admins add the cloud access sessions may assume — an AWS IAM role, a Google Cloud or Vault audience, or a custom OIDC audience. Each target has a name, optional notes, an optional team restriction (only that team's sessions learn about it), the subject claims for the token's `sub`, and for AWS a role ARN and optional region. The dialog generates the matching IAM trust-policy JSON to paste into AWS.
+In the same **Cloud access** section, admins add the cloud access sessions may assume — an AWS IAM role, a Google Cloud or Vault audience, or a custom OIDC audience. Each target has a name, optional notes, an optional team restriction (only that team's sessions learn about it), the subject claims for the token's `sub`, and for AWS a role ARN and optional region. The dialog generates the matching IAM trust-policy JSON to paste into AWS.
 
 Eligible turns learn about their targets and the exact `moyai-oidc` commands to mint credentials. A teammate who starts a turn in someone else's session cannot use the owner's workload identity. Ask the session owner to start the cloud operation, or start your own session. Targets are announcements, not an access-control list: any audience the issuer can mint for remains mintable by a turn that has a grant, so the trust policy on the provider side stays the security boundary.
 
