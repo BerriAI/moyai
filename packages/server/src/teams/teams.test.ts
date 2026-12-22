@@ -10,6 +10,7 @@ import { GatewayLogin } from "../gateway/login.js"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { AgentChatRegistry } from "../agentchat/registry.js"
 import { registerAgentChatRoutes } from "../routes/agentchat.js"
+import { registerTeamsRoutes } from "../routes/teams.js"
 import { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
@@ -307,7 +308,8 @@ test("Teams reply instructions use Teams rules, not Slack's", () => {
   assert.doesNotMatch(reply!.instructions, /Slack thread commands|!model/)
 })
 
-function harness() {
+/** `null` runs without TEAMS_* values. */
+function harness(teamsConfig: typeof config.teams | null = config.teams) {
   const store = new MemoryStore()
   const login = new GatewayLogin(config, store)
   const orchestrator = new SessionOrchestrator(
@@ -332,11 +334,12 @@ function harness() {
     },
   }
   const bf = botFramework()
-  const teams = new TeamsChat(config.teams!, store, config, sessions, { login }, bf.fetcher)
+  const teams = new TeamsChat(teamsConfig ?? undefined, store, config, sessions, { login }, bf.fetcher)
   const app = Fastify()
   const surfaces = new AgentChatRegistry()
   surfaces.register(teams)
   registerAgentChatRoutes(app, routeConfig, surfaces)
+  registerTeamsRoutes(app, routeConfig, teams)
   const post = (body: TeamsActivity, authorization = bf.token()) =>
     app.inject({ method: "POST", url: "/hooks/teams/messages", headers: { authorization }, payload: body })
   // The linked Moyai user is signed in to the gateway.
@@ -451,4 +454,104 @@ test("Teams routes do not exist without a bot registration", async () => {
   } finally {
     await app.close()
   }
+})
+
+test("Teams set up in Settings: no bot until an admin saves one, then link and reply work without TEAMS_* values", async () => {
+  const { app, teams, bf, post, prompts, signIn } = harness(null)
+  const session = (role: "admin" | "member") =>
+    `Bearer ${signSessionToken({ ...user, name: "Member", email: "member@example.test", role }, config.sessionSecret)}`
+  const admin = session("admin")
+  const member = session("member")
+  const settings = (method: "GET" | "PUT" | "DELETE", payload?: object, authorization = admin) =>
+    app.inject({ method, url: "/api/admin/integrations/teams", headers: { authorization }, ...(payload && { payload }) })
+  const integration = async () =>
+    (await app.inject({ method: "GET", url: "/api/integrations/teams", headers: { authorization: member } })).json()
+  try {
+    await signIn()
+    // Nothing configured: the webhook rejects and the user card stays hidden.
+    assert.deepEqual(await integration(), { available: false, linked: false })
+    assert.equal((await post(activity("link"))).statusCode, 401)
+    assert.equal((await app.inject({ method: "POST", url: "/api/integrations/teams/link", headers: { authorization: member },
+      payload: { code: `${senderAad}.${"0".repeat(32)}`, allowTools: false } })).statusCode, 409)
+    assert.equal((await settings("GET", undefined, member)).statusCode, 403)
+    const empty = (await settings("GET")).json()
+    assert.deepEqual(empty, { revision: null, deployment: false, endpoint: "https://moyai.example.test/hooks/teams/messages", oneClick: false })
+
+    // Saving checks the credentials with Microsoft, then takes effect on the running app.
+    const credentials = { clientId: appId, tenantId: tenant, clientSecret: "saved-secret" }
+    assert.equal((await settings("PUT", { revision: null, ...credentials, clientId: "not-a-guid" })).statusCode, 400)
+    const saved = await settings("PUT", { revision: null, ...credentials })
+    assert.equal(saved.statusCode, 200, saved.body)
+    assert.doesNotMatch(saved.body, /saved-secret/)
+    const status = (await settings("GET")).json()
+    assert.equal(status.clientId, appId)
+    assert.equal(status.tenantId, tenant)
+    assert.ok(status.revision)
+    assert.doesNotMatch(JSON.stringify(status), /saved-secret/)
+    assert.equal((await settings("PUT", { revision: null, ...credentials })).statusCode, 409, "a stale revision is refused")
+    assert.deepEqual(await integration(), { available: true, linked: false })
+
+    assert.equal((await post(activity("link"))).statusCode, 200)
+    await until(() => bf.sent.length === 1, "link code")
+    const code = /`([^`]+)`/.exec(String(bf.sent[0].body.text))![1]
+    const linked = await app.inject({ method: "POST", url: "/api/integrations/teams/link", headers: { authorization: member }, payload: { code, allowTools: false } })
+    assert.equal(linked.statusCode, 200, linked.body)
+    assert.deepEqual(await integration(), { available: true, linked: true })
+    assert.equal((await post(activity("fix the flaky test"))).statusCode, 200)
+    await until(() => bf.sent.some(sent => sent.body.text === "answer to fix the flaky test"), "turn reply")
+    assert.deepEqual(prompts, ["fix the flaky test"])
+
+    // Rotating the secret keeps the link.
+    const rotated = await settings("PUT", { revision: status.revision, ...credentials, clientSecret: "rotated-secret" })
+    assert.equal(rotated.statusCode, 200, rotated.body)
+    assert.deepEqual(await integration(), { available: true, linked: true })
+
+    // Disconnecting makes Teams unavailable again.
+    assert.equal((await settings("DELETE", { revision: rotated.json().revision })).statusCode, 200)
+    assert.deepEqual(await integration(), { available: false, linked: false })
+    assert.equal((await post(activity("hello again"))).statusCode, 401)
+  } finally {
+    await teams.close()
+    await app.close()
+  }
+})
+
+test("Teams set up in Settings: Microsoft must accept the credentials before they are saved", async () => {
+  const store = new MemoryStore()
+  const refused: typeof fetch = async () => new Response("", { status: 401 })
+  const teams = new TeamsChat(undefined, store, config, {} as WorkspaceSessions, {}, refused)
+  await assert.rejects(teams.save(null, { clientId: appId, tenantId: tenant, clientSecret: "wrong" }), /Microsoft could not verify this bot/)
+  assert.equal((await teams.status()).revision, null)
+  await teams.close()
+})
+
+test("Teams set up in Settings: a different app or tenant needs fresh account links", async () => {
+  const bf = botFramework()
+  const teams = new TeamsChat(config.teams, new MemoryStore(), config, {} as WorkspaceSessions, {}, bf.fetcher)
+  assert.equal(await teams.currentInstallation(), appId, "TEAMS_* values keep the app ID as the installation")
+  const first = await teams.save(null, { clientId: appId, tenantId: tenant, clientSecret: "one" })
+  const installation = await teams.currentInstallation()
+  assert.notEqual(installation, appId)
+  const rotated = await teams.save(first.revision, { clientId: appId, tenantId: tenant, clientSecret: "two" })
+  assert.equal(await teams.currentInstallation(), installation)
+  await teams.save(rotated.revision, { clientId: appId, tenantId: "33333333-3333-3333-3333-333333333333", clientSecret: "two" })
+  assert.notEqual(await teams.currentInstallation(), installation)
+  await teams.close()
+})
+
+test("Teams set up in Settings: a webhook verified for the old bot is not handled under its replacement", async () => {
+  const bf = botFramework()
+  const teams = new TeamsChat(undefined, new MemoryStore(), config, {} as WorkspaceSessions, {}, bf.fetcher)
+  const saved = await teams.save(null, { clientId: appId, tenantId: tenant, clientSecret: "one" })
+  const request = { headers: { authorization: bf.token() }, body: JSON.stringify(activity("hello")) }
+  assert.equal(await teams.verifyRequest(request), true)
+  assert.ok((await teams.parseRequest(request)).some(event => event.type !== "ignored"), "the same bot parses its own request")
+  const replayed = { headers: { authorization: bf.token() }, body: JSON.stringify(activity("hello")) }
+  assert.equal(await teams.verifyRequest(replayed), true)
+  // An admin swaps the tenant while the request is between verification and parsing.
+  await teams.save(saved.revision, { clientId: appId, tenantId: "33333333-3333-3333-3333-333333333333", clientSecret: "one" })
+  assert.deepEqual(await teams.parseRequest(replayed), [{ type: "ignored", reason: "installation_changed" }])
+  const unverified = { headers: {}, body: JSON.stringify(activity("hello")) }
+  assert.deepEqual(await teams.parseRequest(unverified), [{ type: "ignored", reason: "installation_changed" }])
+  await teams.close()
 })
