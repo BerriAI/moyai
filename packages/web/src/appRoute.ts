@@ -10,7 +10,7 @@ export type IntegrationCategory = "connectors" | "triggers"
 
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
-  | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; agent: string | null }
+  | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; harnessId: string | null }
   | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
   | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
@@ -22,7 +22,7 @@ export type NavTab = AppRoute["tab"]
 export function defaultRoute(tab: NavTab): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
-    case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", agent: null }
+    case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", harnessId: null }
     case "bots": return { tab, q: "", outcomeId: null, archived: false }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "skills": return { tab, skillName: null, q: "" }
@@ -74,7 +74,8 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       const scope: BoardScope = folderId ? { kind: "project", folderId }
         : view === "unassigned" ? { kind: "unassigned" }
         : { kind: "all" }
-      return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, agent: params.get("agent") || null }
+      const harnessId = (params.get("harness") ?? params.get("agent")) || null
+      return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, harnessId }
     }
     case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null, archived: params.get("view") === "archived" }
     // Automations moved into each bot's settings.
@@ -111,7 +112,7 @@ export function appRouteUrl(
     case "integrations": if (route.category !== "connectors") params.set("tab", route.category); break
   }
   if ("q" in route && route.q && !(route.tab === "skills" && route.skillName)) params.set("q", route.q)
-  if (route.tab === "board" && route.agent) params.set("agent", route.agent)
+  if (route.tab === "board" && route.harnessId) params.set("harness", route.harnessId)
 
   const currentParams = new URLSearchParams(current?.search)
   for (const name of returnParams) {

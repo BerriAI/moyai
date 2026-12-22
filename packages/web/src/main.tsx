@@ -316,7 +316,7 @@ function App({ account, onAccountChange }: {
   const selectTab = (tab: NavTab) => {
     setMobileOpen(false)
     if (routeRef.current.tab === tab) return
-    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", agent: null })
+    if (tab === "board") navigate({ tab, scope: lastBoardScope.current, layout: lastBoardLayout.current, q: "", harnessId: null })
     else if (tab === "settings") navigate({ tab, section: lastSettingsSection.current })
     else navigate(defaultRoute(tab))
   }
@@ -669,7 +669,7 @@ function App({ account, onAccountChange }: {
     return match.id
   }
 
-  // Executes a !model / !agent / !help composer command instead of starting a turn.
+  // Executes a !model / !harness / !help composer command instead of starting a turn.
   const runComposerCommand = async (command: ComposerCommand) => {
     setFeedbackNotice("")
     if (command.action === "help") {
@@ -761,7 +761,7 @@ function App({ account, onAccountChange }: {
       setFeedbackNotice("Thanks — this session is flagged for admin review.")
       return
     }
-    // !model, !agent and !help act on this session instead of starting a turn.
+    // !model, !harness and !help act on this session instead of starting a turn.
     const shared = Boolean(activeSession?.id === activeSessionId && activeSession?.sharedBy)
     const parsed = composerCommand(prompt, mentions, harnesses)
     const command = shared && parsed?.action !== "pin" ? undefined : parsed
@@ -1030,12 +1030,12 @@ function App({ account, onAccountChange }: {
             sidebarCollapsed={boardCollapsed}
             onSelectScope={selectBoardScope}
             search={route.q}
-            harnessFilter={route.agent}
+            harnessFilter={route.harnessId}
             layout={route.layout}
             onLayoutChange={layout => navigate({ ...route, layout })}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
-            onHarnessFilterChange={agent => navigate({ ...route, agent })}
-            onClearFilters={() => navigate({ ...route, q: "", agent: null }, { replace: !route.agent })}
+            onHarnessFilterChange={harnessId => navigate({ ...route, harnessId })}
+            onClearFilters={() => navigate({ ...route, q: "", harnessId: null }, { replace: !route.harnessId })}
             onOpenSession={(id) => {
               navigateSession(id)
               void refreshSessions().catch(() => {})
