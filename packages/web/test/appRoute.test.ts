@@ -17,8 +17,10 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, layout: "board", q: "", agent: null }],
     ["/board?project=folder%2F1&layout=list", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, layout: "list", q: "", agent: null }],
     ["/settings/knowledge", { tab: "settings", section: "knowledge" }],
-    ["/bots", { tab: "bots", q: "" }],
-    ["/bots?q=review", { tab: "bots", q: "review" }],
+    ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
+    ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
+    ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
+    ["/bots?outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: false }],
     ["/skills", { tab: "skills", skillName: null, q: "" }],
     ["/skills?q=helper", { tab: "skills", skillName: null, q: "helper" }],
     ["/skills/v1.0-helper%2F%E2%9C%A8", { tab: "skills", skillName: "v1.0-helper/✨", q: "" }],
@@ -32,6 +34,8 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     assert.deepEqual(parseAppRoute(pathname, search), state, path)
     assert.equal(appRouteUrl(state), path)
   }
+  assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
+  assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
     "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
     "cloud-access", "gateway", "harnesses", "session-defaults", "profiles", "feedback",
