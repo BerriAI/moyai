@@ -1114,14 +1114,19 @@ function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackRetur
   }}</GatewaySignIn>
 }
 
+let chunkReloadPending = false
 const chunkReloadDeps: ChunkReloadDeps = {
   storage: {
     getItem: key => window.sessionStorage.getItem(key),
     setItem: (key, value) => window.sessionStorage.setItem(key, value),
   },
-  reload: () => window.location.reload(),
+  reload: () => {
+    chunkReloadPending = true
+    window.location.reload()
+  },
   now: Date.now,
   href: () => window.location.href,
+  build: import.meta.url,
 }
 installChunkReloadHandlers(window, chunkReloadDeps)
 
@@ -1137,7 +1142,7 @@ const slackReturn = readSlackReturn(slackFragment)
 if (parseSlackReturn(slackFragment)) history.replaceState(history.state, "", location.pathname + location.search)
 
 createRoot(document.getElementById("root")!).render(
-  <ErrorBoundary onError={(error) => { if (isChunkLoadError(error)) reloadOnceOnChunkError(chunkReloadDeps) }}>
+  <ErrorBoundary onError={error => chunkReloadPending || (isChunkLoadError(error) && reloadOnceOnChunkError(chunkReloadDeps))}>
     <BrowserRouter>
       <Root initialSlack={slackReturn} />
     </BrowserRouter>

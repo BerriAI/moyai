@@ -19,6 +19,7 @@ import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
+import { PostgresWebAssets } from "./db/web-assets.js"
 import { GitHubAccess } from "./github.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
@@ -36,6 +37,7 @@ import {
 } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
+import { registerStaticWeb } from "./static-web.js"
 
 it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
   const config = loadConfig({
@@ -238,6 +240,81 @@ describe("built web delivery", () => {
       throw error
     }
   }
+
+  it("serves both builds' assets from either replica during a rolling deploy", {
+    skip: !process.env.MOYAI_TEST_DATABASE_URL,
+  }, async t => {
+    async function replica(version: string) {
+      const dir = await mkdtemp(join(tmpdir(), "moyai-static-rollout-"))
+      t.after(() => rm(dir, { recursive: true, force: true }))
+      const chunk = `assets/PromptInput-${crypto.randomUUID().slice(0, 8)}.js`
+      const script = `export const version = ${JSON.stringify(version)};`
+      const html = `<script type="module" src="/${chunk}"></script>`
+      await mkdir(join(dir, "assets"))
+      await Promise.all([
+        writeFile(join(dir, "index.html"), html),
+        writeFile(join(dir, chunk), script),
+        writeFile(join(dir, chunk + ".br"), brotliCompressSync(script)),
+      ])
+      const server = await createServer({ config: loadConfig({
+        DATABASE_URL: process.env.MOYAI_TEST_DATABASE_URL,
+        MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+      }) })
+      t.after(() => server.close())
+      return { server, chunk, script, html }
+    }
+
+    const old = await replica("old")
+    const next = await replica("next")
+    for (const [page, other] of [[next, old], [old, next]]) {
+      const index = await page.server.app.inject({ url: "/" })
+      assert.equal(index.body, page.html)
+      assert.equal(index.headers["cache-control"], "no-cache")
+      const url = `/${page.chunk}`
+      const script = await other.server.app.inject({ url })
+      assert.equal(script.statusCode, 200)
+      assert.equal(script.body, page.script)
+      assert.equal(script.headers["cache-control"], "public, max-age=31536000, immutable")
+      assert.match(String(script.headers["content-type"]), /^application\/javascript/)
+      const compressed = await other.server.app.inject({ url, headers: { "accept-encoding": "gzip, br" } })
+      assert.equal(compressed.headers["content-encoding"], "br")
+      assert.match(String(compressed.headers.vary), /Accept-Encoding/)
+      assert.equal(brotliDecompressSync(compressed.rawPayload).toString(), page.script)
+      const excluded = await other.server.app.inject({ url, headers: { "accept-encoding": "gzip, identity;q=0" } })
+      assert.equal(excluded.statusCode, 406)
+      assert.equal(excluded.headers["cache-control"], "no-store")
+      const sidecar = await other.server.app.inject({ url: url + ".br" })
+      assert.equal(sidecar.statusCode, 404)
+      assert.equal(sidecar.headers["cache-control"], "no-store")
+    }
+  })
+
+  it("warns when shared web asset renewal fails with Fastify logging disabled", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-static-renewal-"))
+    const app = Fastify({ logger: false })
+    t.after(async () => {
+      await app.close()
+      await rm(dir, { recursive: true, force: true })
+    })
+    await mkdir(join(dir, "assets"))
+    await writeFile(join(dir, "assets", "index-DrSoQojV.js"), "export {};")
+    const pool = new pg.Pool()
+    t.after(() => pool.end())
+    const assets = new PostgresWebAssets(pool)
+    const publish = t.mock.method(assets, "publish", async () => {})
+    const warn = t.mock.method(console, "warn", () => {})
+    t.mock.timers.enable({ apis: ["setInterval"] })
+
+    await registerStaticWeb(app, dir, undefined, assets)
+    const error = new Error("Renewal failed")
+    publish.mock.mockImplementationOnce(async () => { throw error })
+    t.mock.timers.tick(12 * 60 * 60 * 1000)
+    await app.close()
+
+    assert.equal(publish.mock.callCount(), 2)
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [["Failed to renew shared web assets", error]])
+  })
 
   it("revalidates HTML and only marks fingerprinted JS and CSS as immutable", async t => {
     const { server, html } = await fixture(t)
