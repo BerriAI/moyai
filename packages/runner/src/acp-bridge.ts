@@ -648,10 +648,11 @@ function spawnEnvironment(
 
 const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
 
-// The early attach runs before the turn arrives, so it can afford to wait out a
-// slow adapter instead of discarding the prepared process; the finalization
-// attach stays on the tighter bound because the turn is already waiting on it.
-export const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 10_000
+// The early attach runs before the turn arrives, so it may wait out a briefly
+// slow adapter instead of discarding the prepared process, but it must stay
+// short: a turn that lands immediately after queues behind it, so a hung
+// adapter would push time-to-first-response out by the whole deadline.
+export const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 3_000
 const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
