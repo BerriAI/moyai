@@ -1646,8 +1646,10 @@ test("Slack uploads wait for the thread share without publishing again", async t
 test("a requested file posts at the channel root and obeys later corrections", async t => {
   const { app, start, files, store, sends } = await fixture(t)
   const { slackToken, sessionId, runId } = await start()
+  let duringTransfer = async () => {}
   t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
     await new Request(url, init).text()
+    await duringTransfer()
     return new Response("ok")
   })
   const upload = async (requestId: number, target: object) => {
@@ -1674,11 +1676,17 @@ test("a requested file posts at the channel root and obeys later corrections", a
   assert.equal(files.posts[0].initial_comment, "Shipped")
 
   const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
-  await store.appendEvent(sessionId, runId, "user_message", { source: { ...source, ts: "1700.125" }, text: "Use <#C5> instead." })
+  const correct = async (ts: string) => {
+    await store.appendEvent(sessionId, runId, "user_message", { source: { ...source, ts }, text: "Use <#C5> instead." })
+  }
+  await correct("1700.125")
   assert.equal(await upload(4, { topLevel: true }), 403)
   assert.equal(files.posts.length, 1)
   assert.equal(await upload(5, { topLevel: true, requestTs: "1700.125" }), 200)
   assert.equal(files.posts.length, 2)
+  duringTransfer = () => correct("1700.126")
+  assert.equal(await upload(6, { topLevel: true, requestTs: "1700.125" }), 403)
+  assert.equal(files.posts.length, 2, "a correction during the transfer stops publication")
   assert.equal(sends.length, 0)
 })
 
