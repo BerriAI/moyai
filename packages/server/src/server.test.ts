@@ -1637,6 +1637,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
         res.end(JSON.stringify([{ server_id: "mcp-linear", alias: "linear", transport: "sse" }]))
         return
       }
+      if (req.url?.includes("/mcp/discover")) {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify([
+          { name: "linear", description: "Issues", category: "Project management", icon: "linear" },
+          { name: "notion", description: "Docs", category: "Productivity", icon: "notion" },
+        ]))
+        return
+      }
       assert.ok(req.headers["x-moyai-user-id"], "must attach user attribution header")
       assert.ok(req.headers["x-moyai-session-id"], "must attach session attribution header")
       const runId = req.headers["x-moyai-run-id"]
@@ -2023,6 +2031,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(mcpsRes.statusCode, 200)
       assert.equal(mcpsRes.json().mcps.length, 1)
       assert.equal(mcpsRes.json().mcps[0].name, "linear")
+      const catalog = mcpsRes.json().catalog as Array<{ name: string; installed: boolean }>
+      assert.deepEqual(catalog.map(entry => [entry.name, entry.installed]).sort(), [["linear", true], ["notion", false]])
 
       const slackChallenge = await server.app.inject({
         method: "POST",
