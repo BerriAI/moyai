@@ -162,6 +162,9 @@ export interface WorkspaceContext {
   route?(sender: SenderProfile): Promise<ConversationRoute | string | undefined>
   anonymousRoute?(): Promise<ConversationRoute | undefined>
   promptAnonymousLink?(): Promise<void>
+  /** Why the session's next turn is certain to fail; the reply replaces the turn. */
+  turnProblem?(owner: SenderProfile, session: Session): Promise<string | undefined>
+  onRefused?(): void
   linkId?: string | null
   admitted?(): Promise<void>
   onDecision?(reason: "sender_unlinked" | "needs_sign_in" | "link_changed" | "duplicate_message" | "admission_expired"
@@ -1034,6 +1037,7 @@ export class WorkspaceMessages {
         }
       }
       const deadline = Date.now() + turnWaitMs
+      let checked: { settings: string; problem?: string } | undefined
       let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
       for (;;) {
         if (signal.aborted) return context.onDecision?.("shutdown", "ignored")
@@ -1055,6 +1059,12 @@ export class WorkspaceMessages {
           }
           if (!configure && session.status === "archived") throw new SessionBusy()
           try {
+            // Checked once per setting while a busy session is retried, and before
+            // the access checks below because loading the catalog takes time.
+            const settings = JSON.stringify([session.id, session.harnessId, session.modelId])
+            if (context.turnProblem && checked?.settings !== settings) {
+              checked = { settings, problem: await context.turnProblem(owner, session) }
+            }
             const allowed = await route.allowed?.()
             if (allowed === "admission_blocked") return
             if (allowed === false) return context.onDecision?.("not_allowed_to_steer", "ignored")
@@ -1103,6 +1113,11 @@ export class WorkspaceMessages {
               if (outcome === "injected") return context.onDecision?.("direction_injected", "admitted", { sessionId: session.id })
               if (outcome === "pending") throw new SessionBusy()
               if (outcome === "uncertain") return "I couldn’t confirm this direction. Check the session before sending it again."
+            }
+            // A message steered into a running turn above needs no new model or harness.
+            if (checked?.problem) {
+              context.onRefused?.()
+              return checked.problem
             }
             started = await this.sessions.startTurn(turn)
             if (anonymous) await context.promptAnonymousLink?.().catch(() => {})

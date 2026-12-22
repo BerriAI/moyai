@@ -85,6 +85,8 @@ async function installOAuth(workspace: SlackWorkspace, adminId = "admin-1") {
   return workspace.completeOAuth(adminId, "oauth-code", state, stateCookie)
 }
 
+const haikuCatalog = async () => [config.defaultModel, "anthropic/claude-haiku-5-5"].map(id => ({ id, provider: "litellm" }))
+
 async function setup(
   oauthToken: SlackOAuthToken = { botToken: "bot-oauth-token" },
   beforeStartTurn?: (prompt: string) => Promise<void>,
@@ -833,7 +835,7 @@ test("new Slack threads use the linked person's profile unless it is unavailable
   const modelId = "openai/gpt-5.4"
   let offered = [modelId]
   const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, config,
-    async () => offered.map(id => ({ id, provider: "litellm" })))
+    async () => [...offered, config.defaultModel].map(id => ({ id, provider: "litellm" })))
   await signIn("first")
   await link((await send(slackEvent("link")))!.split("`")[1], false)
   const profiles = new ProfileStore(store, new SecretBox(config.sessionSecret))
@@ -3045,7 +3047,7 @@ test("Slack follow-ups wait for session creation when the first mention looks li
 test("Slack opening switch mentions start the first turn with the requested model and harness", async t => {
   const { send, link, starts, signIn, store, turns, workspace } = await setup(
     undefined, undefined, undefined, undefined, async () =>
-      ["anthropic/claude-haiku-latest", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-4-5", "openai/gpt-5", "openai/gpt-5-mini"]
+      [config.defaultModel, "anthropic/claude-haiku-latest", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-4-5", "openai/gpt-5", "openai/gpt-5-mini"]
         .map(id => ({ id, provider: "litellm" })),
   )
   const app = Fastify()
@@ -3088,7 +3090,7 @@ for (const { winningTs, harness } of [
   test(name, { timeout: 5000 }, async t => {
     const modelId = "anthropic/claude-haiku-5-5"
     const { send, link, starts, signIn, turns, sessions, store, workspace, makeWorkspace, delivered } =
-      await setup(undefined, undefined, undefined, undefined, async () => [{ id: modelId, provider: "litellm" }])
+      await setup(undefined, undefined, undefined, undefined, async () => [modelId, config.defaultModel].map(id => ({ id, provider: "litellm" })))
     if (harness) turns.switchHarness = sessions.switchHarness.bind(sessions)
     t.mock.method(WebClient.prototype, "apiCall", async () => ({ ok: true, messages: [] }))
     const replica = makeWorkspace()
@@ -3150,7 +3152,7 @@ for (const { winningTs, harness } of [
 
 test("Slack owner switch replies wait through a slow session creation", { timeout: 5000 }, async t => {
   const { send, link, starts, signIn, turns, store, workspace, makeWorkspace, delivered } =
-    await setup(undefined, undefined, undefined, undefined, async () => [{ id: "anthropic/claude-haiku-5-5", provider: "litellm" }])
+    await setup(undefined, undefined, undefined, undefined, haikuCatalog)
   const replica = makeWorkspace()
   const app = Fastify()
   const secondApp = Fastify()
@@ -4558,7 +4560,7 @@ test("a thread owner's mentioned !model includes large catalog options without a
   assert.deepEqual(new Set(select.option_groups?.flatMap(group => group.options.map(option => option.value))), new Set(ids))
 })
 
-const opusCatalog = async () => ["anthropic/claude-opus-5-6", "bedrock/anthropic.claude-opus-5-6", "openai/gpt-5", "openai/gpt-5-mini"]
+const opusCatalog = async () => [config.defaultModel, "anthropic/claude-opus-5-6", "bedrock/anthropic.claude-opus-5-6", "openai/gpt-5", "openai/gpt-5-mini"]
   .map(id => ({ id, provider: "litellm" }))
 
 test("a typed model name resolves to its gateway ID, and an unknown one offers the picker", async t => {
@@ -4681,7 +4683,7 @@ test("a mentioned !model opens the thread's session and shows the picker", async
 })
 
 test("all opening pickers show the session link and first task instructions in Slack", async t => {
-  const { send, delivered, starts } = await sharedThread(t, async () => [{ id: "test/model", provider: "litellm" }])
+  const { send, delivered, starts } = await sharedThread(t, async () => [config.defaultModel, "test/model"].map(id => ({ id, provider: "litellm" })))
   for (const [i, command] of ["!agent", "!model", "!profile"].entries()) {
     const fallback = await send(slackEvent(command, "channel", "U2", { ts: `1800.11${i}` }))
     const hint = `Reply in the thread on <https://slack.com/archives/C1/p180011${i}|your original command> to give it a task.`
@@ -4694,7 +4696,7 @@ test("all opening pickers show the session link and first task instructions in S
 })
 
 test("top-level Slack commands reply to the requester without an existing thread", async t => {
-  const { send, delivered, root, reply } = await sharedThread(t, async () => [{ id: "test/model", provider: "litellm" }])
+  const { send, delivered, root, reply } = await sharedThread(t, async () => [config.defaultModel, "test/model"].map(id => ({ id, provider: "litellm" })))
   for (const [i, command] of ["!model", "!harness", "!help"].entries()) {
     assert.ok(await send(slackEvent(command, "channel", "U2", { ts: `1800.12${i}` })))
     const { channel, senderId, threadTs } = delivered.at(-1)!.target
@@ -4843,10 +4845,11 @@ test("signed suggestions search all three menus for the linked thread owner with
   let loads = 0
   const { workspace, root, send, reply, starts, store, responses } = await sharedThread(t, async () => {
     loads++
-    const entries = [...Array.from({ length: 150 }, (_, i) => `a/model-${i}`), "openai/gpt-5", "openai/gpt-5"]
+    const entries = [config.defaultModel, ...Array.from({ length: 150 }, (_, i) => `a/model-${i}`), "openai/gpt-5", "openai/gpt-5"]
       .map(id => ({ id, provider: "litellm" }))
     return [...entries, { id: "unprefixed-model", provider: "openai" }]
   })
+  loads = 0 // Opening the thread checked its model.
   const app = Fastify()
   registerSlackRoutes(app, config, workspace)
   t.after(() => app.close())
@@ -4942,7 +4945,7 @@ test("an owner can switch model and harness from plain Slack replies", async t =
   const { delivered, reply, starts, store, turns, workspace } = await sharedThread(t, async (userId, revision) => {
     assert.equal(userId, user.id)
     assert.equal(revision, "first")
-    return ["anthropic/claude-haiku-4-5", "openai/gpt-5", "openai/gpt-5-mini"].map(id => ({ id, provider: "litellm" }))
+    return [config.defaultModel, "anthropic/claude-haiku-4-5", "openai/gpt-5", "openai/gpt-5-mini"].map(id => ({ id, provider: "litellm" }))
   })
   const app = Fastify()
   registerSlackRoutes(app, config, workspace)
@@ -4993,12 +4996,15 @@ for (const outcome of ["match", "miss", "error"]) test(
   let resume!: () => void
   const resolving = new Promise<void>(resolve => { entered = resolve })
   const gate = new Promise<void>(resolve => { resume = resolve })
+  let opened = false
   const { reply, starts, store, workspace, delivered } = await sharedThread(t, async () => {
+    if (!opened) return haikuCatalog()
     entered()
     await gate
     if (outcome === "error") throw new Error("Model catalog unavailable")
-    return [{ id: "anthropic/claude-haiku-5-5", provider: "litellm" }]
+    return haikuCatalog()
   })
+  opened = true
   const app = Fastify()
   registerSlackRoutes(app, config, workspace)
   t.after(() => app.close())
@@ -5032,7 +5038,7 @@ for (const outcome of ["match", "miss", "error"]) test(
 
 test("Slack Haiku shorthand selects the newest concrete model on the current provider", async t => {
   const ids = [
-    "anthropic/claude-haiku-4-5", "anthropic/claude-haiku-4-5-20251001",
+    config.defaultModel, "anthropic/claude-haiku-4-5", "anthropic/claude-haiku-4-5-20251001",
     "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-latest",
     "bedrock/claude-haiku-latest", "bedrock/anthropic.claude-haiku-5-5",
     ...["", "eu.", "us.", "au.", "apac.", "jp.", "ca.", "in.", "global.", "us-gov."]
@@ -5075,11 +5081,14 @@ test("a pending model lookup does not let a later harness command overtake it", 
   let finishLookup!: () => void
   const lookingUp = new Promise<void>(resolve => { startLookup = resolve })
   const lookup = new Promise<void>(resolve => { finishLookup = resolve })
+  let opened = false
   const { delivered, reply, starts, store, turns, workspace } = await sharedThread(t, async () => {
+    if (!opened) return haikuCatalog()
     startLookup()
     await lookup
     return [{ id: "anthropic/claude-haiku-4-5", provider: "litellm" }]
   })
+  opened = true
   const app = Fastify()
   registerSlackRoutes(app, config, workspace)
   t.after(() => app.close())
@@ -5244,7 +5253,7 @@ for (const stage of ["Slack lookup", "grant lock"]) test(`a signed deletion with
 for (const [stage, prompt] of [["createSession", "start"], ["startTurn", "start"], ["startTurn", "switch to haiku"]] as const) {
   test(`the Slack inbox retries a failed ${stage} for "${prompt}" once on another replica`, async t => {
     const { workspace, store, turns, starts, signIn, link, send, delivered, makeWorkspace } = await setup(
-      undefined, undefined, undefined, undefined, async () => [{ id: "anthropic/claude-haiku-5-5", provider: "litellm" }],
+      undefined, undefined, undefined, undefined, haikuCatalog,
     )
     const replica = makeWorkspace()
     const app = Fastify()
@@ -5330,4 +5339,50 @@ test("retrying a Slack feedback delivery preserves the original snapshot and sta
   assert.deepEqual(await store.listSessionFeedback(), [{ ...first, status: "triaged" }])
   await send(reply("1701.102", "!feedback expected a fix", "U3"))
   assert.equal((await store.listSessionFeedback()).length, 2)
+})
+
+test("a message is refused with the reason when the session's model or harness is no longer available", async t => {
+  let ids = ["anthropic/claude-fable-5", "openai/gpt-5"]
+  let unreadable = false
+  const { send, reply, store, starts, delivered } = await sharedThread(t, async () => {
+    if (unreadable) throw new Error("Model catalog unavailable")
+    return ids.map(id => ({ id, provider: "litellm" }))
+  })
+  assert.equal(starts.length, 1)
+  ids = ["openai/gpt-5"]
+  assert.match((await send(reply("1700.101", "keep going", "U2")))!,
+    /didn’t start this.*`anthropic\/claude-fable-5`, which isn’t in the owner’s catalog.*`!model`/)
+  assert.equal(starts.length, 1)
+  // A new thread on the unavailable default is refused where the requester can see it.
+  await send(slackEvent("new task", "channel", "U2", { ts: "1800.400" }))
+  assert.match(delivered.at(-1)!.text, /didn’t start this/)
+  assert.equal(delivered.at(-1)!.target.threadTs, undefined)
+  assert.equal(starts.length, 1)
+  // A catalog that can't be read proves nothing.
+  unreadable = true
+  await send(reply("1700.102", "keep going", "U2"))
+  assert.equal(starts.length, 2)
+  unreadable = false
+  assert.match((await send(reply("1700.103", "!model gpt-5", "U2")))!, /Switching to `openai\/gpt-5`/)
+  await send(reply("1700.104", "keep going", "U2"))
+  assert.equal(starts.length, 3)
+  await store.putSetting("disabled_harnesses", { disabledHarnessIds: ["claude-code"] })
+  assert.match((await send(reply("1700.105", "keep going", "U2")))!,
+    /didn’t start this\. The Claude Code harness is disabled by an administrator.*`!harness`/)
+  assert.equal(starts.length, 3)
+})
+
+test("a saved profile whose model is gone is refused when picked", async t => {
+  let ids = ["anthropic/claude-fable-5", "openai/gpt-5"]
+  const { send, reply, store, starts } = await sharedThread(t, async () => ids.map(id => ({ id, provider: "litellm" })))
+  const { sessionId } = starts[0]
+  await send(reply("1700.101", "!profile save fast", "U2"))
+  await send(reply("1700.102", "!model gpt-5", "U2"))
+  ids = ["openai/gpt-5"]
+  const missing = /couldn’t find model `anthropic\/claude-fable-5` in your catalog/
+  assert.match((await send(reply("1700.103", "!profile fast", "U2")))!, missing)
+  assert.equal((await store.getSession(sessionId))!.modelId, "openai/gpt-5")
+  const before = (await store.listSessions()).length
+  assert.match((await send(slackEvent("!profile fast", "channel", "U2", { ts: "1800.500" })))!, missing)
+  assert.equal((await store.listSessions()).length, before)
 })

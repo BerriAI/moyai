@@ -309,7 +309,8 @@ export class SlackSessionCommands {
       return this.disabledRefusal(catalog, profile.harnessId)
         ?? `This profile uses the harness \`${profile.harnessId}\`, which isn’t available anymore.`
     }
-    return { harnessId: target.id, modelId: profile.modelId }
+    const model = await this.resolveModel(sender, profile.modelId)
+    return "problem" in model ? model.problem : { harnessId: target.id, modelId: model.modelId }
   }
 
   /** Replies for a command that just opened this thread's session with its settings applied. */
@@ -344,6 +345,7 @@ export class SlackSessionCommands {
     }
     if (command.op === "apply") return task
     const list = await this.profile(request, sender, session, catalog, command)
+    if (!list) return task
     return typeof list === "string" ? `${task} ${list}` : ready({ ...list, text: `${task}\n${list.text}` })
   }
 
@@ -396,6 +398,20 @@ export class SlackSessionCommands {
     return { problem: matches.length ? severalModels(wanted, matches) : unknownModel(wanted) }
   }
 
+  /** Why this session's next turn can't run, or undefined. An unreadable catalog proves nothing, so the turn goes ahead. */
+  async turnProblem(owner: SenderProfile, session: Session, threaded: boolean): Promise<string | undefined> {
+    // A bot's model and harness belong to its owner, not to this person.
+    if (session.botId) return
+    const retry = (command: string) =>
+      `${threaded ? "In the thread, the" : "The"} session owner can send \`${command}\` to pick another. Then send your message again.`
+    const catalog = await this.harnessCatalog(session)
+    const refusal = this.disabledRefusal(catalog, session.harnessId)
+    if (refusal) return `I didn’t start this. ${refusal} ${retry("!harness")}`
+    const models = await this.listModels?.(owner.account.userId, owner.account.revision, { fallback: false }).catch(() => undefined)
+    if (!models?.length || models.some(model => model.id === session.modelId)) return
+    return `I didn’t start this. This session uses model \`${session.modelId}\`, which isn’t in the owner’s catalog. ${retry("!model")}`
+  }
+
   private async run(
     request: SlackRequest, sender: SenderProfile, session?: Session, chat?: ChatSwitch, isCurrent?: Admission["current"],
   ): Promise<string | WorkspaceReply | null | undefined> {
@@ -440,7 +456,7 @@ export class SlackSessionCommands {
       command = { ...command, modelId: model.modelId }
     }
     if (!command) return
-    if (command.action === "profile") return this.profile(request, sender, session, catalog, command)
+    if (command.action === "profile") return this.profile(request, sender, session, catalog, command, stale)
     if (command.action === "effort") {
       return command.effort !== undefined
         ? this.setEffort(session, command.effort, sender)
@@ -595,22 +611,26 @@ export class SlackSessionCommands {
   /** Applies a saved profile for the thread owner; shared by the command and the picker's Save button. */
   async applyProfile(
     request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
-    senderId: string, session: Session, profile: SessionProfile, loginRevision?: string,
-  ): Promise<string> {
+    sender: SenderProfile, session: Session, profile: SessionProfile, stale?: () => Promise<boolean>,
+  ): Promise<string | null> {
     const catalog = await this.harnessCatalog(session)
     const target = this.findHarness(catalog, profile.harnessId)
     if (!target) {
       return this.disabledRefusal(catalog, profile.harnessId)
         ?? `This profile uses the harness \`${profile.harnessId}\`, which isn’t available anymore.`
     }
-    if (target.id === session.harnessId) return this.setModel(session, profile.modelId)
-    return this.switchTo(request, senderId, session, target, profile.modelId, loginRevision)
+    if (target.id === session.harnessId && profile.modelId === session.modelId) return this.setModel(session, profile.modelId)
+    const model = await this.resolveModel(sender, profile.modelId, session.modelId)
+    if (await stale?.()) return null
+    if ("problem" in model) return model.problem
+    if (target.id === session.harnessId) return this.setModel(session, model.modelId, undefined, model.known)
+    return this.switchTo(request, sender.senderId, session, target, model.modelId, sender.account.revision)
   }
 
   private async profile(
     request: SlackRequest, sender: SenderProfile, session: Session, catalog: HarnessCatalog,
-    command: SlackCommand & { action: "profile" },
-  ): Promise<string | WorkspaceReply> {
+    command: SlackCommand & { action: "profile" }, stale?: () => Promise<boolean>,
+  ): Promise<string | WorkspaceReply | null> {
     const scope = controlScope(request)
     if (!this.profiles || !scope) return "Profiles aren’t available here."
     const { userId } = sender.account
@@ -629,7 +649,7 @@ export class SlackSessionCommands {
     if (command.op === "apply") {
       const profile = await this.profiles.get(userId, command.name)
       if (!profile) return `No profile named \`${command.name}\`. Send \`!profile\` to see yours.`
-      return this.applyProfile(request, sender.senderId, session, profile, sender.account.revision)
+      return this.applyProfile(request, sender, session, profile, stale)
     }
     const profiles = await this.profiles.all(userId)
     return profileListReply(scope, { harnessId: session.harnessId, modelId: session.modelId }, profiles, name)
