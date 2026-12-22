@@ -13,7 +13,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
-import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
+import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS, DEFAULT_HARNESSES } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
@@ -1183,6 +1183,31 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
     assert.equal((await server.store.getSession(sessionId))?.status, "paused")
     assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
+  })
+
+  it("redelivers the same Always allow decision after governance changes", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    const [run] = await server.store.listRuns(sessionId)
+    await server.store.updateRun(run!.id, { status: "running", finishedAt: null })
+    await server.store.createApproval({
+      id: "ap-redeliver", sessionId, runId: run!.id, toolName: "bash", summary: "execute", input: {},
+      status: "approved", always: true, decidedBy: "user-dev", decidedAt: new Date().toISOString(), createdAt: new Date().toISOString(),
+    })
+    const fetchImpl = globalThis.fetch
+    const decisions: unknown[] = []
+    t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+      if (!String(args[0]).endsWith("/approvals/ap-redeliver/decide")) return fetchImpl(...args)
+      decisions.push(JSON.parse(String(args[1]?.body)))
+      if (decisions.length === 1) throw new Error("response lost")
+      return Response.json({ ok: true })
+    })
+    Object.assign(server.orchestrator, { durable: { getCommandTrace: async () => ({}) } })
+    const deliver = () => server.orchestrator.deliverControl({ id: "ap-redeliver", kind: "approval", runId: run!.id, sessionId })
+    await assert.rejects(deliver(), /response lost/)
+    await server.store.putSetting("harness_permissions", { allowYolo: false })
+    await deliver()
+    assert.deepEqual(decisions, Array(2).fill({ approvalId: "ap-redeliver", approved: true, always: true }))
   })
 
   for (const path of ["interruptSession", "recoverTurn"] as const) {
@@ -3871,6 +3896,19 @@ describe("stale approval expiry", () => {
     const linked = await server.store.getSession(switched.json().session.id)
     assert.equal(linked?.harnessId, "codex")
     assert.equal(linked?.permissionMode, "ask")
+  })
+
+  it("seeds a new session's mode from the harness catalog", async t => {
+    const defaults = DEFAULT_HARNESSES.find(harness => harness.id === "codex")!.defaults!
+    defaults.permissionMode = "ask"
+    t.after(() => { defaults.permissionMode = "yolo" })
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
+    })
+    t.after(() => server.close())
+    const create = (harnessId: string) => server.orchestrator.createSession({ userId: "user-dev", harnessId })
+    assert.equal((await create("codex")).permissionMode, "ask")
+    assert.equal((await create("claude-code")).permissionMode, "yolo")
   })
 
   it("defaults turns to yolo, switches an asking session with Always allow, and honors the governance toggle", async t => {

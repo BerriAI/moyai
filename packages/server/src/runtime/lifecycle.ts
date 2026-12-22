@@ -938,9 +938,10 @@ export class SessionOrchestrator {
   }
 
   private async resolveNewSession(params: NewSession, store = this.store) {
-    if (params.parentSessionId && !params.permissionMode) {
+    if (params.parentSessionId && !params.permissionMode &&
+      (await store.getSession(params.parentSessionId))?.permissionMode === "ask") {
       // A child must not auto-approve what its asking parent would have to ask for.
-      params = { ...params, permissionMode: (await store.getSession(params.parentSessionId))?.permissionMode }
+      params = { ...params, permissionMode: "ask" }
     }
     const { harnessId, modelId } = params
     const policy = await readHarnessPolicy(store, this.harnessSubject(params), this.config)
@@ -973,7 +974,7 @@ export class SessionOrchestrator {
       modelId: params.modelId,
       reasoningEffort: params.reasoningEffort ?? null,
       runtimeProfile: blueprint.runtimeProfile,
-      ...(params.permissionMode && { permissionMode: params.permissionMode }),
+      permissionMode: params.permissionMode ?? harnessDefaults(harness.id).permissionMode,
       status: "idle",
       nativeSessionId: null,
       sandboxId: null,
@@ -3211,8 +3212,9 @@ export class SessionOrchestrator {
           const approval = await this.store.getApproval(command.id)
           if (!approval || approval.runId !== run.id || approval.status === "pending" || approval.status === "expired") return
           const approved = approval.status === "approved"
-          // Forward only the decider's own Always allow choice, never one inferred from the session's mode.
-          const always = approved && approval.always === true && await readYoloAllowed(this.store)
+          // Forward the decider's own Always allow choice exactly as recorded. Governance was checked when it
+          // was made; rechecking here could change a retry, which the runner rejects as a different decision.
+          const always = approved && approval.always === true
           const res = await fetch(`${endpoint}/approvals/${encodeURIComponent(approval.id)}/decide`, {
             ...options,
             headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
