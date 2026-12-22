@@ -96,12 +96,19 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
     }
     const settings = await client.query("SELECT key, value, updated_at FROM app_settings WHERE key = ANY($1)", [[TELEMETRY_SETTINGS_KEY, STATE_KEY]])
     const byKey = new Map(settings.rows.map(row => [row.key as string, row as { value: Record<string, unknown>; updated_at: Date }]))
-    if (byKey.get(TELEMETRY_SETTINGS_KEY)?.value.enabled === false) {
-      await client.query("ROLLBACK")
-      return undefined
-    }
     const stateRow = byKey.get(STATE_KEY)
     const state = (stateRow?.value ?? {}) as HeartbeatState
+    if (byKey.get(TELEMETRY_SETTINGS_KEY)?.value.enabled === false) {
+      // While telemetry is off, keep moving the window boundary so turning it back on
+      // never reports activity from the time it was off.
+      if (state.windowEnd) {
+        await saveState(client, { ...state, windowEnd: new Date(now.getTime() - SETTLE_MS).toISOString() })
+        await client.query("COMMIT")
+      } else {
+        await client.query("ROLLBACK")
+      }
+      return undefined
+    }
     // Wait a full day after first start so admins can turn telemetry off before anything is sent.
     const firstSeen = Date.parse(state.firstSeenAt ?? "")
     if (!state.deploymentId || !Number.isFinite(firstSeen)) {
@@ -153,16 +160,16 @@ export async function sendHeartbeat(pool: Pool, options: HeartbeatOptions): Prom
 }
 
 /**
- * Start of the next window: the end of the previous one, so windows sit back to back.
- * With no earlier window, or after more than 48 hours (server or telemetry off), it
- * covers the 24 hours before `until`.
+ * Start of the next window: the end of the previous one, so windows sit back to back
+ * however long a server was down or an event waited to be delivered (`window_hours`
+ * shows the span). With no earlier window it covers the 24 hours before `until`.
  */
 function windowStart(state: HeartbeatState, until: Date, savedAt?: Date): Date {
   const end = until.getTime()
   const fallback = end - DAY_MS
-  const within = (t: number) => Number.isFinite(t) && t < end && end - t <= MAX_WINDOW_MS
   const windowEnd = Date.parse(state.windowEnd ?? "")
-  if (within(windowEnd)) return new Date(windowEnd)
+  if (Number.isFinite(windowEnd) && windowEnd <= end) return new Date(windowEnd)
+  const within = (t: number) => Number.isFinite(t) && t < end && end - t <= MAX_WINDOW_MS
   // State from before windowEnd existed: the old code claimed the day and counted the
   // 24 hours before that moment, which is when this row was last written.
   const legacyEnd = savedAt?.getTime() ?? NaN

@@ -138,12 +138,16 @@ describe("usage heartbeat", () => {
       const pendingUuid = (await pool.query("SELECT value->'pending'->'event'->>'uuid' AS uuid FROM app_settings WHERE key = 'telemetry.heartbeat'")).rows[0].uuid
       assert.ok(pendingUuid)
       const up = { ...down, endpoint: "https://example.test" }
-      now = start + DAY + 3_600_000
+      // The endpoint stays down for three days; the stored event is delivered as-is.
+      now = start + 4 * DAY
       assert.ok(await sendHeartbeat(pool, up), "retried after the failed send")
       assert.equal(sent.length, 1)
       assert.equal(sent[0].body.uuid, pendingUuid, "same event, so PostHog keeps one copy")
-      now = start + DAY + 2 * 3_600_000
-      assert.equal(await sendHeartbeat(pool, up), undefined, "nothing left to send today")
+      assert.equal(sent[0].body.properties.window_hours, 24)
+      // The next window starts where the delayed one ended, so nothing in between is lost.
+      now = start + 4 * DAY + 3_600_000
+      assert.ok(await sendHeartbeat(pool, up))
+      assert.equal(sent[1].body.properties.window_hours, 73)
     } finally {
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")
       await store.close()
@@ -265,8 +269,10 @@ describe("usage heartbeat", () => {
       assert.equal(sent.length, 1)
 
       await writeTelemetryEnabled(store, true)
+      now = start + 3 * DAY + 3_600_000
       await sendHeartbeat(pool, options)
       assert.equal(sent.length, 2)
+      assert.equal(sent[1].body.properties.window_hours, 1, "the time telemetry was off is not reported")
       assert.equal(sent[1].body.distinct_id, event.distinct_id, "deployment id is stable")
     } finally {
       await pool.query("DELETE FROM app_settings WHERE key IN ('telemetry', 'telemetry.heartbeat')")

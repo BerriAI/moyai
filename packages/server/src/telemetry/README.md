@@ -28,7 +28,7 @@ One `moyai_heartbeat` event, shaped like this:
 ```
 
 - `deployment_id` is a random UUID, created on first start and stored in `app_settings`. It isn't derived from anything about the deployment.
-- Each event covers the time since the previous one (`window_hours`, usually about 24), so windows sit back to back with no overlap or gap. A window ends 10 minutes before the send, by the database clock, so turns still committing are counted next time. The first event, or one after more than 48 hours with no event, covers 24 hours.
+- Each event covers the time since the previous one (`window_hours`, usually about 24), so windows sit back to back with no overlap or gap. A window ends 10 minutes before the send, by the database clock, so turns still committing are counted next time. The first event covers 24 hours. After downtime, or an event that waited to be delivered, the next window just runs longer. While telemetry is turned off the window keeps moving, so turning it back on never reports the off period.
 - `turns` counts agent turns submitted in the window, by when they were submitted, so each turn is counted exactly once. This is daily request volume. Moyai sends model calls to its LiteLLM gateway, so `uses_ai_gateway` is `turns > 0`.
 - MCP and skills are only yes/no: whether the deployment used them at all that day. The server's gateway relay writes a timestamp to `app_settings` when it forwards a LiteLLM MCP tool call or loads a skill from LiteLLM. Built-in Moyai skills don't count. No tool, server or skill names are stored. Each heartbeat clears the timestamps it reported, so a use counts in exactly one event.
 - Every other field is a count, a yes/no flag, the version, or a harness ID.
