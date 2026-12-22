@@ -1169,6 +1169,30 @@ describe("@moyai/server end-to-end lifecycle", () => {
     })
   })
 
+  it("does not back off an idle checkpoint the runner refused before it started", async t => {
+    let attempts = 0
+    const { server, createSource } = await harnessSwitchFixture(t, async () => { attempts++ })
+    const sessionId = await createSource("Start work")
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(0).toISOString() })
+    t.mock.method(console, "warn", () => {})
+    const orchestrator = server.orchestrator as unknown as {
+      sandboxes: { checkActivity: (endpoint: string, headers: Record<string, string>) => Promise<Record<string, unknown>> }
+    }
+    const checkActivity = orchestrator.sandboxes.checkActivity.bind(orchestrator.sandboxes)
+    let busy = true
+    orchestrator.sandboxes.checkActivity = async (endpoint, headers) => {
+      const activity = await checkActivity(endpoint, headers)
+      return busy ? { ...activity, canRelease: false, reason: "Desktop is in use" } : activity
+    }
+
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 0)
+    // The refusal clears on its own, so the next tick checkpoints right away.
+    busy = false
+    assert.equal(await server.orchestrator.reapIdleSessions(), 1)
+    assert.equal(attempts, 1)
+  })
+
   it("does not abort a concurrent harness switch when sandbox_checkpoint_failed lands", async t => {
     const { server, createSource } = await harnessSwitchFixture(t)
     const sessionId = await createSource("Start work")

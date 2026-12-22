@@ -390,7 +390,9 @@ export class SessionOrchestrator {
   private readonly sessionWatches = new Map<string, SessionListWatchState>()
   private reaperTimer: NodeJS.Timeout | null = null
   /** Idle checkpoints that failed, so the reaper backs off instead of retrying every tick. */
-  private readonly idleCheckpointRetries = new Map<string, { sandboxId: string; lastActiveAt: string; failures: number; retryAt: number }>()
+  private readonly idleCheckpointRetries = new Map<string, {
+    sandboxId: string; lastActiveAt: string; failures: number; retryAt: number; renewedAt: number
+  }>()
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
   /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
@@ -3944,13 +3946,23 @@ export class SessionOrchestrator {
     // A retry only applies to the same idle workspace. New activity or a new sandbox starts over.
     const retry = this.idleCheckpointRetries.get(s.id)
     const previousFailures = retry?.sandboxId === s.sandboxId && retry.lastActiveAt === s.lastActiveAt ? retry.failures : 0
-    if (previousFailures && now < retry!.retryAt) return false
+    if (previousFailures && now < retry!.retryAt) {
+      // The reaper may reach the retry a tick or more after retryAt, so keep the lease ahead of it.
+      if (blueprint && now - retry!.renewedAt >= leaseSeconds(blueprint, runtime) * 500) {
+        retry!.renewedAt = now
+        await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, runtime)).catch(() => {})
+      }
+      return false
+    }
     this.idleCheckpointRetries.delete(s.id)
     try {
       await this.checkpointAndRelease(s.id, undefined, true)
       return true
     } catch (error) {
-      if (!isUnusableSandbox(error) && !(error instanceof SandboxNotReady || error instanceof SessionBusy)) {
+      // Refusals before the checkpoint starts (work still active, unfinished run) clear on their own,
+      // so only a failed checkpoint backs off.
+      const refused = (error as { statusCode?: number })?.statusCode === 409 || error instanceof SessionHasUnfinishedRun
+      if (!refused && !isUnusableSandbox(error) && !(error instanceof SandboxNotReady || error instanceof SessionBusy)) {
         // A workspace that cannot be archived fails the same way every time. Retrying each tick keeps the
         // session in "checkpointing" almost continuously, which also blocks deletion. The delay starts when
         // the attempt fails and stays under the renewed lease so the sandbox survives. Each replica keeps
@@ -3958,7 +3970,10 @@ export class SessionOrchestrator {
         const failures = previousFailures + 1
         const capMs = Math.min(IDLE_CHECKPOINT_RETRY_MAX_MS, blueprint ? leaseSeconds(blueprint, runtime) * 500 : IDLE_CHECKPOINT_RETRY_MAX_MS)
         const delayMs = Math.min(IDLE_CHECKPOINT_RETRY_BASE_MS * 2 ** (failures - 1), capMs)
-        this.idleCheckpointRetries.set(s.id, { sandboxId: s.sandboxId, lastActiveAt: s.lastActiveAt, failures, retryAt: Date.now() + delayMs })
+        const failedAt = Date.now()
+        this.idleCheckpointRetries.set(s.id, {
+          sandboxId: s.sandboxId, lastActiveAt: s.lastActiveAt, failures, retryAt: failedAt + delayMs, renewedAt: failedAt,
+        })
       }
       if (isUnusableSandbox(error)) {
         if (await this.forgetDeletedSandbox(s).catch(() => false)) {
@@ -3995,6 +4010,9 @@ export class SessionOrchestrator {
 
   async reapIdleSessions(): Promise<number> {
     await this.sandboxRegistry.refreshIfStale()
+    // Only prune entries that existed before the snapshot. A session created during the sweep can
+    // record a retry through reapAfterTurn without being in this list.
+    const tracked = [...this.idleCheckpointRetries.keys()]
     const sessions = await this.store.listSessions()
     const now = Date.now()
     let released = 0
@@ -4002,7 +4020,7 @@ export class SessionOrchestrator {
       if (await this.reapIdleSession(s, now)) released += 1
     }
     const live = new Set(sessions.map(s => s.id))
-    for (const id of this.idleCheckpointRetries.keys()) if (!live.has(id)) this.idleCheckpointRetries.delete(id)
+    for (const id of tracked) if (!live.has(id)) this.idleCheckpointRetries.delete(id)
     return released
   }
 }
