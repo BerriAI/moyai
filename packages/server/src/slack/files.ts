@@ -254,9 +254,8 @@ async function confirmFileShare(bot: WebClient, fileId: string, channel: string,
 }
 
 async function upload(
-  access: SlackToolAccess, length: number, size: number, stream: Readable, signal: AbortSignal,
+  access: SlackToolAccess, input: z.infer<typeof SlackUpload>, size: number, stream: Readable, signal: AbortSignal,
 ) {
-  const input = await readMetadata(stream, length)
   const { filename, requestId, text, ...target } = input
   const { bot, channel, threadTs, check } = await access.fileTarget(target)
   const span = trace.getActiveSpan()
@@ -365,7 +364,14 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
       try {
         const access = await tools.access(request.headers.authorization)
         if (!access || access.wake) throw denied()
-        return await upload(access, length, size, request.body, signal)
+        const input = await readMetadata(request.body, length)
+        if (!input.channel && !access.origin) {
+          // A web chat has no Slack thread to default to. Finish reading the file first: answering mid-upload can
+          // reset the connection, and the runner would report an unconfirmed Slack delivery.
+          for await (const _ of request.body) signal.throwIfAborted()
+          return await reply.header("x-moyai-slack-upload-error", "destination_required").code(400).send()
+        }
+        return await upload(access, input, size, request.body, signal)
       } catch (error) { return fail(reply, error) }
     })
   })

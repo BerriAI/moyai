@@ -28,6 +28,9 @@ import { slackThreadContext, threadMessage } from "./thread.js"
 import { registerSlackTools } from "./tools.js"
 import { deliverSlackReply, SlackWorkspace } from "./workspace.js"
 
+// Tests replace the global, so keep the original for calls to a listening server.
+const realFetch = globalThis.fetch
+
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
   MOYAI_TEMPORAL_ENABLED: "false", MOYAI_SESSION_SECRET: "unit-test-only-secret-32-characters-long",
@@ -2452,6 +2455,32 @@ test("web turns require explicit, shared channels even with a Slack-like session
   const failed = await call(5, "list_channels", {})
   assert.ok(failed.isError)
   assert.doesNotMatch(JSON.stringify(failed), /private Slack diagnostic/)
+  await complete()
+})
+
+test("a file sent from a web chat with no Slack thread always gets a clear answer, never an unconfirmed delivery", async t => {
+  const { start, app, files, complete } = await fixture(t)
+  const turn = await start(false)
+  const url = await app.listen({ port: 0, host: "localhost" })
+  const file = Buffer.alloc(2 * 1024 * 1024, 7)
+  // Stream over a real connection, as the runner does: a reply sent before the file is read can reset it.
+  for (let requestId = 1; requestId <= 5; requestId++) {
+    const metadata = Buffer.from(JSON.stringify({ requestId, filename: "plot.png" }))
+    const response = await realFetch(url + "/api/internal/slack/upload", {
+      method: "POST", duplex: "half",
+      headers: {
+        authorization: "Bearer " + turn.slackToken, "content-type": "application/vnd.moyai.slack-file",
+        "content-length": String(metadata.length + file.length), "x-moyai-upload-length": String(metadata.length),
+      },
+      body: (async function* () {
+        yield metadata
+        for (let at = 0; at < file.length; at += 65_536) yield file.subarray(at, at + 65_536)
+      })(),
+    } as unknown as RequestInit)
+    assert.equal(response.status, 400)
+    assert.equal(response.headers.get("x-moyai-slack-upload-error"), "destination_required")
+  }
+  assert.equal(files.posts.length, 0)
   await complete()
 })
 
