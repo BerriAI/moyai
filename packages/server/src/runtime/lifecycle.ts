@@ -2051,7 +2051,7 @@ export class SessionOrchestrator {
     const automation = run.initiatorSource === "automation"
     const userId = humanRunPrincipal(run)
     const { teamId, interactive } = actor
-    const { history, mentions, before, source, uploads, delegateMcp } = await withSpan("moyai.sandbox.turn_context",
+    const { history, mentions, before, source, uploads, delegateMcp, agentStarted } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
       () => this.turnContext(run))
     const policy = await BotPolicy.load(this.store, session)
@@ -2092,7 +2092,8 @@ export class SessionOrchestrator {
       (interactive || taskMcp || (policy && userId)) && (policy || !session.botId)
         ? knowledgeAccess(this.config, this.store, this.gateway, session, run, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined)
         : undefined,
-      responsePreferencePrompt(this.store, userId),
+      // A turn another turn started keeps the owner principal for its grants, but nobody sent it.
+      responsePreferencePrompt(this.store, agentStarted ? null : userId),
     ])
     const access = policy ? policy.withholdUnusable(granted) : granted
     if ((workspace?.slackToken || access.gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
@@ -3062,7 +3063,8 @@ export class SessionOrchestrator {
     }
     const uploads = prompt?.uploads ? Upload.array().parse(prompt.uploads) : undefined
     const origin = prompt?.taskOrigin as TurnInput["taskOrigin"]
-    return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined, delegateMcp: origin?.delegateMcp === true }
+    return { history: history.reverse(), mentions, before, uploads, source: prompt?.source ?? undefined, delegateMcp: origin?.delegateMcp === true,
+      agentStarted: !!origin?.parentRunId }
   }
 
   async deleteSession(sessionId: string) {

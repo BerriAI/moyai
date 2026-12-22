@@ -1,4 +1,5 @@
 import { wakePrefix } from "../runtime/tasks.js"
+import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import assert from "node:assert/strict"
 import { createHmac, randomBytes } from "node:crypto"
 import { EventEmitter, once } from "node:events"
@@ -509,6 +510,8 @@ describe("control plane orchestration MCP", () => {
       await fakeRunner.close()
     })
 
+    await writeOrganizationInstructions(store, "Link the ticket in every pull request.")
+    await writeResponsePreference(store, "alex", "Reply to me in under 25 words.")
     const parent = await orchestrator.createSession({ userId: "alex", title: "Parent Orchestrator" })
     await activeRun(store, parent.id, "run-parent")
     const call = toolCaller(app, config, store)
@@ -531,6 +534,9 @@ describe("control plane orchestration MCP", () => {
     const childTurn = turns[0]!
     assert.equal(childTurn.initiatorUserId, "alex")
     assert.ok(childTurn.orchestration)
+    // Nobody sent the child's turn, so it gets the organization's instructions without alex's preferences.
+    assert.match(childTurn.prompt, /Link the ticket in every pull request\./)
+    assert.ok(!childTurn.prompt.includes("25 words"))
     assert.ok(childTurn.sessionLookup)
     assert.ok(childTurn.acpPeerToken)
     const marked = await store.turnStart(childId, created.run.id as string)
