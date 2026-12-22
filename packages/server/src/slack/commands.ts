@@ -242,6 +242,13 @@ export class SlackSessionCommands {
     return `The ${disabled.name} harness is disabled by an administrator. Available harnesses: ${this.available(catalog)}.`
   }
 
+  /** Why a switch was refused, plus the settings the session keeps. Loading catalogs takes time, so those are read fresh. */
+  private async refused(session: Session, problem: string) {
+    const { harnessId, modelId } = await this.store.getSession(session.id) ?? session
+    const name = this.allHarnesses().find(harness => harness.id === harnessId)?.name ?? harnessId
+    return `${problem} Your session stays on ${name} with model \`${modelId}\`.`
+  }
+
   isChatCommand(text: string) {
     const chat = chatSwitch(text)
     return Boolean(chat && (chat.kind || matchHarness(this.allHarnesses(), chat.target)
@@ -446,12 +453,16 @@ export class SlackSessionCommands {
     if (chat) {
       const resolved = await this.resolveChatSwitch(catalog, chat, sender, session.modelId)
       if (await stale()) return null
-      if (!resolved || typeof resolved === "string") return resolved
+      if (!resolved) return
+      if (typeof resolved === "string") return this.refused(session, resolved)
       command = resolved
     } else if ((command?.action === "model" || command?.action === "agent") && command.modelId && command.modelId !== session.modelId) {
       const model = await this.resolveModel(sender, command.modelId, session.modelId)
       if (await stale()) return null
-      if ("problem" in model) return withNotice(model.problem, await this.modelPicker(scope, sender, session, catalog, model.problem))
+      if ("problem" in model) {
+        const refusal = await this.refused(session, model.problem)
+        return withNotice(refusal, await this.modelPicker(scope, sender, session, catalog, refusal))
+      }
       known = model.known
       command = { ...command, modelId: model.modelId }
     }
@@ -473,8 +484,8 @@ export class SlackSessionCommands {
     }
     const target = this.findHarness(catalog, command.harnessId)
     if (!target) {
-      return this.disabledRefusal(catalog, command.harnessId)
-        ?? `I don’t know the harness \`${command.harnessId}\`. Available harnesses: ${this.available(catalog)}.`
+      return this.refused(session, this.disabledRefusal(catalog, command.harnessId)
+        ?? `I don’t know the harness \`${command.harnessId}\`. Available harnesses: ${this.available(catalog)}.`)
     }
     if (target.id === session.harnessId) {
       if (command.modelId) return this.setModel(session, command.modelId, undefined, known)
@@ -599,8 +610,8 @@ export class SlackSessionCommands {
     const catalog = await this.harnessCatalog(sender.account)
     const target = this.findHarness(catalog, pick.harnessId)
     if (!target) {
-      return this.disabledRefusal(catalog, pick.harnessId)
-        ?? `I don’t know the harness \`${pick.harnessId}\`. Available harnesses: ${this.available(catalog)}.`
+      return this.refused(session, this.disabledRefusal(catalog, pick.harnessId)
+        ?? `I don’t know the harness \`${pick.harnessId}\`. Available harnesses: ${this.available(catalog)}.`)
     }
     if (target.id === session.harnessId) {
       return `Already running ${target.name} with model \`${session.modelId}\`. Tap a different harness or pick a model.`
@@ -616,12 +627,12 @@ export class SlackSessionCommands {
     const catalog = await this.harnessCatalog(session)
     const target = this.findHarness(catalog, profile.harnessId)
     if (!target) {
-      return this.disabledRefusal(catalog, profile.harnessId)
-        ?? `This profile uses the harness \`${profile.harnessId}\`, which isn’t available anymore.`
+      return this.refused(session, this.disabledRefusal(catalog, profile.harnessId)
+        ?? `This profile uses the harness \`${profile.harnessId}\`, which isn’t available anymore.`)
     }
     const model = await this.resolveModel(sender, profile.modelId, session.modelId)
     if (await stale?.()) return null
-    if ("problem" in model) return model.problem
+    if ("problem" in model) return this.refused(session, model.problem)
     // The session's model can change while the catalog loads.
     const latest = await this.store.getSession(session.id)
     if (!latest) return null

@@ -4456,8 +4456,8 @@ test("Slack pickers and switches skip harnesses an admin disabled", async t => {
   turns.switchHarness = async () => assert.fail("a disabled harness must not switch")
   await store.putSetting("disabled_harnesses", { disabledHarnessIds: ["codex"] })
   assert.match((await send(reply("1700.101", "!agent codex", "U2")))!,
-    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `pi`, `custom`\./)
-  assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex harness is disabled by an administrator/)
+    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `pi`, `custom`\. Your session stays on Claude Code with model `/)
+  assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex harness is disabled by an administrator.*Your session stays on Claude Code/)
   assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `pi`, `custom`\./)
   const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const agents = await workspace.suggestOptions({
@@ -4570,7 +4570,8 @@ test("a typed model name resolves to its gateway ID, and an unknown one offers t
   assert.match((await send(reply("1700.101", "!model claude-opus-9", "U2")))!, /couldn’t find model `claude-opus-9`/)
   assert.equal(await current(), before)
   const blocks = delivered.at(-1)!.blocks as KnownBlock[]
-  assert.match(JSON.stringify(blocks[0]), /couldn’t find model/)
+  assert.ok(JSON.stringify(blocks[0]).includes(
+    `I couldn’t find model \`claude-opus-9\` in your catalog. Your session stays on Claude Code with model \`${before}\`.`))
   assert.ok(blocks.some(block => block.block_id === `moyai_pick_model:${root}`))
   assert.match((await send(reply("1700.102", "!model gpt", "U2")))!, /Several models match `gpt`/)
   assert.equal(await current(), before)
@@ -5058,7 +5059,8 @@ test("Slack Haiku shorthand selects the newest concrete model on the current pro
   await signedEvent(app, reply("1700.201", "switch to haiku", "U3", "message"))
   assert.equal(delivered.at(-1)?.text, "Only the session owner can change the harness or model.")
   await signedEvent(app, reply("1700.202", "switch to sonnet", "U2"))
-  assert.equal(delivered.at(-1)?.text, "I couldn’t find model `sonnet` in your catalog.")
+  assert.equal(delivered.at(-1)?.text,
+    `I couldn’t find model \`sonnet\` in your catalog. Your session stays on Claude Code with model \`${config.defaultModel}\`.`)
   await signedEvent(app, reply("1700.203", "switch to haiku", "U2"))
   assert.match(delivered.at(-1)!.text, /Switching to `anthropic\/claude-haiku-5-5`/)
   assert.equal((await store.getSession(sourceId))?.modelId, "anthropic/claude-haiku-5-5")
@@ -5185,7 +5187,8 @@ test("ordinary switch instructions still reach the harness when model discovery 
   await send(reply("1700.201", "switch to release", "U2", "message"))
   assert.equal(starts.at(-1)?.message?.text, "switch to release")
   await send(reply("1700.202", "switch the model to haiku", "U2", "message"))
-  assert.equal(delivered.at(-1)?.text, "I couldn’t load your model catalog. Try again in a moment.")
+  assert.equal(delivered.at(-1)?.text,
+    `I couldn’t load your model catalog. Try again in a moment. Your session stays on Claude Code with model \`${config.defaultModel}\`.`)
   assert.equal(starts.length, 2)
 })
 
@@ -5382,10 +5385,13 @@ test("a saved profile whose model is gone is refused when picked", async t => {
   // Also refused when the session already runs that model.
   assert.match((await send(reply("1700.1015", "!profile fast", "U2")))!, missing)
   await send(reply("1700.102", "!model gpt-5", "U2"))
-  assert.match((await send(reply("1700.103", "!profile fast", "U2")))!, missing)
+  assert.match((await send(reply("1700.103", "!profile fast", "U2")))!,
+    /couldn’t find model `anthropic\/claude-fable-5` in your catalog\. Your session stays on Claude Code with model `openai\/gpt-5`\./)
   assert.equal((await store.getSession(sessionId))!.modelId, "openai/gpt-5")
   const before = (await store.listSessions()).length
-  assert.match((await send(slackEvent("!profile fast", "channel", "U2", { ts: "1800.500" })))!, missing)
+  const opening = (await send(slackEvent("!profile fast", "channel", "U2", { ts: "1800.500" })))!
+  assert.match(opening, missing)
+  assert.doesNotMatch(opening, /stays on/)
   assert.equal((await store.listSessions()).length, before)
 })
 
