@@ -3467,6 +3467,7 @@ export class SessionOrchestrator {
     const linked = this.newSession({
       ...resolved,
       title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
+      titleEdited: source.titleEdited,
       folderId: source.folderId,
       linkedFromSessionId: source.id,
     })

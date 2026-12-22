@@ -3201,6 +3201,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(sw1.statusCode, 201)
     const s1 = sw1.json().session as { id: string; title: string }
     assert.equal(s1.title, "Fix parser (draft) (codex)")
+    // A title chosen at creation stays chosen on the linked session.
+    assert.equal((await server.store.getSession(s1.id))?.titleEdited, true)
 
     const sw2 = await server.app.inject({
       method: "POST",

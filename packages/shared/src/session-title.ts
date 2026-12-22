@@ -39,7 +39,7 @@ export function readableTitle(text: string, max = SESSION_TITLE_MAX_CHARS): stri
   const clean = text.slice(0, MAX_SOURCE_CHARS).replace(/[\ud800-\udbff]$/, "")
     .replace(/&(amp|lt|gt|quot|#39);/g, entity => entities[entity])
     .replace(/<([^<>|\s]+)\|([^<>]+)>/g, (_, target: string, label: string) => target.startsWith("@") ? "" : target.startsWith("#") ? `#${label}` : label)
-    .replace(/<[@!][^<>]*>/g, "")
+    .replace(/<[@!#][^<>]*>/g, "")
     // Older titles were cut mid-link, so the closing bracket may be missing.
     .replace(/<?(https?:\/\/[^\s<>|]+)>?/g, (_, url: string) => {
       // Punctuation after a link, such as the ")" closing a Markdown link, is not part of it.
@@ -48,12 +48,14 @@ export function readableTitle(text: string, max = SESSION_TITLE_MAX_CHARS): stri
       return shortLink(url.slice(0, end)) + url.slice(end)
     })
     .replace(/(^|\s):[a-z0-9][a-z0-9_+-]*:(?=\s|$)/gi, "$1")
-    .replace(/[*`]/g, "")
+    // Emphasis markers only; a lone "*" in a glob or product stays.
+    .replace(/(^|\s)\*([^*\s](?:[^*]*[^*\s])?)\*(?=$|[\s.,;:!?)])/g, "$1$2")
+    .replace(/`/g, "")
     .replace(/\s+/g, " ")
     .trim()
   const chars = Array.from(clean)
   if (chars.length <= max) return clean
-  const cut = chars.slice(0, max - 1).join("")
+  const cut = chars.slice(0, max - 1)
   const space = cut.lastIndexOf(" ")
-  return `${(space > max / 2 ? cut.slice(0, space) : cut).replace(/[\s,.;:!?-]+$/, "")}…`
+  return `${(space > max / 2 ? cut.slice(0, space) : cut).join("").replace(/[\s,.;:!?-]+$/, "")}…`
 }

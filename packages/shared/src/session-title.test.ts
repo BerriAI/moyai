@@ -20,6 +20,7 @@ describe("readableTitle", () => {
     assert.equal(readableTitle("<https://moyai.internal.litellm.ai/sessions/sess"), "moyai.internal.litellm.ai")
     assert.equal(readableTitle("&lt;https://github.com/BerriAI/moyai/issues/3&gt; *please* fix `this`"), "BerriAI/moyai#3 please fix this")
     assert.equal(readableTitle("meet at 10:30 tomorrow"), "meet at 10:30 tomorrow")
+    assert.equal(readableTitle("<#C123> delete *.log files, 2 * 3 is *six*"), "delete *.log files, 2 * 3 is six")
     assert.equal(readableTitle("see [PR](https://github.com/BerriAI/moyai/pull/12). Also https://github.com/BerriAI/moyai/issues/3, ok"),
       "see [PR](BerriAI/moyai#12). Also BerriAI/moyai#3, ok")
   })
@@ -36,5 +37,7 @@ describe("readableTitle", () => {
     assert.ok(Array.from(title).length <= 64)
     assert.equal(readableTitle("x".repeat(70), 10), `${"x".repeat(9)}…`)
     assert.equal(Array.from(readableTitle("😀".repeat(70), 10)).length, 10)
+    // Emoji count as one character when finding the last space.
+    assert.equal(readableTitle(`ab ${"😀".repeat(4)} ${"x".repeat(20)}`, 12), `ab ${"😀".repeat(4)}…`)
   })
 })
