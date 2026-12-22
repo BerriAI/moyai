@@ -1,8 +1,8 @@
-# Commit
+# Moyai
 
 Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, Pi, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
-**Installing Commit?** [Deploy Commit](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
+**Installing Moyai?** [Deploy Moyai](docs/deploy.md) on Kubernetes with one script, then connect [Microsoft Entra ID](docs/connect-entra.md) or [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
 ## Architecture
 
@@ -11,7 +11,7 @@ packages/
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
   server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
-  web/      # Commit React 19 / Vite / Tailwind / shadcn UI
+  web/      # Moyai React 19 / Vite / Tailwind / shadcn UI
 charts/
   moyai/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
 ```
@@ -19,7 +19,7 @@ charts/
 ### Runtime Profiles
 
 - **Portable Kubernetes (`portable`, default)**: Warm Kubernetes Pod pool via OpenSandbox (`@alibaba-group/opensandbox`) or namespace-local StatefulSet warm endpoints. Works on any standard EKS/GKE/AKS cluster without KVM or privileged host access.
-- **Fast Sandbox (`fast-sandbox`, optional)**: Same Commit control plane and runner protocol backed by Firecracker microVM slots (`charts/moyai/values-fast-sandbox.yaml`).
+- **Fast Sandbox (`fast-sandbox`, optional)**: Same Moyai control plane and runner protocol backed by Firecracker microVM slots (`charts/moyai/values-fast-sandbox.yaml`).
 
 ### Core Guarantees
 
@@ -38,7 +38,7 @@ npm test
 npm run build
 ```
 
-Commit runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
+Moyai runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
 
 ```bash
 export DATABASE_URL=postgresql://localhost:5432/moyai
@@ -55,7 +55,7 @@ In a Codex or Claude Code chat, use **Computer** to watch the sandbox desktop, t
 
 ### Skills and connectors
 
-Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select **Add skill** to see how to register a skill in LiteLLM Skills Hub. A LiteLLM proxy admin reviews submissions from internal users. After publication, select **Refresh** in Commit.
+Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select **Add skill** to see how to register a skill in LiteLLM Skills Hub. A LiteLLM proxy admin reviews submissions from internal users. After publication, select **Refresh** in Moyai.
 
 Select a skill to preview it, then choose **Use in chat**. You can also type `/` to pick a skill or `@` to mention a connector. Check that its name appears in blue before sending.
 
