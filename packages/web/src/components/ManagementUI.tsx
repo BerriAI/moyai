@@ -1,6 +1,7 @@
 import React from "react"
 import { Dialog } from "radix-ui"
 import { AlertCircle, Check, ChevronDown, Copy, Search, X, type LucideIcon } from "lucide-react"
+import { useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query"
 import { Button } from "@/components/ui/button"
 import "./management.css"
 
@@ -80,14 +81,28 @@ export function Select(props: React.ComponentProps<"select">) {
 
 export function errorMessage(error: unknown) { return error instanceof Error ? error.message : "Something went wrong. Please try again." }
 
-export function useLoad<T>(load: () => Promise<T>) {
-  const [data, setData] = React.useState<T>()
-  const [error, setError] = React.useState("")
-  const refresh = React.useCallback(async () => {
-    try { setData(await load()); setError("") } catch (err) { setError(errorMessage(err)) }
-  }, [load])
-  React.useEffect(() => { void refresh() }, [refresh])
-  return { data, setData, error, refresh }
+/**
+ * Server data for a view, read through the account's query cache. A revisit shows the last result at once and
+ * refreshes it in the background. Pass `keep: false` where the data seeds a form: the result is then dropped
+ * when the view closes, so a form never starts from an older answer.
+ * Reading the abort signal ties a read to the visit that started it: leaving the view drops that read.
+ */
+export function useLoad<T>(queryKey: QueryKey, load: (signal: AbortSignal) => Promise<T>, { keep = true, enabled = true } = {}) {
+  const queryClient = useQueryClient()
+  const query = useQuery({ queryKey, queryFn: ({ signal }) => load(signal), enabled, ...(keep ? {} : { gcTime: 0 }) })
+  const key = React.useRef(queryKey)
+  key.current = queryKey
+  // A write shows its own response. A read still in flight started before the write, so it is replaced.
+  const setData = React.useCallback((next: T | ((current: T | undefined) => T | undefined)) => {
+    const filter = { queryKey: key.current, exact: true }
+    queryClient.setQueryData<T>(key.current, next)
+    if (queryClient.isFetching(filter)) void queryClient.invalidateQueries(filter)
+  }, [queryClient])
+  // An error from an earlier visit is not shown while this visit's read is still running.
+  const error = query.error && !query.isFetching ? errorMessage(query.error) : ""
+  const { refetch } = query
+  const refresh = React.useCallback(async () => { await refetch() }, [refetch])
+  return { data: query.data, setData, error, refresh, loading: query.isPending, refreshing: query.isFetching }
 }
 
 export function CopyValue({ value, label, multiline = false }: { value: string; label: string; multiline?: boolean }) {

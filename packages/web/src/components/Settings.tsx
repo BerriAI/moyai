@@ -159,7 +159,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
 }
 
 function OnePasswordSettings() {
-  const { data, setData, error, refresh } = useLoad(api.onePassword)
+  const { data, setData, error, refresh } = useLoad(["onepassword"], api.onePassword)
   const [dialog, setDialog] = React.useState<"token" | "disconnect" | null>(null)
   const [failure, setFailure] = React.useState("")
   const [busy, setBusy] = React.useState(false)
@@ -350,7 +350,7 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
 }
 
 function TeamSettings() {
-  const { data: team, error, refresh } = useLoad<TeamView>(api.team)
+  const { data: team, error, refresh } = useLoad<TeamView>(["team"], api.team)
   const [search, setSearch] = React.useState("")
   const shown = team?.members.filter(member =>
     `${member.name} ${member.email} ${member.role}`.toLowerCase().includes(search.trim().toLowerCase())) ?? []
@@ -359,7 +359,7 @@ function TeamSettings() {
       {team.alias ?? team.id}{team.alias && <> · {team.id}</>}
     </span>}</PanelHeader>
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
-    {!team && !error && <p role="status">Loading team…</p>}
+    {!team && !error && <p className="loading-hint" role="status">Loading team…</p>}
     {team && !team.id && <EmptyState icon={Users} title="No team assigned"
       description="Ask an admin to check your team or SSO group." />}
     {team?.id && <div className="management-toolbar">
@@ -411,7 +411,7 @@ function RolesSettings() {
 type UserDialog = { kind: "add" } | { kind: "edit"; user: MoyaiUser } | { kind: "remove"; user: MoyaiUser }
 
 function UsersSettings({ currentUserId, passwordAccounts }: { currentUserId?: string; passwordAccounts: boolean }) {
-  const { data, setData, error, refresh } = useLoad(api.listUsers)
+  const { data, setData, error, refresh } = useLoad(["users"], api.listUsers)
   const [search, setSearch] = React.useState("")
   const [dialog, setDialog] = React.useState<UserDialog | null>(null)
   const [actionError, setActionError] = React.useState("")
@@ -550,7 +550,7 @@ function HarnessSettings({ directory, defaults, onChanged }: { directory: boolea
 }
 
 function HarnessAvailability({ onChanged }: { onChanged: () => Promise<void> }) {
-  const { data, error } = useLoad(api.listTeams)
+  const { data, error } = useLoad(["teams"], api.listTeams, { keep: false })
   const [teamId, setTeamId] = React.useState("")
   const [role, setRole] = React.useState<UserRole>("member")
   const scope = React.useMemo(() => teamId ? { teamId, role } : undefined, [teamId, role])
@@ -578,7 +578,7 @@ function HarnessAvailability({ onChanged }: { onChanged: () => Promise<void> }) 
 
 function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChanged: () => Promise<void> }) {
   const load = React.useCallback(() => api.harnessSettings(scope), [scope])
-  const { data, setData, error } = useLoad(load)
+  const { data, setData, error } = useLoad(["harness-settings", scope ?? null], load)
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
   const [saved, setSaved] = React.useState(false)
@@ -637,7 +637,7 @@ function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChan
 
   return <>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
-    {!data && !error && <p role="status">Loading harnesses…</p>}
+    {!data && !error && <p className="loading-hint" role="status">Loading harnesses…</p>}
     {data && <div className="settings-card">
       <table className="settings-table">
         <thead><tr><th>Harness</th><th>Status</th>{!scope && <th>Settings</th>}</tr></thead>
@@ -698,7 +698,7 @@ function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChan
 }
 
 function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary, "id" | "alias">) => void }) {
-  const { data, error, refresh } = useLoad(api.listTeams)
+  const { data, error, refresh } = useLoad(["teams"], api.listTeams, { keep: false })
   const teams = data?.teams ?? []
   return <section className="settings-section">
     <PanelHeader title="Teams"
@@ -747,7 +747,7 @@ function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: P
 }
 
 function TelemetrySettings() {
-  const { data, setData, error } = useLoad(api.telemetrySettings)
+  const { data, setData, error } = useLoad(["telemetry-settings"], api.telemetrySettings)
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
 
@@ -760,7 +760,7 @@ function TelemetrySettings() {
     <PanelHeader title="Telemetry"
       description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
-    {!data && !error && <p role="status">Loading telemetry settings…</p>}
+    {!data && !error && <p className="loading-hint" role="status">Loading telemetry settings…</p>}
     {data && <div className="settings-card">
       <label className="management-check">
         <input type="checkbox" checked={data.enabled} disabled={busy} aria-label="Send anonymous usage telemetry"
@@ -778,7 +778,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
   modelsError: string
   onSave: () => Promise<void>
 }) {
-  const { data, setData, error } = useLoad(api.sessionDefaults)
+  const { data, setData, error } = useLoad(["session-defaults"], api.sessionDefaults)
   const [draft, setDraft] = React.useState<Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>>({})
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
@@ -846,7 +846,7 @@ function reportedAt(createdAt: string) {
 }
 
 function FeedbackSettings() {
-  const { data, setData, error } = useLoad(api.listFeedback)
+  const { data, setData, error } = useLoad(["feedback"], api.listFeedback)
   const [actionError, setActionError] = React.useState("")
   const rows = data?.feedback ?? []
 
@@ -895,7 +895,7 @@ function FeedbackSettings() {
 }
 
 function PersonalGateway({ accountId }: { accountId: string }) {
-  const { data, error } = useLoad(api.personalGateway)
+  const { data, error } = useLoad(["personal-gateway"], api.personalGateway, { keep: false })
   const [busy, setBusy] = React.useState(false)
   const [problem, setProblem] = React.useState("")
   const [key, setKey] = React.useState("")
@@ -940,7 +940,7 @@ function GatewaySettings({ accountId, onSave, signedInWithSso }: {
   onSave: (settings: GatewaySettingsView) => void
   signedInWithSso: boolean
 }) {
-  const { data: settings, setData, error } = useLoad<GatewaySettingsView>(api.gatewaySettings)
+  const { data: settings, setData, error } = useLoad<GatewaySettingsView>(["gateway-settings"], api.gatewaySettings, { keep: false })
   const [saved, setSaved] = React.useState(false)
   return <section className="settings-section">
     <PanelHeader title="AI Gateway">
@@ -1027,7 +1027,7 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
 }
 
 function SsoSettings() {
-  const { data: settings, setData, error } = useLoad<SsoSettingsView>(api.ssoSettings)
+  const { data: settings, setData, error } = useLoad<SsoSettingsView>(["sso-settings"], api.ssoSettings, { keep: false })
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
   const [saved, setSaved] = React.useState("")

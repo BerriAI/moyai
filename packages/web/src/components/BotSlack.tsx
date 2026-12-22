@@ -161,8 +161,8 @@ function SlackPicker({ botId, kind, access, save, onClose }: {
 }) {
   const members = kind === "members"
   const joining = kind === "join"
-  const { data, setData, refresh, error: loadError } = useLoad(React.useCallback(
-    () => api.botSlackChoices(botId, members ? "members" : "channels"), [botId, members]))
+  const { data, setData, refresh, error: loadError } = useLoad(
+    ["bot-slack-choices", botId, members ? "members" : "channels"], () => api.botSlackChoices(botId, members ? "members" : "channels"))
   const [selected, setSelected] = React.useState<string[]>(joining ? [] : access[kind])
   const [search, setSearch] = React.useState("")
   const [busy, setBusy] = React.useState(false)

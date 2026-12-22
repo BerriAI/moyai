@@ -19,7 +19,7 @@ function ConnectorTools({ server, selected, onChange }: {
   const [expanded, setExpanded] = React.useState(false)
   const [query, setQuery] = React.useState("")
   const needsConnection = server.userConnection === "needed"
-  const { data, error, refresh } = useMcpCatalog(api.listGatewayTools, server.id, expanded && !needsConnection)
+  const { data, error, refresh } = useMcpCatalog("gateway-tools", api.listGatewayTools, server.id, expanded && !needsConnection)
   const tools = data?.tools
   const search = query.trim().toLowerCase()
   const available = new Set(tools?.map(tool => tool.name))
@@ -37,7 +37,7 @@ function ConnectorTools({ server, selected, onChange }: {
     </button>
     {expanded && <div className="bot-tool-options">
       {error && <LoadError error={error} refresh={refresh} />}
-      {!tools && !error && !needsConnection && <p className="management-muted" role="status">Loading tools…</p>}
+      {!tools && !error && !needsConnection && <p className="management-muted loading-hint" role="status">Loading tools…</p>}
       {tools && (tools.length ? <>
         <div className="management-actions">
           <SearchField placeholder="Search tools" value={query} onChange={setQuery} />
@@ -61,10 +61,10 @@ function ConnectorTools({ server, selected, onChange }: {
 }
 
 function Connectors({ value, onChange }: { value: BotMcpAccess; onChange: (value: Selection) => void }) {
-  const { data, error, refresh } = useMcpCatalog(api.listGatewayMcps, undefined)
+  const { data, error, refresh } = useMcpCatalog("gateway-mcps", api.listGatewayMcps, undefined)
   const [query, setQuery] = React.useState("")
   if (error) return <LoadError error={error} refresh={refresh} />
-  if (!data) return <p role="status" className="management-muted">Loading connectors…</p>
+  if (!data) return <p role="status" className="management-muted loading-hint">Loading connectors…</p>
   const servers = data.mcps
   const visible = servers.filter(server => server.name.toLowerCase().includes(query.trim().toLowerCase()))
   const selection = value === "all" ? [] : value

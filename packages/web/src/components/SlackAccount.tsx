@@ -35,7 +35,7 @@ export function SlackAccess({ onSetup, onLinked, allowToolChoice, compact }: Sla
     <Slack size={21} />
     <div className="management-row-copy">
       <h2>Slack</h2>
-      <p>{failed ? "Couldn’t check Slack access." : !slack ? "Checking access…"
+      <p>{failed ? "Couldn’t check Slack access." : !slack ? <span className="loading-hint">Checking access…</span>
         : onSetup ? "Start a session from a Slack message." : "Ask an admin to connect your workspace."}</p>
     </div>
     {failed ? <Button variant="outline" onClick={refresh}>Retry</Button>

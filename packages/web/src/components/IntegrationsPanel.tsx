@@ -7,11 +7,12 @@ import { Button } from "@/components/ui/button"
 import { api, type TriggerStatus } from "../v2-api"
 import type { IntegrationCategory } from "../appRoute"
 import { ConnectorIcon } from "./Mention"
-import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
 import "./integrations.css"
 import { SlackAccess } from "./SlackAccount"
 import { ChatSurfaceAccess } from "./ChatSurfaceAccount"
 
+const noServers: GatewayMcpServer[] = []
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
 const SLACK_DOCS = "https://docs.slack.dev/apis/events-api/using-http-request-urls/"
 const SLACK_SIGNATURE_DOCS = "https://docs.slack.dev/authentication/verifying-requests-from-slack/"
@@ -54,15 +55,21 @@ export function IntegrationsPanel({
     onCategoryChange("connectors", { clearQuery: true })
     void refreshTools()
   }
-  const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
-  const [dashboardUrl, setDashboardUrl] = React.useState<string>()
-  const [connectUrl, setConnectUrl] = React.useState<string>()
-  const [automations, setAutomations] = React.useState<Automation[]>([])
-  const [triggerStatus, setTriggerStatus] = React.useState<TriggerStatus | null>(null)
-  const [toolsLoading, setToolsLoading] = React.useState(true)
-  const [triggersLoading, setTriggersLoading] = React.useState(true)
-  const [toolsError, setToolsError] = React.useState("")
-  const [triggersError, setTriggersError] = React.useState("")
+  const tools = useLoad(["gateway-mcps", null], signal => api.listGatewayMcps(signal))
+  // The same list the bot Triggers tab reads, so a trigger saved there is counted here.
+  const automationList = useLoad(["automations"], api.listAutomations)
+  const triggerState = useLoad(["trigger-status"], api.triggerStatus)
+  const mcps = tools.data?.mcps ?? noServers
+  const dashboardUrl = tools.data?.dashboardUrl
+  const connectUrl = tools.data?.connectUrl
+  const automations = automationList.data?.automations ?? []
+  const triggerStatus = triggerState.data
+  const toolsLoading = tools.refreshing
+  const triggersLoading = automationList.loading || triggerState.loading
+  const toolsError = tools.error
+  const triggersError = automationList.error || triggerState.error
+  const refreshTools = tools.refresh
+  const refreshTriggers = () => Promise.all([automationList.refresh(), triggerState.refresh()])
   const [selectedId, setSelectedId] = React.useState<string | null>(null)
   const selectedServer = mcps.find(server => server.id === selectedId)
   React.useEffect(() => {
@@ -77,49 +84,6 @@ export function IntegrationsPanel({
     : connectUrl
   const [selectedTrigger, setSelectedTrigger] = React.useState<IntegrationProvider | null>(null)
   const [gatewayGuideOpen, setGatewayGuideOpen] = React.useState(false)
-  const toolsRequest = React.useRef(0)
-  const triggersRequest = React.useRef(0)
-
-  const refreshTools = React.useCallback(async () => {
-    const request = ++toolsRequest.current
-    setToolsLoading(true)
-    setToolsError("")
-    try {
-      const gateway = await api.listGatewayMcps()
-      if (request !== toolsRequest.current) return
-      setMcps(gateway.mcps)
-      setDashboardUrl(gateway.dashboardUrl)
-      setConnectUrl(gateway.connectUrl)
-    } catch (error) {
-      if (request === toolsRequest.current) setToolsError(errorMessage(error))
-    } finally {
-      if (request === toolsRequest.current) setToolsLoading(false)
-    }
-  }, [])
-
-  const refreshTriggers = React.useCallback(async () => {
-    const request = ++triggersRequest.current
-    setTriggersLoading(true)
-    setTriggersError("")
-    try {
-      const [result, status] = await Promise.all([api.listAutomations(), api.triggerStatus()])
-      if (request === triggersRequest.current) {
-        setAutomations(result.automations)
-        setTriggerStatus(status)
-      }
-    } catch (error) {
-      if (request === triggersRequest.current) setTriggersError(errorMessage(error))
-    } finally {
-      if (request === triggersRequest.current) setTriggersLoading(false)
-    }
-  }, [])
-
-  React.useEffect(() => {
-    void refreshTools()
-    void refreshTriggers()
-    return () => { toolsRequest.current++; triggersRequest.current++ }
-  }, [refreshTools, refreshTriggers])
-
   React.useEffect(() => {
     const onFocus = () => { if (mcps.some(server => server.userConnection === "needed")) void refreshTools() }
     window.addEventListener("focus", onFocus)
@@ -137,7 +101,7 @@ export function IntegrationsPanel({
   const webhookExample = `curl --request POST '${endpoint.replace(/'/g, "'\\''")}' \\\n  --header 'Content-Type: application/json' \\\n  --header 'Authorization: Bearer <MOYAI_WEBHOOK_SECRET>' \\\n  --header 'x-webhook-id: your-unique-event-id' \\\n  --data '{"event":"deployment.completed","project":"my-project"}'`
 
   const connectors = category === "connectors"
-  const refreshing = connectors ? toolsLoading : triggersLoading
+  const refreshing = connectors ? tools.refreshing : automationList.refreshing || triggerState.refreshing
   const refresh = connectors ? refreshTools : refreshTriggers
   const problem = connectors ? toolsError : triggersError
 
@@ -185,8 +149,8 @@ export function IntegrationsPanel({
                 {server.userConnection === "needed" ? "Connect" : "Connected"}<ExternalLink size={13} /></a>
               : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
           </div>)}
-          {!visibleServers.length && !problem && <p className="management-muted" role="status">
-            {toolsLoading ? "Loading connectors…" : search ? "No matching connectors." : "No MCP servers available to this account."}
+          {!visibleServers.length && !problem && <p className={tools.loading ? "management-muted loading-hint" : "management-muted"} role="status">
+            {tools.loading ? "Loading connectors…" : search ? "No matching connectors." : "No MCP servers available to this account."}
           </p>}
         </section>
       </> : <section aria-label="Automation triggers">
@@ -245,7 +209,7 @@ export function IntegrationsPanel({
       <ManagementDialog open={Boolean(trigger)} onOpenChange={open => { if (!open) setSelectedTrigger(null) }}
         title={trigger?.name ?? "Automation trigger"}>
         {trigger && <div className="integration-details">
-          {triggersLoading ? <p role="status">Checking verification…</p> : !selectedStatus ?
+          {triggersLoading ? <p className="loading-hint" role="status">Checking verification…</p> : !selectedStatus ?
             <ErrorNotice>Verification unavailable.<Button variant="ghost" onClick={() => void refreshTriggers()}>Retry</Button></ErrorNotice> : <>
               {selectedStatus.configured ? <span className="management-status active"><Check size={16} />Request verification enabled</span>
                 : selectedStatus.accepting

@@ -8,7 +8,7 @@ import { SearchSelect } from "./SearchSelect"
 export function SlackSyncDialog({ sessionId, onClose, onSetup }: {
   sessionId: string; onClose(): void; onSetup(): void
 }) {
-  const { data: sync, setData: setSync, error: loadError, refresh } = useLoad(React.useCallback(() => api.slackSync(sessionId), [sessionId]))
+  const { data: sync, setData: setSync, error: loadError, refresh } = useLoad(["slack-sync", sessionId], () => api.slackSync(sessionId))
   const [channel, setChannel] = React.useState("dm")
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
