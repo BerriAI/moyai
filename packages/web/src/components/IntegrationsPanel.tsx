@@ -60,7 +60,17 @@ export function IntegrationsPanel({
   }
   // A card install can finish after the user opened another dialog; report it without closing that one.
   // Clear the search too: the new server is listed by slug, which the typed title may not match.
-  const installed = (message: string) => { setNotice(message); onQueryChange(""); void refreshTools() }
+  // Go through a ref: the install outlives the click, so a captured callback would restore a stale route,
+  // and after the user leaves this page the search is not ours to clear.
+  const latestQueryChange = React.useRef(onQueryChange)
+  latestQueryChange.current = onQueryChange
+  const mounted = React.useRef(true)
+  React.useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  const installed = (message: string) => {
+    setNotice(message)
+    if (mounted.current) latestQueryChange.current("")
+    void refreshTools()
+  }
   // One install at a time across the catalog cards and the detail dialog.
   const installer = useCatalogInstall(actions)
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
