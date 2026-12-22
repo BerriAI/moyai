@@ -4,8 +4,8 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
-import type { AttributionHeaders, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
+import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
+import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
 import { SkillsHub } from "./skills.js"
@@ -185,6 +185,7 @@ export class LiteLLMGateway {
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
+  private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
 
   constructor(
     private readonly config: AppConfig,
@@ -561,6 +562,21 @@ export class LiteLLMGateway {
 
   /** Keep credential setup discoverable, but omit disconnected servers from executable tools. */
   async connectedMcpScope(userId: string, revision: string, requested?: string) {
+    // Connector grants can change independently of the login revision.
+    // Share only pending lookups; a later request must refresh visibility.
+    const key = JSON.stringify([userId, revision, requested ?? null])
+    const pending = this.pendingMcpScopes.get(key)
+    if (pending) return pending
+    const lookup = this.loadConnectedMcpScope(userId, revision, requested)
+    this.pendingMcpScopes.set(key, lookup)
+    try {
+      return await lookup
+    } finally {
+      this.pendingMcpScopes.delete(key)
+    }
+  }
+
+  private async loadConnectedMcpScope(userId: string, revision: string, requested?: string) {
     const [servers, missing] = await Promise.all([
       this.listMcpServers(userId, revision),
       this.missingUserFields(userId, revision),
@@ -660,6 +676,29 @@ export class LiteLLMGateway {
     )
   }
 
+  /**
+   * The gateway's catalog of well-known remote connectors. Undefined when the
+   * gateway predates the endpoint or won't share it with this user, so the
+   * Integrations page can fall back to the installed-only view.
+   */
+  async listMcpCatalog(userId?: string, revision?: string): Promise<CatalogEntry[] | undefined> {
+    if (this.settings && !(await this.settings.current())) return undefined
+    try {
+      const res = await this.connectorCatalog(userId, "/v1/mcp/discover?deployment_mode=remote", revision)
+      // A gateway that rejects discover (401/403/404) just has no catalog for this user; the
+      // installed-server request is what reports a lapsed sign-in.
+      if (!res.ok) {
+        await res.body?.cancel()
+        return undefined
+      }
+      return parseCatalogEntries(await res.json())
+    } catch {
+      // The catalog is optional: a rejected discover (including a sign-in or
+      // account error mapped from 401/403) must not hide installed servers.
+      return undefined
+    }
+  }
+
   // Ask the same MCP endpoint as the runner. The REST catalog uses native
   // names, which can differ from the gateway's prefixed or renamed tools.
   async listMcpTools(userId: string, serverId: string, boundRevision?: string) {
@@ -668,6 +707,7 @@ export class LiteLLMGateway {
     const { revision } = await login.account(userId, boundRevision)
     const send = boundRevision ? login.connectorRequest?.bind(login) : login.request.bind(login)
     if (!send) throw new SignInRequired()
+    // Connector credentials can change without a login revision change.
     const client = new Client({ name: "moyai-tool-picker", version: "1" })
     const timeout = AbortSignal.timeout(15000)
     const transport = new StreamableHTTPClientTransport(new URL("/mcp", login.publicUrl), {
