@@ -1,4 +1,5 @@
 import { slackDefinition } from "../slack/definition.js"
+import { teamsDefinition } from "../teams/definition.js"
 import type { AgentChatDefinition, ReplyContext } from "./definition.js"
 import type { ChatSurfaceId } from "./types.js"
 
@@ -8,6 +9,7 @@ import type { ChatSurfaceId } from "./types.js"
  */
 export const chatSurfaces: Record<ChatSurfaceId, AgentChatDefinition> = {
   slack: slackDefinition,
+  teams: teamsDefinition,
 }
 
 /** Surface-specific reply rules appended after the shared chat instructions. */

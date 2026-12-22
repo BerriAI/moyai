@@ -1,11 +1,11 @@
 import { setTimeout as delay } from "node:timers/promises"
-import { hasVisibleText } from "@moyai/shared"
+import { hasVisibleText, type Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import type { HarnessPolicyConfig } from "../harness-policy.js"
 import {
-  SecretBox, WorkspaceMessages, type SenderLogin, type TurnNotice, type WorkspaceSessions,
+  SecretBox, WorkspaceAccessRevoked, WorkspaceMessages, type SenderLogin, type TurnNotice, type WorkspaceSessions,
 } from "../workspace/messages.js"
 import { repliesToDirections, workspaceOutput } from "../workspace/output.js"
 import { deliverOnce, UnpublishedDeliveryError } from "./delivery.js"
@@ -29,6 +29,8 @@ export interface AgentChatDeps {
 
 const typingEveryMs = 3_000
 const typingForMs = 10 * 60_000
+/** The longest platform-requested wait honored before retrying a rejected send. */
+const maxRetryAfterMs = 60_000
 
 const turnNotices: Partial<Record<Exclude<TurnNotice, object>, string>> = {
   failed: "Moyai hit an error on that request. Open the session in Moyai for details.",
@@ -100,6 +102,9 @@ export abstract class AgentChatSurface {
 
   /** Optional. A friendlier message for a rejected send; undefined rethrows the original error. */
   rejectionMessage?(error: unknown): string | undefined
+
+  /** Optional. How long the platform asked to wait before retrying a rejected send, such as a 429's Retry-After. */
+  retryAfterMs?(error: unknown): number | undefined
 
   /** Optional. Replaces a message the bot posted earlier. */
   editReply?(receipt: AgentChatReceipt, reply: AgentChatReply): Promise<void>
@@ -214,6 +219,21 @@ export abstract class AgentChatSurface {
   }
 
   /**
+   * Checked before a turn from this surface gets the owner's credentials. Throws
+   * WorkspaceAccessRevoked unless the owner is still linked with the link the turn
+   * was queued under, so a turn queued before `unlink` cannot start with personal tools.
+   */
+  async turnAccess(session: Session, source: unknown) {
+    const { senderId, ownerId, linkId } = (source && typeof source === "object" ? source : {}) as Record<string, unknown>
+    const owner = typeof ownerId === "string" ? ownerId : senderId
+    const sender = this.installation && typeof owner === "string" && typeof linkId === "string"
+      ? await this.messages.linkedSender(this.installation, { userId: session.userId, teamId: session.teamId }, owner)
+        .catch(() => undefined)
+      : undefined
+    if (!sender || sender.linkId !== linkId) throw new WorkspaceAccessRevoked()
+  }
+
+  /**
    * Sends a turn's output only while the owner who queued it is still linked
    * with the same account link. Checked before every attempt, including retries,
    * so `unlink` stops the rest of a running turn's replies.
@@ -325,7 +345,8 @@ export abstract class AgentChatSurface {
         const wait = this.retryDelaysMs[attempt]
         if (!released || wait === undefined || this.abort.signal.aborted) throw error
         // Waits outside the claim: if the process stops here, the next attempt can still send.
-        await delay(wait, undefined, { signal: this.abort.signal }).catch(() => { throw error })
+        const asked = Math.min(this.retryAfterMs?.(error) ?? 0, maxRetryAfterMs)
+        await delay(Math.max(wait, asked), undefined, { signal: this.abort.signal }).catch(() => { throw error })
       }
     }
   }

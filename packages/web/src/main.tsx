@@ -1174,7 +1174,7 @@ function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackRetur
   return <GatewaySignIn>{(account, update) => {
     if (!slack) return <App account={account} onAccountChange={update} />
     const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
-    return slack.signIn ? <SlackSignIn {...props} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
+    return slack.signIn ? <SlackSignIn {...props} surface={slack.surface} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
   }}</GatewaySignIn>
 }
 

@@ -1,7 +1,7 @@
 # AgentChat
 
 AgentChat is Moyai's chat layer. It lets people work with a Moyai agent from a
-chat app (Slack today, Microsoft Teams next) the same way they do in the web app.
+chat app (Slack and Microsoft Teams) the same way they do in the web app.
 
 ## Vision
 
@@ -28,7 +28,7 @@ A chat app is called a **surface**. Each surface is one subclass of
 flowchart TB
   subgraph Platforms
     SlackApp[Slack]
-    OtherApp[Next chat app]
+    TeamsApp[Microsoft Teams]
   end
 
   subgraph AgentChat["agentchat/ (shared)"]
@@ -41,20 +41,20 @@ flowchart TB
 
   subgraph Surfaces
     Slack["slack/<br/>SlackWorkspace extends AgentChatSurface"]
-    Next["surface folder/<br/>XChat extends AgentChatSurface"]
+    Teams["teams/<br/>TeamsChat extends AgentChatSurface"]
   end
 
   Engine["workspace/messages.ts<br/>WorkspaceMessages: links, sessions, turns"]
   Runtime["runtime/<br/>sessions and agent runs"]
 
   SlackApp <--> Slack
-  OtherApp <--> Routes
-  Routes --> Next
+  TeamsApp <--> Routes
+  Routes --> Teams
   Slack -- extends --> Base
-  Next -- extends --> Base
+  Teams -- extends --> Base
   Base --> Engine --> Runtime
   Registry --> Slack
-  Registry --> Next
+  Registry --> Teams
   Catalog -. reply rules .-> Runtime
 ```
 
@@ -83,7 +83,7 @@ loading any surface.
 sequenceDiagram
   participant P as Chat app
   participant R as routes/agentchat.ts
-  participant S as XChat (subclass)
+  participant S as TeamsChat (subclass)
   participant B as AgentChatSurface (base)
   participant E as WorkspaceMessages
 
@@ -114,7 +114,7 @@ hooks. Members fall into four groups:
 | --- | --- | --- |
 | **Required hooks** (`abstract`) | `sendReply`, `isRejected` | Every surface |
 | **Webhook hooks** | `installation`, `verifyRequest`, `parseRequest` | Surfaces that receive webhooks through the shared routes |
-| **Optional hooks** | `editReply`, `showTyping`, `rejectionMessage`, `ack`, `welcome`, `recover`, `start`, `close` | Override only when the default is wrong for the platform |
+| **Optional hooks** | `editReply`, `showTyping`, `rejectionMessage`, `retryAfterMs`, `ack`, `welcome`, `recover`, `start`, `close` | Override only when the default is wrong for the platform |
 | **Shared loop** | `receive`, `handleMessage`, `notifyTurn` | The base class. Do not override unless the platform truly differs |
 | **Protected helpers** | `deliverReply`, `deliverOnce`, `rememberConversation`, `recallConversation`, `messages`, `store`, `box`, `abort`, `publicUrl` | The base class, for subclasses to call |
 
@@ -130,6 +130,7 @@ What each hook must do:
 | `editReply(receipt, reply)` | Replace a message the bot posted. |
 | `showTyping(ref)` | Show a typing indicator. Called on a timer while a turn runs when `capabilities.threadStatus` is `"typing"`. |
 | `rejectionMessage(error)` | Friendlier text for a rejected send, or undefined to rethrow the original error. |
+| `retryAfterMs(error)` | How long the platform asked to wait before retrying a rejected send (for example a 429's `Retry-After`). The base class waits at least that long, up to a minute. |
 | `ack(events)` | The HTTP response to the webhook. Defaults to `200 {}`. |
 | `welcome()` | Text sent when the bot is added to a direct conversation. Return undefined to stay quiet. |
 | `recover()` | Resume work a previous process left unfinished. Defaults to nothing. |
@@ -229,7 +230,10 @@ with the surface ID:
    The shared routes then serve `POST /hooks/echo/messages`,
    `GET /api/integrations/echo`, `POST /api/integrations/echo/link` and
    `POST /api/integrations/echo/sign-in`.
-6. **Test it.** `EchoSurface` in `agentchat.test.ts` is a complete surface in
+6. **Add it to the web app.** Add a `<ChatSurfaceAccess surface="echo" name="Echo" />` row in
+   `IntegrationsPanel.tsx` for linking, and add `"echo"` to `CHAT_SIGN_IN_SURFACES` in
+   `sessionRoute.ts` so its `#echo_sign_in=` button opens the sign-in page.
+7. **Test it.** `teams/` is the reference webhook surface. `EchoSurface` in `agentchat.test.ts` is a complete surface in
    about 30 lines and runs through the real routes. Copy its pattern, and add
    end-to-end tests with a fake platform endpoint.
 
@@ -238,6 +242,7 @@ with the surface ID:
 | Surface | Class | Intake | Notes |
 | --- | --- | --- | --- |
 | Slack | `slack/workspace.ts` `SlackWorkspace` | Its own routes in `routes/slack.ts` | Fills in `sendReply`, `editReply`, `isRejected`, `rejectionMessage`. Keeps OAuth installs, managed bot apps, interactions, teammate steering, `!` commands and native thread status. |
+| Microsoft Teams | `teams/index.ts` `TeamsChat` | Shared routes | Fills in every webhook hook plus `editReply` and `showTyping`. `activity.ts` holds the Bot Framework format and Adaptive Cards, `auth.ts` the JWT checks and app token. Stores each conversation's regional service URL with `rememberConversation`. |
 
 ## What is not shared yet
 

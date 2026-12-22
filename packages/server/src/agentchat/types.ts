@@ -3,7 +3,7 @@
 // and from them in its AgentChatSurface subclass. See agentchat/README.md.
 
 /** Every surface ID. Adding one here requires a definition in agentchat/surfaces.ts. */
-export const chatSurfaceIds = ["slack"] as const
+export const chatSurfaceIds = ["slack", "teams"] as const
 export type ChatSurfaceId = typeof chatSurfaceIds[number]
 
 export function isChatSurfaceId(value: unknown): value is ChatSurfaceId {
