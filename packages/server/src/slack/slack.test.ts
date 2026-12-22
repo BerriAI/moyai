@@ -5431,3 +5431,18 @@ test("a profile Save is dropped when the owner unlinks Slack while the catalog l
   assert.equal((await store.getSession(sessionId))!.modelId, "openai/gpt-5")
   assert.equal(responses.length, 0)
 })
+
+test("a profile is applied to the session's latest model when it changes while the catalog loads", async t => {
+  let duringLoad: (() => Promise<unknown>) | undefined
+  const { send, reply, store, starts } = await sharedThread(t, async () => {
+    await duringLoad?.()
+    return [config.defaultModel, "openai/gpt-5"].map(id => ({ id, provider: "litellm" }))
+  })
+  const { sessionId } = starts[0]
+  const { modelId } = (await store.getSession(sessionId))!
+  await send(reply("1700.101", "!profile save fast", "U2"))
+  duringLoad = () => store.updateSession(sessionId, { modelId: "openai/gpt-5" })
+  const answer = await send(reply("1700.102", "!profile fast", "U2"))
+  assert.doesNotMatch(answer!, /already/i)
+  assert.equal((await store.getSession(sessionId))!.modelId, modelId)
+})

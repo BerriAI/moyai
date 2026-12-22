@@ -622,8 +622,11 @@ export class SlackSessionCommands {
     const model = await this.resolveModel(sender, profile.modelId, session.modelId)
     if (await stale?.()) return null
     if ("problem" in model) return model.problem
-    if (target.id === session.harnessId) return this.setModel(session, model.modelId, undefined, model.known)
-    return this.switchTo(request, sender.senderId, session, target, model.modelId, sender.account.revision)
+    // The session's model can change while the catalog loads.
+    const latest = await this.store.getSession(session.id)
+    if (!latest) return null
+    if (target.id === latest.harnessId) return this.setModel(latest, model.modelId, undefined, model.known)
+    return this.switchTo(request, sender.senderId, latest, target, model.modelId, sender.account.revision)
   }
 
   private async profile(
