@@ -61,6 +61,7 @@ interface SessionViewProps {
   /** The active or queued run a refusal would be issued against, from activeOrQueuedRunId. */
   activeRunId?: string | null
   queuesFollowUps?: boolean
+  yoloAllowed?: boolean
   followUpRuns?: Array<{ id: string }>
   runningRunId?: string
   compactionStartedAt?: string
@@ -85,7 +86,7 @@ interface SessionViewProps {
   onInterrupt: () => Promise<void>
   onCheckpoint: () => Promise<void>
   onSwitchHarness: (harnessId: string) => Promise<void>
-  onDecideApproval: (approvalId: string, approved: boolean) => Promise<void>
+  onDecideApproval: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
   onGoalChange?: (goal: Session["goal"]) => void
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
 }
@@ -110,6 +111,7 @@ export function SessionView({
   queued = false,
   activeRunId = null,
   queuesFollowUps,
+  yoloAllowed = true,
   followUpRuns,
   runningRunId,
   compactionStartedAt,
@@ -247,7 +249,7 @@ export function SessionView({
   }
 
   React.useEffect(() => {
-    document.title = session ? `${session.title} · Commit` : "New session · Commit"
+    document.title = session ? `${session.title} · Moyai` : "New session · Moyai"
   }, [session])
 
   React.useEffect(() => {
@@ -402,7 +404,7 @@ export function SessionView({
             }))}
             onChange={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }} />
           {onChangeEffort && <EffortSelect modelId={selectedModel} value={selectedEffort}
-            disabled={blocked} onChange={effort => void perform(async () => onChangeEffort(effort))} />}
+            disabled={blocked || busy} onChange={effort => perform(async () => onChangeEffort(effort))} />}
         </div>
         {controls.stop.visible &&
           <button type="button" className="composer-stop" aria-label="Stop task" title="Stop task" disabled={controls.stop.disabled}
@@ -527,7 +529,8 @@ export function SessionView({
                 harnesses={harnesses} media={computer.state?.media} running={running} queued={isQueued}
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
-                onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow} onOpenTab={selectTab} />}
+                onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
+                onOpenTab={selectTab} yoloAllowed={yoloAllowed} />}
           <div className="composer-wrap">
             {backlogDraft && <section className="backlog-draft" aria-label="Backlog draft">
               <div className="backlog-draft-header">

@@ -8,8 +8,10 @@ import {
   GeneratedImageName,
   SharedMediaName,
   ManualBoardStageSchema,
+  PermissionModeSchema,
   OpenSessionPullRequest,
   ReasoningEffortSchema,
+  readableTitle,
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
@@ -32,6 +34,7 @@ import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
+import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 
 // A web retry can replay a workspace run. Both responses must show only the
 // authored text, keeping any additional execution context inside the runner.
@@ -49,8 +52,6 @@ function goalSummary(goal: Goal | null): SessionGoal | null {
   }
 }
 
-const AUTO_TITLE_MAX_UNITS = 64
-
 const SessionGitPatchQuery = z.object({
   path: z.string().min(1).max(512),
   file: z.string().min(1).max(1024),
@@ -60,15 +61,6 @@ const SessionGitPatchQuery = z.object({
 const SessionGitChangesQuery = z.object({ path: z.string().min(1).max(512) })
 const WorkspaceListQuery = z.object({ dir: z.string().min(1).max(1024).default(".") })
 const WorkspaceFileQuery = z.object({ file: z.string().min(1).max(1024) })
-
-function autoTitle(prompt: string): string {
-  const title = prompt.slice(0, AUTO_TITLE_MAX_UNITS)
-  if (prompt.length <= AUTO_TITLE_MAX_UNITS) return title
-  const last = title.charCodeAt(title.length - 1)
-  const next = prompt.charCodeAt(AUTO_TITLE_MAX_UNITS)
-  const splits = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
-  return splits ? title.slice(0, -1) : title
-}
 
 export function registerSessionRoutes(
   app: FastifyInstance,
@@ -165,13 +157,17 @@ export function registerSessionRoutes(
       z.object({ folderId: z.string().uuid().nullable() }).strict(),
       z.object({ pinned: z.boolean() }).strict(),
       z.object({ boardStage: ManualBoardStageSchema.nullable() }).strict(),
+      z.object({ permissionMode: PermissionModeSchema }).strict(),
       z.object({ reasoningEffort: ReasoningEffortSchema.nullable() }).strict(),
     ]).parse(request.body)
     if ("title" in input) {
       if (!await store.updateSession(id, { title: input.title, titleEdited: true })) {
         return reply.code(404).send({ error: "Session not found" })
       }
-    } else if ("pinned" in input || "boardStage" in input || "reasoningEffort" in input) {
+    } else if ("pinned" in input || "boardStage" in input || "reasoningEffort" in input || "permissionMode" in input) {
+      if ("permissionMode" in input && input.permissionMode === "yolo" && !await readYoloAllowed(store)) {
+        return reply.code(403).send({ error: new YoloDisabledError().message })
+      }
       const session = await store.updateSession(id, input)
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
@@ -321,7 +317,8 @@ export function registerSessionRoutes(
       userId: user.id,
       teamId: user.teamId,
       isAdmin: user.role === "admin",
-      title: input.title ?? (input.prompt === undefined ? undefined : autoTitle(input.prompt)),
+      title: input.title ?? (input.prompt === undefined ? undefined : readableTitle(input.prompt)),
+      titleEdited: input.title !== undefined,
       harnessId: input.harnessId,
       blueprintId: input.blueprintId,
       modelId: input.modelId,
@@ -550,7 +547,7 @@ export function registerSessionRoutes(
     const shared = await slack?.webMessage({ id, userId: user.id, teamId: user.teamId })
     const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
-      modelId: input.modelId, onQueued: shared?.onQueued,
+      modelId: input.modelId, reasoningEffort: input.reasoningEffort, onQueued: shared?.onQueued,
     })
     if (steered) {
       if (steered.outcome === "injected") {
@@ -709,9 +706,10 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    const body = (request.body ?? {}) as { approved: boolean; reason?: string }
+    const body = (request.body ?? {}) as { approved: boolean; always?: boolean; reason?: string }
     if (typeof body.approved !== "boolean") return reply.status(400).send({ error: "Expected a boolean approval decision" })
-    const updated = await orchestrator.decideApproval(id, body.approved, user.id, body.reason)
+    if (body.always !== undefined && typeof body.always !== "boolean") return reply.status(400).send({ error: "Expected a boolean always flag" })
+    const updated = await orchestrator.decideApproval(id, body.approved, user.id, body.reason, body.always === true)
     return { approval: updated }
   })
 }

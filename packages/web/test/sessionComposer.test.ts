@@ -1114,7 +1114,8 @@ test("General settings offer only distinct visibility choices, and only to the o
   const settings = () => [...container.querySelectorAll("button")].find(button => button.textContent === "Settings")!
   await render(false, chat("alex"))
   await act(async () => settings().click())
-  assert.deepEqual([...document.querySelectorAll('[role="dialog"] select option')].map(item => item.textContent), ["Private", "Everyone in this workspace"])
+  assert.deepEqual([...document.querySelectorAll('[role="dialog"] select option')].map(item => item.textContent),
+    ["Private", "Everyone in this workspace · Chat only", "Public · Everyone can edit"])
   await render(false, chat("sam"))
   await act(async () => settings().click())
   assert.equal(document.querySelector('[role="dialog"] select'), null)
@@ -1122,12 +1123,73 @@ test("General settings offer only distinct visibility choices, and only to the o
   await render(false, chat("alex"))
   await act(async () => settings().click())
   const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
-  assert.deepEqual([...select.options].map(item => item.textContent), ["Private", "My team", "Everyone in this workspace"])
+  assert.deepEqual([...select.options].map(item => item.textContent),
+    ["Private", "My team · Chat only", "Everyone in this workspace · Chat only", "Public · Everyone can edit"])
   await act(async () => {
     select.value = "team"
     select.dispatchEvent(new window.Event("change", { bubbles: true }))
   })
   assert.equal(visibility, "team")
+})
+
+test("a member's edit of a public bot survives another member saving first", async t => {
+  const { bot, chat } = botChat()
+  const shared = { ...bot, visibility: "public" as const, systemPrompt: "Review code" }
+  const latest = { ...shared, systemPrompt: "Review tests", updatedAt: new Date(Date.parse(bot.updatedAt) + 1000).toISOString() }
+  const patches: Record<string, unknown>[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [patches.length ? latest : shared] })
+    if (path === "/api/bots/scout" && init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body))
+      patches.push(body)
+      return body.expectedUpdatedAt === latest.updatedAt ? Response.json({ bot: { ...latest, ...body } })
+        : Response.json({ error: "This bot changed while you were editing." }, { status: 409 })
+    }
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [], sandboxes: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat("sam"))
+  await clickButton(container, "Settings")
+  await clickButton(document, "Edit general settings")
+  const form = () => document.querySelector<HTMLFormElement>("#bot-editor")!
+  assert.doesNotMatch(form().textContent, /Sandbox/)
+  const save = () => act(async () => { form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  await save()
+  assert.match(form().textContent, /This bot changed while you were editing.*Latest saved version.*Review tests/s)
+  assert.equal(form().querySelector("textarea")!.value, "Review code")
+  await save()
+  assert.deepEqual(patches.map(patch => [patch.systemPrompt, patch.expectedUpdatedAt, "blueprintId" in patch]),
+    [["Review code", shared.updatedAt, false], ["Review code", latest.updatedAt, false]])
+  assert.equal(form(), null)
+})
+
+test("the owner's choice between versions names the workspace version shown, and leaving Public does not", async t => {
+  const { bot, chat } = botChat()
+  const { name, description, avatarIcon, avatarColor } = bot
+  const member = { name, description, avatarIcon, avatarColor, systemPrompt: "Member text", updatedAt: "2026-01-02T00:00:00.000Z" }
+  let workspaceEdit: typeof member | undefined
+  const patches: Record<string, unknown>[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [{ ...bot, visibility: "public", workspaceEdit }] })
+    if (init?.method !== "PATCH") return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+    patches.push(JSON.parse(String(init.body)))
+    return Response.json({ error: "This bot changed while you were editing." }, { status: 409 })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat("alex"))
+  await clickButton(container, "Settings")
+  // A member saves after the owner's settings loaded. Leaving Public asks first and shows that edit.
+  workspaceEdit = member
+  const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
+  await act(async () => { select.value = "private"; select.dispatchEvent(new window.Event("change", { bubbles: true })) })
+  assert.equal(patches.length, 0)
+  assert.match(document.querySelector('[role="dialog"]')!.textContent, /Member text.*A workspace version you have not used is discarded/s)
+  for (const label of ["Keep my version for everyone", "Use the workspace version", "Change visibility"]) await clickButton(document, label)
+  assert.deepEqual(patches.map(patch => [patch.expectedUpdatedAt, patch.expectedWorkspaceEdit, patch.workspaceEdit, patch.systemPrompt, patch.visibility]), [
+    [bot.updatedAt, member.updatedAt, null, undefined, undefined],
+    [bot.updatedAt, member.updatedAt, undefined, "Member text", undefined],
+    [bot.updatedAt, undefined, undefined, undefined, "private"],
+  ])
 })
 
 test("bot Settings is named after the bot alone and keeps first focus off the header edit button", async t => {

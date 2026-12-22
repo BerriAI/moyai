@@ -1,7 +1,7 @@
 import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
-  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
+  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "slack", "microsoft-teams", "git",
   "cloud-access", "gateway", "harnesses", "sandboxes", "runtime", "memory", "feedback", "telemetry",
 ] as const
 
@@ -53,8 +53,9 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
     case "settings": {
       const segmentValue = decodeSegment(segment)
-      // Session defaults moved onto the Harnesses page; keep old links working.
-      const requested = segmentValue === "session-defaults" ? "harnesses" : segmentValue
+      // Keep old links working: session defaults moved onto the Harnesses page, GitHub and GitLab share one Git page.
+      const requested = segmentValue === "session-defaults" ? "harnesses"
+        : segmentValue === "github" || segmentValue === "gitlab" ? "git" : segmentValue
       const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
@@ -83,7 +84,7 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
   return defaultRoute("sessions")
 }
 
-const returnParams = ["github", "github_error", "slack", "slack_error", "bot_slack", "bot_slack_error", "local", "signin"] as const
+const returnParams = ["github", "github_error", "gitlab", "gitlab_error", "slack", "slack_error", "bot_slack", "bot_slack_error", "local", "signin"] as const
 type ReturnParam = typeof returnParams[number]
 
 export function appRouteUrl(
@@ -132,7 +133,7 @@ export function readAppRoute(location: Pick<Location, "pathname" | "search">, is
     consumed.push("slack")
     if (!slackError) consumed.push("slack_error")
   }
-  const route: AppRoute = hasGitHubReturn ? { tab: "settings", section: "github" }
+  const route: AppRoute = hasGitHubReturn ? { tab: "settings", section: "git" }
     : slack ? { tab: "settings", section: "slack" }
     : parseAppRoute(location.pathname, location.search)
   return { route, github, slackError, consumed }
