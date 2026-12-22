@@ -47,6 +47,7 @@ test("a viewed file becomes unviewed when it changes again", () => {
   const viewed = { "a.ts": viewMark(file("a.ts")) }
   assert.equal(isViewed(viewed, file("a.ts")), true)
   assert.equal(isViewed(viewed, file("a.ts", "2")), false)
+  assert.equal(isViewed(viewed, { ...file("a.ts"), patch: "@@ -1 +1 @@" }), false)
 })
 
 test("groups files under their folder", () => {
@@ -71,9 +72,11 @@ test("GitHub's verdict decides whether Merge is offered", () => {
     { value: "Can merge", detail: "lint failed, but isn’t required", tone: "warning", canMerge: true })
   assert.equal(mergeStatus({ ...base, mergeState: "blocked", checks: failed }).detail, "lint failed")
   assert.match(mergeStatus({ ...base, mergeState: "blocked" }).detail, /branch rules/)
+  assert.deepEqual([mergeStatus({ ...base, mergeMethods: null })].map(({ detail, canMerge }) => [/couldn’t be loaded/.test(detail), canMerge]), [[true, false]])
+  assert.equal(mergeStatus({ ...base, mergeMethods: [] }).canMerge, false)
   for (const change of [{ mergeState: "draft" }, { mergeState: "checking" }, { mergeState: "conflicts" }, { mergeState: "behind" }, { mergeState: "blocked" },
-    { access: "read" }, { access: "not_connected" }, { access: "unavailable" }, { mergeMethods: [] }] as const) {
-    assert.equal(mergeStatus({ ...base, ...change, mergeMethods: "mergeMethods" in change ? [] : ["squash"] }).canMerge, false, JSON.stringify(change))
+    { access: "read" }, { access: "not_connected" }, { access: "unavailable" }] as const) {
+    assert.equal(mergeStatus({ ...base, ...change }).canMerge, false, JSON.stringify(change))
   }
 })
 

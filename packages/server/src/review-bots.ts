@@ -33,7 +33,8 @@ export function reviewBots(input: { headSha: string; checkRuns: CheckRun[]; comm
   const seen = new Set([...input.comments, ...input.reviews].map(item => item.user?.login))
   const greptile = greptileReview(input.comments, input.headSha)
   return [
-    ...greptile ? [greptile] : [],
+    // Greptile was here but left no summary we recognize. Don't let the other bots pass without it.
+    ...greptile ? [greptile] : seen.has(GREPTILE) ? [{ name: "Greptile", state: "outdated" as const }] : [],
     ...checkBots.flatMap(({ name, check, login }): PullRequestBotReview[] => {
       const run = input.checkRuns.filter(item => item.name === check).sort((a, b) => b.id - a.id)[0]
       if (!run) return seen.has(login) ? [{ name, state: "outdated" }] : []

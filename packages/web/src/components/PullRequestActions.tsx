@@ -4,7 +4,7 @@ import type { PullRequestDetails, PullRequestMergeMethod, PullRequestRef } from 
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage, Field, ManagementDialog, Select } from "./ManagementUI"
-import { mergeLabels, reviewStatus } from "./pullRequestState"
+import { accessNotes, mergeLabels, reviewStatus } from "./pullRequestState"
 
 type Action = "merge" | "close" | "reopen"
 const saving = { merge: "Merging…", close: "Closing…", reopen: "Reopening…" }
@@ -17,15 +17,16 @@ export function PullRequestActions({ sessionId, pullRequest, details, onChanged 
   const ask = (action: Action) => setConfirming({ action, details })
   if (details.state === "merged") return null
   const canWrite = details.access === "write"
+  const note = accessNotes[details.access]
   const status = reviewStatus(details)
   const Icon = status.tone === "success" ? Check : status.tone === "danger" ? X : Clock
   return <footer className="pull-request-actions">
     {details.state === "open" ? <>
-      <div data-tone={status.tone} role="status"><Icon size={14} aria-hidden /><span><strong>{status.value}</strong><small>{status.detail}</small></span></div>
+      <div data-tone={status.tone} role="status"><Icon size={14} aria-hidden /><span><strong>{status.value}</strong><small>{status.detail}</small>{note && <small>{note}</small>}</span></div>
       <Button size="sm" variant="outline" disabled={!canWrite} onClick={() => ask("close")}><GitPullRequestClosed /> Close</Button>
       <Button size="sm" disabled={!status.canMerge} onClick={() => ask("merge")}><GitMerge /> Merge</Button>
     </> : <>
-      <div role="status"><span><strong>Closed</strong><small>It was closed without merging</small></span></div>
+      <div role="status"><span><strong>Closed</strong><small>It was closed without merging</small>{note && <small>{note}</small>}</span></div>
       <Button size="sm" variant="outline" disabled={!canWrite} onClick={() => ask("reopen")}><GitPullRequest /> Reopen</Button>
     </>}
     {confirming && <Confirm sessionId={sessionId} pullRequest={pullRequest} {...confirming}
@@ -36,8 +37,9 @@ export function PullRequestActions({ sessionId, pullRequest, details, onChanged 
 function Confirm({ sessionId, pullRequest, action, details, onClose, onDone }: {
   sessionId: string; pullRequest: PullRequestRef; action: Action; details: PullRequestDetails; onClose: () => void; onDone: () => void
 }) {
+  const methods = details.mergeMethods ?? []
   const name = `${details.repository.split("/")[1]}#${details.number}`
-  const [method, setMethod] = React.useState<PullRequestMergeMethod>(details.mergeMethods[0] ?? "squash")
+  const [method, setMethod] = React.useState<PullRequestMergeMethod>(methods[0] ?? "squash")
   const [commitTitle, setCommitTitle] = React.useState(`${details.title} (#${details.number})`.slice(0, 256))
   const [error, setError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
@@ -73,9 +75,9 @@ function Confirm({ sessionId, pullRequest, action, details, onClose, onDone }: {
     <form id={formId} className="grid gap-4" onSubmit={submit}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
       {action !== "merge" && <p>{details.title}</p>}
-      {action === "merge" && details.mergeMethods.length > 1 && <Field label="Method">
+      {action === "merge" && methods.length > 1 && <Field label="Method">
         <Select value={method} disabled={busy} onChange={event => setMethod(event.target.value as PullRequestMergeMethod)}>
-          {details.mergeMethods.map(item => <option key={item} value={item}>{mergeLabels[item]}</option>)}
+          {methods.map(item => <option key={item} value={item}>{mergeLabels[item]}</option>)}
         </Select>
       </Field>}
       {hasTitle && <Field label="Commit title"><input required maxLength={256} value={commitTitle} disabled={busy} onChange={event => setCommitTitle(event.target.value)} /></Field>}

@@ -23,6 +23,8 @@ it("passes Greptile only for a full score on the latest commit", () => {
 it("does not pass a summary it cannot read, or one posted by someone else", () => {
   assert.deepEqual(states({ comments: [{ ...greptile(head), body: "<!-- greptile_summary --> Reviewing" }] }), [["Greptile", "outdated"]])
   assert.deepEqual(states({ comments: [greptile(head, 5, "someone")] }), [])
+  assert.deepEqual(states({ comments: [{ ...greptile(head), body: "A new format" }] }), [["Greptile", "outdated"]])
+  assert.deepEqual(states({ reviews: [{ user: { login: "greptile-apps[bot]" } }] }), [["Greptile", "outdated"]])
 })
 
 it("reads Bugbot's neutral result as findings", () => {
