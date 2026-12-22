@@ -18,7 +18,7 @@ export type SecretProxyGrant = z.infer<typeof SecretProxyGrant>
 /** Accepts hosts or pasted URLs separated by commas or spaces. Returns undefined when any entry is not a host. */
 export function parseSecretHosts(text: string): string[] | undefined {
   const hosts = text.split(/[\s,]+/).filter(Boolean)
-    .map(entry => entry.toLowerCase().replace(/^https:\/\//, "").replace(/[/?#].*$/, ""))
+    .map(entry => entry.toLowerCase().replace(/^https:\/\//, "").split(/[/?#]/, 1)[0]!)
   const parsed = SecretHosts.safeParse([...new Set(hosts)])
   return parsed.success ? parsed.data : undefined
 }

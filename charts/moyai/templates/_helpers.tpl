@@ -73,7 +73,8 @@ imagePullSecrets:
 {{- end -}}
 
 {{- define "moyai.secretProxyName" -}}
-{{- printf "%s-secret-proxy" (include "moyai.fullname" . | trunc 50 | trimSuffix "-") -}}
+{{- /* Leaves room for "-keys", because a Job name is limited to 63 characters. */ -}}
+{{- printf "%s-secret-proxy" (include "moyai.fullname" . | trunc 45 | trimSuffix "-") -}}
 {{- end -}}
 
 {{- define "moyai.secretProxyKeys" -}}

@@ -89,6 +89,8 @@ it("creates the secret proxy's keys once, with one setting, and never replaces t
   assert.throws(() => renderTemplate("secret-proxy-keys", [...sets, "secretProxy.existingSecret=mine"]), /could not find template/)
   const job = renderTemplate("secret-proxy-keys", sets)
   assert.equal(job.match(/helm\.sh\/hook: pre-install,pre-upgrade/g).length, 4)
+  const long = renderTemplate("secret-proxy-keys", [...sets, `fullnameOverride=${"m".repeat(63)}`])
+  for (const [, name] of long.matchAll(/^ {2}name: (\S+)$/gm)) assert.ok(name.length <= 63, name)
   const script = job.match(/args:\n\s+- \|\n([\s\S]*?)\n {10}env:/)[1].replace(/^ {14}/gm, "")
 
   const account = mkdtempSync(join(tmpdir(), "moyai-keys-"))

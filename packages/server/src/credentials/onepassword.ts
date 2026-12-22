@@ -39,6 +39,7 @@ function select<T extends Named>(entries: T[], name: string) {
   return matches[0]
 }
 
+export type FieldSecret = { value: string; hosts: string[] }
 type Lookup = z.infer<typeof OnePasswordRequest>
 
 function page(entries: Named[], request: z.infer<typeof OnePasswordList>) {
@@ -57,15 +58,20 @@ const itemTypes: Record<string, SecretType> = {
   Login: "password", Password: "password", Database: "database", SshKey: "private_key", Server: "password", Router: "password",
 }
 
+/** The item's hosts, or undefined when its list is not valid. A mistyped list must not widen the item to every host. */
+function allowedHosts(item: Pick<Item, "fields">) {
+  const listed = item.fields.find(({ title }) => title.trim().toLowerCase() === "allowed hosts")?.value
+  const hosts = parseSecretHosts(listed ?? "")
+  return listed !== undefined && !hosts?.length ? undefined : hosts
+}
+
 /**
  * Admins configure an item in 1Password itself: an "Allowed hosts" field limits
  * where it can be used, and a tag overrides the type Moyai picks.
  */
 export function fieldPolicy(item: Awaited<ReturnType<Reader["items"]["get"]>>, field: { title: string; value: string; fieldType?: string }) {
-  const listed = item.fields.find(({ title }) => title.trim().toLowerCase() === "allowed hosts")?.value
-  const hosts = parseSecretHosts(listed ?? "")
-  // A mistyped list must not widen the item to every host.
-  if (!hosts || (listed !== undefined && !hosts.length)) throw new Error("The item's allowed hosts are invalid.")
+  const hosts = allowedHosts(item)
+  if (!hosts) throw new Error("The item's allowed hosts are invalid.")
   const tags = item.tags ?? []
   const type = itemTypes[item.category ?? ""] ?? detectSecretType(field.title, field.value)
   const placeholder = field.fieldType === "Concealed" && !tags.includes("moyai-real-value") &&
@@ -90,7 +96,7 @@ async function lookup(client: Reader, request: Lookup) {
 
 export class OnePasswordSecrets {
   private client?: { id: string; reader: Promise<Reader> }
-  private readonly fields = new Map<string, { value: Promise<string | undefined>; expires: number }>()
+  private readonly fields = new Map<string, { secret: Promise<FieldSecret | undefined>; expires: number }>()
 
   constructor(private readonly config: AppConfig, private readonly store: Store, private readonly box: SecretBox,
     private readonly open = connect) {}
@@ -156,7 +162,7 @@ export class OnePasswordSecrets {
     return this.client.reader
   }
 
-  /** Reads a field for the secret proxy. Every request through the proxy can ask, so values are cached briefly. */
+  /** Reads a field and its current hosts for the secret proxy. Every request through the proxy can ask, so the result is cached briefly. */
   async readField({ connectionId, vault, item, field }: FieldReference) {
     const connection = await this.connection()
     if (connection?.id !== connectionId) return
@@ -164,14 +170,16 @@ export class OnePasswordSecrets {
     const now = Date.now()
     for (const [cached, { expires }] of this.fields) if (expires <= now) this.fields.delete(cached)
     const cached = this.fields.get(key)
-    if (cached) return cached.value
-    const value = (async () => {
-      const { fields } = await (await this.reader(connection)).items.get(vault, item)
-      return fields.find(entry => entry.id === field)?.value || undefined
+    if (cached) return cached.secret
+    const secret = (async () => {
+      const detail = await (await this.reader(connection)).items.get(vault, item)
+      const value = detail.fields.find(entry => entry.id === field)?.value
+      const hosts = allowedHosts(detail)
+      return value && hosts ? { value, hosts } : undefined
     })()
-    this.fields.set(key, { value, expires: now + FIELD_CACHE_MS })
-    value.catch(() => this.fields.delete(key))
-    return value
+    this.fields.set(key, { secret, expires: now + FIELD_CACHE_MS })
+    secret.catch(() => this.fields.delete(key))
+    return secret
   }
 
   async request(token: string, request: Lookup, proxy?: { secrets: SecretProxy; token?: string }) {
@@ -190,7 +198,7 @@ export class OnePasswordSecrets {
     if (!policy.placeholder) return { value }
     // Without a turn token this sandbox cannot use a placeholder, and it must not get the value instead.
     return proxy.secrets.addField(proxy.token, grant.runId, {
-      connectionId: connection.id, vault, item, field: field.id, hosts: policy.hosts,
-    })
+      connectionId: connection.id, vault, item, field: field.id,
+    }, policy.hosts)
   }
 }

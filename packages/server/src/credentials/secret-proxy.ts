@@ -20,9 +20,9 @@ const MAX_FIELDS = 40
 export const SECRET_PROXY_CONFIG_PATH = "/api/internal/secret-proxy/config"
 
 /** A 1Password field a turn asked for. The value itself is never stored. */
-export type FieldReference = { connectionId: string; vault: string; item: string; field: string; hosts: string[] }
+export type FieldReference = { connectionId: string; vault: string; item: string; field: string }
 type TurnGrant = CredentialGrant & { personal: boolean; fields: FieldReference[] }
-type ReadField = (reference: FieldReference) => Promise<string | undefined>
+type ReadField = (reference: FieldReference) => Promise<{ value: string; hosts: string[] } | undefined>
 
 export function certificateFingerprint(pem: string) {
   return new X509Certificate(pem).fingerprint256
@@ -108,15 +108,12 @@ export class SecretProxy {
   }
 
   /** Extends a turn's grant with one 1Password field and returns the field's placeholder. */
-  addField(token: string | undefined, runId: string, reference: FieldReference) {
+  addField(token: string | undefined, runId: string, reference: FieldReference, hosts: string[]) {
     const grant = this.open(token)
     if (!this.settings || !grant || grant.runId !== runId) return
-    const { hosts, ...id } = reference
-    const others = grant.fields.filter(({ hosts: _, ...field }) => JSON.stringify(field) !== JSON.stringify(id))
+    const others = grant.fields.filter(field => JSON.stringify(field) !== JSON.stringify(reference))
     if (others.length >= MAX_FIELDS) return
     const next = this.issue({ ...grant, fields: [...others, reference] })
-    // The sealed list can still be long when many fields have many hosts.
-    if (next.length > 12_000) return
     return { value: this.fieldPlaceholder(runId, reference), secretProxy: { token: next, hosts: anyHost(hosts) } }
   }
 
@@ -136,8 +133,9 @@ export class SecretProxy {
       }
     }
     for (const reference of grant.fields) {
-      const value = await this.readField(reference)
-      if (value) entries.push({ placeholder: this.fieldPlaceholder(grant.runId, reference), value, hosts: anyHost(reference.hosts) })
+      // Read the hosts again too, so an admin who tightens them also limits a running turn.
+      const secret = await this.readField(reference)
+      if (secret) entries.push({ placeholder: this.fieldPlaceholder(grant.runId, reference), value: secret.value, hosts: anyHost(secret.hosts) })
     }
     const body = {
       rules: [...new Set(entries.flatMap(entry => entry.hosts))].map(host => ({ host })),

@@ -25,13 +25,15 @@ PoFXlAMAgfEC0nowUUcYwltw7cO1H29pBQIgRBROuRHpRS6fbOqKHti6EGaz8sIF
 /** Echoes the CONNECT request it was given, so a test can see which route a tunnel took. */
 async function echoProxy(t: TestContext) {
   const seen: { url?: string; token?: string }[] = []
+  const sockets: Socket[] = []
   const server = createServer((_request, response) => { response.end("direct") })
   server.on("connect", (request, socket: Socket) => {
+    sockets.push(socket)
     seen.push({ url: request.url, token: request.headers["proxy-authorization"] })
-    socket.end("HTTP/1.1 200 OK\r\n\r\n")
+    socket.write("HTTP/1.1 200 OK\r\n\r\n")
   })
   await once(server.listen(0, "127.0.0.1"), "listening")
-  t.after(() => { server.closeAllConnections(); server.close() })
+  t.after(() => { server.closeAllConnections(); for (const socket of sockets) socket.destroy(); server.close() })
   return { seen, port: (server.address() as AddressInfo).port }
 }
 
@@ -68,11 +70,16 @@ test("only a host that may need a secret goes through Moyai, and only during its
   assert.equal(moyai.seen.length, 1)
   assert.equal((await open("api.example.com")).status, 400)
 
+  const before = await open("api.example.com:443")
+  moyai.seen.pop()
+
   // Every other host counts once a secret has no host limit, except Moyai and the sandbox itself.
   await proxy.exchange(async token => {
     assert.equal(token, "turn-token")
     return { secretProxy: { token: "wider-token", hosts: ["*"] } }
   })
+  // A connection opened with the old token cannot carry the new placeholder.
+  assert.equal(before.socket.destroyed || (await once(before.socket, "close")).length === 1, true)
   await open("elsewhere.example:443")
   await open(local)
   await open("moyai.example:443")

@@ -155,6 +155,19 @@ test("an automation or unlinked turn gets nothing to exchange", async () => {
   assert.equal(await secretProxy.forTurn(session, unlinked, { personal: true, fields: true }), undefined)
 })
 
+test("replacing a token with a database login never hands the old token over as a real value", async () => {
+  const { personalSecrets } = await fixture()
+  await personalSecrets.change("member", "KEY", "real-token", { type: "token" })
+  for (let i = 0; i < 20; i++) {
+    const [seen] = await Promise.all([
+      personalSecrets.list("member"),
+      personalSecrets.change("member", "KEY", i % 2 ? "real-token" : "postgres://db", { type: i % 2 ? "token" : "database" }),
+      personalSecrets.list("member"),
+    ])
+    assert.equal(seen[0]!.type === "token", seen[0]!.value === "real-token")
+  }
+})
+
 test("changing a secret's type or hosts keeps its value and applies to the running turn", async () => {
   const { app, ask, personalSecrets, secretProxy, session, store, turn } = await fixture()
   await personalSecrets.change("member", "KEY", "real-key", { hosts: ["api.example.com"] })
@@ -172,7 +185,7 @@ test("changing a secret's type or hosts keeps its value and applies to the runni
   await app.close()
 })
 
-test("a 1Password field becomes a placeholder that survives alongside others and needs a turn token", async () => {
+test("a 1Password field becomes a placeholder that survives alongside others and needs a turn token", async t => {
   const { app, ask, item, onePassword, reads, secretProxy, session, turn } = await fixture()
   const run = await turn("run")
   const onePasswordGrant = await onePassword.forTurn(session, run)
@@ -194,10 +207,22 @@ test("a 1Password field becomes a placeholder that survives alongside others and
 
   const config = (await ask(second.secretProxy.token)).json<ProxyConfig>()
   assert.deepEqual(config.secrets.map(secret => [secret.replace.proxy_value, secret.source.value, secret.rules.map(rule => rule.host)]),
-    [[first.value, "real-item-key", ["*"]], [second.value, "real-second", ["api.example.com"]]])
+    [[first.value, "real-item-key", ["api.example.com"]], [second.value, "real-second", ["api.example.com"]]])
   const before = reads()
   await ask(second.secretProxy.token)
   assert.equal(reads(), before)
+
+  // Tightening the hosts reaches the running turn, and an invalid list stops the item entirely.
+  const later = (minutes: number) => { t.mock.timers.setTime(Date.now() + minutes * 60_000) }
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  item.fields.find(field => field.id === "hosts")!.value = "narrow.example.com"
+  later(2)
+  assert.deepEqual((await ask(second.secretProxy.token)).json<ProxyConfig>().rules, [{ host: "narrow.example.com" }])
+  item.fields.find(field => field.id === "hosts")!.value = "not a host!"
+  later(2)
+  assert.deepEqual((await ask(second.secretProxy.token)).json<ProxyConfig>().secrets, [])
+  item.fields.find(field => field.id === "hosts")!.value = "api.example.com"
+  later(2)
 
   const other = await turn("other")
   const foreign = (await secretProxy.forTurn(session, other, { personal: true, fields: true }))!.grant!

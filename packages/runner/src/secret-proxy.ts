@@ -1,6 +1,8 @@
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { X509Certificate } from "node:crypto"
+import type { Socket } from "node:net"
 import type { Duplex } from "node:stream"
+import { setTimeout as delay } from "node:timers/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { rootCertificates } from "node:tls"
@@ -11,6 +13,7 @@ import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import { configuredServer } from "./relay.js"
 
 const SYSTEM_CERTIFICATES = "/etc/ssl/certs/ca-certificates.crt"
+const IDLE_MS = 1_000
 const presetProxy = /^(?:https|all)_proxy$/i
 
 let harnessEnvironment: NodeJS.ProcessEnv = {}
@@ -33,6 +36,16 @@ export function registerSecretProxy(app: FastifyInstance, environment: NodeJS.Pr
   const enabled = Boolean(ca && server && !Object.entries(environment).some(([name, value]) => value && presetProxy.test(name)))
   let turn: { token: string; hosts: string[]; gateway?: string; signal: AbortSignal } | undefined
   let pending: Promise<unknown> = Promise.resolve()
+  const tunnels = new Map<Duplex, string>()
+
+  /** A kept-alive connection holds the token it opened with. Closing idle ones makes clients reconnect with the new one. */
+  async function closeIdle(hosts: string[]) {
+    const bytes = (socket: Duplex) => (socket as Socket).bytesRead + (socket as Socket).bytesWritten
+    const open = [...tunnels].filter(([, host]) => secretHostMatches(hosts, host)).map(([socket]) => ({ socket, before: bytes(socket) }))
+    if (!open.length) return
+    await delay(IDLE_MS)
+    for (const { socket, before } of open) if (bytes(socket) === before) socket.destroy()
+  }
 
   const handlers = {
     /** Reported to the server, which only sends placeholders to a sandbox that trusts its proxy. */
@@ -50,6 +63,7 @@ export function registerSecretProxy(app: FastifyInstance, environment: NodeJS.Pr
         if (current && next.secretProxy) {
           current.token = next.secretProxy.token
           current.hosts = [...new Set([...current.hosts, ...next.secretProxy.hosts])]
+          await closeIdle(next.secretProxy.hosts)
         }
         return next
       })
@@ -63,15 +77,14 @@ export function registerSecretProxy(app: FastifyInstance, environment: NodeJS.Pr
   if (!enabled) return handlers
 
   const bypass = ["localhost", "127.0.0.1", "::1", ...(environment.MOYAI_PLACEHOLDER_BYPASS ?? "").split(",").filter(Boolean)]
-  const sockets = new Set<Duplex>()
   app.server.on("connect", (request, socket, head) => {
-    sockets.add(socket)
-    socket.once("close", () => sockets.delete(socket))
     const peer = request.socket.remoteAddress?.replace(/^::ffff:/, "")
     const target = connectTarget(request.url)
     // Other sandboxes can reach this port. They must not borrow the turn's secrets.
     if (peer !== "127.0.0.1" && peer !== "::1") return refuseTunnel(socket, "403 Forbidden")
     if (!target) return refuseTunnel(socket, "400 Bad Request")
+    tunnels.set(socket, target.host)
+    socket.once("close", () => tunnels.delete(socket))
     if (turn && !turn.signal.aborted && target.host !== turn.gateway && !bypass.includes(target.host) && secretHostMatches(turn.hosts, target.host)) {
       return tunnelThrough(socket, head, new URL(server!), target.authority, turn.token)
     }
@@ -100,7 +113,7 @@ export function registerSecretProxy(app: FastifyInstance, environment: NodeJS.Pr
     }
   })
   app.addHook("preClose", async () => {
-    for (const socket of sockets) socket.destroy()
+    for (const socket of tunnels.keys()) socket.destroy()
   })
   app.addHook("onClose", async () => {
     harnessEnvironment = {}

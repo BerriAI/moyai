@@ -25,10 +25,14 @@ export class PersonalSecrets {
 
   /** Values with the type and hosts that decide how each one reaches a turn. */
   async list(userId: string): Promise<(SavedSecret & { value: string })[]> {
-    const key = settingsKey(userId)
-    // Read the settings last: a new secret's settings commit together with its value.
-    const values = await this.read(userId)
-    const settings = this.open<SecretSettings>(key, await this.store.getGatewayGrant(key))
+    let values: Record<string, string> = {}
+    let settings: Record<string, SecretSettings> = {}
+    // Hold the lock that changes take. A value paired with another value's type could reach the sandbox for real.
+    await this.store.updateGatewayGrant(valuesKey(userId), async (raw, store) => {
+      values = this.open(valuesKey(userId), raw)
+      settings = this.open(settingsKey(userId), await store.getGatewayGrant(settingsKey(userId)))
+      return raw
+    })
     return Object.entries(values).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => {
       const saved = Object.hasOwn(settings, name) ? settings[name] : undefined
       return { name, value, type: saved?.type ?? detectSecretType(name, value), hosts: saved?.hosts ?? [] }
