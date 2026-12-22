@@ -21,7 +21,7 @@ mac:
       arch: [arm64, x64]
     - target: zip
       arch: [arm64, x64]
-# Server releases use this repository's "latest" release, so the app has its own fixed tag.
 publish:
-  provider: generic
-  url: https://github.com/BerriAI/moyai/releases/download/desktop-latest
+  provider: github
+  owner: BerriAI
+  repo: moyai

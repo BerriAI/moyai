@@ -1,11 +1,12 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, BookOpen, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
+  CircleArrowUp, PanelsTopLeft, Bot, BookOpen, Columns3, FolderPlus, House, LogOut, Moon, Plug, Search, Settings as SettingsIcon, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { Initials, MoyaiBrand, SidebarToggle } from "../brand"
+import { desktop } from "../desktop"
 import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
@@ -50,6 +51,16 @@ interface SidebarProps {
   onExternalActionHandled?: () => void
   externalDeleting?: Session
   onExternalDeletingHandled?: () => void
+}
+
+function UpdateButton() {
+  const [ready, setReady] = React.useState(false)
+  React.useEffect(() => desktop?.onUpdateReady?.(() => setReady(true)), [])
+  const install = desktop?.installUpdate
+  if (!ready || !install) return null
+  return <RailButton label="Update and restart Moyai" onClick={() => install()}>
+    <CircleArrowUp size={20} color="var(--ui-accent)" />
+  </RailButton>
 }
 
 function AppearanceButton() {
@@ -251,6 +262,7 @@ export function Sidebar({
           {!mobileOpen && collapsed && (activeTab === "sessions" || activeTab === "board" || activeTab === "settings") && <SidebarToggle collapsed onToggle={onToggle} />}
         </nav>
         <footer>
+          <UpdateButton />
           <AppearanceButton />
           {account && <RailButton label="Settings" active={activeTab === "settings"} onClick={() => onSelectTab("settings")}>
             <SettingsIcon size={18} />

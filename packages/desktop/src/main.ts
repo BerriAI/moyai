@@ -1,5 +1,5 @@
 import {
-  app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeTheme, net, Notification, screen, session, shell,
+  app, autoUpdater as nativeUpdater, BrowserWindow, globalShortcut, ipcMain, Menu, nativeTheme, net, Notification, screen, session, shell,
   type IpcMainEvent, type IpcMainInvokeEvent, type MenuItemConstructorOptions, type WebContents,
 } from "electron"
 import { join } from "node:path"
@@ -24,6 +24,7 @@ let win: BrowserWindow | undefined
 let resumePath = "/"
 let commandsReady = false
 let quitting = false
+let updateReady = false
 let attempt: SignInAttempt | undefined
 let retryTimer: NodeJS.Timeout | undefined
 const notifications = new Set<Notification>()
@@ -243,6 +244,15 @@ function from(event: IpcMainEvent | IpcMainInvokeEvent, page: "app" | "shell") {
 }
 
 function registerMessages() {
+  ipcMain.on("update-status", event => {
+    if (from(event, "app") && updateReady) event.reply("update-ready")
+  })
+  ipcMain.on("install-update", event => {
+    if (!from(event, "app") || !updateReady || quitting) return
+    // Squirrel closes windows before Electron emits before-quit. Don't hide the window instead.
+    quitting = true
+    nativeUpdater.quitAndInstall()
+  })
   ipcMain.handle("sign-in", event => { if (from(event, "app") || from(event, "shell")) return signIn() })
   ipcMain.handle("shell:connect", (event, address: unknown) => from(event, "shell") ? connect(address) : null)
   ipcMain.handle("shell:retry", event => { if (from(event, "shell")) load() })
@@ -308,8 +318,20 @@ function restrictSession() {
 }
 
 function checkForUpdates() {
+  if (!mac) return
+  // electron-updater emits update-downloaded before Squirrel verifies and stages the ZIP.
+  nativeUpdater.once("update-downloaded", () => {
+    updateReady = true
+    if (win && hasOrigin(win.webContents.getURL(), origin)) win.webContents.send("update-ready")
+  })
   if (!app.isPackaged) return
-  const check = () => void autoUpdater.checkForUpdatesAndNotify().catch(error => console.warn("Update check failed:", error?.message))
+  const check = async () => {
+    if (updateReady) return
+    try {
+      const result = await autoUpdater.checkForUpdates()
+      await result?.downloadPromise
+    } catch (error) { console.warn("Desktop update failed:", error) }
+  }
   check()
   setInterval(check, UPDATE_CHECK_MS)
 }
