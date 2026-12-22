@@ -39,4 +39,10 @@ npm ci
 npm run package -- --mac
 ```
 
-Builds go to `packages/desktop/release`. To sign and notarize, set electron-builder's `CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`. The app checks the `desktop-latest` GitHub release for updates, which macOS installs only for signed builds. Upload the zip, dmg and `latest-mac.yml` there to publish one.
+Builds go to `packages/desktop/release`.
+
+## Release and update
+
+The release pipeline builds and signs the app from the same commit as the server and attaches the installers and update files to the GitHub release. Signing credentials belong in the release repository, not here.
+
+Install the matching DMG from the [latest release](https://github.com/BerriAI/moyai/releases/latest) first, including if you used an ad hoc build. Move Moyai to Applications. The app checks at startup and every six hours. Once macOS verifies the update, click **Update and restart Moyai** above the theme toggle. The button requires a deployment with the updated sidebar.

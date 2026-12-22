@@ -172,3 +172,33 @@ async function assertEventually(check: () => Promise<void>) {
     }
   }
 }
+
+test("only a staged update can restart the app, including after reload", { skip: process.platform !== "darwin" }, async t => {
+  const server = await fakeServer(t)
+  const { app, page } = await launch(t)
+  await connect(page, server.origin)
+  await page.waitForSelector("text=Moyai UI")
+  await app.evaluate(({ autoUpdater, ipcMain }) => {
+    const state = globalThis as any
+    state.installs = 0
+    state.firstRequest = new Promise<void>(done => ipcMain.once("install-update", () => done()))
+    autoUpdater.quitAndInstall = () => { state.installs++ }
+  })
+  const subscribe = () => page.evaluate(() => {
+    const ui = window as any
+    ui.moyaiDesktop.onUpdateReady(() => { ui.ready = true })
+  })
+  await subscribe()
+  await page.evaluate(() => (window as any).moyaiDesktop.installUpdate())
+  await app.evaluate(async ({ autoUpdater }) => {
+    await (globalThis as any).firstRequest
+    autoUpdater.emit("update-downloaded")
+  })
+  await page.waitForFunction(() => (window as any).ready)
+  assert.equal(await app.evaluate(() => (globalThis as any).installs), 0)
+  await page.reload()
+  await subscribe()
+  await page.waitForFunction(() => (window as any).ready)
+  await page.evaluate(() => (window as any).moyaiDesktop.installUpdate())
+  await assertEventually(async () => assert.equal(await app.evaluate(() => (globalThis as any).installs), 1))
+})

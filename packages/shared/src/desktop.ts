@@ -14,6 +14,8 @@ export interface DesktopBridge {
   signIn(): Promise<void>
   notify(notification: { title: string; body: string; path: string }): void
   setBadge(count: number): void
+  onUpdateReady?(listener: () => void): () => void
+  installUpdate?(): void
   onCommand(listener: (command: DesktopCommand) => void): () => void
 }
 

@@ -16,6 +16,13 @@ if (location.protocol === "file:") {
     signIn: () => ipcRenderer.invoke("sign-in"),
     notify: notification => ipcRenderer.send("notify", notification),
     setBadge: count => ipcRenderer.send("badge", count),
+    onUpdateReady: listener => {
+      const ready = () => listener()
+      ipcRenderer.on("update-ready", ready)
+      ipcRenderer.send("update-status")
+      return () => { ipcRenderer.off("update-ready", ready) }
+    },
+    installUpdate: () => ipcRenderer.send("install-update"),
     onCommand: listener => {
       const handle = (_event: unknown, command: DesktopCommand) => listener(command)
       ipcRenderer.on("command", handle)
