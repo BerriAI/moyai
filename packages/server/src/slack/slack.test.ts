@@ -397,6 +397,18 @@ async function webChat(t: import("node:test").TestContext) {
   }
 }
 
+test("Slack source labels require channel membership and reuse the lookup across refreshes", async t => {
+  const { workspace, replica, session, sync, controls } = await webChat(t)
+  assert.equal((await sync("C1")).statusCode, 200)
+  const threads = await workspace.sessionThreads(user)
+  assert.deepEqual(threads.channelNames, { [session.id]: "release" })
+  controls.gone = true
+  assert.deepEqual(await workspace.sessionThreads(user), threads)
+  controls.gone = false
+  controls.member = false
+  assert.deepEqual(await replica.sessionThreads(user), { sessions: [session.id], channelNames: {} })
+})
+
 for (const channel of ["dm", "C1"]) {
   test(`sync to ${channel} and continue the same session on another replica`, async t => {
     const { workspace, replica, store, starts, session, preview, sync, posts, controls, installation } = await webChat(t)
@@ -422,7 +434,7 @@ for (const channel of ["dm", "C1"]) {
     // A second click, or another tab, gets the thread that already exists.
     assert.deepEqual((await sync(channel)).json(), result)
     assert.deepEqual(await preview(), result)
-    assert.deepEqual(await replica.sessionIds(user), [session.id])
+    assert.deepEqual(await replica.sessionThreads(user), { sessions: [session.id], channelNames: dm ? {} : { [session.id]: "release" } })
     assert.equal(posts.length, 1)
     assert.equal(posts[0].channel, dm ? "U2" : channel)
     assert.ok(String(posts[0].text).includes(`/sessions/${session.id}`))
@@ -3757,7 +3769,6 @@ test("only a current owner, linked sender and channel member can page through a 
   // A pre-upgrade session only has an encrypted conversation grant.
   await store.updateGatewayGrant(`slack:thread:${installation}:C1:${root}`, async () => null)
   const fake = await store.createSession({ ...(await store.getSession(id))!, id: "lookalike", title: "Slack · run checks" })
-  assert.deepEqual((await workspace.sessionIds(user)).sort(), [id, dm].sort())
   assert.equal(await workspace.threadFor(fake), null)
   let member = true
   let unlink = false
@@ -3808,6 +3819,9 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.equal(first.webMessages, true)
   // The room check adds conversations.info and both members pages.
   assert.equal(calls.mock.callCount(), 9)
+  const threads = await workspace.sessionThreads(user)
+  assert.deepEqual(threads.sessions.sort(), [id, dm].sort())
+  assert.deepEqual(threads.channelNames, { [id]: "release" })
   shared = true
   assert.equal((await workspace.sessionThread(user, id)).webMessages, undefined)
   assert.ok(await workspace.webMessage((await store.getSession(id))!))
@@ -3829,7 +3843,7 @@ test("only a current owner, linked sender and channel member can page through a 
   member = true
   unlink = true
   await assert.rejects(workspace.sessionThread(user, id), /not found/)
-  assert.deepEqual(await workspace.sessionIds(user), [])
+  assert.deepEqual(await workspace.sessionThreads(user), { sessions: [], channelNames: {} })
   assert.equal(await workspace.isActiveThread(installation, "C1", root), false)
 })
 
@@ -3916,6 +3930,7 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
       reactions.push(args)
       return { ok: true }
     }
+    if (method === "conversations.info") return { ok: true, channel: { id: "C1", is_channel: true, is_member: true, name: "release" } }
     assert.equal(method, "conversations.members")
     return { ok: true, members: controls.member ? ["U1", "U2", "U3"] : ["U1", "U2"] }
   })
@@ -5807,6 +5822,7 @@ test("the session list includes a teammate's session once this person has messag
   const [shared] = await list(guest)
   assert.equal(shared.id, id)
   assert.equal(shared.sharedBy, "a teammate")
+  assert.equal(shared.slackChannelName, "release")
   assert.equal(shared.pinned, false)
   assert.equal(shared.sandboxEndpoint, null)
   const [own] = await list(owner)

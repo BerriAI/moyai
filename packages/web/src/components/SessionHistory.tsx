@@ -80,7 +80,9 @@ export function goalSessions(sessions: Session[]) {
     .sort((a, b) => b.goal.updatedAt.localeCompare(a.goal.updatedAt))
 }
 
-export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
+export type SlackSources = { has(id: string): boolean; get?(id: string): string | undefined }
+
+export function historyRows(sessions: Session[], slack: SlackSources) {
   return sessions.map(session => {
     const message = session.lastUserMessage
     const sent = new Date(message?.at ?? session.createdAt)
@@ -90,7 +92,7 @@ export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
     // An automatic title is usually just the beginning of the first message.
     const shown = title.replace(/…$/, "").replace(/\s+/g, " ").trim()
     const preview = text.startsWith(shown) || readableTitle(text, 200).startsWith(shown) ? "" : text
-    return { session, isSlack, title, preview, sent, day: date.format(sent), clock: time.format(sent) }
+    return { session, isSlack, channel: slack.get?.(session.id), title, preview, sent, day: date.format(sent), clock: time.format(sent) }
   }).sort((a, b) => b.sent.getTime() - a.sent.getTime() || a.session.id.localeCompare(b.session.id))
 }
 
@@ -135,7 +137,7 @@ function ActionsMenu({ name, children }: { name: string; children: React.ReactNo
   </DropdownMenu.Root>
 }
 
-function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
+function SessionRow({ row: { session, title, preview, isSlack, channel, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
   row: Row; child?: boolean
 }) {
   const showSlackSource = isSlack && !child
@@ -157,7 +159,8 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
         {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
         {prs > 0 && <span className="session-prs" aria-label={`${prs} pull request${prs === 1 ? "" : "s"}`}>
           <GitPullRequest size={12} aria-hidden />{prs}</span>}
-        {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
+        {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" />
+          {channel && <span title={`#${channel}`}>#{channel}</span>}</span>}
       </span>
     </button>
     <button className="sidebar-session-pin" aria-label={`${session.pinned ? "Unpin" : "Pin"} session: ${session.title}`}

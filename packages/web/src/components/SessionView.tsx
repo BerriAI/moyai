@@ -471,6 +471,7 @@ export function SessionView({
     setDetailsOpen(!showDetails)
   }
   const isSlack = shared || slack.has(session.id)
+  const channel = slack.get(session.id)
   return (
     <div className="conversation">
       <header className="topbar">
@@ -483,7 +484,8 @@ export function SessionView({
           <h1 title={session.title}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
             {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
-        </h1>
+          </h1>
+          {channel && <span className="session-channel" title={`#${channel}`}>#{channel}</span>}
           {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&

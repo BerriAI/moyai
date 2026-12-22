@@ -168,9 +168,10 @@ export function registerSlackRoutes(app: FastifyInstance, config: AppConfig, sla
         return reply.code(403).send({ error: "Only admins can manage the Slack workspace." })
       }
     })
-    routes.get("/api/integrations/slack/threads", async request => ({
-      sessions: slack ? await slack.sessionIds(getRequestUser(request, config)!) : [],
-    }))
+    routes.get("/api/integrations/slack/threads", async (request, reply) => {
+      reply.header("cache-control", "no-store")
+      return slack ? slack.sessionThreads(getRequestUser(request, config)!) : { sessions: [], channelNames: {} }
+    })
     const sync = "/api/integrations/slack/threads/:id/sync"
     routes.get<{ Params: { id: string } }>(sync, async (request, reply) => {
       reply.header("cache-control", "no-store")

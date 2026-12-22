@@ -89,7 +89,9 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 }
 .sidebar-session-heading > svg { flex: none; color: var(--ui-muted); }
 .session-byline > * + *::before { content: "·"; margin-right: 6px; color: var(--ui-muted); }
-.session-source { display: inline-flex; align-items: center; }
+.session-byline > .session-source { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 24px; }
+.session-source svg { flex: none; }
+.session-source span { margin-left: 4px; overflow: hidden; text-overflow: ellipsis; }
 /* Color carries the state: blue while working, amber when it needs you, red on failure, green when just finished. */
 /* At narrow widths the state label truncates instead of running under the row's action buttons. */
 .session-byline { overflow: hidden; }

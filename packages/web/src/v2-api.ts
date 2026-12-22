@@ -531,7 +531,7 @@ export const api = {
   }>("/api/integrations/slack"),
   setSlackPreferences: (changes: { allowChannelTools?: boolean; allowOrganization?: boolean }) =>
     req("/api/integrations/slack/preferences", { method: "PATCH", body: JSON.stringify(changes) }),
-  slackSessions: (signal: AbortSignal) => req<{ sessions: string[] }>("/api/integrations/slack/threads", { signal }),
+  slackSessions: (signal: AbortSignal) => req<{ sessions: string[]; channelNames?: Record<string, string> }>("/api/integrations/slack/threads", { signal }),
   slackSync: (id: string) => req<SlackSync>(`/api/integrations/slack/threads/${encodeURIComponent(id)}/sync`),
   syncToSlack: (id: string, body: SlackSyncRequest) =>
     req<SlackSync>(`/api/integrations/slack/threads/${encodeURIComponent(id)}/sync`,

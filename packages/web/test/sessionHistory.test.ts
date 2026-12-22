@@ -85,7 +85,7 @@ test("groups pinned sessions first; search results stay flat", () => {
 test("keeps Slack formatting out of the title and avoids repeating an automatic title", () => {
   const session = { ...first, title: "Slack · *Example* [5:42 PM] Fix preview", status: "waiting_approval" as const,
     lastUserMessage: { at: later, text: "Fix preview on mobile" } }
-  const rows = historyRows([session], new Set([session.id]))
+  const rows = historyRows([session], new Map([[session.id, "release"]]))
   assert.equal(rows[0].title, "Fix preview")
   assert.equal(rows[0].preview, "")
   assert.deepEqual(filterHistoryRows(rows, "mobile"), rows)
@@ -94,7 +94,7 @@ test("keeps Slack formatting out of the title and avoids repeating an automatic 
     rows, selected: session.id, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
   assert.match(markup, /aria-current="page"/)
-  assert.match(markup, /aria-label="From Slack"/)
+  assert.match(markup, /aria-label="From Slack".*>#release</)
   assert.match(markup, /data-tone="attention"[^>]*>Needs approval/)
   assert.match(markup, /<time[^>]*dateTime="2026-11-24T12:00:00Z"/i)
   assert.doesNotMatch(markup, /class="session-preview"/)

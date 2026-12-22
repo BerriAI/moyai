@@ -83,6 +83,7 @@ export const SessionSchema = z.object({
   // The owner's name, for a viewer who reached this session through its Slack channel.
   // Computed on authenticated responses. Never accepted as input.
   sharedBy: z.string().optional(),
+  slackChannelName: z.string().optional(),
   automationId: z.string().nullable().optional(),
   taskKey: z.string().nullable().optional(),
   harnessId: z.string(),

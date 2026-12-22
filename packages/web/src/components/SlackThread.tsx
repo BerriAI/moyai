@@ -8,17 +8,17 @@ import { api } from "../v2-api"
 import { accessDenied, slackHistory } from "./slackHistory"
 import { slackTimeline, type SlackMessageView } from "./slackTimeline"
 
-export const SlackSessions = React.createContext<ReadonlySet<string>>(new Set())
+export const SlackSessions = React.createContext<ReadonlyMap<string, string | undefined>>(new Map())
 
 export function useSlackSessions(sessions: Session[], activeSessionId: string | null) {
-  const [ids, setIds] = React.useState(new Set<string>())
+  const [threads, setThreads] = React.useState(new Map<string, string | undefined>())
   const key = React.useMemo(() => {
     const ids = new Set(sessions.map(s => s.id))
     if (activeSessionId) ids.add(activeSessionId)
     return [...ids].sort().join()
   }, [sessions, activeSessionId])
   React.useEffect(() => {
-    if (!key) { setIds(new Set()); return }
+    if (!key) { setThreads(new Map()); return }
     let request: AbortController | undefined
     let timer: ReturnType<typeof setTimeout>
     function sync() {
@@ -29,12 +29,12 @@ export function useSlackSessions(sessions: Session[], activeSessionId: string | 
       const { signal } = request
       void api.slackSessions(signal).then(result => {
         if (signal.aborted) return
-        setIds(new Set(result.sessions))
+        setThreads(new Map(result.sessions.map(id => [id, result.channelNames?.[id]])))
         // Unlinking from a Slack DM can happen outside this tab.
         timer = setTimeout(sync, 60_000)
       }).catch(error => {
         if (signal.aborted) return
-        if (accessDenied(error)) setIds(new Set())
+        if (accessDenied(error)) setThreads(new Map())
         timer = setTimeout(sync, 5_000)
       })
     }
@@ -48,7 +48,11 @@ export function useSlackSessions(sessions: Session[], activeSessionId: string | 
       window.removeEventListener("moyai-slack-changed", sync)
     }
   }, [key])
-  return ids
+  return React.useMemo(() => {
+    const all = new Map(threads)
+    for (const session of sessions) if (session.sharedBy) all.set(session.id, session.slackChannelName)
+    return all
+  }, [threads, sessions])
 }
 
 export function useSlackThread(sessionId: string | null, connected: boolean) {

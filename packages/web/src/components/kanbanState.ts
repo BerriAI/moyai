@@ -1,6 +1,6 @@
 import type { BoardStage, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
 import type { AppRoute } from "../appRoute"
-import { historyRows } from "./SessionHistory"
+import { type SlackSources, historyRows } from "./SessionHistory"
 
 export type KanbanColumnId = BoardStage
 export type KanbanTone = "active" | "warning" | "ready" | "done" | "muted"
@@ -85,7 +85,7 @@ export function columnForSession(session: Session): KanbanColumnId | "archived" 
 export function boardTasks(
   sessions: Session[],
   folders: SessionFolder[],
-  slack: ReadonlySet<string>,
+  slack: SlackSources,
 ): KanbanTask[] {
   const folderNames = new Map(folders.map(folder => [folder.id, folder.name]))
   const taskSessions = sessions.filter(session => !session.isBotChat && !session.sharedBy)
