@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Activity, BarChart3, Blocks, BookOpenText, Box, Check, Cpu, Download, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Blocks, BookOpenText, Box, Check, Cpu, Download, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -57,7 +57,6 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
     ["usage", "Usage", BarChart3],
-    ...(directory ? [["telemetry", "Telemetry", Activity] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ["gateway", "AI Gateway", Server],
     ["harnesses", "Harnesses", Blocks],
@@ -129,7 +128,6 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "harnesses" && admin && <HarnessSettings directory={directory} onChanged={onCatalogChange}
           defaults={<SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />} />}
         {active === "sandboxes" && admin && <SandboxesSettings />}
-        {active === "telemetry" && admin && <TelemetrySettings />}
         {active === "runtime" && admin && <RuntimeSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
         {active === "connections" && connections}
@@ -137,6 +135,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
           <PanelHeader title="Security & privacy" description="Manage your organization’s shared credentials and cloud access." />
           {(passwordAccounts || account?.mode === "proxy") && <OnePasswordSettings />}
           <WorkloadIdentitySettings />
+          {directory && <TelemetrySettings />}
         </>}
       </div>
     </div>
@@ -770,7 +769,7 @@ function TelemetrySettings() {
   }
 
   return <section className="settings-section">
-    <PanelHeader title="Telemetry"
+    <PanelHeader as="h2" title="Telemetry"
       description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading telemetry settings…</p>}

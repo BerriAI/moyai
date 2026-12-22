@@ -72,6 +72,7 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/connections?provider=slack&view=workspace", "/settings/connections?provider=slack&view=workspace"],
     ["/settings/secrets", "/settings/personal-credentials"],
     ["/settings/cloud-access", "/settings/security-privacy"],
+    ["/settings/telemetry", "/settings/security-privacy"],
     ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
   ]) {
     const { pathname, search } = new URL(path, base)
