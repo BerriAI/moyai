@@ -552,6 +552,7 @@ function HarnessSettings({ directory, defaults, onChanged }: { directory: boolea
       description="Choose what new sessions start with, which harnesses people can use, and how each one is configured." />
     {defaults}
     {directory && <HarnessAvailability onChanged={onChanged} />}
+    {directory && <HarnessPermissions onChanged={onChanged} />}
   </section>
 }
 
@@ -579,7 +580,6 @@ function HarnessAvailability({ onChanged }: { onChanged: () => Promise<void> }) 
       </Field>}
     </div>}
     <HarnessToggles key={JSON.stringify(scope)} scope={scope} onChanged={onChanged} />
-    <HarnessPermissions onChanged={onChanged} />
   </div>
 }
 
@@ -596,9 +596,9 @@ function HarnessPermissions({ onChanged }: { onChanged: () => Promise<void> }) {
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
-  return <>
-    <PanelHeader title="Governance"
-      description="YOLO mode auto-approves every harness's tool and command requests. Turn it off to make every session ask before tools run, and to hide Always allow." />
+  return <div className="settings-section-group">
+    <h3 className="settings-subheading">Governance</h3>
+    <p className="management-muted">YOLO mode auto-approves every harness's tool and command requests. Turn it off to make sessions ask before tools run, and to hide Always allow. Pi never sends permission requests, so it can't ask; disable it above if every tool must be approved.</p>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <div className="settings-card">
       <label className="management-check">
@@ -607,7 +607,7 @@ function HarnessPermissions({ onChanged }: { onChanged: () => Promise<void> }) {
         {data.allowYolo ? "YOLO mode allowed (default)" : "YOLO mode disabled: sessions ask for approval"}
       </label>
     </div>}
-  </>
+  </div>
 }
 
 function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChanged: () => Promise<void> }) {
