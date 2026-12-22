@@ -81,7 +81,9 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
     Promise.resolve(onChange(effort)).then(settle, settle)
   }
   const goTo = (index: number) => {
-    if (index === selectedIndex) return
+    // While disabled (the composer is saving) a change would be silently
+    // dropped by the busy guard upstream, so refuse it instead of losing it.
+    if (disabled || index === selectedIndex) return
     select(efforts[index])
     stops.current[index]?.focus()
   }
@@ -109,7 +111,7 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
         <div className="effort-head">
           <span className="effort-current">{label ?? "Default"}</span>
           <button type="button" className="effort-reset" aria-label="Use the model’s default effort"
-            title="Use the model’s default effort" disabled={shown === null} onClick={() => select(null)}>
+            title="Use the model’s default effort" disabled={disabled || shown === null} onClick={() => select(null)}>
             <RotateCcw size={14} aria-hidden />
           </button>
         </div>
