@@ -19,8 +19,6 @@ RUN curl -fsSL --retry 3 --max-time 30 https://models.dev/api.json -o /opt/herme
     /opt/hermes/bin/python -c 'import json; data = json.load(open("/opt/hermes-src/models-dev-registry.json")); assert isinstance(data, dict) and data and all(isinstance(entry.get("models"), dict) for entry in data.values())'
 RUN /opt/hermes/bin/python -m compileall -q -j 4 -x '/(tests|docs|scripts|node_modules)/' \
     /opt/hermes/lib /opt/hermes-src
-RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
-    /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
 
 FROM node AS antigravity
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
@@ -42,19 +40,20 @@ COPY packages/server/package.json ./packages/server/
 COPY packages/web/package.json ./packages/web/
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --omit=dev --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000 \
-      -w @moyai/shared -w @moyai/runner -w @moyai/server
+      -w @moyai/shared -w @moyai/runner -w @moyai/server && \
+    cd packages/server && \
+    binary="$(node -p 'require("@temporalio/core-bridge/common.js").getPrebuiltPath()')" && \
+    target="$(dirname "$binary")" && \
+    find "$(dirname "$target")" -mindepth 1 -maxdepth 1 -type d ! -path "$target" -exec rm -rf -- {} +
 
 FROM node AS builder
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.base.json tsconfig.json ./
-COPY packages/shared/package.json packages/shared/tsconfig.json ./packages/shared/
-COPY packages/runner/package.json packages/runner/tsconfig.json ./packages/runner/
-COPY packages/server/package.json packages/server/tsconfig.json ./packages/server/
-COPY packages/web/package.json packages/web/tsconfig.json ./packages/web/
-RUN --mount=type=cache,target=/root/.npm \
-    npm ci --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000
 COPY packages ./packages
-RUN npm run build
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000 && \
+    npm run build && \
+    rm -rf node_modules packages/*/node_modules
 
 FROM node AS sandbox-tools
 COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
@@ -69,6 +68,9 @@ RUN --mount=type=cache,target=/root/.npm \
       @agentclientprotocol/codex-acp@2.16.1 \
       @anthropic-ai/claude-code@2.1.348 \
       @openai/codex@0.178.0 \
+      @opencode/cli@2.6.6 \
+      @earendil-works/pi-coding-agent@1.10.0 \
+      pi-acp@0.0.36 \
       open-computer-use@1.1.7 && \
     adapter="$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
     patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
@@ -77,20 +79,24 @@ RUN --mount=type=cache,target=/root/.npm \
     rm -rf /var/lib/apt/lists/*
 RUN codex debug models --bundled > /opt/codex-bundled-models.json
 ENV MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
+# OpenCode may only use the Moyai gateway. The runner injects a config that
+# defines one gateway provider (moyai) with exactly the selected model; this
+# system-level policy keeps every other provider - including OpenCode's own
+# free tier - out of the catalog even when a caller supplies its own config.
+# Statements from broader configuration win, so a repository's opencode.json
+# cannot re-allow what this file denies.
+RUN mkdir -p /etc/opencode && printf '%s\n' \
+  '{"$schema":"https://opencode.ai/config.json","policies":[' \
+  '{"action":"provider.use","resource":"*","effect":"deny"},' \
+  '{"action":"provider.use","resource":"moyai","effect":"allow"}]}' \
+  > /etc/opencode/opencode.json
 
-FROM sandbox-tools AS moyai
+FROM sandbox-tools AS moyai-base
 COPY --from=hermes /opt/hermes-python /opt/hermes-python
 COPY --from=hermes /opt/hermes /opt/hermes
 COPY --from=hermes /opt/hermes-src /opt/hermes-src
 COPY --from=antigravity /usr/local/bin/agy /usr/local/bin/agy
 ENV PATH="/opt/hermes/bin:${PATH}"
-# Sandbox agents get pip only by bootstrapping a repo-local venv: the default
-# python3 ships without pip, and ensurepip installs it from the wheel bundled
-# with the uv-managed CPython without touching the network. Fail the build if
-# a uv or Python bump drops that wheel.
-RUN python3 -m venv /tmp/venv-smoke && \
-    /tmp/venv-smoke/bin/python3 -m pip --version && \
-    rm -rf /tmp/venv-smoke
 # The agent and browser share one headful X display. Start it on demand, never at image build time.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
@@ -127,8 +133,18 @@ COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/packages/runner/dist ./packages/runner/dist
 COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
+
+FROM moyai-base AS moyai-test
+RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
+    /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
+RUN --network=none python3 -m venv /tmp/venv-smoke && \
+    /tmp/venv-smoke/bin/python3 -m pip --version && \
+    rm -rf /tmp/venv-smoke
+RUN --network=none cd packages/server && node -e 'require("@temporalio/worker")'
 RUN --network=none --mount=type=bind,source=packages/runner/test/agent-isolation.py,target=/tmp/agent-isolation.py \
     python3 /tmp/agent-isolation.py && rm /workspace/child.pid
+
+FROM moyai-base AS moyai
 USER 1000:1000
 EXPOSE 8787 8788
 CMD ["env", "NODE_ENV=production", "node", "/app/packages/server/dist/index.js"]

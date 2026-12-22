@@ -11,12 +11,9 @@ import {
 import { openAttachment } from "./attachments.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentFileMode } from "./agent-isolation.js"
+import { failedTool } from "./tool-errors.js"
 
 type Emit = (event: RunnerStreamEvent) => void
-
-function failure(text: string) {
-  return { isError: true, content: [{ type: "text" as const, text }] }
-}
 
 async function readReference(workspace: string, path: string, budget: number) {
   const { handle, size } = await openAttachment(workspace, path)
@@ -39,7 +36,9 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
       image_model: ImageRequestSchema.shape.image_model.describe("Only if requested, the name of a direct image deployment. Defaults to the current model’s image tool or an available image deployment."),
     },
   }, async ({ prompt, quality, image_model, reference_image, reference_images }, extra) => {
-    if (reference_image && reference_images) return failure("Supply either reference_image or reference_images.")
+    if (reference_image && reference_images) {
+      return failedTool("image.invalid_reference_input", "Supply either reference_image or reference_images.")
+    }
     const paths = reference_images ?? (reference_image ? [reference_image] : [])
     const active = AbortSignal.any([signal, extra.signal])
     try {
@@ -52,7 +51,7 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
         for (const path of paths) {
           active.throwIfAborted()
           const image = await readReference(workspace, path, remaining).catch(() => undefined)
-          if (!image) return failure("Choose readable workspace images that fit together in the gateway request.")
+          if (!image) return failedTool("image.reference_unreadable", "Choose readable workspace images that fit together in the gateway request.")
           references.push(image)
           remaining -= image.length
         }
@@ -66,16 +65,19 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
       const name = GeneratedImageName.safeParse(response.headers.get("x-moyai-image"))
       if (!response.ok || !name.success) {
         await response.body?.cancel()
-        const reason = response.headers.get("x-moyai-image-error")
+        const reason = response.headers.get("x-moyai-image-error") as keyof typeof imageFailureReasons | null
         if (reason && Object.hasOwn(imageFailureReasons, reason)) {
-          const detail = imageFailureReasons[reason as keyof typeof imageFailureReasons]
-          if (reason === "no_model") return failure(`${detail} Don’t retry without asking.`)
-          return failure(`Image request failed (HTTP ${response.status}). ${detail} Don’t retry without asking.`)
+          const detail = imageFailureReasons[reason]
+          if (reason === "no_model") return failedTool("image.no_model", `${detail} Don’t retry without asking.`)
+          return failedTool(`image.${reason}`, `Image request failed (HTTP ${response.status}). ${detail} Don’t retry without asking.`)
         }
-        if (paths.length && response.status === 400) return failure(imageFailureReasons.invalid_reference)
-        if (response.status === 401 || response.status === 403) return failure("This account or model cannot generate images. Check your LiteLLM access.")
-        if (response.status === 429) return failure("LiteLLM’s image limit was reached.")
-        return failure(`Moyai’s image relay returned no image (HTTP ${response.status}). Check Moyai for a result and retry only if you can resolve the failure without creating a duplicate.`)
+        if (paths.length && response.status === 400) return failedTool("image.invalid_reference", imageFailureReasons.invalid_reference)
+        if (response.status === 401 || response.status === 403) return failedTool("image.denied", imageFailureReasons.denied)
+        if (response.status === 429) return failedTool("image.rate_limit", imageFailureReasons.rate_limit)
+        const errorClass = response.ok ? "image.invalid_relay_response"
+          : response.status === 408 || response.status === 504 ? "image.timeout" : "image.relay_failed"
+        return failedTool(errorClass,
+          `Moyai’s image relay returned no image (HTTP ${response.status}). Check Moyai for a result and retry only if you can resolve the failure without creating a duplicate.`)
       }
       active.throwIfAborted()
       emit({ type: "generated_image", name: name.data })
@@ -85,11 +87,12 @@ function imageMcp(endpoint: string, credential: string, workspace: string, signa
         active.throwIfAborted()
         await writeFile(path, image, { flag: "wx", mode: agentFileMode, signal: active })
       } catch {
-        return failure("The image is in Moyai, but the workspace copy failed. Don’t regenerate it.")
+        return failedTool("image.workspace_copy_failed", "The image is in Moyai, but the workspace copy failed. Don’t regenerate it.")
       }
       return { content: [{ type: "text", text: `Saved ${path}. A private preview and download are already visible in Moyai.` }] }
     } catch {
-      return failure("Image generation was interrupted. Check Moyai before trying again.")
+      return failedTool(active.aborted ? "image.cancelled" : "image.transport",
+        "Image generation was interrupted. Check Moyai before trying again.")
     }
   })
   return server

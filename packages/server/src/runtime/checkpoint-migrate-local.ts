@@ -5,9 +5,10 @@ import { isAbsolute, relative, resolve, sep } from "node:path"
 import { Readable } from "node:stream"
 import { pathToFileURL } from "node:url"
 import type pg from "pg"
-import { loadConfig } from "../config.js"
+import { DEFAULT_CHECKPOINT_MAX_BYTES } from "@moyai/shared"
 import { CHECKPOINT_SCHEMA_STATEMENTS } from "../db/schema.js"
 import { createCheckpointPool, PostgresCheckpointStore, validCheckpointKey } from "./checkpoint-postgres.js"
+import { RUNTIME_SETTINGS_KEY } from "./runtime-settings.js"
 
 function fingerprint(maxBytes: number) {
   const hash = createHash("sha256")
@@ -110,7 +111,6 @@ async function main() {
   const [sourceDir, ...extra] = process.argv.slice(2)
   const url = process.env.DATABASE_URL
   if (!sourceDir || extra.length || !url) throw new Error("Usage: DATABASE_URL=<database> node packages/server/dist/runtime/checkpoint-migrate-local.js <staged-checkpoints-directory>")
-  const { checkpointMaxBytes } = loadConfig({ MOYAI_CHECKPOINT_MAX_BYTES: process.env.MOYAI_CHECKPOINT_MAX_BYTES })
   const pool = createCheckpointPool(url)
   try {
     const db = await pool.connect()
@@ -118,6 +118,20 @@ async function main() {
       const { rows: [lock] } = await db.query<{ locked: boolean }>("SELECT pg_try_advisory_lock(150494815, 1) AS locked")
       if (!lock.locked) throw new Error("Another checkpoint migration is running")
       for (const statement of CHECKPOINT_SCHEMA_STATEMENTS) await db.query(statement)
+      let checkpointMaxBytes = DEFAULT_CHECKPOINT_MAX_BYTES
+      try {
+        const { rows: [row] } = await db.query<{ value?: { checkpointMaxBytes?: unknown } }>(
+          "SELECT value FROM app_settings WHERE key = $1",
+          [RUNTIME_SETTINGS_KEY],
+        )
+        const stored = row?.value?.checkpointMaxBytes
+        if (typeof stored === "number" && Number.isInteger(stored) && stored >= 1) {
+          checkpointMaxBytes = stored
+        }
+      } catch (err) {
+        // Only ignore PostgreSQL undefined_table (42P01) in legacy migrations; stop on permission or connection errors.
+        if ((err as { code?: string } | null)?.code !== "42P01") throw err
+      }
       const store = new PostgresCheckpointStore(pool, { maxBytes: checkpointMaxBytes })
       const counts = await migrateLocalCheckpoints(db, store, sourceDir)
       console.info(counts)

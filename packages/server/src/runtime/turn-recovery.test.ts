@@ -2,7 +2,11 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { createServer, type Server } from "node:http"
 import { once } from "node:events"
-import { it, type TestContext } from "node:test"
+import { after, it, type TestContext } from "node:test"
+import { metrics, SpanStatusCode, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
+import { AggregationTemporality, MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
+import { CancelledFailure } from "@temporalio/activity"
 import pg from "pg"
 import type { Run } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -11,13 +15,31 @@ import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 import { SessionOrchestrator } from "./lifecycle.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
+const reader = new class extends MetricReader {
+  protected async onForceFlush() {}
+  protected async onShutdown() {}
+}({ aggregationTemporalitySelector: () => AggregationTemporality.DELTA })
+const provider = new MeterProvider({ readers: [reader] })
+assert.equal(metrics.setGlobalMeterProvider(provider), true)
+after(async () => { metrics.disable(); await provider.shutdown() })
+
+async function terminalMetrics() {
+  const { resourceMetrics } = await reader.collect()
+  return resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
+    .filter(metric => ["moyai.run.outcomes", "moyai.run.failures"].includes(metric.descriptor.name))
+    .flatMap(metric => metric.dataPoints.map(point => ({
+      metric: metric.descriptor.name, ...point.attributes, value: point.value,
+    })))
+}
 
 // Deterministic regressions for recovered turns racing a delivered Stop, and for a
 // disconnected turn whose runner never acknowledged the fence. Both paths otherwise
 // surface only as timing-dependent timeouts in the full Temporal suite.
 async function fixture(
   t: TestContext, runner: (req: { method?: string; url?: string }, respond: (status: number, body: unknown) => void) => void,
-  taskOrigin?: { parentRunId: string | null },
+  options: {
+    taskOrigin?: { parentRunId: string | null }; oom?: boolean; temporal?: boolean; supportsPreparedMcpAttach?: boolean
+  } = {},
 ) {
   const database = `moyai_recovery_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
@@ -50,10 +72,13 @@ async function fixture(
   await once(server, "listening")
   t.after(() => { server.closeAllConnections(); server.close() })
   const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`
-  const runnerAccess = t.mock.fn(async () => ({ gatewayBaseUrl: `${endpoint}/v1`, gatewayApiKey: "test-key", teamId: null }))
+  const gatewayMcpToken = options.supportsPreparedMcpAttach ? randomUUID() : undefined
+  const runnerAccess = t.mock.fn(async (): Promise<{
+    gatewayBaseUrl: string; gatewayApiKey: string; teamId: null; gatewayMcpToken?: string
+  }> => ({ gatewayBaseUrl: `${endpoint}/v1`, gatewayApiKey: "test-key", teamId: null, gatewayMcpToken }))
 
   const sessions = new SessionOrchestrator(
-    loadConfig({ DATABASE_URL: isolatedUrl.toString(), MOYAI_TEMPORAL_ENABLED: "true" }),
+    loadConfig({ DATABASE_URL: isolatedUrl.toString(), MOYAI_TEMPORAL_ENABLED: String(options.temporal ?? true) }),
     store,
     {
       allocate: async () => assert.fail("Unexpected sandbox allocation"),
@@ -61,9 +86,11 @@ async function fixture(
       checkActivity: async () => ({
         activeTurns: 0, backgroundProcesses: 0, canRelease: true, canStartTurn: true,
         writerEpoch: 1, sessionId: null, turnAdmissionScope: "scope-1",
+        supportsPreparedMcpAttach: options.supportsPreparedMcpAttach,
       }),
       status: () => assert.fail("Unexpected pool status probe"),
       close: async () => {},
+      ...(options.oom && { diagnoseFailure: async () => ({ kind: "oom" as const, memoryLimit: "4Gi" }) }),
     },
     { getUploadUrl: async () => assert.fail("Unexpected upload"), getDownloadUrl: async () => assert.fail("Unexpected download") } as never,
     {
@@ -95,11 +122,142 @@ async function fixture(
     finishedAt: null,
   }
   await store.createRun(run)
-  await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId, taskOrigin })
+  await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId, taskOrigin: options.taskOrigin })
   const turn: SessionCommand = { id: run.id, sessionId: session.id, runId: run.id, kind: "turn" }
   await store.enqueue(turn, session.userId, null)
-  return { store, sessions, session, run, turn, requests, runnerAccess }
+  return { store, sessions, session, run, turn, requests, runnerAccess, isolatedUrl }
 }
+
+it("hands off a turn interrupted mid-stream by worker shutdown and resumes after its saved cursor", { skip: !databaseUrl }, async t => {
+  const exporter = new InMemorySpanExporter()
+  const tracing = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  tracing.register()
+  t.after(async () => { await tracing.shutdown(); trace.disable() })
+  const { store, sessions, session, run, turn } = await fixture(t, () => assert.fail("Unexpected unmocked request"))
+  const worker = new AbortController()
+  const shutdown = new CancelledFailure("WORKER_SHUTDOWN")
+  const encoder = new TextEncoder()
+  let streamed = false
+  const requests: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    const request = new URL(url)
+    requests.push(`${options?.method ?? "GET"} ${request.pathname}`)
+    if (request.pathname === "/turns") {
+      return new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!streamed) {
+            streamed = true
+            controller.enqueue(encoder.encode(JSON.stringify({ type: "delta", text: "Partial" }) + "\n"))
+          } else {
+            worker.abort(shutdown)
+            controller.error(shutdown)
+          }
+        },
+      }, { highWaterMark: 0 }))
+    }
+    assert.equal(request.searchParams.get("after"), "1")
+    return new Response(JSON.stringify({ type: "complete", text: "Recovered" }) + "\n")
+  })
+
+  await assert.rejects(sessions.recoverTurn(turn, worker.signal), error => error === shutdown)
+  const pending = await store.getRun(run.id)
+  assert.equal(pending?.status, "running")
+  assert.equal(pending?.finishedAt, null)
+  assert.equal(pending?.error, null)
+  assert.equal(await store.hasCommand(turn), true)
+  const events = await store.listEvents(session.id)
+  assert.ok(events.some(event => event.runId === run.id && event.kind === "assistant_delta"))
+  assert.ok(!events.some(event => event.runId === run.id && event.kind === "error"))
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  assert.deepEqual(requests, ["POST /turns", `GET /turns/${run.id}/events`])
+  assert.equal((await store.getRun(run.id))?.status, "completed")
+  assert.equal(await store.hasCommand(turn), false)
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  const spans = exporter.getFinishedSpans()
+  const attempts = spans.filter(span => span.name === "moyai.session.run")
+    .map(span => ({
+      status: SpanStatusCode[span.status.code],
+      message: span.status.message ?? null,
+      outcome: span.attributes["moyai.run.attempt_outcome"] ?? null,
+      exceptions: span.events.filter(event => event.name === "exception")
+        .map(event => ({ type: event.attributes?.["exception.type"], message: event.attributes?.["exception.message"] })),
+    }))
+  const outcomes = await terminalMetrics()
+  if (process.env.MOYAI_SHOW_RUN_TELEMETRY) {
+    console.log(JSON.stringify({ attempts, outcomes }))
+  }
+  assert.deepEqual(attempts, [
+    { status: "OK", message: null, outcome: "requeued", exceptions: [] },
+    { status: "OK", message: null, outcome: null, exceptions: [] },
+  ])
+  for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+    const span = spans.find(span => span.name === name)
+    assert.ok(span, name)
+    assert.equal(span.status.code, SpanStatusCode.OK, name)
+    assert.equal(span.attributes["moyai.run.handoff"], true, name)
+  }
+  assert.deepEqual(outcomes, [{ metric: "moyai.run.outcomes", harness: run.harnessId, outcome: "success", value: 1 }])
+})
+
+it("records one terminal failure when a disconnected runner ran out of memory", { skip: !databaseUrl }, async t => {
+  const { store, sessions, run, turn } = await fixture(t, () => assert.fail("A dead runner cannot acknowledge a fence"), { oom: true })
+  const workerId = randomUUID()
+  assert.ok(await store.claimTurn(run.id, workerId))
+  await store.markSubmitted(run.id, "scope-1", false)
+
+  await sessions.failDisconnectedTurn(turn, workerId)
+  await sessions.failDisconnectedTurn(turn, workerId)
+  const finished = await store.getRun(run.id)
+  assert.equal(finished?.status, "failed")
+  assert.match(finished?.error ?? "", /out of memory/)
+  const outcomes = await terminalMetrics()
+  assert.deepEqual(outcomes.filter(point => point.metric === "moyai.run.outcomes"), [
+    { metric: "moyai.run.outcomes", harness: run.harnessId, outcome: "failure", value: 1 },
+  ])
+})
+
+it("does not count a terminal failure when the transaction cannot commit", { skip: !databaseUrl }, async t => {
+  const { store, sessions, run, turn, isolatedUrl } =
+    await fixture(t, () => assert.fail("A dead runner cannot acknowledge a fence"), { oom: true })
+  const client = new pg.Client({ connectionString: isolatedUrl.toString() })
+  await client.connect()
+  try {
+    await client.query(`
+      CREATE FUNCTION reject_run_finish() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'Terminal write rejected'; END;
+      $$;
+      CREATE CONSTRAINT TRIGGER reject_run_finish AFTER UPDATE ON runs
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+        WHEN (NEW.finished_at IS NOT NULL) EXECUTE FUNCTION reject_run_finish();
+    `)
+  } finally {
+    await client.end()
+  }
+  const workerId = randomUUID()
+  assert.ok(await store.claimTurn(run.id, workerId))
+  await store.markSubmitted(run.id, "scope-1", false)
+
+  await assert.rejects(sessions.failDisconnectedTurn(turn, workerId), /Terminal write rejected/)
+  assert.equal((await store.getRun(run.id))?.finishedAt, null)
+  assert.deepEqual(await terminalMetrics(), [])
+})
+
+it("records an abandoned run once when recovering without Temporal", { skip: !databaseUrl }, async t => {
+  const { store, sessions, session, run, isolatedUrl } = await fixture(t, () => assert.fail("Unexpected runner request"), { temporal: false })
+  const client = new pg.Client({ connectionString: isolatedUrl.toString() })
+  await client.connect()
+  try {
+    await client.query("UPDATE sessions SET updated_at = now() - interval '3 minutes' WHERE id = $1", [session.id])
+  } finally {
+    await client.end()
+  }
+
+  await Promise.all([sessions.recoverAbandonedRuns(), sessions.recoverAbandonedRuns()])
+  assert.equal((await store.getRun(run.id))?.status, "failed")
+  assert.deepEqual((await terminalMetrics()).filter(point => point.metric === "moyai.run.outcomes"), [
+    { metric: "moyai.run.outcomes", harness: run.harnessId, outcome: "failure", value: 1 },
+  ])
+})
 
 it("finishes a recovered turn as interrupted when its Stop was already delivered", { skip: !databaseUrl }, async t => {
   const { store, sessions, session, run, turn, requests, runnerAccess } = await fixture(t, (req, respond) => {
@@ -120,6 +278,9 @@ it("finishes a recovered turn as interrupted when its Stop was already delivered
   assert.equal(runnerAccess.mock.callCount(), 0, "a stopped turn must not request gateway credentials")
   const events = await store.listEvents(session.id)
   assert.equal(events.filter(event => event.runId === run.id && event.payload.status === "interrupted").length, 1)
+  assert.deepEqual(await terminalMetrics(), [
+    { metric: "moyai.run.outcomes", harness: run.harnessId, outcome: "cancelled", value: 1 },
+  ])
 })
 
 for (const when of ["after queueing", "while building the runner request"]) {
@@ -164,9 +325,87 @@ it("recovers an admitted turn but fences it rather than replaying it if the runn
   }
 })
 
+// Replays prod trace 288fa4f4fb677161a8b1b8f657f45c08: a checkpoint still mutating the
+// workspace overlaps a submitted turn's recovery. With a typed busy conflict the turn
+// retries with its reservation intact instead of failing "Runner result unavailable".
+it("retries a recovered turn whose runner reports a busy checkpoint and admits it afterwards", { skip: !databaseUrl }, async t => {
+  let busy = true
+  const conflict = { error: "The workspace is busy with a checkpoint or restore. Retry once it completes.", code: "RUNNER_BUSY", reason: "resetting" }
+  const { store, sessions, run, turn, requests } = await fixture(t, (req, respond) => {
+    if (busy) return respond(409, conflict)
+    if (req.method === "GET") return respond(404, {})
+    respond(200, { type: "complete", text: "Admitted after checkpoint." })
+  })
+  await store.claimTurn(run.id, randomUUID())
+  await store.markSubmitted(run.id, "scope-1", false)
+
+  await assert.rejects(sessions.recoverTurn(turn, new AbortController().signal), /busy/i)
+  const pending = await store.getRun(run.id)
+  assert.equal(pending?.status, "running")
+  assert.equal(pending?.finishedAt, null, "a busy conflict must not fail the turn")
+  assert.equal(await store.hasCommand(turn), true)
+
+  busy = false
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  const finished = await store.getRun(run.id)
+  assert.equal(finished?.status, "completed")
+  assert.equal(finished?.error, null)
+  assert.deepEqual(requests.map(request => request.split("?")[0]), [
+    `GET /turns/${run.id}/events`,
+    `GET /turns/${run.id}/events`, "POST /turns",
+  ], "exactly one resubmission, only after the runner proved nothing was admitted")
+})
+
+it("does not fence a busy turn after preparing MCP", { skip: !databaseUrl }, async t => {
+  let prepared = false
+  const { store, sessions, run, turn, requests } = await fixture(t, (req, respond) => {
+    if (req.url === "/acp/prepared-mcp-attach" && req.method === "POST") {
+      prepared = true
+      return respond(200, { attached: true, servers: ["gateway-mcp"] })
+    }
+    if (req.url === "/acp/prepared-mcp-attach") return respond(200, { ok: true })
+    if (req.method === "GET") return respond(404, {})
+    if (prepared) {
+      prepared = false
+      return respond(409, { code: "RUNNER_BUSY", reason: "resetting" })
+    }
+    respond(200, { type: "complete", text: "Admitted after checkpoint." })
+  }, { supportsPreparedMcpAttach: true })
+
+  await assert.rejects(sessions.recoverTurn(turn, new AbortController().signal), /busy/i)
+  assert.equal((await store.getRun(run.id))?.status, "running")
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  assert.equal((await store.getRun(run.id))?.status, "completed")
+  assert.deepEqual(requests.map(request => request.split("?")[0]), [
+    "POST /acp/prepared-mcp-attach", "POST /turns",
+    `GET /turns/${run.id}/events`, "POST /turns",
+  ])
+})
+
+// The same sequence with a genuine stale-writer conflict must keep fencing: the
+// reservation is gone, so the turn fails without any replay attempt.
+it("still fences a recovered turn whose runner reservation genuinely changed", { skip: !databaseUrl }, async t => {
+  const { store, sessions, run, turn, requests } = await fixture(t, (req, respond) => {
+    if (req.method === "GET") return respond(404, {})
+    if (req.url?.endsWith("/interrupt")) return respond(200, { ok: true })
+    respond(409, { error: "Runner turn admission scope changed", code: "STALE_WRITER" })
+  })
+  await store.claimTurn(run.id, randomUUID())
+  await store.markSubmitted(run.id, "scope-1", false)
+
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  const finished = await store.getRun(run.id)
+  assert.equal(finished?.status, "failed")
+  assert.match(finished?.error ?? "", /runner result unavailable/i)
+  assert.equal(await store.hasCommand(turn), false)
+  assert.deepEqual(requests.map(request => request.split("?")[0]), [
+    `GET /turns/${run.id}/events`, "POST /turns", `POST /turns/${run.id}/interrupt`,
+  ])
+})
+
 it("persists the completed delegated result without continuing a disabled parent", { skip: !databaseUrl }, async t => {
   const { store, sessions, session, run, turn, requests } = await fixture(t, (_req, respond) =>
-    respond(200, { type: "complete", text: "Found a missing assertion." }), { parentRunId: null })
+    respond(200, { type: "complete", text: "Found a missing assertion." }), { taskOrigin: { parentRunId: null } })
   const parent = await sessions.createSession({ userId: session.userId, harnessId: "codex", title: "Parent" })
   await store.updateSession(session.id, { parentSessionId: parent.id, taskKey: run.operationKey })
   await store.putSetting(DISABLED_HARNESSES_KEY, { disabledHarnessIds: [parent.harnessId] })
