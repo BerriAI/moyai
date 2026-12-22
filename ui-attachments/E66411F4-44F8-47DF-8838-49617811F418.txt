@@ -1,0 +1,49 @@
+Application, 0x102fc8640, pid: 10592, label: 'Moyai' <App element pid: 10592>
+  Window (Main), 0x102f58000, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4315366448.5>
+    Other, 0x102f56440, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4317208608.8>
+      Other, 0x102f57cc0, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4313964064.11>
+        Other, 0x102f56af0, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4315363296.15>
+          Other, 0x102f5b010, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4314029408.20>
+            Other, 0x102f567a0, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4317025664.25>
+              WebView, 0x102f560c0, {{0.0, 62.0}, {402.0, 768.0}}, identifier: 'moyai-web' <AX element pid: 10592, elementOrHash.elementID: 4320521216.34>
+                WebView, 0x102f54f50, {{0.0, 62.0}, {402.0, 768.0}} <AX element pid: 10592, elementOrHash.elementID: 4320970240.36>
+                  WebView, 0x102f55630, {{0.0, 62.0}, {402.0, 768.0}} <AX element pid: 10592, elementOrHash.elementID: 4320790016.76>
+                    Other, 0x102f559b0, {{0.0, 0.0}, {402.0, 768.0}} <AX element pid: 10592, elementOrHash.elementID: 18325594914931864509.9999>
+                      Other, 0x102f59b00, {{0.0, 0.0}, {402.0, 768.0}} <AX element pid: 10816, elementOrHash.elementID: 105553150905712.3>
+                        Other, 0x102f58a30, {{0.0, 62.0}, {402.0, 768.0}} <AX element pid: 10816, elementOrHash.elementID: 105553118744000.6>
+                          Other, 0x102f597a0, {{0.0, 62.0}, {402.0, 768.0}}, label: 'Bots · Moyai' <AX element pid: 10816, elementOrHash.elementID: 105553118744032.7>
+                            Other, 0x102f58d80, {{0.0, 62.0}, {328.0, 768.0}}, label: 'Navigation, web dialog', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119063072.205>
+                              Other, 0x102f4a300, {{11.0, 69.0}, {1.0, 1.0}}, label: 'Navigation', value: 2, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119064992.206>
+                                StaticText, 0x102f4ad00, {{11.0, 68.0}, {83.0, 24.0}}, label: 'Navigation', value: Navigation, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119044768.210>
+                              Button, 0x102f59440, {{12.0, 70.0}, {85.0, 44.0}}, label: 'Moyai: Collapse sidebar', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119064320.204>
+                              Other, 0x102f4c530, {{12.0, 122.0}, {304.0, 132.0}}, label: 'Main navigation, navigation', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119065792.207>
+                                Button, 0x102f53a20, {{12.0, 122.0}, {304.0, 44.0}}, label: 'Sessions', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119043520.211>
+                                Button, 0x102f491e0, {{12.0, 166.0}, {304.0, 44.0}}, label: 'Board', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119039840.212>
+                                Button, 0x102f4bac0, {{12.0, 210.0}, {304.0, 44.0}}, label: 'All Bots', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119045312.213>
+                              Other, 0x102f57600, {{12.0, 262.0}, {304.0, 132.0}}, label: 'content information', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119065888.208>
+                                Button, 0x102f51b60, {{12.0, 262.0}, {260.0, 44.0}}, label: 'Light mode', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119043328.214>
+                                Button, 0x102f4c1d0, {{12.0, 306.0}, {260.0, 44.0}}, label: 'Customizations', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119047584.215>
+                                Button, 0x102f5a920, {{12.0, 350.0}, {260.0, 44.0}}, label: 'Settings', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119047360.216>
+                                Other, 0x102f4c890, {{272.0, 262.0}, {44.0, 44.0}}, label: 'Account, Moyai Developer', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119041952.217>
+                              Other, 0x102f51460, {{12.0, 402.0}, {304.0, 129.0}}, label: 'Sessions, navigation', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119063136.209>
+                                Other, 0x102f52220, {{12.0, 402.0}, {303.0, 44.0}}, label: 'section header', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119064224.218>
+                                  Button, 0x102f5a200, {{12.0, 402.0}, {271.0, 44.0}}, label: 'New session', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119046656.221>
+                                  Button, 0x102f5b3b0, {{283.0, 402.0}, {32.0, 44.0}}, label: 'New project', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119051680.222>
+                                Other, 0x102f57950, {{12.0, 448.0}, {303.0, 44.0}}, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119063456.219>
+                                  SearchField, 0x102f5aca0, {{45.0, 453.0}, {260.0, 34.0}}, label: 'Search sessions', placeholderValue: 'Search sessions', value: Search sessions, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119041856.223>
+                                    Other, 0x102f40f20, {{45.0, 459.0}, {260.0, 22.0}}, Focused <AX element pid: 10816, elementOrHash.elementID: 105553118904768.225>
+                                      StaticText, 0x102f55d20, {{45.0, 459.0}, {119.0, 22.0}}, label: 'Search sessions', value: Search sessions, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119083296.226>
+                                    StaticText, 0x102f58350, {{45.0, 459.0}, {119.0, 22.0}}, label: 'Search sessions', value: Search sessions, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119083296.226>
+                                Other, 0x102f586c0, {{12.0, 496.0}, {303.0, 35.0}}, label: 'application status', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119063872.220>
+                                  StaticText, 0x102f590e0, {{22.0, 504.0}, {93.0, 18.0}}, label: 'No sessions yet', value: No sessions yet, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119066176.224>
+                  Other, 0x102f43790, {{369.0, 62.0}, {30.0, 768.0}}, label: 'Vertical scroll bar, 1 page', value: 0% <AX element pid: 10592, elementOrHash.elementID: 4317605280.173>
+                    Other, 0x102f52590, {{396.0, 65.0}, {3.0, 762.0}} <AX element pid: 10592, elementOrHash.elementID: 4317759056.175>
+                  Other, 0x102f5b720, {{0.0, 797.0}, {402.0, 30.0}}, label: 'Horizontal scroll bar, 1 page', value: 0% <AX element pid: 10592, elementOrHash.elementID: 4317622144.174>
+                    Other, 0x102f53680, {{3.0, 824.0}, {396.0, 3.0}} <AX element pid: 10592, elementOrHash.elementID: 4317604336.176>
+                  Other, 0x102f4d2a0, {{369.0, 62.0}, {30.0, 768.0}}, label: 'Vertical scroll bar, 1 page', value: 0% <AX element pid: 10592, elementOrHash.elementID: 4317605280.173>
+                    Other, 0x102f59e60, {{396.0, 65.0}, {3.0, 762.0}} <AX element pid: 10592, elementOrHash.elementID: 4317759056.175>
+                  Other, 0x102f5a5a0, {{0.0, 797.0}, {402.0, 30.0}}, label: 'Horizontal scroll bar, 1 page', value: 0% <AX element pid: 10592, elementOrHash.elementID: 4317622144.174>
+                    Other, 0x102f5bde0, {{3.0, 824.0}, {396.0, 3.0}} <AX element pid: 10592, elementOrHash.elementID: 4317604336.176>
+  Window, 0x102f4b3f0, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4329243136.6>
+    Other, 0x102f552b0, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4314142272.9>
+      Other, 0x102f54bb0, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4314142720.12>

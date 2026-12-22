@@ -1,0 +1,6 @@
+Query chain:
+ →Find: Target Application 'ai.litellm.moyai'
+  ↪︎Find: Descendants matching type WebView
+    ↪︎Find: First Match
+      ↪︎Find: Descendants matching type StaticText
+        ↪︎Find: Elements matching predicate '"What are we building?" IN identifiers'

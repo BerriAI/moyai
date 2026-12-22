@@ -1,0 +1,7 @@
+Query chain:
+ →Find: Target Application 'ai.litellm.moyai'
+  ↪︎Find: Descendants matching type WebView
+    ↪︎Find: First Match
+      ↪︎Find: Descendants matching type Button
+        ↪︎Find: Elements matching predicate 'label ==[c] "Integrations"'
+          ↪︎Find: First Match

@@ -1,0 +1,6 @@
+Query chain:
+ →Find: Target Application 'ai.litellm.moyai'
+  ↪︎Find: Descendants matching type WebView
+    ↪︎Find: First Match
+      ↪︎Find: Descendants matching type SearchField
+        ↪︎Find: Elements matching predicate '"Search sessions" IN identifiers'

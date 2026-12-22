@@ -1,0 +1,46 @@
+Application, 0x102f514a0, pid: 10592, label: 'Moyai' <App element pid: 10592>
+  Window (Main), 0x102fc8640, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4315366448.5>
+    Other, 0x102f4c890, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4317208608.8>
+      Other, 0x102f56440, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4313964064.11>
+        Other, 0x102f4b3f0, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4315363296.15>
+          Other, 0x102f54bb0, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4314029408.20>
+            Other, 0x102f51b60, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4317025664.25>
+              WebView, 0x102f590e0, {{0.0, 62.0}, {402.0, 778.0}}, identifier: 'moyai-web' <AX element pid: 10592, elementOrHash.elementID: 4320521216.34>
+                WebView, 0x102f56af0, {{0.0, 62.0}, {402.0, 778.0}} <AX element pid: 10592, elementOrHash.elementID: 4320970240.36>
+                  WebView, 0x102f5aca0, {{0.0, 62.0}, {402.0, 778.0}} <AX element pid: 10592, elementOrHash.elementID: 4320790016.76>
+                    Other, 0x102f40f20, {{0.0, 0.0}, {402.0, 778.0}} <AX element pid: 10592, elementOrHash.elementID: 18325594914931864509.9999>
+                      Other, 0x102f57950, {{0.0, 0.0}, {402.0, 778.0}} <AX element pid: 10816, elementOrHash.elementID: 105553150905712.3>
+                        Other, 0x102f58350, {{0.0, 62.0}, {402.0, 778.0}} <AX element pid: 10816, elementOrHash.elementID: 105553118744000.6>
+                          Other, 0x102f55d20, {{0.0, 62.0}, {402.0, 778.0}}, label: 'New session · Moyai', Focused <AX element pid: 10816, elementOrHash.elementID: 105553118744032.7>
+                            Other, 0x102f5b3b0, {{0.0, 62.0}, {402.0, 778.0}}, label: 'main', Focused <AX element pid: 10816, elementOrHash.elementID: 105553118993216.10>
+                              Button, 0x102f5a200, {{12.0, 70.0}, {85.0, 44.0}}, label: 'Moyai: Expand sidebar', Focused <AX element pid: 10816, elementOrHash.elementID: 105553118996224.11>
+                              Other, 0x102f57600, {{20.0, 252.0}, {362.0, 38.0}}, label: 'What are we building?', value: 1, Focused <AX element pid: 10816, elementOrHash.elementID: 105553118996192.12>
+                                StaticText, 0x102f4fc50, {{20.0, 252.0}, {264.0, 38.0}}, label: 'What are we building?', value: What are we buildi..., Focused <AX element pid: 10816, elementOrHash.elementID: 105553118988672.15>
+                              Other, 0x102f51eb0, {{20.0, 308.0}, {362.0, 247.0}}, label: 'form', Focused <AX element pid: 10816, elementOrHash.elementID: 105553118996128.13>
+                                TextView, 0x102f52c50, {{33.0, 321.0}, {336.0, 121.0}}, label: 'Message', placeholderValue: 'Describe a task or ask a question…', value: Add offline mode t..., Focused <AX element pid: 10816, elementOrHash.elementID: 105553118992352.16>
+                                  Other, 0x102f51110, {{39.0, 325.0}, {324.0, 25.0}}, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119003200.32>
+                                    StaticText, 0x102f52fc0, {{39.0, 326.0}, {227.0, 23.0}}, label: 'Add offline mode to the iOS app', value: Add offline mode t..., Focused <AX element pid: 10816, elementOrHash.elementID: 105553119026112.33>
+                                  StaticText, 0x102f4cc00, {{39.0, 326.0}, {227.0, 23.0}}, label: 'Add offline mode to the iOS app', value: Add offline mode t..., Focused <AX element pid: 10816, elementOrHash.elementID: 105553119026112.33>
+                                Button, 0x102f3daa0, {{33.0, 497.0}, {45.0, 45.0}}, label: 'Attach files', Focused <AX element pid: 10816, elementOrHash.elementID: 105553118988032.17>
+                                Button, 0x102f517e0, {{33.0, 497.0}, {45.0, 10.0}}, label: 'Choose files', Focused <AX element pid: 10816, elementOrHash.elementID: 105553118992288.18>
+                                Other, 0x102f42920, {{33.0, 453.0}, {128.0, 45.0}}, label: 'Harness, Claude Code', Focused <AX element pid: 10816, elementOrHash.elementID: 105553118992544.19>
+                                Other, 0x103072430, {{160.0, 453.0}, {183.0, 45.0}}, label: 'Model, anthropic/claude-fable-5', Focused <AX element pid: 10816, elementOrHash.elementID: 105553118992576.20>
+                                Button, 0x10306a770, {{324.0, 497.0}, {45.0, 45.0}}, label: 'Send message', Focused <AX element pid: 10816, elementOrHash.elementID: 105553118992608.21>
+                              Button, 0x103073ff0, {{16.0, 560.0}, {139.0, 45.0}}, label: 'Connect GitHub', Focused <AX element pid: 10816, elementOrHash.elementID: 105553118993280.14>
+                              Other, 0x103074110, {{20.0, 627.0}, {371.0, 72.0}}, label: 'Your bots, region', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119140896.227>
+                                Other, 0x103074230, {{20.0, 637.0}, {73.0, 25.0}}, label: 'Your bots', value: 2, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119104288.228>
+                                  StaticText, 0x10306bd60, {{20.0, 637.0}, {73.0, 25.0}}, label: 'Your bots', value: Your bots, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119165120.231>
+                                Button, 0x10306be80, {{303.0, 627.0}, {88.0, 45.0}}, label: 'All Bots', Focused <AX element pid: 10816, elementOrHash.elementID: 105553119106016.229>
+                                Other, 0x10306bfa0, {{20.0, 679.0}, {362.0, 20.0}}, Focused <AX element pid: 10816, elementOrHash.elementID: 105553119103616.230>
+                                  StaticText, 0x10306c0c0, {{20.0, 679.0}, {232.0, 19.0}}, label: 'Save instructions for work you do often.', value: Save instructions ..., Focused <AX element pid: 10816, elementOrHash.elementID: 105553119067232.232>
+                  Other, 0x10306c1e0, {{369.0, 62.0}, {30.0, 778.0}}, label: 'Vertical scroll bar, 1 page', value: 0% <AX element pid: 10592, elementOrHash.elementID: 4317605280.173>
+                    Other, 0x10306c300, {{396.0, 65.0}, {3.0, 762.0}} <AX element pid: 10592, elementOrHash.elementID: 4317759056.175>
+                  Other, 0x1030728d0, {{0.0, 807.0}, {402.0, 30.0}}, label: 'Horizontal scroll bar, 1 page', value: 0% <AX element pid: 10592, elementOrHash.elementID: 4317622144.174>
+                    Other, 0x1030729f0, {{3.0, 834.0}, {396.0, 3.0}} <AX element pid: 10592, elementOrHash.elementID: 4317604336.176>
+                  Other, 0x103072b10, {{369.0, 62.0}, {30.0, 778.0}}, label: 'Vertical scroll bar, 1 page', value: 0% <AX element pid: 10592, elementOrHash.elementID: 4317605280.173>
+                    Other, 0x103072c30, {{396.0, 65.0}, {3.0, 762.0}} <AX element pid: 10592, elementOrHash.elementID: 4317759056.175>
+                  Other, 0x103072d50, {{0.0, 807.0}, {402.0, 30.0}}, label: 'Horizontal scroll bar, 1 page', value: 0% <AX element pid: 10592, elementOrHash.elementID: 4317622144.174>
+                    Other, 0x103072e70, {{3.0, 834.0}, {396.0, 3.0}} <AX element pid: 10592, elementOrHash.elementID: 4317604336.176>
+  Window, 0x103072f90, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4329243136.6>
+    Other, 0x1030730b0, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4314142272.9>
+      Other, 0x1030731d0, {{0.0, 0.0}, {402.0, 874.0}} <AX element pid: 10592, elementOrHash.elementID: 4314142720.12>
