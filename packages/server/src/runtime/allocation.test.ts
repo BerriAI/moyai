@@ -301,10 +301,13 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   assert.equal(submit.mock.callCount(), 1)
   const spans = exporter.getFinishedSpans()
   const runSpan = spans.find(span => span.name === "moyai.session.run")!
+  const runStart = spans.find(span => span.name === "moyai.session.run.start")
   const admissionSpan = spans.find(span => span.name === "moyai.session.admission")
+  assert.ok(runStart)
   assert.ok(admissionSpan)
+  assert.ok(atSubmit.includes(runStart.name))
   assert.ok(atSubmit.includes(admissionSpan.name))
-  assert.equal(admissionSpan.parentSpanId, runSpan.spanContext().spanId)
+  assert.equal(admissionSpan.parentSpanId, runStart.spanContext().spanId)
   const requestSpan = spans.find(span => span.name === "moyai.session.build_request")
   const stages = ["bind_persist", "lease_renew.initial", "activity_probe", "build_request", "submit_write",
     "build_request.slack_auth", "build_request.gateway_access", "build_request.github_context"].map(name => "moyai.session." + name)
