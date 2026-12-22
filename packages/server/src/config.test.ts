@@ -123,3 +123,11 @@ it("configures the main PostgreSQL connection limit per process", () => {
     assert.throws(() => loadConfig({ MOYAI_DATABASE_POOL_MAX: value }), /databasePoolMax/)
   }
 })
+
+it("keeps the Teams home tenant when more tenants are allowed", () => {
+  const teams = { TEAMS_APP_ID: "app", TEAMS_APP_PASSWORD: "secret" }
+  assert.deepEqual(loadConfig({ ...teams, TEAMS_TENANT_ID: "home" }).teams?.allowedTenants, ["home"])
+  assert.deepEqual(loadConfig({ ...teams, TEAMS_TENANT_ID: "home", TEAMS_ALLOWED_TENANTS: "partner,home" }).teams?.allowedTenants, ["home", "partner"])
+  assert.deepEqual(loadConfig({ ...teams, TEAMS_ALLOWED_TENANTS: "partner" }).teams?.allowedTenants, ["partner"])
+  assert.deepEqual(loadConfig(teams).teams?.allowedTenants, [])
+})

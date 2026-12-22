@@ -30,7 +30,7 @@ import {
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { agentIsolation, isolatedHarness, resetAgent } from "./agent-isolation.js"
+import { agentIsolation, isolatedHarness, resetAgent, signalIsolatedHarness } from "./agent-isolation.js"
 import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
@@ -49,6 +49,7 @@ import { harnessSettingsWrites } from "./harness-settings.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
 import { startMemoryMonitor } from "./memory-monitor.js"
+import { startOomGuard } from "./oom-guard.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
@@ -192,6 +193,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const app = Fastify({ logger: false })
   app.addContentTypeParser(RUNNER_SCOPED_TURN_CONTENT_TYPE, { parseAs: "string" }, app.getDefaultJsonParser("error", "error"))
   registerRunnerHttpTelemetry(app, {
+    earlyParentRoutes: ["POST /turns"],
     resolveBodyTraceContext: (request) => {
       const body = request.body as { attribution?: { traceparent?: string; tracestate?: string } } | null | undefined
       const attribution = body?.attribution
@@ -221,10 +223,27 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
   const bridge = new AcpBridge()
   let memoryMonitor: ReturnType<typeof startMemoryMonitor> | undefined
+  let oomGuard: ReturnType<typeof startOomGuard> | undefined
   app.addHook("onReady", async () => {
     if (agentIsolation) process.umask(0o002)
     await resetAgent()
     memoryMonitor = startMemoryMonitor({
+      logger: {
+        warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
+      },
+    })
+    const runnerUid = process.getuid?.()
+    oomGuard = startOomGuard({
+      // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
+      protectUid: agentIsolation ? runnerUid : undefined,
+      harnessPids: () => bridge.harnessPids(),
+      kill: ({ pgid, uid }) => {
+        if (uid === runnerUid) {
+          process.kill(-pgid, "SIGKILL")
+          return true
+        }
+        return agentIsolation && signalIsolatedHarness(pgid, "SIGKILL")
+      },
       logger: {
         warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
       },
@@ -283,6 +302,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.addHook("preClose", async () => {
     memoryMonitor?.stop()
+    oomGuard?.stop()
     if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
     if (preparedMcp) await dropPreparedMcp(preparedMcp)
     await bridge.close()
@@ -1059,7 +1079,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             if (local) additionalServers.onepassword = local
             delete parsed.onePasswordGrant
           }
-          const prepared = await skills.begin(parsed, controller.signal)
+          const prepared = await skills.begin(parsed, controller.signal,
+            message => stream.emit({ type: "status", message }, secrets))
           if (slack) {
             additionalServers.slack = slack
             if (parsed.slackScope !== "wake") {
@@ -1099,6 +1120,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               .catch(error => { throw redactRunnerError(error) }),
           )
         },
+        { earlyParent: true },
       ),
     )
       .catch((err) => {

@@ -614,6 +614,18 @@ function harnessInvocation(command: string): { executable: string; args: string[
   }
 }
 
+function codexContextConfig(configJson: string | undefined, model: string) {
+  if (!/^anthropic\/|(?:^|[/.])claude-/i.test(model)) return configJson
+  const config = JSON.parse(configJson || "{}")
+  if (config?.model_context_window != null && config?.model_auto_compact_token_limit != null) return configJson
+  const window = config?.model_context_window ?? 200_000
+  return JSON.stringify({
+    ...config,
+    model_context_window: window,
+    model_auto_compact_token_limit: config?.model_auto_compact_token_limit ?? Math.floor(window * 0.85),
+  })
+}
+
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
   gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean,
@@ -645,10 +657,20 @@ function spawnEnvironment(
     ...(harness.id === "claude-code" && !overrides.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_EFFORT_LEVEL
       ? { CLAUDE_CODE_EFFORT_LEVEL: "medium" } : {}),
   }
+  if (harness.command === "codex-acp" && moyaiGateway) {
+    spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
+  }
   return harness.command === "pi-acp" ? piEnvironment(spawnEnv, model, gateway, overrides) : spawnEnv
 }
 
 const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
+
+// The early attach runs before the turn arrives, so it may wait out a briefly
+// slow adapter instead of discarding the prepared process, but it must stay
+// short: a turn that lands immediately after queues behind it, so a hung
+// adapter would push time-to-first-response out by the whole deadline.
+export const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 3_000
+const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
 // OpenAI-compatible provider on the gateway. The key is read from the spawn env.
@@ -1086,6 +1108,13 @@ export class AcpBridge {
   private readonly maxPromptDurationMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
+  /** PIDs of live harness adapters. Each is spawned detached, so the PID is also its process group. */
+  harnessPids(): number[] {
+    const pids = new Set<number>()
+    const entries = [...this.processes.values(), ...[...this.prepared.values()].map(p => p.entry), ...this.earlyAttaches.values()]
+    for (const { child } of entries) if (child.pid && child.exitCode === null && child.signalCode === null) pids.add(child.pid)
+    return [...pids]
+  }
   // Fence delayed requests, including when DELETE arrives before POST.
   private readonly cancelledAttaches = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly earlyAttaches = new Map<string, LiveProcess>()
@@ -1162,16 +1191,20 @@ export class AcpBridge {
     if (!upstreamMcp.length) return none
     entry.relay.begin(undefined, upstreamMcp, traceHeaders, entry.connection.signal, undefined, true)
     const servers = upstreamMcp.map(server => server.name)
-    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "moyai.runner.acp.attach_prepared_mcp_early")
+    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "moyai.runner.acp.attach_prepared_mcp_early",
+      EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS)
     entry.earlyAttach = { key, routes, settled }
     this.earlyAttaches.set(key, entry)
     return await settled ? { attached: true, servers } : none
   }
 
-  private async attachPreparedRoutes(entry: LiveProcess, routes: Extract<McpServer, { type: "http" }>[], key: string, span: string) {
+  private async attachPreparedRoutes(
+    entry: LiveProcess, routes: Extract<McpServer, { type: "http" }>[], key: string, span: string,
+    deadlineMs: number = FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS,
+  ) {
     const mcpServers = entry.relay!.localMcp(routes)
     const names = mcpServers.map(server => server.name).sort()
-    const deadline = setTimeout(() => { void this.dispose(entry) }, 5_000).unref()
+    const deadline = setTimeout(() => { void this.dispose(entry) }, deadlineMs).unref()
     try {
       const result = await withRunnerSpan(span, {},
         () => entry.connection.agent.request<{ attached: boolean; servers?: string[] }>(
@@ -1439,6 +1472,15 @@ export class AcpBridge {
           ? entry.sessionId === nativeSessionId && restore.runId === req.runId && restore.sessionId === req.sessionId
             && restore.writerEpoch === req.writerEpoch && restore.modelId === req.modelId
           : !nativeSessionId
+        const expectedEnvironment = () => {
+          const expected = withoutGitHubCredentials(relaySpawnEnvironment(
+            req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
+          ))
+          if (req.harness.command === "codex-acp") {
+            expected.CODEX_CONFIG = codexContextConfig(expected.CODEX_CONFIG, req.modelId)
+          }
+          return expected
+        }
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
           ? "dead"
           : !canClaimPrewarm ? "relay_ineligible" : !resumeMatches ? "resume_ineligible"
@@ -1448,9 +1490,7 @@ export class AcpBridge {
           : !restore && req.harness.settingsFile && Object.keys(req.harnessSettings ?? {}).length ? "settings_ineligible"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
-          : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
-            req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
-          )))
+          : prewarmEnvironmentMismatch(prepared.env, expectedEnvironment())
         if (!rejection && early) {
           let finalizeRejection: PrewarmRejection | undefined
           const routes = turnMcpServers(req, entry.initialized?.agentCapabilities, {})
@@ -1678,7 +1718,7 @@ export class AcpBridge {
       async (span) => {
         await this.runGatewayDirect(req, signal, emit, span)
       },
-      { kind: SpanKind.CLIENT },
+      { kind: SpanKind.CLIENT, earlyParent: true },
     )
   }
 
@@ -2458,6 +2498,7 @@ export class AcpBridge {
                   })
                   try { return await result } finally { await req.steering?.disconnect() }
                 },
+                { earlyParent: true },
               )
               reusable = true
               signal.throwIfAborted()
@@ -2570,6 +2611,7 @@ export class AcpBridge {
           }
         }
       },
+      { earlyParent: true },
     )
   }
 
