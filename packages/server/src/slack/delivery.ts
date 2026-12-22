@@ -6,6 +6,7 @@ import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
 export type Receipt = { channel: string; ts?: string; fileId?: string }
 type Delivery = { digest: string; receipt?: Receipt }
 export class DeliveryError extends WorkspaceError {}
+export class DeliveryConflict extends WorkspaceError {}
 export class UnpublishedDeliveryError extends WorkspaceError {}
 const unknownDelivery = () => new DeliveryError("Delivery is unconfirmed. Check Slack before sending again.", 409)
 
@@ -28,7 +29,7 @@ export async function deliverOnce(
   await store.updateGatewayGrant(key, async raw => {
     if (!raw) return box.seal(key, { digest })
     const attempt = box.open<Delivery>(key, raw)
-    if (attempt?.digest !== digest) throw new WorkspaceError("A Slack request ID was reused for another action.")
+    if (attempt?.digest !== digest) throw new DeliveryConflict("A Slack request ID was reused for another action.")
     if (!attempt.receipt) throw unknownDelivery()
     previous = attempt.receipt
     return raw

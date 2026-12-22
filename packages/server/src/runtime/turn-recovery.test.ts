@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto"
 import { createServer, type Server } from "node:http"
 import { once } from "node:events"
 import { it, type TestContext } from "node:test"
+import { SpanStatusCode, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import pg from "pg"
 import type { Run } from "@moyai/shared"
 import { loadConfig } from "../config.js"
@@ -101,6 +103,60 @@ async function fixture(
   return { store, sessions, session, run, turn, requests, runnerAccess }
 }
 
+it("hands off a turn interrupted mid-stream by worker shutdown and resumes after its saved cursor", { skip: !databaseUrl }, async t => {
+  const exporter = new InMemorySpanExporter()
+  const tracing = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  tracing.register()
+  t.after(async () => { await tracing.shutdown(); trace.disable() })
+  const { store, sessions, session, run, turn } = await fixture(t, () => assert.fail("Unexpected unmocked request"))
+  const worker = new AbortController()
+  const shutdown = new Error("WORKER_SHUTDOWN")
+  const encoder = new TextEncoder()
+  let streamed = false
+  const requests: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    const request = new URL(url)
+    requests.push(`${options?.method ?? "GET"} ${request.pathname}`)
+    if (request.pathname === "/turns") {
+      return new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!streamed) {
+            streamed = true
+            controller.enqueue(encoder.encode(JSON.stringify({ type: "delta", text: "Partial" }) + "\n"))
+          } else {
+            worker.abort(shutdown)
+            controller.error(shutdown)
+          }
+        },
+      }, { highWaterMark: 0 }))
+    }
+    assert.equal(request.searchParams.get("after"), "1")
+    return new Response(JSON.stringify({ type: "complete", text: "Recovered" }) + "\n")
+  })
+
+  await assert.rejects(sessions.recoverTurn(turn, worker.signal), error => error === shutdown)
+  const pending = await store.getRun(run.id)
+  assert.equal(pending?.status, "running")
+  assert.equal(pending?.finishedAt, null)
+  assert.equal(pending?.error, null)
+  assert.equal(await store.hasCommand(turn), true)
+  const events = await store.listEvents(session.id)
+  assert.ok(events.some(event => event.runId === run.id && event.kind === "assistant_delta"))
+  assert.ok(!events.some(event => event.runId === run.id && event.kind === "error"))
+  const spans = exporter.getFinishedSpans()
+  for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {
+    const span = spans.find(span => span.name === name)
+    assert.ok(span, name)
+    assert.equal(span.status.code, SpanStatusCode.OK, name)
+    assert.equal(span.attributes["moyai.run.handoff"], true, name)
+  }
+
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  assert.deepEqual(requests, ["POST /turns", `GET /turns/${run.id}/events`])
+  assert.equal((await store.getRun(run.id))?.status, "completed")
+  assert.equal(await store.hasCommand(turn), false)
+})
+
 it("finishes a recovered turn as interrupted when its Stop was already delivered", { skip: !databaseUrl }, async t => {
   const { store, sessions, session, run, turn, requests, runnerAccess } = await fixture(t, (req, respond) => {
     assert.fail(`The runner must not receive ${req.method} ${req.url} for a stopped turn`)
@@ -138,7 +194,7 @@ for (const when of ["after queueing", "while building the runner request"]) {
     const finished = await store.getRun(run.id)
     assert.equal(finished?.status, "failed")
     assert.ok(finished.finishedAt)
-    assert.equal(finished.error, "The Claude Code agent is disabled by an administrator.")
+    assert.equal(finished.error, "The Claude Code harness is disabled by an administrator.")
     assert.deepEqual(requests, [])
     assert.equal(await store.hasCommand(turn), false)
     assert.equal(runnerAccess.mock.callCount(), when === "after queueing" ? 0 : 1)
@@ -157,7 +213,7 @@ it("recovers an admitted turn but fences it rather than replaying it if the runn
     await sessions.recoverTurn(turn, new AbortController().signal)
     const finished = await store.getRun(run.id)
     assert.equal(finished?.status, started ? "completed" : "failed")
-    assert.equal(finished?.error, started ? null : "The Claude Code agent is disabled by an administrator.")
+    assert.equal(finished?.error, started ? null : "The Claude Code harness is disabled by an administrator.")
     assert.deepEqual(requests.map(request => request.split("?")[0]), [
       `GET /turns/${run.id}/events`, ...(started ? [] : [`POST /turns/${run.id}/interrupt`]),
     ])

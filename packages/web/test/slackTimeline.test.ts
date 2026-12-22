@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { Markdown } from "../src/components/Markdown"
 import type { SessionEvent, SlackThreadPage } from "@moyai/shared"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { slackHistory } from "../src/components/slackHistory"
@@ -164,6 +167,24 @@ test("a retry failing on page two keeps the complete thread until a successful r
   assert.deepEqual(snapshots, [2, 6, 6, 6, 6])
 })
 
+test("mentions resolve through the page's display names in bound and shared messages", () => {
+  const thread = { ...page, users: { U9: "Riley" }, messages: [
+    { ts: "14", senderId: "U3", author: "Jo", text: "ask <@U9> or <@U7>" },
+  ] }
+  const events = [event(13, "user_message", { text: "ping <@U9>", source: { ...source, ts: "13" } })]
+  assert.deepEqual(slackTimeline(events, thread).map(e => e.payload.text), ["ping @Riley", "ask @Riley or @U7"])
+})
+
+test("thread pages accumulate mention display names across reads", async () => {
+  let latest: SlackThreadPage | undefined
+  const refresh = slackHistory(async (cursor): Promise<SlackThreadPage> => {
+    if (!cursor) return { ...page, users: { U9: "Riley" }, nextCursor: "next" }
+    return { ...page, users: { U7: "Sam" } }
+  }, result => { latest = result }, new AbortController().signal)
+  await refresh()
+  assert.deepEqual(latest?.users, { U9: "Riley", U7: "Sam" })
+})
+
 test("a delayed Slack direction stays between its grant and revocation across local updates", () => {
   const events = [
     event(20, "user_message", { text: "check", source }),
@@ -178,4 +199,40 @@ test("a delayed Slack direction stays between its grant and revocation across lo
   ] }
   assert.deepEqual(slackTimeline(events, thread).map(e => e.payload.text),
     ["check", "allow", "running", "during", "revoke", "done"])
+})
+
+const forward = { ts: "12", senderId: "U2", author: "Sam", text: "", shares: [{ url: "https://example.com/a)b" }] }
+
+test("a forwarded Slack link keeps its full destination in Markdown", () => {
+  const [item] = slackTimeline([], { ...page, messages: [forward] })
+  const html = renderToStaticMarkup(createElement(Markdown, { text: String(item.payload.text) }))
+  assert.ok(html.includes('href="https://example.com/a)b"'))
+})
+
+test("share-only local turns replace generated placeholders and retain files", () => {
+  const files = [{ id: "F1", name: "notes.txt" }]
+  for (const text of ["Shared a message link", "Shared a file"]) {
+    const local = event(13, "user_message", { source, text })
+    const thread = { ...page, messages: [{ ...forward, files }] }
+    const [item] = slackTimeline([local], thread)
+    assert.match(String(item.payload.text), /\[Shared a message\]/)
+    assert.deepEqual((item.payload.slack as { files: unknown }).files, files)
+    const deleted = event(14, "conversation_changed", { ts: "12", deleted: true })
+    assert.equal(slackTimeline([local, deleted], thread)[0].payload.text, "Message deleted")
+    assert.equal(slackTimeline([local])[0].payload.text, text)
+  }
+})
+
+test("mention-only forwards show the link but authored comments stay intact", () => {
+  for (const text of ["<@U1>", "<@U1|Moyai> ", "<@U1> <@U1>"]) {
+    const thread = { ...page, messages: [{ ...forward, text }] }
+    assert.match(String(slackTimeline([], thread)[0].payload.text), /\[Shared a message\]/)
+    const local = event(13, "user_message", { source, text: "Shared a message link" })
+    assert.match(String(slackTimeline([local], thread)[0].payload.text), /\[Shared a message\]/)
+  }
+  for (const text of ["Shared a message link", "Shared a file", "please check", "<@U9>"]) {
+    const thread = { ...page, messages: [{ ...forward, text }] }
+    const local = event(13, "user_message", { source, text })
+    assert.equal(slackTimeline([local], thread)[0].payload.text, text === "<@U9>" ? "@U9" : text)
+  }
 })

@@ -34,6 +34,33 @@ function oneOf(value: unknown, values: string[]) {
   return typeof value === "string" && values.includes(value) ? value : undefined
 }
 
+export function slackRouting(event: SlackEventTelemetry, scopeKey: string, threadTsPresent: boolean, sessionId: string, created: boolean) {
+  console.info(JSON.stringify({
+    message: "Slack session routing",
+    "slack.event.id": matches(event.eventId, /^Ev[A-Z0-9-]{1,40}$/),
+    "slack.installation.id": matches(event.installation, /^[a-f0-9-]{36}$/),
+    "slack.message.ts": matches(event.ts, /^\d{1,16}\.\d{1,10}$/),
+    "slack.routing.scope_key": matches(scopeKey, /^(?:bot-[a-f0-9-]+\/)?[CDG][A-Z0-9]{1,30}(?:(?::|\/)\d{1,16}\.\d{1,10}|\/dm)?$/),
+    "slack.routing.thread_ts_present": threadTsPresent,
+    "slack.routing.session": created ? "new" : "existing",
+    "moyai.session_id": sessionId,
+  }))
+}
+
+export function slackPostDelivered(channel: string, ts: string | undefined, body: string, hasSessionLink: boolean, hasBlocks: boolean) {
+  const visibleLength = body.replace(/\p{Cf}/gu, "").trim().length
+  console.info(JSON.stringify({
+    message: "Slack post delivered",
+    "slack.channel.id": matches(channel, /^[CDG][A-Z0-9]{1,30}$/),
+    "slack.message.ts": matches(ts, /^\d{1,16}\.\d{1,10}$/),
+    "slack.post.body_length": body.length,
+    "slack.post.visible_text_length": visibleLength,
+    "slack.post.is_empty": visibleLength === 0,
+    "slack.post.has_session_link": hasSessionLink,
+    "slack.post.has_blocks": hasBlocks,
+  }))
+}
+
 function errorClass(error: unknown) {
   if (!(error instanceof Error)) return "NonError"
   return oneOf(error.constructor.name, [

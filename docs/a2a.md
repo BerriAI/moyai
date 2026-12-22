@@ -1,10 +1,10 @@
 # Expose bots over A2A
 
-Moyai serves each enabled bot as an [A2A](https://a2a-protocol.org) agent, so an agent gateway such as LiteLLM can list it and forward tasks to it.
+Moyai serves enabled bots as [A2A](https://a2a-protocol.org) agents. Discovery and task requests require the bot owner's Moyai identity in addition to the A2A secret. Sharing a bot in Moyai does not grant A2A access.
 
 1. Set `MOYAI_A2A_SECRET` on the Moyai deployment. Outside isolated dev deployments the A2A endpoints refuse requests until it is set, and every request must send `Authorization: Bearer <MOYAI_A2A_SECRET>`.
 2. Create a bot and note its id. The agent card is at `GET /a2a/bots/<botId>/.well-known/agent-card.json`.
-3. Register the bot on your gateway. For LiteLLM, add it under `agents` in config.yaml (or Agentic → Agents in the Admin UI) with the bot URL and the secret, then grant callers access to the agent:
+3. Register the bot on your gateway only if requests to Moyai can authenticate as the owner. For example, on a proxy-auth deployment the trusted access proxy must assert the owner's identity. The following LiteLLM stanza configures the URL and A2A secret; it does not supply the owner identity:
 
 ```yaml
 agents:

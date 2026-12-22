@@ -19,6 +19,7 @@ export interface AuthUser {
 
 const verifiedUsers = new WeakMap<FastifyRequest, AuthUser>()
 const COOKIE_NAME = "moyai_session"
+const devCookieName = (config: AppConfig) => config.previewDomain && config.publicUrl.startsWith("https:") ? "__Host-" + COOKIE_NAME : COOKIE_NAME
 const ProxyEmailSchema = z.string().trim().max(254).email()
 
 export function applicationOrigin(config: AppConfig): string {
@@ -102,11 +103,17 @@ export function registerProxyApiAuthentication(
       "/api/internal/slack/upload", "/api/internal/slack/attachments",
     ].includes(path)) return
     if (request.method === "POST" && path === "/api/internal/uploads") return
+    if (request.method === "POST" && ["/api/internal/publications/:runId", "/api/internal/publications/:runId/media"].includes(path)) return
+    if (request.method === "POST" && path === "/api/internal/onepassword") return
     // These MCP handlers authenticate their own run-scoped tokens.
+    if (request.method === "POST" && path === "/api/internal/knowledge/:runId") return
     if (request.method === "POST" && path === "/api/internal/session-lookup/:runId") return
     if (request.method === "POST" && path === "/api/internal/orchestration/:runId") return
     if (path === "/api/internal/delegation/:runId") return
     if (request.method === "POST" && path === "/api/internal/github/credential") return
+    if (request.method === "GET" && path === "/api/internal/git/:owner/:repo/info/refs") return
+    if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-upload-pack") return
+    if (request.method === "POST" && path === "/api/internal/git/:owner/:repo/git-receive-pack") return
     // The workload identity token endpoint authenticates its own sealed per-turn capability.
     if (request.method === "POST" && path === "/api/internal/workload-identity/token") return
     // Model and MCP relays authenticate a run capability separately from browser sessions.
@@ -135,6 +142,10 @@ export function validateDeploymentAuth(config: AppConfig): void {
   if (config.authMode === "proxy") applicationOrigin(config)
 }
 
+export function proxyTeamId(config: Pick<AppConfig, "githubOrganization">): string {
+  return config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default"
+}
+
 function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | null {
   const supplied = request.headers["x-moyai-auth-secret"]
   const expected = config.authProxySecret
@@ -152,7 +163,7 @@ function getProxyUser(request: FastifyRequest, config: AppConfig): AuthUser | nu
     emailVerified: true,
     name: email.split("@")[0],
     role: "member",
-    teamId: config.githubOrganization ? `github-org:${config.githubOrganization.trim().toLowerCase()}` : "team-default",
+    teamId: proxyTeamId(config),
   }
 }
 
@@ -179,7 +190,7 @@ export function verifySessionToken(token: string, secret: string): AuthUser | nu
 export function getRequestUser(request: FastifyRequest, config: AppConfig): AuthUser | null {
   // Do not accept browser-supplied cookies, bearer sessions, or dev fallback in proxy mode.
   if (usesDirectory(config)) return verifiedUsers.get(request) ?? null
-  const cookie = (request.cookies as Record<string, string> | undefined)?.[COOKIE_NAME]
+  const cookie = (request.cookies as Record<string, string> | undefined)?.[devCookieName(config)]
   if (cookie) {
     const verified = verifySessionToken(cookie, config.sessionSecret)
     if (verified) return verified
@@ -204,7 +215,7 @@ export function getRequestUser(request: FastifyRequest, config: AppConfig): Auth
 export function setSessionCookie(reply: FastifyReply, user: AuthUser, config: AppConfig): string {
   const token = signSessionToken(user, config.sessionSecret)
   const csrf = randomBytes(16).toString("hex")
-  reply.setCookie(COOKIE_NAME, token, {
+  reply.setCookie(devCookieName(config), token, {
     path: "/",
     httpOnly: true,
     sameSite: "lax",
@@ -214,6 +225,6 @@ export function setSessionCookie(reply: FastifyReply, user: AuthUser, config: Ap
   return csrf
 }
 
-export function clearSessionCookie(reply: FastifyReply): void {
-  reply.clearCookie(COOKIE_NAME, { path: "/" })
+export function clearSessionCookie(reply: FastifyReply, config: AppConfig): void {
+  reply.clearCookie(devCookieName(config), { path: "/", secure: config.publicUrl.startsWith("https:") })
 }

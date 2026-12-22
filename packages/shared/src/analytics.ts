@@ -163,7 +163,6 @@ export interface UsageAnalyticsHarnessRow {
 export interface UsageAnalyticsGatewayStatus {
   source: "litellm" | "unavailable"
   message?: string
-  truncated?: boolean
 }
 
 export interface UsageAnalyticsResponse {

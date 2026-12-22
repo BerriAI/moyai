@@ -1,57 +1,174 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
+import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
+import { BotSchema, GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
-import { GitHubAccessError } from "../github.js"
-import { validDelegation } from "../runtime/delegation-access.js"
+import { GitHubAccessError, type GitHubAccess } from "../github.js"
+import { isActiveDirectoryUser } from "../auth/accounts.js"
+import { usesDirectory } from "../auth/auth.js"
+import { activeCredentialGrant } from "../credentials/grants.js"
+import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
-import { taskFollowupPrefix } from "../runtime/tasks.js"
+import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
+import { withSpan } from "../telemetry.js"
+import { registerGitHubTools } from "./github-tools.js"
 
-export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator) {
+const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
+const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
+const openPullRequestInputSchema = {
+  path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
+  repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
+  branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
+  commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
+  title: z.string().trim().min(1).max(256).describe("Pull request title"),
+  body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
+  baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
+  draft: z.boolean().optional().describe("When true, open the pull request as a draft."),
+  asOriginalRequester: z.boolean().optional().describe("Request a fresh turn from the original requester when this operation must use their GitHub account."),
+  handoffId: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Pending action ID provided by Moyai in a fresh requester turn."),
+  updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
+}
+const OpenPullRequestToolInput = z.object(openPullRequestInputSchema)
+const prInputFields = new Set(Object.keys(openPullRequestInputSchema))
+const knownDelegationTools = new Set(["open_pull_request", "update_bot_instructions", "delegate_task"])
+
+function delegationToolCall(body: unknown): { name: string; arguments: unknown } | undefined {
+  if (!body || typeof body !== "object") return
+  const payload = body as { method?: unknown; params?: { name?: unknown; arguments?: unknown } }
+  if (payload.method !== "tools/call" || typeof payload.params?.name !== "string") return
+  return { name: payload.params.name, arguments: payload.params.arguments }
+}
+
+function recordDelegationRejection(reason: string, toolName?: string) {
+  const span = trace.getActiveSpan()
+  if (!span) return
+  span.setAttribute("moyai.delegation.failure_reason", reason)
+  if (toolName && knownDelegationTools.has(toolName)) span.setAttribute("moyai.delegation.tool", toolName)
+}
+
+function pushRequestErrorCode(error: unknown) {
+  if (error instanceof Error && "code" in error && typeof error.code === "string" && prErrorCodes.has(error.code)) {
+    return error.code
+  }
+}
+
+export function registerDelegation(app: FastifyInstance, config: AppConfig, store: Store, sessions: SessionOrchestrator, github?: GitHubAccess) {
   app.post<{ Params: { runId: string } }>("/api/internal/delegation/:runId", async (request, reply) => {
     const { runId } = request.params
-    if (!validDelegation(config, runId, request.headers.authorization)) return reply.code(401).send()
-    const run = await store.getRun(runId)
-    if (!run || run.finishedAt ||
-        !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
-    const parent = await store.getSession(run.sessionId)
-    if (!parent) return reply.code(403).send()
+    const toolCall = delegationToolCall(request.body)
+    const grant = internalMcpGrant(config, "delegation", runId, request.headers.authorization)
+    if (!grant) {
+      recordDelegationRejection("invalid_grant", toolCall?.name)
+      return reply.code(401).send()
+    }
+    const live = await activeCredentialGrant(store, grant)
+    if (!live) {
+      recordDelegationRejection("inactive_grant", toolCall?.name)
+      return reply.code(403).send()
+    }
+    const { run, session: parent } = live
+    if (!parent || !run.initiatorUserId) {
+      recordDelegationRejection("missing_principal", toolCall?.name)
+      return reply.code(403).send()
+    }
+
+    if (usesDirectory(config) && !await isActiveDirectoryUser(store, run.initiatorUserId)) {
+      recordDelegationRejection("inactive_directory_user", toolCall?.name)
+      return reply.code(403).send()
+    }
+
+    if (toolCall?.name === "open_pull_request") {
+      const checked = OpenPullRequestToolInput.safeParse(toolCall.arguments)
+      if (!checked.success) {
+        const fields = [...new Set(checked.error.issues.map(issue => String(issue.path[0] ?? "")).filter(field => prInputFields.has(field)))].sort()
+        await withSpan("moyai.open_pull_request", {
+          "moyai.pull_request.stage": "validate",
+          "moyai.pull_request.failure_reason": "invalid_arguments",
+          ...(fields.length ? { "moyai.pull_request.invalid_fields": fields.join(",") } : {}),
+        }, async span => {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: "Invalid arguments" })
+        })
+      }
+    }
 
     const server = new McpServer({ name: "moyai", version: "1.0.0" })
 
     // Available to all active coding sessions with GitHub access configured.
     server.registerTool("open_pull_request", {
-      description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server pushes the branch and opens the PR via the configured GitHub App — no credentials are returned to this session.",
-      inputSchema: {
-        path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
-        repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
-        branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
-        commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
-        title: z.string().trim().min(1).max(256).describe("Pull request title"),
-        body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
-        baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
-        updateDescription: z.boolean().optional().describe("When true, also update the existing open PR's title and body. Omit on retries that push commits only — do not set unless the agent was explicitly asked to update the PR description."),
-      },
-    }, async (input) => {
+      description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session.",
+      inputSchema: openPullRequestInputSchema,
+    }, async (input) => withSpan("moyai.open_pull_request", {}, async span => {
       try {
         const parsed = OpenSessionPullRequest.parse(input)
-        const result = await sessions.openPullRequestFromRun(run, parsed)
+        // Only grants issued before repository scoping omitted this field.
+        const scope = grant.handoffOnly ? "handoff-only" : grant.repositories ?? "legacy"
+        const result = await sessions.openPullRequestFromRun(run, parsed, scope)
+        if ("code" in result) {
+          span.setAttribute("moyai.pull_request.failure_reason", result.code)
+          span.setStatus({ code: SpanStatusCode.ERROR, message: result.code })
+          return { isError: true, structuredContent: { code: result.code, actionId: result.actionId },
+            content: [{ type: "text", text: "The original requester must start a fresh turn before this operation can continue." }] }
+        }
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
-        const message = error instanceof GitHubAccessError ? error.message
-          : error instanceof Error ? error.message
-          : "Could not open the pull request. Try again."
-        return { isError: true, content: [{ type: "text", text: message }] }
+        if (error instanceof GitHubAccessError) {
+          span.setAttribute("moyai.pull_request.failure_reason", error.reason ?? `http_${error.statusCode}`)
+          span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${error.statusCode}` })
+          return { isError: true, content: [{ type: "text", text: error.message }] }
+        }
+        const className = error instanceof Error ? error.constructor?.name : "NonError"
+        const name = error instanceof Error && !prErrorClasses.has(className) ? "Error" : className
+        const code = pushRequestErrorCode(error) ?? (error instanceof Error ? pushRequestErrorCode(error.cause) : undefined)
+        const message = `Unexpected pull request error (${name})`
+        span.setAttribute("moyai.pull_request.failure_reason", code ? `unexpected_error:${code}` : "unexpected_error")
+        span.setStatus({ code: SpanStatusCode.ERROR, message })
+        span.recordException({ name, message: code ? `${message}: ${code}` : message })
+        return { isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }] }
       }
-    })
+    }))
+
+    if (github && grant.repositories?.length) registerGitHubTools(server, github, run.initiatorUserId, grant.repositories)
 
     // Available only to bot chats with sub-task delegation configured.
-    if (parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {
+    if (run.initiatorUserId === parent.userId && parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {
       const bot = await store.getBot(parent.botId)
-      if (bot?.enabled && bot.maxChildSessions) {
+      // Only the bot's owner may change what the bot remembers, and only on turns
+      // the owner authored: wake turns carry untrusted event text.
+      if (bot?.enabled && bot.ownerId === parent.userId && !run.operationKey.startsWith(wakePrefix)) {
+        server.registerTool("update_bot_instructions", {
+          description: "Save this bot's standing instructions when its owner describes the bot's job, behavior, or preferences in this chat. Replaces the instructions used by every future chat, task, and automation, so send the complete instructions: merge what is already saved with the new guidance.",
+          inputSchema: {
+            instructions: z.string().trim().min(1).describe("The bot's complete standing instructions."),
+            replaces: z.string().describe("The exact saved instructions being replaced: the bot instructions this chat started with, or the instructions this tool last saved. Empty for a bot without instructions."),
+          },
+        }, async ({ instructions, replaces }) => {
+          try {
+            // Compare-and-swap on the saved text: a concurrent save from Edit bot
+            // or bot setup must not be silently overwritten by an older merge.
+            const result = await store.withTaskLock(bot.id, null, async tx => {
+              const existing = await tx.getBot(bot.id)
+              if (!existing?.enabled || existing.ownerId !== parent.userId) return null
+              const saved = existing.systemPrompt.trim()
+              if (saved !== replaces.trim()) return { conflict: saved }
+              const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
+              return tx.upsertBot(BotSchema.parse({ ...existing, systemPrompt: instructions, updatedAt }))
+            })
+            if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
+            if ("conflict" in result) {
+              return { isError: true, content: [{ type: "text", text:
+                "The saved instructions changed while you were chatting. Merge your update into the current instructions below and retry with them as replaces:\n\n" + result.conflict,
+              }] }
+            }
+            return { content: [{ type: "text", text: "Saved. Every future chat and task will use these instructions." }] }
+          } catch {
+            return { isError: true, content: [{ type: "text", text: "Could not save the instructions. Try again." }] }
+          }
+        })
+      }
+      if (bot?.enabled && bot.ownerId === parent.userId && bot.maxChildSessions) {
         server.registerTool("delegate_task", {
           description: "Delegate independent work or verification that advances the current task. Give self-contained instructions within the task's scope. The result will appear here and trigger a follow-up turn.",
           inputSchema: { prompt: z.string().trim().min(1).max(32000) },

@@ -12,6 +12,7 @@ import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { createServer as createMoyaiServer } from "./index.js"
 import { loadConfig } from "./config.js"
+import { manageGateway } from "./gateway/management.js"
 import { observePostgresPool, registerHttpTelemetry, withSpan } from "./telemetry.js"
 
 it("observes current PostgreSQL pool utilization and acquire waiters by pool", async t => {
@@ -192,6 +193,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
       const spans = await waitForSpans([
         "POST /api/sessions/:id/messages",
         "moyai.session.run",
+        "moyai.session.admission",
         "moyai.sandbox.allocate",
         "moyai.sandbox.turn",
         "POST /turns",
@@ -202,6 +204,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
 
       const httpServerSpan = byName("POST /api/sessions/:id/messages")
       const runSpan = byName("moyai.session.run")
+      const admissionSpan = byName("moyai.session.admission")
       const allocSpan = byName("moyai.sandbox.allocate")
       const sandboxTurnSpan = byName("moyai.sandbox.turn")
       const runnerHttpSpan = byName("POST /turns")
@@ -210,6 +213,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
 
       assert.ok(httpServerSpan, "missing POST /api/sessions/:id/messages span")
       assert.ok(runSpan, "missing moyai.session.run span")
+      assert.ok(admissionSpan, "missing moyai.session.admission span")
       assert.ok(allocSpan, "missing moyai.sandbox.allocate span")
       assert.ok(sandboxTurnSpan, "missing moyai.sandbox.turn span")
       assert.ok(runnerHttpSpan, "missing runner POST /turns span")
@@ -220,6 +224,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
       for (const s of [
         httpServerSpan,
         runSpan,
+        admissionSpan,
         allocSpan,
         sandboxTurnSpan,
         runnerHttpSpan,
@@ -232,8 +237,15 @@ describe("@moyai/server end-to-end OTel traces", () => {
       // Verify parent-child hierarchy across the network hop
       assert.equal(httpServerSpan.parentSpanId, turnParentId)
       assert.equal(runSpan.parentSpanId, httpServerSpan.spanContext().spanId)
-      assert.equal(allocSpan.parentSpanId, runSpan.spanContext().spanId)
+      assert.equal(admissionSpan.parentSpanId, runSpan.spanContext().spanId)
+      assert.equal(allocSpan.parentSpanId, admissionSpan.spanContext().spanId)
       assert.equal(sandboxTurnSpan.parentSpanId, runSpan.spanContext().spanId)
+      assert.ok(spans.indexOf(admissionSpan) < spans.indexOf(sandboxTurnSpan))
+      assert.equal(admissionSpan.attributes["moyai.admission.mode"], "fresh")
+      assert.equal(admissionSpan.attributes["moyai.admission.freshly_bound"], true)
+      assert.equal(admissionSpan.attributes["moyai.admission.restore"], false)
+      assert.equal(admissionSpan.attributes["moyai.sandbox.id"], runSpan.attributes["moyai.sandbox.id"])
+      assert.equal(runSpan.attributes["moyai.run.stream_mode"], "fresh")
       assert.equal(runnerHttpSpan.parentSpanId, sandboxTurnSpan.spanContext().spanId)
       assert.equal(runnerTurnSpan.parentSpanId, runnerHttpSpan.spanContext().spanId)
       assert.equal(runnerGatewaySpan.parentSpanId, runnerTurnSpan.spanContext().spanId)
@@ -377,13 +389,20 @@ describe("@moyai/server end-to-end OTel traces", () => {
         botId: null,
         triggerType: "cron" as const,
         cronExpression: "0 * * * *",
+        timezone: "UTC",
         webhookProvider: null,
+        triggerFilter: null,
+        webhookToken: null,
         prompt: "run automated check",
         harnessId: "direct-test",
         blueprintId: "portable-default",
         maxConcurrency: 1,
         enabled: true,
         lastRunAt: null,
+        lastRunSessionId: null,
+        lastRunStatus: null,
+        lastRunError: null,
+        lastStartError: null,
         createdAt: now,
         updatedAt: now,
       }
@@ -486,6 +505,30 @@ describe("@moyai/server end-to-end OTel traces", () => {
     } finally {
       await app.close()
     }
+  })
+
+  it("records the public management error detail on the HTTP span", async t => {
+    const app = Fastify()
+    t.after(() => app.close())
+    registerHttpTelemetry(app)
+    const url = "/api/internal/gateway/v1/management"
+    let status = 503
+    app.post(url, (request, reply) => manageGateway(request.body, async path =>
+      path === "/user/info?admin_mcp=true"
+        ? Response.json({ user_info: { user_role: "proxy_admin", user_id: "alice" } })
+        : Response.json({ detail: status === 503 ? "Security scanning is not configured" : "Reload the latest revision" }, { status }),
+    reply, async () => true, { enabled: true, team: false, personalKey: false, tools: async () => [] }))
+    const scan = () => app.inject({
+      method: "POST", url,
+      payload: { group: "skills", operation: { action: "scan_submission", submission_id: "pending" } },
+    })
+    assert.equal((await scan()).statusCode, 503)
+    status = 409
+    assert.equal((await scan()).statusCode, 409)
+    const [span, clientSpan] = exporter.getFinishedSpans().filter(s => s.name === "POST " + url)
+    assert.deepEqual(span?.status, { code: SpanStatusCode.ERROR, message: "HTTP 503: Security scanning is not configured" })
+    assert.deepEqual(clientSpan?.status, { code: SpanStatusCode.OK })
+    assert.equal(clientSpan?.attributes["moyai.gateway.error_detail"], "Reload the latest revision")
   })
 
   it("preserves explicit ERROR status set inside withSpan on normal return", async () => {

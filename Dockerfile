@@ -69,6 +69,9 @@ RUN --mount=type=cache,target=/root/.npm \
       @agentclientprotocol/codex-acp@2.16.1 \
       @anthropic-ai/claude-code@2.1.348 \
       @openai/codex@0.178.0 \
+      @opencode/cli@2.6.6 \
+      @earendil-works/pi-coding-agent@1.10.0 \
+      pi-acp@0.0.36 \
       open-computer-use@1.1.7 && \
     adapter="$(npm root -g)/@agentclientprotocol/claude-agent-acp" && \
     patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
@@ -77,6 +80,17 @@ RUN --mount=type=cache,target=/root/.npm \
     rm -rf /var/lib/apt/lists/*
 RUN codex debug models --bundled > /opt/codex-bundled-models.json
 ENV MOYAI_CODEX_BUILTIN_CATALOG=/opt/codex-bundled-models.json
+# OpenCode may only use the Moyai gateway. The runner injects a config that
+# defines one gateway provider (moyai) with exactly the selected model; this
+# system-level policy keeps every other provider - including OpenCode's own
+# free tier - out of the catalog even when a caller supplies its own config.
+# Statements from broader configuration win, so a repository's opencode.json
+# cannot re-allow what this file denies.
+RUN mkdir -p /etc/opencode && printf '%s\n' \
+  '{"$schema":"https://opencode.ai/config.json","policies":[' \
+  '{"action":"provider.use","resource":"*","effect":"deny"},' \
+  '{"action":"provider.use","resource":"moyai","effect":"allow"}]}' \
+  > /etc/opencode/opencode.json
 
 FROM sandbox-tools AS moyai
 COPY --from=hermes /opt/hermes-python /opt/hermes-python
@@ -109,7 +123,13 @@ RUN mkdir -p /etc/chromium/policies/managed && printf '%s\n' \
     > /etc/chromium/policies/managed/moyai.json
 
 WORKDIR /app
-RUN mkdir -p /workspace && chown 1000:1000 /workspace
+COPY packages/runner/agent-isolation.c /tmp/agent-isolation.c
+RUN groupadd -g 1001 moyai-agent && useradd -u 1001 -g 1001 -m moyai-agent && \
+    chmod 0700 /home/moyai-agent && mkdir -p /workspace && chown 1000:1000 /workspace && chmod 2775 /workspace && \
+    cc -std=c11 -O2 -Wall -Wextra -Werror /tmp/agent-isolation.c -o /usr/local/bin/moyai-agent-isolation && \
+    chown 0:1000 /usr/local/bin/moyai-agent-isolation && chmod 4750 /usr/local/bin/moyai-agent-isolation && \
+    rm /tmp/agent-isolation.c
+ENV MOYAI_ISOLATE_HARNESS=true
 ENV MOYAI_STATIC_DIR=/app/packages/web/dist MOYAI_COMPUTER_ENABLED=true
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/packages/shared/package.json ./packages/shared/
@@ -121,6 +141,8 @@ COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/packages/runner/dist ./packages/runner/dist
 COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
+RUN --network=none --mount=type=bind,source=packages/runner/test/agent-isolation.py,target=/tmp/agent-isolation.py \
+    python3 /tmp/agent-isolation.py && rm /workspace/child.pid
 USER 1000:1000
 EXPOSE 8787 8788
 CMD ["env", "NODE_ENV=production", "node", "/app/packages/server/dist/index.js"]

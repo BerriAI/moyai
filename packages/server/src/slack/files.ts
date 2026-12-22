@@ -6,10 +6,10 @@ import { trace } from "@opentelemetry/api"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
-import { SlackAvatar, SlackDownload, SlackUpload } from "@moyai/shared"
+import { SlackAvatar, SlackDownload, SlackUpload, type SlackUploadInvalid } from "@moyai/shared"
 import type { AttachmentStore } from "../db/attachments.js"
-import { definitelyRejected, digestOf, UnpublishedDeliveryError } from "./delivery.js"
-import { SlackAccessDenied } from "./denial.js"
+import { definitelyRejected, DeliveryConflict, DeliveryError, digestOf, UnpublishedDeliveryError } from "./delivery.js"
+import { SlackAccessDenied, SlackUploadBadRequest } from "./denial.js"
 import { WorkspaceError } from "../workspace/messages.js"
 import type { SlackToolAccess, SlackTools } from "./access.js"
 
@@ -61,6 +61,11 @@ function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof WebAPIPlatformError && error.data.error === "missing_scope") return reply.code(424).send()
   if (error instanceof SlackUploadError) reply.header("x-moyai-slack-upload-error", error.reason)
   return reply.code(error instanceof WorkspaceError ? error.statusCode : 502).send()
+}
+
+function badUpload(reply: FastifyReply, reason: z.infer<typeof SlackUploadInvalid>) {
+  trace.getActiveSpan()?.setAttribute("moyai.slack.upload_invalid", reason)
+  return reply.code(400).send({ reason })
 }
 
 function cancellation(reply: FastifyReply) {
@@ -224,7 +229,7 @@ async function readMetadata(stream: Readable, length: number) {
     break
   }
   try { return SlackUpload.parse(JSON.parse(metadata.toString())) }
-  catch { throw new WorkspaceError("Invalid upload.") }
+  catch { throw new SlackUploadBadRequest("invalid_metadata", "Invalid upload.") }
 }
 
 export function filePublisher(bot: WebClient, signal: AbortSignal) {
@@ -238,7 +243,7 @@ async function confirmFileShare(bot: WebClient, fileId: string, channel: string,
   const unconfirmed = () => new WorkspaceError("Slack file share unconfirmed.", 409)
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)])
   const client = filePublisher(bot, deadline)
-  for (const wait of [0, 250, 500, 1_000]) {
+  for (const wait of [0, 250, 500, 1_000, 1_000, 1_500, 2_000]) {
     if (wait) await delay(wait, undefined, { signal: deadline }).catch(() => { throw unconfirmed() })
     const result = await client.files.info({ file: fileId }).catch(error => {
       if (error instanceof WebAPIPlatformError) {
@@ -332,7 +337,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
     routes.post("/api/internal/slack/attachments", (request, reply) =>
       serveAttachment(reply, request.body, async () => {
         const access = await tools.access(request.headers.authorization)
-        if (!access?.fromSlack || !access.origin) throw denied()
+        if (!access?.fromSlack || !access.origin || access.wake) throw denied()
         return {
           sessionId: access.sessionId, installation: access.binding.installation, attachments: access.attachments,
           resolve: () => access.resolve({}, "read"),
@@ -342,7 +347,7 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
       reply.header("cache-control", "private, no-store")
       try {
         const access = await tools.access(request.headers.authorization)
-        if (!access) throw denied()
+        if (!access || access.wake) throw denied()
         return await download(access, request.body, reply)
       } catch (error) { return fail(reply, error) }
     })
@@ -350,22 +355,35 @@ export function registerSlackFiles(app: FastifyInstance, tools: Pick<SlackTools,
       reply.header("cache-control", "private, no-store")
       try {
         const access = await tools.access(request.headers.authorization)
-        if (!access) throw denied()
+        if (!access || access.wake) throw denied()
         return await avatar(access, request.body, reply)
       } catch (error) { return fail(reply, error) }
     })
-    routes.post("/api/internal/slack/upload", async (request, reply) => {
+    routes.post("/api/internal/slack/upload", {
+      errorHandler(error, _request, reply) {
+        if (error.statusCode === 400) return badUpload(reply, "invalid_framing")
+        throw error
+      },
+    }, async (request, reply) => {
       reply.header("cache-control", "private, no-store")
-      const length = Number(request.headers["x-moyai-upload-length"])
-      const size = Number(request.headers["content-length"]) - length
-      if (!(request.body instanceof Readable) || !Number.isSafeInteger(length) || length < 1 ||
-          length > request.routeOptions.bodyLimit || !Number.isSafeInteger(size) || size < 0) return reply.code(400).send()
-      const signal = cancellation(reply)
       try {
+        const length = Number(request.headers["x-moyai-upload-length"])
+        const size = Number(request.headers["content-length"]) - length
+        if (!(request.body instanceof Readable) || !Number.isSafeInteger(length) || length < 1 ||
+            length > request.routeOptions.bodyLimit || !Number.isSafeInteger(size) || size < 0) {
+          throw new SlackUploadBadRequest("invalid_framing", "Invalid upload framing.")
+        }
+        const signal = cancellation(reply)
         const access = await tools.access(request.headers.authorization)
-        if (!access) throw new SlackAccessDenied("invalid_grant", "File unavailable in this conversation.")
+        if (!access || access.wake) throw new SlackAccessDenied("invalid_grant", "File unavailable in this conversation.")
         return await upload(access, length, size, request.body, signal)
       } catch (error) {
+        if (error instanceof WorkspaceError && error.statusCode === 400) {
+          const reason = error instanceof SlackUploadBadRequest ? error.reason
+            : error instanceof DeliveryConflict ? "request_id_conflict"
+            : error instanceof DeliveryError ? "slack_rejected" : undefined
+          if (reason) return badUpload(reply, reason)
+        }
         if (error instanceof WorkspaceError && error.statusCode === 403) {
           const reason = error instanceof SlackAccessDenied ? error.reason : "access_denied"
           trace.getActiveSpan()?.setAttribute("moyai.slack.upload_denial", reason)

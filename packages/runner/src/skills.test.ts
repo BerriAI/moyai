@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { readFile, stat } from "node:fs/promises"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { it } from "node:test"
 import Fastify from "fastify"
 import { zipSync, strToU8 } from "fflate"
@@ -8,6 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { DEFAULT_HARNESSES, RunnerTurnRequestSchema } from "@moyai/shared"
 import { turnMcpServers } from "./acp-bridge.js"
+import { agentDirectoryMode, agentFileMode } from "./agent-isolation.js"
 import { registerSkills } from "./skills.js"
 
 const ref = { name: "handoff", id: "one", version: "1", updatedAt: null }
@@ -95,4 +96,82 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   await skills.end()
   offline = true
   await assert.rejects(skills.begin(selected, new AbortController().signal), /Select it again/)
+})
+
+it("filters management schemas on discovery and refuses hidden calls after revocation", async t => {
+  const app = Fastify()
+  const runner = Fastify()
+  const calls: object[] = []
+  let allowed = ["upload", "get"]
+  let mcp = ["request", "list"]
+  app.post("/api/internal/gateway/v1/management", async (request, reply) => {
+    assert.equal(request.headers.authorization, "Bearer test-management")
+    const body = request.body as { group: string }
+    if (body.group === "discover") return { skills: allowed, mcp }
+    calls.push(body)
+    if (allowed.includes("scan_submission")) return reply.code(503).send({ detail: "Security scanning is not configured" })
+    if (allowed.includes("download")) return reply.type("application/zip").send(archive)
+    return reply.send({ status: "pending_review" })
+  })
+  const root = await app.listen({ port: 0, host: "localhost" })
+  const skills = registerSkills(runner, root)
+  t.after(async () => { await skills.end(); await runner.close(); await app.close() })
+  await runner.listen({ port: 0, host: "localhost" })
+  const turn = await skills.begin(RunnerTurnRequestSchema.parse({
+    sessionId: "example", runId: "first", writerEpoch: 1, prompt: "Prepare notes",
+    harness: DEFAULT_HARNESSES[0], modelId: "test", gatewayApiKey: "example-model",
+    gatewayBaseUrl: root + "/api/internal/gateway/v1",
+    skills: { token: "test-read", selected: [], management: "test-management" },
+    attribution: { "x-moyai-user-id": "sample", "x-moyai-session-id": "example", "x-moyai-run-id": "first", "x-moyai-harness-id": "claude-code" },
+  }), new AbortController().signal)
+  const endpoint = turn!.skillServer!
+  const client = new Client({ name: "test", version: "1" })
+  t.after(() => client.close())
+  const headers = { authorization: "Bearer " + endpoint.token }
+  await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), { requestInit: { headers } }))
+  const skillTool = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_skills")
+  const schema = async () => (await skillTool())?.inputSchema
+  const mcpSchema = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_mcp")?.inputSchema
+  const member = JSON.stringify(await mcpSchema())
+  assert.match(member, /"request"/)
+  assert.doesNotMatch(member, /"create"|"approve"|"allow_all_keys"/)
+  mcp = ["create", "approve"]
+  assert.match(JSON.stringify(await mcpSchema()), /"approve"/)
+  const create = { action: "create", server: { server_name: "docs", url: "https://example.org/mcp" } }
+  const manage = (operation = create) => client.callTool({ name: "manage_mcp", arguments: { operation } })
+  assert.ok((await manage({ ...create, server: { server_name: "blender", url: "https://github.com/blender/blender" } })).isError)
+  assert.equal(calls.length, 0)
+  assert.equal((await manage()).isError, false)
+  assert.deepEqual(calls.pop(), { group: "mcp", operation: create })
+  mcp = ["request"]
+  assert.ok((await manage()).isError)
+  mcp = []
+  assert.equal(await mcpSchema(), undefined)
+  const visible = JSON.stringify(await schema())
+  assert.match(visible, /"upload"/)
+  assert.doesNotMatch(visible, /"approve"|"delete"|"scan_archive"|"scan_source"|test-management/)
+  assert.match((await skillTool())!.description!, /upload.*import.*without a draft scan/i)
+  const operation = { action: "upload", archive: { markdown: "Sample" } }
+  const invoke = () => client.callTool({ name: "manage_skills", arguments: { operation } })
+  assert.match(JSON.stringify((await invoke()).content), /pending_review/)
+  allowed = ["get"]
+  assert.doesNotMatch(JSON.stringify(await schema()), /"upload"/)
+  assert.ok((await invoke()).isError)
+  assert.deepEqual(calls, [{ group: "skills", operation }])
+  allowed = ["scan_submission"]
+  const scan = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "scan_submission", submission_id: "pending" } } })
+  assert.equal(scan.isError, true)
+  assert.deepEqual(scan.content, [{ type: "text", text: "HTTP 503: Security scanning is not configured" }])
+  allowed = ["download"]
+  const result = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "download", name: ref.name } } })
+  const text = (result.content as { text: string }[])[0].text
+  const path = /^Downloaded to (.+) for this turn\.$/.exec(text)?.[1]
+  assert.ok(path)
+  assert.deepEqual(await readFile(path), archive)
+  assert.equal((await stat(dirname(path))).mode & 0o777, agentDirectoryMode)
+  assert.equal((await stat(path)).mode & 0o777, agentFileMode)
+  allowed = []
+  assert.equal(await schema(), undefined)
+  await skills.end()
+  await assert.rejects(stat(path), { code: "ENOENT" })
 })

@@ -1,7 +1,8 @@
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
 import { promisify } from "node:util"
 import { createReadStream, createWriteStream } from "node:fs"
-import { copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -11,8 +12,17 @@ import { Agent } from "undici"
 import { CHECKPOINT_UPLOAD_TIMEOUT_MS } from "@moyai/shared"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
 import { workspacePreparationState } from "./workspace-preparation.js"
+import { agentIsolation, isolatedHarness, signalIsolatedHarness, workspaceGitExecutable } from "./agent-isolation.js"
 
 const execFileAsync = promisify(execFile)
+const agentHome = "/home/moyai-agent"
+const nativeStateEntry = ".moyai-private-native-state-v1"
+const nativeHomePaths: Record<string, string[]> = {
+  ".claude": [".claude/projects"],
+  ".codex": [".codex/sessions", ".codex/archived_sessions"],
+  // pi-acp reattaches session/load through its own session map beside the sessions.
+  ".pi": [".pi/agent/sessions", ".pi/pi-acp"],
+}
 
 /**
  * Patterns excluded from durable workspace bundles so short-lived credentials
@@ -51,66 +61,94 @@ function exitedNonzero(error: unknown): boolean {
   return typeof code === "number" && code !== 0
 }
 
-async function findGitMarkers(workspaceDir: string): Promise<Buffer> {
+function stopIsolatedProcess(pid: number | undefined) {
+  if (!pid) return
+  signalIsolatedHarness(pid, "SIGKILL")
+  try { process.kill(pid, "SIGKILL") } catch { /* Already exited or running as the agent UID. */ }
+}
+
+async function findGitMarkers(workspaceDir: string, signal?: AbortSignal): Promise<Buffer> {
   try {
     const { stdout } = await execFileAsync("find", [
       ".", "-ignore_readdir_race",
       "-name", "node_modules", "-prune", "-o",
       "-path", "*/.codex/.tmp", "-prune", "-o",
       "-name", ".git", "-prune", "(", "-type", "d", "-o", "-type", "f", "-o", "-type", "l", ")", "-print0",
-    ], { ...pathOutput, cwd: workspaceDir })
+    ], { ...pathOutput, cwd: workspaceDir, signal })
     return stdout
   } catch (error) {
+    signal?.throwIfAborted()
     const { stdout } = error as { stdout?: Buffer }
     if (exitedNonzero(error) && Buffer.isBuffer(stdout)) return stdout
     throw error
   }
 }
 
-async function indexedPaths(dir: Buffer): Promise<string[]> {
+async function indexedPaths(dir: Buffer, signal?: AbortSignal): Promise<string[]> {
   const cwd = dir.toString("utf8")
   // execFile only accepts a UTF-8 cwd; use an open directory descriptor for raw names.
   const handle = dir.equals(Buffer.from(cwd)) ? undefined : await open(dir)
   const options = {
     ...pathOutput,
     cwd: handle ? `/proc/${process.pid}/fd/${handle.fd}` : cwd,
-    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
   }
-  const config = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+  const config = [...(agentIsolation ? ["workspace-git"] : []), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+  const git = async (args: string[]) => {
+    signal?.throwIfAborted()
+    if (!agentIsolation) return execFileAsync(workspaceGitExecutable, [...config, ...args], { ...options, signal })
+    // execFile cannot signal the agent UID; start Git in its own group for the isolation helper.
+    const command = execFileAsync("/usr/bin/setsid", [workspaceGitExecutable, ...config, ...args], options)
+    const stop = () => stopIsolatedProcess(command.child.pid)
+    signal?.addEventListener("abort", stop, { once: true })
+    try {
+      return await command
+    } finally {
+      signal?.removeEventListener("abort", stop)
+      signal?.throwIfAborted()
+    }
+  }
   try {
     let files: Buffer
     try {
-      ({ stdout: files } = await execFileAsync("git", [...config, "ls-files", "-z", "--cached", "--", ...gitPaths], options))
+      ({ stdout: files } = await git(["ls-files", "-z", "--cached", "--", ...gitPaths]))
     } catch (error) {
+      signal?.throwIfAborted()
       if (exitedNonzero(error)) return []
       throw error
     }
     if (!files.length) return []
-    const { stdout: unstagedAdds } = await execFileAsync("git", [
-      ...config, "diff", "--name-only", "--diff-filter=A", "-z", "--ita-invisible-in-index",
+    const { stdout: unstagedAdds } = await git([
+      "diff", "--name-only", "--diff-filter=A", "-z", "--ita-invisible-in-index",
       "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", ...gitPaths,
-    ], options)
+    ])
     const intentToAdd = new Set(nullPaths(unstagedAdds))
     return [...nullPaths(files)].filter(file => !intentToAdd.has(file))
+  } catch (error) {
+    signal?.throwIfAborted()
+    throw error
   } finally {
     await handle?.close()
   }
 }
 
-async function trackedWorkspacePaths(workspaceDir: string): Promise<Buffer> {
+async function trackedWorkspacePaths(workspaceDir: string, signal?: AbortSignal): Promise<Buffer> {
+  signal?.throwIfAborted()
   const root = (await realpath(workspaceDir, { encoding: "buffer" })).toString("latin1")
   const tracked = new Set<string>()
-  for (const marker of nullPaths(await findGitMarkers(workspaceDir))) {
+  for (const marker of nullPaths(await findGitMarkers(workspaceDir, signal))) {
+    signal?.throwIfAborted()
     const cwd = join(root, dirname(marker))
     let files: string[]
     try {
-      files = await indexedPaths(Buffer.from(cwd, "latin1"))
+      files = await indexedPaths(Buffer.from(cwd, "latin1"), signal)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code === "EACCES" && (error as NodeJS.ErrnoException).syscall === "open") continue
       throw error
     }
     for (const file of files) {
+      signal?.throwIfAborted()
       const parts = file.split("/")
       if (parts.some(part => !part || part === "." || part === ".." || part === ".git")) continue
       if (parts.some((part, i) => part.startsWith(".env.") && (part !== ".env.example" || i !== parts.length - 1))) continue
@@ -139,6 +177,36 @@ const TAR_FILE_CHANGED_MESSAGE = ": file changed as we read it"
 const BUNDLE_TAR_ATTEMPTS = 3
 const BUNDLE_TAR_RETRY_DELAY_MS = 150
 
+async function archiveAsAgent(args: string[], manifest: Buffer, path: string, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  const tar = isolatedHarness("tar", args)
+  const child = spawn(tar.executable, tar.args, {
+    detached: true,
+    env: { PATH: process.env.PATH, LC_ALL: "C" },
+    stdio: ["pipe", "pipe", "pipe"],
+  })
+  let stderr = ""
+  child.stderr.setEncoding("utf8").on("data", text => { stderr = (stderr + text).slice(-64 * 1024) })
+  child.stdin.on("error", () => {})
+  child.stdin.end(manifest)
+  const exit = new Promise<void>((resolve, reject) => {
+    child.once("error", reject)
+    child.once("close", code => code === 0 ? resolve() : reject(Object.assign(new Error("Could not archive the workspace"), { code, stderr })))
+  })
+  const stop = () => stopIsolatedProcess(child.pid)
+  signal?.addEventListener("abort", stop, { once: true })
+  try {
+    await Promise.all([exit, pipeline(child.stdout, createWriteStream(path, { mode: 0o600 }), { signal })])
+  } catch (error) {
+    if (!signal?.aborted) stop()
+    await exit.catch(() => {})
+    signal?.throwIfAborted()
+    throw error
+  } finally {
+    signal?.removeEventListener("abort", stop)
+  }
+}
+
 function changedWhileArchiving(error: unknown): boolean {
   const { code, stderr } = error as { code?: unknown; stderr?: unknown }
   return code === 1 && typeof stderr === "string" && stderr.includes(TAR_FILE_CHANGED_MESSAGE)
@@ -146,12 +214,44 @@ function changedWhileArchiving(error: unknown): boolean {
 
 type WorkspaceBundle = { path: string; bytes: number }
 
+async function sealNativeState(scratch: string, extraPaths: string[], key: string, signal?: AbortSignal) {
+  const targets = [...new Set(extraPaths.flatMap(path => nativeHomePaths[path] ?? []))]
+  if (!targets.length) return false
+  const nonce = randomBytes(12)
+  const cipher = createCipheriv("aes-256-gcm", Buffer.from(key, "base64url"), nonce)
+  const archive = join(scratch, "native.tar.gz")
+  await archiveAsAgent([
+    "-czf", "-", "--ignore-failed-read",
+    ...hardExcludes.concat(ambiguousNames, ".env.*", "auth.json", "*.lock").flatMap(p => ["--exclude", p]),
+    "-C", agentHome, ...targets,
+  ], Buffer.alloc(0), archive, signal)
+  const sealed = join(scratch, nativeStateEntry)
+  await writeFile(sealed, nonce, { mode: 0o640 })
+  await pipeline(createReadStream(archive), cipher, createWriteStream(sealed, { flags: "a" }), { signal })
+  const file = await open(sealed, "a")
+  try { await file.write(cipher.getAuthTag()) }
+  finally { await file.close() }
+  await chmod(scratch, 0o750)
+  await chmod(sealed, 0o640)
+  return true
+}
+
 export async function createWorkspaceBundle<T>(
   workspaceDir: string,
   extraPaths: string[],
   use: (bundle: WorkspaceBundle) => Promise<T>,
   archiveDeadline?: number,
+  nativeStateKey?: string,
+  signal?: AbortSignal,
 ): Promise<T> {
+  let archiveSignal = signal
+  if (archiveDeadline !== undefined) {
+    const remainingMs = Math.ceil(archiveDeadline - performance.now())
+    if (remainingMs <= 0) throw new DOMException("Workspace archive timed out", "TimeoutError")
+    const timeout = AbortSignal.timeout(Math.min(remainingMs, 2 ** 31 - 1))
+    archiveSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+  }
+  archiveSignal?.throwIfAborted()
   await mkdir(workspaceDir, { recursive: true })
   const scratch = await mkdtemp(join(tmpdir(), "moyai-checkpoint-"))
   const outPath = join(scratch, "workspace.tar.gz")
@@ -159,38 +259,49 @@ export async function createWorkspaceBundle<T>(
   const excludeArgs = hardExcludes.flatMap((p) => ["--exclude", p])
   const targets = [".", ...extraPaths.filter((p) => p && !p.startsWith("/") && !p.includes(".."))]
   try {
-    const tracked = await trackedWorkspacePaths(workspaceDir)
+    const hasNativeState = agentIsolation && nativeStateKey && await sealNativeState(scratch, extraPaths, nativeStateKey, archiveSignal)
+    const tracked = await trackedWorkspacePaths(workspaceDir, archiveSignal)
     const manifest = join(scratch, "tracked")
-    await writeFile(manifest, tracked)
+    if (!agentIsolation) await writeFile(manifest, tracked)
     const tarArgs = [
       "-czf",
-      outPath,
+      agentIsolation ? "-" : outPath,
       ...excludeArgs,
+      "--exclude=./" + nativeStateEntry,
       "--ignore-failed-read",
       "-C",
       workspaceDir,
       // GNU tar applies exclusions to subsequent inputs; hard exclusions apply to both.
-      "--no-recursion", "--null", "-T", manifest, "--recursion",
+      "--no-recursion", "--null", "-T", agentIsolation ? "-" : manifest, "--recursion",
       ...[".env.*", ...ambiguousNames].flatMap(pattern => ["--exclude", pattern]),
       ...new Set(targets),
+      ...(hasNativeState ? ["-C", scratch, nativeStateEntry] : []),
     ]
     for (let attempt = 1; ; attempt++) {
       const startedAt = performance.now()
       try {
-        await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" } })
+        archiveSignal?.throwIfAborted()
+        if (agentIsolation) await archiveAsAgent(tarArgs, tracked, outPath, archiveSignal)
+        else await execFileAsync("tar", tarArgs, { env: { ...process.env, LC_ALL: "C" }, signal: archiveSignal })
         break
       } catch (error) {
+        archiveSignal?.throwIfAborted()
         // A concurrent write during the snapshot is transient: retry the whole archive
         // rather than uploading the unfaithful one. Any other failure stays fatal.
         if (!changedWhileArchiving(error) || attempt >= BUNDLE_TAR_ATTEMPTS) throw error
         const finishedAt = performance.now()
         const durationMs = finishedAt - startedAt
         if (archiveDeadline !== undefined && archiveDeadline - finishedAt < BUNDLE_TAR_RETRY_DELAY_MS + durationMs) throw error
-        await new Promise(resolve => setTimeout(resolve, BUNDLE_TAR_RETRY_DELAY_MS))
+        await delay(BUNDLE_TAR_RETRY_DELAY_MS, undefined, { signal: archiveSignal }).catch(error => {
+          archiveSignal?.throwIfAborted()
+          throw error
+        })
         if (archiveDeadline !== undefined && archiveDeadline - performance.now() < durationMs) throw error
       }
     }
-    return await use({ path: outPath, bytes: (await stat(outPath)).size })
+    const { size: bytes } = await stat(outPath)
+    archiveSignal?.throwIfAborted()
+    return await use({ path: outPath, bytes })
   } finally {
     await rm(scratch, { recursive: true, force: true })
   }
@@ -228,9 +339,71 @@ export async function clearWorkspace(workspaceDir: string, rmEntry: typeof rm = 
 export async function extractWorkspaceBundle(
   workspaceDir: string,
   bundle: WorkspaceBundle,
+  emptyWorkspace = false,
 ): Promise<void> {
   await mkdir(workspaceDir, { recursive: true })
-  await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir])
+  if (!agentIsolation) {
+    await execFileAsync("tar", ["-xzf", bundle.path, "-C", workspaceDir, "--exclude=" + nativeStateEntry])
+    return
+  }
+  await extractAsAgent(workspaceDir, bundle.path, ["--exclude=" + nativeStateEntry, "--mode=g+rwX"],
+    emptyWorkspace ? "--skip-old-files" : "--no-overwrite-dir")
+}
+
+async function extractAsAgent(destination: string, path: string, args: string[] = [], existing = "--no-overwrite-dir") {
+  const tar = isolatedHarness("tar", ["-xzf", "-", "-C", destination,
+    "--no-same-owner", "--no-same-permissions", existing, ...args])
+  const extracting = execFileAsync(tar.executable, tar.args, { env: { PATH: process.env.PATH } })
+  try {
+    await Promise.all([extracting, pipeline(createReadStream(path), extracting.child.stdin!)])
+  } catch (error) {
+    extracting.child.kill()
+    await extracting.catch(() => {})
+    throw error
+  }
+}
+
+export async function restoreNativeState(bundle: WorkspaceBundle, key: string): Promise<boolean> {
+  const scratch = await mkdtemp(join(tmpdir(), "moyai-native-restore-"))
+  try {
+    const sealed = join(scratch, "sealed")
+    const tar = spawn("tar", ["-xOzf", bundle.path, "--occurrence=1", nativeStateEntry], {
+      env: { PATH: process.env.PATH, LC_ALL: "C" }, stdio: ["ignore", "pipe", "pipe"],
+    })
+    let errors = ""
+    tar.stderr.setEncoding("utf8").on("data", text => { errors = (errors + text).slice(-4096) })
+    const exit = new Promise<number | null>((resolve, reject) => {
+      tar.once("error", reject)
+      tar.once("close", resolve)
+    })
+    const [code] = await Promise.all([exit, pipeline(tar.stdout, createWriteStream(sealed, { mode: 0o600 }))])
+    if (code !== 0) {
+      if (errors.includes(nativeStateEntry + ": Not found in archive")) return false
+      throw new Error("Could not read checkpoint native state.")
+    }
+    const size = (await stat(sealed)).size
+    if (size <= 28) return false
+    const nonce = Buffer.alloc(12), tag = Buffer.alloc(16)
+    const file = await open(sealed, "r")
+    try {
+      await file.read(nonce, 0, nonce.length, 0)
+      await file.read(tag, 0, tag.length, size - tag.length)
+    } finally { await file.close() }
+    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(key, "base64url"), nonce)
+    decipher.setAuthTag(tag)
+    const archive = join(scratch, "native.tar.gz")
+    try {
+      await pipeline(createReadStream(sealed, { start: nonce.length, end: size - tag.length - 1 }),
+        decipher, createWriteStream(archive, { mode: 0o600 }))
+    } catch (error) {
+      if (error instanceof Error && error.message === "Unsupported state or unable to authenticate data") return false
+      throw error
+    }
+    await extractAsAgent(agentHome, archive)
+    return true
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
 }
 
 export function checkpointOrigins(values: string[]): ReadonlySet<string> {
@@ -279,20 +452,35 @@ function trustedCheckpointUrl(parsed: URL, allowed: ReadonlySet<string>): URL {
  */
 export const checkpointUploadDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
 
-export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed: ReadonlySet<string>): Promise<void> {
+export async function uploadBundle(url: string, bundle: WorkspaceBundle, allowed: ReadonlySet<string>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
   const parsed = new URL(url)
   assertBundleUrl(parsed)
   if (parsed.protocol === "file:") {
     const filePath = fileURLToPath(parsed)
-    await mkdir(join(filePath, ".."), { recursive: true })
-    await copyFile(bundle.path, filePath)
+    const parent = dirname(filePath)
+    await mkdir(parent, { recursive: true })
+    signal?.throwIfAborted()
+    const scratch = await mkdtemp(join(parent, ".moyai-upload-"))
+    const partial = join(scratch, "bundle")
+    try {
+      await pipeline(createReadStream(bundle.path), createWriteStream(partial, { mode: 0o600 }), { signal })
+      signal?.throwIfAborted()
+      await rename(partial, filePath)
+    } catch (error) {
+      signal?.throwIfAborted()
+      throw error
+    } finally {
+      await rm(scratch, { recursive: true, force: true })
+    }
     return
   }
   const target = trustedCheckpointUrl(parsed, allowed)
   const body = createReadStream(bundle.path)
+  const timeout = AbortSignal.timeout(CHECKPOINT_UPLOAD_TIMEOUT_MS)
   const options = {
     method: "PUT", redirect: "error" as const, duplex: "half" as const,
-    signal: AbortSignal.timeout(CHECKPOINT_UPLOAD_TIMEOUT_MS),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     dispatcher: checkpointUploadDispatcher,
     headers: injectRunnerTraceHeaders({ "content-type": "application/gzip", "content-length": String(bundle.bytes) }),
     body,

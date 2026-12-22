@@ -8,10 +8,10 @@ export function MoyaiBrand({ onClick, compact }: { onClick?: () => void; compact
   const brand = <>
     <img className="moyai-brand-mark-dark" src={markWhite} width={23} height={23} alt="" />
     <img className="moyai-brand-mark-light" src={markBlue} width={23} height={23} alt="" />
-    {!compact && "Moyai"}
+    {!compact && "Commit"}
   </>
   return onClick
-    ? <button type="button" className="moyai-brand" aria-label="Moyai home" onClick={onClick}>{brand}</button>
+    ? <button type="button" className="moyai-brand" aria-label="Commit home" onClick={onClick}>{brand}</button>
     : <span className="moyai-brand">{brand}</span>
 }
 

@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { SkillsHub } from "../gateway/skills.js"
-import { BotSchema, Mentions, UploadIds } from "@moyai/shared"
+import { BotSchema, Mentions, UploadIds, type Bot, type BotActivity, type Session } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { chatSettings, taskError } from "../runtime/tasks.js"
-import { getRequestUser } from "../auth/auth.js"
+import { canUseBot } from "../runtime/bot-access.js"
+import { findDirectoryUser } from "../auth/accounts.js"
+import { getRequestUser, type AuthUser } from "../auth/auth.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
+import { readHarnessPolicy } from "../harness-policy.js"
 
 const BotUpdateSchema = BotSchema.pick({
   name: true,
@@ -17,9 +20,12 @@ const BotUpdateSchema = BotSchema.pick({
   avatarColor: true,
   systemPrompt: true,
   harnessId: true,
+  blueprintId: true,
   modelId: true,
   maxChildSessions: true,
   enabled: true,
+  visibility: true,
+  mcpAccess: true,
 }).partial().extend({ expectedUpdatedAt: z.string().optional() }).strict()
 
 const DelegationSchema = z.object({
@@ -30,17 +36,92 @@ const DelegationSchema = z.object({
   uploadIds: UploadIds,
 })
 
+async function botActivity(store: Store, userId: string, botId: string, offset: number, limit: number): Promise<BotActivity> {
+  const sessions = await store.listSessions(userId)
+  const children = new Map<string, Session[]>()
+  const roots = sessions.filter(session => session.botId === botId &&
+    (session.isBotChat || session.taskKey))
+  for (const session of sessions) {
+    if (!session.taskKey || !session.parentSessionId) continue
+    const siblings = children.get(session.parentSessionId) ?? []
+    siblings.push(session)
+    children.set(session.parentSessionId, siblings)
+  }
+  const members = new Map<string, Session>()
+  const pending = [...roots]
+  while (pending.length) {
+    const session = pending.pop()!
+    if (members.has(session.id)) continue
+    members.set(session.id, session)
+    for (const child of children.get(session.id) ?? []) pending.push(child)
+  }
+  const work = sessions.filter(session => !session.isBotChat && members.has(session.id))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
+  const page = work.slice(offset, offset + limit)
+  const [statuses, approvals] = await Promise.all([
+    store.latestRunStatuses(page.map(session => session.id)),
+    store.listPendingApprovals([...members.keys()]),
+  ])
+  const awaiting = new Set(approvals.map(approval => approval.sessionId))
+  return {
+    work: page.map(({ id, title, automationId, updatedAt }) => ({
+      id, title, automationId, updatedAt,
+      status: awaiting.has(id) ? "waiting_approval" : statuses.get(id) ?? "not_started",
+    })),
+    workCount: work.length,
+    pendingApprovals: approvals.map(({ id, sessionId, summary, createdAt }) => ({
+      id, sessionId, summary, createdAt, sessionTitle: members.get(sessionId)!.title,
+    })),
+  }
+}
+
 export function registerBotRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
-  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask">,
+  orchestrator: Pick<SessionOrchestrator, "createSession" | "startTask" | "getBlueprint"> & {
+    sandboxRegistry?: Pick<SessionOrchestrator["sandboxRegistry"], "refreshIfStale">
+  },
   skills: SkillsHub,
+  syncBots?: () => void,
 ): void {
+  const visibleBot = (bot: Bot, userId: string) =>
+    bot.ownerId === userId ? bot : { ...bot, systemPrompt: "", mcpAccess: undefined }
+  const canShareWithTeam = async (user: AuthUser, directory: Store = store) => {
+    if (config.authMode === "proxy" || !user.teamId) return false
+    const owner = await findDirectoryUser(directory, user.id)
+    if (!owner?.teamId || owner.disabled) return false
+    return (await directory.listUsers()).some(account =>
+      account.id !== owner.id && !account.disabled && account.teamId !== owner.teamId)
+  }
   app.get("/api/bots", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return { bots: await store.listBots() }
+    const bots = await store.listBots()
+    if ((request.query as { scope?: string }).scope === "mine") return { bots: bots.filter(bot => bot.ownerId === user.id) }
+    const allowed = await Promise.all(bots.map(bot => canUseBot(store, bot, user.id, user.teamId)))
+    return { bots: bots.filter((_, i) => allowed[i]).map(bot => visibleBot(bot, user.id)), canShareWithTeam: await canShareWithTeam(user) }
+  })
+
+  app.get<{ Params: { id: string } }>("/api/bots/:id", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const bot = await store.getBot(request.params.id)
+    if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
+    return { bot: visibleBot(bot, user.id) }
+  })
+
+  app.get<{ Params: { id: string } }>("/api/bots/:id/activity", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const bot = await store.getBot(request.params.id)
+    if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
+    const query = z.object({
+      offset: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+      limit: z.coerce.number().int().min(1).max(100).default(30),
+    }).safeParse(request.query)
+    if (!query.success) return reply.status(400).send({ error: "Invalid work page." })
+    return botActivity(store, user.id, request.params.id, query.data.offset, query.data.limit)
   })
 
   app.post("/api/bots", async (request, reply) => {
@@ -48,7 +129,11 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const now = new Date().toISOString()
     const body = (request.body ?? {}) as Record<string, unknown>
-    const defaults = body.harnessId == null || body.modelId == null ? await resolveSessionDefaults(store, config) : undefined
+    const defaults = body.harnessId == null || body.modelId == null
+      ? await resolveSessionDefaults(store, config, (await readHarnessPolicy(store, {
+          userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
+        }, config)).disabled)
+      : undefined
     const parsed = BotSchema.safeParse({
       id: `bot-${randomUUID()}`,
       name: body.name,
@@ -56,6 +141,8 @@ export function registerBotRoutes(
       avatarIcon: body.avatarIcon,
       avatarColor: body.avatarColor,
       ownerId: user.id,
+      visibility: "private",
+      mcpAccess: body.mcpAccess === undefined ? "all" : body.mcpAccess,
       harnessId: body.harnessId ?? defaults?.harnessId,
       blueprintId: body.blueprintId ?? "portable-default",
       modelId: body.modelId ?? defaults?.modelId,
@@ -67,7 +154,14 @@ export function registerBotRoutes(
     })
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
     const bot = parsed.data
+    await orchestrator.sandboxRegistry?.refreshIfStale()
+    try {
+      orchestrator.getBlueprint(bot.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
+    } catch {
+      return reply.status(400).send({ error: `Unknown sandbox '${bot.blueprintId}'.` })
+    }
     await store.upsertBot(bot)
+    syncBots?.()
     return reply.status(201).send({ bot })
   })
 
@@ -75,17 +169,31 @@ export function registerBotRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
+    const parsed = BotUpdateSchema.safeParse(request.body ?? {})
+    if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Invalid bot settings." })
+    if (parsed.data.blueprintId !== undefined) {
+      await orchestrator.sandboxRegistry?.refreshIfStale()
+      try {
+        orchestrator.getBlueprint(parsed.data.blueprintId, { teamId: user.teamId, isAdmin: user.role === "admin" })
+      } catch {
+        return reply.status(400).send({ error: `Unknown sandbox '${parsed.data.blueprintId}'.` })
+      }
+    }
     const bot = await store.withTaskLock(id, null, async tx => {
       const existing = await tx.getBot(id)
       if (!existing || existing.ownerId !== user.id) return null
-      const { expectedUpdatedAt, ...patch } = BotUpdateSchema.parse(request.body ?? {})
+      const { expectedUpdatedAt, ...patch } = parsed.data
       if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existing.updatedAt) {
         throw taskError(409, "This bot changed while you were editing. Reload to see its latest instructions.")
+      }
+      if (patch.visibility === "team" && !await canShareWithTeam(user, tx)) {
+        throw taskError(400, "My team is not an available visibility option.")
       }
       const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
       return tx.upsertBot(BotSchema.parse({ ...existing, ...patch, updatedAt }))
     })
     if (!bot) return reply.status(404).send({ error: "Bot not found" })
+    syncBots?.()
     return { bot }
   })
 
@@ -94,9 +202,9 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const bot = await store.getBot(id)
-    if (!bot) return reply.status(404).send({ error: "Bot not found" })
+    if (!bot || !await canUseBot(store, bot, user.id, user.teamId)) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
-    const session = await orchestrator.createSession({ ...chatSettings(bot), userId: user.id, teamId: user.teamId })
+    const session = await orchestrator.createSession({ ...chatSettings(bot), userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin" })
     return { session }
   })
 
@@ -105,13 +213,16 @@ export function registerBotRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
     const bot = await store.getBot(id)
-    if (!bot) return reply.status(404).send({ error: "Bot not found" })
+    if (bot?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found" })
     if (!bot.enabled) return reply.status(400).send({ error: "This bot is disabled. Enable it before starting a session." })
     const parsed = DelegationSchema.safeParse(request.body ?? {})
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Enter a task for this bot." })
     const { mentions, uploadIds: uploads, ...task } = parsed.data
     const selection = await skills.select(user.id, task.prompt, mentions)
-    const result = await orchestrator.startTask({ ...task, ...selection, uploads, bot, userAuthored: true, userId: user.id, teamId: user.teamId })
+    const result = await orchestrator.startTask({
+      ...task, ...selection, uploads, bot, userAuthored: true, delegateMcp: true, userId: user.id, teamId: user.teamId,
+      initiator: { source: "web", userId: user.id },
+    })
     if (!result) return reply.status(429).send({ error: "This bot has reached its background task limit." })
     return reply.status(result.deduplicated ? 200 : 201).send(result)
   })
@@ -131,6 +242,7 @@ export function registerBotRoutes(
     if (result === "in-use") {
       return reply.status(409).send({ error: "This bot is still used by a chat, task, or automation. Remove those links before deleting it." })
     }
+    syncBots?.()
     return { ok: true }
   })
 }

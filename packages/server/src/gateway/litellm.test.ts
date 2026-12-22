@@ -1,18 +1,95 @@
 import assert from "node:assert/strict"
 import { after, before, describe, it } from "node:test"
+import { setImmediate } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
-import { loadConfig } from "../config.js"
+import { loadConfig, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
 import { registerIntegrationRoutes } from "../routes/integrations.js"
-import { delegationAccess } from "../runtime/delegation-access.js"
+import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { LiteLLMGateway } from "./litellm.js"
-import type { DelegatedGatewayLogin } from "./login.js"
+import { SignInRequired, type DelegatedGatewayLogin } from "./login.js"
+import type { GatewaySettings } from "./settings.js"
 
 const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", LITELLM_API_BASE: "https://gateway.example/v1", LITELLM_API_KEY: "private-test-key" })
+
+const catalogAccount = (id: string, revision = "current", teamId = "team") => ({
+  revision, user: { id, teamId, name: "User", email: "user@example.test", role: "member" as const },
+})
+
+it("singleflights in-flight policy metadata for different models at the same scope", { timeout: 5000 }, async t => {
+  const gateway = new LiteLLMGateway(config)
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(done => { resolve = done })
+  let begin!: () => void
+  const started = new Promise<void>(done => { begin = done })
+  const fetch = t.mock.method(globalThis, "fetch", () => {
+    begin()
+    return pending
+  })
+  const first = gateway.modelPolicy("first", null)
+  const second = gateway.modelPolicy("second", null)
+  await started
+  resolve(Response.json({ data: [{ model_name: "first", model_info: { max_output_tokens: 1024 } }] }))
+  assert.equal((await first)?.maxOutputTokens, 1024)
+  assert.equal(await second, undefined)
+  assert.equal((await gateway.modelPolicy("first", null))?.maxOutputTokens, 1024)
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+it("warms cold policy in the background with a five-second deadline", { timeout: 5000 }, async t => {
+  const gateway = new LiteLLMGateway(config)
+  const deadline = new AbortController()
+  const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal)
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(done => { resolve = done })
+  const fetch = t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
+    assert.equal(new URL(url).pathname, "/model/info")
+    assert.equal(init.signal, deadline.signal)
+    return pending
+  })
+  const readPolicy = () => gateway.modelPolicy("chat", null, undefined, undefined, { waitForMetadata: false })
+  assert.equal(await readPolicy(), undefined)
+  assert.equal(await readPolicy(), undefined)
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[5_000]])
+  resolve(Response.json({ data: [{ model_name: "chat", model_info: { max_output_tokens: 1024 } }] }))
+  await gateway.modelPolicy("chat", null)
+  assert.equal((await readPolicy())?.maxOutputTokens, 1024)
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+it("limits a metadata waiter to one second without canceling the background warm", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const gateway = new LiteLLMGateway(config)
+  const deadline = new AbortController()
+  const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal)
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(done => { resolve = done })
+  const fetch = t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
+    assert.equal(init.signal, deadline.signal)
+    return pending
+  })
+  const readPolicy = () => gateway.modelPolicy("chat", null, undefined, undefined, { waitForMetadata: false })
+  assert.equal(await readPolicy(), undefined)
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[5_000]])
+  let settled = false
+  const waiter = gateway.modelPolicy("chat", null).finally(() => { settled = true })
+  await setImmediate()
+  t.mock.timers.tick(999)
+  await setImmediate()
+  assert.equal(settled, false)
+  t.mock.timers.tick(1)
+  assert.equal(await waiter, undefined)
+  assert.equal(deadline.signal.aborted, false)
+  const next = gateway.modelPolicy("chat", null)
+  resolve(Response.json({ data: [{ model_name: "chat", model_info: { max_output_tokens: 1024 } }] }))
+  assert.equal((await next)?.maxOutputTokens, 1024)
+  assert.equal((await readPolicy())?.maxOutputTokens, 1024)
+  assert.equal(fetch.mock.callCount(), 1)
+})
 
 describe("gateway request identity", () => {
   it("adds deployment tags to the model catalog request without a harness tag", async t => {
@@ -24,17 +101,18 @@ describe("gateway request identity", () => {
       agents.push(headers.get("user-agent"))
       return Response.json({ data: [] })
     })
-    const build = (env: NodeJS.ProcessEnv) => new LiteLLMGateway(loadConfig({ MOYAI_AUTH_MODE: "dev", ...env }))
-    const extra = { MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: " env:qa, , moyai, env:qa, project:tools " }
+    const build = (overrides: Partial<AppConfig> = {}) => new LiteLLMGateway({ ...loadConfig({ MOYAI_AUTH_MODE: "dev" }), ...overrides })
+    const extra = { gatewayExtraRequestTags: ["env:qa", "moyai", "env:qa", "project:tools"] }
     await build(extra).listModels()
-    await build({ ...extra, MOYAI_GATEWAY_REQUEST_TAGS_ENABLED: "false" }).listModels()
-    await build({ ...extra, LITELLM_API_BASE: "https://api.openai.com/v1" }).listModels()
+    await build({ ...extra, gatewayRequestTagsEnabled: false }).listModels()
+    await build({ ...extra, litellmApiBase: "https://api.openai.com/v1" }).listModels()
     assert.deepEqual(tags, ["moyai,env:qa,project:tools", null, null])
     assert.deepEqual(agents, ["Moyai", null, null])
   })
 
-  it("rejects tags that cannot be sent in an HTTP header", () => {
-    assert.throws(() => loadConfig({ MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: "env:qa\r\nother: header" }), /printable ASCII/)
+  it("ignores removed gateway request tag env vars in loadConfig", () => {
+    const parsed = loadConfig({ MOYAI_GATEWAY_EXTRA_REQUEST_TAGS: "env:qa\r\nother: header" })
+    assert.deepEqual(parsed.gatewayExtraRequestTags, [])
   })
 })
 
@@ -56,6 +134,7 @@ describe("gateway model discovery diagnostics", () => {
     ]) {
       const detail = "sensitive diagnostic detail"
       const login = {
+        account: async (id: string) => catalogAccount(id),
         request: async (_userId: string, _path: string, _init: RequestInit, _revision?: string, onUpstreamRequest?: () => void) => {
           if (scenario.source === "local") throw Object.assign(new Error(detail), { statusCode: 503 })
           onUpstreamRequest?.()
@@ -86,6 +165,7 @@ describe("gateway model discovery diagnostics", () => {
     })
     const warn = t.mock.method(console, "warn", () => {})
     const login = {
+      account: async (id: string) => catalogAccount(id),
       async request(_userId: string, _path: string, init: RequestInit, _revision?: string, onUpstreamRequest?: () => void) {
         await Promise.resolve()
         controller.abort(new DOMException("Lookup deadline exceeded", "TimeoutError"))
@@ -105,6 +185,62 @@ describe("gateway model discovery diagnostics", () => {
 })
 
 describe("gateway model metadata", () => {
+  for (const [name, load] of [
+    ["HTTP failure", () => new Response(null, { status: 503 })],
+    ["timeout", () => { throw new DOMException("Timed out", "TimeoutError") }],
+    ["empty response", () => Response.json({ data: [] })],
+  ] as const) {
+    it(`retries policy metadata after ${name} during startup`, async t => {
+      const gateway = new LiteLLMGateway(config)
+      let calls = 0
+      t.mock.method(globalThis, "fetch", async (url: string) => {
+        assert.equal(new URL(url).pathname, "/model/info")
+        return ++calls === 1 ? load()
+          : Response.json({ data: [{ model_name: "chat", model_info: { max_output_tokens: 1024 } }] })
+      })
+      assert.equal(await gateway.modelPolicy("chat", null), undefined)
+      assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
+      assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
+      assert.equal(calls, 2)
+    })
+  }
+
+  it("replaces expired in-flight policy metadata and keeps the replacement on late failure", { timeout: 5000 }, async t => {
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+    const gateway = new LiteLLMGateway(config)
+    let start!: () => void
+    const started = new Promise<void>(resolve => { start = resolve })
+    let finish!: (response: Response) => void
+    const stalled = new Promise<Response>(resolve => { finish = resolve })
+    let calls = 0
+    t.mock.method(globalThis, "fetch", async () => {
+      if (++calls === 1) {
+        start()
+        return stalled
+      }
+      now += 1000
+      return Response.json({ data: [{ model_name: "chat", model_info: { max_output_tokens: 1024 } }] })
+    })
+
+    const original = gateway.modelPolicy("chat", null)
+    await started
+    now += 5 * 60_000 - 1
+    const joined = gateway.modelPolicy("chat", null)
+    await Promise.resolve()
+    now++
+    assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
+    finish(Response.json({ data: [] }))
+    assert.equal(await original, undefined)
+    assert.equal(await joined, undefined)
+    now += 5 * 60_000 - 1
+    assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
+    assert.equal(calls, 2)
+    now++
+    assert.equal((await gateway.modelPolicy("chat", null))?.maxOutputTokens, 1024)
+    assert.equal(calls, 3)
+  })
+
   it("filters only known non-chat models and caches conservative deployment capabilities", async t => {
     const count = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       const path = new URL(String(input)).pathname
@@ -129,10 +265,44 @@ describe("gateway model metadata", () => {
     assert.equal(count.mock.calls.filter(call => new URL(String(call.arguments[0])).pathname === "/model/info").length, 1)
   })
 
+  it("derives per-model effort levels from declared lists and capability flags", async t => {
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const path = new URL(String(input)).pathname
+      if (path === "/v1/models") return Response.json({ data: [{ id: "declared" }] })
+      if (path === "/v1/model/info") return Response.json({ data: [] })
+      assert.equal(path, "/model/info")
+      return Response.json({ data: [
+        { model_name: "declared", model_info: { mode: "chat", supports_reasoning: true, reasoning_effort_levels: ["high", "low", "none", "xhigh"] } },
+        { model_name: "flagged", model_info: { mode: "chat", supports_reasoning: true, supports_minimal_reasoning_effort: true, supports_xhigh_reasoning_effort: true } },
+        { model_name: "adaptive", model_info: { mode: "chat", supports_adaptive_thinking: true } },
+        { model_name: "plain", model_info: { mode: "chat" } },
+        { model_name: "split", model_info: { mode: "chat", supports_reasoning: true, reasoning_effort_levels: ["low", "medium"] } },
+        { model_name: "split", model_info: { mode: "chat", supports_reasoning: true, reasoning_effort_levels: ["medium", "high"] } },
+      ] })
+    })
+    const gateway = new LiteLLMGateway(config)
+    assert.deepEqual(await gateway.supportedEfforts("declared"), ["low", "high", "xhigh"])
+    assert.deepEqual(await gateway.supportedEfforts("flagged"), ["minimal", "low", "medium", "high", "xhigh"])
+    assert.deepEqual(await gateway.supportedEfforts("adaptive"), ["low", "medium", "high", "max"])
+    // Adaptive-only models keep a policy so a pinned session effort has a vehicle.
+    assert.deepEqual(await gateway.modelPolicy("adaptive"),
+      { reasoningEffort: undefined, adaptiveThinking: true, maxOutputTokens: undefined })
+    const adaptive = { maxOutputTokens: undefined, adaptiveThinking: true, reasoningEffort: "max", reasoningEffortPinned: true }
+    assert.deepEqual(await gateway.modelPolicy("adaptive", undefined, undefined, "max"), adaptive)
+    assert.deepEqual((await gateway.directModelMetadata("adaptive", "max"))?.policy, adaptive)
+    assert.equal((await gateway.directModelMetadata("declared", "max"))?.policy?.reasoningEffortPinned, undefined)
+    assert.equal((await gateway.modelPolicy("split", undefined, undefined, "low"))?.reasoningEffortPinned, undefined)
+    assert.equal((await gateway.modelPolicy("declared"))?.reasoningEffort, undefined)
+    assert.deepEqual(await gateway.supportedEfforts("plain"), [])
+    assert.equal(await gateway.supportedEfforts("unknown"), undefined)
+    // Only levels every deployment of a group accepts can be offered.
+    assert.deepEqual(await gateway.supportedEfforts("split"), ["medium"])
+  })
+
   it("scopes metadata by caller and sign-in revision and preserves the list if metadata is unavailable", async () => {
     const metadataCalls: string[] = []
     const login = {
-      account: async () => ({ revision: "current" }),
+      account: async (id: string, revision?: string) => catalogAccount(id, revision),
       request: async (userId: string, path: string, _init: RequestInit, revision?: string) => {
         if (path === "/v1/models") return Response.json({ data: [{ id: "shared" }] })
         if (path === "/v1/model/info") return Response.json({ data: [] })
@@ -149,7 +319,117 @@ describe("gateway model metadata", () => {
     assert.deepEqual(await gateway.modelPolicy("shared", "user-b", "current"), { maxOutputTokens: 1024, reasoningEffort: undefined })
     assert.deepEqual((await gateway.listModels("user-a", "old")).map(model => model.id), ["shared"])
     assert.equal(await gateway.modelPolicy("shared", "user-a", "old"), undefined)
-    assert.deepEqual(metadataCalls, ["user-a:current", "user-b:current", "user-a:old"])
+    assert.deepEqual(metadataCalls, ["user-a:current", "user-b:current", "user-a:old", "user-a:old"])
+  })
+})
+
+describe("gateway model catalog cache", () => {
+  it("does not cache a catalog fallback when its metadata waiter times out", { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    let resolveMetadata!: (response: Response) => void
+    const metadata = new Promise<Response>(resolve => { resolveMetadata = resolve })
+    const request = t.mock.fn(async (_id: string, path: string) => {
+      if (path === "/model/info") return metadata
+      assert.equal(path, "/v1/models")
+      return Response.json({ data: [{ id: "chat" }, { id: "search" }] })
+    })
+    const login = { account: async (id: string) => catalogAccount(id), request } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const list = () => gateway.listModels("user", "current", "sender", { includeAutoRouterLabels: false })
+    assert.equal(await gateway.modelPolicy("chat", "user", "current", undefined, { waitForMetadata: false }), undefined)
+    const first = list()
+    await setImmediate()
+    t.mock.timers.tick(1000)
+    assert.deepEqual((await first).map(model => model.id), ["chat", "search"])
+    resolveMetadata(Response.json({ data: [{ model_name: "search", model_info: { mode: "embedding" } }] }))
+    assert.deepEqual((await list()).map(model => model.id), ["chat"])
+    assert.deepEqual((await list()).map(model => model.id), ["chat"])
+    assert.deepEqual(request.mock.calls.map(call => call.arguments[1]), ["/model/info", "/v1/models", "/v1/models"])
+  })
+
+  it("deduplicates concurrent loads, skips auto-router enrichment for membership, and filters non-chat models", async t => {
+    const paths: string[] = []
+    let release!: () => void
+    let onStart!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const started = new Promise<void>(resolve => { onStart = resolve })
+    const account = t.mock.fn(async (id: string) => catalogAccount(id))
+    const login = {
+      account,
+      async request(_id: string, path: string) {
+        paths.push(path)
+        if (path === "/model/info") return Response.json({ data: [{ model_name: "search", model_info: { mode: "embedding" } }] })
+        if (path === "/v1/model/info") return Response.json({ data: [{ model_name: "chat", litellm_params: { model: "auto_router/route" } }] })
+        assert.equal(path, "/v1/models")
+        onStart()
+        await pending
+        return Response.json({ data: [{ id: "chat" }, { id: "search" }] })
+      },
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const membership = () => gateway.listModels("user", "sender-revision", "sender", { includeAutoRouterLabels: false })
+    const first = membership()
+    await started
+    const second = membership()
+    await setImmediate()
+    release()
+    const [models, shared] = await Promise.all([first, second])
+    assert.deepEqual(models.map(model => model.id), ["chat"])
+    assert.deepEqual(shared, models)
+    assert.equal(shared[0].isAutoRouter, undefined)
+    assert.deepEqual(await membership(), models)
+    assert.deepEqual(paths, ["/v1/models", "/model/info"])
+    assert.equal(account.mock.callCount(), 3)
+    assert.equal((await gateway.listModels("user", "sender-revision", "sender"))[0].isAutoRouter, true)
+    assert.deepEqual(paths, ["/v1/models", "/model/info", "/v1/models", "/v1/model/info"])
+  })
+
+  it("refreshes after expiry or a user, team, grant, or connection change and never reuses a rejected lookup", async t => {
+    let now = Date.now()
+    t.mock.method(Date, "now", () => now)
+    t.mock.method(console, "warn", () => {})
+    let revision = "grant-1", team = "team-1", connectionRevision = "connection-1"
+    let revoked = false, unavailable = false
+    const requests = t.mock.fn(async (_id: string, path: string) => {
+      if (path === "/model/info") return Response.json({ data: [] })
+      assert.equal(path, "/v1/models")
+      return unavailable ? new Response(null, { status: 503 }) : Response.json({ data: [] })
+    })
+    const login = {
+      account: async (id: string) => {
+        if (revoked) throw new SignInRequired()
+        return catalogAccount(id, revision, team)
+      },
+      request: requests,
+    } as unknown as DelegatedGatewayLogin
+    const settings = { current: async () => ({ url: "https://gateway.example", revision: connectionRevision }) } as unknown as GatewaySettings
+    const gateway = new LiteLLMGateway(config, login, settings)
+    const count = () => requests.mock.calls.filter(call => call.arguments[1] === "/v1/models").length
+    assert.deepEqual(await gateway.listModels("user"), [])
+    now += 29_999
+    await gateway.listModels("user")
+    assert.equal(count(), 1)
+    now++
+    await gateway.listModels("user")
+    assert.equal(count(), 2)
+    revision = "grant-2"
+    await gateway.listModels("user")
+    team = "team-2"
+    await gateway.listModels("user")
+    await gateway.listModels("other-user")
+    connectionRevision = "connection-2"
+    await gateway.listModels("other-user")
+    assert.equal(count(), 6)
+
+    revoked = true
+    await assert.rejects(gateway.listModels("other-user"), SignInRequired)
+    assert.equal(count(), 6)
+    revoked = false
+    unavailable = true
+    await assert.rejects(gateway.listModels("new-user"), { statusCode: 502 })
+    unavailable = false
+    assert.deepEqual(await gateway.listModels("new-user"), [])
+    assert.equal(count(), 8)
   })
 })
 
@@ -191,14 +471,21 @@ describe("auto router discovery", () => {
   })
 
   it("never fails the model listing because auto-router metadata failed", async (t) => {
-    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    let metadataAvailable = false
+    const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
       const url = String(input)
       if (url === "https://gateway.example/v1/models") {
         return Response.json({ data: [{ id: "gpt-6.2-sol", owned_by: "openai" }] })
       }
+      if (metadataAvailable) return Response.json({ data: [] })
       throw new Error("model info exploded")
     })
-    assert.deepEqual(await new LiteLLMGateway(config).listModels(), [{ id: "gpt-6.2-sol", provider: "openai", ownedBy: "openai" }])
+    const gateway = new LiteLLMGateway(config)
+    assert.deepEqual(await gateway.listModels(), [{ id: "gpt-6.2-sol", provider: "openai", ownedBy: "openai" }])
+    metadataAvailable = true
+    await gateway.listModels()
+    await gateway.listModels()
+    assert.equal(fetch.mock.calls.filter(call => String(call.arguments[0]).endsWith("/v1/models")).length, 2)
   })
 })
 
@@ -239,7 +526,7 @@ describe("gateway MCP registry", () => {
       { id: "linear", name: "linear", logoUrl: "https://gateway.example/ui/assets/logos/linear.svg", userConnection: "needed" },
       { id: "docs", name: "docs" },
       { id: "notion", name: "notion", logoUrl: "https://logos.example/notion.png", userConnection: "connected" },
-      { id: "crm", name: "crm", userConnection: "needed" },
+      { id: "crm", name: "crm", byok: true, userConnection: "needed" },
     ])
   })
 
@@ -298,6 +585,38 @@ describe("internal sandbox callback URL", () => {
     seal: (purpose: string) => `sealed-${purpose}`,
   } as unknown as DelegatedGatewayLogin
 
+  it("omits delegated automation tools for an SSO owner in personal-key mode", async () => {
+    const sso = { ...login, account: async () => ({ revision: "rev", user: { subject: "member" } }) } as unknown as DelegatedGatewayLogin
+    const settings = { current: async () => ({ method: "personal-key" }) } as unknown as GatewaySettings
+    const gateway = new LiteLLMGateway(config, sso, settings)
+    await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "automation"), SignInRequired)
+    await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "inherited"), SignInRequired)
+    await assert.rejects(gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "task"), { statusCode: 403 })
+    await assert.rejects(gateway.runnerAccess("member", "run", "trace", true), { statusCode: 403 })
+  })
+
+  it("mints a task-scoped MCP token for an inherited child-turn grant", async () => {
+    const account = { ...login, seal: (purpose: string, value: unknown) => purpose === "run-mcp" ? JSON.stringify(value) : purpose } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, account)
+    const access = await gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, "inherited")
+    const grant = JSON.parse(access.gatewayMcpToken!)
+    assert.equal(grant.task, true)
+    assert.equal(grant.userId, "member")
+    assert.equal(access.skills, undefined)
+    assert.equal(access.gatewayImageToken, undefined)
+  })
+
+  it("keeps personal-key connector wakes scoped to the requested server", async () => {
+    const settings = { current: async () => ({ method: "personal-key" }), personal: async () => ({}) } as unknown as GatewaySettings
+    const account = { ...login, seal: (purpose: string, value: unknown) => purpose === "run-mcp" ? JSON.stringify(value) : purpose }
+    const gateway = new LiteLLMGateway({ ...config, authMode: "accounts" }, account, settings)
+    const wake = await gateway.runnerAccess("member", "run", "trace", false, undefined, undefined, { connectorId: "calendar" })
+    const grant = JSON.parse(wake.gatewayMcpToken!)
+    assert.equal(grant.connectorId, "calendar")
+    assert.equal(grant.perUser, true)
+    assert.equal(wake.skills, undefined)
+  })
+
   it("never offers image generation with a deployment key", async () => {
     const local = new LiteLLMGateway(config)
     assert.equal((await local.runnerAccess("member", "run", "trace", true)).gatewayImageToken, undefined)
@@ -316,7 +635,9 @@ describe("internal sandbox callback URL", () => {
     })
     const access = await new LiteLLMGateway(internalConfig, login).runnerAccess("user-1", "run-1", "00-trace-span-01")
     assert.equal(access.gatewayBaseUrl, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/gateway/v1")
-    assert.equal(delegationAccess(internalConfig, "run-1").url, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/delegation/run-1")
+    assert.equal(internalMcpAccess(internalConfig, "delegation", {
+      runId: "run-1", sessionId: "sess-1", userId: "user-1", sandboxId: "sbx-1", writerEpoch: 1,
+    }).url, "http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/delegation/run-1")
     const uploadUrl = await createCheckpointStorage(internalConfig).getUploadUrl("sess-1/cp.tar.gz")
     assert.ok(uploadUrl.startsWith("http://moyai-v2.moyai.svc.cluster.local:8787/api/internal/checkpoints/"))
   })
@@ -331,6 +652,95 @@ describe("internal sandbox callback URL", () => {
     })
     const access = await new LiteLLMGateway(fallbackConfig, login).runnerAccess("user-1", "run-1", "00-trace-span-01")
     assert.equal(access.gatewayBaseUrl, "https://moyai.example.test/api/internal/gateway/v1")
-    assert.equal(delegationAccess(fallbackConfig, "run-1").url, "https://moyai.example.test/api/internal/delegation/run-1")
+    assert.equal(internalMcpAccess(fallbackConfig, "delegation", {
+      runId: "run-1", sessionId: "sess-1", userId: "user-1", sandboxId: "sbx-1", writerEpoch: 1,
+    }).url, "https://moyai.example.test/api/internal/delegation/run-1")
+  })
+})
+
+describe("gateway MCP connector OAuth endpoints", () => {
+  const loginFor = (handler: (path: string, init: RequestInit) => Response | Promise<Response>) => ({
+    gatewayUiRoot: "https://gateway.example/prefix",
+    connectorRequest: async (_userId: string, path: string, init: RequestInit = {}) => handler(path, init),
+    request: async (_userId: string, path: string, init: RequestInit = {}) => handler(path, init),
+  }) as unknown as DelegatedGatewayLogin
+
+  it("keeps the gateway's auth_type on listed MCP servers", async () => {
+    const login = loginFor(() => Response.json([
+      { server_id: "linear-1", alias: "Linear", url: "https://gateway.example/mcp", transport: "http", auth_type: "oauth2", oauth2_flow: "authorization_code" },
+      { server_id: "docs-1", alias: "Docs" },
+    ]))
+    const servers = await new LiteLLMGateway(config, login).listMcpServers("user-1")
+    assert.deepEqual(servers.map(server => server.authType), ["oauth2", undefined])
+  })
+
+  it("reads this user's credential status and treats missing endpoints as unknown", async () => {
+    const paths: string[] = []
+    const login = loginFor(path => {
+      paths.push(path)
+      return path.includes("missing")
+        ? new Response("not found", { status: 404 })
+        : Response.json({ has_credential: true, is_expired: false, connected_at: "2026-12-17T00:00:00Z" })
+    })
+    const gateway = new LiteLLMGateway(config, login)
+    const status = await gateway.mcpAuthStatus("user-1", "linear/1")
+    assert.equal(status?.has_credential, true)
+    assert.equal(await gateway.mcpAuthStatus("user-1", "missing"), null)
+    assert.equal(paths[0], "/v1/mcp/server/linear%2F1/oauth-user-credential/status")
+  })
+
+  it("sends the browser through gateway authorization so it receives the state cookie", async () => {
+    const login = loginFor(path => {
+      assert.ok(path.endsWith("/oauth-user-credential/status"))
+      return Response.json({ has_credential: false })
+    })
+    const gateway = new LiteLLMGateway(config, login)
+    const params = { redirectUri: "https://app.example/cb", state: "state-1", codeChallenge: "challenge" }
+    const url = new URL(await gateway.mcpAuthorizeLocation("user-1", "linear-1", params))
+    assert.equal(url.origin, "https://gateway.example")
+    assert.equal(url.pathname, "/prefix/v1/mcp/server/oauth/linear-1/authorize")
+    assert.equal(url.searchParams.get("state"), "state-1")
+    assert.equal(url.searchParams.get("code_challenge_method"), "S256")
+  })
+
+  it("scopes a connector wake to MCP without enabling other interactive capabilities", async () => {
+    const login = {
+      account: async () => ({ revision: "rev", user: { subject: "user-1" } }),
+      publicUrl: "https://app.example",
+      seal: (purpose: string, value: { connectorId?: string }) => purpose + ":" + value.connectorId,
+    } as unknown as DelegatedGatewayLogin
+    const gateway = new LiteLLMGateway(config, login)
+    const wake = await gateway.runnerAccess("user-1", "run", "trace", false, undefined, undefined, { connectorId: "linear" })
+    assert.equal(wake.gatewayMcpToken, "run-mcp:linear")
+    assert.equal(wake.gatewayImageToken, undefined)
+    assert.equal(wake.gatewayScriptToken, undefined)
+    assert.equal(wake.skills, undefined)
+    assert.equal((await gateway.runnerAccess("user-1", "run", "trace")).gatewayMcpToken, undefined)
+  })
+
+  it("exchanges the code as a form post and stores the credential as JSON", async () => {
+    const requests: Array<{ path: string; init: RequestInit }> = []
+    const login = loginFor((path, init) => {
+      requests.push({ path, init })
+      return path.endsWith("/token")
+        ? Response.json({ access_token: "token-1", refresh_token: "refresh-1", expires_in: 3600, scope: "read write" })
+        : Response.json({ ok: true })
+    })
+    const gateway = new LiteLLMGateway(config, login)
+    const token = await gateway.mcpExchangeCode("user-1", "linear-1", {
+      code: "code-1", redirectUri: "https://moyai.example/cb", codeVerifier: "verifier-1",
+    })
+    assert.equal(token.access_token, "token-1")
+    const exchange = requests[0]!
+    assert.equal(new Headers(exchange.init.headers).get("content-type"), "application/x-www-form-urlencoded")
+    const form = new URLSearchParams(String(exchange.init.body))
+    assert.equal(form.get("grant_type"), "authorization_code")
+    assert.equal(form.get("code_verifier"), "verifier-1")
+    await gateway.mcpStoreCredential("user-1", "linear-1", token)
+    const stored = requests[1]!
+    assert.equal(stored.path, "/v1/mcp/server/linear-1/oauth-user-credential")
+    assert.deepEqual(JSON.parse(String(stored.init.body)), {
+      access_token: "token-1", refresh_token: "refresh-1", expires_in: 3600, scopes: ["read", "write"],
+    })
   })
 })

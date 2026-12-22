@@ -44,7 +44,7 @@ export interface AuthOptions {
   ssoSignIn: boolean
 }
 
-export type GatewayAuthMethod = "service-account" | "token-exchange"
+export type GatewayAuthMethod = "service-account" | "token-exchange" | "personal-key"
 
 export interface GatewaySettingsInput {
   url: string

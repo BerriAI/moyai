@@ -1,13 +1,16 @@
 import assert from "node:assert/strict"
-import { execFile, execFileSync } from "node:child_process"
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { execFile, execFileSync, spawn } from "node:child_process"
+import { createServer } from "node:http"
+import { once } from "node:events"
+import type { AddressInfo } from "node:net"
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import { promisify } from "node:util"
 import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
-import { parseGitStatus, pushWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { parseGitStatus, pushWorkspaceBranch, rebaseWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 
 it("reads porcelain branch and worktree status, including detached HEAD", () => {
   assert.deepEqual(parseGitStatus([
@@ -63,12 +66,13 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
     lastCommit: { id: git("rev-parse", "HEAD"), subject: "Improve docs", body: "Describe the workflow." },
   }
   assert.deepEqual(await workspaceRepositories(root), { repositories: [expected], truncated: false })
+  const relay = { url: "https://moyai.example/api/internal/git/example/project.git", capability: "unused" }
   await assert.rejects(pushWorkspaceBranch(root, {
     sessionId: "session", writerEpoch: 1, path, repository: "example/project", branch: "feature/docs",
-    commit: git("rev-parse", "HEAD~"), token: "unused",
+    commit: git("rev-parse", "HEAD~"), relay,
   }), /The checkout changed/)
   const checkout = { sessionId: "session", writerEpoch: 1, repository: expected.repository, branch: expected.branch,
-    commit: expected.lastCommit.id, token: "unused" }
+    commit: expected.lastCommit.id, relay }
   await symlink(tmpdir(), join(root, "outside"))
   for (const invalidPath of ["../project", "/repositories/example/project", "repositories/link/project",
     "outside", "repositories/../repositories/example/project", "%2e%2e/project", "repositories\\example\\project"]) {
@@ -81,6 +85,37 @@ it("reads an actual checkout and rejects a stale push before contacting GitHub",
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [expected], truncated: false })
   git("remote", "set-url", "origin", "https://example.com/example/project.git")
   assert.deepEqual(await workspaceRepositories(root, path), { repositories: [], truncated: false })
+})
+
+it("reports a non-fast-forward git push as a distinct conflict", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-conflict-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, "checkout")
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  await mkdir(cwd)
+  git("init", "-b", "feature/docs")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  git("-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Update docs")
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(root, "real-git"))
+  await writeFile(join(root, "git"), `#!/bin/sh
+case " $* " in
+  *" push --porcelain "*) printf '%s\\n' '! [rejected] (fetch first)' >&2; exit 1 ;;
+esac
+exec "$(dirname "$0")/real-git" "$@"
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { pushWorkspaceBranch } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    try {
+      await pushWorkspaceBranch(process.argv[1], {
+        sessionId: "session", writerEpoch: 1, path: "checkout", repository: "example/project",
+        branch: "feature/docs", commit: process.argv[2],
+        relay: { url: "https://moyai.example.test/api/internal/git/example/project.git", capability: "<TEST_CAPABILITY>" },
+      })
+    } catch (error) {
+      console.log(JSON.stringify({ statusCode: error.statusCode, reason: error.reason }))
+    }
+  `, root, git("rev-parse", "HEAD")], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
+  assert.deepEqual(JSON.parse(stdout), { statusCode: 409, reason: "non_fast_forward" })
 })
 
 it("labels checkouts with default branches from the workspace repository catalog", async t => {
@@ -474,4 +509,246 @@ esac
   `, cwd], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
 
   assert.equal(stdout.trim(), "503")
+})
+
+async function startGitHttpRelay(repoRoot: string, repository: string, capability: string) {
+  const backend = join(execFileSync("git", ["--exec-path"]).toString().trim(), "git-http-backend")
+  const prefix = `/api/internal/git/${repository}.git`
+  const server = createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${capability}`) {
+      res.writeHead(401)
+      res.end()
+      return
+    }
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1")
+    if (!parsed.pathname.startsWith(prefix)) {
+      res.writeHead(404)
+      res.end()
+      return
+    }
+    const pathInfo = `/${repository}.git${parsed.pathname.slice(prefix.length)}`
+    const child = spawn(backend, [], {
+      env: {
+        ...process.env,
+        GIT_PROJECT_ROOT: repoRoot,
+        GIT_HTTP_EXPORT_ALL: "1",
+        PATH_INFO: pathInfo,
+        QUERY_STRING: parsed.search.slice(1),
+        REQUEST_METHOD: req.method ?? "GET",
+        CONTENT_TYPE: req.headers["content-type"] ?? "",
+        REMOTE_USER: "moyai",
+      },
+    })
+    req.pipe(child.stdin)
+    const chunks: Buffer[] = []
+    child.stdout.on("data", chunk => chunks.push(chunk))
+    child.on("close", () => {
+      const output = Buffer.concat(chunks)
+      const split = output.indexOf("\r\n\r\n")
+      const headerSep = split >= 0 ? split : output.indexOf("\n\n")
+      const sepLen = split >= 0 ? 4 : 2
+      const headerText = headerSep >= 0 ? output.subarray(0, headerSep).toString("latin1") : ""
+      const body = headerSep >= 0 ? output.subarray(headerSep + sepLen) : output
+      let status = 200
+      const headers: Record<string, string> = {}
+      for (const line of headerText.split(/\r?\n/)) {
+        const idx = line.indexOf(":")
+        if (idx < 0) continue
+        const key = line.slice(0, idx).trim()
+        const value = line.slice(idx + 1).trim()
+        if (key.toLowerCase() === "status") status = Number.parseInt(value, 10) || 200
+        else headers[key] = value
+      }
+      res.writeHead(status, headers)
+      res.end(body)
+    })
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const port = (server.address() as AddressInfo).port
+  return { server, url: `http://127.0.0.1:${port}${prefix}` }
+}
+
+it("rebases a diverged branch onto the remote tip and succeeds on retry push (normal and shallow)", async t => {
+  for (const shallow of [false, true]) {
+    const root = await mkdtemp(join(tmpdir(), `moyai-git-rebase-${shallow ? "shallow" : "full"}-`))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const repoRoot = join(root, "remote")
+    const bare = join(repoRoot, "example/project.git")
+    await mkdir(bare, { recursive: true })
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+    const commit = (cwd: string, msg: string) =>
+      git(cwd, "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", msg)
+    git(bare, "init", "--bare", "-b", "main")
+    git(bare, "config", "http.receivepack", "true")
+
+    const seed = join(root, "seed")
+    git(root, "clone", `file://${bare}`, seed)
+    await writeFile(join(seed, "base.txt"), "base\n")
+    git(seed, "add", "base.txt")
+    commit(seed, "Initial commit")
+    git(seed, "push", "origin", "main")
+    git(seed, "switch", "-c", "feature/rebase-me")
+    await writeFile(join(seed, "shared.txt"), "v1\n")
+    git(seed, "add", "shared.txt")
+    commit(seed, "Start feature branch")
+    git(seed, "push", "origin", "feature/rebase-me")
+
+    const workspace = join(root, "workspace")
+    const checkout = join(workspace, "repositories/example/project")
+    await mkdir(join(workspace, "repositories/example"), { recursive: true })
+    git(root, "clone", ...(shallow ? ["--depth", "1"] : []), "--branch", "feature/rebase-me", `file://${bare}`, checkout)
+    git(checkout, "remote", "set-url", "origin", "https://github.com/example/project.git")
+
+    // Remote advances on a different file while local commits another file.
+    await writeFile(join(seed, "remote.txt"), "from remote\n")
+    git(seed, "add", "remote.txt")
+    commit(seed, "Remote commit")
+    git(seed, "push", "origin", "feature/rebase-me")
+    const remoteTip = git(bare, "rev-parse", "refs/heads/feature/rebase-me")
+
+    await writeFile(join(checkout, "local.txt"), "from local\n")
+    git(checkout, "add", "local.txt")
+    commit(checkout, "Local commit")
+    const localCommit = git(checkout, "rev-parse", "HEAD")
+
+    const capability = "test-rebase-cap"
+    const relay = await startGitHttpRelay(repoRoot, "example/project", capability)
+    t.after(() => relay.server.close())
+
+    const baseInput = {
+      sessionId: "session", writerEpoch: 1, path: "repositories/example/project",
+      repository: "example/project", branch: "feature/rebase-me", commit: localCommit,
+      relay: { url: relay.url, capability },
+    }
+    await assert.rejects(pushWorkspaceBranch(workspace, baseInput), { statusCode: 409, reason: "non_fast_forward" })
+
+    const rebasedCommit = await rebaseWorkspaceBranch(workspace, baseInput)
+    assert.notEqual(rebasedCommit, localCommit)
+    assert.equal(git(checkout, "rev-parse", "HEAD"), rebasedCommit)
+    assert.equal(git(checkout, "rev-parse", "HEAD~1"), remoteTip)
+
+    await pushWorkspaceBranch(workspace, { ...baseInput, commit: rebasedCommit })
+    assert.equal(git(bare, "rev-parse", "refs/heads/feature/rebase-me"), rebasedCommit)
+  }
+})
+
+it("rejects rebase on dirty tracked worktree and cleanly aborts on merge conflicts", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-rebase-err-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const repoRoot = join(root, "remote")
+  const bare = join(repoRoot, "example/project.git")
+  await mkdir(bare, { recursive: true })
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  const commit = (cwd: string, msg: string) =>
+    git(cwd, "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", msg)
+  git(bare, "init", "--bare", "-b", "main")
+  git(bare, "config", "http.receivepack", "true")
+
+  const seed = join(root, "seed")
+  git(root, "clone", `file://${bare}`, seed)
+  await writeFile(join(seed, "conflict.txt"), "base\n")
+  git(seed, "add", "conflict.txt")
+  commit(seed, "Initial commit")
+  git(seed, "push", "origin", "main")
+  git(seed, "switch", "-c", "feature/conflict")
+  git(seed, "push", "origin", "feature/conflict")
+
+  const workspace = join(root, "workspace")
+  const checkout = join(workspace, "repositories/example/project")
+  await mkdir(join(workspace, "repositories/example"), { recursive: true })
+  git(root, "clone", "--branch", "feature/conflict", `file://${bare}`, checkout)
+  git(checkout, "remote", "set-url", "origin", "https://github.com/example/project.git")
+
+  await writeFile(join(seed, "conflict.txt"), "remote edit\n")
+  git(seed, "add", "conflict.txt")
+  commit(seed, "Remote edit")
+  git(seed, "push", "origin", "feature/conflict")
+
+  await writeFile(join(checkout, "conflict.txt"), "local edit\n")
+  git(checkout, "add", "conflict.txt")
+  commit(checkout, "Local edit")
+  const localCommit = git(checkout, "rev-parse", "HEAD")
+
+  const capability = "test-rebase-err-cap"
+  const relay = await startGitHttpRelay(repoRoot, "example/project", capability)
+  t.after(() => relay.server.close())
+
+  const baseInput = {
+    sessionId: "session", writerEpoch: 1, path: "repositories/example/project",
+    repository: "example/project", branch: "feature/conflict", commit: localCommit,
+    relay: { url: relay.url, capability },
+  }
+
+  // Dirty tracked file blocks rebase before touching git history.
+  await writeFile(join(checkout, "conflict.txt"), "uncommitted\n")
+  await assert.rejects(rebaseWorkspaceBranch(workspace, baseInput), { statusCode: 409, reason: "rebase_dirty_worktree" })
+  git(checkout, "checkout", "--", "conflict.txt")
+
+  // Conflicting rebase fails with rebase_conflict and leaves checkout cleanly aborted at original HEAD.
+  await assert.rejects(rebaseWorkspaceBranch(workspace, baseInput), { statusCode: 409, reason: "rebase_conflict" })
+  assert.equal(git(checkout, "rev-parse", "HEAD"), localCommit)
+  assert.equal(git(checkout, "symbolic-ref", "--short", "HEAD"), "feature/conflict")
+  assert.equal(await stat(join(checkout, ".git/rebase-merge")).catch(() => null), null)
+})
+
+it("rejects automatic rebase when local history has a merge commit with merge-only edits", async t => {
+  const root = await mkdtemp(join(tmpdir(), "moyai-git-rebase-merge-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const repoRoot = join(root, "remote")
+  const bare = join(repoRoot, "example/project.git")
+  await mkdir(bare, { recursive: true })
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  const commit = (cwd: string, msg: string) =>
+    git(cwd, "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "commit", "-m", msg)
+  git(bare, "init", "--bare", "-b", "main")
+  git(bare, "config", "http.receivepack", "true")
+
+  const seed = join(root, "seed")
+  git(root, "clone", `file://${bare}`, seed)
+  await writeFile(join(seed, "base.txt"), "base\n")
+  git(seed, "add", "base.txt")
+  commit(seed, "Initial commit")
+  git(seed, "push", "origin", "main")
+  git(seed, "switch", "-c", "feature/merge-only")
+  git(seed, "push", "origin", "feature/merge-only")
+
+  const workspace = join(root, "workspace")
+  const checkout = join(workspace, "repositories/example/project")
+  await mkdir(join(workspace, "repositories/example"), { recursive: true })
+  git(root, "clone", "--branch", "feature/merge-only", `file://${bare}`, checkout)
+  git(checkout, "remote", "set-url", "origin", "https://github.com/example/project.git")
+
+  // Create a side branch and merge it with an edit stored only in the merge commit.
+  git(checkout, "switch", "-c", "side")
+  await writeFile(join(checkout, "side.txt"), "side\n")
+  git(checkout, "add", "side.txt")
+  commit(checkout, "Side commit")
+  git(checkout, "switch", "feature/merge-only")
+  await writeFile(join(checkout, "local.txt"), "local\n")
+  git(checkout, "add", "local.txt")
+  commit(checkout, "Local commit")
+  git(checkout, "-c", "user.name=Moyai Test", "-c", "user.email=test@example.com", "merge", "--no-commit", "--no-ff", "side")
+  await writeFile(join(checkout, "merge-only.txt"), "evil merge edit\n")
+  git(checkout, "add", "merge-only.txt")
+  commit(checkout, "Merge side with merge-only edit")
+  const mergeCommit = git(checkout, "rev-parse", "HEAD")
+
+  // Advance remote branch so push is non-fast-forward.
+  await writeFile(join(seed, "remote.txt"), "remote\n")
+  git(seed, "add", "remote.txt")
+  commit(seed, "Remote commit")
+  git(seed, "push", "origin", "feature/merge-only")
+
+  const capability = "test-rebase-merge-cap"
+  const relay = await startGitHttpRelay(repoRoot, "example/project", capability)
+  t.after(() => relay.server.close())
+
+  await assert.rejects(rebaseWorkspaceBranch(workspace, {
+    sessionId: "session", writerEpoch: 1, path: "repositories/example/project",
+    repository: "example/project", branch: "feature/merge-only", commit: mergeCommit,
+    relay: { url: relay.url, capability },
+  }), { statusCode: 409, reason: "rebase_failed" })
+  assert.equal(git(checkout, "rev-parse", "HEAD"), mergeCommit)
+  assert.equal(git(checkout, "symbolic-ref", "--short", "HEAD"), "feature/merge-only")
 })

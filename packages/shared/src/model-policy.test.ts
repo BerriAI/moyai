@@ -20,6 +20,58 @@ it("uses the endpoint's reasoning and output parameters, preserving overrides be
   assert.equal(applyModelPolicy("chat/completions", untouched), untouched)
 })
 
+it("replaces the request's own effort when the policy pins one", () => {
+  const policy = { reasoningEffort: "high", reasoningEffortPinned: true } as const
+  assert.deepEqual(applyModelPolicy("chat/completions", { reasoning_effort: "low" }, policy),
+    { reasoning_effort: "high" })
+  assert.deepEqual(applyModelPolicy("chat/completions", {}, policy), { reasoning_effort: "high" })
+  assert.deepEqual(applyModelPolicy("responses", { reasoning: { effort: "low", summary: "auto" } }, policy),
+    { reasoning: { effort: "high", summary: "auto" } })
+  assert.deepEqual(applyModelPolicy("messages", { thinking: { type: "enabled", budget_tokens: 2048 } },
+    { ...policy, adaptiveThinking: true }),
+  { thinking: { type: "adaptive" }, output_config: { effort: "high" } })
+  assert.deepEqual(applyModelPolicy("messages",
+    { thinking: { type: "adaptive" }, output_config: { effort: "low", format: { type: "text" } } },
+    { ...policy, adaptiveThinking: true }),
+  { thinking: { type: "adaptive" }, output_config: { effort: "high", format: { type: "text" } } })
+  // Without adaptive thinking there is no Messages effort parameter to pin.
+  const enabled = { thinking: { type: "enabled", budget_tokens: 2048 } }
+  assert.deepEqual(applyModelPolicy("messages", enabled, policy), enabled)
+})
+
+it("defaults effort for explicit adaptive Messages thinking without replacing the output config", () => {
+  const policy = { reasoningEffort: "medium", adaptiveThinking: true } as const
+  const thinking = { type: "adaptive" }
+  const format = { type: "json_schema", schema: { type: "object" } }
+  const output_config = { format }
+  assert.deepEqual(applyModelPolicy("messages", { thinking }, policy),
+    { thinking, output_config: { effort: "medium" } })
+  assert.deepEqual(applyModelPolicy("messages", { thinking, output_config }, policy),
+    { thinking, output_config: { format, effort: "medium" } })
+  assert.deepEqual(output_config, { format })
+})
+
+it("leaves caller effort and non-adaptive or invalid Messages settings alone", () => {
+  const policy = { reasoningEffort: "medium", adaptiveThinking: true } as const
+  const thinking = { type: "adaptive" }
+  for (const body of [
+    { thinking, output_config: { effort: "high" } },
+    { thinking, output_config: { effort: undefined } },
+    { thinking, output_config: null },
+    { thinking, output_config: [] },
+    { thinking, output_config: undefined },
+    { thinking: { type: "disabled" } },
+    { thinking: { type: "enabled", budget_tokens: 2048 } },
+    { thinking: Object.assign([], thinking) },
+    { output_config: {} },
+  ]) {
+    assert.deepEqual(applyModelPolicy("messages", body, policy), body)
+  }
+  assert.deepEqual(applyModelPolicy("messages", { thinking }, { reasoningEffort: "medium" }), { thinking })
+  assert.deepEqual(applyModelPolicy("messages", { thinking }, { adaptiveThinking: true }), { thinking })
+  assert.deepEqual(applyModelPolicy("messages/count_tokens", { thinking }, policy), { thinking })
+})
+
 it("keeps explicit Messages thinking budgets valid when setting the output ceiling", () => {
   const thinking = { type: "enabled", budget_tokens: 2048 }
   assert.deepEqual(applyModelPolicy("messages", { thinking, max_tokens: 4096 }, { maxOutputTokens: 2048 }),

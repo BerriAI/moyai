@@ -1,19 +1,18 @@
-import type { BoardScope } from "./components/kanbanState"
+import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
-  "profile", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
-  "cloud-access", "gateway", "harnesses", "session-defaults", "feedback",
+  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
+  "cloud-access", "gateway", "harnesses", "sandboxes", "runtime", "memory", "feedback", "telemetry",
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
-export type AutomationFilter = "all" | "active" | "paused"
 export type IntegrationCategory = "connectors" | "triggers"
 
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
-  | { tab: "board"; scope: BoardScope; q: string; agent: string | null }
-  | { tab: "bots"; q: string }
-  | { tab: "automations"; filter: AutomationFilter; q: string }
+  | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; agent: string | null }
+  | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
+  | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
   | { tab: "integrations"; category: IntegrationCategory; q: string }
   | { tab: "settings"; section: SettingsSection }
@@ -23,9 +22,9 @@ export type NavTab = AppRoute["tab"]
 export function defaultRoute(tab: NavTab): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
-    case "board": return { tab, scope: { kind: "view", view: "all" }, q: "", agent: null }
-    case "bots": return { tab, q: "" }
-    case "automations": return { tab, filter: "all", q: "" }
+    case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", agent: null }
+    case "bots": return { tab, q: "", outcomeId: null, archived: false }
+    case "artifacts": return { tab, artifactId: null, q: "" }
     case "skills": return { tab, skillName: null, q: "" }
     case "integrations": return { tab, category: "connectors", q: "" }
     case "settings": return { tab, section: "profile" }
@@ -53,10 +52,15 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
   switch (page) {
     case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
     case "settings": {
-      const requested = decodeSegment(segment)
+      const segmentValue = decodeSegment(segment)
+      // Session defaults moved onto the Harnesses page; keep old links working.
+      const requested = segmentValue === "session-defaults" ? "harnesses" : segmentValue
       const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
+    case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
+    // Outcomes used to have their own page; old links open them on the bots page.
+    case "outcomes": return { tab: "bots", q: "", outcomeId: decodeSegment(segment), archived: false }
     case "skills": {
       const skillName = decodeSegment(segment)
       return { tab: page, skillName, q: skillName ? "" : q }
@@ -68,20 +72,18 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       const view = params.get("view")
       const scope: BoardScope = folderId ? { kind: "project", folderId }
         : view === "unassigned" ? { kind: "unassigned" }
-        : { kind: "view", view: view === "active" || view === "attention" ? view : "all" }
-      return { tab: page, scope, q, agent: params.get("agent") || null }
+        : { kind: "all" }
+      return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, agent: params.get("agent") || null }
     }
-    case "bots": return { tab: page, q }
-    case "automations": {
-      const filter = params.get("filter")
-      return { tab: page, q, filter: filter === "active" || filter === "paused" ? filter : "all" }
-    }
+    case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null, archived: params.get("view") === "archived" }
+    // Automations moved into each bot's settings.
+    case "automations": return defaultRoute("bots")
     case "integrations": return { tab: page, q, category: params.get("tab") === "triggers" ? "triggers" : "connectors" }
   }
   return defaultRoute("sessions")
 }
 
-const returnParams = ["github", "github_error", "slack", "slack_error", "bot_slack_error", "local", "signin"] as const
+const returnParams = ["github", "github_error", "slack", "slack_error", "bot_slack", "bot_slack_error", "local", "signin"] as const
 type ReturnParam = typeof returnParams[number]
 
 export function appRouteUrl(
@@ -94,13 +96,17 @@ export function appRouteUrl(
   switch (route.tab) {
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
     case "settings": if (route.section !== "profile") path += "/" + route.section; break
+    case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
+    case "bots":
+      if (route.archived) params.set("view", "archived")
+      if (route.outcomeId) params.set("outcome", route.outcomeId)
+      break
     case "skills": if (route.skillName) path += "/" + encodeURIComponent(route.skillName); break
     case "board":
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
-      else if (route.scope.view !== "all") params.set("view", route.scope.view)
+      if (route.layout === "list") params.set("layout", "list")
       break
-    case "automations": if (route.filter !== "all") params.set("filter", route.filter); break
     case "integrations": if (route.category !== "connectors") params.set("tab", route.category); break
   }
   if ("q" in route && route.q && !(route.tab === "skills" && route.skillName)) params.set("q", route.q)

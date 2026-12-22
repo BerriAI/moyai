@@ -47,7 +47,7 @@ The token's `sub` is built from identity claims as space-separated `key:value` p
 
 Use `StringLike` with a pattern (or drop the `sub` condition) to trust broader subjects, and grant the role only the permissions sessions need.
 
-3. In a session, configure the AWS CLI and SDKs to use the built-in credential helper. Any process in the sandbox can run it; for example, have the agent write `~/.aws/config`:
+3. In a session, configure the AWS CLI and SDKs to use the built-in credential helper. Any process in the sandbox can run it; for example, have the harness write `~/.aws/config`:
 
 ```ini
 [default]
@@ -71,5 +71,5 @@ After that, `aws sts get-caller-identity` works with no stored credentials: ever
 - Minting requires the turn's sealed capability, which stops working when the run finishes or the session's writer changes. In directory deployments the claims follow the directory's current state: disabling the owner stops minting immediately, and moving them to another team changes the very next token's `team_id`.
 - Subject values must be printable ASCII without spaces; a claim value that could impersonate another `key:value` pair is rejected rather than signed.
 - `user_email` is only claimed when the email's provenance is trusted: a password account's email is admin-assigned, proxy and LiteLLM deployments get emails from the access proxy or the gateway's own user records, and SSO rows carry the provider's `email_verified` state (refreshed on every sign-in; rows that predate this feature count as unverified until the person signs in again). An SSO email the provider did not verify never enters a token, so it cannot satisfy an email-scoped trust policy.
-- Anything running in the sandbox during a turn — including code the agent executes — can mint tokens for this session's identity. Treat the trust policy's subject and the role's permissions as the security boundary, and scope them to the least access the sessions need.
+- Anything running in the sandbox during a turn — including code the harness executes — can mint tokens for this session's identity. Treat the trust policy's subject and the role's permissions as the security boundary, and scope them to the least access the sessions need.
 - The deployment signing key is generated server-side, encrypted at rest with `MOYAI_SESSION_SECRET`, and never enters a sandbox. Deleting the `workload_identity_signing` row from `app_settings` rotates it (existing unexpired tokens become invalid).

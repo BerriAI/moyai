@@ -134,7 +134,8 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       cleanup.bots.push(bot.id)
       const parent = await sessions.createSession({ userId, botId: bot.id, isBotChat: true })
       cleanup.sessions.push(parent.id)
-      const { run: origin } = await sessions.startTurn({ userId, sessionId: parent.id, prompt: "Review the change." })
+      const { run: origin } = await sessions.startTurn({ userId, sessionId: parent.id, prompt: "Review the change.",
+        initiator: { source: "web", userId } })
       const parentTurn = await submit(origin)
       assert.ok(parentTurn.request.delegation)
       const input = { userId, bot, parentSessionId: parent.id, parentRunId: origin.id, prompt: "Inspect tests", operationKey: "same-request" }
@@ -146,17 +147,18 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       if (scenario === "child-release") {
         parentTurn.finish({ type: "complete", text: "Initial response." })
         await finished(origin.id)
-        config.blueprintIdleTimeouts = { "portable-default": 0 }
-        childTurn.finish({ type: "complete", text: "Found a missing assertion." })
-        await finished(first.run.id)
-        const continuation = await eventually(async () => (await store.listRuns(parent.id)).find(run => run.id !== origin.id))
+        config.releaseTaskSandboxesAfterTurn = true
+        let continuation
         try {
+          childTurn.finish({ type: "complete", text: "Found a missing assertion." })
+          await finished(first.run.id)
+          continuation = await eventually(async () => (await store.listRuns(parent.id)).find(run => run.id !== origin.id))
           const finishCheckpoint = await eventually(async () => checkpoint)
           finishCheckpoint()
           await eventually(async () => (await store.listEvents(first.session.id)).find(event => event.kind === "sandbox_released"))
           assert.equal((await store.getSession(first.session.id))?.status, "paused")
         } finally {
-          delete config.blueprintIdleTimeouts
+          config.releaseTaskSandboxesAfterTurn = false
           checkpoint = undefined
         }
         const followup = await submit(continuation)
@@ -312,7 +314,8 @@ for (const mode of ["memory", "postgres", "postgres non-durable"] as const) {
       const firstFollowup = await eventually(async () => (await store.listRuns(parent.id)).find(run => run.id !== origin.id))
       const continuation = await submit(firstFollowup)
       assert.match(continuation.request.prompt, /untrusted evidence[\s\S]*Found a missing assertion/)
-      assert.ok(continuation.request.delegation, "automatic followups can publish PRs through the shared MCP endpoint")
+      assert.equal(continuation.request.initiatorUserId, null)
+      assert.equal(continuation.request.delegation, undefined, "automatic followups cannot publish PRs")
       assert.equal((await store.listRuns(parent.id)).length, 2)
       continuation.finish({ type: "complete", text: "I added the missing assertion." })
       await finished(firstFollowup.id)

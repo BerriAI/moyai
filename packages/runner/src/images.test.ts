@@ -75,7 +75,9 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   await writeFile(original, "do not replace")
   name = `image-${randomUUID()}.png`
   await symlink(original, join(workspace, name))
-  assert.equal((await generate()).isError, true)
+  const copyError = await generate()
+  assert.equal(copyError.isError, true)
+  assert.match(JSON.stringify(copyError), /Moyai tool error: image\.workspace_copy_failed.*Don’t regenerate/)
   assert.equal(await readFile(original, "utf8"), "do not replace")
   name = "../original"
   assert.equal((await generate()).isError, true)
@@ -122,6 +124,7 @@ it("gives HTTP adapters a turn-local image tool, a file path and no image bytes"
   failureReason = undefined
   const unclassifiedFailure = await generate()
   assert.equal(unclassifiedFailure.isError, true)
+  assert.match(JSON.stringify(unclassifiedFailure), /Moyai tool error: image\.relay_failed/)
   assert.match(JSON.stringify(unclassifiedFailure), /resolve the failure without creating a duplicate/)
   assert.equal(calls, 8)
   status = 403

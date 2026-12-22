@@ -6,6 +6,10 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
+    "./preview-http": {
+      "types": "./dist/preview-http.d.ts",
+      "import": "./dist/preview-http.js"
+    },
     "./mcp-http": {
       "types": "./dist/mcp-http.d.ts",
       "import": "./dist/mcp-http.js"
@@ -27,6 +31,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "crc-32": "1.2.2",
+    "yaml": "^2.9.1",
     "yauzl": "3.4.0",
     "zod": "^3.24.2"
   },

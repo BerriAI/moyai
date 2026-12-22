@@ -33,7 +33,7 @@ async function historyFixture(t: TestContext) {
     turns.push(turn)
     if (turns.length === 1) {
       await sessions.steerTurn({
-        sessionId: turn.sessionId, userId, teamId: null, operationKey: "reply",
+        sessionId: turn.sessionId, userId, teamId: null, operationKey: "reply", initiatorUserId: userId,
         message: { text: "review it", source }, prompt: "attachment F123\nreview it",
       })
     }
@@ -51,7 +51,8 @@ async function historyFixture(t: TestContext) {
   const session = await sessions.createSession({ userId, harnessId: "codex" })
   const source = { kind: "slack", senderId: "U1" }
   async function run(sessionId: string, prompt: string, status: string) {
-    const { run } = await sessions.startTurn({ sessionId, userId, prompt, message: { text: prompt, source } })
+    const { run } = await sessions.startTurn({ sessionId, userId, prompt, message: { text: prompt, source },
+      initiator: { source: "slack", userId } })
     for (let i = 0; i < 100 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
     assert.equal((await store.getRun(run.id))?.status, status)
   }
@@ -73,6 +74,19 @@ test("history and harness handoff keep stopped work but exclude directions rejec
   assert.match(handoff, /started work/)
   assert.match(handoff, /attachment F123/)
   assert.doesNotMatch(handoff, /revoked/)
+})
+
+test("Claude Code turns request a visible status before the first tool call", async t => {
+  const { turns, sessions, userId, session, run } = await historyFixture(t)
+  const next = await sessions.switchHarness({ sessionId: session.id, userId, harnessId: "claude-code" })
+  await run(next.id, "continue", "completed")
+  const turn = turns.at(-1)!
+  assert.equal(turn.harness.id, "claude-code")
+  const instructions = turn.workspaceInstructions ?? ""
+  assert.match(instructions, /Before your first tool call on a turn, write one short sentence of user-visible status text/)
+  assert.match(instructions, /concrete first step, not a generic acknowledgement\. Do this even when calling several tools/)
+  assert.match(instructions, /Make the tool call in the same response without waiting/)
+  assert.match(instructions, /If you answer without tools, skip the status sentence/)
 })
 
 test("history and harness handoff never split a correction from its speaker", async t => {
@@ -113,10 +127,12 @@ async function fixture(privateTurn = false) {
   }))
   const run = await store.createRun(RunSchema.parse({
     ...session, sessionId: session.id, id: "run", operationKey: "original", prompt: "before", startedAt: now,
+    initiatorUserId: session.userId, initiatorSource: "slack",
   }))
   const source = { kind: "slack", channel: "C1", linkId: "link", senderId: "U1" }
   await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, source: privateTurn ? undefined : source })
   const input: Direction = {
+    initiatorUserId: session.userId,
     sessionId: session.id, userId: session.userId, teamId: null, operationKey: "correction",
     prompt: "updated request", message: { text: "correction", source },
   }
@@ -133,7 +149,7 @@ test("accepted live input is recorded exactly once, even after the run finishes"
     })
     return Response.json({ outcome: "injected" })
   })
-  assert.equal(await send(), "injected")
+  assert.equal(await send({ onQueued: () => assert.fail("a workspace turn's own watch covers its corrections") }), "injected")
   await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
   assert.equal(await send(), "injected")
   assert.equal(await send({ operationKey: "new" }), "promptRequired")
@@ -170,7 +186,7 @@ test("a private run, replaced identity, changed audience or stale writer cannot 
   assert.equal(await (await fixture(true)).send(), "pending")
   const { store, run, send, input } = await fixture()
   assert.equal(await send({ userId: "someone else" }), "uncertain")
-  for (const key of ["channel", "linkId"]) {
+  for (const key of ["channel", "linkId", "threadTs"]) {
     assert.equal(await send({ message: { text: "updated", source: { ...input.message.source, [key]: "replacement" } } }), "pending")
   }
   await store.updateRun(run.id, { writerEpoch: 1 })
@@ -205,10 +221,12 @@ async function webFixture() {
   }))
   const run = await store.createRun(RunSchema.parse({
     ...session, sessionId: session.id, id: "run", operationKey: "original", prompt: "begin", startedAt: now,
+    initiatorUserId: session.userId, initiatorSource: "web",
   }))
   // Web UI turn has no source in the user_message event.
   await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: "owner" })
   const webInput: Direction = {
+    initiatorUserId: session.userId,
     sessionId: session.id, userId: session.userId, teamId: null, operationKey: "follow-up",
     prompt: "web follow-up", message: { text: "web follow-up" }, webFollowup: true, userAuthored: true,
   }
@@ -340,7 +358,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   })
   t.after(() => stopWatching())
   const params = { sessionId: session.id, userId: session.userId, teamId: null }
-  const first = await sessions.startWebTurn({ ...params, interactive: true, operationKey: "start", prompt: "begin" })
+  const first = await sessions.startWebTurn({ ...params, interactive: true, operationKey: "start", prompt: "begin",
+    initiator: { source: "web", userId: params.userId } })
   assert.ok(first)
   const { run } = first
   let injected = false
@@ -375,7 +394,8 @@ async function queuedTurnFixture(t: TestContext) {
   )
   const session = await sessions.createSession({ userId: "owner", harnessId: "codex" })
   sessionId = session.id
-  const params = { sessionId, userId: session.userId, teamId: null, interactive: true }
+  const params = { sessionId, userId: session.userId, teamId: null, interactive: true,
+    initiator: { source: "web" as const, userId: session.userId } }
   const { run: activeRun } = await sessions.startTurn({ ...params, prompt: "active" })
   await store.updateRun(activeRun.id, { status: "running", sandboxId: "sandbox" })
   await store.updateSession(session.id, {
@@ -422,14 +442,21 @@ test("Send now can interrupt a run waiting for approval", { skip: !databaseUrl }
 test("a web message without a model uses the queued session default rather than steering a different model", { skip: !databaseUrl }, async t => {
   const { sessions, store, activeRun, params } = await queuedTurnFixture(t)
   const nextModel = activeRun.modelId === "gpt-5" ? "gpt-5.1" : "gpt-5"
+  await store.updateSession(params.sessionId, { reasoningEffort: "max" })
   const selected = await sessions.startWebTurn({ ...params, modelId: nextModel, operationKey: "select", prompt: "change model" })
   assert.equal(selected?.run.modelId, nextModel)
+  assert.equal(selected?.run.reasoningEffort, null)
+  assert.equal((await store.getSession(params.sessionId))?.reasoningEffort, null)
+  await store.updateSession(params.sessionId, { reasoningEffort: "low" })
   assert.equal((await store.getSession(params.sessionId))?.modelId, nextModel)
   const posts = t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
   const followUp = { ...params, operationKey: "follow-up", prompt: "use the selected model" }
   assert.equal(await sessions.steerWebTurn(followUp), undefined)
   assert.equal(posts.mock.callCount(), 0)
-  assert.equal((await sessions.startWebTurn(followUp))?.run.modelId, nextModel)
+  const queued = await sessions.startWebTurn(followUp)
+  assert.equal(queued?.run.modelId, nextModel)
+  await store.updateSession(params.sessionId, { reasoningEffort: "high" })
+  assert.equal((await store.getRun(queued!.run.id))?.reasoningEffort, "low")
 })
 
 test("a web retry queues neither an uncertain nor an accepted steering operation after completion", { skip: !databaseUrl }, async t => {

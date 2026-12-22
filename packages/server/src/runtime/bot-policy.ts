@@ -1,0 +1,187 @@
+import type { Bot, Session } from "@moyai/shared"
+import type { Store } from "../db/store.js"
+import { canUseBot } from "./bot-access.js"
+
+/**
+ * Where a bot session's authority comes from.
+ *
+ * - `private-chat`: the owner's own chat with their bot.
+ * - `owner-thread`: the owner's own non-chat bot session, such as a managed-bot
+ *   Slack thread or a bot session the owner opened on the web.
+ * - `shared-chat`: a teammate chatting with a bot shared with them.
+ * - `automation`: a task chain started by an automation.
+ * - `delegated`: any other task chain, such as a task delegated from a
+ *   non-bot web session.
+ *
+ * Tasks take the kind of the bot session that started them, so a worker under
+ * an owner thread is `owner-thread` too.
+ */
+export type BotSessionKind = "private-chat" | "owner-thread" | "shared-chat" | "automation" | "delegated"
+
+/**
+ * The one place that decides what a bot session may do.
+ *
+ * Load the policy once for the session, then ask it about the run's principal
+ * (`run.initiatorUserId`, or the relay credential's user). Never re-derive
+ * these rules from `isBotChat`, `taskKey` or `parentSessionId` at a call site.
+ *
+ * ```ts
+ * const policy = await BotPolicy.load(store, session)
+ * if (session.botId && !policy?.canCallModels(principal)) return forbidden()
+ * const mode = policy?.taskMcpMode(principal) ?? "task"
+ * ```
+ *
+ * `load` returns `undefined` when the session has no usable bot: no bot, a
+ * disabled bot, a bot the session's user may no longer use, or a session
+ * whose bot context cannot be trusted. Treat `undefined` as "no bot authority".
+ *
+ * Every grant to the owner requires the principal to be the bot's owner, so a
+ * teammate steering an owner's session never acts with the owner's tools.
+ */
+export class BotPolicy {
+  private constructor(
+    readonly bot: Bot,
+    readonly kind: BotSessionKind,
+  ) {}
+
+  // A public session request can supply botId and parentSessionId. Only a
+  // server-created chat, an owner-created bot session, or a task chain under
+  // one of them establishes bot context.
+  static async load(store: Store, session: Session): Promise<BotPolicy | undefined> {
+    if (!session.botId) return
+    const isRoot = !session.isBotChat && !session.taskKey
+    if (isRoot && (session.parentSessionId || session.automationId)) return
+    const bot = await store.getBot(session.botId)
+    if (!bot?.enabled || !await canUseBot(store, bot, session.userId, session.teamId)) return
+    const owned = bot.ownerId === session.userId
+    // Only the owner can open a non-chat session for a bot, in Slack or on the web.
+    if (isRoot) return owned ? new BotPolicy(bot, "owner-thread") : undefined
+    const origin = await BotPolicy.originOf(store, session)
+    if (!origin) return
+    return new BotPolicy(bot, BotPolicy.classify(origin, owned))
+  }
+
+  /** The bot's own private chat with its owner. */
+  get isPrivateChat() {
+    return this.kind === "private-chat"
+  }
+
+  /** The bot's private memory (Hindsight, test services). Both kinds are owner-only. */
+  get hasMemory() {
+    return this.kind === "private-chat" || this.kind === "automation"
+  }
+
+  /** The bot's MCP tool selection; `undefined` means every connected tool. */
+  get mcpSelection() {
+    return this.bot.mcpAccess
+  }
+
+  isOwnedBy(principal: string | null | undefined) {
+    return !!principal && this.bot.ownerId === principal
+  }
+
+  /** The owner is acting in their own chat or thread, or a task under it. */
+  isOwnerActing(principal: string | null | undefined) {
+    return this.isOwnedBy(principal) && (this.kind === "private-chat" || this.kind === "owner-thread")
+  }
+
+  /** Interactive tools: computer, skills, session lookup and the owner's MCP grant. */
+  canUseTools(principal: string | null | undefined) {
+    return this.isOwnerActing(principal)
+  }
+
+  /** Other models through the scripts relay. */
+  canCallModels(principal: string | null | undefined) {
+    return this.isOwnerActing(principal)
+  }
+
+  /** MCP calls. A task-scoped credential for the owner's admitted task turn also qualifies. */
+  canUseMcp(principal: string | null | undefined, ownedTaskGrant = false) {
+    return this.isOwnerActing(principal) || (ownedTaskGrant && this.isOwnedBy(principal))
+  }
+
+  /**
+   * The owner's Slack tools (read the thread, post to channels they are in),
+   * posted through the workspace's Moyai app. The owner's own bot thread gets
+   * the same tools as their other Slack threads; the turn must still be theirs.
+   */
+  canUseSlackTools(principal: string | null | undefined) {
+    return this.isPrivateChat || (this.kind === "owner-thread" && this.isOwnedBy(principal))
+  }
+
+  /** Image generation stays limited to the private chat. */
+  get canGenerateImages() {
+    return this.isPrivateChat
+  }
+
+  /** Managing gateway MCP servers and skills stays limited to the private chat. */
+  get canManageGateway() {
+    return this.isPrivateChat
+  }
+
+  /** Searching and reading the owner's other sessions stays limited to the private chat. */
+  get canSearchSessions() {
+    return this.isPrivateChat
+  }
+
+  /**
+   * Drops gateway credentials this session cannot use, so a runner never holds
+   * a token that the relay would refuse. Issue and check from the same policy.
+   */
+  withholdUnusable<T extends { gatewayImageToken?: string; skills?: { management?: string } }>(access: T): T {
+    return {
+      ...access,
+      ...(!this.canGenerateImages && { gatewayImageToken: undefined }),
+      ...(!this.canManageGateway && access.skills && { skills: { ...access.skills, management: undefined } }),
+    }
+  }
+
+  /**
+   * The owner's thread passes the owner's principal to tasks it starts, so
+   * workers get the bot-filtered MCP grant and other models. Private-chat
+   * children deliberately do not inherit credentials.
+   */
+  canDelegateOwnerAccess(principal: string | null | undefined) {
+    return this.kind === "owner-thread" && this.isOwnerActing(principal)
+  }
+
+  /**
+   * A timer the owner set from their own chat or thread replays with the
+   * owner's access, like a timer in any of their non-bot sessions. The wake
+   * itself must still be authorized by the owner's live turn.
+   */
+  get keepsOwnerAccessOnScheduledWake() {
+    return this.kind === "private-chat" || this.kind === "owner-thread"
+  }
+
+  /** The gateway grant for an admitted task turn under this bot. */
+  taskMcpMode(principal: string | null | undefined): "task" | "owner-task" {
+    return this.canDelegateOwnerAccess(principal) ? "owner-task" : "task"
+  }
+
+  // Walk a task chain up to the session that started it. Stop at any parent
+  // that belongs to another user or team, or to a bot this user does not own.
+  private static async originOf(store: Store, session: Session) {
+    let current = session
+    const seen = new Set<string>()
+    while (!current.isBotChat && current.taskKey && current.parentSessionId && !current.automationId) {
+      if (seen.has(current.id)) return
+      seen.add(current.id)
+      const parent = await store.getSession(current.parentSessionId)
+      if (!parent || !parent.botId || parent.userId !== session.userId || parent.teamId !== session.teamId) break
+      if (parent.botId !== session.botId) {
+        const author = await store.getBot(parent.botId)
+        if (!author?.enabled || author.ownerId !== session.userId) break
+      }
+      current = parent
+    }
+    return current
+  }
+
+  private static classify(origin: Session, owned: boolean): BotSessionKind {
+    if (origin.automationId) return owned ? "automation" : "delegated"
+    if (origin.isBotChat) return owned ? "private-chat" : "shared-chat"
+    if (owned && !origin.taskKey && !origin.parentSessionId) return "owner-thread"
+    return "delegated"
+  }
+}
