@@ -12,6 +12,7 @@ import { HarnessLogo } from "./HarnessLogo"
 import { KnowledgeSettings } from "./KnowledgeSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
+import { OrganizationInstructions, PersonalResponsePreferences } from "./ResponsePreferences"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { GitProviderAccess, gitProviders } from "./GitProviderAccess"
@@ -110,6 +111,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "profile" && account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
           harnesses={harnesses} models={models} profiles={profiles} />}
+        {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
         {active === "knowledge" && <KnowledgeSettings key={account?.id} />}
         {active === "secrets" && <>
           <PersonalSecrets />
@@ -141,7 +143,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
               </section>
         )}
         {active === "harnesses" && admin && <HarnessSettings directory={directory} onChanged={onCatalogChange}
-          defaults={<SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />} />}
+          defaults={<><SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} /><OrganizationInstructions /></>} />}
         {active === "sandboxes" && admin && <SandboxesSettings />}
         {active === "telemetry" && admin && <TelemetrySettings />}
         {active === "runtime" && admin && <RuntimeSettings />}

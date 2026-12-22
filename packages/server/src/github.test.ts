@@ -12,6 +12,7 @@ import { createAuthenticator, registerProxyApiAuthentication, registerProxyOrigi
 import { Accounts } from "./auth/accounts.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, workspacePreparationPayload, type RunnerTurnRequest } from "@moyai/shared"
+import { writeOrganizationInstructions, writeResponsePreference } from "./response-preferences.js"
 
 const now = Date.parse("2026-12-14T12:00:00Z")
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
@@ -1323,6 +1324,9 @@ describe("organization GitHub App access", () => {
       async checkActivity() { return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 1, sessionId: null } },
       status() { return { provider: "warm-endpoints", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
     }, { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }, new LiteLLMGateway(config), github)
+    await writeOrganizationInstructions(store, "Link the ticket in every pull request.")
+    await writeResponsePreference(store, "user-test", "Reply to me in under 25 words.")
+    await writeResponsePreference(store, "user-other", "Reply to me in French.")
     const session = await orchestrator.createSession({ userId: "user-test", title: "Review checkout behavior" })
     for (let index = 0; index < 3; index++) {
       if (index > 0) options.clock += 3_600_000
@@ -1344,6 +1348,9 @@ describe("organization GitHub App access", () => {
       assert.equal(request.env.GITHUB_TOKEN, undefined)
       assert.match(request.prompt, /\.moyai\/repositories\.json/)
       assert.match(request.prompt, /open or update a PR by default/)
+      assert.match(request.prompt, /organization's admins[^\n]*\nLink the ticket in every pull request\./)
+      assert.match(request.prompt, /person who sent this message[^\n]*\nReply to me in under 25 words\./)
+      assert.ok(!request.prompt.includes("French"))
       assert.ok(!request.prompt.includes(relayTokens[index]))
       assert.match(request.workspaceInstructions ?? "", /AGENTS\.md, CLAUDE\.md/)
       assert.match(request.workspaceInstructions ?? "", /use them to do the work rather than giving the user commands to run/)

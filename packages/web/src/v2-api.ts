@@ -214,6 +214,8 @@ export const api = {
       method: "PUT", body: JSON.stringify({ action: token ? "save" : "remove", accountId, token, revision }),
     }),
   team: () => req<TeamView>("/api/settings/team"),
+  saveResponsePreference: (accountId: string, text: string | null) =>
+    req<{ responsePreference: string | null }>("/api/me/response-preference", { method: "PUT", body: JSON.stringify({ accountId, text }) }),
   saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
     req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
@@ -259,6 +261,9 @@ export const api = {
   telemetrySettings: () => req<TelemetrySettingsView>("/api/admin/settings/telemetry"),
   saveTelemetrySettings: (enabled: boolean) =>
     req<TelemetrySettingsView>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  organizationInstructions: () => req<{ text: string | null }>("/api/admin/settings/organization-instructions"),
+  saveOrganizationInstructions: (text: string | null) =>
+    req<{ text: string | null }>("/api/admin/settings/organization-instructions", { method: "PUT", body: JSON.stringify({ text }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
