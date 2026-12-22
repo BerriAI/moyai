@@ -657,7 +657,13 @@ function openCodeModelId(model: string) {
   return `${OPENCODE_PROVIDER}/${model}`
 }
 
-function openCodeConfig(model: string) {
+// OpenCode v2 blocks session/new until every ACP-supplied MCP server connects, waiting
+// about 30 s on one that never answers, which outlasts the setup timeout. Servers in its
+// own config connect after session/new instead, so the turn's servers go there as
+// tokenless relay routes; the relay holds the upstream credentials.
+function openCodeConfig(model: string, mcp: McpServer[] = []) {
+  const servers = Object.fromEntries(mcp.flatMap(server => "type" in server && server.type === "http"
+    ? [[server.name, { type: "remote", url: server.url }]] : []))
   return JSON.stringify({
     $schema: "https://opencode.ai/config.json",
     autoupdate: false,
@@ -675,6 +681,7 @@ function openCodeConfig(model: string) {
       { action: "provider.use", resource: "*", effect: "deny" },
       { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
     ],
+    ...(Object.keys(servers).length ? { mcp: { servers } } : {}),
   })
 }
 
@@ -1733,7 +1740,9 @@ export class AcpBridge {
         const acpTraceHeaders = traceHeaders()
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
-        const needsRelay = useGatewayRelay || (!turnScoped && upstreamMcp.length)
+        const openCodeConfigMcp = req.harness.command === "opencode" && upstreamMcp.length > 0
+          && !req.env.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
+        const needsRelay = useGatewayRelay || openCodeConfigMcp || (!turnScoped && upstreamMcp.length)
         const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY)) && hasGitCredentials
 
         let isOpenAiDirect = false
@@ -1762,6 +1771,7 @@ export class AcpBridge {
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
             ...(turnScoped && acpTraceHeaders.traceparent ? { TRACEPARENT: acpTraceHeaders.traceparent } : {}),
             ...(turnScoped && acpTraceHeaders.tracestate ? { TRACESTATE: acpTraceHeaders.tracestate } : {}),
+            ...(openCodeConfigMcp && relay ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(req.modelId, relay.localMcp(upstreamMcp)) } : {}),
           }
           return git ? git.environment(env) : withGitHubCredentials(env, req.env, githubFiles)
         }
@@ -2240,7 +2250,8 @@ export class AcpBridge {
                     )
                   }
                 }
-                const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
+                const mcpServers = !caps.mcpCapabilities?.http || openCodeConfigMcp ? []
+                  : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
                 if (entry.piAgentDirectory) writePiMcpServers(entry.piAgentDirectory, entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp)
                 const setup = {
                   cwd, mcpServers,

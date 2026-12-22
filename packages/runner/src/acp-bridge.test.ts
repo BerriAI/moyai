@@ -143,8 +143,22 @@ createInterface({ input: process.stdin }).on("line", async line => {
       ? [{ id: "model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }]
       : undefined
     if (basename(process.argv[1]) === "opencode" && process.env.OPENCODE_CONFIG_CONTENT) {
-      const currentValue = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).model
+      const openCode = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT)
+      const currentValue = openCode.model
       configOptions = [{ id: "model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] }]
+      // Like OpenCode, connect config-defined MCP servers without holding up session/new.
+      const servers = Object.entries(openCode.mcp?.servers ?? {})
+      if (servers.length) globalThis.openCodeMcp = Promise.all(servers.map(async ([name, server]) => {
+        try {
+          const response = await fetch(server.url, {
+            method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }), signal: AbortSignal.timeout(1000),
+          })
+          return [name, response.status, await response.text()]
+        } catch (error) {
+          return [name, error.name]
+        }
+      })).then(results => fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ method: "opencode/mcp", results }) + "\\n"))
     }
     if (basename(process.argv[1]) === "pi-acp" && process.env.PI_CODING_AGENT_DIR) {
       const settings = JSON.parse(fs.readFileSync(join(process.env.PI_CODING_AGENT_DIR, "settings.json"), "utf8"))
@@ -228,6 +242,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (fs.existsSync(flag)) { fs.unlinkSync(flag); return }
     send({ id, error: { code: -32601, message: "Method not found" } })
   } else if (method === "session/prompt") {
+    await globalThis.openCodeMcp
     let text = params.prompt[0].text
     const toolProbe = join(process.cwd(), "list-attached-tools")
     if (fs.existsSync(toolProbe)) {
@@ -781,6 +796,52 @@ describe("ACP process reuse", () => {
       { action: "provider.use", resource: "moyai", effect: "allow" },
     ])
     assert.ok(!lines.some(line => line.method === "session/set_model" || line.method === "session/set_config_option"))
+    assert.equal(config.mcp, undefined)
+  })
+
+  it("gives OpenCode the turn's MCP servers as tokenless relay routes in its config, not in session/new", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "opencode")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const log = join(root, "opencode-mcp.log")
+    const authorizations: Array<string | undefined> = []
+    const upstream = createServer((request, response) => {
+      authorizations.push(request.headers.authorization)
+      request.resume().on("end", () => response.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "deploys" } } })))
+    })
+    // A server that never answers: OpenCode blocks session/new on these when they arrive over ACP.
+    const hanging = createServer(() => {})
+    await Promise.all([upstream, hanging].map(server => new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))))
+    t.after(() => { upstream.close(); hanging.closeAllConnections(); hanging.close() })
+    const port = (server: typeof upstream) => (server.address() as { port: number }).port
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log },
+      additionalServers: {
+        deploys: { url: `http://127.0.0.1:${port(upstream)}/mcp`, token: "deploy-token" },
+        stalled: { url: `http://127.0.0.1:${port(hanging)}/mcp`, token: "stalled-token" },
+      } },
+    root, new AbortController().signal, event => events.push(event))
+    assert.equal(events.at(-1)?.type, "complete")
+    const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+    // The relay route reaches the upstream server and adds its bearer token; the stalled one times out.
+    const results = Object.fromEntries(lines.find(line => line.method === "opencode/mcp").results.map(([name, ...rest]: unknown[]) => [name, rest]))
+    assert.equal(results.deploys[0], 200)
+    assert.match(results.deploys[1], /"name":"deploys"/)
+    assert.deepEqual(results.stalled, ["TimeoutError"])
+    assert.deepEqual(authorizations, ["Bearer deploy-token"])
+    const setup = lines.find(line => line.method === "session/new")
+    // OpenCode blocks session/new on ACP-supplied MCP servers; config servers connect afterwards.
+    assert.deepEqual(setup.mcpNames, [])
+    const config = JSON.parse(setup.openCodeConfig)
+    assert.equal(config.model, "moyai/openai/gpt-5.1")
+    assert.deepEqual(Object.keys(config.mcp.servers), ["deploys", "stalled"])
+    assert.equal(config.mcp.servers.deploys.type, "remote")
+    assert.match(config.mcp.servers.deploys.url, /^http:\/\/127\.0\.0\.1:\d+\/[^/]+\/mcp\/deploys$/)
+    assert.ok(!setup.openCodeConfig.includes("deploy-token") && !setup.openCodeConfig.includes("stalled-token"))
   })
 
   it("routes Pi through a generated gateway-only agent directory without a redundant model switch", async t => {
