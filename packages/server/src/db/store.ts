@@ -122,7 +122,7 @@ const LAST_ADMIN = "Keep at least one active admin."
 const isActiveAdmin = (user: Pick<DirectoryUser, "role" | "disabled"> | null) => user?.role === "admin" && !user.disabled
 const DUPLICATE_EMAIL = "A password account with this email already exists."
 
-type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt">
+type ApprovalDecision = Pick<Approval, "status" | "decidedBy" | "decidedAt" | "always">
 
 interface ConversationMessage {
   seq: number

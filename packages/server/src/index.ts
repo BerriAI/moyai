@@ -80,6 +80,9 @@ import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { dispatchIssue } from "./github-issues.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
+import { providerFactories } from "./git-providers/index.js"
+import type { GitProviderId } from "./git-providers/types.js"
+import { registerGitProviderHook, registerGitProviderRoutes } from "./routes/git-providers.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
@@ -380,11 +383,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)
   const outcomeService = new OutcomeService(store, automationService)
-  registerOrchestration(app, config, store, orchestrator, github.connections, automationService, outcomeService)
+  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService)
   registerOutcomeRoutes(app, config, outcomeService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
-  registerPlatformToolCatalogRoutes(app, config, github.connections)
+  registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
   registerSlackRoutes(app, config, slack, store)
@@ -413,6 +416,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections,
     (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId))
+  for (const id of Object.keys(providerFactories) as GitProviderId[]) {
+    const provider = orchestrator.git.registry.get(id)
+    registerGitProviderRoutes(app, config, id, provider)
+    if (provider) registerGitProviderHook(app, store, orchestrator.pullRequestEvents, provider)
+  }
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()
