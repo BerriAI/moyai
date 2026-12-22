@@ -29,7 +29,7 @@ import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import { canUseBot } from "../runtime/bot-access.js"
 import type { SkillsHub } from "../gateway/skills.js"
-import type { SlackWorkspace } from "../slack/workspace.js"
+import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator } from "../auth/auth.js"
 import { captureSessionFeedback } from "../session-feedback.js"
@@ -69,7 +69,7 @@ export function registerSessionRoutes(
   orchestrator: SessionOrchestrator,
   skills: SkillsHub,
   authenticate: Authenticator,
-  slack?: SlackWorkspace,
+  chats?: Pick<AgentChatRegistry, "webMessage">,
 ): void {
   const eventStreams = new Set<ServerResponse>()
 
@@ -530,7 +530,7 @@ export function registerSessionRoutes(
     const operationKey = input.operationKey ?? `op-${randomUUID()}`
 
     const selection = await skills.select(user.id, input.content, input.mentions)
-    const shared = await slack?.webMessage({ id, userId: user.id, teamId: user.teamId })
+    const shared = await chats?.webMessage({ id, userId: user.id, teamId: user.teamId })
     const steered = !uploads && !input.mentions?.length && !pullRequestApprovalId(input.content) && await orchestrator.steerWebTurn({
       sessionId: id, userId: user.id, teamId: user.teamId, operationKey, prompt: input.content, userAuthored: true,
       modelId: input.modelId, reasoningEffort: input.reasoningEffort, onQueued: shared?.onQueued,

@@ -431,14 +431,24 @@ export class SlackWorkspace extends AgentChatSurface {
     }
   }
 
-  // A session synced to Slack, or started there, shares the composer's new messages. Queue the exact
-  // event with its admission, then wake the Slack worker once that commits.
-  async webMessage(session: Pick<Session, "id" | "userId" | "teamId">) {
+  // A session synced to Slack, or started there, shares the composer's new messages. One started there
+  // also gets the answers. Queue the exact event with its admission, then wake the Slack worker once that commits.
+  override async webMessage(session: Pick<Session, "id" | "userId" | "teamId">) {
     const sharing = await this.webSync(session)
-    return sharing && {
-      onQueued: (tx: Store, runId: string, seq: number) =>
-        this.notices.watch(tx, runId, { ...sharing.sync, cursor: seq, nativeReply: true, webMessages: [seq] }),
-      publish: (runId: string) => void this.notices.notify(runId, "message").catch(() => console.warn("Slack delivery pending")),
+    if (!sharing) return
+    const webAnswers = Boolean(sharing.startedInWorkspace)
+    let cursor = 0
+    return {
+      onQueued: (tx: Store, runId: string, seq: number) => {
+        cursor = seq
+        return this.notices.watch(tx, runId, { ...sharing.sync, cursor: seq, nativeReply: true, webMessages: [seq], ...(webAnswers && { webAnswers }) })
+      },
+      publish: (runId: string) => {
+        const shared = this.notices.notify(runId, "message").catch(() => console.warn("Slack delivery pending"))
+        // Recovery delivers anything this misses, such as after a restart.
+        if (webAnswers) void shared.then(() => this.followWebTurn(session.id, runId, cursor,
+          async notice => { if (notice !== "started") await this.notices.notify(runId, notice) }))
+      },
     }
   }
 
@@ -554,7 +564,7 @@ export class SlackWorkspace extends AgentChatSurface {
       webMessages = await this.botClient(sync.installation)
         .then(bot => canSyncTo(bot, startedInWorkspace, sync.target.senderId, sync.target.channel)).catch(() => true)
     }
-    const base = { channel, senderId, botUserId, ...(webMessages && { webMessages: true }) }
+    const base = { channel, senderId, botUserId, ...(webMessages && { webMessages: true, ...(sharing?.startedInWorkspace && { webAnswers: true }) }) }
     // Never read the bot DM history. It can contain private linking codes.
     if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
     const token = await this.activeBotToken(installation)

@@ -23,6 +23,7 @@ import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
 import { SessionGoal } from "./SessionGoal"
 import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
+import { useChatSharing } from "./ChatSurfaceAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
 import "./session.css"
@@ -43,6 +44,8 @@ const PromptInput = React.lazy(() => import("./PromptInput"))
 interface SessionViewProps {
   session: Session | null
   slackDestination?: string
+  /** Moyai's replies are posted there too. */
+  slackReplies?: boolean
   sessions: Session[]
   timeline: SessionTimeline
   approvals: Approval[]
@@ -94,6 +97,7 @@ interface SessionViewProps {
 export function SessionView({
   session,
   slackDestination,
+  slackReplies = false,
   sessions,
   timeline,
   approvals,
@@ -364,10 +368,14 @@ export function SessionView({
   const appliedProfile = appliedProfileName && profiles?.[appliedProfileName]
   const profileValue = appliedProfile && appliedProfile.harnessId === (session?.harnessId ?? selectedHarness)
     && appliedProfile.modelId === selectedModel ? appliedProfileName : ""
+  const startedInTeams = timeline.items.some(item => item.kind === "message"
+    && (item.event.payload.source as { kind?: string } | undefined)?.kind === "teams")
+  const sharedInTeams = useChatSharing("teams", startedInTeams && !slackDestination ? session?.id : undefined)
+  const chatDestination = slackDestination ?? (sharedInTeams ? "the Teams conversation" : undefined)
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
-    {slackDestination && <p className="composer-hint">Your new messages here also appear in {slackDestination}.</p>}
+    {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
     <form className="composer" onSubmit={submit} onPasteCapture={uploads.paste}>
       {uploads.previews}
