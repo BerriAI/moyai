@@ -9,10 +9,10 @@ import { CredentialBroker } from "../credentials/broker.js"
 import { MemoryStore } from "../db/store.js"
 import type { GitHubAccess } from "../github.js"
 import { registerCredentialRoutes } from "../routes/credentials.js"
-import { registerGitLabHook } from "../routes/gitlab.js"
+import { registerGitProviderHook } from "../routes/git-providers.js"
 import { PullRequestEvents } from "../runtime/pr-review-loop.js"
 import type { WatchEvent } from "../runtime/session-wakes.js"
-import { githubWebhooks } from "./github.js"
+import { GitHubProvider, githubWebhooks } from "./github.js"
 import { GitLabProvider, gitlabWebhooks } from "./gitlab.js"
 import { GitProviderRegistry, repoKey } from "./registry.js"
 import { GitRouter } from "./router.js"
@@ -41,6 +41,8 @@ function gitlabFixture(options: { bot?: boolean; oauth?: boolean; now?: () => nu
   const calls: Call[] = []
   const state = {
     tokens: 0,
+    projectPages: 1,
+    failingPage: 0,
     project: {
       id: 7, path: "api", path_with_namespace: PROJECT, description: null, web_url: `https://${HOST}/${PROJECT}`,
       http_url_to_repo: `https://${HOST}/${PROJECT}.git`, default_branch: "main", visibility: "private", archived: false,
@@ -50,7 +52,7 @@ function gitlabFixture(options: { bot?: boolean; oauth?: boolean; now?: () => nu
   }
   const mr = (iid: number, extra: Record<string, unknown> = {}) => ({
     iid, state: "opened", web_url: `https://${HOST}/${PROJECT}/-/merge_requests/${iid}`, target_branch: "main",
-    sha: SHA, detailed_merge_status: "mergeable", ...extra,
+    sha: SHA, detailed_merge_status: "mergeable", source_project_id: 7, target_project_id: 7, ...extra,
   })
   const fetcher = (async (input: string | URL, init: RequestInit = {}) => {
     const url = new URL(String(input))
@@ -67,7 +69,13 @@ function gitlabFixture(options: { bot?: boolean; oauth?: boolean; now?: () => nu
       return Response.json(new Headers(init.headers).get("authorization") === "Bearer bot-token"
         ? { id: 99, username: "moyai-bot" } : { id: 1, username: "Alice.Dev" })
     }
-    if (url.pathname === "/api/v4/projects" && method === "GET") return Response.json([state.project])
+    if (url.pathname === "/api/v4/projects" && method === "GET") {
+      assert.ok(init.signal, "project listing runs during turn setup and needs a deadline")
+      const page = Number(url.searchParams.get("page"))
+      if (page === state.failingPage) return new Response("busy", { status: 503 })
+      return Response.json([page === 1 ? state.project : { ...state.project, id: 7 + page, path_with_namespace: `${PROJECT}-${page}` }],
+        { headers: { "x-next-page": page < state.projectPages ? String(page + 1) : "" } })
+    }
     if (url.pathname === project && method === "GET") return Response.json(state.project)
     if (url.pathname === `${project}/merge_requests` && method === "GET") {
       const branch = url.searchParams.get("source_branch")
@@ -169,13 +177,35 @@ describe("GitLab provider", () => {
     await assert.rejects(gitlab.changes.open("alice", { ...input, branch: "other", baseBranch: "missing" }, async () => assert.fail("pushed")), /base branch does not exist/)
     state.project = { ...state.project, permissions: { project_access: { access_level: 20 }, group_access: null } }
     await assert.rejects(gitlab.changes.open("alice", { ...input, branch: "other" }, async () => assert.fail("pushed")), /Developer access/)
-    assert.equal(await gitlab.credentials.writeToken("alice", gitlab.parseRepo(PROJECT), "feature/x"), undefined)
+    assert.equal(await gitlab.credentials.writeToken("alice", gitlab.parseRepo(PROJECT)!, "feature/x"), undefined)
+  })
+
+  it("lists every page of projects and keeps earlier pages when a later one fails", async () => {
+    const { gitlab, link, state } = gitlabFixture()
+    await link()
+    state.projectPages = 3
+    const names = async () => (await gitlab.repositories.catalog("alice")).repositories.map(repository => repository.fullName)
+    assert.deepEqual(await names(), [KEY, `${KEY}-2`, `${KEY}-3`])
+    state.failingPage = 3
+    assert.deepEqual(await names(), [KEY, `${KEY}-2`])
+    state.failingPage = 1
+    await assert.rejects(names(), /could not complete the request/)
+  })
+
+  it("ignores a fork's merge request that uses the same branch name", async () => {
+    const { gitlab, link, state, mr, calls } = gitlabFixture()
+    await link()
+    state.mergeRequests.push(mr(5, { source_branch: "feature/x", source_project_id: 99 }))
+    assert.equal((await gitlab.changes.forBranch("alice", gitlab.parseRepo(PROJECT)!, "feature/x")).openPullRequest, undefined)
+    const opened = await gitlab.changes.open("alice", { ...input, updateExisting: true, updateDescription: true }, async () => {})
+    assert.equal(opened.url, `https://${HOST}/${PROJECT}/-/merge_requests/12`)
+    assert.ok(!calls.some(call => call.method === "PUT"))
   })
 
   it("maps merge request details and branch status", async () => {
     const { gitlab, link, state, mr } = gitlabFixture()
     await link()
-    const ref = { repo: gitlab.parseRepo(PROJECT), number: 12 }
+    const ref = { repo: gitlab.parseRepo(PROJECT)!, number: 12 }
     assert.deepEqual(await gitlab.changes.details("alice", ref), { state: "open", mergeable: true, mergeableState: "mergeable", headSha: NEXT })
     state.mergeRequests.push({ ...mr(12), source_branch: "feature/x" })
     assert.deepEqual(await gitlab.changes.forBranch("alice", ref.repo, "feature/x"), {
@@ -255,7 +285,7 @@ describe("GitLab through the shared engine", () => {
       providers: new GitProviderRegistry([fixture.gitlab]),
     })
     const app = Fastify()
-    registerGitLabHook(app, fixture.config, fixture.store, events, fixture.gitlab)
+    registerGitProviderHook(app, fixture.store, events, fixture.gitlab)
     const now = new Date().toISOString()
     const session = await fixture.store.createSession(SessionSchema.parse({
       id: "sess", title: "t", userId: "alice", harnessId: "claude-code", blueprintId: "portable-default",
@@ -301,7 +331,7 @@ describe("GitLab through the shared engine", () => {
       object_attributes: { iid: 12, action: "merge", last_commit: { id: NEXT } },
     }, "m-2")
     assert.equal((await store.getSessionPullRequest(KEY, 12))?.status, "merged")
-    assert.equal(repoKey(gitlab.parseRepo(PROJECT)), KEY)
+    assert.equal(repoKey(gitlab.parseRepo(PROJECT)!), KEY)
   })
 
   it("routes repository keys to the right provider", async () => {
@@ -310,7 +340,7 @@ describe("GitLab through the shared engine", () => {
     const github = {
       sessionPullRequestDetails: async (_user: string, repository: string) => { githubCalls.push(repository); return {} },
     } as unknown as GitHubAccess
-    const router = new GitRouter(github, gitlab)
+    const router = new GitRouter(github, [gitlab])
     assert.equal(router.registry.resolve("Org/Repo")?.provider.id, "github")
     assert.equal(router.registry.resolve(KEY)?.provider.id, "gitlab")
     assert.equal(router.registry.resolve(KEY)?.repo.path, PROJECT)
@@ -328,7 +358,8 @@ describe("GitLab through the git relay", () => {
       id: "alice", email: "alice@example.test", name: "alice", role: "member", teamId: null, passwordHash: null,
       disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
     })
-    const broker = new CredentialBroker(config, store, {} as GitHubAccess, {} as never, undefined, gitlab)
+    const broker = new CredentialBroker(config, store, {} as GitHubAccess, {} as never, undefined,
+      new GitProviderRegistry([new GitHubProvider({} as GitHubAccess), gitlab]))
     const now = new Date().toISOString()
     const session = await store.createSession(SessionSchema.parse({
       id: "thread", userId: "alice", title: "t", harnessId: "codex", modelId: "model",

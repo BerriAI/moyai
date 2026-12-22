@@ -32,8 +32,16 @@ Add a project or group webhook in GitLab:
 - **Secret token:** the value of `GITLAB_WEBHOOK_SECRET`.
 - **Triggers:** Merge request events, Comments, Pipeline events and Job events.
 
-Moyai then tracks merge requests opened from sessions. Agents can use `watch` with the host-qualified repository and the merge request IID to wake on comments and completed pipelines or jobs. A note wakes a session only when its author has linked their GitLab account to Moyai. Duplicate deliveries are ignored, and a failed delivery is released so GitLab's retry is processed.
+Moyai then tracks merge requests opened from sessions. Agents can use `watch` with the host-qualified repository and the merge request IID to wake on comments and completed pipelines or jobs. A note wakes a session only when its author has linked their GitLab account to Moyai. Duplicate deliveries are ignored, and a failed delivery is released so a redelivery is processed.
 
 ## How it fits together
 
-GitHub and GitLab both implement the same provider interface in `packages/server/src/git-providers/`, which has four facets: credentials, repositories, changes and webhooks. Each provider translates its own API into shared types. Merge request tracking, session wakes, push grants and the git relay are shared code and don't depend on the provider.
+GitHub and GitLab both implement the `GitProvider` interface in `packages/server/src/git-providers/types.ts`. Its facets are credentials, repositories, changes and webhooks, plus account linking for providers that use a plain OAuth application. Each provider translates its own API into shared types. Merge request tracking, session wakes, push grants, the git relay and the workspace catalog are shared code that only sees those types.
+
+## Add another provider
+
+1. Add its ID to `GitProviderId` in `types.ts`, and write a class that implements `GitProvider`. `gitlab.ts` is the example to follow.
+2. Read its settings in `config.ts`, and list its factory in `git-providers/index.ts`. The server then registers `/api/<id>/*`, `/hooks/<id>`, the relay host, the catalog and the `watch` tool for it.
+3. Add its ID to `GitProviderId` in the web client's `v2-api.ts`, its name and icon to `gitProviders` in `GitProviderAccess.tsx`, and its `<id>` and `<id>_error` return parameters to `appRoute.ts`.
+
+`registry.test.ts` runs a made-up Bitbucket provider through the shared code, so a change that hardcodes a provider there fails a test.

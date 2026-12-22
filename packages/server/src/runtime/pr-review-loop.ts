@@ -62,7 +62,8 @@ export class PullRequestEvents {
   }
 
   async trackPullRequest(session: Session, input: OpenSessionPullRequest, url: string): Promise<void> {
-    const prNumber = Number(/\/(?:pull|-\/merge_requests)\/(\d+)$/.exec(url)?.[1])
+    const change = this.options.providers?.resolve(input.repository)?.provider.changes.urlToRef(url)
+    const prNumber = change?.number ?? Number(/\/pull\/(\d+)$/.exec(url)?.[1])
     if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return
     await this.store.upsertSessionPullRequest({
       repository: input.repository,

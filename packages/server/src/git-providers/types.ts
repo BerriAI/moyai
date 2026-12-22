@@ -1,4 +1,5 @@
 import type { GitHubRepository, OpenSessionPullRequest } from "@moyai/shared"
+import type { AuthUser } from "../auth/auth.js"
 
 /**
  * Provider-neutral git types. Everything above the provider layer (PR tracking,
@@ -60,8 +61,6 @@ export interface CredentialFacet {
   readToken(userId: string | undefined, repo: RepoRef): Promise<string>
   /** Token that can push the branch, or undefined when pushing it is not allowed. */
   writeToken(userId: string | undefined, repo: RepoRef, branch: string, mode?: WriteMode): Promise<string | undefined>
-  /** Re-mint a turn's read credential from its sealed capability. */
-  refresh(capability: string, repo: RepoRef): Promise<unknown>
   /** Login the bot identity comments and commits as, so its own events can be ignored. */
   botLogin(): Promise<string | null>
 }
@@ -81,6 +80,19 @@ export interface ChangeFacet {
   urlToRef(url: string): ChangeRef | undefined
 }
 
+/** User linking for providers that sign in through a plain OAuth application. */
+export interface AccountFacet {
+  status(userId: string): Promise<GitAccountStatus>
+  authorizeUrl(user: AuthUser, origin: string): string
+  completeOAuth(code: string, state: string | undefined, user: AuthUser, origin: string): Promise<void>
+  disconnect(userId: string): Promise<void>
+}
+
+export interface GitAccountStatus {
+  configured: true; host: string; url: string
+  oauth: boolean; bot: boolean; webhook: boolean; connected: boolean; username: string | null
+}
+
 export interface WebhookHeaders { [name: string]: string | string[] | undefined }
 
 export interface WebhookFacet {
@@ -93,12 +105,24 @@ export interface WebhookFacet {
   normalize(event: string, payload: Record<string, unknown>): GitEvent[]
 }
 
+export interface GitRemote { origin: string; path: string; username: string }
+
 export interface GitProvider {
   readonly id: GitProviderId
+  /** Product name used in messages, e.g. "GitLab". */
+  readonly label: string
+  /** What the provider calls a pull request, e.g. "merge request". */
+  readonly changeNoun: string
+  readonly host: string
   readonly credentials: CredentialFacet
   readonly repositories: RepositoryFacet
   readonly changes: ChangeFacet
   readonly webhooks: WebhookFacet
-  handlesHost(host: string): boolean
-  parseRepo(path: string): RepoRef
+  /** Absent on GitHub, whose App setup and linking have their own routes. */
+  readonly account?: AccountFacet
+  webhookSecret(): Promise<string | null>
+  /** Repository for a path on this provider, or undefined when the path is not valid there. */
+  parseRepo(path: string): RepoRef | undefined
+  /** Git smart-HTTP upstream, and the Basic auth username that goes with this provider's tokens. */
+  gitRemote(repo: RepoRef): GitRemote
 }

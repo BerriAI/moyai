@@ -73,7 +73,7 @@ import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/mes
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
-import { GitLabProvider } from "../git-providers/gitlab.js"
+import { configuredProviders } from "../git-providers/index.js"
 import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
@@ -377,7 +377,7 @@ export class SessionOrchestrator {
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
-  /** Repository-keyed git provider calls (GitHub, plus GitLab when configured). */
+  /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
   readonly git: GitRouter
   /** Set by the Slack integration to mark merged PRs in their session's thread. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
@@ -404,8 +404,8 @@ export class SessionOrchestrator {
       throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
-    this.git = new GitRouter(github, GitLabProvider.fromConfig(config, store))
-    this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools, this.git.gitlab)
+    this.git = new GitRouter(github, configuredProviders(config, store))
+    this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools, this.git.registry)
     this.wakes = new SessionWakes(store, this.git, (tx, session, wake) => this.enqueueWake(tx, session, wake))
     this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
     this.pullRequestEvents = new PullRequestEvents(store, this.github, {

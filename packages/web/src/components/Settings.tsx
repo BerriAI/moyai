@@ -14,7 +14,7 @@ import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
-import { GitLabAccess } from "./GitLabAccess"
+import { GitProviderAccess, gitProviders } from "./GitProviderAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { RuntimeSettings } from "./RuntimeSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
@@ -89,7 +89,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
   ]
   const visible = groups.flatMap(group => group.items.map(([id]) => id))
   const active = resolveSettingsSection(section, visible)
-  const gitlabReturn = React.useMemo(() => new URLSearchParams(window.location.search), [active])
+  const gitReturn = React.useMemo(() => new URLSearchParams(window.location.search), [active])
   React.useLayoutEffect(() => {
     if (active !== section) onReplaceSection(active)
   }, [active, onReplaceSection, section])
@@ -160,7 +160,8 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "git" && <section className="settings-section">
           <PanelHeader title="Git" />
           <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
-          <GitLabAccess admin={admin} result={gitlabReturn.get("gitlab")} returnError={gitlabReturn.get("gitlab_error")} />
+          {gitProviders.map(provider => <GitProviderAccess key={provider.id} provider={provider} admin={admin}
+            result={gitReturn.get(provider.id)} returnError={gitReturn.get(`${provider.id}_error`)} />)}
         </section>}
       </div>
     </div>

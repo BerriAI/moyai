@@ -1,3 +1,4 @@
+import { GitHubAccessError as GitAccessError } from "../github.js"
 import type { GitProvider, GitProviderId, RepoRef } from "./types.js"
 
 /**
@@ -11,7 +12,16 @@ export function repoKey(repo: RepoRef): string {
   return repo.provider === "github" ? repo.path : `${repo.host}/${repo.path}`
 }
 
-/** Pick the provider class for a repository, host or webhook, like LiteLLM's provider config lookup. */
+/** Whether a path has between `min` and `max` plain segments, so it cannot escape the provider's repository namespace. */
+export function validRepoPath(path: string, min: number, max: number): boolean {
+  const parts = path.split("/")
+  return parts.length >= min && parts.length <= max
+    && parts.every(part => /^[\w.-]+$/.test(part) && part !== "." && part !== "..")
+}
+
+export interface RepoRoute { provider: GitProvider; repo: RepoRef }
+
+/** Pick the provider class for a repository or webhook, like LiteLLM's provider config lookup. */
 export class GitProviderRegistry {
   private readonly byId = new Map<GitProviderId, GitProvider>()
 
@@ -27,19 +37,22 @@ export class GitProviderRegistry {
     return [...this.byId.values()]
   }
 
-  forHost(host: string): GitProvider | undefined {
-    return this.all().find(provider => provider.handlesHost(host))
+  /** Resolve a valid repository key. A first segment containing a dot is a host; otherwise it is GitHub. */
+  resolve(key: string): RepoRoute | undefined {
+    const slash = key.indexOf("/")
+    const host = slash > 0 && key.slice(0, slash).includes(".") ? key.slice(0, slash).toLowerCase() : undefined
+    const provider = host ? this.all().find(item => item.id !== "github" && item.host === host) : this.get("github")
+    const repo = provider?.parseRepo(host ? key.slice(slash + 1) : key)
+    return provider && repo && { provider, repo }
   }
 
-  /** Resolve a repository key. A first segment containing a dot is a host; otherwise it is GitHub. */
-  resolve(key: string): { provider: GitProvider; repo: RepoRef } | undefined {
-    const slash = key.indexOf("/")
-    const first = slash > 0 ? key.slice(0, slash) : ""
-    if (first.includes(".")) {
-      const provider = this.forHost(first)
-      return provider && { provider, repo: provider.parseRepo(key.slice(slash + 1)) }
-    }
+  /** Like resolve, but an unknown host is an error the user can act on. */
+  route(key: string): RepoRoute {
+    const found = this.resolve(key)
+    if (found) return found
     const github = this.get("github")
-    return github && { provider: github, repo: github.parseRepo(key) }
+    // GitHubAccess reports malformed owner/name values itself.
+    if (github && !key.split("/")[0]!.includes(".")) return { provider: github, repo: { provider: "github", host: github.host, path: key } }
+    throw new GitAccessError("This repository is not on a Git host connected to Moyai.", 404, "repo_not_found")
   }
 }

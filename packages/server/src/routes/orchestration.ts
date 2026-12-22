@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitHubRepoName, GitRepoName, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
+import { GitRepoName, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
   type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
-import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
 import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
 import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
@@ -172,7 +171,6 @@ export function registerOrchestration(
   config: AppConfig,
   store: Store,
   orchestrator: SessionOrchestrator,
-  connections: GitHubConnections,
   automations?: AutomationService,
   outcomes?: OutcomeService,
 ) {
@@ -242,7 +240,7 @@ export function registerOrchestration(
       return { delegateMcp: true, initiator: { source, userId: principal } }
     }
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
-    const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(connections))
+    const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(orchestrator.git))
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: [
@@ -420,9 +418,9 @@ export function registerOrchestration(
         prompt: wakePrompt,
       },
     }, async ({ prompt, ...watch }) => scheduled(async () => {
-      const gitlab = !GitHubRepoName.safeParse(watch.repository).success
-      if (gitlab ? !await orchestrator.git.webhookConfigured(watch.repository) : !await connections.webhookSecret()) {
-        throw new SessionWakeError("orchestration.webhook_unconfigured", `Configure the ${gitlab ? "GitLab" : "GitHub"} webhook before adding watches.`)
+      const { provider } = orchestrator.git.registry.route(watch.repository)
+      if (!await provider.webhookSecret()) {
+        throw new SessionWakeError("orchestration.webhook_unconfigured", `Configure the ${provider.label} webhook before adding watches.`)
       }
       return wakes.watch(caller, run, prompt, watch)
     }))

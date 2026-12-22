@@ -138,6 +138,9 @@ export const githubWebhooks: WebhookFacet = {
 /** GitHub as a git provider: a thin adapter over GitHubAccess. */
 export class GitHubProvider implements GitProvider {
   readonly id = "github" as const
+  readonly label = "GitHub"
+  readonly changeNoun = "pull request"
+  readonly host = HOST
   readonly credentials: CredentialFacet
   readonly repositories: RepositoryFacet
   readonly changes: ChangeFacet
@@ -147,7 +150,6 @@ export class GitHubProvider implements GitProvider {
     this.credentials = {
       readToken: (userId, repo) => access.gitReadAccess(userId, repo.path),
       writeToken: (userId, repo, branch, mode) => access.gitWriteAccess(userId, repo.path, branch, mode),
-      refresh: (capability, repo) => access.refreshTurnCredential(capability, repo.path),
       botLogin: async () => {
         const slug = await access.appSlug()
         return slug ? `${slug}[bot]` : null
@@ -165,8 +167,12 @@ export class GitHubProvider implements GitProvider {
     }
   }
 
-  handlesHost(host: string) { return host.toLowerCase() === HOST }
-  parseRepo(path: string) { return githubRepo(path) }
+  webhookSecret() { return this.access.connections.webhookSecret() }
+  parseRepo(path: string) {
+    const name = /^[A-Za-z0-9-]+\/([A-Za-z0-9._-]+)$/.exec(path)?.[1]
+    return name && name !== "." && !name.includes("..") ? githubRepo(path) : undefined
+  }
+  gitRemote(repo: RepoRef) { return { origin: `https://${HOST}`, path: `/${repo.path}.git`, username: "x-access-token" } }
 }
 
 export function githubChangeRef(url: string): ChangeRef | undefined {

@@ -7,7 +7,9 @@ import type { Store } from "../db/store.js"
 import type { GitHubAccess, GitHubWriteMode, RepositoryWorkspaceContext } from "../github.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import type { SecretBox } from "../workspace/messages.js"
-import type { GitLabProvider } from "../git-providers/gitlab.js"
+import { GitHubProvider } from "../git-providers/github.js"
+import { GitProviderRegistry, type RepoRoute } from "../git-providers/registry.js"
+import { emptyWorkspace, repositoryWorkspace } from "../git-providers/workspace.js"
 import { relayGraphql } from "./github-graphql.js"
 import { activeCredentialGrant, humanRunPrincipal, inheritedTaskScope, type CredentialGrant } from "./grants.js"
 
@@ -19,46 +21,22 @@ function parseRepository(repository: string) {
   return { owner: match[1]!, name: match[2]!, key: repository.toLowerCase() }
 }
 
-/**
- * A repository key the git relay accepts: GitHub "owner/name", or a GitLab
- * "host/group/.../project" on the configured GitLab host.
- */
-function parseGitRepository(repository: string, gitlab?: GitLabProvider) {
-  const github = parseRepository(repository)
-  if (github) return { ...github, relayPath: `${github.owner}/${github.name}`, gitlab: undefined }
-  const slash = repository.indexOf("/")
-  if (!gitlab || slash <= 0 || !gitlab.handlesHost(repository.slice(0, slash))) return
-  const path = repository.slice(slash + 1)
-  const parts = path.split("/")
-  if (parts.length < 2 || parts.length > 21 || parts.some(part => !/^[\w.-]+$/.test(part) || part === "." || part === "..")) return
-  return { key: repository.toLowerCase(), relayPath: repository, gitlab: gitlab.parseRepo(path) }
-}
-
 export function pullRequestApprovalId(text: string) {
   return /^approve pr ([a-f0-9]{64})$/.exec(text.trim())?.[1]
 }
 
 export class GitHubCredentials {
   constructor(private readonly config: AppConfig, private readonly store: Store, private readonly github: GitHubAccess,
-    private readonly box: SecretBox, private readonly gitBox: SecretBox, private readonly gitlab?: GitLabProvider) {}
+    private readonly box: SecretBox, private readonly gitBox: SecretBox,
+    private readonly providers = new GitProviderRegistry([new GitHubProvider(github)])) {}
 
   async context(run: Run): Promise<RepositoryWorkspaceContext> {
     const userId = humanRunPrincipal(run)
     if (userId && !await inheritedTaskScope(this.store, run)) {
-      const [github, gitlab] = await Promise.all([
-        this.github.workspaceContext(userId).then(context => ({ context }), (error: unknown) => ({ error })),
-        this.gitlab?.workspaceContext(userId),
-      ])
-      if (!gitlab?.catalog.repositories.length) {
-        if ("error" in github) throw github.error
-        return github.context
-      }
-      // A GitLab-only user still gets a workspace when GitHub is unavailable to them.
-      return mergeGitLabContext("context" in github ? github.context : {
-        promptPrefix: "", workspaceFiles: { ".moyai/repositories.json": '{"organization":null,"repositories":[]}\n' }, env: {},
-      }, gitlab)
+      const others = this.providers.all().filter(provider => provider.id !== "github")
+      return repositoryWorkspace(this.github.workspaceContext(userId), others, userId)
     }
-    return { promptPrefix: "", workspaceFiles: { ".moyai/repositories.json": '{"organization":null,"repositories":[]}\n' }, env: {} }
+    return emptyWorkspace()
   }
 
   workspaceEnv(session: Session, run: Run, context: RepositoryWorkspaceContext) {
@@ -82,9 +60,7 @@ export class GitHubCredentials {
     mode: GitHubWriteMode = "user-or-app") {
     const userId = humanRunPrincipal(run)
     if (!userId) throw new Error("Pull requests require a linked user.")
-    const gitlab = parseGitRepository(input.repository, this.gitlab)?.gitlab
-    if (gitlab) return this.gitlab!.changes.open(userId, input, () => push(), assertActive, mode)
-    return this.github.openSessionPullRequest(userId, input, () => push(), assertActive, mode)
+    return this.providers.route(input.repository).provider.changes.open(userId, input, () => push(), assertActive, mode)
   }
 
   apiRelay(session: Session, run: Run, repositories: string[]) {
@@ -155,14 +131,17 @@ export class GitHubCredentials {
   gitRelay(session: Session, run: Run, repositories: string[]) {
     const userId = humanRunPrincipal(run)
     if (!userId || !session.sandboxId) return
-    const parsed = repositories.flatMap(repository => parseGitRepository(repository, this.gitlab) ?? [])
+    const parsed = repositories.flatMap(repository => {
+      const route = this.providers.resolve(repository)
+      return route ? [{ ...route, key: repository.toLowerCase() }] : []
+    })
     const allowed = [...new Set(parsed.map(repository => repository.key))]
     if (!allowed.length) return
     const grant: CredentialGrant & { repositories: string[] } = {
       runId: run.id, sessionId: session.id, userId, sandboxId: session.sandboxId,
       writerEpoch: session.writerEpoch, expires: Date.now() + RUN_CREDENTIAL_TTL_MS, repositories: allowed,
     }
-    const hosts = [...new Set(parsed.flatMap(repository => repository.gitlab ? [repository.gitlab.host] : []))]
+    const hosts = [...new Set(parsed.flatMap(repository => repository.provider.id === "github" ? [] : [repository.provider.host]))]
     return {
       baseUrl: new URL("/api/internal/git/", this.config.internalUrl || this.config.publicUrl).toString(),
       token: this.gitBox.seal("git-read", grant),
@@ -173,23 +152,23 @@ export class GitHubCredentials {
 
   gitReadRelay(session: Session, repository: string, run?: Run) {
     if (run && !humanRunPrincipal(run)) throw new Error("A Git read requires a human principal.")
-    const parsed = parseGitRepository(repository, this.gitlab)
+    const parsed = this.providers.resolve(repository)
     if (!parsed) throw new Error("Invalid Git repository.")
     const grant: GitReadGrant = {
       runId: run?.id, sessionId: session.id, userId: run?.initiatorUserId ?? session.userId,
       sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, expires: Date.now() + 120_000,
-      repositories: [parsed.key],
+      repositories: [repository.toLowerCase()],
     }
     return {
-      url: new URL(`/api/internal/git/${parsed.relayPath}.git`, this.config.internalUrl || this.config.publicUrl).href,
+      url: new URL(`/api/internal/git/${repository}.git`, this.config.internalUrl || this.config.publicUrl).href,
       capability: this.gitBox.seal("git-read", grant),
     }
   }
 
   async gitRead(token: string, repository: string, service: "info/refs" | "git-upload-pack", init: RequestInit) {
-    const parsed = parseGitRepository(repository, this.gitlab)
+    const parsed = this.providers.resolve(repository)
     const grant = this.gitBox.open<GitReadGrant>("git-read", token)
-    if (!parsed || !grant?.userId || !grant.repositories?.includes(parsed.key)) return
+    if (!parsed || !grant?.userId || !grant.repositories?.includes(repository.toLowerCase())) return
     const active = async (store: Store) => {
       if (grant.expires <= Date.now() || !grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
@@ -199,21 +178,16 @@ export class GitHubCredentials {
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
     }
     if (!await active(this.store)) return
-    const credential = parsed.gitlab
-      ? await this.gitlab!.credentials.readToken(grant.userId, parsed.gitlab)
-      : await this.github.gitReadAccess(grant.userId, repository)
+    const credential = await parsed.provider.credentials.readToken(grant.userId, parsed.repo)
     if (!await active(this.store)) return
-    const upstream = this.upstream(parsed)
-    const url = new URL(`${upstream.url}/${service === "info/refs" ? "info/refs" : "git-upload-pack"}`)
+    const { url, headers } = gitUpstream(parsed, service === "info/refs" ? "info/refs" : "git-upload-pack", credential, init.headers)
     if (service === "info/refs") url.searchParams.set("service", "git-upload-pack")
-    const headers = new Headers(init.headers)
-    headers.set("authorization", `Basic ${Buffer.from(`${upstream.username}:${credential}`).toString("base64")}`)
     return fetch(url, { ...init, headers, redirect: "error" })
   }
 
   gitPushRelay(session: Session, input: OpenSessionPullRequest, run?: Run, mode: GitHubWriteMode = "user-or-app") {
     if (run && !humanRunPrincipal(run)) throw new Error("A Git write requires a human principal.")
-    const parsed = parseGitRepository(input.repository, this.gitlab)
+    const parsed = this.providers.resolve(input.repository)
     if (!parsed) throw new Error("Invalid Git repository.")
     const grant: GitPushGrant = {
       runId: run?.id, sessionId: session.id, userId: run?.initiatorUserId ?? session.userId,
@@ -221,14 +195,14 @@ export class GitHubCredentials {
       repository: input.repository, branch: input.branch, commit: input.commit, nonce: randomUUID(), mode,
     }
     return {
-      url: new URL(`/api/internal/git/${parsed.relayPath}.git`, this.config.internalUrl || this.config.publicUrl).href,
+      url: new URL(`/api/internal/git/${input.repository}.git`, this.config.internalUrl || this.config.publicUrl).href,
       capability: this.gitBox.seal("git-write", grant),
     }
   }
 
   async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal,
     onFailure?: (kind: "github_access" | "upstream_timeout" | "upstream_fetch") => void) {
-    const parsed = parseGitRepository(repository, this.gitlab)
+    const parsed = this.providers.resolve(repository)
     const grant = this.gitBox.open<GitPushGrant>("git-write", capability)
     const isProbe = body?.equals(receivePackProbe)
     if (!parsed || !grant || grant.repository !== repository || (body && !isProbe && !allowedGitPush(body, grant))) return
@@ -241,10 +215,7 @@ export class GitHubCredentials {
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
     }
     if (!await active(this.store)) return
-    const token = await (parsed.gitlab
-      ? this.gitlab!.credentials.writeToken(grant.userId, parsed.gitlab, grant.branch, grant.mode ?? "linked-user")
-      : this.github.gitWriteAccess(grant.userId, repository, grant.branch, grant.mode ?? "linked-user")
-    ).catch(error => {
+    const token = await parsed.provider.credentials.writeToken(grant.userId, parsed.repo, grant.branch, grant.mode ?? "linked-user").catch(error => {
       onFailure?.("github_access")
       throw error
     })
@@ -258,20 +229,13 @@ export class GitHubCredentials {
       })
       if (!admitted) return
     }
-    const upstream = this.upstream(parsed)
-    const url = new URL(`${upstream.url}/${body ? "git-receive-pack" : "info/refs"}`)
-    const headers = new Headers({ authorization: `Basic ${Buffer.from(`${upstream.username}:${token}`).toString("base64")}` })
+    const { url, headers } = gitUpstream(parsed, body ? "git-receive-pack" : "info/refs", token)
     if (body) headers.set("content-type", "application/x-git-receive-pack-request")
     else url.searchParams.set("service", "git-receive-pack")
     return fetch(url, { method: body ? "POST" : "GET", body: body && new Uint8Array(body), headers, signal, redirect: "error" }).catch(error => {
       onFailure?.(signal.aborted || (error instanceof DOMException && error.name === "TimeoutError") ? "upstream_timeout" : "upstream_fetch")
       throw error
     })
-  }
-
-  private upstream(parsed: NonNullable<ReturnType<typeof parseGitRepository>>) {
-    if (parsed.gitlab) return this.gitlab!.gitRemote(parsed.gitlab)
-    return { url: `https://github.com/${parsed.owner}/${parsed.name}.git`, username: "x-access-token" }
   }
 
   async originalRequester(sessionId: string) {
@@ -374,6 +338,16 @@ type GitPushGrant = Omit<CredentialGrant, "runId" | "userId"> & {
   nonce: string
 }
 
+function gitUpstream({ provider, repo }: RepoRoute, service: "info/refs" | "git-upload-pack" | "git-receive-pack", token: string,
+  init?: ConstructorParameters<typeof Headers>[0]) {
+  const remote = provider.gitRemote(repo)
+  const url = new URL(remote.origin)
+  url.pathname = `${remote.path}/${service}`
+  const headers = new Headers(init)
+  headers.set("authorization", `Basic ${Buffer.from(`${remote.username}:${token}`).toString("base64")}`)
+  return { url, headers }
+}
+
 export function allowedGitPush(body: Buffer, grant: Pick<GitPushGrant, "branch" | "commit">) {
   const objectId = new RegExp(`^[a-f0-9]{${grant.commit.length}}$`)
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
@@ -400,22 +374,4 @@ export function allowedGitPush(body: Buffer, grant: Pick<GitPushGrant, "branch" 
       && commit === grant.commit && ref === `refs/heads/${grant.branch}`
   }
   return false
-}
-
-function mergeGitLabContext(github: RepositoryWorkspaceContext,
-  gitlab: NonNullable<Awaited<ReturnType<GitLabProvider["workspaceContext"]>>>): RepositoryWorkspaceContext {
-  let catalog: { organization?: string | null; repositories?: unknown[] } = {}
-  try {
-    catalog = JSON.parse(github.workspaceFiles[".moyai/repositories.json"] ?? "{}")
-  } catch {}
-  const repositories = [...(Array.isArray(catalog.repositories) ? catalog.repositories : []), ...gitlab.catalog.repositories]
-  return {
-    ...github,
-    promptPrefix: [github.promptPrefix, gitlab.promptPrefix].filter(Boolean).join("\n\n"),
-    repositories: [...(github.repositories ?? []), ...gitlab.catalog.repositories.map(repository => repository.fullName)],
-    workspaceFiles: {
-      ...github.workspaceFiles,
-      ".moyai/repositories.json": `${JSON.stringify({ organization: catalog.organization ?? null, repositories }, null, 2)}\n`,
-    },
-  }
 }

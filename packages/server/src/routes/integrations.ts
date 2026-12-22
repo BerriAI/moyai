@@ -16,7 +16,7 @@ import { equalSecret } from "../git-providers/secret.js"
 const MAX_WEBHOOK_PROMPT = 20_000
 
 export function hookVerificationRequired(config: AppConfig): boolean {
-  return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey, config.gitlabClientId, config.gitlabBotToken].some(Boolean)
+  return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey].some(Boolean)
 }
 
 export { equalSecret }

@@ -83,7 +83,9 @@ import type {
 } from "@moyai/shared"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
-export type GitLabStatus = { configured: false } | {
+/** Providers other than GitHub, which share one settings card and set of routes. */
+export type GitProviderId = "gitlab"
+export type GitProviderStatus = { configured: false } | {
   configured: true; host: string; url: string; oauth: boolean; bot: boolean; webhook: boolean; connected: boolean; username: string | null
 }
 
@@ -293,9 +295,9 @@ export const api = {
     method: "PUT", body: JSON.stringify({ secret }),
   }),
   disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
-  gitlabStatus: () => req<GitLabStatus>("/api/gitlab/status"),
-  gitlabRepositories: () => req<{ repositories: GitHubRepository[]; organization: string | null }>("/api/gitlab/repositories"),
-  disconnectGitLab: () => req<{ ok: true }>("/api/gitlab/disconnect", { method: "POST" }),
+  gitProviderStatus: (id: GitProviderId) => req<GitProviderStatus>(`/api/${id}/status`),
+  gitProviderRepositories: (id: GitProviderId) => req<{ repositories: GitHubRepository[]; organization: string | null }>(`/api/${id}/repositories`),
+  disconnectGitProvider: (id: GitProviderId) => req<{ ok: true }>(`/api/${id}/disconnect`, { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
   harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean }>("/api/harnesses"),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
