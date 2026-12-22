@@ -41,6 +41,45 @@ it("offers direct uploads and imports without a scanner and never forwards draft
   ])
 })
 
+it("backs off on LiteLLM Skills 429s but stops on other errors or after exhausting retries", async t => {
+  const app = Fastify()
+  const gateway = Fastify()
+  t.after(async () => { await app.close(); await gateway.close() })
+  const attempts: number[] = []
+  let responses: Array<{ status: number; retryAfter?: string }> = []
+  gateway.get("/user/info", () => ({ user_info: { user_role: "internal_user", user_id: "alice" } }))
+  gateway.get("/skill-hub/skills/notes", (_request, reply) => {
+    attempts.push(performance.now())
+    const { status, retryAfter } = responses.shift() ?? { status: 200 }
+    if (retryAfter) reply.header("retry-after", retryAfter)
+    return reply.code(status).send({ name: "notes" })
+  })
+  const base = await gateway.listen({ host: "127.0.0.1", port: 0 })
+  app.post("/management", (request, reply) => manageGateway(request.body, (path, init) =>
+    fetch(base + path, init), reply, async () => true, {
+      enabled: false, team: false, tools: async () => [],
+    }))
+  const call = async (...replies: typeof responses) => {
+    attempts.length = 0
+    responses = replies
+    return app.inject({ method: "POST", url: "/management", payload: {
+      group: "skills", operation: { action: "get", name: "notes" },
+    } })
+  }
+
+  const recovered = await call({ status: 429, retryAfter: "1" }, { status: 429 })
+  assert.equal(recovered.statusCode, 200)
+  assert.equal(attempts.length, 3)
+  assert.ok(attempts[1] - attempts[0] >= 1000, "honor Retry-After")
+  assert.ok(attempts[2] - attempts[1] >= 500, "back off when Retry-After is absent")
+  assert.equal((await call({ status: 429, retryAfter: "60" })).statusCode, 429)
+  assert.equal(attempts.length, 1, "do not retry sooner than a Retry-After beyond the budget")
+  assert.equal((await call({ status: 503 })).statusCode, 503)
+  assert.equal(attempts.length, 1)
+  assert.equal((await call({ status: 429 }, { status: 429 }, { status: 429 })).statusCode, 429)
+  assert.equal(attempts.length, 3)
+})
+
 it("packages a portable archive and keeps review and version preconditions", async () => {
   const archive = { markdown: "---\nname: notes\ndescription: Notes\n---\nRead guide.md.", files: [{ path: "guide.md", text: "A guide" }] }
   const request = await skillRequest({ action: "replace_submission_archive", submission_id: "pending", expected_revision: 0, archive })

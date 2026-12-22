@@ -13,7 +13,7 @@ Every session can coordinate work within its permissions. Bot sessions manage th
 - \`list_sessions\`: List sessions in your scope (\`scope: "children" | "descendants" | "all"\`).
 - \`get_session\`: Inspect a session's status, active run, children, and sandbox-to-sandbox \`acp\` endpoint (\`url\`, \`eventsUrl\`, \`token\`) when its sandbox is active.
 - \`send_message\`: Send instructions to another session. When the target is actively running a turn, \`steerIfRunning: true\` (default) injects the message mid-turn; otherwise it starts a new turn.
-- \`read_session\`: Read bounded conversation messages (\`limit\`, \`beforeSeq\`) from a session in your scope.
+- \`read_session\`: Read bounded conversation messages (\`limit\`, \`beforeSeq\`) from a session in your scope. If it returns \`not_found_or_inaccessible\`, do not retry or poll that session ID.
 - \`interrupt_session\`: Stop an active turn in another session.
 - \`delete_session\`: Remove an idle session you no longer need.
 - \`set_session_title\`: Name this session in the sidebar with 2 to 6 words that say what the work is. Call it once after you understand the task, for example after reading a linked issue. A title the user chose is kept.

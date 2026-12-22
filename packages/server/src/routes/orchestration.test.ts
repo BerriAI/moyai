@@ -348,6 +348,16 @@ describe("control plane orchestration MCP", () => {
       /^Moyai tool error: orchestration\.not_found_or_inaccessible\n\{/)
     assert.deepEqual(parseJson(missingRead.result), { error: "Session not found." })
 
+    for (const sessionId of [foreign.id, "missing-session"]) {
+      const transcript = await call("run-parent", undefined, "read_session", { sessionId })
+      assert.notEqual(transcript.result?.isError, true)
+      assert.deepEqual(parseJson(transcript.result), {
+        code: "not_found_or_inaccessible",
+        retryable: false,
+        message: "Session not found or inaccessible. Do not retry or poll this session ID.",
+      })
+    }
+
     // get_session returns peer ACP endpoint & matching token when sandbox is bound
     await store.updateSession(childId, { sandboxId: "child-sandbox", sandboxEndpoint: "http://10.0.0.42:8788", writerEpoch: 3 })
     const idle = parseJson((await call("run-parent", undefined, "get_session", { sessionId: childId })).result)
