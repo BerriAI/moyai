@@ -123,6 +123,9 @@ test("installed servers honor auth, category and state filters", () => {
 test("a stored category or auth nothing has any more is ignored, and hasFilter sees the rest", () => {
   const facets = connectorFacets([], typed)
   assert.deepEqual(effectiveFilter({ state: "available", auth: "gone", category: "B" }, facets), { state: "available", category: "B" })
+  // No catalog or no permission list: Available and Requestable can't match, but Installed still can.
+  assert.deepEqual(effectiveFilter({ state: "available" }, facets, false), {})
+  assert.deepEqual(effectiveFilter({ state: "installed" }, facets, false), { state: "installed" })
   assert.equal(hasFilter({}), false)
   assert.equal(hasFilter({ auth: "x" }), true)
 })

@@ -28,6 +28,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/integrations?q=tickets", { tab: "integrations", category: "connectors", q: "tickets", filter: {} }],
     ["/integrations?tab=triggers&q=webhook", { tab: "integrations", category: "triggers", q: "webhook", filter: {} }],
     ["/integrations?state=requestable&auth=oauth2&category=Dev+tools", { tab: "integrations", category: "connectors", q: "", filter: { state: "requestable", auth: "oauth2", category: "Dev tools" } }],
+    ["/integrations?tab=triggers&state=installed", { tab: "integrations", category: "triggers", q: "", filter: { state: "installed" } }],
     ["/settings", { tab: "settings", section: "profile" }],
   ]
   for (const [path, state] of routes) {

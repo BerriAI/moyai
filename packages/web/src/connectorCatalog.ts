@@ -123,10 +123,14 @@ export function connectorFacets(servers: readonly GatewayMcpServer[], catalog: r
   return { categories: tally(entries.map(entry => categoryOf(entry.category))), auths: tally(entries.map(entry => authKey(entry.authType))) }
 }
 
-/** Drop a stored category or auth that no connector has any more, so it can't leave an empty page. */
-export function effectiveFilter(filter: ConnectorFilter, facets: ConnectorFacets): ConnectorFilter {
+/**
+ * Drop stored values that can't match anything right now, so they can't leave an empty page: a category or
+ * auth no connector has, and Available/Requestable when there is no catalog or no permission to add or request.
+ * The stored filter is untouched, so the values apply again once the data arrives.
+ */
+export function effectiveFilter(filter: ConnectorFilter, facets: ConnectorFacets, catalogStates = true): ConnectorFilter {
   return {
-    ...(filter.state && { state: filter.state }),
+    ...(filter.state && (catalogStates || filter.state === "installed") && { state: filter.state }),
     ...(filter.auth && facets.auths.some(item => item.name === filter.auth) && { auth: filter.auth }),
     ...(filter.category && facets.categories.some(item => item.name === filter.category) && { category: filter.category }),
   }

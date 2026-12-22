@@ -36,9 +36,9 @@ test("the filter bar shows counts, reports changes, and clears", async t => {
 
   const changes: ConnectorFilter[] = []
   let cleared = 0
-  const render = (filter: ConnectorFilter, extra: { catalogAvailable?: boolean; shown?: number } = {}) => act(() => root.render(
+  const render = (filter: ConnectorFilter, extra: { catalogStates?: boolean; shown?: number } = {}) => act(() => root.render(
     React.createElement(ConnectorFilterBar, {
-      filter, facets, catalogAvailable: extra.catalogAvailable ?? true, shown: extra.shown ?? 3, total: 3,
+      filter, facets, catalogStates: extra.catalogStates ?? true, shown: extra.shown ?? 3, total: 3,
       onChange: next => changes.push(next), clear: () => { cleared++ },
     })))
   const button = (label: RegExp) => [...container.querySelectorAll("button")].find(item => label.test(item.textContent ?? ""))!
@@ -52,6 +52,8 @@ test("the filter bar shows counts, reports changes, and clears", async t => {
   assert.deepEqual(changes.at(-1), { state: "requestable" })
   await act(() => button(/^Developer tools/).click())
   assert.deepEqual(changes.at(-1), { category: "Developer tools" })
+  await act(() => button(/^All categories$/).click())
+  assert.deepEqual(changes.at(-1), { category: undefined })
   const select = container.querySelector("select")!
   await act(() => {
     select.value = "api_key"
@@ -67,7 +69,7 @@ test("the filter bar shows counts, reports changes, and clears", async t => {
   assert.equal(cleared, 1)
 
   // Without a catalog only Installed can match, and the other state chips say so.
-  await render({}, { catalogAvailable: false })
+  await render({}, { catalogStates: false })
   assert.equal(button(/^Available$/).disabled, true)
   assert.equal(button(/^Requestable$/).disabled, true)
   assert.equal(button(/^Installed$/).disabled, false)

@@ -518,6 +518,16 @@ describe("gateway MCP registry", () => {
     assert.deepEqual(await new LiteLLMGateway(config).listMcpServers(), [])
   })
 
+  it("labels registry servers with non-OAuth auth types but leaves OAuth to the sign-in checks", async (t) => {
+    t.mock.method(globalThis, "fetch", async () => Response.json([
+      { server_id: "key", alias: "key", auth_type: "api_key" },
+      { server_id: "open", alias: "open", auth_type: "none" },
+      { server_id: "oauth", alias: "oauth", auth_type: "oauth2" },
+    ]))
+    const servers = await new LiteLLMGateway(config).listMcpServers()
+    assert.deepEqual(servers.map(server => [server.id, server.authType]), [["key", "api_key"], ["open", "none"], ["oauth", undefined]])
+  })
+
   it("falls back to the alternate endpoint and accepts a wrapped list", async (t) => {
     const paths: string[] = []
     t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {

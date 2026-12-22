@@ -1069,7 +1069,7 @@ function App({ account, onAccountChange }: {
             onQueryChange={q => navigate({ ...route, q }, { replace: true })}
             onFilterChange={(filter, q = route.q) => navigate({ ...route, filter, q }, { replace: true })}
             onCategoryChange={(category, options) => navigate(
-              { ...route, category, q: options?.clearQuery ? "" : route.q, filter: options?.clearQuery ? {} : route.filter },
+              { ...route, category, q: options?.clearQuery ? "" : route.q },
               { replace: category === route.category },
             )}
             onOpenSlackSettings={openSlackSettings}

@@ -34,6 +34,13 @@ function endpointHost(value?: string): string {
   }
 }
 
+// Merge into the stored filter, not the effective one: values hidden while data loads must survive a click.
+const withPatch = (stored: ConnectorFilter, patch: Partial<ConnectorFilter>): ConnectorFilter => {
+  const next = { ...stored, ...patch }
+  for (const key of ["state", "auth", "category"] as const) if (!next[key]) delete next[key]
+  return next
+}
+
 interface IntegrationsPanelProps {
   query: string
   category: IntegrationCategory
@@ -61,17 +68,18 @@ export function IntegrationsPanel({
     void refreshTools()
   }
   // A card install can finish after the user opened another dialog; report it without closing that one.
-  // Clear the search too: the new server is listed by slug, which the typed title may not match.
+  // Clear the search and filters too: the new server is listed by slug, which the typed title may not match,
+  // and an Available or Requestable filter would now hide it.
   // Go through a ref: the install outlives the click, so a captured callback would restore a stale route,
   // and after the user leaves this page the search is not ours to clear.
-  const latestQueryChange = React.useRef(onQueryChange)
-  latestQueryChange.current = onQueryChange
+  const latestFilterChange = React.useRef(onFilterChange)
+  latestFilterChange.current = onFilterChange
   const mounted = React.useRef(true)
   // Layout effect: its cleanup runs in the commit that removes the panel, not later like a passive effect.
   React.useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   const installed = (message: string) => {
     setNotice(message)
-    if (mounted.current) latestQueryChange.current("")
+    if (mounted.current) latestFilterChange.current({}, "")
     void refreshTools()
   }
   // One install at a time across the catalog cards and the detail dialog.
@@ -154,7 +162,9 @@ export function IntegrationsPanel({
 
   const search = query.trim().toLowerCase()
   const facets = connectorFacets(mcps, catalog)
-  const filter = effectiveFilter(storedFilter, facets)
+  // Available and Requestable need both the catalog and the permission list; either may be missing or still loading.
+  const catalogStates = Boolean(catalog && actions)
+  const filter = effectiveFilter(storedFilter, facets, catalogStates)
   const visibleServers = filterInstalled(mcps, search, endpointHost, filter)
   const visibleCatalog = catalog ? filterCatalog(catalog, search, filter, actions) : []
   const catalogUnavailable = !catalog && !toolsLoading && !toolsError
@@ -205,7 +215,8 @@ export function IntegrationsPanel({
           <SearchField value={query} onChange={onQueryChange} placeholder="Search connectors" />
           <span className="management-muted">Type @ in chat</span>
         </div>
-        <ConnectorFilterBar filter={filter} onChange={next => onFilterChange(next)} facets={facets} catalogAvailable={Boolean(catalog)}
+        <ConnectorFilterBar filter={filter} facets={facets} catalogStates={catalogStates}
+          onChange={patch => onFilterChange(withPatch(storedFilter, patch))}
           shown={visibleServers.length + visibleCatalog.length} total={totalConnectors} clear={clearFilters} />
         {catalog && <h2 className="connector-heading">Your connectors <span className="management-muted">{visibleServers.length}</span></h2>}
         <section aria-label="Connectors" className="integration-grid" style={catalog ? { marginTop: 0 } : undefined}>
@@ -224,7 +235,7 @@ export function IntegrationsPanel({
             {toolsLoading ? "Loading connectors…" : search || filter.state || filter.auth || filter.category ? "No matching connectors." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
           </p>}
         </section>
-        {catalog && filter.state !== "installed" && <CatalogSection entries={visibleCatalog} narrowed={Boolean(search || filter.state || filter.auth || filter.category)}
+        {catalog && filter.state !== "installed" && <CatalogSection entries={visibleCatalog} catalogSize={catalog.length} narrowed={Boolean(search || filter.state || filter.auth || filter.category)}
           actions={actions} open={setCatalogName} installer={installer} done={installed} clear={clearFilters} />}
         {catalogUnavailable && <CatalogUnavailable />}
       </> : <section aria-label="Automation triggers">
@@ -255,7 +266,7 @@ export function IntegrationsPanel({
       </ManagementDialog>
 
       {catalogEntry && !catalogEntry.installed && <CatalogDetail connector={catalogEntry} actions={actions} installer={installer}
-        close={() => setCatalogName(undefined)} done={done} />}
+        close={() => setCatalogName(undefined)} done={message => { done(message); onFilterChange({}, "") }} />}
 
       <ManagementDialog open={Boolean(selectedServer) && !dialog} onOpenChange={open => { if (!open) setSelectedId(null) }}
         title={selectedServer?.name || "Connector"} description={selectedServer?.description || undefined}

@@ -114,7 +114,7 @@ export function appRouteUrl(
       break
     case "integrations":
       if (route.category !== "connectors") params.set("tab", route.category)
-      else for (const key of ["state", "auth", "category"] as const) if (route.filter[key]) params.set(key, route.filter[key])
+      for (const key of ["state", "auth", "category"] as const) if (route.filter[key]) params.set(key, route.filter[key])
       break
   }
   if ("q" in route && route.q && !(route.tab === "skills" && route.skillName)) params.set("q", route.q)

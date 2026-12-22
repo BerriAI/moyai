@@ -41,18 +41,18 @@ const STATE_LABELS: Record<ConnectorState, string> = { installed: "Installed", a
  * Search-adjacent filters for every connector on the page: state, auth type and category,
  * with a result count and a way back to everything. The URL holds the values.
  */
-export function ConnectorFilterBar({ filter, onChange, facets, catalogAvailable, shown, total, clear }: {
-  filter: ConnectorFilter; onChange: (filter: ConnectorFilter) => void; facets: ConnectorFacets
-  catalogAvailable: boolean; shown: number; total: number; clear: () => void
+export function ConnectorFilterBar({ filter, onChange, facets, catalogStates, shown, total, clear }: {
+  filter: ConnectorFilter; onChange: (patch: Partial<ConnectorFilter>) => void; facets: ConnectorFacets
+  catalogStates: boolean; shown: number; total: number; clear: () => void
 }) {
-  const set = (patch: Partial<ConnectorFilter>) => onChange({ ...filter, ...patch })
+  const set = onChange
   return <div className="connector-filters">
     <div className="management-filters" role="group" aria-label="Connector state">
       <button aria-pressed={!filter.state} onClick={() => set({ state: undefined })}>All</button>
       {(Object.keys(STATE_LABELS) as ConnectorState[]).map(state => {
-        const unavailable = !catalogAvailable && state !== "installed"
+        const unavailable = !catalogStates && state !== "installed"
         return <button key={state} aria-pressed={filter.state === state} disabled={unavailable}
-          title={unavailable ? "The gateway's catalog isn't available" : undefined}
+          title={unavailable ? "Needs the gateway catalog and permission to add or request connectors" : undefined}
           onClick={() => set({ state })}>{STATE_LABELS[state]}</button>
       })}
       <Select aria-label="Auth type" value={filter.auth ?? ""} onChange={event => set({ auth: event.target.value || undefined })}>
@@ -73,8 +73,8 @@ export function ConnectorFilterBar({ filter, onChange, facets, catalogAvailable,
 }
 
 /** Gateway catalog: one card per connector still to install, already narrowed by the filter bar. */
-export function CatalogSection({ entries, narrowed, actions, open, installer, done, clear }: {
-  entries: CatalogConnector[]; narrowed: boolean; actions: readonly string[] | undefined
+export function CatalogSection({ entries, catalogSize, narrowed, actions, open, installer, done, clear }: {
+  entries: CatalogConnector[]; catalogSize: number; narrowed: boolean; actions: readonly string[] | undefined
   open: (name: string) => void; installer: Installer; done: Done; clear: () => void
 }) {
   const { busy, error, pending, install } = installer
@@ -97,7 +97,7 @@ export function CatalogSection({ entries, narrowed, actions, open, installer, do
       })}
       {!entries.length && <p className="management-muted" role="status">
         {narrowed ? <>No matching connectors in the catalog. <Button variant="link" onClick={clear}>Clear filters</Button></>
-          : "Every catalog connector is already installed."}
+          : catalogSize ? "Every catalog connector is already installed." : "The gateway's catalog is empty."}
       </p>}
     </div>
   </section>
