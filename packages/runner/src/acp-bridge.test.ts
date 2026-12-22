@@ -655,11 +655,12 @@ describe("ACP process reuse", () => {
   }
 
   async function permissionAnswer(mark: number) {
-    for (;;) {
+    for (let i = 0; i < 500; i++) {
       const answer = (await messages()).slice(mark).find(line => line.method === "permission/answer")
       if (answer) return answer.outcome
       await delay(10)
     }
+    assert.fail("The adapter did not receive a permission answer")
   }
 
   function request() {
