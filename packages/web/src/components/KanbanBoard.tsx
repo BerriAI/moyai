@@ -26,7 +26,7 @@ import {
 import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
-import { draftSessionOptions, preferredEffortForModel, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
+import { draftSessionOptions, preferredEffortForModel, resolveDraftChoice, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
 import { EffortSelect } from "./EffortSelect"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
@@ -367,6 +367,7 @@ function NewTaskDialog({
   harnesses,
   models,
   defaults,
+  hasPersonalDefault,
   preferredModelId,
   preferredReasoningEffort,
   modelsLoading,
@@ -383,6 +384,7 @@ function NewTaskDialog({
   harnesses: HarnessEntry[]
   models: ModelItem[]
   defaults?: SessionDefaults
+  hasPersonalDefault?: boolean
   preferredModelId?: string
   preferredReasoningEffort?: ReasoningEffort | null
   modelsLoading: boolean
@@ -421,7 +423,8 @@ function NewTaskDialog({
     harnessId: harnesses[0]?.id ?? "claude-code",
     modelId: "",
   }
-  const { harnessId, modelId: selectedModel } = selectDraftDefaults(models, effectiveDefaults, draftChoice)
+  const draft = resolveDraftChoice(models, draftChoice, hasPersonalDefault ? undefined : preferredModelId)
+  const { harnessId, modelId: selectedModel } = selectDraftDefaults(models, effectiveDefaults, draft)
 
   function selectHarness(next: string) {
     setDraftChoice(previous => selectDraftHarness(models, next, previous))
@@ -452,7 +455,7 @@ function NewTaskDialog({
     setBusy(true)
     setError("")
     try {
-      const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, signedIn, modelError, preferenceStatus)
+      const options = draftSessionOptions(models, selectedModel, draft, defaults, signedIn, modelError, preferenceStatus)
       let folderId: string | null = folderChoice && folderChoice !== "__new__" ? folderChoice : null
       let folderCreated = Boolean(createdFolderIdRef.current && folderId === createdFolderIdRef.current)
       if (needsNewFolder) {
@@ -593,6 +596,7 @@ export function KanbanBoard({
   harnesses,
   models,
   defaults,
+  hasPersonalDefault,
   preferredModelId,
   preferredReasoningEffort,
   modelsLoading,
@@ -620,6 +624,7 @@ export function KanbanBoard({
   harnesses: HarnessEntry[]
   models: ModelItem[]
   defaults?: SessionDefaults
+  hasPersonalDefault?: boolean
   preferredModelId?: string
   preferredReasoningEffort?: ReasoningEffort | null
   modelsLoading: boolean
@@ -937,6 +942,7 @@ export function KanbanBoard({
         harnesses={harnesses}
         models={models}
         defaults={defaults}
+        hasPersonalDefault={hasPersonalDefault}
         preferredModelId={preferredModelId}
         preferredReasoningEffort={preferredReasoningEffort}
         modelsLoading={modelsLoading}

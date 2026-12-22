@@ -1006,6 +1006,7 @@ function App({ account, onAccountChange }: {
             harnesses={harnesses}
             models={models}
             defaults={composerDefaults}
+            hasPersonalDefault={Boolean(personalDefaults)}
             preferredModelId={account?.preferredModelId}
             preferredReasoningEffort={account?.preferredReasoningEffort}
             modelsLoading={modelsLoading}
