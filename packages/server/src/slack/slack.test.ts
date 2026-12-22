@@ -15,7 +15,8 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSessionRoutes } from "../routes/sessions.js"
 import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
-import { preferredModel, rememberModel } from "../session-defaults.js"
+import { preferredModel, rememberModel, writeSessionPreference } from "../session-defaults.js"
+import { ProfileStore } from "../profiles.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
@@ -826,6 +827,44 @@ test("a new Slack session starts on the model its owner last picked while the ga
   assert.equal(await opened(), "openai/gpt-5.4")
   offered = []
   assert.equal(await opened(), config.defaultModel)
+})
+
+test("new Slack threads use the linked person's profile unless it is unavailable or the message chooses settings", async () => {
+  const modelId = "openai/gpt-5.4"
+  let offered = [modelId]
+  const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, config,
+    async () => offered.map(id => ({ id, provider: "litellm" })))
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const profiles = new ProfileStore(store, new SecretBox(config.sessionSecret))
+  await profiles.save(user.id, "review", { harnessId: "codex", modelId })
+  const opened = async (text = "start a task") => {
+    const count = starts.length
+    await send(slackEvent(text, "channel"))
+    assert.equal(starts.length, count + 1)
+    const session = await store.getSession(starts.at(-1)!.sessionId)
+    return [session?.harnessId, session?.modelId]
+  }
+  await writeSessionPreference(store, user.subject, { kind: "profile", id: "review" })
+  assert.deepEqual(await opened(), ["codex", modelId])
+
+  const ownerId = "password-account"
+  await store.ensureUser({
+    id: ownerId, name: "Linked person", email: "linked@example.test", role: "member",
+    teamId: user.teamId, passwordHash: null, disabled: false, sessionEpoch: 0,
+    grantIds: [user.subject, user.id], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
+  await writeSessionPreference(store, ownerId, { kind: "profile", id: "review" })
+  assert.deepEqual(await opened(), ["codex", modelId])
+  assert.deepEqual(await opened("switch to claude code"), ["claude-code", config.defaultModel])
+  offered = []
+  assert.deepEqual(await opened(), ["claude-code", config.defaultModel])
+  offered = [modelId]
+  await profiles.remove(ownerId, "review")
+  assert.deepEqual(await opened(), ["claude-code", config.defaultModel])
+  await writeSessionPreference(store, ownerId, { kind: "harness", id: "codex" })
+  offered = ["openai/text-embedding-3-small", modelId]
+  assert.deepEqual(await opened(), ["codex", modelId])
 })
 
 test("a pending or abandoned relink keeps the current account and tool choice until redemption", async () => {
@@ -3370,7 +3409,7 @@ test("Slack approval follow-up notices use the web watch and honor Slack retry d
     createdAt: new Date().toISOString(), decidedAt: null, decidedBy: null,
   })
   turns.decideApproval = sessions.decideApproval.bind(sessions)
-  const sends: { sender: string; text: string; blocks?: unknown[] }[] = []
+  const sends: { sender: string; text: string; blocks?: readonly unknown[] }[] = []
   let limited = true
   const notices = new SlackNotices(store, new SecretBox(config.sessionSecret), workspace, async (_, target, text) => {
     sends.push({ sender: target.senderId, text: typeof text === "string" ? text : text.text,
@@ -4415,18 +4454,18 @@ test("Slack pickers and switches skip harnesses an admin disabled", async t => {
   turns.switchHarness = async () => assert.fail("a disabled harness must not switch")
   await store.putSetting("disabled_harnesses", { disabledHarnessIds: ["codex"] })
   assert.match((await send(reply("1700.101", "!agent codex", "U2")))!,
-    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `custom`\./)
+    /The Codex harness is disabled by an administrator\. Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `pi`, `custom`\./)
   assert.match((await send(reply("1700.102", "use codex", "U2")))!, /The Codex harness is disabled by an administrator/)
-  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `custom`\./)
+  assert.match((await send(reply("1700.103", "!agent", "U2")))!, /Available harnesses: `claude-code`, `hermes`, `antigravity`, `opencode`, `pi`, `custom`\./)
   const picker = (delivered.at(-1)!.blocks as Array<Record<string, unknown>>).find(block => block.block_id === `moyai_pick:${root}`)!
   const agents = await workspace.suggestOptions({
     type: "block_suggestion", team: { id: "T1" }, user: { id: "U2" }, channel: { id: "C1" },
     block_id: picker.block_id, action_id: "pick_agent", value: "",
   }, (await workspace.current())!)
-  assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "opencode", "custom"])
+  assert.deepEqual(agents.options?.map(option => option.value), ["claude-code", "hermes", "antigravity", "opencode", "pi", "custom"])
   // Re-enabling restores the full catalog without a restart.
   await store.putSetting("disabled_harnesses", null)
-  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`, `hermes`, `antigravity`, `opencode`, `custom`\./)
+  assert.match((await send(reply("1700.104", "!agent", "U2")))!, /Available harnesses: `claude-code`, `codex`, `hermes`, `antigravity`, `opencode`, `pi`, `custom`\./)
   assert.equal(starts.length, 1)
 })
 
@@ -4741,7 +4780,7 @@ test("signed suggestions search all three menus for the linked thread owner with
     block_id: `moyai_pick:${root}`, action_id: "pick_agent", value: "",
     channel: undefined, container: { type: "message", channel_id: "C1" },
   })
-  assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "opencode", "custom"])
+  assert.deepEqual(browse.options.map((item: { value: string }) => item.value), ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "custom"])
   await send(reply("1700.102", "!profile save fast", "U2"))
   const profiles = { block_id: `moyai_profile:${root}`, action_id: "pick_profile", value: "fable" }
   assert.equal((await suggest(profiles)).options[0].value, "fast")

@@ -23,6 +23,7 @@ import { extractTraceContext, getTracer, injectTraceHeaders, withSpan } from "..
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
+import { recordGatewayUse } from "../telemetry/usage.js"
 
 interface RunAccess extends LoginRef {
   connectorId?: string
@@ -279,6 +280,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             return gateway.skills.list(access.userId, input.query, input.offset, access.revision)
           }
           const archive = await gateway.skills.archive(access, input.skill)
+          recordGatewayUse(store, "skills")
           return reply.type("application/zip").send(archive)
         }
 
@@ -320,6 +322,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             jsonrpc: "2.0", id: rpc.id, result: { tools: [] },
           })
         }
+        if (rpc?.method === "tools/call") recordGatewayUse(store, "mcp")
         const relaySpan = getTracer().startSpan(
           spanName,
           {

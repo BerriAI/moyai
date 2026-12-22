@@ -158,6 +158,7 @@ export const moyaiMetrics = {
 export interface WithSpanOptions {
   kind?: SpanKind
   parentContext?: Context
+  earlyParent?: boolean
 }
 
 export async function withSpan<T>(
@@ -166,12 +167,17 @@ export async function withSpan<T>(
   fn: (span: Span, traceparent: string) => Promise<T>,
   options: WithSpanOptions = {},
 ): Promise<T> {
-  const parent = options.parentContext ?? context.active()
-  return getTracer().startActiveSpan(
-    name,
-    { kind: options.kind ?? SpanKind.INTERNAL, attributes },
-    parent,
-    async (span) => {
+  const tracer = getTracer()
+  let parent = options.parentContext ?? context.active()
+  if (options.earlyParent) {
+    const start = tracer.startSpan(`${name}.start`, { attributes }, parent)
+    start.end()
+    parent = trace.setSpan(parent, start)
+  }
+  const span = tracer.startSpan(name, { kind: options.kind ?? SpanKind.INTERNAL, attributes }, parent)
+  return context.with(
+    options.earlyParent ? parent : trace.setSpan(parent, span),
+    async () => {
       const traceparent = currentTraceparent(context.active()) ?? ""
       let statusExplicitlySet = false
       const originalSetStatus = span.setStatus.bind(span)

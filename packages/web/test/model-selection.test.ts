@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { beginProfileApply, draftAwaitingModels, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
 
 test("only the newest profile application stays current across async harness switches", async () => {
   const requests = new Map<string, symbol>()
@@ -82,6 +82,30 @@ test("does not submit the implicit catalog model before server defaults load", (
   assert.deepEqual(draftSessionOptions([{ id: selectedModel }], selectedModel, undefined, undefined, true, ""), {
     harnessId: undefined, modelId: undefined,
   })
+})
+
+test("a saved default prevents implicit submission while the harness catalog is pending or unavailable", () => {
+  const modelId = "openai/gpt-5.5"
+  const models = [{ id: modelId }]
+  const preference = { kind: "harness", id: "codex" } as const
+  const options = (choice?: { modelId: string }, defaults?: { harnessId: string; modelId: string }, failed = false) =>
+    draftSessionOptions(models, modelId, choice, defaults, true, "",
+      draftPreferenceCatalogStatus(preference, choice, defaults, failed))
+
+  assert.throws(() => options(), /default is still loading/)
+  assert.throws(() => options(undefined, undefined, true), /Couldn’t load your session default/)
+  assert.deepEqual(options({ modelId }, undefined, true), { harnessId: undefined, modelId })
+  const defaults = { harnessId: "codex", modelId }
+  assert.deepEqual(options(undefined, defaults), defaults)
+  assert.equal(draftPreferenceCatalogStatus(null, undefined, undefined, false), undefined)
+})
+
+test("a saved profile stays pending after the harness catalog loads", () => {
+  const profile = { kind: "profile", id: "review" } as const
+  const defaults = { harnessId: "codex", modelId: "openai/gpt-5.5" }
+  assert.equal(draftPreferenceCatalogStatus(profile, undefined, defaults, false, true), "loading")
+  assert.equal(draftPreferenceCatalogStatus(profile, undefined, defaults, false, false), undefined)
+  assert.equal(draftPreferenceCatalogStatus(profile, defaults, defaults, false, true), undefined)
 })
 
 test("holds the first prompt while models load instead of rejecting it", () => {

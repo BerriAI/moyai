@@ -4,7 +4,7 @@ import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } fro
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { slackClient } from "./client.js"
-import { definitelyRejected, digestOf, type Receipt } from "./delivery.js"
+import { definitelyRejected, digestOf, slackDeliveryPolicy, type Receipt } from "./delivery.js"
 import { dmSessionMetadata, dmSessionTag } from "./dm-metadata.js"
 import { slackAccessErrors, SlackInstallationError } from "./errors.js"
 import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
@@ -23,8 +23,11 @@ import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { HarnessPolicyConfig } from "../harness-policy.js"
 import type { Store } from "../db/store.js"
-import { stripTrailingSlashes } from "../gateway/url.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, signInBlocks, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, WorkspaceAccessRevoked, WorkspaceError, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
+import { AgentChatSurface } from "../agentchat/surface.js"
+import type { AgentChatReceipt, AgentChatReply, ConversationRef } from "../agentchat/types.js"
+import { slackDefinition } from "./definition.js"
+import { signInBlocks, slackBlocks } from "./cards.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -313,9 +316,14 @@ function threadProgress(write: (status: ThreadStatus | undefined) => Promise<voi
   }
 }
 
-export class SlackWorkspace {
+/**
+ * Slack's AgentChat surface. It fills in the outbound hooks (sendReply,
+ * editReply, isRejected) and keeps its own intake, because Slack adds OAuth
+ * installs, managed bot apps, interactions, steering and native thread status
+ * on top of the shared chat loop.
+ */
+export class SlackWorkspace extends AgentChatSurface {
   readonly managed: ManagedApps
-  readonly messages: WorkspaceMessages
   private readonly threads: SlackThreadEvents
   private readonly notices: SlackNotices
   private readonly inbox: SlackInbox
@@ -326,16 +334,13 @@ export class SlackWorkspace {
   readonly redirectUrl: string
   private readonly commands: SlackSessionCommands
   private readonly profiles: ProfileStore
-  private readonly box: SecretBox
   private readonly sessionSecret: string
-  private readonly publicUrl: string
   private readonly providedApp?: SlackAppCredentials
-  private readonly abort = new AbortController()
   private timer?: NodeJS.Timeout
   private refreshing?: { installation: string; promise: Promise<string> }
 
   constructor(
-    private readonly store: Store,
+    store: Store,
     config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp"> & HarnessPolicyConfig,
     sessions: SlackWorkspaceSessions,
     login?: SenderLogin,
@@ -350,15 +355,13 @@ export class SlackWorkspace {
     private readonly respondInteraction = respondToInteraction,
     listEfforts?: SlackEffortCatalog,
   ) {
+    super(slackDefinition, store, config, sessions, { login, isActive, listModels })
     this.sessionSecret = config.sessionSecret
     this.providedApp = config.slackApp
-    this.box = new SecretBox(config.sessionSecret)
-    this.publicUrl = stripTrailingSlashes(config.publicUrl)
     this.managed = new ManagedApps(store, this.box, this, this.publicUrl, this.sessionSecret)
     this.eventsUrl = `${this.publicUrl}${slackEventsPath}`
     this.interactiveUrl = `${this.publicUrl}/hooks/slack/interactive`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
-    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, listModels)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this), sessions)
     this.profiles = new ProfileStore(store, this.box)
@@ -791,13 +794,40 @@ export class SlackWorkspace {
 
   /** Rewrites one of the bot's own messages, e.g. flipping a Connect card to its connected state. */
   async updateMessage(installation: string, channel: string, ts: string, text: string) {
-    const bot = await this.botClient(installation)
+    await this.editReply(
+      { ref: { surface: "slack", installation, conversation: channel, direct: channel.startsWith("D") }, messageId: ts },
+      { text: formatSlackReply(text) },
+    )
+  }
+
+  // AgentChat hooks ----------------------------------------------------------
+
+  async sendReply(ref: ConversationRef, reply: AgentChatReply): Promise<AgentChatReceipt> {
+    const token = await this.activeBotToken(ref.installation)
+    if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
+    const { text, blocks } = slackBlocks(reply)
+    const ts = await this.deliver(token, { channel: ref.conversation, threadTs: ref.thread, senderId: "" }, text, undefined, blocks)
+    return { ref, ...(ts && { messageId: ts }) }
+  }
+
+  override async editReply(receipt: AgentChatReceipt, reply: AgentChatReply) {
+    if (!receipt.messageId) throw new WorkspaceError("Slack did not confirm the message update.")
+    const bot = await this.botClient(receipt.ref.installation)
+    const { text, blocks } = slackBlocks(reply)
     const updated = await bot.chat.update({
-      channel, ts, text: formatSlackReply(text),
+      channel: receipt.ref.conversation, ts: receipt.messageId, text,
       // chat.update keeps existing blocks unless they are replaced; always send a replacement.
-      blocks: [],
+      blocks: blocks ?? [],
     })
     if (!updated.ok) throw new WorkspaceError("Slack did not confirm the message update.")
+  }
+
+  isRejected(error: unknown) {
+    return slackDeliveryPolicy.rejected(error)
+  }
+
+  override rejectionMessage(error: unknown) {
+    return slackDeliveryPolicy.rejection?.(error)
   }
 
   private async activeBotToken(expectedInstallation: string): Promise<string | null> {
@@ -1020,7 +1050,7 @@ export class SlackWorkspace {
     const { token, author } = await this.replyIdentity(installation, managedBotId)
     if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
-    const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
+    const { text, blocks } = slackBlocks(reply)
     if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks, author, sessionId)
     else await this.deliverEphemeral(token, target, text, link, blocks, author)
   }
@@ -1492,7 +1522,7 @@ export class SlackWorkspace {
     await this.interactions.recover()
   }
 
-  start() {
+  override start() {
     const tick = async () => {
       await this.recover().catch(error => slackDecision({}, "failed", "recovery_error", { error }))
       if (!this.abort.signal.aborted) this.timer = setTimeout(tick, 15_000).unref()
@@ -1500,8 +1530,8 @@ export class SlackWorkspace {
     void tick()
   }
 
-  async close() {
+  override async close() {
     clearTimeout(this.timer)
-    this.abort.abort()
+    await super.close()
   }
 }

@@ -1,4 +1,5 @@
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
+  slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
 import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
 const imageLocalReasons = [
@@ -19,6 +20,10 @@ const imageClasses = new Set<string>([
 const slackFileClasses = new Set<string>(slackFileErrorClasses)
 const githubChecksClasses = new Set<string>(githubChecksErrorClasses)
 
+const waitErrorClasses = ["wait.invalid_watch_input", "wait.watch_capacity", "wait.watch_file_rejected", "wait.watch_cancelled"] as const
+export type WaitErrorClass = typeof waitErrorClasses[number]
+const waitClasses = new Set<string>(waitErrorClasses)
+
 const slackAvatarErrorClasses = [
   "slack.avatar_invalid_arguments", "slack.avatar_access_denied", "slack.avatar_user_not_found",
   "slack.avatar_missing_scope", "slack.avatar_rate_limited", "slack.avatar_transfer_failed",
@@ -28,22 +33,35 @@ const browserNavigationErrorClasses = [
   "computer.browser_navigation_timeout", "computer.browser_navigation_network_error",
   "computer.browser_navigation_failed",
 ] as const
-type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass |
+const computerErrorClasses = [
+  "computer.desktop_busy", "computer.desktop_acquire_failed", "computer.desktop_action_failed",
+  "computer.capture_failed", "computer.cancelled", "computer.browser_timeout",
+  "computer.browser_action_failed", "computer.handoff_failed",
+  "computer.desktop_observation_required", "computer.handoff_pending", "computer.desktop_closed",
+] as const
+export type ComputerErrorClass = typeof computerErrorClasses[number]
+const computerClasses = new Set<string>(computerErrorClasses)
+
+type ToolErrorClass = ImageErrorClass | SlackFileErrorClass | ArtifactErrorClass | ComputerErrorClass | WaitErrorClass |
   typeof slackAvatarErrorClasses[number] | typeof browserNavigationErrorClasses[number]
 
 const slackAvatarClasses = new Set<string>(slackAvatarErrorClasses)
-const browserNavigationClasses = new Set<string>(browserNavigationErrorClasses)
+const browserClasses = new Set<string>([...browserNavigationErrorClasses, ...computerErrorClasses])
 const toolClasses = new Map([
   ["mcp__images__generate_image", imageClasses],
   ["images: generate_image", imageClasses],
+  ["mcp__wait__wait_for_task", waitClasses],
+  ["wait: wait_for_task", waitClasses],
   ["mcp__slack_files__send_file", slackFileClasses],
   ["slack_files: send_file", slackFileClasses],
   ["mcp__moyai__github_pr_checks", githubChecksClasses],
   ["moyai: github_pr_checks", githubChecksClasses],
   ["mcp__slack_files__download_profile_picture", slackAvatarClasses],
   ["slack_files: download_profile_picture", slackAvatarClasses],
-  ["mcp__computer__browser", browserNavigationClasses],
-  ["Computer · browser", browserNavigationClasses],
+  ["mcp__computer__browser", browserClasses],
+  ["Computer · browser", browserClasses],
+  ...["Computer", "Computer · desktop", "Computer · capture", "Computer · request_handoff"]
+    .map(name => [name, computerClasses] as const),
 ])
 for (const [action, reasons] of Object.entries(githubActionFailures)) {
   const classes = new Set(reasons.map(reason => `github.${action}_${reason}`))
@@ -55,6 +73,14 @@ const slackClasses = new Set<string>(slackToolErrorClasses)
 for (const name of Object.values(slackToolNames)) {
   toolClasses.set("mcp__slack__" + name, slackClasses)
   toolClasses.set("slack: " + name, slackClasses)
+}
+
+const orchestrationClasses = new Set<string>(orchestrationToolErrorClasses)
+for (const feature of Object.values(PLATFORM_TOOLS_CATALOG.features)) {
+  for (const { name } of feature.tools) {
+    toolClasses.set("mcp__orchestration__" + name, orchestrationClasses)
+    toolClasses.set("orchestration: " + name, orchestrationClasses)
+  }
 }
 
 const maxClassLength = Math.max(...[artifactClasses, ...toolClasses.values()].flatMap(classes => [...classes].map(value => value.length)))

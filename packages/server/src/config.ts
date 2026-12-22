@@ -169,6 +169,13 @@ const ConfigSchema = z.object({
     clientSecret: z.string().min(1),
     signingSecret: z.string().min(1),
   }).optional(),
+  /** Microsoft Teams bot (Azure Bot registration). Off unless both ID and password are set. */
+  teams: z.object({
+    appId: z.string().min(1),
+    appPassword: z.string().min(1),
+    tenantId: z.string().min(1).optional(),
+    allowedTenants: z.array(z.string().min(1)),
+  }).optional(),
   webhookSecret: z.string().min(1).optional(),
   // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
   a2aSecret: z.string().min(1).optional(),
@@ -301,6 +308,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     slackSigningSecret: env.SLACK_SIGNING_SECRET || undefined,
     slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }
+      : undefined,
+    teams: env.TEAMS_APP_ID?.trim() && env.TEAMS_APP_PASSWORD
+      ? {
+        appId: env.TEAMS_APP_ID.trim(), appPassword: env.TEAMS_APP_PASSWORD,
+        tenantId: env.TEAMS_TENANT_ID?.trim() || undefined,
+        // The home tenant is always accepted; TEAMS_ALLOWED_TENANTS adds others.
+        allowedTenants: [...new Set([env.TEAMS_TENANT_ID?.trim(), ...parseIdList(env.TEAMS_ALLOWED_TENANTS)].filter(id => !!id))] as string[],
+      }
       : undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
     a2aSecret: env.MOYAI_A2A_SECRET || undefined,

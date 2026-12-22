@@ -1,7 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
-import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand } from "@moyai/shared"
+import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
 import type { Approval, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
@@ -21,10 +21,9 @@ import { SessionView } from "./components/SessionView"
 import { activeOrQueuedRunId } from "./components/composerState"
 import { createSessionTimeline, selectCompactionStartedAt } from "./components/sessionTimeline"
 import {
-  AutomationsPanel,
   BotsPanel,
   IntegrationsPanel,
-  OutcomesPanel,
+  OutcomeDetailPanel,
 } from "./components/Panels"
 import { ApiError, api, startBacklogTask, subscribeSessionEvents, subscribeSessions, type MessageFiles, type ModelItem, type SessionDefaults, type StreamState } from "./v2-api"
 import {
@@ -36,7 +35,7 @@ import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSec
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { computeFollowUpRuns } from "./sessionQueue"
-import { beginProfileApply, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
+import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
 import { runStartupFetches } from "./startup"
 import { refreshRecentSessions, refreshSessionDetailAndList, sessionAlertMessage } from "./sessionAlerts"
@@ -189,6 +188,7 @@ function App({ account, onAccountChange }: {
   const [gatewayRevision, setGatewayRevision] = React.useState<string | null>(null)
 
   const [defaults, setDefaults] = React.useState<SessionDefaults>()
+  const [harnessCatalogFailed, setHarnessCatalogFailed] = React.useState(false)
   const [draftChoice, setDraftChoice] = React.useState<Partial<SessionDefaults>>()
   const refreshHarnessCatalog = React.useMemo(() => createCatalogRefresher(api.harnesses, result => {
     setHarnesses(result.harnesses)
@@ -197,10 +197,6 @@ function App({ account, onAccountChange }: {
     setDraftChoice(choice => retainEnabledDraftChoice(result.harnesses, choice))
   }), [])
   const [sessionChoice, setSessionChoice] = React.useState<SessionDefaults>(initialDefaults)
-  // A new session starts on the model this person last picked, while their gateway still offers it.
-  const draft = resolveDraftChoice(models, draftChoice, account?.preferredModelId)
-  const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
-    ? sessionChoice : selectDraftDefaults(models, defaults ?? initialDefaults, draft)
   const accountId = account?.id
   const [profileState, setProfileState] = React.useState<{ owner?: string; profiles: SessionProfiles }>()
   const [appliedProfile, setAppliedProfile] = React.useState<AppliedProfile>()
@@ -208,6 +204,12 @@ function App({ account, onAccountChange }: {
   const [profileError, setProfileError] = React.useState("")
   const profileRequest = React.useRef(0)
   const profiles = profileState?.owner === accountId ? profileState?.profiles : undefined
+  const personalDefaults = defaults && resolveSessionPreference(account?.sessionPreference, defaults,
+    id => harnesses.some(harness => harness.id === id), models, profiles)
+  const composerDefaults = personalDefaults ?? defaults
+  const draft = resolveDraftChoice(models, draftChoice, personalDefaults ? undefined : account?.preferredModelId)
+  const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
+    ? sessionChoice : selectDraftDefaults(models, composerDefaults ?? initialDefaults, draft)
   const refreshProfiles = React.useCallback(async () => {
     if (!accountId) return
     const request = ++profileRequest.current
@@ -220,7 +222,7 @@ function App({ account, onAccountChange }: {
     }
   }, [accountId])
   React.useEffect(() => {
-    if (activeTab === "sessions" || activeTab === "settings") void refreshProfiles()
+    if (activeTab === "sessions" || activeTab === "settings" || activeTab === "board") void refreshProfiles()
     window.addEventListener("focus", refreshProfiles)
     return () => {
       ++profileRequest.current
@@ -242,6 +244,10 @@ function App({ account, onAccountChange }: {
   const recentSessionsGeneration = React.useRef(0)
   const [modelError, setModelError] = React.useState("")
   const [modelsLoading, setModelsLoading] = React.useState(true)
+  const awaitingPersonalProfile = account?.sessionPreference?.kind === "profile" && !profiles && !profileError
+  const personalDefaultStatus = draftPreferenceCatalogStatus(account?.sessionPreference, undefined, defaults, harnessCatalogFailed, awaitingPersonalProfile)
+  const preferenceCatalogStatus = draftChoice ? undefined : personalDefaultStatus
+  const awaitingPersonalDefault = !activeSessionId && preferenceCatalogStatus === "loading"
   const modelFor = (harness: string) => modelForHarness(models, harness)
   const setSelectedHarness = (harness: string) => {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
@@ -253,8 +259,8 @@ function App({ account, onAccountChange }: {
       return
     }
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
+    else setDraftChoice(current => ({ ...current, modelId }))
     // The pick is also this person's starting model for new web and Slack sessions.
-    setDraftChoice(current => ({ ...current, modelId }))
     if (!account) return
     onAccountChange({ preferredModelId: modelId })
     api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId)
@@ -417,11 +423,15 @@ function App({ account, onAccountChange }: {
     let cancelled = false
     setModelError("")
     setModelsLoading(true)
+    setHarnessCatalogFailed(false)
     const failed = (error: unknown) => {
       if (!cancelled) setModelError(error instanceof Error ? error.message : String(error))
     }
     const catalog = Promise.all([
-      refreshHarnessCatalog(() => !cancelled).catch(failed),
+      refreshHarnessCatalog(() => !cancelled).catch(error => {
+        if (!cancelled) setHarnessCatalogFailed(true)
+        failed(error)
+      }),
       api.models().then((r) => {
         if (cancelled) return
         setModelsLoading(false)
@@ -806,7 +816,7 @@ function App({ account, onAccountChange }: {
       return
     }
     if (!activeSessionId) {
-      const options = draftSessionOptions(models, selectedModel, draft, defaults, Boolean(account), modelError)
+      const options = draftSessionOptions(models, selectedModel, draft, composerDefaults, Boolean(account), modelError, preferenceCatalogStatus)
       await openCreatedSession(() => api.createSession({
         prompt, mentions,
         ...options,
@@ -958,7 +968,7 @@ function App({ account, onAccountChange }: {
             approvals={approvals}
             harnesses={harnesses}
             models={models}
-            modelsLoading={modelsLoading}
+            modelsLoading={modelsLoading || awaitingPersonalDefault}
             selectedHarness={selectedHarness}
             selectedModel={selectedModel}
             profiles={profiles}
@@ -1045,8 +1055,9 @@ function App({ account, onAccountChange }: {
             folders={folders}
             harnesses={harnesses}
             models={models}
-            defaults={defaults}
+            defaults={composerDefaults}
             modelsLoading={modelsLoading}
+            personalDefaultStatus={personalDefaultStatus}
             modelError={modelError}
             signedIn={Boolean(account)}
             scope={boardScope}
@@ -1086,44 +1097,28 @@ function App({ account, onAccountChange }: {
             <EmptyState title="Skills unavailable" description="Skills aren’t enabled for this account." />
           </div></div>
         )}
-        {route.tab === "bots" && (
+        {route.tab === "bots" && route.outcomeId && (
+          <OutcomeDetailPanel
+            id={route.outcomeId}
+            onBack={() => navigate({ ...route, outcomeId: null })}
+            onOpenSession={(id) => {
+              navigateSession(id)
+              void refreshSessions().catch(() => {})
+            }}
+          />
+        )}
+        {route.tab === "bots" && !route.outcomeId && (
           <BotsPanel
             accountId={accountId}
             toolsEnabled={account?.skillsEnabled}
             openError={botsOpenError}
             search={route.q}
             onSearchChange={q => navigate({ ...route, q }, { replace: true })}
+            onSelectOutcome={outcomeId => navigate({ ...route, outcomeId })}
+            archived={route.archived}
+            onArchivedChange={(archived, q = route.q) => navigate({ ...route, archived, q }, { replace: true })}
             onOpenSession={(id) => {
               setSessionsCollapsed(false)
-              navigateSession(id)
-              void refreshSessions().catch(() => {})
-            }}
-          />
-        )}
-        {route.tab === "outcomes" && (
-          <OutcomesPanel
-            outcomeId={route.outcomeId}
-            onSelect={outcomeId => navigate({ tab: "outcomes", outcomeId })}
-            onOpenSession={(id) => {
-              navigateSession(id)
-              void refreshSessions().catch(() => {})
-            }}
-          />
-        )}
-        {route.tab === "automations" && (
-          <AutomationsPanel
-            search={route.q}
-            filter={route.filter}
-            onSearchChange={q => navigate({ ...route, q }, { replace: true })}
-            onFilterChange={filter => navigate({ ...route, filter })}
-            onClearFilters={() => {
-              const current = routeRef.current
-              if (current.tab === "automations") {
-                navigate({ ...current, q: "", filter: "all" }, { replace: current.filter === "all" })
-              }
-            }}
-            onStartChat={() => navigateSession(null)}
-            onOpenSession={(id) => {
               navigateSession(id)
               void refreshSessions().catch(() => {})
             }}
@@ -1179,7 +1174,7 @@ function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackRetur
   return <GatewaySignIn>{(account, update) => {
     if (!slack) return <App account={account} onAccountChange={update} />
     const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
-    return slack.signIn ? <SlackSignIn {...props} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
+    return slack.signIn ? <SlackSignIn {...props} surface={slack.surface} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
   }}</GatewaySignIn>
 }
 
