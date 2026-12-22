@@ -38,7 +38,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
     "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
-    "cloud-access", "gateway", "harnesses", "session-defaults", "profiles", "feedback",
+    "cloud-access", "gateway", "harnesses", "profiles", "feedback",
   ]) {
     const path = "/settings/" + section
     assert.deepEqual(parseAppRoute(path), { tab: "settings", section })
@@ -58,6 +58,7 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/integrations?tab=connectors", "/integrations"], ["/integrations?tab=unknown", "/integrations"],
     ["/skills/%E0%A4%A?q=check", "/skills?q=check"], ["/skills/name/?q=list-only", "/skills/name"],
     ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"],
+    ["/settings/session-defaults", "/settings/harnesses"],
     ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
   ]) {
     const { pathname, search } = new URL(path, base)
