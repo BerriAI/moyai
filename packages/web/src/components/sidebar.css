@@ -101,8 +101,14 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-state[data-tone="finished"] { color: var(--ui-success); }
 .sidebar-session[data-tone="working"] .session-title, .sidebar-session[data-tone="attention"] .session-title { font-weight: 560; }
 .sidebar-session[data-tone="quiet"] .session-title { color: color-mix(in srgb, var(--ui-foreground) 82%, transparent); font-weight: 450; }
-.session-prs { display: inline-flex; align-items: center; gap: 3px; color: var(--ui-pr, #8250df); font-variant-numeric: tabular-nums; }
-html[data-theme="dark"] .session-prs { color: #b392f0; }
+.session-prs, .session-prs > span { display: inline-flex; align-items: center; font-variant-numeric: tabular-nums; }
+.session-prs { gap: 6px; }
+.session-prs > span { gap: 3px; }
+/* Same colors GitHub uses, so the state reads without a label: green open, purple merged, red closed. */
+.session-prs > [data-status="open"] { color: var(--ui-success); }
+.session-prs > [data-status="merged"] { color: var(--ui-pr, #8250df); }
+.session-prs > [data-status="closed"] { color: var(--ui-danger); }
+html[data-theme="dark"] .session-prs > [data-status="merged"] { color: #b392f0; }
 .session-spinner { color: var(--ui-accent) !important; animation: session-spin 1s linear infinite; }
 @keyframes session-spin { to { rotate: 360deg; } }
 @media (prefers-reduced-motion: reduce) { .session-spinner { animation: none; } }

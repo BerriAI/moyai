@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitPullRequest, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
+import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
@@ -135,13 +135,26 @@ function ActionsMenu({ name, children }: { name: string; children: React.ReactNo
   </DropdownMenu.Root>
 }
 
+const pullRequestStates = [
+  { status: "open", Icon: GitPullRequest },
+  { status: "merged", Icon: GitMerge },
+  { status: "closed", Icon: GitPullRequestClosed },
+] as const
+
+/** Open, merged, and closed counts, in that order, skipping states the session has none of. */
+function pullRequestCounts(session: Session) {
+  return pullRequestStates
+    .map(state => ({ ...state, count: session.pullRequests?.filter(pr => pr.status === state.status).length ?? 0 }))
+    .filter(state => state.count > 0)
+}
+
 function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
   row: Row; child?: boolean
 }) {
   const showSlackSource = isSlack && !child
   useMinuteClock() // Re-render each minute; rowState reads the current time itself.
   const { tone, label } = rowState(session, sent)
-  const prs = session.pullRequests?.length ?? 0
+  const prs = pullRequestCounts(session)
   const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />
   return <div className="sidebar-session" data-tone={tone}>
     <button className="sidebar-session-link" onClick={() => onOpen(session.id)}
@@ -154,8 +167,11 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       <span className="session-byline">
         <time className="session-state" data-tone={tone} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
-        {prs > 0 && <span className="session-prs" aria-label={`${prs} pull request${prs === 1 ? "" : "s"}`}>
-          <GitPullRequest size={12} aria-hidden />{prs}</span>}
+        {prs.length > 0 && <span className="session-prs">
+          {prs.map(({ status, count, Icon }) => <span key={status} data-status={status}
+            aria-label={`${count} ${status} pull request${count === 1 ? "" : "s"}`} title={`${count} ${status}`}>
+            <Icon size={12} aria-hidden />{count}</span>)}
+        </span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
     </button>
