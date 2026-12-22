@@ -1,6 +1,6 @@
 import React from "react"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, LoaderCircle, Route, Slack, Square, WifiOff } from "lucide-react"
-import { ATTACHMENT_PROMPT, feedbackCommand, slackTitle } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, feedbackCommand, sessionTitle } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
 import type { Approval, HarnessEntry, Mention, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -251,8 +251,7 @@ export function SessionView({
 
   const slackSession = Boolean(session && slack.has(session.id))
   React.useEffect(() => {
-    const title = session && (slackSession && !session.titleEdited ? slackTitle(session.title, slackHeading) : session.title)
-    document.title = session ? `${title} · Moyai` : "New session · Moyai"
+    document.title = session ? `${sessionTitle(session, slackSession, slackHeading)} · Moyai` : "New session · Moyai"
   }, [session, slackSession, slackHeading])
 
   React.useEffect(() => {
@@ -461,14 +460,15 @@ export function SessionView({
     setDetailsOpen(!showDetails)
   }
   const isSlack = slack.has(session.id)
-  const title = botChat.bot?.name ?? (isSlack && !session.titleEdited ? slackTitle(session.title, slackHeading) : session.title)
+  const title = botChat.bot?.name ?? sessionTitle(session, isSlack, slackHeading)
+  const parentTitle = parent && sessionTitle(parent, slack.has(parent.id))
   return (
     <div className="conversation">
       <header className="topbar">
         <div className="session-heading">
           {parent && !session.taskKey && <>
-            <button type="button" className="parent-crumb" title={`Open parent session: ${parent.title}`}
-              onClick={() => onSelectSession(parent.id)}>{parent.title}</button>
+            <button type="button" className="parent-crumb" title={`Open parent session: ${parentTitle}`}
+              onClick={() => onSelectSession(parent.id)}>{parentTitle}</button>
             <ChevronRight size={13} className="crumb-separator" aria-hidden />
           </>}
           <h1 title={slackHeading && isSlack ? undefined : title}>

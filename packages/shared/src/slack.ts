@@ -1,5 +1,6 @@
 import { z } from "zod"
 import type { Session } from "./sessions.js"
+import { displayTitle } from "./session-title.js"
 
 export const slackToolNames = {
   listChannels: "list_channels",
@@ -273,29 +274,14 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-/** A Slack session title without the source prefix, a leading bot mention or raw Slack markup. */
-export function slackTitle(title: string, page?: Pick<SlackThreadPage, "botUserId" | "users">) {
-  const bot = page?.botUserId
-  const text = title.replace(/^Slack · /, "")
-  // Saved titles usually have the bot mention stripped already, so only drop a leading mention known to be the bot.
-  const lead = bot ? text.replace(new RegExp(`^<@${bot}(?:\\|[^<>]*)?>\\s*`), "") : text
-  // Titles saved since readable titles hold plain text; only older raw titles carry markup or entities.
-  const raw = /<(?:[@#!]|[a-z]+:)|&(?:lt|gt|amp);/.test(text)
-  const clean = (value: string) => {
-    if (!raw) return value.trim()
-    // Decode entities last so text the user typed as escaped brackets is kept, not read as markup.
-    return value
-      .replace(/<@([UW][A-Z0-9]+)(?:\|([^<>]*))?>/g, (_, id: string, label?: string) =>
-        id === bot ? "@Moyai" : `@${page?.users?.[id] ?? label ?? id}`)
-      .replace(/<#[A-Z0-9]+\|([^<>]+)>/g, "#$1")
-      .replace(/<#[A-Z0-9]+>|<![^<>]*>/g, "")
-      .replace(/<(?:mailto:)?([a-z]+:[^<>|]+|[^<>|@\s]+@[^<>|\s]+)(?:\|([^<>]+))?>/g, (_, target: string, label?: string) => label ?? target)
-      // An older title limit could cut a tag in half.
-      .replace(/<(?:@[UW][A-Z0-9]+|#[CG][A-Z0-9]+|![\w^]+|[a-z]+:)[^<>]*$/, "")
-      .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
-      .replace(/\s+/g, " ").trim()
-  }
-  return clean(lead) || clean(text) || text
+/** A session title as the web app shows it, with Slack mentions named when the thread page has loaded their names. */
+export function sessionTitle(session: Pick<Session, "title" | "titleEdited" | "lastUserMessage">, slack: boolean, page?: Pick<SlackThreadPage, "botUserId" | "users">) {
+  if (session.titleEdited) return session.title
+  const users = page?.users
+  // Unnamed mentions, including the bot's, are left for displayTitle to drop.
+  const title = slack && users ? session.title.replace(/<@([UW][A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id: string) =>
+    id !== page.botUserId && users[id] ? `@${users[id]}` : tag) : session.title
+  return displayTitle(title, slack, session.lastUserMessage?.text ?? "")
 }
 
 /** The Slack link for a session's thread, or its DM when there is no thread. */

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { test } from "node:test"
 import {
   SLACK_COMMAND_KEYWORDS, SLACK_COMMANDS_SUMMARY, reviewSlackManifest, slackCredentialFormState,
-  slackMessageUrl, slackThreadUrl, slackTitle, slackVisibleText,
+  slackMessageUrl, sessionTitle, slackThreadUrl, slackVisibleText,
   slackInstallScopes, slackManagerScopes, slackBotEvents, slackManagedBotScopes, slackManagedBotEvents,
 } from "./slack.js"
 
@@ -147,17 +147,14 @@ test("Slack command summary documents every supported command keyword", () => {
   assert.match(SLACK_COMMANDS_SUMMARY, /`link` or `unlink`/)
 })
 
-test("Slack session titles drop the bot mention and show mentioned names", () => {
-  const title = "<@U0BOT> why is <@U0KRRISH> help debug"
-  assert.equal(slackTitle(title, { botUserId: "U0BOT", users: { U0KRRISH: "Krrish" } }), "why is @Krrish help debug")
-  assert.equal(slackTitle(`Slack · ${title}`), "@U0BOT why is @U0KRRISH help debug")
-  assert.equal(slackTitle("Slack · <@U9> review this"), "@U9 review this")
-  assert.equal(slackTitle("<!here> ping <!subteam^S1> in <#C1> about <@U9|dana> and <@U0KRR", { botUserId: "U0BOT" }), "ping in about @dana and")
-  assert.equal(slackTitle("Slack · why does &lt;@foo&gt; break"), "why does <@foo> break")
-  assert.equal(slackTitle("Slack · compare a <@ b"), "compare a <@ b")
-  assert.equal(slackTitle("Slack · a <b> & c"), "a <b> & c")
-  assert.equal(slackTitle("email <mailto:a@b.co|a@b.co> about <https://x.dev/a|docs> and <https://cut.dev/lo"), "email a@b.co about docs and")
-  assert.equal(slackTitle("<@U0BOT>", { botUserId: "U0BOT" }), "@Moyai")
+test("Slack session titles name known mentions and otherwise match the sidebar cleanup", () => {
+  const session = { title: "Slack · <@U0BOT> why is <@U0KRRISH> help debug" }
+  const page = { botUserId: "U0BOT", users: { U0BOT: "Moyai", U0KRRISH: "Krrish" } }
+  assert.equal(sessionTitle(session, true, page), "why is @Krrish help debug")
+  assert.equal(sessionTitle(session, true), "why is help debug")
+  assert.equal(sessionTitle({ title: "<!subteam^S1|@eng> see <https://cut.dev/lo" }, true, page), "@eng see cut.dev")
+  assert.equal(sessionTitle({ title: "*Dana* [9:05 AM] <@U0KRRISH> fix it" }, true, page), "@Krrish fix it")
+  assert.equal(sessionTitle({ title: "<@U0KRRISH> raw", titleEdited: true }, true, page), "<@U0KRRISH> raw")
   assert.equal(slackThreadUrl({ channel: "C1", threadTs: "1.2" }), "https://slack.com/archives/C1/p12")
   assert.equal(slackThreadUrl({ channel: "D1" }), "https://slack.com/archives/D1")
 })
