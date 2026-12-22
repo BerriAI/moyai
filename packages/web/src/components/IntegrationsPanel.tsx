@@ -65,7 +65,8 @@ export function IntegrationsPanel({
   const latestQueryChange = React.useRef(onQueryChange)
   latestQueryChange.current = onQueryChange
   const mounted = React.useRef(true)
-  React.useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  // Layout effect: its cleanup runs in the commit that removes the panel, not later like a passive effect.
+  React.useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   const installed = (message: string) => {
     setNotice(message)
     if (mounted.current) latestQueryChange.current("")
