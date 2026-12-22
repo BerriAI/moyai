@@ -304,7 +304,7 @@ export const SLACK_COMMANDS_SUMMARY =
   "`!allow @teammate` and `!revoke @teammate` (change who can steer), " +
   "`!goal <objective>` (work an objective persistently until it is met), with `!goal` or `!goal status`, `!goal pause`, `!goal resume`, and `!goal cancel` to inspect or control it, " +
   "`!pin` and `!unpin` (pin this session in the sender’s own Moyai sidebar), " +
-  "`!flag <what you expected>` (flag this session for admin review; alias `!feedback`), and " +
+  "`!flag <what you expected>` (send feedback to PostHog; alias `!feedback`), and " +
   "`!help` (list commands; alias `!commands`). " +
   "Send `@Moyai sleep` to pause replies in this thread; the bot confirms with a 💤 reaction on that message. Mention the bot again to resume. " +
   "In a thread without a session yet, mentioning the bot with `!model`, `!harness <harness> [model-id]`, or `!profile <name>` (for example `@Moyai !model`) starts a session with that setup. " +

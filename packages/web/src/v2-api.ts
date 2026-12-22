@@ -62,9 +62,7 @@ import type {
   TeamsStatus,
   TeamsSetupView,
   AuthOptions,
-  FeedbackStatus,
   MoyaiUser,
-  SessionFeedbackSummary,
   EntraConnectResult,
   EntraConnectStart,
   SsoSettingsView,
@@ -112,6 +110,12 @@ export interface TelemetrySettingsView {
   enabled: boolean
   /** False when this server can't run the daily heartbeat (no DATABASE_URL). */
   available: boolean
+}
+
+export interface PostHogSettingsView {
+  enabled: boolean
+  host: string
+  hasProjectKey: boolean
 }
 
 export interface SessionDefaults {
@@ -259,6 +263,9 @@ export const api = {
   telemetrySettings: () => req<TelemetrySettingsView>("/api/admin/settings/telemetry"),
   saveTelemetrySettings: (enabled: boolean) =>
     req<TelemetrySettingsView>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  postHogSettings: () => req<PostHogSettingsView>("/api/admin/settings/posthog"),
+  savePostHogSettings: (body: { enabled: boolean; host: string; projectKey?: string | null }) =>
+    req<PostHogSettingsView>("/api/admin/settings/posthog", { method: "PUT", body: JSON.stringify(body) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
@@ -394,17 +401,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content, modelId, reasoningEffort, mentions, operationKey, ...uploads }),
     }),
-  sendSessionFeedback: (sessionId: string, expectations: string) =>
-    req<{ feedback: SessionFeedbackSummary }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
+  sendSessionFeedback: async (sessionId: string, expectations: string): Promise<{ outcome: "sent" | "disabled" | "failed" }> => {
+    const { outcome } = await req<{ outcome: "sent" | "disabled" | "failed" }>(`/api/sessions/${encodeURIComponent(sessionId)}/feedback`, {
       method: "POST",
       body: JSON.stringify({ expectations }),
-    }),
-  listFeedback: () => req<{ feedback: SessionFeedbackSummary[] }>("/api/admin/feedback"),
-  updateFeedback: (id: string, status: FeedbackStatus) =>
-    req<{ feedback: SessionFeedbackSummary }>(`/api/admin/feedback/${encodeURIComponent(id)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status }),
-    }),
+    })
+    if (outcome === "disabled") throw new Error("PostHog feedback is not enabled.")
+    if (outcome === "failed") throw new Error("Couldn’t send feedback to PostHog. Try again.")
+    return { outcome }
+  },
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
   sendNow: async (sessionId: string, activeRunId: string, queuedRunId: string) => {

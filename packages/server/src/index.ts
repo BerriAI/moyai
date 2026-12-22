@@ -39,7 +39,7 @@ import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
 import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
-import { registerAppSettingsRoutes } from "./routes/app-settings.js"
+import { registerAppSettingsRoutes, registerPostHogSettingsRoutes } from "./routes/app-settings.js"
 import { RuntimeSettings } from "./runtime/runtime-settings.js"
 import { GatewayAppOptions } from "./gateway/app-options.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
@@ -51,7 +51,7 @@ import { registerUploads } from "./routes/uploads.js"
 import { registerPublications } from "./routes/publications.js"
 import { createPreviewServer, registerPreviewLink } from "./routes/preview.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
-import { registerFeedbackRoutes } from "./routes/feedback.js"
+import { PostHogFeedback } from "./posthog-feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
@@ -125,6 +125,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
   if (store instanceof PostgresStore) store.attachments.bucket = store.media.bucket = createUploadBucket(config)
   const gatewayOptions = new GatewayAppOptions(config, store)
+  const postHogFeedback = new PostHogFeedback(config, store)
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store, gatewayOptions) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
@@ -218,6 +219,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       },
       undefined,
       (modelId, userId, revision) => gateway.supportedEfforts(modelId, userId, revision),
+      postHogFeedback,
     )
     : undefined
   if (slack) {
@@ -348,8 +350,9 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
   registerAppSettingsRoutes(app, config, gatewayOptions)
+  registerPostHogSettingsRoutes(app, config, postHogFeedback)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack, postHogFeedback)
   registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
   registerPublications(app, config, store, orchestrator)
@@ -357,7 +360,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const previews = await createPreviewServer(config, store, orchestrator)
   const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions))
   registerAnalyticsRoutes(app, config, analytics)
-  registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
   registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)

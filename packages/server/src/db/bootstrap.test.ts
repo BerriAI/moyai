@@ -60,6 +60,17 @@ async function assertNoBootstrapDeadlocks(pool: pg.Pool) {
   assert.equal(deadlocks, 0, "PostgreSQL detected a deadlock (40P01) during schema bootstrap")
 }
 
+it("drops the legacy session feedback table when upgrading", { skip: !databaseUrl }, async t => {
+  const { pool, connectionString } = await isolatedDatabase(t)
+  assert.equal((await pool.query("SELECT to_regclass('session_feedback') AS legacy")).rows[0].legacy, null)
+  await pool.query("CREATE TABLE session_feedback (id TEXT PRIMARY KEY)")
+  await pool.query("INSERT INTO session_feedback VALUES ('old-report')")
+  const upgraded = new PostgresStore(connectionString)
+  t.after(() => upgraded.close())
+  await upgraded.init()
+  assert.equal((await pool.query("SELECT to_regclass('session_feedback') AS legacy")).rows[0].legacy, null)
+})
+
 it("backfills only attributable unfinished legacy turns and preserves existing initiators", { skip: !databaseUrl }, async t => {
   const { pool, connectionString } = await isolatedDatabase(t)
   const scenarios = [

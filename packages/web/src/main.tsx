@@ -755,7 +755,7 @@ function App({ account, onAccountChange }: {
     )
 
   const handleSubmitPrompt = async (prompt: string, mentions?: Mention[], uploads?: MessageFiles) => {
-    // !flag files a report about this session instead of starting a turn.
+    // !flag sends feedback instead of starting a turn.
     const expectations = feedbackCommand(prompt, mentions)
     if (expectations !== undefined) {
       setFeedbackNotice("")
@@ -765,7 +765,7 @@ function App({ account, onAccountChange }: {
         throw new Error(`Keep feedback to ${FEEDBACK_EXPECTATIONS_MAX} characters or fewer.`)
       }
       await api.sendSessionFeedback(activeSessionId, expectations)
-      setFeedbackNotice("Thanks — this session is flagged for admin review.")
+      setFeedbackNotice("Thanks for your feedback.")
       return
     }
     // !model, !harness and !help act on this session instead of starting a turn.

@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, BookOpenText, Box, Check, Cpu, Download, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
+import { BarChart3, Blocks, BookOpenText, Box, Check, Cpu, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
@@ -18,6 +18,7 @@ import { RuntimeSettings } from "./RuntimeSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
 import { SsoSettings } from "./SsoSettings"
 import { SandboxesSettings } from "./SandboxesSettings"
+import { PostHogSettings } from "./PostHogSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
 import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecrets"
@@ -62,7 +63,6 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["harnesses", "Harnesses", Blocks],
     ["sandboxes", "Sandboxes", Box],
     ["runtime", "Runtime", Cpu],
-    ["feedback", "Feedback", MessageSquareWarning],
     ["connections", "Connections", Plug],
     ["security-privacy", "Security & privacy", Shield],
   ]
@@ -129,13 +129,13 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
           defaults={<SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />} />}
         {active === "sandboxes" && admin && <SandboxesSettings />}
         {active === "runtime" && admin && <RuntimeSettings />}
-        {active === "feedback" && admin && <FeedbackSettings />}
         {active === "connections" && connections}
         {active === "security-privacy" && admin && <>
           <PanelHeader title="Security & privacy" description="Manage your organization’s shared credentials and cloud access." />
           {(passwordAccounts || account?.mode === "proxy") && <OnePasswordSettings />}
           <WorkloadIdentitySettings />
           {directory && <TelemetrySettings />}
+          <PostHogSettings />
         </>}
       </div>
     </div>
@@ -848,62 +848,6 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
       </footer>
     </form>}
   </div>
-}
-
-const FEEDBACK_STATUS_LABEL: Record<FeedbackStatus, string> = { new: "New", triaged: "Triaged", exported: "Exported", resolved: "Resolved" }
-const feedbackStatuses = (["new", "triaged", "exported", "resolved"] as const).map(value => ({ value, label: FEEDBACK_STATUS_LABEL[value] }))
-
-function reportedAt(createdAt: string) {
-  return new Date(createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
-}
-
-function FeedbackSettings() {
-  const { data, setData, error } = useLoad(api.listFeedback)
-  const [actionError, setActionError] = React.useState("")
-  const rows = data?.feedback ?? []
-
-  async function change(id: string, status: FeedbackStatus) {
-    setActionError("")
-    try {
-      const { feedback } = await api.updateFeedback(id, status)
-      setData(current => current && {
-        feedback: current.feedback.map(row => row.id === feedback.id ? feedback : row),
-      })
-    } catch (err) { setActionError(errorMessage(err)) }
-  }
-
-  return <section className="settings-section">
-    <PanelHeader title="Feedback"
-      description="Sessions people flagged with /flag, each frozen with what the reporter expected. Download a report as a Harbor bundle to rerun it as an eval." />
-    {(error || actionError) && <ErrorNotice>{error || actionError}</ErrorNotice>}
-    {data && !rows.length && <EmptyState icon={MessageSquareWarning} title="No feedback yet"
-      description="When a session goes wrong, send /flag <what you expected> in the session or in its Slack thread." />}
-    {rows.length > 0 && <div className="settings-card">
-      <table className="settings-table">
-        <thead><tr><th>Session</th><th>What was expected</th><th>Reported by</th><th>When</th><th>Status</th><th><span className="sr-only">Export</span></th></tr></thead>
-        <tbody>{rows.map(row => <tr key={row.id}>
-          <td><div className="settings-person"><span>
-            <strong>{row.sessionTitle || row.sessionId}</strong>
-            <small>via {row.surface === "slack" ? "Slack" : "web"} · {row.snapshotSeq} events</small>
-          </span></div></td>
-          <td className="settings-feedback-cell" title={row.expectations}>
-            <span className="settings-feedback-expectations">{row.expectations}</span>
-          </td>
-          <td className="settings-mono-cell">{row.reporter}</td>
-          <td className="settings-muted-cell">{reportedAt(row.createdAt)}</td>
-          <td>
-            <SearchSelect<FeedbackStatus> compact label={`Status for ${row.sessionTitle || row.id}`} value={row.status}
-              options={feedbackStatuses} onChange={status => void change(row.id, status)} />
-          </td>
-          <td className="settings-actions-cell">
-            <Button asChild variant="outline" size="sm">
-              <a href={`/api/admin/feedback/${encodeURIComponent(row.id)}/bundle`} download><Download size={14} /> Harbor bundle</a>
-            </Button>
-          </td>
-        </tr>)}</tbody>
-      </table>
-    </div>}
-  </section>
 }
 
 function PersonalGateway({ accountId }: { accountId: string }) {

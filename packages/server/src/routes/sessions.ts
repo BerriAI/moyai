@@ -16,7 +16,6 @@ import {
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
-  summarizeFeedback,
   type Run,
   type Session,
   type SessionEvent,
@@ -35,7 +34,7 @@ import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
-import { captureSessionFeedback } from "../session-feedback.js"
+import { PostHogFeedback } from "../posthog-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
@@ -95,6 +94,7 @@ export function registerSessionRoutes(
   authenticate: Authenticator,
   chats?: Pick<AgentChatRegistry, "webMessage">,
   slack?: SlackWorkspace,
+  postHog = new PostHogFeedback(config, store),
 ): void {
   const eventStreams = new Set<ServerResponse>()
 
@@ -638,7 +638,6 @@ export function registerSessionRoutes(
     return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
   })
 
-  // The /flag command: freezes the session so far and files it for admin review.
   app.post("/api/sessions/:id/feedback", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -646,10 +645,10 @@ export function registerSessionRoutes(
     const input = SessionFeedbackInputSchema.parse(request.body)
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
-    const feedback = await captureSessionFeedback(store, session, {
-      expectations: input.expectations, reporter: user.email || user.id, surface: "web",
+    const outcome = await postHog.capture(session, {
+      expectations: input.expectations, userId: user.id, surface: "web",
     })
-    return reply.status(201).send({ feedback: summarizeFeedback(feedback) })
+    return { outcome }
   })
 
   app.post("/api/sessions/:id/interrupt", async (request, reply) => {
