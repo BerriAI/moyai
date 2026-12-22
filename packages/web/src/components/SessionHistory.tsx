@@ -102,9 +102,9 @@ export function filterHistoryRows(rows: Row[], term: string) {
 }
 
 export type OrganizationAction =
-  | { kind: "New folder" }
-  | { kind: "Rename folder" | "Delete folder"; folder: SessionFolder }
-  | { kind: "Rename session" | "Move to folder"; session: Session }
+  | { kind: "New project" }
+  | { kind: "Rename project" | "Delete project"; folder: SessionFolder }
+  | { kind: "Rename session" | "Move to project"; session: Session }
   | { kind: "Sync with Slack"; session: Session }
 
 export function SlackSyncAction({ session, isSlack, onAction }: {
@@ -167,7 +167,7 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
     {/* Only the owner organizes, renames or deletes a session. */}
     {!session.sharedBy && <ActionsMenu name={title}>
       <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
-      <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to folder", session })}><FolderInput size={15} />Move to folder</DropdownMenu.Item>
+      <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}><FolderInput size={15} />Move to project</DropdownMenu.Item>
       <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
       <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
     </ActionsMenu>}
@@ -185,12 +185,12 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
         <span title={folder.name}>{folder.name}</span><small>{rows.length}</small>
       </button>
       <ActionsMenu name={folder.name}>
-        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Rename folder", folder })}><Pencil size={15} />Rename folder</DropdownMenu.Item>
-        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Delete folder", folder })}><Trash2 size={15} />Delete folder</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Rename project", folder })}><Pencil size={15} />Rename project</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Delete project", folder })}><Trash2 size={15} />Delete project</DropdownMenu.Item>
       </ActionsMenu>
     </div>
     {open && <div className="folder-history">
-      {rows.length ? <DayGroups rows={rows} unlabeled {...actions} /> : <p>Choose “Move to folder” on a session to add it here.</p>}
+      {rows.length ? <DayGroups rows={rows} unlabeled {...actions} /> : <p>Choose “Move to project” on a session to add it here.</p>}
     </div>}
   </>
 }

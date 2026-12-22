@@ -873,7 +873,7 @@ function App({ account, onAccountChange }: {
             await api.editSession(sessionId, { folderId })
             await refreshSessions()
           } catch (error) {
-            setSessionError(error instanceof Error ? error.message : "Could not move this task.")
+            setSessionError(error instanceof Error ? error.message : "Could not move this session.")
           }
         }}
         externalAction={boardAction}
