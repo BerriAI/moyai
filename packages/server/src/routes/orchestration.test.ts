@@ -1,7 +1,8 @@
 import { wakePrefix } from "../runtime/tasks.js"
 import assert from "node:assert/strict"
-import { createHmac, randomBytes } from "node:crypto"
+import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { EventEmitter, once } from "node:events"
+import { Readable } from "node:stream"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
 import type { RunnerTurnRequest } from "@moyai/shared"
@@ -404,6 +405,43 @@ describe("control plane orchestration MCP", () => {
     await activeRun(store, botChildRes.session.id, "run-bot-child")
     const escapedRead = await call("run-bot-child", undefined, "get_session", { sessionId: parent.id })
     assert.equal(escapedRead.result?.isError, true)
+  })
+
+  it("reads a paused child's attached patch for its parent only", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const parent = await orchestrator.createSession({ userId: "alex", title: "Parent" })
+    await activeRun(store, parent.id, "run-attach-parent")
+    const child = await orchestrator.createSession({ userId: "alex", title: "Child", parentSessionId: parent.id })
+    const sibling = await orchestrator.createSession({ userId: "alex", title: "Sibling", parentSessionId: parent.id })
+    await activeRun(store, sibling.id, "run-attach-sibling")
+    const foreign = await orchestrator.createSession({ userId: "sam", title: "Foreign" })
+
+    const patch = Buffer.from("From 38c9623 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Add registry\n\n---\n")
+    const id = randomUUID()
+    const file = await store.attachments.open({
+      sessionId: child.id, reference: `artifact:${id}`, size: patch.length, signal: AbortSignal.timeout(5000),
+      async read() { return Readable.from([patch]) },
+    })
+    file.body.destroy()
+    await store.appendEvent(child.id, null, "artifact_published", { id, name: "work.patch", path: "repo/work.patch", size: patch.length })
+    // The child's sandbox is gone; its attached file is still readable.
+    await store.updateSession(child.id, { status: "paused", sandboxId: null, sandboxEndpoint: null })
+
+    const listed = parseJson((await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id })).result)
+    assert.deepEqual(listed.files.map((f: { id: string; name: string }) => [f.id, f.name]), [[id, "work.patch"]])
+    const read = parseJson((await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId: id })).result)
+    assert.equal(read.encoding, "utf8")
+    assert.equal(read.content, patch.toString())
+
+    const missing = await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId: randomUUID() })
+    assert.equal(missing.result?.isError, true)
+    for (const [runId, sessionId] of [["run-attach-sibling", child.id], ["run-attach-parent", foreign.id]]) {
+      const denied = await call(runId, undefined, "read_attached_file", { sessionId, fileId: id })
+      assert.equal(denied.result?.isError, true)
+      assert.match(JSON.stringify(denied.result), /orchestration\.not_found_or_inaccessible/)
+    }
   })
 
   it("hands an agent-started child the parent turn's permissions and allows steering it", async (t) => {

@@ -109,6 +109,11 @@
           "description": "Read bounded conversation messages from a session in scope."
         },
         {
+          "name": "read_attached_file",
+          "access": "read",
+          "description": "List or read files a session in scope attached with attach_file, even while its sandbox is paused."
+        },
+        {
           "name": "interrupt_session",
           "access": "write",
           "description": "Interrupt an active turn in another session."

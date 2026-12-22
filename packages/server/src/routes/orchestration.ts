@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto"
+import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitHubRepoName, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, toolErrorContent,
+import { ArtifactPublication, GitHubRepoName, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, toolErrorContent,
   type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -30,7 +31,7 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "You have access to Moyai platform-level tools filtered by this session's allowed features.",
   "Use list_automations, create_automation, update_automation, run_automation, and delete_automation (when available) to manage standalone scheduled or event-driven automations. Prefer create_automation over schedule_task for recurring or standalone automations, confirm the IANA timezone if unclear, and offer or run run_automation after creating to verify it works.",
   "You can manage child sessions. Bot children inherit their bot’s instructions and report their first result back automatically.",
-  "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
+  "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, read_attached_file to read files it attached with attach_file (even after its sandbox paused; apply an attached git format-patch with git am instead of redoing the work), interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested short-lived follow-up in this session. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
   "Unlike turn-local shell monitors, schedule_task and watch (when available) survive sandbox restarts. Use schedule_task to check external review bots: pr_comment watches only match registered Moyai collaborators.",
@@ -635,6 +636,39 @@ export function registerOrchestration(
         messages,
         hasMore,
         nextBeforeSeq: hasMore ? earliestSeq : null,
+      })
+    })
+
+    registerTool("read_attached_file", {
+      title: "Read attached file",
+      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work.",
+      inputSchema: {
+        sessionId: z.string().trim().min(1).describe("Target session id."),
+        fileId: z.string().uuid().optional().describe("Attached file id from the listing. Omit to list the session's attached files."),
+      },
+    }, async ({ sessionId, fileId }) => {
+      const owned = await store.listSessions(caller.userId)
+      const target = owned.find((s) => s.id === sessionId)
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+      }
+      if (!fileId) {
+        const files = new Map<string, ArtifactPublication & { createdAt: string }>()
+        for (const event of await store.listEvents(target.id)) {
+          const parsed = event.kind === "artifact_published" ? ArtifactPublication.safeParse(event.payload) : undefined
+          if (parsed?.success) files.set(parsed.data.id, { ...parsed.data, createdAt: event.createdAt })
+        }
+        return textResult({ session: summarizeSession(target), files: [...files.values()] })
+      }
+      const meta = ArtifactPublication.safeParse(await store.lastPublication(target.id, "artifact_published", fileId))
+      const file = meta.success ? await store.attachments.readImport(target.id, `artifact:${fileId}`) : undefined
+      if (!meta.success || !file) return textResult({ error: "Attached file not found." }, "orchestration.not_found_or_inaccessible")
+      const bytes = await buffer(file.body)
+      const text = bytes.toString("utf8")
+      const binary = bytes.includes(0) || !Buffer.from(text, "utf8").equals(bytes)
+      return textResult({
+        file: meta.data,
+        ...(binary ? { encoding: "base64", content: bytes.toString("base64") } : { encoding: "utf8", content: text }),
       })
     })
 
