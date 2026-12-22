@@ -150,9 +150,16 @@ export const moyaiMetrics = {
     description: "Duration of workspace + harness state checkpointing",
     unit: "ms",
   }),
-  runFailures: meter.createCounter("moyai.run.failures", {
-    description: "Total failed runs",
-  }),
+  get runFailures() {
+    return metrics.getMeter("moyai-server", "2.0.0").createCounter("moyai.run.failures", {
+      description: "Total failed runs",
+    })
+  },
+  get runOutcomes() {
+    return metrics.getMeter("moyai-server", "2.0.0").createCounter("moyai.run.outcomes", {
+      description: "Finalized runs by outcome",
+    })
+  },
 }
 
 export interface WithSpanOptions {
