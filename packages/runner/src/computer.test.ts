@@ -375,7 +375,7 @@ it("clears an expired or MCP-cancelled handoff and allows a browser snapshot", a
   t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {}, page: async () => page }))
   const reason = randomUUID()
   const handoff = (signal?: AbortSignal) => client.callTool({
-    name: "request_handoff", arguments: { reason, signIn: true },
+    name: "request_handoff", arguments: { reason },
   }, undefined, { signal, timeout: 300_000 })
   const snapshot = async () => {
     const result = await client.callTool({ name: "browser", arguments: { action: "snapshot" } })
@@ -421,6 +421,58 @@ it("clears an expired or MCP-cancelled handoff and allows a browser snapshot", a
     "moyai.tool.name": "request_handoff", "moyai.tool.action": "request_handoff", "moyai.tool.outcome": outcome,
   })))
   assert.ok(spans.every(span => span.status.code === SpanStatusCode.OK && !span.events.length))
+})
+
+it("keeps a private handoff protected after the tool stops waiting", async t => {
+  const computer = new Computer()
+  const server = computerMcp(computer, new AbortController().signal)
+  const client = new Client({ name: "test-client", version: "1" })
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  await client.connect(clientTransport)
+  t.after(async () => { await client.close(); await server.close(); await computer.close() })
+  t.mock.method(Display, "start", async () => ({ dir: tmpdir(), close: async () => {} }))
+  const screenshot = t.mock.method(Capture.prototype, "screenshot", async () => ({ data: Buffer.from("screen") }))
+  const endPause = t.mock.method(Capture.prototype, "endPause", async () => {})
+  const previous = process.env.MOYAI_HANDOFF_TIMEOUT_MS
+  process.env.MOYAI_HANDOFF_TIMEOUT_MS = "1000"
+  t.after(() => {
+    if (previous === undefined) delete process.env.MOYAI_HANDOFF_TIMEOUT_MS
+    else process.env.MOYAI_HANDOFF_TIMEOUT_MS = previous
+  })
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+
+  const inspect = () => client.callTool({ name: "capture", arguments: { action: "inspect" } })
+  for (const outcome of ["timed_out", "cancelled"] as const) {
+    const controller = new AbortController()
+    const handoff = client.callTool({ name: "request_handoff", arguments: { signIn: true } },
+      undefined, { signal: controller.signal })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const request = (await computer.state()).request
+    assert.ok(request?.signIn)
+    if (outcome === "timed_out") {
+      t.mock.timers.tick(1000)
+      assert.deepEqual(await handoff, {
+        content: [{ type: "text", text: "The handoff timed out. Private sign-in is still active. Wait for the user to finish or dismiss it and end the handoff." }],
+      })
+    } else {
+      controller.abort(new Error("Test MCP cancellation"))
+      await assert.rejects(handoff, /Test MCP cancellation/)
+    }
+    assert.deepEqual(await inspect(), {
+      isError: true,
+      content: [{ type: "text", text: "Moyai tool error: computer.handoff_pending\nA handoff is already in progress." }],
+    })
+    assert.deepEqual((await computer.state()).request, request)
+    assert.equal(screenshot.mock.callCount(), outcome === "timed_out" ? 0 : 1)
+    assert.equal(endPause.mock.callCount(), outcome === "timed_out" ? 0 : 1)
+
+    await computer.action({ action: outcome === "timed_out" ? "confirm" : "cancel", requestId: request.id, clientId: "viewer" })
+    assert.equal((await computer.state()).request, null)
+    assert.equal((await inspect()).isError, undefined)
+  }
+  assert.deepEqual(endPause.mock.calls.map(call => call.arguments), [["resume"], ["stop"]])
+  assert.equal(screenshot.mock.callCount(), 2)
 })
 
 it("bounds a stalled browser call without running a late fill or releasing desktop control early", async t => {

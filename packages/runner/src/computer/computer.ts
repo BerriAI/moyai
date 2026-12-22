@@ -14,7 +14,7 @@ interface Viewer {
 
 interface Handoff {
   request: NonNullable<ComputerState["request"]>
-  answer: (outcome: HandoffOutcome) => void
+  finishWaiting: (outcome: HandoffOutcome) => void
 }
 
 type HandoffOutcome = "confirmed" | "cancelled" | "timed_out"
@@ -120,13 +120,18 @@ export class Computer {
       }
       const request = { id: randomUUID(), reason, signIn }
       const settle = (outcome: "cancelled" | "timed_out") => {
-        void this.serial(() => this.answer(request.id, outcome)).catch(() => {})
+        void this.serial(async () => {
+          const handoff = this.handoff
+          if (handoff?.request.id !== request.id) return
+          if (signIn) handoff.finishWaiting(outcome)
+          else await this.answer(request.id, outcome)
+        }).catch(() => {})
       }
       const cancel = () => settle("cancelled")
       const result = new Promise<HandoffOutcome>(resolve => {
         signal.addEventListener("abort", cancel, { once: true })
         const timer = timeoutMs === undefined ? undefined : setTimeout(() => settle("timed_out"), timeoutMs)
-        this.handoff = { request, answer: outcome => {
+        this.handoff = { request, finishWaiting: outcome => {
           clearTimeout(timer)
           signal.removeEventListener("abort", cancel)
           resolve(outcome)
@@ -139,7 +144,7 @@ export class Computer {
 
   private async answer(id: string, outcome: HandoffOutcome) {
     if (this.handoff?.request.id !== id) busy("That request has already been answered.")
-    const { answer } = this.handoff
+    const { finishWaiting } = this.handoff
     // Keep the request pending until recording has resumed or stopped. Never
     // resume a cancelled handoff while the private form might still be visible.
     try {
@@ -148,7 +153,7 @@ export class Computer {
     } finally {
       this.handoff = undefined
       this.observeFirst = true
-      answer(outcome)
+      finishWaiting(outcome)
     }
   }
 
@@ -219,7 +224,7 @@ export class Computer {
   async close() {
     this.closed = true
     await this.queue
-    this.handoff?.answer("cancelled")
+    this.handoff?.finishWaiting("cancelled")
     await Promise.all([...this.viewers].map(view => this.disconnect(view)))
     await this.capture?.pause()
     await this.display?.close()
