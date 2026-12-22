@@ -187,9 +187,12 @@ export class TeamsSetup {
     return chosen!
   }
 
-  /** Ends a run that isn't creating resources. The replica doing the work stops at its next check. */
+  /**
+   * Ends a run. The replica doing the work stops at its next check and removes anything it created. The admin's page
+   * can lag behind, so this also ends a run that has just started creating resources.
+   */
   async cancel(id: string, owner: string) {
-    await this.runs.update(id, run => run?.owner === owner && run.view.state !== "working" ? undefined : run)
+    await this.runs.update(id, run => run?.owner === owner ? undefined : run)
   }
 
   // Background work --------------------------------------------------------------
@@ -269,7 +272,6 @@ export class TeamsSetup {
       await this.pause(2000)
       const shared = await this.check(run)
       if (shared.subscription) return shared.subscription
-      if (shared.expires < this.now()) throw new WorkspaceError("Microsoft Teams setup timed out. Start again.")
     }
   }
 
@@ -363,7 +365,7 @@ export class TeamsSetup {
   private async save(run: Run, app: TeamsAppInput, onStored: () => void) {
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.teams.save(run.revision, app, onStored)
+        return await this.teams.save(run.revision, app, { beforeStore: () => this.check(run), onStored })
       } catch (error) {
         const unverified = error instanceof WorkspaceError && error.statusCode === 400
         if (!unverified || attempt >= 12) throw error
@@ -419,10 +421,15 @@ export class TeamsSetup {
     return run
   }
 
-  /** Throws Cancelled once the run was deleted (cancelled, replaced or expired). */
+  /** Whether the worker may continue. Matches find(), so work stops once the admin's page says the run has ended. */
+  private live(run: Run, shared: SharedRun | undefined): shared is SharedRun {
+    return !!shared && shared.owner === run.owner && shared.expires >= this.now()
+  }
+
+  /** Throws Cancelled once the run was cancelled, replaced or expired. */
   private async check(run: Run) {
     const shared = await this.runs.get(run.id)
-    if (!shared || shared.owner !== run.owner) throw new Cancelled()
+    if (!this.live(run, shared)) throw new Cancelled()
     return shared
   }
 
@@ -430,7 +437,7 @@ export class TeamsSetup {
   private async publish(run: Run, view: TeamsSetupView, strict = true) {
     let found = false
     await this.runs.update(run.id, shared => {
-      found = !!shared && shared.owner === run.owner
+      found = this.live(run, shared)
       return found ? { ...shared!, view } : shared
     })
     if (!found && strict) throw new Cancelled()

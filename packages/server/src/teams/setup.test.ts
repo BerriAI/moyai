@@ -346,7 +346,7 @@ test("Teams setup: a bot whose credentials were saved isn't rolled back when a l
   const status = teams.status.bind(teams)
   let saved = false
   const save = teams.save.bind(teams)
-  teams.save = async (revision, app, onStored) => { saved = true; return save(revision, app, onStored) }
+  teams.save = async (revision, app, hooks) => { saved = true; return save(revision, app, hooks) }
   teams.status = async () => { if (saved) throw new Error("database unavailable"); return status() }
   try {
     const failed = await settle((await setup.start("admin-1", null)).id)
@@ -371,6 +371,60 @@ test("Teams setup: a credential write the database rejects still removes what wa
     assert.ok(deleted.some(url => url.includes("botServices/moyai-x")), JSON.stringify(deleted))
   } finally {
     await teams.close()
+  }
+})
+
+for (const ending of ["cancelled", "expired"] as const) {
+  for (const at of ["/servicePrincipals", "client_credentials"]) {
+    test(`Teams setup: a run ${ending} during ${at} is rolled back and never saved`, async () => {
+      const ms = microsoft({ pendingPolls: 0 })
+      let release!: () => void
+      const released = new Promise<void>(resolve => { release = resolve })
+      let reached!: () => void
+      const inFlight = new Promise<void>(resolve => { reached = resolve })
+      const held: typeof fetch = async (input, init) => {
+        const grant = init?.body instanceof URLSearchParams ? init.body.get("grant_type") : undefined
+        if (String(input).endsWith(at) || grant === at) { reached(); await released }
+        return ms.fetcher(input, init)
+      }
+      const { teams } = setupWith({ fetcher: held })
+      let now = Date.now()
+      const setup = new TeamsSetup(teams, { clientId: setupClient, publicUrl, fetch: held, sleep: async () => {}, pause: tick, now: () => now })
+      try {
+        const { id } = await setup.start("admin-1", null)
+        await inFlight
+        if (ending === "cancelled") await setup.cancel(id, "admin-1")
+        else now += 31 * 60_000
+        await assert.rejects(setup.view(id, "admin-1"), /has ended/)
+        release()
+        const removed = () => ms.calls.some(call => call.method === "DELETE" && call.url.endsWith("/applications/object-1"))
+        for (let i = 0; i < 200 && !removed(); i++) await tick()
+        assert.ok(removed(), "the Entra app is removed")
+        assert.equal((await teams.status()).revision, null)
+      } finally {
+        await teams.close()
+      }
+    })
+  }
+}
+
+test("Teams setup routes: a refused sign-in names Microsoft's error", async () => {
+  const refused: typeof fetch = async () => Response.json({ error: "unauthorized_client", error_description: "private text" }, { status: 400 })
+  const teams = new TeamsChat(undefined, new MemoryStore(), config, {} as WorkspaceSessions, {}, refused)
+  const app = Fastify()
+  registerTeamsRoutes(app, config, teams, { fetch: refused, sleep: async () => {}, pause: tick })
+  try {
+    const response = await app.inject({
+      method: "POST", url: "/api/admin/integrations/teams/setup", payload: { revision: null },
+      headers: { authorization: `Bearer ${signSessionToken({
+        id: "admin-1", subject: "admin", teamId: "team", name: "admin", email: "admin@example.test", role: "admin",
+      }, config.sessionSecret)}` },
+    })
+    assert.equal(response.statusCode, 502)
+    assert.equal(response.json().error, "Microsoft returned 400 (unauthorized_client) while trying to start Microsoft sign-in.")
+  } finally {
+    await teams.close()
+    await app.close()
   }
 })
 

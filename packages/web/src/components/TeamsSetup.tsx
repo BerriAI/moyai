@@ -89,7 +89,8 @@ export function AddToTeams({ revision, onConnected, variant = "default" }: {
   }
 
   function close() {
-    if (state === "working") return
+    // An error while working means the run has ended, so there is nothing left to wait for.
+    if (state === "working" && !error) return
     attempt.current++
     setBusy(false)
     // Reported on close: the parent may unmount this once Teams is connected, which would hide the install buttons.

@@ -136,9 +136,11 @@ export class TeamsChat extends AgentChatSurface {
   /**
    * Saves (after Microsoft issues a token for them) or, with null, removes the bot credentials.
    * `revision` must match the saved one. Same app and tenant keep links, so a new secret is a rotation.
-   * `onStored` runs once the write has committed, before the status is read back.
+   * `beforeStore` runs after verification and can throw to stop the write. `onStored` runs once the write has
+   * committed, before the status is read back.
    */
-  async save(revision: string | null, app: TeamsAppInput | null, onStored?: () => void): Promise<TeamsStatus> {
+  async save(revision: string | null, app: TeamsAppInput | null,
+    hooks: { beforeStore?: () => Promise<unknown>; onStored?: () => void } = {}): Promise<TeamsStatus> {
     if (app) {
       assertWorkspaceEncryptionSecret(this.sessionSecret)
       const { clientId: appId, clientSecret: appPassword, tenantId } = app
@@ -146,6 +148,7 @@ export class TeamsChat extends AgentChatSurface {
         throw new WorkspaceError("Microsoft could not verify this bot. Check the tenant ID, app ID and secret value.")
       })
     }
+    await hooks.beforeStore?.()
     await this.store.updateGatewayGrant(settingsKey, async raw => {
       const prior = this.decode(raw)
       if ((prior?.revision ?? null) !== revision) throw new WorkspaceError("Microsoft Teams settings changed. Refresh and try again.", 409)
@@ -155,7 +158,7 @@ export class TeamsChat extends AgentChatSurface {
         ...app, installation: same ? prior.installation : randomUUID(), revision: randomUUID(),
       } satisfies TeamsSettings)
     })
-    onStored?.()
+    hooks.onStored?.()
     return this.status()
   }
 

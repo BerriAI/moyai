@@ -4,7 +4,7 @@ import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { TeamsChat } from "../teams/index.js"
 import { teamsAppPackage } from "../teams/package.js"
-import { TeamsSetup, type TeamsSetupOptions } from "../teams/setup.js"
+import { MicrosoftSetupError, TeamsSetup, type TeamsSetupOptions } from "../teams/setup.js"
 import { WorkspaceError } from "../workspace/messages.js"
 
 const admin = "/api/admin/integrations/teams"
@@ -28,6 +28,8 @@ export function registerTeamsRoutes(app: FastifyInstance, config: AppConfig, tea
     // Avoid reflecting credentials through parser or database errors.
     routes.setErrorHandler((error, _request, reply) => {
       if (error instanceof WorkspaceError) return reply.code(error.statusCode).send({ error: error.message })
+      // Names the step and Microsoft's error code only.
+      if (error instanceof MicrosoftSetupError) return reply.code(502).send({ error: error.message })
       const status = (error as { statusCode?: number }).statusCode ?? 500
       return reply.code(status).send({ error: status === 400 ? "Check your Teams settings and try again." : "Teams settings are unavailable." })
     })
