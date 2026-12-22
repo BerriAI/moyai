@@ -323,6 +323,29 @@ test("a wait whose send failed is not posted after the reply it preceded", async
   await echo.close()
 })
 
+test("a failed wait is not posted after any later reply", async () => {
+  const store = new MemoryStore()
+  const echo = new EchoSurface(store)
+  const { sessionId, run } = await echoTurn(store)
+  echo.linkedOwner()
+  echo.owned(run.id, "u1", "link-1")
+  const event = (kind: string, payload: Record<string, unknown>) => store.appendEvent(sessionId, run.id, kind as never, payload)
+  const ref: ConversationRef = { surface: echo.id, installation: "echo-bot", conversation: "c1", direct: true }
+  await event("tool_call", { name: "Bash", callId: "t1" })
+  await event("status", { code: "long_wait", message: "Still installing." })
+  await event("user_message", { text: "first?", steered: true })
+  await event("assistant_segment", { text: "First answer." })
+  await event("user_message", { text: "second?", steered: true })
+  await event("assistant_segment", { text: "Second answer." })
+  // The wait and the first answer are refused; only the second answer posts.
+  echo.reject = 2
+  await assert.rejects(echo.notify(ref, run.id, "message"), /rejected/)
+  assert.deepEqual(echo.sent.map(item => item.reply.text), ["Second answer."])
+  await echo.notify(ref, run.id, "message")
+  assert.deepEqual(echo.sent.map(item => item.reply.text), ["Second answer.", "First answer."])
+  await echo.close()
+})
+
 test("the shared loop reports a long tool wait until the chat gets a reply", async () => {
   const store = new MemoryStore()
   const echo = new EchoSurface(store)
