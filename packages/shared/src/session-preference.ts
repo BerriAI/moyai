@@ -32,9 +32,12 @@ export function resolveSessionPreference(
       if (!harnessAvailable(choice.id)) return undefined
       const isRouter = (model: typeof models[number]) => model.isAutoRouter || looksLikeAutoRouterModel(model.id)
       const chat = models.filter(model => !isRouter(model) && chatModelName.test(model.id) && !nonChatVariant.test(model.id))
-      const model = chat.find(model => preferredHarness(model.id) === choice.id) ?? models.find(isRouter)
       const configured = (!models.length || offered(defaults.modelId)) && !nonChatVariant.test(defaults.modelId)
         ? defaults.modelId : undefined
+      // The configured default wins when it suits the harness: catalog order can lead with a route the gateway cannot call.
+      const fits = (id: string) => preferredHarness(id) === choice.id
+      const model = (configured && fits(configured) ? { id: configured } : undefined)
+        ?? chat.find(model => fits(model.id)) ?? models.find(isRouter)
       const modelId = model?.id ?? configured ?? chat[0]?.id
       return modelId ? { harnessId: choice.id, modelId } : undefined
     }
