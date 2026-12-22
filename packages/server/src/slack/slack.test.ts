@@ -4049,20 +4049,40 @@ test("a merged session PR gets a check mark on its thread root", async t => {
   assert.equal(reactions.length, 1)
 })
 
-test("a merged PR marks the mid-thread message that started its session, not the root or a follow-up", async t => {
-  const { workspace, store, starts, send, reactions } = await sharedThread(t)
+test("a merged PR marks the mid-thread message that started its session, even if a follow-up is stored first", async t => {
+  const { workspace, starts, send, reactions } = await sharedThread(t)
   const inThread = (ts: string, text: string) => slackEvent(text, "channel", "U2", { ts, threadTs: "1700.200" })
-  await send(inThread("1700.205", "fix this"))
+  let reading!: () => void
+  let release!: () => void
+  const loading = new Promise<void>(resolve => { reading = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const apiCall = WebClient.prototype.apiCall
+  let reads = 0
+  t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args?: Record<string, unknown>) {
+    if (method !== "conversations.replies") return apiCall.call(this, method, args)
+    if (++reads === 1) {
+      reading()
+      await gate
+    }
+    return { ok: true, messages: [] }
+  })
+  const opener = send(inThread("1700.205", "fix this"))
+  await loading
   await send(inThread("1700.206", "also the docs"))
-  const { sessionId } = starts[1]
-  assert.equal(starts[2].sessionId, sessionId)
-  for (const { message } of starts.slice(1)) await store.appendEvent(sessionId, null, "user_message", { ...message })
-  await workspace.reactToMerge(sessionId)
+  release()
+  await opener
+  assert.deepEqual(starts.slice(1).map(start => start.message?.source?.ts), ["1700.206", "1700.205"])
+  assert.equal(starts[1].sessionId, starts[2].sessionId)
+  await workspace.reactToMerge(starts[1].sessionId)
   assert.deepEqual(reactions, [{ channel: "C1", timestamp: "1700.205", name: "white_check_mark" }])
-  // A session that began on the web and synced here has no starting message, so its thread root is marked.
-  t.mock.method(store, "openingSource", async () => undefined)
-  await workspace.reactToMerge(sessionId)
-  assert.equal(reactions[1].timestamp, "1700.200")
+})
+
+test("a merged PR marks the thread root when its session began on the web", async t => {
+  const { workspace, sessions, installation, reactions } = await sharedThread(t)
+  const session = await sessions.createSession({ title: "web", userId: user.id, teamId: user.teamId })
+  assert.equal(await workspace.messages.rebindConversation(installation, "U2", user.id, "C1:1700.300", null, session.id), true)
+  await workspace.reactToMerge(session.id)
+  assert.deepEqual(reactions, [{ channel: "C1", timestamp: "1700.300", name: "white_check_mark" }])
 })
 
 test("a refused merge reaction logs Slack's reason, except when it is already there", async t => {

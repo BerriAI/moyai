@@ -9,6 +9,8 @@ export interface SlackThread {
   channel: string
   threadTs?: string
   senderId: string
+  /** The message that opened the conversation. Unset when the session began elsewhere and was synced here. */
+  openingTs?: string
 }
 
 function threadKey(installation: string, channel: string, threadTs: string) {

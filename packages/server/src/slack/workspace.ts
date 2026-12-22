@@ -490,7 +490,11 @@ export class SlackWorkspace extends AgentChatSurface {
     const binding = bindings.find(b => b.sessionId === session.id && !b.conversationId.startsWith("bot-"))
     if (!binding) return null
     const [channel, threadTs] = binding.conversationId.split(":")
-    return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
+    const openingTs = binding.openingMessageId?.split(":")[1]
+    return {
+      installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId,
+      ...(openingTs && { openingTs }),
+    }
   }
 
   /** The Slack thread a managed bot's session was opened from, if it belongs to this workspace. */
@@ -784,9 +788,7 @@ export class SlackWorkspace extends AgentChatSurface {
     const thread = await this.threadFor(session)
     if (!thread?.threadTs) return
     // Moyai can be tagged partway down a thread. Sessions started elsewhere and synced here use the root.
-    const opening = await this.store.openingSource(sessionId) as Partial<Record<string, string>> | null | undefined
-    const startedHere = opening?.kind === "slack" && opening.channel === thread.channel && opening.threadTs === thread.threadTs
-    const timestamp = startedHere && opening.ts ? opening.ts : thread.threadTs
+    const timestamp = thread.openingTs ?? thread.threadTs
     const bot = await this.botClient(thread.installation)
     try {
       await bot.reactions.add({ channel: thread.channel, timestamp, name: "white_check_mark" })
