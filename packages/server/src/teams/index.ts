@@ -62,6 +62,8 @@ export class TeamsChat extends AgentChatSurface {
   private readonly sessionSecret: string
   /** Clients for the current credentials, rebuilt when they change. */
   private bot?: { key: string; verifier: Pick<TeamsTokenVerifier, "verify">; tokens: Pick<TeamsTokenClient, "token"> }
+  /** The bot each webhook was verified for, so parsing can't switch to a bot saved in between. */
+  private readonly verified = new WeakMap<RawRequest, string>()
 
   constructor(
     teams: AppConfig["teams"], store: Store, config: AgentChatConfig, sessions: WorkspaceSessions,
@@ -149,7 +151,9 @@ export class TeamsChat extends AgentChatSurface {
     const bot = activity && await this.current()
     if (!activity || !bot) return false
     const header = request.headers.authorization
-    return bot.verifier.verify(Array.isArray(header) ? header[0] : header, activity)
+    if (!await bot.verifier.verify(Array.isArray(header) ? header[0] : header, activity)) return false
+    this.verified.set(request, bot.installation)
+    return true
   }
 
   /** Activities from tenants outside the allowed tenants are ignored. */
@@ -158,6 +162,8 @@ export class TeamsChat extends AgentChatSurface {
     if (!activity) return [{ type: "ignored", reason: "invalid_body" }]
     const bot = await this.current()
     if (!bot) return [{ type: "ignored", reason: "not_configured" }]
+    // An admin replaced or disconnected the bot after this request was verified for the old one.
+    if (this.verified.get(request) !== bot.installation) return [{ type: "ignored", reason: "installation_changed" }]
     const tenant = activityTenant(activity)
     if (bot.allowedTenants.length && (!tenant || !bot.allowedTenants.includes(tenant))) {
       return [{ type: "ignored", reason: "tenant_not_allowed" }]

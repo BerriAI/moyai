@@ -538,3 +538,20 @@ test("Teams set up in Settings: a different app or tenant needs fresh account li
   assert.notEqual(await teams.currentInstallation(), installation)
   await teams.close()
 })
+
+test("Teams set up in Settings: a webhook verified for the old bot is not handled under its replacement", async () => {
+  const bf = botFramework()
+  const teams = new TeamsChat(undefined, new MemoryStore(), config, {} as WorkspaceSessions, {}, bf.fetcher)
+  const saved = await teams.save(null, { clientId: appId, tenantId: tenant, clientSecret: "one" })
+  const request = { headers: { authorization: bf.token() }, body: JSON.stringify(activity("hello")) }
+  assert.equal(await teams.verifyRequest(request), true)
+  assert.ok((await teams.parseRequest(request)).some(event => event.type !== "ignored"), "the same bot parses its own request")
+  const replayed = { headers: { authorization: bf.token() }, body: JSON.stringify(activity("hello")) }
+  assert.equal(await teams.verifyRequest(replayed), true)
+  // An admin swaps the tenant while the request is between verification and parsing.
+  await teams.save(saved.revision, { clientId: appId, tenantId: "33333333-3333-3333-3333-333333333333", clientSecret: "one" })
+  assert.deepEqual(await teams.parseRequest(replayed), [{ type: "ignored", reason: "installation_changed" }])
+  const unverified = { headers: {}, body: JSON.stringify(activity("hello")) }
+  assert.deepEqual(await teams.parseRequest(unverified), [{ type: "ignored", reason: "installation_changed" }])
+  await teams.close()
+})
