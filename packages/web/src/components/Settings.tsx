@@ -11,6 +11,7 @@ import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
 import { KnowledgeSettings } from "./KnowledgeSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
+import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
@@ -64,8 +65,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [["telemetry", "Telemetry", Activity] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ["gateway", "AI Gateway", Server],
-    ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
-    ["session-defaults", "Session defaults", SlidersHorizontal],
+    ["harnesses", "Harnesses", Blocks],
     ["sandboxes", "Sandboxes", Box],
     ["runtime", "Runtime", Cpu],
     ["memory", "Memory", Brain],
@@ -101,6 +101,8 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && account?.personalGateway && <PersonalGateway accountId={account.id} />}
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "profile" && account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
+          harnesses={harnesses} models={models} profiles={profiles} />}
         {active === "knowledge" && <KnowledgeSettings key={account?.id} />}
         {active === "secrets" && <>
           <PersonalSecrets />
@@ -131,9 +133,8 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
                 <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
               </section>
         )}
-        {active === "harnesses" && admin && <HarnessSettings onChanged={onCatalogChange} />}
-        {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
-          modelsError={modelsError} onSave={onCatalogChange} />}
+        {active === "harnesses" && admin && <HarnessSettings directory={directory} onChanged={onCatalogChange}
+          defaults={<SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />} />}
         {active === "sandboxes" && admin && <SandboxesSettings />}
         {active === "telemetry" && admin && <TelemetrySettings />}
         {active === "runtime" && admin && <RuntimeSettings />}
@@ -539,15 +540,24 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
   </ManagementDialog>
 }
 
-function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
+function HarnessSettings({ directory, defaults, onChanged }: { directory: boolean; defaults: React.ReactNode; onChanged: () => Promise<void> }) {
+  return <section className="settings-section">
+    <PanelHeader title="Coding harnesses"
+      description="Choose what new sessions start with, which harnesses people can use, and how each one is configured." />
+    {defaults}
+    {directory && <HarnessAvailability onChanged={onChanged} />}
+  </section>
+}
+
+function HarnessAvailability({ onChanged }: { onChanged: () => Promise<void> }) {
   const { data, error } = useLoad(api.listTeams)
   const [teamId, setTeamId] = React.useState("")
   const [role, setRole] = React.useState<UserRole>("member")
   const scope = React.useMemo(() => teamId ? { teamId, role } : undefined, [teamId, role])
 
-  return <section className="settings-section">
-    <PanelHeader title="Harnesses"
-      description="Choose which harnesses people can use globally or restrict them further for a role on a team, and give a harness deployment-wide settings. Settings merge into the harness's own config in every sandbox before it starts — for Claude Code, the workspace .claude/settings.json (for example extraKnownMarketplaces). At least one harness stays enabled." />
+  return <div className="settings-section-group">
+    <h3 className="settings-subheading">Harness configuration</h3>
+    <p className="management-muted">Enable harnesses globally or restrict them for a role on a team. Settings merge into the harness's own config in every sandbox before it starts — for Claude Code, the workspace .claude/settings.json (for example extraKnownMarketplaces). At least one harness stays enabled.</p>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {!!data?.teams.length && <div className="settings-person">
       <Field label="Team">
@@ -563,7 +573,7 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
       </Field>}
     </div>}
     <HarnessToggles key={JSON.stringify(scope)} scope={scope} onChanged={onChanged} />
-  </section>
+  </div>
 }
 
 function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChanged: () => Promise<void> }) {
@@ -797,12 +807,12 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     modelOptions.push({ value: data.modelId, label: data.modelId + " (unavailable)" })
   }
 
-  return <section className="settings-section">
-    <PanelHeader title="Session defaults" />
+  return <div className="settings-section-group">
+    <h3 className="settings-subheading">Session defaults</h3>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
       <div className="settings-card-body">
-        <p className="management-muted">Choose the default harness and model for new sessions. Each person’s last model pick starts their own new web and Slack sessions while the AI Gateway still offers it.</p>
+        <p className="management-muted">Choose the organization’s default harness and model for new sessions. Personal defaults and available recent model picks can override these settings.</p>
         {modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
         <div className="settings-form-grid">
           <Field label="Default harness">
@@ -825,7 +835,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
           onClick={() => void save({ harnessId: null, modelId: null })}>Reset to deployment defaults</Button>
       </footer>
     </form>}
-  </section>
+  </div>
 }
 
 const FEEDBACK_STATUS_LABEL: Record<FeedbackStatus, string> = { new: "New", triaged: "Triaged", exported: "Exported", resolved: "Resolved" }

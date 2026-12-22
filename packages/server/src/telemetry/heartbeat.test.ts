@@ -118,7 +118,7 @@ describe("usage heartbeat", () => {
     }
   })
 
-  it("releases the day when every endpoint fails, so the next check retries", async t => {
+  it("releases the day when the send fails, so the next check retries", async t => {
     const database = process.env.MOYAI_TEST_DATABASE_URL
     if (!database) return t.skip("MOYAI_TEST_DATABASE_URL not set")
     const pool = new pg.Pool({ connectionString: database, max: 2 })
@@ -129,11 +129,11 @@ describe("usage heartbeat", () => {
       const { sent, fetch } = recorder()
       const start = Date.parse("2026-12-01T12:00:00Z")
       let now = start
-      const down = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://down.test"], fetch, now: () => new Date(now) }
+      const down = { version: "2.0.0", apiKey: "phc_test", endpoint: "https://down.test", fetch, now: () => new Date(now) }
       await sendHeartbeat(pool, down)
       now = start + DAY
       await assert.rejects(sendHeartbeat(pool, down), /not accepted/)
-      const up = { ...down, endpoints: ["https://example.test"] }
+      const up = { ...down, endpoint: "https://example.test" }
       assert.ok(await sendHeartbeat(pool, up), "retried after the failed send")
       assert.equal(sent.length, 1)
     } finally {
@@ -153,7 +153,7 @@ describe("usage heartbeat", () => {
       const { sent, fetch } = recorder()
       const start = Date.parse("2026-12-01T12:00:00Z")
       let now = start
-      const options = { version: "2.0.0", apiKey: "phc_test", endpoints: ["https://down.test", "https://example.test"], fetch, now: () => new Date(now) }
+      const options = { version: "2.0.0", apiKey: "phc_test", endpoint: "https://example.test", fetch, now: () => new Date(now) }
 
       assert.equal(await sendHeartbeat(pool, options), undefined, "first start only records the install time")
       now = start + DAY - 1
@@ -164,7 +164,7 @@ describe("usage heartbeat", () => {
       const properties = await sendHeartbeat(pool, options)
       assert.ok(properties)
       assert.equal(sent.length, 1)
-      assert.equal(sent[0].url, "https://example.test/i/v0/e/", "falls back to the next endpoint")
+      assert.equal(sent[0].url, "https://example.test/i/v0/e/")
       assert.equal(sent[0].body.event, HEARTBEAT_EVENT)
       assert.equal(sent[0].body.distinct_id, properties.deploymentId)
       assert.equal(sent[0].body.properties.$process_person_profile, false)

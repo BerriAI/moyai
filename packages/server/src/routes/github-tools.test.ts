@@ -584,6 +584,55 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(lookupFinished, false)
   })
 
+  for (const { timeoutSeconds, abortAfterMs, timedOut } of [
+    { timeoutSeconds: 3, abortAfterMs: 1_000, timedOut: true },
+    { timeoutSeconds: 60, abortAfterMs: 30_000, timedOut: false },
+  ]) {
+    it(`distinguishes a later poll timer expiring early with a ${timeoutSeconds}s deadline`, async t => {
+      let markFirstPoll!: () => void
+      const firstPoll = new Promise<void>(resolve => { markFirstPoll = resolve })
+      let polls = 0
+      let stalledLookups = 0
+      const { app, run, mcpToken } = await createLiveFixture(path => {
+        if (path.endsWith("/check-runs") && ++polls === 1) {
+          markFirstPoll()
+          return json({ check_runs: [{ id: 901, status: "in_progress" }] })
+        }
+        if (path.endsWith("/installation") && polls === 1) {
+          stalledLookups++
+          return new Promise<Response>(() => {})
+        }
+      })
+      t.after(() => app.close())
+      t.mock.timers.enable({ apis: ["setTimeout"] })
+      const startedAt = Date.now()
+      const pollStart = startedAt + 2_000
+      const now = t.mock.method(Date, "now", () => startedAt)
+      const controller = new AbortController()
+      const timeout = AbortSignal.timeout
+      t.mock.method(AbortSignal, "timeout", (ms: number) =>
+        Date.now() === pollStart && ms === abortAfterMs ? controller.signal : timeout(ms))
+      const result = callMcpTool(app, run.id, mcpToken, "github_pr_checks", {
+        repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds, pollIntervalSeconds: 2,
+      }, timedOut ? undefined : /^Moyai tool error: github.checks_unavailable\nTimed out waiting for GitHub$/)
+      await Promise.race([firstPoll, result])
+      await new Promise<void>(resolve => setImmediate(resolve))
+      now.mock.mockImplementation(() => pollStart)
+      t.mock.timers.tick(2_000)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      assert.equal(stalledLookups, 2)
+      now.mock.mockImplementation(() => pollStart + abortAfterMs - 1)
+      controller.abort(new DOMException("Timed out waiting for GitHub", "TimeoutError"))
+      const snapshot = await result
+      if (timedOut) {
+        assert.equal(snapshot.pending, true)
+        assert.equal(snapshot.timedOut, true)
+        assert.equal(snapshot.checkRuns[0].id, 901)
+      }
+      assert.equal(polls, 1)
+    })
+  }
+
   describe("GitHub Actions job log downloads", () => {
     const args = { repository: "Example/repo-1", jobId: 901 }
     const jobPath = "/repos/Example/repo-1/actions/jobs/901/logs"

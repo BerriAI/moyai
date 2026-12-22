@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { trace } from "@opentelemetry/api"
 import type { FastifyInstance } from "fastify"
 import type { ServerResponse } from "node:http"
 import { z } from "zod"
@@ -670,13 +671,14 @@ export function registerSessionRoutes(
       return reply
     }
     eventStreams.add(reply.raw)
-    const sendSse = (seq: number, data: unknown) => {
-      if (!reply.raw.writableEnded) {
-        reply.raw.write(`id: ${seq}\ndata: ${JSON.stringify(data)}\n\n`)
+    const span = trace.getActiveSpan()
+    const unsubscribe = orchestrator.watchEvents(id, afterSeq, evt => {
+      if (reply.raw.writableEnded || reply.raw.destroyed) return
+      reply.raw.write(`id: ${evt.seq}\ndata: ${JSON.stringify(evt)}\n\n`)
+      if (evt.kind === "approval_request" && typeof evt.payload.approvalId === "string") {
+        span?.addEvent("approval_request", { "moyai.approval_id": evt.payload.approvalId })
       }
-    }
-
-    const unsubscribe = orchestrator.watchEvents(id, afterSeq, evt => sendSse(evt.seq, evt), () => {
+    }, () => {
       reply.raw.end() // EventSource reconnects with its last committed cursor.
     })
 

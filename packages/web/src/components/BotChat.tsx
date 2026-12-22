@@ -1,20 +1,21 @@
 import React from "react"
 import { useLocation } from "react-router"
-import { CalendarClock, CheckCircle2, ClipboardList, Plus, Settings, Slack, Wrench } from "lucide-react"
+import { CalendarClock, CheckCircle2, ClipboardList, Pencil, Plus, Settings, Slack, Wrench } from "lucide-react"
 import type { Bot, BotActivity, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, ApiError } from "../v2-api"
+import { BotAvatar } from "./BotAvatar"
 import { BotSchedules } from "./BotSchedules"
 import { BotTools } from "./BotTools"
 import { BotEditor, BotTaskDialog } from "./BotsPanel"
 import { BotSlack } from "./BotSlack"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, Select, errorMessage } from "./ManagementUI"
 import { filterBotWork, workStatus, type WorkFilter } from "./botWorkState"
 
 type BotView = "work" | "needs-you" | "settings"
 const workPageSize = 30
-const settingsTabs = ["General", "Tools", "Slack", "Automations"] as const
-const settingsIcons = { General: Settings, Tools: Wrench, Slack, Automations: CalendarClock }
+const settingsTabs = ["General", "Tools", "Slack", "Triggers"] as const
+const settingsIcons = { General: Settings, Tools: Wrench, Slack, Triggers: CalendarClock }
 const visibilityLabels = { private: "Private", team: "My team", organization: "Everyone in this workspace" } as const
 function returningFromSlack(search: string) {
   const query = new URLSearchParams(search)
@@ -200,7 +201,8 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
     } finally { setBusy(false) }
   }
   return <>
-    <ManagementDialog open title={`${bot?.name ?? session.title} / Settings`} wide
+    <ManagementDialog open wide title={bot?.name ?? session.title} icon={bot && <BotAvatar bot={bot} />}
+      titleAction={owner && <Button variant="ghost" size="icon" aria-label="Edit bot" title="Edit bot" onClick={() => setEdit(true)}><Pencil size={16} /></Button>}
       onOpenChange={open => { if (!open) select(null) }} footer={<>
         <Button variant="outline" onClick={() => select(null)}>Back to bot</Button>
         {activeTab === "Tools" && <Button disabled={busy || toolDraft === undefined}
@@ -215,11 +217,11 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
       {!bot ? model.botError ? <ErrorNotice>{model.botError}<Button variant="ghost" onClick={() => void model.loadBot()}>Retry</Button></ErrorNotice>
         : <p className="management-muted" role="status">Loading settings…</p>
         : activeTab === "General" ? <div className="bot-general">
-          <dl><dt>Name</dt><dd>{bot.name}</dd><dt>Description</dt><dd>{bot.description || "No description"}</dd>
+          <dl><dt>Description</dt><dd>{bot.description || "No description"}</dd>
             {owner && <><dt>Instructions</dt><dd className="bot-instructions-preview">{bot.systemPrompt || "No instructions"}</dd></>}</dl>
           {owner ? <>
             <div className="management-form"><Field label="Visibility">
-              <select value={visibility} disabled={busy} onChange={event => {
+              <Select value={visibility} disabled={busy} onChange={event => {
                 const value = event.target.value as keyof typeof visibilityLabels
                 void update({ visibility: value })
               }}>
@@ -227,7 +229,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
                 {model.canShareWithTeam && <option value="team">{visibilityLabels.team}</option>}
                 {!model.canShareWithTeam && visibility === "team" && <option value="team" hidden>{visibilityLabels.team}</option>}
                 <option value="organization">{visibilityLabels.organization}</option>
-              </select>
+              </Select>
             </Field></div>
             <p className="management-muted">Sharing lets others open their own chats. Your chats and work stay private.</p>
             {error && !confirm && <ErrorNotice>{error}</ErrorNotice>}

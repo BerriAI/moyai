@@ -185,6 +185,7 @@ export class LiteLLMGateway {
   private readonly metadata = new Map<string, { until: number; pending: boolean; result: Promise<Map<string, ModelCapabilities> | null> }>()
   private readonly modelCatalogs = new Map<string, { until: number; models: ModelEntry[] }>()
   private readonly modelCatalogLoads = new Map<string, Promise<ModelEntry[]>>()
+  private readonly pendingMcpScopes = new Map<string, Promise<string | undefined>>()
 
   constructor(
     private readonly config: AppConfig,
@@ -561,6 +562,21 @@ export class LiteLLMGateway {
 
   /** Keep credential setup discoverable, but omit disconnected servers from executable tools. */
   async connectedMcpScope(userId: string, revision: string, requested?: string) {
+    // Connector grants can change independently of the login revision.
+    // Share only pending lookups; a later request must refresh visibility.
+    const key = JSON.stringify([userId, revision, requested ?? null])
+    const pending = this.pendingMcpScopes.get(key)
+    if (pending) return pending
+    const lookup = this.loadConnectedMcpScope(userId, revision, requested)
+    this.pendingMcpScopes.set(key, lookup)
+    try {
+      return await lookup
+    } finally {
+      this.pendingMcpScopes.delete(key)
+    }
+  }
+
+  private async loadConnectedMcpScope(userId: string, revision: string, requested?: string) {
     const [servers, missing] = await Promise.all([
       this.listMcpServers(userId, revision),
       this.missingUserFields(userId, revision),
@@ -668,6 +684,7 @@ export class LiteLLMGateway {
     const { revision } = await login.account(userId, boundRevision)
     const send = boundRevision ? login.connectorRequest?.bind(login) : login.request.bind(login)
     if (!send) throw new SignInRequired()
+    // Connector credentials can change without a login revision change.
     const client = new Client({ name: "moyai-tool-picker", version: "1" })
     const timeout = AbortSignal.timeout(15000)
     const transport = new StreamableHTTPClientTransport(new URL("/mcp", login.publicUrl), {

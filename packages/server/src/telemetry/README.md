@@ -41,11 +41,11 @@ PostHog sees the IP address of the request and turns it into a country. Moyai do
 - Nothing is sent in the first 24 hours after install, so admins can turn it off first.
 - After that, one event per UTC day. A Postgres advisory lock keeps multiple replicas from sending twice.
 - It only runs when Moyai has a database (`DATABASE_URL`) and the admin Settings page (accounts, LiteLLM or proxy sign-in), so every install that sends it can turn it off.
-- The day is marked as sent before the request goes out, and unmarked if every endpoint fails. A successful send is never repeated, and no database connection is held during the request.
+- The day is marked as sent before the request goes out, and unmarked if the send fails. A successful send is never repeated, and no database connection is held during the request.
 
 ## Where it goes
 
-The event goes to PostHog through `https://telemetry.litellm.ai/i/v0/e/`. If that route is unavailable, it goes straight to `https://us.i.posthog.com/i/v0/e/`. The PostHog project key in [`heartbeat.ts`](heartbeat.ts) can only write events. It's the same public key that docs.litellm.ai uses.
+The event goes to `https://telemetry.litellm.ai/i/v0/e/`, which LiteLLM proxies to PostHog. There is no fallback host. The PostHog project key in [`heartbeat.ts`](heartbeat.ts) can only write events. It's the same public key that docs.litellm.ai uses.
 
 ## Turning it off
 

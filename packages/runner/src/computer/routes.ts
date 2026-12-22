@@ -66,6 +66,7 @@ export function registerComputer(app: FastifyInstance) {
   return {
     get busy() { return computer.busy },
     get hasHumanControl() { return computer.hasHumanControl },
+    helperPids() { return computer.helperPids() },
     readCapture(path: string) { return turn && !turn.aborted ? computer.readCapture(path) : undefined },
     async reset() {
       ownerKey = undefined
