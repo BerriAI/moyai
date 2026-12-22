@@ -1062,7 +1062,8 @@ test("bot chat identifies the owner without exposing an account ID or offering a
 })
 
 test("All Bots separates the owner's bots from bots shared with them", async t => {
-  const { bot } = botChat()
+  const { bot: original } = botChat()
+  const bot = { ...original, blueprintId: "custom-blueprint" }
   t.mock.method(globalThis, "fetch", async () => Response.json({
     bots: [bot, { ...bot, id: "shared", ownerId: "sam", name: "Shared reviewer", visibility: "organization" }],
   }))
@@ -1072,21 +1073,20 @@ test("All Bots separates the owner's bots from bots shared with them", async t =
   assert.doesNotMatch(container.querySelector('[aria-label="Mine"]')!.textContent, /Shared reviewer/)
   assert.match(container.querySelector('[aria-label="Shared with me"]')!.textContent, /Shared reviewer/)
   assert.doesNotMatch(container.textContent, /org-visible|Show all/)
+  assert.doesNotMatch(container.textContent, /custom-blueprint/)
 })
 
-test("the Product Engineer template defaults to the portable sandbox", async t => {
+test("creating a bot from a template leaves the blueprint to the server", async t => {
   const { bot } = botChat()
-  const created: string[] = []
+  const created: Record<string, unknown>[] = []
+  let blueprintRequests = 0
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
     if (path === "/api/bots" && init?.method === "POST") {
-      created.push(JSON.parse(String(init.body)).blueprintId)
+      created.push(JSON.parse(String(init.body)))
       return Response.json({ bot })
     }
     if (path === "/api/bots") return Response.json({ bots: [] })
-    if (path === "/api/blueprints") return Response.json({ blueprints: [
-      { id: "ubuntu-dev", name: "Ubuntu Dev", security: { allowSudo: true } },
-      { id: "portable-default", name: "Portable Kubernetes (Default)" },
-    ] })
+    if (path === "/api/blueprints") blueprintRequests++
     return Response.json({})
   })
   const { window, container, renderCatalog } = await sessionView(t)
@@ -1094,12 +1094,35 @@ test("the Product Engineer template defaults to the portable sandbox", async t =
   await clickButton(container, "New bot")
   await clickButton(document.querySelector('[aria-label="Product Engineer"]')!, "Use template")
   const form = document.querySelector<HTMLFormElement>("#bot-editor")!
-  const sandbox = form.querySelector<HTMLSelectElement>("select")!
-  assert.equal(sandbox.value, "portable-default")
-  assert.equal(sandbox.selectedOptions[0]?.textContent, "Portable Kubernetes (Default)")
-  assert.equal(sandbox.querySelector('option[value="ubuntu-dev"]')?.textContent, "Ubuntu Dev (sudo)")
+  assert.doesNotMatch(form.textContent, /Sandbox|portable-default/)
   await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
-  assert.deepEqual(created, ["portable-default"])
+  assert.deepEqual(created.map(body => [body.name, "blueprintId" in body]), [["Product Engineer", false]])
+  assert.equal(blueprintRequests, 0)
+})
+
+test("an owner can edit a bot without exposing or replacing its saved blueprint", async t => {
+  const { bot: original, chat } = botChat()
+  const bot = { ...original, blueprintId: "custom-blueprint" }
+  const patches: Record<string, unknown>[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [bot] })
+    if (path === "/api/bots/scout" && init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body))
+      patches.push(body)
+      return Response.json({ bot: { ...bot, ...body } })
+    }
+    return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat("alex"))
+  await clickButton(container, "Settings")
+  await clickButton(document, "Edit general settings")
+  const form = document.querySelector<HTMLFormElement>("#bot-editor")!
+  assert.doesNotMatch(form.textContent, /Sandbox|custom-blueprint/)
+  await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  assert.deepEqual(patches.map(body => [body.name, body.expectedUpdatedAt, "blueprintId" in body]),
+    [[bot.name, bot.updatedAt, false]])
+  assert.equal(document.querySelector("#bot-editor"), null)
 })
 
 test("a failed MCP lookup preserves selected tools until the owner clears Manual", async t => {
