@@ -106,8 +106,11 @@ function fileMcp(
   })
 
   server.registerTool("send_file", {
-    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Images and videos also show inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread.",
-    inputSchema: { ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text },
+    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Images and videos also show inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread. To put the file itself in the main channel, set topLevel. A link posted with send_message does not show a preview.",
+    inputSchema: {
+      ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text,
+      topLevel: SlackUpload.shape.topLevel, requestTs: SlackUpload.shape.requestTs,
+    },
   }, async ({ path, ...target }, extra) => {
     const active = AbortSignal.any([signal, extra.signal])
     const meta = SlackUpload.safeParse({ ...target, filename: basename(path), requestId: extra.requestId })
