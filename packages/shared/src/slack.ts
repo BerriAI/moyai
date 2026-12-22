@@ -1,5 +1,6 @@
 import { z } from "zod"
 import type { Session } from "./sessions.js"
+import { readableTitle } from "./session-title.js"
 
 export const slackToolNames = {
   listChannels: "list_channels",
@@ -273,14 +274,18 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
 }
 
-/** A Slack session title without the source prefix, a leading bot mention or raw mention markup. */
+/** A Slack session title without the source prefix, a leading bot mention or raw Slack markup. */
 export function slackTitle(title: string, page?: Pick<SlackThreadPage, "botUserId" | "users">) {
   const bot = page?.botUserId
   const text = title.replace(/^Slack · /, "")
   // Saved titles usually have the bot mention stripped already, so only drop a leading mention known to be the bot.
   const lead = bot ? text.replace(new RegExp(`^<@${bot}(?:\\|[^<>]*)?>\\s*`), "") : text
-  const visible = (value: string) => slackVisibleText(value.replace(/<@([A-Z0-9]+)\|[^<>]*>/g, "<@$1>"), bot, page?.users).trim()
-  return visible(lead) || visible(text)
+  // Name people before readableTitle drops the remaining markup, including a tag cut off by an older title limit.
+  const named = (value: string) => readableTitle(value
+    .replace(/<@([A-Z0-9]+)(?:\|([^<>]*))?>/g, (_, id: string, label?: string) =>
+      id === bot ? "@Moyai" : `@${page?.users?.[id] ?? label ?? id}`)
+    .replace(/<[@!#][^<>]*$/, ""), 200)
+  return named(lead) || named(text) || text
 }
 
 /** The Slack link for a session's thread, or its DM when there is no thread. */
