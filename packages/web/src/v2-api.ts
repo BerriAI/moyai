@@ -15,6 +15,7 @@ import type {
   Connection,
   ComputerAction,
   ComputerState,
+  CatalogConnector,
   GatewayMcpServer,
   GatewayOptionsInput,
   GatewayOptionsView,
@@ -514,7 +515,7 @@ export const api = {
       method: "POST", body: JSON.stringify({ token, allowTools }),
     }).then(slackChanged),
   listGatewayMcps: (signal?: AbortSignal, botId?: string) =>
-    req<{ mcps: GatewayMcpServer[]; dashboardUrl?: string; connectUrl?: string }>(
+    req<{ mcps: GatewayMcpServer[]; catalog?: CatalogConnector[]; dashboardUrl?: string; connectUrl?: string }>(
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),

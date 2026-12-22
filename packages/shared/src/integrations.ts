@@ -16,6 +16,10 @@ export const GatewayMcpServerSchema = z.object({
   /** This account's authorization state, for servers whose authType needs a per-user sign-in. */
   authStatus: z.enum(["connected", "needs_auth", "expired"]).optional(),
   logoUrl: z.string().optional(),
+  /** From the gateway catalog, when the server matches an entry. */
+  category: z.string().optional(),
+  /** simple-icons slug from the gateway catalog. */
+  icon: z.string().optional(),
   // Per-user gateway connection state. "needed" means the user has not
   // connected this server on the gateway, so its tools are left out of
   // sessions. Absent for servers without per-user auth or when unknown.

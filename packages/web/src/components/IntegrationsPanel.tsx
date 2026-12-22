@@ -2,7 +2,7 @@ import React from "react"
 import { ConnectorControls, ConnectorEditor, ConnectorReviews } from "./ConnectorManagement"
 import { useGatewayActions } from "./gatewayActions"
 import { Check, ChevronRight, ExternalLink, Github, Hash, Plus, RefreshCw, Webhook } from "lucide-react"
-import type { Automation, GatewayMcpServer, IntegrationProvider } from "@moyai/shared"
+import type { Automation, CatalogConnector, GatewayMcpServer, IntegrationProvider } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type TriggerStatus } from "../v2-api"
 import type { IntegrationCategory } from "../appRoute"
@@ -10,6 +10,9 @@ import { ConnectorIcon } from "./Mention"
 import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import "./integrations.css"
 import { SlackAccess } from "./SlackAccount"
+import { CatalogDetail, CatalogSection, authLabel } from "./ConnectorCatalog"
+import { connectorKey } from "@moyai/shared"
+import { filterInstalled } from "../connectorCatalog"
 
 const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
 const SLACK_DOCS = "https://docs.slack.dev/apis/events-api/using-http-request-urls/"
@@ -50,10 +53,14 @@ export function IntegrationsPanel({
     setNotice(message)
     show(undefined)
     setSelectedId(null)
+    setCatalogName(undefined)
     onCategoryChange("connectors", { clearQuery: true })
     void refreshTools()
   }
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
+  // Undefined when the gateway has no catalog: the page then shows installed servers only.
+  const [catalog, setCatalog] = React.useState<CatalogConnector[]>()
+  const [catalogName, setCatalogName] = React.useState<string>()
   const [dashboardUrl, setDashboardUrl] = React.useState<string>()
   const [connectUrl, setConnectUrl] = React.useState<string>()
   const [automations, setAutomations] = React.useState<Automation[]>([])
@@ -87,6 +94,7 @@ export function IntegrationsPanel({
       const gateway = await api.listGatewayMcps()
       if (request !== toolsRequest.current) return
       setMcps(gateway.mcps)
+      setCatalog(gateway.catalog)
       setDashboardUrl(gateway.dashboardUrl)
       setConnectUrl(gateway.connectUrl)
     } catch (error) {
@@ -126,8 +134,8 @@ export function IntegrationsPanel({
   }, [mcps, refreshTools])
 
   const search = query.trim().toLowerCase()
-  const visibleServers = mcps.filter(server => [server.name, server.description, server.transport, endpointHost(server.url)]
-    .some(value => value?.toLowerCase().includes(search)))
+  const visibleServers = filterInstalled(mcps, search, endpointHost)
+  const catalogEntry = catalogName ? catalog?.find(entry => connectorKey(entry.name) === connectorKey(catalogName)) : undefined
   const trigger = TRIGGERS.find((item) => item.provider === selectedTrigger)
   const matchingAutomations = automations.filter((item) => item.triggerType === "webhook" && item.webhookProvider === selectedTrigger)
   const enabledAutomations = matchingAutomations.filter((item) => item.enabled)
@@ -171,10 +179,11 @@ export function IntegrationsPanel({
           <SearchField value={query} onChange={onQueryChange} placeholder="Search connectors" />
           <span className="management-muted">Type @ in chat</span>
         </div>
-        <section aria-label="Connectors" className="integration-grid">
+        {catalog && <h2 className="connector-heading">Your connectors <span className="management-muted">{visibleServers.length}</span></h2>}
+        <section aria-label="Connectors" className="integration-grid" style={catalog ? { marginTop: 0 } : undefined}>
           {visibleServers.map(server => <div key={server.id} className="integration-card">
             <button type="button" className="integration-card-main" onClick={() => setSelectedId(server.id)}>
-              <ConnectorIcon name={server.name} logoUrl={server.logoUrl} />
+              <ConnectorIcon name={server.name} logoUrl={server.logoUrl} icon={server.icon ?? server.name} size={22} />
               <strong>{server.name}</strong>
               {server.description && <small>{server.description}</small>}
             </button>
@@ -184,9 +193,10 @@ export function IntegrationsPanel({
               : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
           </div>)}
           {!visibleServers.length && !problem && <p className="management-muted" role="status">
-            {toolsLoading ? "Loading connectors…" : search ? "No matching connectors." : "No MCP servers available to this account."}
+            {toolsLoading ? "Loading connectors…" : search ? "No matching connectors." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
           </p>}
         </section>
+        {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} done={done} />}
       </> : <section aria-label="Automation triggers">
         {TRIGGERS.map(({ provider, name, description, icon: Icon }) => {
           const count = automations.filter(a => a.enabled && a.triggerType === "webhook" && a.webhookProvider === provider).length
@@ -214,6 +224,9 @@ export function IntegrationsPanel({
         <p className="management-muted">Return here and refresh after connecting.</p>
       </ManagementDialog>
 
+      {catalogEntry && !catalogEntry.installed && <CatalogDetail connector={catalogEntry} actions={actions}
+        close={() => setCatalogName(undefined)} done={done} />}
+
       <ManagementDialog open={Boolean(selectedServer) && !dialog} onOpenChange={open => { if (!open) setSelectedId(null) }}
         title={selectedServer?.name || "Connector"} description={selectedServer?.description || undefined}
         footer={<>
@@ -231,7 +244,9 @@ export function IntegrationsPanel({
               : connectUrl ? " Connect it on the gateway, then refresh." : " Connect it on the gateway's connect page, then refresh."}
           </ErrorNotice>}
           <dl>
+            {selectedServer.category && <div><dt>Category</dt><dd>{selectedServer.category}</dd></div>}
             <div><dt>Transport</dt><dd>{selectedServer.transport?.toUpperCase() || "MCP"}</dd></div>
+            {selectedServer.authType && <div><dt>Auth</dt><dd>{authLabel(selectedServer.authType)}</dd></div>}
             <div><dt>Host</dt><dd>{endpointHost(selectedServer.url)}</dd></div>
           </dl>
           <CopyValue value={selectedServer.id} label="Server ID" />

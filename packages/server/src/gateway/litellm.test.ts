@@ -490,6 +490,24 @@ describe("auto router discovery", () => {
 })
 
 describe("gateway MCP registry", () => {
+  it("reads the remote connector catalog and degrades to undefined without one", async (t) => {
+    const paths: string[] = []
+    const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      paths.push(String(input))
+      return Response.json({ servers: [{ name: "GitHub", category: "Developer tools", icon: "github", url: "https://api.example/mcp", auth_type: "oauth2" }] })
+    })
+    assert.deepEqual(await new LiteLLMGateway(config).listMcpCatalog(), [
+      { name: "GitHub", category: "Developer tools", icon: "github", url: "https://api.example/mcp", authType: "oauth2" },
+    ])
+    assert.deepEqual(paths, ["https://gateway.example/v1/mcp/discover?deployment_mode=remote"])
+    fetch.mock.mockImplementation(async () => new Response("Not found", { status: 404 }))
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => { throw new Error("gateway down") })
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => Response.json({ detail: "unexpected" }))
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+  })
+
   it("distinguishes an empty registry from a failed request", async (t) => {
     t.mock.method(globalThis, "fetch", async () => Response.json([]))
     assert.deepEqual(await new LiteLLMGateway(config).listMcpServers(), [])
