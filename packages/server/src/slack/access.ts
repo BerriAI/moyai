@@ -180,7 +180,7 @@ export class SlackTools {
         ? "For the message above or recent channel context, call read_channel_history with no arguments. It and search_messages default to this channel."
         : "Use list_channels to find shared channels.",
       !grant.fromSlack && "This is a private Moyai chat. Post only if the task calls for sending to an authorized Slack destination. Otherwise answer in Moyai.",
-      grant.nativeReply && inChannel && "When asked to post in this or the main channel, use send_message with the current channel ID. After any live follow-up, recheck the destination and include the latest message ts as requestTs when posting here.",
+      grant.nativeReply && inChannel && "When asked to post in this or the main channel, use send_message with the current channel ID. After any live follow-up, recheck the destination and include the latest message ts as requestTs when posting here. To post an image, video or other file there, use send_file with topLevel: true, not a link to the file.",
       grant.nativeReply && "For other destinations use send_message with a channel tagged or named in the request (for example “post in team-eng”; post without asking, but ask if the name is ambiguous), or a user ID to DM the owner or a teammate they tagged. Never copy private content into a wider conversation.",
       grant.nativeReply && "For a requested @here alert, start a top-level post with <!here>. Thread replies do not notify the channel. Never broadcast in an acknowledgement or claim everyone was notified.",
       grant.nativeReply && "For polls, verify the options, number them and ask for numbered thread replies. Use the returned ts as threadTs with read_thread to tally actual votes. Don’t promise later results unless you arrange a follow-up.",
@@ -422,6 +422,20 @@ export class SlackToolAccess {
     const bot = same && channel.startsWith("D") ? (await this.clients()).bot : await this.channel(channel)
     const sessionLink = same && this.fromSlack ? this.workspace.sessionLink(this.grant.sessionId) : undefined
     return { bot, channel, threadTs, sessionLink }
+  }
+
+  // A file goes to the channel root only when asked. A Slack turn can do that in
+  // its own channel, under the same destination checks as send_message.
+  async fileTarget({ topLevel, requestTs, ...target }: Partial<Target> & { topLevel?: boolean; requestTs?: string }) {
+    if (!topLevel) return { ...await this.resolve(target), check: undefined }
+    const channel = target.channel ?? this.origin?.channel
+    if (!channel || target.threadTs || channel.startsWith("D") || this.wake
+      || (this.fromSlack && (!this.nativeReply || channel !== this.origin?.channel))) throw originOnly()
+    const bot = await this.channel(channel)
+    return {
+      bot, channel, threadTs: undefined, sessionLink: undefined,
+      check: () => this.checkPost(bot, channel, requestTs),
+    }
   }
 
   async checkThread({ channel, threadTs }: Target) {
