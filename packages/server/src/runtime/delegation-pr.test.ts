@@ -350,7 +350,7 @@ it("diagnoses managed GitHub App pull request write denials without retrying the
 
   await assert.rejects(open(), {
     statusCode: 403, reason: "app_not_installed",
-    message: /add this repository.*https:\/\/moyai\.example\.com\/api\/github\/install\/start/,
+    message: /Moyai administrator or the Moyai GitHub connection owner.*https:\/\/moyai\.example\.com\/api\/github\/install\/start.*GitHub organization owner.*add this repository/,
   })
   lookup = () => Response.json({ ...installation, permissions: { contents: "read" } })
   push = false

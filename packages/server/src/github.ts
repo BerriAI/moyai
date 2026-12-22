@@ -647,7 +647,7 @@ export class GitHubAccess {
       const response = await this.request(`${repoPath}/installation`, this.appJwt(app))
       if (response.status === 404) {
         const url = new URL("/api/github/install/start", this.config.publicUrl)
-        return new GitHubAccessError(`The Moyai GitHub App is not installed on this repository. Ask an organization owner to add this repository to the installation: ${url.href}`, 403, "app_not_installed")
+        return new GitHubAccessError(`The Moyai GitHub App is not installed on this repository. Ask a Moyai administrator or the Moyai GitHub connection owner to start setup at ${url.href} and coordinate with a GitHub organization owner to add this repository to the installation.`, 403, "app_not_installed")
       }
       if (!response.ok) return denial
       const { data: installation } = InstallationSchema.safeParse(await this.readJson(response))
