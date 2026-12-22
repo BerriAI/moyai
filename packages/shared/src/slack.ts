@@ -277,11 +277,13 @@ export function slackVisibleText(text: string, botUserId?: string, users?: Recor
 /** A session title as the web app shows it, with Slack mentions named when the thread page has loaded their names. */
 export function sessionTitle(session: Pick<Session, "title" | "titleEdited" | "lastUserMessage">, slack: boolean, page?: Pick<SlackThreadPage, "botUserId" | "users">) {
   if (session.titleEdited) return session.title
-  const users = page?.users
+  const users = slack ? page?.users : undefined
+  const named = (id: string) => id !== page?.botUserId ? users?.[id] : undefined
   // Unnamed mentions, including the bot's, are left for displayTitle to drop.
-  const title = slack && users ? session.title.replace(/<@([UW][A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id: string) =>
-    id !== page.botUserId && users[id] ? `@${users[id]}` : tag) : session.title
-  return displayTitle(title, slack, session.lastUserMessage?.text ?? "")
+  const title = users ? session.title.replace(/<@([UW][A-Z0-9]+)(?:\|[^<>]*)?>/g, (tag, id: string) => named(id) ? `@${named(id)}` : tag) : session.title
+  // The last-message preview already shows mentions as plain @U… IDs.
+  const preview = session.lastUserMessage?.text ?? ""
+  return displayTitle(title, slack, users ? preview.replace(/@([UW][A-Z0-9]{2,})\b/g, (tag, id: string) => named(id) ? `@${named(id)}` : tag) : preview)
 }
 
 /** The Slack link for a session's thread, or its DM when there is no thread. */

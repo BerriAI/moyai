@@ -159,6 +159,7 @@ test("Slack session titles name known mentions and otherwise match the sidebar c
   assert.equal(sessionTitle({ title: "Slack · compare a <@ b" }, true), "compare a <@ b")
   assert.equal(sessionTitle({ title: "Slack · <@U0BOT>" }, true, page), "Untitled session")
   assert.equal(sessionTitle({ title: "hi", lastUserMessage: { at: "", text: "fix the build" } }, true), "fix the build")
+  assert.equal(sessionTitle({ title: "hi", lastUserMessage: { at: "", text: "ask @U0KRRISH and @U9" } }, true, page), "ask @Krrish and @U9")
   assert.equal(slackThreadUrl({ channel: "C1", threadTs: "1.2" }), "https://slack.com/archives/C1/p12")
   assert.equal(slackThreadUrl({ channel: "D1" }), "https://slack.com/archives/D1")
 })
