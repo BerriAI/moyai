@@ -3599,6 +3599,46 @@ for (const channelType of ["im", "channel"] as const) {
   })
 }
 
+test("legacy unthreaded DM preview still clears on root edit when a separate thread session exists", async t => {
+  const { send, signIn, link, workspace, starts, store, sessions } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const settings = (await workspace.current())!
+  const root = "1700.200"
+  const legacy = await sessions.createSession({
+    userId: user.id,
+    teamId: user.teamId,
+    title: "Legacy DM",
+    conversation: { key: `slack:conversation:${settings.installation}:U2:${user.id}:D1` },
+  })
+  await store.appendEvent(legacy.id, null, "user_message", {
+    text: "legacy root dm",
+    source: { kind: "slack", ts: root, channel: "D1", senderId: "U2", delivery: "dm" },
+  }, { userAuthored: true })
+  const reply = slackEvent("follow up in thread", "im", "U2", { ts: "1700.201", threadTs: root, parentUserId: "U2" })
+  await send(reply)
+  assert.notEqual(starts.at(-1)!.sessionId, legacy.id)
+  const preview = async () => (await store.listSessions(user.id, { sidebar: true }))
+    .find(s => s.id === legacy.id)?.lastUserMessage
+  const before = await preview()
+  assert.equal(before?.text, "legacy root dm")
+  const original = { ts: root, thread_ts: root, user: "U2", text: "legacy root dm" }
+  await workspace.observeEvent({
+    ...reply,
+    event_id: randomUUID(),
+    event: {
+      type: "message",
+      channel: "D1",
+      channel_type: "im",
+      subtype: "message_changed",
+      previous_message: original,
+      message: { ...original, text: "edited legacy root dm" },
+    },
+  }, settings)
+  assert.deepEqual(await preview(), { at: before!.at, text: "" })
+})
+
 test("signed thread edits, deletions and bot posts survive retries and replica changes without copying text", async t => {
   const { send, signIn, link, workspace, makeWorkspace, starts, store } = await setup()
   const replica = makeWorkspace()

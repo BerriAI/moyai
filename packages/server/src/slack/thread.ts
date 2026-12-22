@@ -95,11 +95,14 @@ export class SlackThreadEvents {
       if (!invalidate || !("user" in message) || typeof message.user !== "string") return
       const sender = await this.messages.profile(installation, message.user)
       if (!sender) return
-      const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, `${event.channel}:${threadTs}`)
-        ?? (threadTs === ts
-          ? await this.messages.conversationSession(installation, message.user, sender.account.userId, event.channel)
-          : undefined)
-      if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
+      const conversations = threadTs === ts ? [`${event.channel}:${threadTs}`, event.channel] : [`${event.channel}:${threadTs}`]
+      const seen = new Set<string>()
+      for (const conversation of conversations) {
+        const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
+        if (!session || seen.has(session.id) || session.teamId !== sender.account.teamId) continue
+        seen.add(session.id)
+        await this.store.clearSlackPreview(session.id, ts)
+      }
       return
     }
     const key = threadKey(installation, event.channel, threadTs)
