@@ -63,7 +63,7 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/integrations?tab=triggers&q=webhook", "/bots"], ["/settings/automation-triggers", "/bots"],
     ["/integrations?tab=connectors", "/connectors"], ["/integrations?tab=unknown", "/settings/connections"],
     ["/skills/%E0%A4%A?q=check", "/skills?q=check"], ["/skills/name/?q=list-only", "/skills/name"],
-    ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"],
+    ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"], ["/settings/memory", "/settings"],
     ["/settings/session-defaults", "/settings/harnesses"],
     ["/settings/connections?provider=unknown", "/settings/connections"],
     ["/settings/connections?provider=microsoft-teams", "/settings/connections?provider=microsoft-teams&view=workspace"],

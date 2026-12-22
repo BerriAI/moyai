@@ -161,7 +161,6 @@ export const RunnerTurnRequestSchema = z.object({
   sessionLookup: McpEndpointSchema.optional(),
   onePasswordGrant: z.string().min(1).optional(),
   orchestration: McpEndpointSchema.optional(),
-  hindsight: McpEndpointSchema.optional(),
   acpPeerToken: z.string().min(1).optional(),
   attribution: AttributionHeadersSchema,
   restoreUrl: z.string().nullable().default(null),

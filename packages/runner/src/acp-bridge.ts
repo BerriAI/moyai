@@ -911,7 +911,7 @@ function configureCodexProvider(
 }
 
 export function turnMcpServers(
-  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "hindsight" | "computer" | "skillServer" | "additionalServers">,
+  req: Pick<AcpTurn, "gatewayMcpToken" | "gatewayBaseUrl" | "delegation" | "sessionLookup" | "knowledge" | "orchestration" | "computer" | "skillServer" | "additionalServers">,
   capabilities?: AgentCapabilities,
   traceHeaders: Record<string, string> = injectRunnerTraceHeaders(),
 ): McpServer[] {
@@ -968,12 +968,6 @@ export function turnMcpServers(
     mcpServers.push({
       name: "orchestration", type: "http", url: parsed.href,
       headers: [{ name: "Authorization", value: `Bearer ${req.orchestration.token}` }, ...extraTraceHeaders],
-    })
-  }
-  if (req.hindsight) {
-    mcpServers.push({
-      name: "hindsight", type: "http", url: assertHttpUrl(req.hindsight.url).href,
-      headers: [{ name: "Authorization", value: `Bearer ${req.hindsight.token}` }, ...extraTraceHeaders],
     })
   }
   return mcpServers

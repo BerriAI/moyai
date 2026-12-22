@@ -198,26 +198,20 @@ createInterface({ input: process.stdin }).on("line", line => {
 
   it("allows internal delegation MCP even when MOYAI_ALLOWED_GATEWAY_HOSTS is set", () => {
     const previous = process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
-    process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = "gateway.example.test,hindsight.example.test"
+    process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = "gateway.example.test"
     try {
       const http = { mcpCapabilities: { http: true } }
       const servers = turnMcpServers({
         gatewayBaseUrl: "https://gateway.example.test/v1",
         delegation: { url: "https://moyai.example.test/api/internal/delegation/run-1", token: "del-tok" },
-        hindsight: { url: "https://hindsight.example.test/mcp/bank-1/", token: "hs-tok" },
       }, http)
       assert.deepEqual(servers, [
         { type: "http", name: "moyai", url: "https://moyai.example.test/api/internal/delegation/run-1", headers: [{ name: "Authorization", value: "Bearer del-tok" }] },
-        { type: "http", name: "hindsight", url: "https://hindsight.example.test/mcp/bank-1/", headers: [{ name: "Authorization", value: "Bearer hs-tok" }] },
       ])
       assert.throws(() => turnMcpServers({
         gatewayBaseUrl: "https://gateway.example.test/v1",
         delegation: { url: "http://169.254.169.254/api/internal/delegation/run-1", token: "del-tok" },
       }, http), /Disallowed gateway host/)
-      assert.throws(() => turnMcpServers({
-        gatewayBaseUrl: "https://gateway.example.test/v1",
-        hindsight: { url: "https://unlisted.example.test/mcp/bank-1/", token: "hs-tok" },
-      }, http), /MOYAI_ALLOWED_GATEWAY_HOSTS/)
     } finally {
       if (previous === undefined) delete process.env.MOYAI_ALLOWED_GATEWAY_HOSTS
       else process.env.MOYAI_ALLOWED_GATEWAY_HOSTS = previous

@@ -63,7 +63,6 @@ import { currentTracestate, extractTraceContext, getMoyaiMetrics, getTracer, inj
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
 import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
-import type { HindsightSettings } from "./hindsight-settings.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -409,7 +408,6 @@ export class SessionOrchestrator {
     private readonly workloadIdentity?: WorkloadIdentity,
     sandboxRegistry?: SandboxRegistry,
     private readonly runtimeSettings?: RuntimeSettings,
-    private readonly hindsightSettings?: HindsightSettings,
   ) {
     this.sandboxRegistry = sandboxRegistry ?? new SandboxRegistry(store)
     this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
@@ -2230,13 +2228,7 @@ export class SessionOrchestrator {
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
-    const hindsight = userId === session.userId && policy?.hasMemory
-      ? (this.hindsightSettings
-          ? await this.hindsightSettings.lookup(userId, policy.bot.id)
-          : this.config.hindsightMcp?.[userId]?.[policy.bot.id])
-      : undefined
-    if (hindsight) secrets.push(hindsight.token)
-    const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.hasMemory ? policy.bot : null, userId) : undefined
+    const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.allowsTestServices ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
     const bundle = await this.credentials.turnBundle(session, run, harness.id, repositories, access, workspace, gatewayMcpToken)
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
@@ -2266,7 +2258,7 @@ export class SessionOrchestrator {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
       workspacePreparation,
-      delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, hindsight, acpPeerToken: peerAcp,
+      delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions,
       prompt: [

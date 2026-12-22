@@ -1,6 +1,6 @@
 import pg from "pg"
 import { z } from "zod"
-import { DEFAULT_BLUEPRINTS, McpEndpointSchema, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, PrepareCommands, RuntimeProfileSchema } from "@moyai/shared"
 import { gatewayRoot, signInEndpoint } from "./gateway/url.js"
 
 const cpuQuantityPattern = /^(\d+)(?:\.(\d{1,3})|(m))?$/
@@ -91,12 +91,6 @@ function sandboxTestServices(env: NodeJS.ProcessEnv) {
   return { blueprints, bots, databaseUrl, temporalAddress }
 }
 
-const HindsightEndpoint = McpEndpointSchema.extend({
-  url: z.string().transform(value => signInEndpoint(value, "MOYAI_HINDSIGHT_MCP"))
-    .refine(url => /\/mcp\/[a-zA-Z0-9_.:-]+$/.test(new URL(url).pathname), "Expected a single Hindsight bank endpoint")
-    .transform(url => `${url}/`),
-})
-
 export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
 
 const ConfigSchema = z.object({
@@ -135,7 +129,6 @@ const ConfigSchema = z.object({
   blueprintIdleTimeouts: BlueprintIdleTimeoutsSchema.optional(),
   releaseTaskSandboxesAfterTurn: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
   sandboxTestServices: SandboxTestServicesSchema.optional(),
-  hindsightMcp: z.record(z.record(HindsightEndpoint)).optional(),
   blueprintPrepareCommands: BlueprintPrepareCommandsSchema.optional(),
   // Optional comma-separated runner endpoints for warm K8s Pod pool without CRDs
   sandboxEndpoints: z.string().optional(),

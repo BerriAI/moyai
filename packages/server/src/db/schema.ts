@@ -732,4 +732,5 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `CREATE INDEX IF NOT EXISTS outcome_posts_outcome ON outcome_posts (outcome_id, created_at DESC, id DESC)`,
+`DELETE FROM app_settings WHERE key = 'hindsight_memory'`,
 ]

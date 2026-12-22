@@ -96,6 +96,24 @@ it("backfills only attributable unfinished legacy turns and preserves existing i
   }
 })
 
+it("clears the retired memory setting without deleting other app settings", { skip: !databaseUrl }, async t => {
+  const { pool, connectionString } = await isolatedDatabase(t)
+  const gatewayOptions = { requestTagsEnabled: true }
+  await pool.query("INSERT INTO app_settings (key, value) VALUES ($1, $2), ($3, $4)",
+    ["hindsight_memory", { entries: [] }, "gateway_options", gatewayOptions])
+
+  const upgraded = new PostgresStore(connectionString)
+  try {
+    for (let pass = 0; pass < 2; pass++) {
+      await upgraded.init()
+      assert.equal(await upgraded.getSetting("hindsight_memory"), null)
+      assert.deepEqual((await upgraded.getSetting("gateway_options"))?.value, gatewayOptions)
+    }
+  } finally {
+    await upgraded.close()
+  }
+})
+
 it("bootstraps without deadlocking a task admission that holds the bot lock", { skip: !databaseUrl }, async t => {
   const { pool, connectionString } = await isolatedDatabase(t)
   await pool.query("INSERT INTO bots (id, name, owner_id) VALUES ('bot-deadlock', 'b', 'owner')")
