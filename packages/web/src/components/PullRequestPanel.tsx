@@ -76,7 +76,7 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
     const target = event.target as HTMLElement
     // Menus and dialogs render elsewhere in the page but still bubble through React.
     if (event.metaKey || event.ctrlKey || event.altKey || !event.currentTarget.contains(target)
-      || target.closest("input:not([type=checkbox]), dialog")) return
+      || target.closest("input:not([type=checkbox]), dialog, .pull-request-confirm")) return
     if (shortcuts.current?.(event.key.toLowerCase())) event.preventDefault()
   }
   return <aside className="workspace-panel pull-request-panel" aria-label="Pull request" onKeyDown={onKeyDown}>

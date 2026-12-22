@@ -97,3 +97,31 @@
 .pull-request-actions [data-tone="success"] { color: var(--ui-success); }
 .pull-request-actions [data-tone="danger"] { color: var(--ui-danger); }
 .pull-request-actions [data-tone="warning"] { color: var(--ui-warning); }
+
+.pull-request-confirm { display: grid; flex: none; gap: 12px; margin: 0 10px 10px; padding: 14px; border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-canvas); box-shadow: 0 6px 24px rgb(0 0 0 / 8%); font-size: 13px; }
+.pull-request-confirm header { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.pull-request-confirm header > div { display: grid; min-width: 0; }
+.pull-request-confirm header strong { font-size: 14px; font-weight: 600; }
+.pull-request-confirm header small { overflow: hidden; font-size: 12px; color: var(--ui-muted); text-overflow: ellipsis; white-space: nowrap; }
+.pull-request-confirm-icon { display: grid; flex: none; place-items: center; width: 32px; height: 32px; border-radius: 999px; background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--ui-accent); }
+.pull-request-confirm[data-action="close"] .pull-request-confirm-icon { background: color-mix(in srgb, var(--ui-danger) 12%, transparent); color: var(--ui-danger); }
+.pull-request-confirm[data-action="reopen"] .pull-request-confirm-icon { background: color-mix(in srgb, var(--ui-success) 12%, transparent); color: var(--ui-success); }
+.pull-request-confirm-route { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--ui-muted); }
+.pull-request-confirm-route code { padding: 2px 6px; border-radius: 4px; background: var(--ui-secondary); color: var(--ui-foreground); font-size: 11px; }
+.pull-request-confirm-route > span { margin-left: auto; font-family: var(--ui-font-mono); font-size: 11px; }
+.pull-request-methods { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--ui-secondary); }
+.pull-request-methods button { flex: 1; height: 28px; border-radius: 6px; color: var(--ui-muted); font-size: 12px; font-weight: 500; }
+.pull-request-methods button[aria-checked="true"] { background: var(--ui-canvas); color: var(--ui-foreground); box-shadow: 0 1px 2px rgb(0 0 0 / 10%); }
+.pull-request-confirm-note { font-size: 12px; color: var(--ui-muted); }
+.pull-request-confirm-title { display: grid; gap: 4px; }
+.pull-request-confirm-title span { font-size: 12px; font-weight: 500; color: var(--ui-muted); }
+.pull-request-confirm-title input { height: 34px; padding: 0 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius); background: var(--ui-background); color: inherit; font: inherit; }
+.pull-request-confirm-title input:focus { outline: 2px solid var(--ui-accent); outline-offset: -1px; }
+.pull-request-confirm-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+.pull-request-confirm-status { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 8px 10px; border-radius: 8px; background: var(--ui-secondary); font-size: 12px; }
+.pull-request-confirm-status svg { flex: none; }
+.pull-request-confirm-status strong { flex: none; font-weight: 500; }
+.pull-request-confirm-status span { min-width: 0; overflow: hidden; color: var(--ui-muted); text-overflow: ellipsis; white-space: nowrap; }
+.pull-request-confirm-status[data-tone="success"] :is(svg, strong) { color: var(--ui-success); }
+.pull-request-confirm-status[data-tone="danger"] :is(svg, strong) { color: var(--ui-danger); }
+.pull-request-confirm-status[data-tone="warning"] :is(svg, strong) { color: var(--ui-warning); }
