@@ -49,9 +49,17 @@
 .bot-work-list button { flex-shrink: 0; }
 .bot-general, .bot-scoped-automations { display: grid; gap: 12px; margin-top: 18px; }
 .bot-general p { margin: 0; }
-.bot-general dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 16px; margin: 0; }
-.bot-general dt { color: var(--ui-muted); }
-.bot-general dd { margin: 0; }
+.bot-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px 16px; margin: 0; }
+.bot-details dt { color: var(--ui-muted); }
+.bot-details dd { margin: 0; }
+.bot-sharing { display: grid; gap: 10px; min-width: 0; padding-block: 14px; border-block: 1px solid var(--ui-border); }
+.bot-sharing .management-select { margin-top: 4px; }
+.bot-grant { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; }
+.bot-grant .management-field { flex: 1 1 180px; }
+.bot-grant input { margin-top: 4px; }
+.bot-sharing ul { margin: 0; padding: 0; }
+.bot-sharing ul:empty { display: none; }
+.bot-sharing li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .bot-tools { display: grid; min-width: 0; gap: 10px; border: 0; padding: 0; margin: 0; }
 .bot-tools strong { font-size: 14px; font-weight: 550; }
 .bot-connectors { overflow-y: auto; max-height: min(44dvh, 420px); border: 1px solid var(--ui-border); border-radius: 12px; }

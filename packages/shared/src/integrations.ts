@@ -83,7 +83,9 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
-export const BotVisibility = z.enum(["private", "team", "organization"])
+// Team and organization shares are chat-only. Public also lets members edit general settings.
+export const BotVisibility = z.enum(["private", "team", "organization", "public"])
+export type BotChatAccessChange = { addEmail: string } | { removeUserId: string }
 
 // Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
 export function isMcpHeaderId(id: string) {
@@ -108,25 +110,44 @@ export const BotMcpAccessSchema = z.union([
 ])
 export type BotMcpAccess = z.infer<typeof BotMcpAccessSchema>
 
-export const BotSchema = z.object({
-  id: z.string(),
+// What members of a public bot may edit.
+const generalSettings = {
   name: z.string().trim().min(1, "Enter a bot name."),
   description: z.string().default(""),
   avatarIcon: z.enum([...botAvatarPresets, "code", "terminal", "shield", "sparkles", "workflow"]).default("moyai"),
   avatarColor: z.enum(botAvatarColors).default("original"),
+  systemPrompt: z.string().default(""),
+}
+
+export const BotSchema = z.object({
+  id: z.string(),
+  ...generalSettings,
   ownerId: z.string(),
   visibility: BotVisibility.optional(),
+  chatGuests: z.array(z.object({ userId: z.string(), email: z.string() })).optional(),
+  // The general settings as members of a public bot last saved them, with their
+  // own version. A member's save never changes the bot's own fields, so nothing
+  // that runs as the owner reads a member's text or loses to a member's save.
+  workspaceEdit: z.object({ ...generalSettings, updatedAt: z.string() }).nullish(),
   mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),
-  systemPrompt: z.string().default(""),
   maxChildSessions: z.number().int().min(0).default(5),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),
 })
 export type Bot = z.infer<typeof BotSchema>
+
+export function canEditBot(bot: Bot, userId: string) {
+  return bot.ownerId === userId || (bot.enabled && bot.visibility === "public")
+}
+
+/** The bot as everyone except its owner sees and runs it. */
+export function sharedBot(bot: Bot): Bot {
+  return bot.visibility === "public" && bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
+}
 
 export function botAvatarPreset(icon: Bot["avatarIcon"]): BotAvatarPreset {
   switch (icon) {

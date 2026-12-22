@@ -7,7 +7,7 @@ import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, 
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
-import { setTimeout as delay } from "node:timers/promises"
+import { setImmediate as yieldToEventLoop, setTimeout as delay } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
@@ -550,6 +550,14 @@ createInterface({ input: process.stdin }).on("line", line => {
           await cancelled
         }
         const pid = Number(await readFile(started, "utf8"))
+        const exitDeadline = performance.now() + 1_000
+        while (performance.now() < exitDeadline) {
+          try { process.kill(pid, 0) } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ESRCH") break
+            throw error
+          }
+          await yieldToEventLoop()
+        }
         assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
       } finally {
         if (path === undefined) delete process.env.PATH
@@ -1666,6 +1674,12 @@ setInterval(() => {}, 1000)
     assert.match(afterFinish.json().error, /no longer active|workspace has changed/i)
     assert.deepEqual([stale.json().reason, ...checkoutReasons, afterInterrupt.json().reason, afterFinish.json().reason],
       ["stale_writer", "checkout_changed", "checkout_changed", "run_inactive", "run_inactive"])
+    const missingCheckout = await app.inject({
+      method: "POST", url: "/git/push", payload: { ...push, path: "repositories/example/missing" },
+    })
+    assert.equal(missingCheckout.statusCode, 409)
+    assert.equal(missingCheckout.json().reason, "checkout_changed")
+    assert.equal(missingCheckout.json().checkoutMismatch, "checkout_path")
   })
 
   it("rejects concurrent /git/push calls regardless of admission mode", async t => {
