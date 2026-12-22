@@ -20,14 +20,17 @@ export type GitHubActionErrorReason = typeof githubActionFailures[GitHubClassifi
 const gitCommandMs = 5_000
 const scanMs = 7_000
 const pushMs = 45_000
+const handoffMs = 45_000
 const requestMarginMs = 5_000
 export const SESSION_GIT_TIMEOUTS = {
   commandMs: gitCommandMs,
   scanMs,
   pushMs,
+  handoffMs,
   statusRequestMs: scanMs + requestMarginMs,
   pushRequestMs: scanMs + 2 * gitCommandMs + pushMs + requestMarginMs,
   rebaseRequestMs: scanMs + 6 * gitCommandMs + 4 * pushMs + requestMarginMs,
+  handoffRequestMs: handoffMs + requestMarginMs,
 }
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)

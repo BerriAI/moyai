@@ -421,17 +421,21 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
 }
 
 export async function exportLocalHandoff(root: string, input: LocalHandoffInput): Promise<Buffer> {
-  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.handoffMs)
   const localEnv = { ...gitEnv, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" }
   const changed = () => new GitPatchError("The checkout changed. Confirm the current branch and full HEAD SHA and try again.", 409)
   try {
     const patch = await withCheckout(root, input.path, async cwd => {
       const assertHead = async () => {
+        const missingRef = (error: { code?: unknown }) => {
+          if (error.code !== 1) throw error
+          return ""
+        }
         const [branch, head] = await Promise.all([
-          git(cwd, ["symbolic-ref", "--quiet", "HEAD"], localEnv, undefined, signal),
-          git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], localEnv, undefined, signal),
-        ]).catch(() => [])
-        if (branch?.trimEnd() !== `refs/heads/${input.branch}` || head?.trimEnd() !== input.commit) throw changed()
+          git(cwd, ["symbolic-ref", "--quiet", "HEAD"], localEnv, undefined, signal).catch(missingRef),
+          git(cwd, ["rev-parse", "--quiet", "--verify", "HEAD^{commit}"], localEnv, undefined, signal).catch(missingRef),
+        ])
+        if (branch.trimEnd() !== `refs/heads/${input.branch}` || head.trimEnd() !== input.commit) throw changed()
       }
       if ((await repositoryIdentity(cwd, signal))?.toLowerCase() !== input.repository.toLowerCase()) throw changed()
       await assertHead()
@@ -442,14 +446,14 @@ export async function exportLocalHandoff(root: string, input: LocalHandoffInput)
             if (error.code === 1) return undefined
             throw error
           })
-        if (base !== input.base || !await git(bare, ["merge-base", "--is-ancestor", base, input.commit], env, undefined, signal)
+        if (base !== input.base || !await git(bare, ["merge-base", "--is-ancestor", base, input.commit], env, SESSION_GIT_TIMEOUTS.handoffMs, signal)
           .then(() => true, (error: { code?: unknown }) => {
             if (error.code === 1) return false
             throw error
           })) throw new GitPatchError("The base must be the full SHA of an available ancestor commit of HEAD.", 422)
         const command = await gitCommand(bare, ["diff", ...PATCH_DIFF_FLAGS, "--full-index", input.base, input.commit, "--"])
         const { stdout } = await exec(command.executable, command.args, {
-          cwd: bare, env, signal, timeout: SESSION_GIT_TIMEOUTS.commandMs,
+          cwd: bare, env, signal, timeout: SESSION_GIT_TIMEOUTS.handoffMs,
           maxBuffer: SESSION_GIT_PATCH_LIMITS.maxBytes, encoding: "buffer",
         })
         return stdout

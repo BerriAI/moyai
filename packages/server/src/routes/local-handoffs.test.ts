@@ -11,6 +11,7 @@ import { loadConfig } from "../config.js"
 import { PostgresStore } from "../db/store.js"
 import { createServer } from "../index.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
+import { wakePrefix } from "../runtime/tasks.js"
 
 for (const backend of ["memory", "postgres"]) it(`${backend} exports an owner-requested local commit and downloads it without a runner after pause`, async t => {
   const database = process.env.MOYAI_TEST_DATABASE_URL
@@ -68,11 +69,11 @@ for (const backend of ["memory", "postgres"]) it(`${backend} exports an owner-re
     sandboxId: "sandbox", writerEpoch: 1, traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
   })
   await server.store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId })
-  const { token, url } = internalMcpAccess(config, "delegation", {
-    runId: run.id, sessionId: session.id, userId: ownerId, sandboxId: "sandbox", writerEpoch: 1,
-  })
   const input = { path: ".", repository: "example/project", branch, base, commit: head }
-  const call = async (changes: Partial<typeof input> = {}) => {
+  const call = async (changes: Partial<typeof input> = {}, runId = run.id, userId = ownerId) => {
+    const { token, url } = internalMcpAccess(config, "delegation", {
+      runId, sessionId: session.id, userId, sandboxId: "sandbox", writerEpoch: 1,
+    })
     const response = await server.app.inject({
       method: "POST", url: new URL(url).pathname,
       headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
@@ -106,13 +107,41 @@ for (const backend of ["memory", "postgres"]) it(`${backend} exports an owner-re
   assert.equal(git("rev-parse", "HEAD"), head)
   assert.equal(git("status", "--porcelain", "--untracked-files=no"), "")
 
+  const foreignId = randomUUID()
+  const savedWakeIds: string[] = []
+  for (const [initiatorUserId, initiatorSource, interactive, allowed] of [
+    [ownerId, "web", true, true],
+    [ownerId, "web", false, false],
+    [foreignId, "web", true, false],
+    [ownerId, "automation", false, false],
+  ] as const) {
+    const wake = await server.store.createRun({
+      ...run, id: `run-${randomUUID()}`, operationKey: wakePrefix + randomUUID(),
+      initiatorUserId, initiatorSource,
+    })
+    await server.store.appendEvent(session.id, wake.id, "user_message", {
+      text: run.prompt, automatic: true, background: true, interactive,
+    })
+    const result = await call({}, wake.id, initiatorUserId)
+    if (allowed) {
+      assert.notEqual(result.isError, true, JSON.stringify(result))
+      assert.match(result.content[0].text, /Download patch/)
+      savedWakeIds.push(wake.id)
+    } else {
+      assert.equal(result.isError, true, JSON.stringify(result))
+      assert.match(result.content[0].text, /session owner/)
+    }
+    await server.store.updateRun(wake.id, { status: "completed", finishedAt: new Date().toISOString() })
+  }
+
   await server.store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
   await server.store.updateSession(session.id, { status: "paused", sandboxId: null, sandboxEndpoint: null, writerEpoch: 2 })
   await runner.close()
   const paused = await detail()
   assert.equal(paused.session.status, "paused")
   assert.equal(paused.session.sandboxId, null)
-  assert.deepEqual(paused.localHandoffs, [{ runId: run.id, repository: input.repository, branch, base, commit: head, url: href }])
+  assert.deepEqual(paused.localHandoffs, [run.id, ...savedWakeIds].sort().map(runId =>
+    ({ runId, repository: input.repository, branch, base, commit: head, url: new URL(`${sessionPath}/git/handoffs/${runId}`, config.publicUrl).href })))
   const download = await server.app.inject({ url: path, headers: auth(ownerId) })
   assert.equal(download.statusCode, 200, download.body)
   assert.match(String(download.headers["content-disposition"]), /^attachment; .*\.patch"$/)

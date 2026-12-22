@@ -1596,7 +1596,8 @@ export class SessionOrchestrator {
         redirect: "error",
         signal: AbortSignal.timeout(
           path === "/git/rebase" ? SESSION_GIT_TIMEOUTS.rebaseRequestMs
-            : init?.body ? SESSION_GIT_TIMEOUTS.pushRequestMs : SESSION_GIT_TIMEOUTS.statusRequestMs,
+            : path === "/git/handoff" ? SESSION_GIT_TIMEOUTS.handoffRequestMs
+              : init?.body ? SESSION_GIT_TIMEOUTS.pushRequestMs : SESSION_GIT_TIMEOUTS.statusRequestMs,
         ),
       })
     } catch {
@@ -1734,7 +1735,12 @@ export class SessionOrchestrator {
     if (!session?.sandboxId || !session.sandboxEndpoint || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
       throw new GitHubAccessError("The session workspace changed. Confirm the current checkout and try again.", 409)
     }
-    if (await this.store.getRunAuthor(session.id, run.id) !== session.userId) {
+    const ownerAuthorized = humanRunPrincipal(run) === session.userId && (
+      run.operationKey.startsWith(wakePrefix)
+        ? (await this.store.turnStart(session.id, run.id))?.interactive === true
+        : await this.store.getRunAuthor(session.id, run.id) === session.userId
+    )
+    if (!ownerAuthorized) {
       throw new GitHubAccessError("Only a turn started by the session owner can export a local handoff.", 403)
     }
     const body = await this.gitRequest(session, "/git/handoff", {
