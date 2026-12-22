@@ -1135,8 +1135,17 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const warn = t.mock.method(console, "warn", () => {})
 
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    // The failure backs off instead of retrying on the next tick.
+    assert.equal(await server.orchestrator.reapIdleSessions(), 0)
+    assert.equal(attempts, 1)
+    const retries = (server.orchestrator as unknown as {
+      idleCheckpointRetries: Map<string, { failures: number; retryAt: number }>
+    }).idleCheckpointRetries
+    assert.equal(retries.get(sessionId)?.failures, 1)
+    retries.get(sessionId)!.retryAt = 0
     assert.equal(await server.orchestrator.reapIdleSessions(), 0)
     assert.equal(attempts, 2)
+    assert.equal(retries.get(sessionId)?.failures, 2)
     const current = await server.store.getSession(sessionId)
     assert.equal(current?.status, "idle")
     assert.equal(current?.latestCheckpointKey, null)
@@ -1151,6 +1160,29 @@ describe("@moyai/server end-to-end lifecycle", () => {
       warnings: [[`Idle sandbox checkpoint failed: sessionId=${sessionId} sandboxId=${session.sandboxId} host=${host} errorClass=Error`]],
       failures: [{ runId: null, payload: { sandboxId: session.sandboxId, host, errorClass: "Error" } }],
     })
+  })
+
+  it("deletes a session whose idle checkpoint is still in progress", async t => {
+    let release!: () => void
+    let started!: () => void
+    const checkpointStarted = new Promise<void>(resolve => { started = resolve })
+    const { server, createSource } = await harnessSwitchFixture(t, async () => {
+      started()
+      await new Promise<void>(resolve => { release = resolve })
+      throw new Error("Workspace archive timed out")
+    })
+    const sessionId = await createSource("Start work")
+    await server.store.updateSession(sessionId, { lastActiveAt: new Date(0).toISOString() })
+    t.mock.method(console, "warn", () => {})
+
+    const reap = server.orchestrator.reapIdleSessions()
+    await checkpointStarted
+    assert.equal((await server.store.getSession(sessionId))?.status, "checkpointing")
+    const deleted = await server.app.inject({ method: "DELETE", url: `/api/sessions/${sessionId}` })
+    assert.equal(deleted.statusCode, 200, deleted.body)
+    release()
+    assert.equal(await reap, 0)
+    assert.equal(await server.store.getSession(sessionId), null)
   })
 
   it("does not abort a concurrent harness switch when sandbox_checkpoint_failed lands", async t => {

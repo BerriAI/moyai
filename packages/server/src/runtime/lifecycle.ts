@@ -219,6 +219,10 @@ function isDeletedSandbox(error: unknown): boolean {
     error.error.code !== "KUBERNETES::POD_IP_NOT_AVAILABLE"
 }
 
+/** First retry delay after an idle checkpoint fails. Each further failure doubles it. */
+const IDLE_CHECKPOINT_RETRY_BASE_MS = 60_000
+const IDLE_CHECKPOINT_RETRY_MAX_MS = 15 * 60_000
+
 function isUnusableSandbox(error: unknown): boolean {
   return error instanceof StaleSandboxError || isDeletedSandbox(error)
 }
@@ -385,6 +389,8 @@ export class SessionOrchestrator {
   readonly sandboxRegistry: SandboxRegistry
   private readonly sessionWatches = new Map<string, SessionListWatchState>()
   private reaperTimer: NodeJS.Timeout | null = null
+  /** Idle checkpoints that failed, so the reaper backs off instead of retrying every tick. */
+  private readonly idleCheckpointRetries = new Map<string, { sandboxId: string; lastActiveAt: string; failures: number; retryAt: number }>()
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
   /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
@@ -3066,10 +3072,13 @@ export class SessionOrchestrator {
   async deleteSession(sessionId: string) {
     const session = await this.store.getSession(sessionId)
     if (!session) return false
-    if (["allocating", "running", "waiting_approval", "checkpointing"].includes(session.status)) {
+    // A checkpoint only saves the workspace for a later turn, so deleting the session supersedes it.
+    // An in-flight checkpoint then loses ownership when it tries to finish.
+    if (["allocating", "running", "waiting_approval"].includes(session.status)) {
       throw Object.assign(new Error("Stop the active task before deleting this session."), { statusCode: 409 })
     }
     if (session.sandboxId) await this.sandboxes.release(session.sandboxId, session.sandboxEndpoint ?? undefined, sessionId)
+    this.idleCheckpointRetries.delete(sessionId)
     return this.store.deleteSession(sessionId)
   }
 
@@ -3935,10 +3944,23 @@ export class SessionOrchestrator {
     const timeout = this.releasesSandboxAfterTurn(s) ? 0 : runtime.blueprintIdleTimeouts?.[s.blueprintId] ??
       blueprint?.idleTimeoutSeconds ?? runtime.sandboxIdleTimeoutSeconds
     if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) return false
+    // A retry only applies to the same idle workspace. New activity or a new sandbox starts over.
+    const retry = this.idleCheckpointRetries.get(s.id)
+    const previousFailures = retry?.sandboxId === s.sandboxId && retry.lastActiveAt === s.lastActiveAt ? retry.failures : 0
+    if (previousFailures && now < retry!.retryAt) return false
+    this.idleCheckpointRetries.delete(s.id)
     try {
       await this.checkpointAndRelease(s.id, undefined, true)
       return true
     } catch (error) {
+      if (!isUnusableSandbox(error) && !(error instanceof SandboxNotReady || error instanceof SessionBusy)) {
+        // A workspace that cannot be archived fails the same way every time. Retrying each tick keeps the
+        // session in "checkpointing" almost continuously. Stay under the renewed lease so the sandbox survives.
+        const failures = previousFailures + 1
+        const capMs = Math.min(IDLE_CHECKPOINT_RETRY_MAX_MS, blueprint ? leaseSeconds(blueprint, runtime) * 500 : IDLE_CHECKPOINT_RETRY_MAX_MS)
+        const delayMs = Math.min(IDLE_CHECKPOINT_RETRY_BASE_MS * 2 ** (failures - 1), capMs)
+        this.idleCheckpointRetries.set(s.id, { sandboxId: s.sandboxId, lastActiveAt: s.lastActiveAt, failures, retryAt: now + delayMs })
+      }
       if (isUnusableSandbox(error)) {
         if (await this.forgetDeletedSandbox(s).catch(() => false)) {
           // A warm claim may not have persisted its new owner yet. Let the lease expire.
