@@ -562,7 +562,11 @@ export class SlackWorkspace extends AgentChatSurface {
     const binding = bindings.find(b => b.sessionId === session.id && !b.conversationId.startsWith("bot-"))
     if (!binding) return null
     const [channel, threadTs] = binding.conversationId.split(":")
-    return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
+    const openingTs = binding.openingMessageId?.split(":")[1]
+    return {
+      installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId,
+      ...(openingTs && { openingTs }),
+    }
   }
 
   /** The Slack thread a managed bot's session was opened from, if it belongs to this workspace. */
@@ -859,18 +863,21 @@ export class SlackWorkspace extends AgentChatSurface {
     return slackClient(token)
   }
 
-  /** Marks a merged session PR with a check mark on the Slack thread the session runs in. */
+  /** Marks a merged session PR with a check mark on the Slack message that started the session. */
   async reactToMerge(sessionId: string) {
     const session = await this.store.getSession(sessionId)
     if (!session || session.status === "archived") return
     const thread = await this.threadFor(session)
     if (!thread?.threadTs) return
+    // Moyai can be tagged partway down a thread. Sessions started elsewhere and synced here use the root.
+    const timestamp = thread.openingTs ?? thread.threadTs
     const bot = await this.botClient(thread.installation)
     try {
-      await bot.reactions.add({ channel: thread.channel, timestamp: thread.threadTs, name: "white_check_mark" })
+      await bot.reactions.add({ channel: thread.channel, timestamp, name: "white_check_mark" })
     } catch (error) {
-      // Redeliveries (already_reacted) and installs predating reactions:write stay silent.
       if (!(error instanceof WebAPIPlatformError)) throw error
+      // Name the reason, such as missing_scope on installs predating reactions:write.
+      if (error.data.error !== "already_reacted") console.warn(`Slack refused the merged PR reaction: ${error.data.error}`)
     }
   }
 
