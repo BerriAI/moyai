@@ -24,11 +24,6 @@ export const GATEWAY_MCP_CREDENTIAL_REJECTED = {
   code: "credential_rejected", retryable: false,
 } as const
 export type GatewayMcpAuthFailure = typeof GATEWAY_MCP_AUTH_EXPIRED | typeof GATEWAY_MCP_CREDENTIAL_REJECTED
-// The script relay exposes only inference, never the gateway's administration API.
-export const SCRIPT_GATEWAY_PATHS = [
-  "models", "chat/completions", "responses", "messages", "embeddings",
-  "images/generations", "images/edits", "audio/transcriptions",
-]
 export const RunnerResetSchema = z.object({
   challenge: z.string().uuid(),
   nonce: z.string().uuid(),
