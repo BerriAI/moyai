@@ -805,6 +805,22 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("does not report tool progress after sending a complete personal-secret message", async t => {
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(() => app.close())
+    const response = await app.inject({ method: "POST", url: "/turns", payload: {
+      ...request(), prompt: "segmented", streamMessages: false,
+      personalSecrets: { EXAMPLE: randomUUID() }, progressDeadline: Date.now(),
+    } })
+    assert.equal(response.statusCode, 200)
+    const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+    const narration = events.findIndex(event => event.type === "message" && event.text === "Running tests.")
+    assert.ok(narration >= 0 && narration < events.findIndex(event => event.type === "tool_call"))
+    assert.ok(!events.some(event => event.type === "delta"))
+    assert.ok(!events.some(event => event.type === "status" && event.code === "long_wait"))
+    assert.equal(events.at(-1)?.type, "complete")
+  })
+
   it("leaves long-wait visibility to the workspace when streaming individual messages", async t => {
     const app = createRunnerApp({ workspaceDir: root })
     t.after(() => app.close())

@@ -990,6 +990,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
     let hasReply = false
+    let hasVisiblePersonalMessage = false
     let reportedLongWait = false
     let toolFirst = false
     let progressTimer: NodeJS.Timeout | undefined
@@ -1000,7 +1001,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       stream.emit({ type: "status", code: "long_wait", message }, secrets)
     }
     const reportToolProgress = (event: Extract<RunnerStreamEvent, { type: "tool_call" }>) => {
-      if (!parsed.progressDeadline || hasReply || toolFirst || reportedLongWait || event.name === "ToolSearch") return
+      if (!parsed.progressDeadline || hasReply || hasVisiblePersonalMessage || toolFirst || reportedLongWait || event.name === "ToolSearch") return
       toolFirst = true
       const name = event.name.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
       const message = event.details?.kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
@@ -1010,7 +1011,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
               : "I’m using tools to work on this."
       const send = () => {
-        if (!terminal && (!hasReply || parsed.streamMessages)) reportLongWait(message)
+        if (!terminal && !hasVisiblePersonalMessage && (!hasReply || parsed.streamMessages)) reportLongWait(message)
       }
       const remaining = parsed.progressDeadline - Date.now()
       if (remaining <= 0) send()
@@ -1022,7 +1023,10 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       // its deltas, so a complete message (redacted as a whole) is the only way
       // the transcript can place narration between that turn's tool calls.
       if (event.type === "message" && !parsed.streamMessages) {
-        if (hasPersonalSecrets) stream.emit(event, secrets)
+        if (hasPersonalSecrets) {
+          if (hasVisibleText(event.text)) hasVisiblePersonalMessage = true
+          stream.emit(event, secrets)
+        }
         return
       }
       if ((event.type === "delta" || event.type === "message") && hasVisibleText(event.text)) hasReply = true
