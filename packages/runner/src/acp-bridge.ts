@@ -50,6 +50,9 @@ const DEFAULT_TOOL_UPDATE_INTERVAL_MS = 250
 const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000
 const DEFAULT_MAX_PROMPT_DURATION_MS = 4 * 60 * 60_000
 const THOUGHT_FLUSH_INTERVAL_MS = 250
+// Claude Code records a blank reply in its history as this text, so on later
+// turns the model can repeat it as an answer. It always means "nothing to say".
+const CLAUDE_BLANK_PLACEHOLDER = "No response requested."
 const MAX_RAW_THOUGHT_BYTES = THOUGHT_STREAM_LIMITS.maxBytes * 2
 
 function stripActivityControls(value: string) {
@@ -1848,10 +1851,27 @@ export class AcpBridge {
           const seenToolCalls = new Set<string>()
           const isCodex = req.harness.command === "codex-acp"
           const codexGatewayCatalog = Boolean(isCodex && useGatewayRelay && process.env.MOYAI_CODEX_BUILTIN_CATALOG)
+          const isClaude = req.harness.command === "claude-agent-acp" || req.harness.command === "claude-code-acp"
           let currentSegment = ""
+          // Text not yet streamed because the segment may still be the placeholder.
+          let heldText = ""
+          let endedWithPlaceholder = false
           let messageId: string | undefined
+          const flushHeldText = () => {
+            const text = heldText
+            // Clear first: emitting can stop the turn, which flushes again.
+            heldText = ""
+            if (text) emit({ type: "delta", text })
+          }
+          const isPlaceholder = () => isClaude && currentSegment.trim() === CLAUDE_BLANK_PLACEHOLDER
           const finishSegment = () => {
+            if (isPlaceholder()) {
+              heldText = currentSegment = ""
+              endedWithPlaceholder = true
+            }
+            flushHeldText()
             if (hasVisibleText(currentSegment)) {
+              endedWithPlaceholder = false
               segments.push(currentSegment)
               // The turn decides whether to forward it (see the runner's emit).
               emit({ type: "message", text: currentSegment })
@@ -1986,7 +2006,9 @@ export class AcpBridge {
                   firstTextRecorded = true
                   promptSpan?.addEvent("first_text")
                 }
-                emit({ type: "delta", text: update.content.text })
+                const nothingStreamed = heldText.length + update.content.text.length === currentSegment.length
+                heldText += update.content.text
+                if (!isClaude || !nothingStreamed || !CLAUDE_BLANK_PLACEHOLDER.startsWith(currentSegment.trim())) flushHeldText()
                 return
               }
               if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return
@@ -2196,6 +2218,7 @@ export class AcpBridge {
             requestTimer = undefined
             clearTimeout(promptDurationTimer)
             promptDurationTimer = undefined
+            if (!isPlaceholder()) flushHeldText()
             flushThought(true)
             cancelPermissions()
             if (!promptSent || !sessionId) {
@@ -2514,8 +2537,8 @@ export class AcpBridge {
                 ? { thoughtTokens } : undefined
               flushThought(true)
               flushUnfinishedTools()
-              const hasFinalSegment = hasVisibleText(currentSegment)
-              const blankFinal = Boolean(currentSegment) && !hasFinalSegment
+              const hasFinalSegment = hasVisibleText(currentSegment) && !isPlaceholder()
+              const blankFinal = (Boolean(currentSegment) || endedWithPlaceholder) && !hasFinalSegment
               finishSegment()
               const text = isCodex ? segments.at(-1) ?? "" : joinTextSegments(segments)
               emit({
@@ -2553,6 +2576,8 @@ export class AcpBridge {
               throw formatAcpError(error, req.modelId, gatewayError)
             } finally {
               if (streamingPrompt) {
+                // A failed turn never reaches finishSegment.
+                if (!isPlaceholder()) flushHeldText()
                 flushThought(true)
                 flushUnfinishedTools()
               }
