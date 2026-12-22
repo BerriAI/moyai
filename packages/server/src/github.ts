@@ -198,6 +198,8 @@ export type GitHubWriteMode = "linked-user" | "user-or-app"
 export interface RepositoryWorkspaceContext {
   promptPrefix: string
   repositories?: string[]
+  /** Commit identity per non-GitHub host. GitHub's is in env. */
+  gitIdentities?: Record<string, GitIdentity>
   workspaceFiles: Record<string, string>
   env: Record<string, string>
   scopedSecrets?: string[]
