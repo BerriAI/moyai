@@ -75,9 +75,17 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     for (const [method, service] of [["GET", "info/refs"], ["POST", "git-upload-pack"], ["POST", "git-receive-pack"]] as const) {
       routes.route<{ Params: { owner: string; repo: string }; Querystring: { service?: string }; Body: Buffer }>({
         method, url: `/api/internal/git/:owner/:repo/${service}`, bodyLimit: service === "git-receive-pack" ? 64 * 1024 * 1024 : 4_194_304,
-        async onError(_request, _reply, error) {
+        async onError(request, reply, error) {
           if (service === "git-receive-pack" && error.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
             trace.getActiveSpan()?.setAttribute("moyai.git.relay.error_class", "request_body_limit")
+            if (!request.raw.complete && request.headers["transfer-encoding"] === "chunked") {
+              // An immediate close can leave Git reporting a broken pipe instead of the 413.
+              const socket = request.raw.socket
+              const close = setTimeout(() => socket.destroy(), 1_000).unref()
+              socket.once("close", () => clearTimeout(close))
+              reply.removeHeader("connection")
+              request.raw.resume()
+            }
           }
         },
         async handler(request, reply) {
@@ -94,6 +102,7 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
           if (method === "POST") headers.set("content-type", "application/x-git-upload-pack-request")
           if (request.headers["git-protocol"] === "version=2") headers.set("git-protocol", "version=2")
           const span = receive ? trace.getActiveSpan() : undefined
+          if (receive && method === "POST") span?.setAttribute("moyai.git.relay.request_bytes", request.body.length)
           let failureClass = "relay_internal"
           try {
             const signal = AbortSignal.timeout(120_000)

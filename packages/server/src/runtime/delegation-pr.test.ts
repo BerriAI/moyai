@@ -660,6 +660,8 @@ it("opens a ready-for-review PR from an active run via the agent tool path", asy
   assert.equal(push.runId, "run-pr-test")
   assert.equal(push.token, undefined)
   assert.match((push.relay as { url: string }).url, /\/api\/internal\/git\/Example\/project\.git$/)
+  assert.equal(typeof push.readCapability, "string")
+  assert.notEqual(push.readCapability, (push.relay as { capability: string }).capability)
   const tracked = await store.getSessionPullRequest(prInput.repository, 42)
   assert.equal(tracked?.sessionId, run.sessionId)
   assert.equal(tracked?.headSha, prInput.commit)
