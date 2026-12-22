@@ -45,9 +45,6 @@ interface RunAccess extends LoginRef {
 // and every request is fully authorized before the cache is consulted.
 const MCP_TOOL_LIST_FRESH_MS = 60_000
 const MCP_TOOL_LIST_CACHE_LIMIT = 256
-// A shared discovery call is detached from any single caller, so it needs its
-// own bound instead of a request's abort signal.
-const MCP_TOOL_LIST_UPSTREAM_TIMEOUT_MS = 30_000
 
 // LiteLLM's /mcp rejects date-based protocol versions newer than the revision
 // it implements with HTTP 400, which harnesses then retry. Clamp newer
@@ -181,13 +178,6 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
     }
     toolLists.set(key, { until: Date.now() + MCP_TOOL_LIST_FRESH_MS, message })
   }
-  // Concurrent turns issuing equivalent stateless discovery share one upstream
-  // call. Each caller keeps its own JSON-RPC id, but only the upstream caller
-  // owns any session it created.
-  type SharedToolList =
-    | { ok: true; message: Awaited<ReturnType<typeof selectedToolList>> }
-    | { ok: false; status: number; safeMessage: string }
-  const pendingToolLists = new Map<string, Promise<SharedToolList>>()
   // LiteLLM authenticates the multipart upload by its reserved upload ID, not the MCP user's login.
   registerArtifactUploadRelay(app, gateway)
   // Stream replies on the originating POST. A standalone notification stream
@@ -587,6 +577,8 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
           })
           let response: Response
+          let toolListKey: string | undefined
+          let closeNewSession: (() => void) | undefined
           if (mcp) {
             if (!closing) {
               abort.signal.throwIfAborted()
@@ -607,7 +599,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             const replayScope = !closing && rpc?.method === "tools/list" && rpc.id !== undefined &&
               mcpSession === undefined && rpc.params?.cursor === undefined && !access.perUser && !access.connectorId
               ? await login.sharedMcpDiscoveryScope(access.userId, revision) : undefined
-            const toolListKey = replayScope !== undefined
+            toolListKey = replayScope !== undefined
               ? JSON.stringify([access.userId, revision, replayScope, headers.get("x-mcp-servers"), manual ?? null,
                 headers.get("mcp-protocol-version")])
               : undefined
@@ -620,80 +612,27 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             }
             const sendMcp = access.perUser ? login.connectorRequest.bind(login)
               : access.connectorId ? login.exchange.bind(login) : login.request.bind(login)
-            if (toolListKey) {
-              const key = toolListKey
-              let pending = pendingToolLists.get(key)
-              let ownedSessionId: string | null = null
-              if (!pending) {
-                const body = JSON.stringify(request.body)
-                const leaderId = rpc!.id
-                const closeOwnedSession = () => {
-                  if (!ownedSessionId) return
-                  const sessionHeaders = new Headers(headers)
-                  sessionHeaders.set("mcp-session-id", ownedSessionId)
-                  ownedSessionId = null
-                  void sendMcp(access.userId, path, {
-                    method: "DELETE", headers: sessionHeaders, signal: AbortSignal.timeout(4000),
-                  }, revision).then(response => response.body?.cancel()).catch(() => {})
-                }
-                pending = context.with(relayCtx, async (): Promise<SharedToolList> => {
-                  const response = await sendMcp(access.userId, path, {
-                    method: request.method, headers, body,
-                    // Detached from every caller: one request's disconnect must
-                    // not abort the discovery other waiters share.
-                    signal: AbortSignal.timeout(MCP_TOOL_LIST_UPSTREAM_TIMEOUT_MS),
-                  }, revision)
-                  ownedSessionId = response.headers.get("mcp-session-id")
-                  if (ownedSessionId) {
-                    if (abort.signal.aborted) closeOwnedSession()
-                    else reply.raw.once("close", () => {
-                      if (!reply.raw.writableFinished) closeOwnedSession()
-                    })
-                  }
-                  if (!response.ok) {
-                    closeOwnedSession()
-                    const parsed = sanitizeGatewayError(await readGatewayErrorText(response.body))
-                    return { ok: false, status: response.status, safeMessage: parsed.message || "" }
-                  }
-                  const message = await selectedToolList(response, manual, leaderId).catch(error => {
-                    closeOwnedSession()
-                    throw error
-                  })
-                  if (!("error" in message) && (message.result as { nextCursor?: unknown }).nextCursor === undefined) {
-                    storeToolList(key, message)
-                  }
-                  return { ok: true, message }
-                })
-                pendingToolLists.set(key, pending)
-                void pending.catch(() => undefined).finally(() => {
-                  if (pendingToolLists.get(key) === pending) pendingToolLists.delete(key)
-                })
-              }
-              const shared = await pending
-              if (!shared.ok) {
-                const fallback = "LiteLLM could not complete this MCP request."
-                const safeMessage = shared.safeMessage || fallback
-                console.error(
-                  `[moyai-gateway] MCP request failed (HTTP ${shared.status}) run=${run.id} model=${modelId} path=${path}: ${safeMessage}`,
-                )
-                relaySpan.setAttribute("http.response.status_code", shared.status)
-                relaySpan.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${shared.status}: ${safeMessage}` })
-                endSpan()
-                return reply.code(shared.status).header("cache-control", "no-store").send({ error: fallback })
-              }
-              relaySpan.setAttribute("http.response.status_code", 200)
-              relaySpan.setStatus({ code: SpanStatusCode.OK })
-              endSpan()
-              reply.header("cache-control", "no-store")
-              if (ownedSessionId) reply.header("mcp-session-id", login.seal(purpose, { id: ownedSessionId }))
-              return reply.send({ ...shared.message, id: rpc!.id })
-            }
             response = await context.with(relayCtx, async () =>
               sendMcp(access.userId, path, {
                 method: request.method, headers, body: closing ? undefined : JSON.stringify(request.body),
                 // Give MCP DELETE a bounded chance to finish even after disconnect.
                 signal: closing ? AbortSignal.timeout(4000) : abort.signal,
               }, revision))
+            const newSessionId = response.headers.get("mcp-session-id")
+            if (rpc?.method === "tools/list" && mcpSession === undefined && newSessionId) {
+              closeNewSession = () => {
+                closeNewSession = undefined
+                const sessionHeaders = new Headers(headers)
+                sessionHeaders.set("mcp-session-id", newSessionId)
+                void sendMcp(access.userId, path, {
+                  method: "DELETE", headers: sessionHeaders, signal: AbortSignal.timeout(4000),
+                }, revision).then(response => response.body?.cancel()).catch(() => {})
+              }
+              if (!response.ok || abort.signal.aborted) closeNewSession()
+              else reply.raw.once("close", () => {
+                if (!reply.raw.writableFinished) closeNewSession?.()
+              })
+            }
           } else if (access.service) {
             response = await sendModel(access.revision, async () => {})
           } else {
@@ -716,7 +655,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             endSpan()
             if (reply.raw.headersSent) return streamError(safeMessage)
             if (mcp) {
-              return reply.code(status).send({ error: fallback })
+              return reply.code(status).header("cache-control", "no-store").send({ error: fallback })
             }
             if (path.startsWith("/v1/messages")) {
               return reply.code(status).send({
@@ -751,7 +690,17 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
             return reply.send(message)
           }
           if (rpc?.method === "tools/list" && (manual || rpc.id !== undefined)) {
-            const message = await selectedToolList(response, manual, rpc.id)
+            const message = await selectedToolList(response, manual, rpc.id).catch(error => {
+              if (closeNewSession) {
+                closeNewSession()
+                reply.removeHeader("mcp-session-id")
+              }
+              throw error
+            })
+            if (toolListKey && response.status === 200 && !response.headers.has("mcp-session-id") &&
+                !("error" in message) && !("nextCursor" in message.result)) {
+              storeToolList(toolListKey, message)
+            }
             endSpan()
             return reply.send(message)
           }

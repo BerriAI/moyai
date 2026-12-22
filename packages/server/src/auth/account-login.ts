@@ -138,7 +138,7 @@ export class AccountLogin implements DelegatedGatewayLogin {
     // locally. Personal keys and token-exchange connectors go upstream.
     if (!revision) return
     const connection = await this.gateway?.current()
-    if (this.gateway && connection?.method !== "service-account") return
+    if (this.gateway && (connection?.method !== "service-account" || !connection.token)) return
     const password = await this.passwordAccount(userId, revision, "request", connection)
     if (!password) {
       const identity = await (await this.provider.current())?.freshRequestIdentity?.(userId, revision)

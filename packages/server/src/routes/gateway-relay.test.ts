@@ -358,9 +358,11 @@ it("serves repeated stateless tools/list discovery from a short cache with the c
     const body = JSON.parse(String(init?.body)) as { id: number; method: string }
     upstream.push({ method: body.method, session: new Headers(init?.headers).get("mcp-session-id") })
     if (body.method === "tools/call") return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [] } })
+    if (body.method === "initialize") return Response.json({ jsonrpc: "2.0", id: body.id, result: {} },
+      { headers: { "mcp-session-id": "native-7" } })
     return Response.json({ jsonrpc: "2.0", id: body.id, result: {
       tools: [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }],
-    } }, { headers: { "mcp-session-id": "native-7" } })
+    } })
   })
   const { url, flow } = await login.begin()
   const cookie = await login.finish(flow, new URL(url).searchParams.get("state"), "code")
@@ -387,8 +389,6 @@ it("serves repeated stateless tools/list discovery from a short cache with the c
   assert.equal(first.statusCode, 200, first.body)
   assert.deepEqual(first.json(), { jsonrpc: "2.0", id: 7, result: { tools } })
   assert.equal(listed(), 1)
-  const sealedSession = first.headers["mcp-session-id"]
-  assert.ok(sealedSession && sealedSession !== "native-7", "the relay must seal the upstream MCP session id")
 
   const second = await send({ jsonrpc: "2.0", id: 8, method: "tools/list" })
   assert.equal(second.statusCode, 200, second.body)
@@ -396,6 +396,9 @@ it("serves repeated stateless tools/list discovery from a short cache with the c
   assert.equal(listed(), 1, "fresh stateless discovery must be served from the cache with the new request id")
   assert.equal(second.headers["mcp-session-id"], undefined, "a cached reply must never carry an MCP session id")
 
+  const initialized = await send({ jsonrpc: "2.0", id: 13, method: "initialize" })
+  const sealedSession = initialized.headers["mcp-session-id"]
+  assert.ok(sealedSession && sealedSession !== "native-7", "the relay must seal the upstream MCP session id")
   const scoped = await send({ jsonrpc: "2.0", id: 9, method: "tools/list" }, { "mcp-session-id": String(sealedSession) })
   assert.equal(scoped.statusCode, 200, scoped.body)
   assert.equal(listed(), 2, "a session-scoped tools/list must always reach the gateway")
@@ -482,71 +485,69 @@ it("clamps the forwarded MCP protocol version and keys discovery by the effectiv
   assert.deepEqual(protocols, ["2025-11-25", "2025-06-18"], "an older version is preserved and keyed separately")
 })
 
-it("coalesces concurrent equivalent tools/list calls and keeps shared failures out of the cache", async t => {
+it("keeps paginated discovery and MCP sessions independent across runs", async t => {
   const tools = [{ name: "docs_search", description: "Search", inputSchema: { type: "object" } }]
   const discovered: number[] = []
-  const gates: Array<() => void> = []
-  const releaseAll = () => { for (const gate of gates.splice(0)) gate() }
-  t.after(releaseAll)
-  let failing = false
+  let markStarted!: () => void
+  let finishFirst!: () => void
+  const started = new Promise<void>(resolve => { markStarted = resolve })
+  const release = new Promise<void>(resolve => { finishFirst = resolve })
+  t.after(finishFirst)
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     if (url === `${issuer}/token`) return Response.json(token)
     if (url === `${issuer}/model/info`) return Response.json({ data: [] })
     assert.equal(url, `${issuer}/mcp`)
-    const body = JSON.parse(String(init?.body)) as { id: number; method: string }
+    const body = JSON.parse(String(init?.body)) as { id: number; method: string; params?: { cursor: string } }
     assert.equal(body.method, "tools/list")
     discovered.push(body.id)
-    await new Promise<void>(resolve => gates.push(resolve))
-    if (failing) return Response.json({ error: { message: "upstream exploded" } }, { status: 500 })
-    return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools } }, { headers: { "mcp-session-id": "leader-session" } })
+    if (body.id === 21) {
+      markStarted()
+      await release
+    }
+    if (body.id === 25) return Response.json({ error: { message: "upstream exploded" } }, { status: 500 })
+    if (body.params?.cursor) {
+      assert.equal(new Headers(init?.headers).get("mcp-session-id"), "session-22")
+      assert.equal(body.params.cursor, "next-22")
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools } })
+    }
+    const result = { tools, ...(body.id === 24 ? {} : { nextCursor: `next-${body.id}` }) }
+    return Response.json({ jsonrpc: "2.0", id: body.id, result }, {
+      headers: body.id === 23 ? {} : { "mcp-session-id": `session-${body.id}` },
+    })
   })
   const { send, runId, caller, relayLogin } = await mcpRelay(t)
   const otherRun = "other-mcp-run"
   const other = await caller(otherRun)
-  let now = Date.now()
-  t.mock.method(Date, "now", () => now)
-  const upstreamInFlight = async () => {
-    while (gates.length === 0) await new Promise(resolve => setTimeout(resolve, 5))
-  }
-  // Both callers are in flight before the upstream replies: one upstream call,
-  // and each caller keeps its own JSON-RPC id.
   const first = send({ jsonrpc: "2.0", id: 21, method: "tools/list" })
-  await upstreamInFlight()
+  await started
   const second = other({ jsonrpc: "2.0", id: 22, method: "tools/list" })
   await new Promise(resolve => setTimeout(resolve, 100))
-  assert.equal(discovered.length, 1, "concurrent equivalent discovery must share one upstream call")
-  releaseAll()
-  const [replayedFirst, replayedSecond] = await Promise.all([first, second])
-  assert.equal(replayedFirst.statusCode, 200, replayedFirst.body)
-  assert.deepEqual(replayedFirst.json(), { jsonrpc: "2.0", id: 21, result: { tools } })
-  assert.equal(replayedSecond.statusCode, 200, replayedSecond.body)
-  assert.deepEqual(replayedSecond.json(), { jsonrpc: "2.0", id: 22, result: { tools } })
-  const leaderHandle = String(replayedFirst.headers["mcp-session-id"])
-  assert.deepEqual(relayLogin.open(`mcp-session:${runId}`, leaderHandle), { id: "leader-session" })
-  assert.equal(replayedSecond.headers["mcp-session-id"], undefined)
-  assert.equal((await other({ jsonrpc: "2.0", id: 26, method: "tools/list" }, { "mcp-session-id": leaderHandle })).statusCode, 404)
-  // A shared upstream failure reaches every concurrent waiter once but is
-  // never stored: the next discovery goes upstream again and succeeds.
-  now += 60_001
-  failing = true
-  const failedFirst = send({ jsonrpc: "2.0", id: 23, method: "tools/list" })
-  await upstreamInFlight()
-  const failedSecond = send({ jsonrpc: "2.0", id: 24, method: "tools/list" })
-  await new Promise(resolve => setTimeout(resolve, 100))
-  assert.equal(discovered.length, 2, "concurrent discovery coalesces even when the shared call will fail")
-  releaseAll()
-  for (const failed of await Promise.all([failedFirst, failedSecond])) {
-    assert.equal(failed.statusCode, 500, failed.body)
-    assert.deepEqual(failed.json(), { error: "LiteLLM could not complete this MCP request." })
-  }
-  failing = false
-  const retry = send({ jsonrpc: "2.0", id: 25, method: "tools/list" })
-  await upstreamInFlight()
-  releaseAll()
-  const retried = await retry
-  assert.equal(retried.statusCode, 200, retried.body)
-  assert.deepEqual(retried.json(), { jsonrpc: "2.0", id: 25, result: { tools } })
-  assert.equal(discovered.length, 3, "a failed shared result must not be served from the cache")
+  finishFirst()
+  const [firstReply, secondReply] = await Promise.all([first, second])
+  assert.equal(firstReply.statusCode, 200, firstReply.body)
+  assert.deepEqual(firstReply.json(), { jsonrpc: "2.0", id: 21, result: { tools, nextCursor: "next-21" } })
+  assert.equal(secondReply.statusCode, 200, secondReply.body)
+  assert.deepEqual(secondReply.json(), { jsonrpc: "2.0", id: 22, result: { tools, nextCursor: "next-22" } })
+  const firstHandle = String(firstReply.headers["mcp-session-id"])
+  const secondHandle = String(secondReply.headers["mcp-session-id"])
+  assert.deepEqual(relayLogin.open(`mcp-session:${runId}`, firstHandle), { id: "session-21" })
+  assert.deepEqual(relayLogin.open(`mcp-session:${otherRun}`, secondHandle), { id: "session-22" })
+  assert.equal((await other({ jsonrpc: "2.0", id: 26, method: "tools/list" }, { "mcp-session-id": firstHandle })).statusCode, 404)
+  const page = await other({ jsonrpc: "2.0", id: 27, method: "tools/list", params: { cursor: "next-22" } },
+    { "mcp-session-id": secondHandle })
+  assert.deepEqual(page.json(), { jsonrpc: "2.0", id: 27, result: { tools } })
+
+  const paginated = await send({ jsonrpc: "2.0", id: 23, method: "tools/list" })
+  assert.equal(paginated.json().result.nextCursor, "next-23")
+  assert.equal(paginated.headers["mcp-session-id"], undefined)
+  const sessionOnly = await send({ jsonrpc: "2.0", id: 24, method: "tools/list" })
+  assert.deepEqual(sessionOnly.json(), { jsonrpc: "2.0", id: 24, result: { tools } })
+  assert.ok(sessionOnly.headers["mcp-session-id"])
+  const failed = await send({ jsonrpc: "2.0", id: 25, method: "tools/list" })
+  assert.equal(failed.statusCode, 500, failed.body)
+  assert.deepEqual(failed.json(), { error: "LiteLLM could not complete this MCP request." })
+  assert.equal((await send({ jsonrpc: "2.0", id: 28, method: "tools/list" })).statusCode, 200)
+  assert.deepEqual(discovered, [21, 22, 27, 23, 24, 25, 28])
 })
 
 it("does not replay tools/list for a revoked or changed gateway login grant", async t => {
@@ -580,7 +581,7 @@ it("does not replay tools/list for a revoked or changed gateway login grant", as
   assert.equal(calls, 1, "credential rechecks do not contact the upstream gateway")
 })
 
-it("closes an upstream MCP session when shared discovery cannot deliver a tool list", async t => {
+it("closes an upstream MCP session when discovery cannot deliver a tool list", async t => {
   const closed: Array<string | null> = []
   t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
     if (url === `${issuer}/token`) return Response.json(token)
