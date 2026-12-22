@@ -45,6 +45,9 @@ import type {
   SessionProfiles,
   SessionFolder,
   OpenSessionPullRequest,
+  PullRequestAction,
+  PullRequestDetails,
+  PullRequestRef,
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
@@ -377,6 +380,10 @@ export const api = {
   previewAccess: (id: string, previewId: string, query: URLSearchParams, signal?: AbortSignal) =>
     req<{ stopped: true } | { stopped: false; origin: string; url: string }>(
       `/api/sessions/${encodeURIComponent(id)}/previews/${encodeURIComponent(previewId)}/access?${query}`, { method: "POST", signal }),
+  pullRequest: (id: string, { repository, number }: PullRequestRef, signal?: AbortSignal) =>
+    req<PullRequestDetails>(`/api/sessions/${id}/pull-request?${new URLSearchParams({ repository, number: String(number) })}`, { signal }),
+  changePullRequest: (id: string, input: PullRequestAction) =>
+    req<{ ok: true }>(`/api/sessions/${id}/pull-request`, { method: "POST", body: JSON.stringify(input) }),
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),

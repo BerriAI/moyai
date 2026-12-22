@@ -96,3 +96,21 @@ export const Markdown = React.memo(function Markdown({ text, urlTransform, break
       components={primitives}>{text}</ReactMarkdown>
   </div>
 })
+
+const githubSchema = {
+  ...documentSchema,
+  tagNames: [...documentSchema.tagNames, "video"],
+  attributes: { ...defaultSchema.attributes, video: ["src", "controls"] },
+}
+/** Hand the whole string to rehype-raw. Parsing it as Markdown would break tags at blank lines. */
+function htmlOnly() {
+  return (tree: { children: unknown[] }, file: unknown) => { tree.children = [{ type: "html", value: String(file) }] }
+}
+
+/** HTML that GitHub already rendered, sanitized again before it reaches the page. */
+export const GitHubHtml = React.memo(function GitHubHtml({ html }: { html: string }) {
+  return <div className="markdown">
+    <ReactMarkdown remarkPlugins={[htmlOnly]} rehypePlugins={[rehypeRaw, [rehypeSanitize, githubSchema]]}
+      components={{ table: ScrollableTable, a: MarkdownLink }}>{html}</ReactMarkdown>
+  </div>
+})

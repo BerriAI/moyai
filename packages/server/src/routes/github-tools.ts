@@ -16,7 +16,7 @@ const PR_TEMPLATE_PATHS = [
   "docs/pull_request_template.md",
 ]
 
-function repoPath(repository: string): string {
+export function repoPath(repository: string): string {
   const [owner, name] = repository.split("/")
   return `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`
 }
@@ -76,7 +76,7 @@ function fail(error: unknown, action?: ClassifiedAction) {
   return { isError: true, content: [content] }
 }
 
-async function readApiJson<T = unknown>(response: Response): Promise<T> {
+export async function readApiJson<T = unknown>(response: Response): Promise<T> {
   const text = await response.text()
   let parsed: unknown
   try {
