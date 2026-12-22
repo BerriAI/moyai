@@ -1204,6 +1204,111 @@ test("Teams settings offer Microsoft sign-in and an existing bot when available,
   assert.match(container.textContent, /Check again/)
 })
 
+for (const result of ["done", "failed", "choose_subscription"] as const) test(`Teams settings keep Microsoft setup open after refresh during ${result}`, async t => {
+  const statusPath = "/api/admin/integrations/teams"
+  const unconnected = { revision: null, deployment: false, oneClick: true, endpoint: "https://moyai.example.test/hooks/teams/messages" }
+  const connected = { ...unconnected, revision: "saved" }
+  let statusRequests = 0
+  let startRequests = 0
+  let cancelled = false
+  let subscriptionRequests = 0
+  let resolveRetry!: (response: Response) => void
+  const retry = new Promise<Response>(resolve => { resolveRetry = resolve })
+  let checkSetup!: () => void
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === statusPath && init?.method === "PUT") return Response.json({ error: "Verification failed" }, { status: 400 })
+    if (path === statusPath) {
+      switch (++statusRequests) {
+        case 1: return Response.json(unconnected)
+        case 2: return Response.json({ error: "Teams status unavailable" }, { status: 503 })
+        case 3: return retry
+      }
+    }
+    if (path === `${statusPath}/setup` && init?.method === "POST") {
+      assert.deepEqual(JSON.parse(String(init.body)), { revision: null })
+      if (++startRequests > 1) {
+        assert.equal(cancelled, true)
+        return Response.json({ error: "Microsoft Teams settings changed. Close setup and refresh the page." }, { status: 409 })
+      }
+      return Response.json({ id: "setup", state: "sign_in", userCode: "CODE", verificationUri: "https://microsoft.com/devicelogin" })
+    }
+    if (path === `${statusPath}/setup/setup/subscription` && init?.method === "PUT") {
+      subscriptionRequests++
+      assert.deepEqual(JSON.parse(String(init.body)), { subscriptionId: "sub" })
+      return Response.json({ id: "setup", state: "working", step: "Working" })
+    }
+    assert.equal(path, `${statusPath}/setup/setup`)
+    if (init?.method === "DELETE") {
+      cancelled = true
+      return new Response(null, { status: 204 })
+    }
+    return Response.json(result === "done" || subscriptionRequests > 0
+      ? { id: "setup", state: "done", status: connected, teamsUrl: null }
+      : result === "failed" ? { id: "setup", state: "failed", error: "Setup failed. Start again." }
+        : { id: "setup", state: "choose_subscription", subscriptions: [{ id: "sub", name: "Test subscription" }] })
+  })
+  const { window, container, renderTeams } = await sessionView(t)
+  const setTimeout = window.setTimeout.bind(window)
+  t.mock.method(window, "setTimeout", (callback: () => void, delay?: number) => {
+    if (delay !== 2500) return setTimeout(callback, delay)
+    checkSetup = callback
+    return setTimeout(() => {}, delay)
+  })
+  const dialog = () => document.querySelector('[role="dialog"]')!
+  await renderTeams()
+  await clickButton(container, "Use an existing Azure Bot")
+  await act(async () => dialog().querySelector("form")!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })))
+  assert.match(dialog().textContent, /Verification failed/)
+  await clickButton(dialog(), "Cancel")
+  await clickButton(container, "Retry")
+  const launch = [...container.querySelectorAll("button")].find(button => button.textContent === "Connect Microsoft Teams")!
+  launch.focus()
+  await clickButton(container, "Connect Microsoft Teams")
+  assert.match(dialog().textContent, /Waiting for you to sign in/)
+
+  if (result === "failed") {
+    await act(async () => checkSetup())
+    assert.match(dialog().textContent, /Setup failed/)
+    assert.match(dialog().textContent, /Start again/)
+  } else if (result === "choose_subscription") {
+    await act(async () => checkSetup())
+    assert.ok(dialog().querySelector("form"))
+    assert.match(dialog().textContent, /Continue/)
+  }
+  await act(async () => resolveRetry(Response.json(connected)))
+  assert.match(container.textContent, /Connected/)
+  assert.equal(launch.isConnected, true)
+  assert.equal(launch.disabled, true)
+  if (result === "failed") {
+    assert.match(dialog().textContent, /Setup failed/)
+    await clickButton(dialog(), "Start again")
+    assert.equal(startRequests, 2)
+    assert.match(dialog().textContent, /Microsoft Teams settings changed/)
+    await act(async () => dialog().querySelector<HTMLButtonElement>('[aria-label="Close dialog"]')!.click())
+  } else {
+    if (result === "choose_subscription") {
+      const select = dialog().querySelector("select")!
+      await act(async () => {
+        select.value = "sub"
+        select.dispatchEvent(new window.Event("change", { bubbles: true }))
+      })
+      await clickButton(dialog(), "Continue")
+      assert.equal(subscriptionRequests, 1)
+      assert.match(dialog().textContent, /Working/)
+    } else {
+      assert.match(dialog().textContent, /Waiting for you to sign in/)
+    }
+    await act(async () => checkSetup())
+    assert.match(dialog().textContent, /Microsoft Teams connected/)
+    assert.equal(dialog().querySelector("a[download]")?.getAttribute("href"), `${statusPath}/package`)
+    await clickButton(dialog(), "Done")
+  }
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.equal(dialog(), null)
+  assert.equal(document.activeElement, container.querySelector(".management-status"))
+  assert.doesNotMatch(container.textContent, /Connect Microsoft Teams/)
+})
+
 test("Teams settings retain a status refresh failure after closing dialogs and recover on retry", async t => {
   let failing = false
   let endpoint = "not a URL"
