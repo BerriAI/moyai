@@ -3,7 +3,7 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema } from "@moyai/shared"
-import { filterHistoryRows, goalSessions, historyRows, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
+import { filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -197,4 +197,15 @@ test("pull requests show as a count and history is one recent list", () => {
   assert.match(markup, /aria-label="2 pull requests"/)
   assert.equal(markup.match(/<summary>/g)?.length, 1)
   assert.match(markup, /<summary>Recent<small>2<\/small>/)
+})
+
+test("bot chats, their tasks and bot-run threads stay off the personal session list", () => {
+  const chat = { ...first, id: "chat", botId: "bot", isBotChat: true }
+  const task = { ...first, id: "task", botId: "bot", taskKey: "weekly", parentSessionId: "chat" }
+  const followUp = { ...first, id: "follow-up", parentSessionId: "task" }
+  const thread = { ...first, id: "thread", botId: "bot" }
+  const delegated = { ...first, id: "delegated", botId: "bot", parentSessionId: "first" }
+  const orphan = { ...first, id: "orphan", botId: "bot", parentSessionId: "gone" }
+  const kept = personalSessions([first, chat, task, followUp, thread, delegated, orphan])
+  assert.deepEqual(kept.map(session => session.id), ["first", "delegated"])
 })

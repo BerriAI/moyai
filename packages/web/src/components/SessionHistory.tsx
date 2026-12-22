@@ -80,6 +80,24 @@ export function goalSessions(sessions: Session[]) {
     .sort((a, b) => b.goal.updatedAt.localeCompare(a.goal.updatedAt))
 }
 
+/**
+ * Sessions that belong on the list of personal work. A bot's chat, its tasks and the
+ * threads it runs live on the bot's page, so anything rooted in a bot session is left out.
+ * Work a personal session handed to a bot stays, nested under that session.
+ */
+export function personalSessions(sessions: Session[]) {
+  const byId = new Map(sessions.map(session => [session.id, session]))
+  return sessions.filter(session => {
+    let root = session
+    for (const seen = new Set([root.id]); root.parentSessionId; seen.add(root.id)) {
+      const parent = byId.get(root.parentSessionId)
+      if (!parent || seen.has(parent.id)) break
+      root = parent
+    }
+    return !root.botId && !root.isBotChat
+  })
+}
+
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
   return sessions.map(session => {
     const message = session.lastUserMessage
