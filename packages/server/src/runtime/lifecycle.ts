@@ -67,7 +67,7 @@ import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
 } from "./checkpoint-policy.js"
-import { GitHubAccess, GitHubAccessError } from "../github.js"
+import { GitHubAccess, GitHubAccessError, GitHubToolGuidanceError } from "../github.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
@@ -1864,12 +1864,12 @@ export class SessionOrchestrator {
     if (Array.isArray(scope) && !scope.some(repo => repo.toLowerCase() === input.repository.toLowerCase())) {
       throw new GitHubAccessError("This repository is outside the run's GitHub grant.", 403, "repo_outside_grant")
     }
-    if (scope === "legacy" && input.handoffId) throw new GitHubAccessError("Start a fresh turn to approve a repository-scoped handoff.", 403, "legacy_handoff_grant")
+    if (scope === "legacy" && input.handoffId) throw new GitHubToolGuidanceError("Start a fresh turn to approve a repository-scoped handoff.", 403, "legacy_handoff_grant")
     if (input.asOriginalRequester && !input.handoffId) {
       const original = await this.credentials.github.originalRequester(session.id)
       if (!original?.initiatorUserId) throw new GitHubAccessError("The original requester could not be verified.", 403, "original_requester_unverified")
       if (original.initiatorUserId !== run.initiatorUserId) {
-        if (scope === "legacy") throw new GitHubAccessError("Start a fresh turn to request a repository-scoped handoff.", 403, "legacy_handoff_grant")
+        if (scope === "legacy") throw new GitHubToolGuidanceError("Start a fresh turn to request a repository-scoped handoff.", 403, "legacy_handoff_grant")
         if (!input.baseBranch) throw new GitHubAccessError("Specify the exact base branch before requesting a handoff.", 422, "handoff_missing_base_branch")
         const action = await this.credentials.github.requestPullRequestHandoff(run, original, input)
         if (!action.pending) throw new GitHubAccessError("This handoff is invalid or already used.", 403, "handoff_invalid")
