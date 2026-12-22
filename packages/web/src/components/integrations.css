@@ -47,3 +47,8 @@ a.integration-connect:hover { text-decoration: underline; text-underline-offset:
   .integration-link .management-row-copy { flex-basis: 0; }
   .integration-link small { white-space: normal; overflow-wrap: anywhere; }
 }
+.teams-setup-code { display: grid; justify-items: start; gap: 10px; }
+.teams-setup-code strong { font-family: var(--font-mono, ui-monospace, monospace); font-size: 28px; letter-spacing: 0.12em; }
+.teams-setup-code p { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
+.teams-advanced summary { cursor: pointer; color: var(--ui-muted); font-size: 13.5px; }
+.teams-advanced[open] summary { margin-bottom: 10px; }

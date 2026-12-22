@@ -60,6 +60,7 @@ import type {
   SlackThreadPage,
   SlackStatus,
   TeamsStatus,
+  TeamsSetupView,
   AuthOptions,
   FeedbackStatus,
   MoyaiUser,
@@ -484,6 +485,18 @@ export const api = {
     req<TeamsStatus>("/api/admin/integrations/teams", {
       method: credentials ? "PUT" : "DELETE", body: JSON.stringify({ revision, ...credentials }),
     }),
+  /** "Add to Microsoft Teams": starts a Microsoft device code sign-in. Moyai then creates and saves the bot. */
+  startTeamsSetup: (revision: string | null) =>
+    req<TeamsSetupView>("/api/admin/integrations/teams/setup", { method: "POST", body: JSON.stringify({ revision }) }),
+  teamsSetup: (id: string) => req<TeamsSetupView>(`/api/admin/integrations/teams/setup/${encodeURIComponent(id)}`),
+  chooseTeamsSubscription: (id: string, subscriptionId: string) =>
+    req<TeamsSetupView>(`/api/admin/integrations/teams/setup/${encodeURIComponent(id)}/subscription`, {
+      method: "PUT", body: JSON.stringify({ subscriptionId }),
+    }),
+  cancelTeamsSetup: (id: string) =>
+    fetch(`/api/admin/integrations/teams/setup/${encodeURIComponent(id)}`, { method: "DELETE" }).then(() => undefined, () => undefined),
+  /** The Teams app ZIP for the saved bot, for uploading as a custom app. */
+  teamsPackageUrl: "/api/admin/integrations/teams/package",
   slackStatus: () => req<SlackStatus>("/api/admin/integrations/slack"),
   saveSlackApp: (revision: string | null, credentials: { clientId: string; clientSecret: string; signingSecret: string }) =>
     req<SlackStatus>("/api/admin/integrations/slack", { method: "PUT", body: JSON.stringify({ revision, ...credentials }) }),

@@ -176,6 +176,8 @@ const ConfigSchema = z.object({
     tenantId: z.string().min(1).optional(),
     allowedTenants: z.array(z.string().min(1)),
   }).optional(),
+  /** Overrides the public client "Add to Microsoft Teams" signs in with. */
+  teamsSetupClientId: z.string().min(1).optional(),
   webhookSecret: z.string().min(1).optional(),
   // Inbound agent-to-agent (A2A) verification (required outside isolated dev deployments).
   a2aSecret: z.string().min(1).optional(),
@@ -317,6 +319,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         allowedTenants: [...new Set([env.TEAMS_TENANT_ID?.trim(), ...parseIdList(env.TEAMS_ALLOWED_TENANTS)].filter(id => !!id))] as string[],
       }
       : undefined,
+    teamsSetupClientId: env.MOYAI_TEAMS_SETUP_CLIENT_ID?.trim() || undefined,
     webhookSecret: env.MOYAI_WEBHOOK_SECRET || undefined,
     a2aSecret: env.MOYAI_A2A_SECRET || undefined,
     a2aAdvertisedBaseUrl: env.MOYAI_A2A_ADVERTISED_BASE_URL?.trim() || undefined,

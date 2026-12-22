@@ -1136,6 +1136,7 @@ function App({ account, onAccountChange }: {
             onOpenSlackSettings={openSlackSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}
+            teamsAdmin={account?.role === "admin"}
           />
         )}
         {route.tab === "settings" && account && (

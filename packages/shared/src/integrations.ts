@@ -218,4 +218,25 @@ export interface TeamsStatus {
   deployment: boolean
   /** The Azure Bot's messaging endpoint. */
   endpoint: string
+  /** "Add to Microsoft Teams" can set the bot up from a Microsoft sign-in. False when this server can't offer it. */
+  oneClick?: boolean
 }
+
+/** An Azure subscription the signed-in admin can create the Azure Bot in. */
+export interface TeamsSubscription {
+  id: string
+  name: string
+}
+
+/**
+ * One "Add to Microsoft Teams" run. The admin signs in with a device code, Moyai
+ * creates the bot and publishes the app, then the admin opens it in Teams.
+ */
+export type TeamsSetupView = { id: string } & (
+  | { state: "sign_in"; userCode: string; verificationUri: string; expiresAt: string }
+  | { state: "choose_subscription"; subscriptions: TeamsSubscription[] }
+  | { state: "working"; step: string }
+  /** `teamsUrl` opens the app in Teams. Null when the admin couldn't publish to the org catalog: download the package instead. */
+  | { state: "done"; status: TeamsStatus; teamsUrl: string | null }
+  | { state: "failed"; error: string }
+)

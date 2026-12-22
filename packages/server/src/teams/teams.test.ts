@@ -475,7 +475,7 @@ test("Teams set up in Settings: no bot until an admin saves one, then link and r
       payload: { code: `${senderAad}.${"0".repeat(32)}`, allowTools: false } })).statusCode, 409)
     assert.equal((await settings("GET", undefined, member)).statusCode, 403)
     const empty = (await settings("GET")).json()
-    assert.deepEqual(empty, { revision: null, deployment: false, endpoint: "https://moyai.example.test/hooks/teams/messages" })
+    assert.deepEqual(empty, { revision: null, deployment: false, endpoint: "https://moyai.example.test/hooks/teams/messages", oneClick: false })
 
     // Saving checks the credentials with Microsoft, then takes effect on the running app.
     const credentials = { clientId: appId, tenantId: tenant, clientSecret: "saved-secret" }
