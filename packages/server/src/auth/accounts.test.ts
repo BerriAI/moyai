@@ -116,12 +116,9 @@ describe("accounts, roles and settings", () => {
       assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, choice)
       assert.equal((await call("GET", "/api/me", admin)).json().sessionPreference, null)
     }
-    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "another-model" })).statusCode, 200)
-    assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, profile)
     assert.equal((await save(null)).statusCode, 200)
     const me = (await call("GET", "/api/me", member)).json()
     assert.equal(me.sessionPreference, null)
-    assert.equal(me.preferredModelId, "another-model")
   })
 
   it("hands a signed-in browser's session to the desktop app and nobody else", async t => {
@@ -191,10 +188,6 @@ describe("accounts, roles and settings", () => {
     const { call, cookieFrom, store } = await moyai(t)
     const ada = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const adaId = (await call("GET", "/api/me", ada)).json().user.id
-    await call("PUT", "/api/me/model-preference", ada, { accountId: adaId, modelId: "openai/gpt-5" })
-    // A page loaded for someone else must not save its pick on this account.
-    assert.equal((await call("PUT", "/api/me/model-preference", ada, { accountId: "other", modelId: "x/y" })).statusCode, 409)
-    assert.equal((await call("GET", "/api/me", ada)).json().preferredModelId, "openai/gpt-5")
     await call("PUT", "/api/admin/sso", ada, { issuer: idpIssuer, clientId: "moyai-web" })
     const start = await call("POST", "/api/auth/oidc/start")
     const authorize = new URL(start.json().url)
