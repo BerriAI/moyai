@@ -287,6 +287,43 @@ test("the shared loop posts the opening, answers to steered directions and the f
   await echo.close()
 })
 
+test("the shared loop reports a long tool wait until the chat gets a reply", async () => {
+  const store = new MemoryStore()
+  const echo = new EchoSurface(store)
+  const { sessionId, run } = await echoTurn(store)
+  echo.linkedOwner()
+  echo.owned(run.id, "u1", "link-1")
+  const event = (kind: string, payload: Record<string, unknown>) => store.appendEvent(sessionId, run.id, kind as never, payload)
+  const ref: ConversationRef = { surface: echo.id, installation: "echo-bot", conversation: "c1", direct: true }
+  const texts = () => echo.sent.map(item => item.reply.text)
+  await event("tool_call", { name: "Bash", callId: "t1" })
+  await event("status", { code: "long_wait", message: "Still running the test suite." })
+  await echo.notify(ref, run.id, "message")
+  assert.deepEqual(texts(), ["Still running the test suite."])
+  // Once the chat has a reply, later waits stay in Moyai.
+  await event("user_message", { text: "how far?", steered: true })
+  await event("assistant_segment", { text: "Halfway." })
+  await event("status", { code: "long_wait", message: "Still waiting." })
+  await echo.notify(ref, run.id, "message")
+  assert.deepEqual(texts(), ["Still running the test suite.", "Halfway."])
+  await echo.close()
+})
+
+test("the shared sign-in route names the surface in its errors", async t => {
+  const store = new MemoryStore()
+  const echo = new EchoSurface(store)
+  const surfaces = new AgentChatRegistry()
+  surfaces.register(echo)
+  const app = Fastify()
+  registerAgentChatRoutes(app, slackConfig as never, surfaces)
+  t.after(async () => { await app.close(); await surfaces.close() })
+  for (const payload of [{}, { token: "not-a-real-token" }]) {
+    const response = await app.inject({ method: "POST", url: "/api/integrations/echo/sign-in", payload })
+    assert.equal(response.statusCode, 400)
+    assert.match(response.body, /This Echo link is invalid or expired/)
+  }
+})
+
 test("the shared loop retries a rejected final answer within its claim", async () => {
   const store = new MemoryStore()
   const echo = new EchoSurface(store)

@@ -72,7 +72,7 @@ export function registerAgentChatRoutes(app: FastifyInstance, config: AppConfig,
       })
       routes.post(`/api/integrations/${id}/sign-in`, { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async request => {
         const parsed = signIn.safeParse(request.body)
-        if (!parsed.success) throw invalidProfileLink()
+        if (!parsed.success) throw invalidProfileLink(displayName)
         await surface.messages.confirmSignIn(installation, parsed.data.token, getRequestUser(request, config)!)
         return { ok: true, resuming: false }
       })

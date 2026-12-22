@@ -248,11 +248,21 @@ export abstract class AgentChatSurface {
       || event.kind === "assistant_segment"
       || (event.kind === "assistant_delta" && typeof event.payload.text === "string" && hasVisibleText(event.payload.text)))
     const opening = first?.kind !== "tool_call" ? messages[0] : undefined
+    const outgoing = messages
+      .filter(message => message === opening || replies.get(message.seq) === "answered" || (completed && message.final))
+      .map(({ seq, index, text }) => ({ key: `message:${seq}:${index ?? 0}`, text }))
+    // Like Slack, a long tool wait is reported while the chat has had no reply yet.
+    if (!completed && !outgoing.length) {
+      for (const event of events) {
+        if (event.kind === "status" && event.payload.code === "long_wait" && typeof event.payload.message === "string") {
+          outgoing.push({ key: `status:${event.seq}`, text: event.payload.message })
+        }
+      }
+    }
     // One failed message must not hold back the rest, especially the final answer.
     let failure: unknown
-    for (const message of messages) {
-      if (message !== opening && replies.get(message.seq) !== "answered" && !(completed && message.final)) continue
-      await this.deliverTurnReply(`${this.id}:turn:${runId}:message:${message.seq}:${message.index ?? 0}`, ref, runId, message.text)
+    for (const { key, text } of outgoing) {
+      await this.deliverTurnReply(`${this.id}:turn:${runId}:${key}`, ref, runId, text)
         .catch(error => { failure ??= error })
     }
     if (failure) throw failure
