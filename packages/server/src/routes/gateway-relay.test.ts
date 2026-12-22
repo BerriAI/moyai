@@ -771,7 +771,7 @@ describe("gateway-relay tracing", () => {
       method: "POST", url: "/api/internal/gateway/v1/chat/completions",
       headers: { authorization: `Bearer ${access.gatewayApiKey}` },
       payload: { model: session.modelId, messages: [{ role: "user", content: "ping" }] },
-    })
+    }).then(response => response)
     const live = await relay()
     assert.equal(live.statusCode, 200, live.body)
     assert.equal(modelRequests, 1)
@@ -805,17 +805,19 @@ describe("gateway-relay tracing", () => {
     const fullSse = fragment1 + fragment2 + fragment3
 
     let upstreamHeaders: Headers | undefined
+    let stream!: ReadableStreamDefaultController<Uint8Array>
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
       if (url === `${issuer}/token`) return Response.json(token)
+      if (url === `${issuer}/model/info`) return Response.json({ data: [] })
       // Upstream /v1/messages — return fragmented SSE
       assert.ok(url.endsWith("/v1/messages"), `unexpected fetch url: ${url}`)
       upstreamHeaders = new Headers(init?.headers)
       const body = new ReadableStream<Uint8Array>({
         start(ctrl) {
+          stream = ctrl
           ctrl.enqueue(new TextEncoder().encode(fragment1))
           ctrl.enqueue(new TextEncoder().encode(fragment2))
           ctrl.enqueue(new TextEncoder().encode(fragment3))
-          ctrl.close()
         },
       })
       return new Response(body, { headers: { "content-type": "Text/Event-Stream; charset=utf-8" } })
@@ -835,11 +837,33 @@ describe("gateway-relay tracing", () => {
     const access = await gateway.runnerAccess(user.id, run.id, "sse-traceparent")
 
     exporter.reset()
-    const res = await app.inject({
+    const pending = app.inject({
       method: "POST", url: "/api/internal/gateway/v1/messages",
       headers: { authorization: `Bearer ${access.gatewayApiKey}`, "x-litellm-tags": "client-tag", "user-agent": "claude-code" },
       payload: { model: session.modelId, messages: [{ role: "user", content: "ping" }] },
     })
+    try {
+      for (let i = 0; i < 100 && !exporter.getFinishedSpans().some(s => s.name === "moyai.gateway.first_token"); i++) {
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      const spans = exporter.getFinishedSpans()
+      assert.ok(!spans.some(s => s.name === "moyai.gateway.model_request" || s.name === "POST /api/internal/gateway/v1/messages"))
+      const earlyParent = spans.find(s => s.name === "moyai.gateway.model_request.start")
+      assert.ok(earlyParent, "relay parent should be exported before the stream ends")
+      const httpStart = spans.find(s => s.name === "POST /api/internal/gateway/v1/messages.start")
+      assert.ok(httpStart)
+      assert.equal(earlyParent.parentSpanId, httpStart.spanContext().spanId)
+      for (const name of ["moyai.gateway.model_policy", "moyai.gateway.first_token"]) {
+        const child = spans.find(s => s.name === name)
+        assert.ok(child, name)
+        assert.equal(child.parentSpanId, earlyParent.spanContext().spanId)
+      }
+      assert.equal(upstreamHeaders?.get("traceparent")?.split("-")[2], earlyParent.spanContext().spanId)
+    } finally {
+      stream?.close()
+      await pending
+    }
+    const res = await pending
 
     assert.equal(res.statusCode, 200, res.body)
     assert.equal(upstreamHeaders?.get("x-litellm-tags"), `moyai,moyai-harness:${run.harnessId},moyai-session:${session.id}`)
@@ -861,7 +885,7 @@ describe("gateway-relay tracing", () => {
     assert.equal(firstEvent?.attributes?.["sse.event.kind"], "message_start")
     const firstToken = exporter.getFinishedSpans().find(s => s.name === "moyai.gateway.first_token")
     assert.ok(firstToken)
-    assert.equal(firstToken.parentSpanId, relaySpan.spanContext().spanId)
+    assert.equal(firstToken.parentSpanId, relaySpan.parentSpanId)
     assert.deepEqual(firstToken.attributes, {
       "moyai.session_id": session.id, "moyai.run_id": run.id, "moyai.harness_id": run.harnessId,
       "gen_ai.request.model": session.modelId, "url.path": "/v1/messages", "moyai.first_token.kind": "thinking",
@@ -975,7 +999,10 @@ describe("gateway-relay tracing", () => {
     const relay = spans.find(span => span.name === "moyai.gateway.model_request")
     const policy = spans.find(span => span.name === "moyai.gateway.model_policy")
     assert.ok(relay && policy)
-    assert.equal(policy.parentSpanId, relay.spanContext().spanId)
+    const relayStart = spans.find(span => span.name === "moyai.gateway.model_request.start")
+    assert.ok(relayStart)
+    assert.equal(policy.parentSpanId, relayStart.spanContext().spanId)
+    assert.equal(relay.parentSpanId, relayStart.spanContext().spanId)
     assert.equal(policy.attributes["moyai.run_id"], run.id)
   })
 

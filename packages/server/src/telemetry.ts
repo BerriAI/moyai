@@ -174,6 +174,25 @@ export interface WithSpanOptions {
   earlyParent?: boolean
 }
 
+export function startEarlyParent(name: string, attributes: Attributes, parent: Context): Context {
+  const start = getTracer().startSpan(`${name}.start`, { attributes }, parent)
+  start.end()
+  return trace.setSpan(parent, start)
+}
+
+const recordingSpans = new WeakMap<Span, Span>()
+
+export function earlyParentContext(parent: Context, recording: Span): Context {
+  const marker = trace.getSpan(parent)
+  if (marker) recordingSpans.set(marker, recording)
+  return parent
+}
+
+export function getActiveRecordingSpan(): Span | undefined {
+  const active = trace.getActiveSpan()
+  return active && (recordingSpans.get(active) ?? active)
+}
+
 export async function withSpan<T>(
   name: string,
   attributes: Attributes,
@@ -181,15 +200,11 @@ export async function withSpan<T>(
   options: WithSpanOptions = {},
 ): Promise<T> {
   const tracer = getTracer()
-  let parent = options.parentContext ?? context.active()
-  if (options.earlyParent) {
-    const start = tracer.startSpan(`${name}.start`, { attributes }, parent)
-    start.end()
-    parent = trace.setSpan(parent, start)
-  }
+  const incoming = options.parentContext ?? context.active()
+  const parent = options.earlyParent ? startEarlyParent(name, attributes, incoming) : incoming
   const span = tracer.startSpan(name, { kind: options.kind ?? SpanKind.INTERNAL, attributes }, parent)
   return context.with(
-    options.earlyParent ? parent : trace.setSpan(parent, span),
+    options.earlyParent ? earlyParentContext(parent, span) : trace.setSpan(parent, span),
     async () => {
       const traceparent = currentTraceparent(context.active()) ?? ""
       let statusExplicitlySet = false
@@ -223,6 +238,12 @@ export interface HttpTelemetryOptions {
   resolveFallbackTraceparent?: (request: FastifyRequest) => string | undefined
 }
 
+declare module "fastify" {
+  interface FastifyContextConfig {
+    earlyTraceParent?: boolean
+  }
+}
+
 const httpErrorDetails = new WeakMap<FastifyReply, string>()
 
 export function setHttpErrorDetail(reply: FastifyReply, detail: string): void {
@@ -243,20 +264,17 @@ export function registerHttpTelemetry(
       return
     }
     const fallbackTraceparent = options.resolveFallbackTraceparent?.(request)
-    const parentCtx = extractTraceContext(request.headers, fallbackTraceparent)
     const route = request.routeOptions?.url || path
-    const span = getTracer().startSpan(
-      `${request.method} ${route}`,
-      {
-        kind: SpanKind.SERVER,
-        attributes: {
-          "http.request.method": request.method,
-          "http.route": route,
-          "url.path": path,
-        },
-      },
-      parentCtx,
-    )
+    const name = `${request.method} ${route}`
+    const attributes = {
+      "http.request.method": request.method,
+      "http.route": route,
+      "url.path": path,
+    }
+    const incoming = extractTraceContext(request.headers, fallbackTraceparent)
+    const earlyParent = request.routeOptions.config.earlyTraceParent
+    const parent = earlyParent ? startEarlyParent(name, attributes, incoming) : incoming
+    const span = getTracer().startSpan(name, { kind: SpanKind.SERVER, attributes }, parent)
     spans.set(request, span)
     reply.raw.once("close", () => {
       const pending = spans.get(request)
@@ -268,7 +286,7 @@ export function registerHttpTelemetry(
         pending.end()
       }
     })
-    context.with(trace.setSpan(parentCtx, span), () => done())
+    context.with(earlyParent ? earlyParentContext(parent, span) : trace.setSpan(parent, span), () => done())
   })
 
   app.addHook("onError", (request, _reply, error, done) => {

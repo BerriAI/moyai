@@ -19,7 +19,7 @@ import { gatewayRoot } from "../gateway/url.js"
 import { PostgresStore, type Store } from "../db/store.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type LoginRef } from "../gateway/login.js"
-import { extractTraceContext, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
+import { earlyParentContext, extractTraceContext, getActiveRecordingSpan, getTracer, injectTraceHeaders, startEarlyParent, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { automationMcpCreator } from "../credentials/gateway.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
@@ -199,10 +199,12 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
     const mcp = path === "/mcp"
     const gemini = path === geminiPath
     const modelRelay = !mcp && route !== managementPath && route !== skillsPath && route !== imagesPath
+    const earlyTraceParent = modelRelay && !catalog
     routes.route({
       method: mcp ? ["POST", "DELETE"] : catalog ? "GET" : "POST",
       url: `/api/internal/gateway${route}`,
       bodyLimit: GATEWAY_REQUEST_BYTES,
+      config: { earlyTraceParent },
       async handler(request, reply) {
         if (gemini && !/^[\w./-]+:streamGenerateContent$/.test((request.params as { modelOperation: string }).modelOperation)) {
           return reply.code(404).send({ error: "Unknown Gemini operation." })
@@ -223,7 +225,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         const session = run && await store.getSession(run.sessionId)
         const closing = mcp && request.method === "DELETE"
         const refuseInactive = (reason: string) => {
-          trace.getActiveSpan()?.setAttribute("moyai.gateway.rejection_reason", reason)
+          getActiveRecordingSpan()?.setAttribute("moyai.gateway.rejection_reason", reason)
           console.warn(`[moyai-gateway] inactive run refused run=${access.runId} path=${path} reason=${reason}`)
           return reply.code(403).send({ error: "This run is no longer active." })
         }
@@ -314,7 +316,7 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           return reply.type("application/zip").send(archive)
         }
 
-        // Prefer the active HTTP server span (already parented to incoming traceparent
+        // Prefer the active HTTP server context (already parented to incoming traceparent
         // or the sealed turn traceparent via registerHttpTelemetry); fall back to
         // extracting directly only when HTTP telemetry is not active.
         const activeCtx = context.active()
@@ -353,26 +355,21 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           })
         }
         if (rpc?.method === "tools/call") recordGatewayUse(store, "mcp")
-        const relaySpan = getTracer().startSpan(
-          spanName,
-          {
-            kind: SpanKind.CLIENT,
-            attributes: {
-              "moyai.session_id": session.id,
-              "moyai.run_id": run.id,
-              "moyai.user_id": principal ?? undefined,
-              ...(session.teamId ? { "moyai.team_id": session.teamId } : {}),
-              "moyai.harness_id": run.harnessId,
-              ...(!script && { "gen_ai.request.model": modelId }),
-              "http.request.method": request.method,
-              "url.path": path,
-              "moyai.gateway.kind": script ? "script" : catalog ? "catalog" : mcp ? "mcp" : "model",
-              ...(rpc ? { "mcp.method": rpc.method } : {}),
-            },
-          },
-          parentCtx,
-        )
-        const relayCtx = trace.setSpan(parentCtx, relaySpan)
+        const attributes = {
+          "moyai.session_id": session.id,
+          "moyai.run_id": run.id,
+          "moyai.user_id": principal ?? undefined,
+          ...(session.teamId ? { "moyai.team_id": session.teamId } : {}),
+          "moyai.harness_id": run.harnessId,
+          ...(!script && { "gen_ai.request.model": modelId }),
+          "http.request.method": request.method,
+          "url.path": path,
+          "moyai.gateway.kind": script ? "script" : catalog ? "catalog" : mcp ? "mcp" : "model",
+          ...(rpc ? { "mcp.method": rpc.method } : {}),
+        }
+        const relayParent = earlyTraceParent ? startEarlyParent(spanName, attributes, parentCtx) : parentCtx
+        const relaySpan = getTracer().startSpan(spanName, { kind: SpanKind.CLIENT, attributes }, relayParent)
+        const relayCtx = earlyTraceParent ? earlyParentContext(relayParent, relaySpan) : trace.setSpan(relayParent, relaySpan)
         const abort = new AbortController()
         let firstTokenSpan: Span | undefined
         const endFirstToken = (status: SpanStatusCode, kind?: string, receivedAt?: number) => {

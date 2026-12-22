@@ -366,10 +366,36 @@ test("signed Slack callbacks emit private-safe decision spans and matching logs"
   assert.equal(await send(callback({ ...mention, type: "reaction_added" }, "Ev2")), 200)
   assert.equal(await send(callback({ ...mention, type: "message" }, "Ev3")), 200)
   assert.equal(await send(callback({ ...mention, bot_id: "B1" }, "Ev4")), 200)
-  assert.equal(await send(callback(mention)), 200)
-  assert.equal(await send(callback(mention), 1), 200)
-  for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
-  assert.equal(turns.length, 1)
+  const startTurn = sessions.startTurn.bind(sessions)
+  let releaseDispatch!: () => void
+  const dispatchGate = new Promise<void>(resolve => { releaseDispatch = resolve })
+  t.mock.method(sessions, "startTurn", async (...args: Parameters<typeof startTurn>) => {
+    const result = await startTurn(...args)
+    await dispatchGate
+    return result
+  })
+  try {
+    assert.equal(await send(callback(mention)), 200)
+    assert.equal(await send(callback(mention), 1), 200)
+    for (let i = 0; i < 100 && !turns.length; i++) await delay(5)
+    assert.equal(turns.length, 1)
+    const spans = exporter.getFinishedSpans()
+    const runStart = spans.find(s => s.name === "moyai.session.run.start")
+    assert.ok(runStart)
+    const sameTrace = spans.filter(s => s.spanContext().traceId === runStart.spanContext().traceId)
+    assert.ok(!sameTrace.some(s => s.name === "moyai.slack.inbox.dispatch"))
+    const dispatch = sameTrace.find(s => s.name === "moyai.slack.inbox.dispatch.start")
+    assert.ok(dispatch, "dispatch parent should be exported while dispatch is still running")
+    const webhook = sameTrace.find(s => s.name === "POST /hooks/slack/events.start")
+    assert.ok(webhook)
+    assert.equal(dispatch.parentSpanId, webhook.spanContext().spanId)
+    const acquired = sameTrace.find(s => s.name === "moyai.slack.inbox.decision" && s.attributes["slack.disposition"] === "lease_acquired")
+    assert.ok(acquired)
+    assert.equal(acquired.parentSpanId, dispatch.spanContext().spanId)
+    assert.equal(runStart.parentSpanId, dispatch.spanContext().spanId)
+  } finally {
+    releaseDispatch()
+  }
   await complete()
   assert.equal(await send(callback({ ...mention, user: "U3", ts: "1777.124" }, "Ev5")), 200)
   assert.equal(await send(callback({ ...mention, type: "message", user: "U4", ts: "1777.125", thread_ts: mention.ts, text: privateText }, "Ev6")), 200)
