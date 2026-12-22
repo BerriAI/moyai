@@ -1076,6 +1076,39 @@ test("All Bots separates the owner's bots from bots shared with them", async t =
   assert.doesNotMatch(container.textContent, /custom-blueprint/)
 })
 
+test("New bot opens a blank form and browsing templates keeps the draft", async t => {
+  const { bot } = botChat()
+  const created: Record<string, unknown>[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots" && init?.method === "POST") {
+      created.push(JSON.parse(String(init.body)))
+      return Response.json({ bot })
+    }
+    return Response.json({ bots: [] })
+  })
+  const { window, container, renderCatalog } = await sessionView(t)
+  await renderCatalog()
+  await clickButton(container, "New bot")
+  const form = () => document.querySelector<HTMLFormElement>("#bot-editor")!
+  const name = () => form().querySelector<HTMLInputElement>("input")!
+  const submit = () => document.querySelector<HTMLButtonElement>('button[form="bot-editor"]')!
+  assert.equal(name().value, "")
+  assert.equal(document.activeElement, name())
+  assert.equal(submit().disabled, true)
+  assert.equal(document.querySelector('[aria-label="Product Engineer"]'), null)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(name(), "Support helper")
+    name().dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await clickButton(document, "Start from template")
+  await clickButton(document, "Back to form")
+  assert.equal(name().value, "Support helper")
+  assert.equal(submit().disabled, false)
+  await act(async () => { form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  assert.deepEqual(created.map(({ name, description, systemPrompt }) => [name, description, systemPrompt]),
+    [["Support helper", "", ""]])
+})
+
 test("creating a bot from a template leaves the blueprint to the server", async t => {
   const { bot } = botChat()
   const created: Record<string, unknown>[] = []
@@ -1092,8 +1125,10 @@ test("creating a bot from a template leaves the blueprint to the server", async 
   const { window, container, renderCatalog } = await sessionView(t)
   await renderCatalog()
   await clickButton(container, "New bot")
+  await clickButton(document, "Start from template")
   await clickButton(document.querySelector('[aria-label="Product Engineer"]')!, "Use template")
   const form = document.querySelector<HTMLFormElement>("#bot-editor")!
+  assert.equal(form.querySelector<HTMLInputElement>("input")!.value, "Product Engineer")
   assert.doesNotMatch(form.textContent, /Sandbox|portable-default/)
   await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
   assert.deepEqual(created.map(body => [body.name, "blueprintId" in body]), [["Product Engineer", false]])
@@ -1136,7 +1171,6 @@ test("a failed MCP lookup preserves selected tools until the owner clears Manual
   const { container, renderCatalog } = await sessionView(t)
   await renderCatalog()
   await clickButton(container, "New bot")
-  await clickButton(document, "Start from scratch")
   await clickButton(document, "Manual")
   const dialog = document.querySelector('[role="dialog"]')!
   const toggle = () => act(async () => dialog.querySelector<HTMLButtonElement>(".bot-connector-heading")!.click())

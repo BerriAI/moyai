@@ -32,7 +32,8 @@ export function BotDetails({ settings, showInstructions, identity }: {
 export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
   open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
 }) {
-  const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
+  const [draft, setDraft] = React.useState<BotDraft>(bot ?? botTemplates.custom)
+  const [showTemplates, setShowTemplates] = React.useState(false)
   // The version this draft replaces: the one it was opened on, or after
   // someone else saved first, the latest one, shown beside the draft.
   const [opened] = React.useState(bot)
@@ -42,7 +43,7 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
   const [error, setError] = React.useState("")
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (!draft?.name.trim() || busy) return
+    if (!draft.name.trim() || busy) return
     setBusy(true); setError("")
     try {
       const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor }
@@ -57,20 +58,20 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
     } finally { setBusy(false) }
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
-    title={bot ? "Edit bot" : draft ? "New bot" : "Choose a template"} wide={!draft}
+    title={bot ? "Edit bot" : showTemplates ? "Choose a template" : "New bot"} wide={showTemplates}
     onOpenAutoFocus={event => { if (name.current) { event.preventDefault(); name.current.focus() } }}
-    footer={draft ? <>
-      {!bot && <Button variant="ghost" disabled={busy} onClick={() => setDraft(null)}>Templates</Button>}
+    footer={showTemplates ? <Button variant="outline" onClick={() => setShowTemplates(false)}>Back to form</Button> : <>
+      {!bot && <Button variant="ghost" disabled={busy} onClick={() => setShowTemplates(true)}>Start from template</Button>}
       <Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
         {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
       </Button>
-    </> : <Button onClick={() => setDraft(botTemplates.custom)}><Plus aria-hidden />Start from scratch</Button>}>
-    {!draft ? <div className="bot-template-grid">
-      {templates.map(([template, summary]) => <article className="bot-template" key={template.name} aria-label={template.name}>
+    </>}>
+    {showTemplates ? <div className="bot-template-grid">
+      {templates.map(([template, summary], index) => <article className="bot-template" key={template.name} aria-label={template.name}>
         <BotAvatar bot={template} />
         <h3>{template.name}</h3>
         <p>{summary}</p>
-        <Button variant="outline" onClick={() => setDraft(template)}>Use template</Button>
+        <Button variant="outline" autoFocus={index === 0} onClick={() => { setDraft(template); setShowTemplates(false) }}>Use template</Button>
       </article>)}
     </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
