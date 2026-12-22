@@ -65,17 +65,27 @@ export function readProcesses(procDir = "/proc"): ProcessInfo[] {
 
 export type OomVictim = { pgid: number; uid: number; pid: number; comm: string; groupRssMiB: number }
 
+export type VictimFilter = {
+  /** Live harness adapters. They and their direct children (the agent CLI and its stdio servers) are kept. */
+  harnessPids?: Iterable<number>
+  /** Keep every process running as this UID. */
+  protectUid?: number
+  /** Groups a previous kill attempt could not signal. */
+  skipGroups?: ReadonlySet<number>
+}
+
 /**
  * Pick the process group with the most resident memory that does not contain
- * init, the runner, its ancestors, the harness adapter it spawned, or the
- * adapter's direct children (the agent CLI and its stdio servers). When
- * protectUid is set, that UID's processes are also kept.
+ * init, the runner, its ancestors, a harness adapter, or an adapter's direct
+ * children. Other runner children, such as workspace preparation, stay eligible.
  */
-export function chooseOomVictim(processes: ProcessInfo[], runnerPid: number, protectUid?: number): OomVictim | undefined {
+export function chooseOomVictim(
+  processes: ProcessInfo[], runnerPid: number, { harnessPids = [], protectUid, skipGroups }: VictimFilter = {},
+): OomVictim | undefined {
   const byPid = new Map(processes.map(p => [p.pid, p]))
   const protectedPids = new Set([1, runnerPid])
   for (let p = byPid.get(runnerPid); p && p.ppid > 0 && !protectedPids.has(p.ppid); p = byPid.get(p.ppid)) protectedPids.add(p.ppid)
-  const adapters = new Set(processes.filter(p => p.ppid === runnerPid).map(p => p.pid))
+  const adapters = new Set(harnessPids)
   for (const p of processes) if (adapters.has(p.pid) || adapters.has(p.ppid)) protectedPids.add(p.pid)
   const protectedGroups = new Set<number>()
   for (const pid of protectedPids) {
@@ -84,7 +94,7 @@ export function chooseOomVictim(processes: ProcessInfo[], runnerPid: number, pro
   }
   const groups = new Map<number, { rssKiB: number; uids: Set<number>; top: ProcessInfo }>()
   for (const p of processes) {
-    if (p.pgid <= 1 || protectedGroups.has(p.pgid)) continue
+    if (p.pgid <= 1 || protectedGroups.has(p.pgid) || skipGroups?.has(p.pgid)) continue
     const group = groups.get(p.pgid)
     if (!group) groups.set(p.pgid, { rssKiB: p.rssKiB, uids: new Set([p.uid]), top: p })
     else {
@@ -109,9 +119,11 @@ export function chooseOomVictim(processes: ProcessInfo[], runnerPid: number, pro
 
 type OomGuardOptions = {
   logger: { warn(fields: Record<string, unknown>, message: string): void }
-  kill(victim: OomVictim): void
+  /** Returns false (or throws) when the group could not be signalled. */
+  kill(victim: OomVictim): boolean
   runnerPid?: number
   protectUid?: number
+  harnessPids?: () => Iterable<number>
   /** Fraction of memory.max that unreclaimable memory may reach before the guard acts. */
   ratio?: number
   intervalMs?: number
@@ -122,24 +134,33 @@ type OomGuardOptions = {
 }
 
 export function startOomGuard({
-  logger, kill, runnerPid = process.pid, protectUid, ratio = 0.9, intervalMs = 1_000, settleMs = 3_000, cgroupDir, procDir,
+  logger, kill, runnerPid = process.pid, protectUid, harnessPids = () => [], ratio = 0.9, intervalMs = 1_000, settleMs = 3_000,
+  cgroupDir, procDir,
 }: OomGuardOptions) {
   let quietUntil = -Infinity
+  const skipGroups = new Set<number>()
   const timer = setInterval(() => {
     if (Date.now() < quietUntil) return
     const memory = readUnreclaimableMemory(cgroupDir)
     if (!memory || memory.unreclaimable < memory.max * ratio) return
-    const victim = chooseOomVictim(readProcesses(procDir), runnerPid, protectUid)
+    const processes = readProcesses(procDir)
+    const live = new Set(processes.map(p => p.pgid))
+    for (const pgid of skipGroups) if (!live.has(pgid)) skipGroups.delete(pgid)
+    const victim = chooseOomVictim(processes, runnerPid, { harnessPids: harnessPids(), protectUid, skipGroups })
     if (!victim) return
-    quietUntil = Date.now() + settleMs
+    const fields = { unreclaimableMiB: memory.unreclaimable / MiB, limitMiB: memory.max / MiB, ...victim }
+    let killed = false
     try {
-      kill(victim)
-    } catch {
+      killed = kill(victim)
+    } catch {}
+    if (!killed) {
+      // Leave this group alone so the next tick can reach the next largest one.
+      skipGroups.add(victim.pgid)
+      logger.warn(fields, "Could not kill the largest process group under memory pressure")
       return
     }
-    logger.warn({
-      unreclaimableMiB: memory.unreclaimable / MiB, limitMiB: memory.max / MiB, ...victim,
-    }, "Killed the largest process group to keep the sandbox under its memory limit")
+    quietUntil = Date.now() + settleMs
+    logger.warn(fields, "Killed the largest process group to keep the sandbox under its memory limit")
   }, intervalMs)
   timer.unref()
   return { stop: () => clearInterval(timer) }

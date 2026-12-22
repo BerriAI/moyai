@@ -235,10 +235,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     oomGuard = startOomGuard({
       // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
       protectUid: agentIsolation ? runnerUid : undefined,
+      harnessPids: () => bridge.harnessPids(),
       kill: ({ pgid, uid }) => {
-        if (uid === runnerUid) process.kill(-pgid, "SIGKILL")
-        else if (agentIsolation) signalIsolatedHarness(pgid, "SIGKILL")
-        else throw new Error("Cannot signal another UID")
+        if (uid === runnerUid) {
+          process.kill(-pgid, "SIGKILL")
+          return true
+        }
+        return agentIsolation && signalIsolatedHarness(pgid, "SIGKILL")
       },
       logger: {
         warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),

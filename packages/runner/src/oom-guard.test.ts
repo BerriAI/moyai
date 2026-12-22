@@ -28,6 +28,7 @@ function writeProcess(dir: string, p: ProcessInfo) {
 }
 
 const kiB = (mib: number) => mib * 1024
+const harness = { harnessPids: [43] }
 // The layout of a live sandbox: execd -> runner -> claude-code-acp -> claude -> bash (own group) -> tool.
 const sandbox: ProcessInfo[] = [
   { pid: 1, ppid: 0, pgid: 1, uid: 1000, rssKiB: kiB(25), comm: "execd" },
@@ -66,27 +67,27 @@ test("readProcesses parses stat and status, including names with spaces and pare
 })
 
 test("chooseOomVictim picks the largest tool process group and never the runner or harness", () => {
-  assert.deepEqual(chooseOomVictim(sandbox, 30), { pgid: 800, uid: 1001, pid: 802, comm: "node", groupRssMiB: 1963 })
+  assert.deepEqual(chooseOomVictim(sandbox, 30, harness), { pgid: 800, uid: 1001, pid: 802, comm: "node", groupRssMiB: 1963 })
   // The harness group (adapter, agent CLI and its stdio servers) stays even when it is the largest.
   const harnessHeavy = sandbox.map(p => p.pid === 190 ? { ...p, rssKiB: kiB(5000) } : p)
-  assert.equal(chooseOomVictim(harnessHeavy, 30)?.pgid, 800)
+  assert.equal(chooseOomVictim(harnessHeavy, 30, harness)?.pgid, 800)
   // Nothing outside the protected groups means nothing to kill.
-  assert.equal(chooseOomVictim(sandbox.filter(p => p.pid < 800), 30), undefined)
+  assert.equal(chooseOomVictim(sandbox.filter(p => p.pid < 800), 30, harness), undefined)
 })
 
 test("chooseOomVictim protects adapter children that lead their own group and the runner UID under isolation", () => {
   // A harness whose adapter runs tool shells directly: the shell's group is protected, so the guard stands down.
   const direct = sandbox.map(p => p.pid === 800 ? { ...p, ppid: 43 } : p)
-  assert.equal(chooseOomVictim(direct, 30)?.pgid, 900)
+  assert.equal(chooseOomVictim(direct, 30, harness)?.pgid, 900)
   const runnerHelper: ProcessInfo = { pid: 950, ppid: 30, pgid: 950, uid: 1000, rssKiB: kiB(5000), comm: "chromium" }
   const helperChild: ProcessInfo = { pid: 951, ppid: 1, pgid: 951, uid: 1000, rssKiB: kiB(5000), comm: "chromium" }
-  assert.equal(chooseOomVictim([...sandbox, runnerHelper, helperChild], 30, 1000)?.pgid, 800)
-  assert.equal(chooseOomVictim([...sandbox, runnerHelper, helperChild], 30)?.pgid, 951)
+  assert.equal(chooseOomVictim([...sandbox, runnerHelper, helperChild], 30, { ...harness, protectUid: 1000 })?.pgid, 800)
+  assert.equal(chooseOomVictim([...sandbox, runnerHelper, helperChild], 30, harness)?.pgid, 950)
 })
 
 test("chooseOomVictim skips groups that mix UIDs", () => {
   const mixed = sandbox.map(p => p.pid === 801 ? { ...p, uid: 1000 } : p)
-  assert.equal(chooseOomVictim(mixed, 30)?.pgid, 900)
+  assert.equal(chooseOomVictim(mixed, 30, harness)?.pgid, 900)
 })
 
 test("startOomGuard kills the victim only above the ratio and waits for memory to settle", async t => {
@@ -97,8 +98,8 @@ test("startOomGuard kills the victim only above the ratio and waits for memory t
   const killed: OomVictim[] = []
   const warnings: Array<Record<string, unknown>> = []
   const guard = startOomGuard({
-    runnerPid: 30, cgroupDir: cgroup, procDir: proc, intervalMs: 5, settleMs: 60_000,
-    kill: victim => { killed.push(victim) },
+    runnerPid: 30, harnessPids: () => [43], cgroupDir: cgroup, procDir: proc, intervalMs: 5, settleMs: 60_000,
+    kill: victim => { killed.push(victim); return true },
     logger: { warn: fields => { warnings.push(fields) } },
   })
   t.after(() => guard.stop())
@@ -110,4 +111,38 @@ test("startOomGuard kills the victim only above the ratio and waits for memory t
   assert.equal(killed[0].pgid, 800)
   assert.equal(warnings[0].unreclaimableMiB, 95)
   assert.equal(warnings[0].limitMiB, 100)
+})
+
+test("chooseOomVictim keeps non-harness runner children, such as workspace preparation, eligible", () => {
+  const preparation: ProcessInfo[] = [
+    { pid: 700, ppid: 30, pgid: 700, uid: 1000, rssKiB: kiB(3), comm: "sh" },
+    { pid: 701, ppid: 700, pgid: 700, uid: 1000, rssKiB: kiB(2500), comm: "npm ci" },
+  ]
+  assert.equal(chooseOomVictim([...sandbox, ...preparation], 30, harness)?.pgid, 700)
+})
+
+test("startOomGuard reports a failed kill and moves on to the next group", async t => {
+  const cgroup = fixture(t)
+  const proc = fixture(t)
+  for (const p of sandbox) writeProcess(proc, p)
+  writeCgroup(cgroup, { anon: 95 })
+  const attempts: number[] = []
+  const messages: string[] = []
+  const guard = startOomGuard({
+    runnerPid: 30, harnessPids: () => [43], cgroupDir: cgroup, procDir: proc, intervalMs: 5, settleMs: 60_000,
+    kill: victim => {
+      attempts.push(victim.pgid)
+      if (victim.pgid === 800) throw new Error("EPERM")
+      return false
+    },
+    logger: { warn: (_fields, message) => { messages.push(message) } },
+  })
+  t.after(() => guard.stop())
+  await new Promise(resolve => setTimeout(resolve, 60))
+  // 800 throws and 900 returns false: both are skipped, neither is retried, and no kill is claimed.
+  assert.deepEqual(attempts, [800, 900])
+  assert.deepEqual(messages, [
+    "Could not kill the largest process group under memory pressure",
+    "Could not kill the largest process group under memory pressure",
+  ])
 })
