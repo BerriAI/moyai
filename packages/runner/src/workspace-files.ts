@@ -62,7 +62,9 @@ function looksBinary(bytes: Buffer): boolean {
  * Reads the start of a workspace file for preview. The parent directory is pinned like a
  * checkout and the file itself is opened with O_NOFOLLOW, so symlinks never escape the root.
  */
-export async function readWorkspaceFile(root: string, file: string): Promise<SessionWorkspaceFile> {
+export async function readWorkspaceFile(
+  root: string, file: string, maxBytes: number = SESSION_WORKSPACE_LIMITS.fileBytes,
+): Promise<SessionWorkspaceFile> {
   if (file.length > 1024 || invalidRelativePath(file)) throw new WorkspaceReadError("Invalid file path.", 400)
   const parent = dirname(file)
   const name = basename(file)
@@ -73,7 +75,7 @@ export async function readWorkspaceFile(root: string, file: string): Promise<Ses
     try {
       const stats = await handle.stat()
       if (!stats.isFile()) return null
-      const length = Math.min(stats.size, SESSION_WORKSPACE_LIMITS.fileBytes)
+      const length = Math.min(stats.size, maxBytes)
       const bytes = Buffer.alloc(length)
       const { bytesRead } = await handle.read(bytes, 0, length, 0)
       const read = bytes.subarray(0, bytesRead)

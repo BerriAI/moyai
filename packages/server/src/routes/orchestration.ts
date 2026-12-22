@@ -10,7 +10,8 @@ import type { Store } from "../db/store.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
 import type { GitHubConnections } from "../github-connections.js"
 import { acpPeerToken, internalMcpGrant } from "../runtime/delegation-access.js"
-import { sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { botChildKey, sameChildSettings, taskFollowupPrefix } from "../runtime/tasks.js"
+import { PARENT_FILE_LIMITS, parentFilePaths, startWithParentFiles, withParentFilesNote, type ParentFileStore } from "../runtime/parent-files.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
@@ -476,7 +477,7 @@ export function registerOrchestration(
 
     registerTool("create_session", {
       title: "Create child session",
-      description: "Create an isolated child session. Include a self-contained prompt to start it immediately.",
+      description: "Create an isolated child session. Include a self-contained prompt to start it immediately. Pass files to give the child copies of files from your workspace (mocks, screenshots, specs); its sandbox cannot read yours.",
       inputSchema: {
         title: z.string().trim().min(1).max(200).optional().describe("Short title for the child session."),
         prompt: z.string().trim().min(1).optional().describe("Initial prompt to start immediately in the child session."),
@@ -484,10 +485,31 @@ export function registerOrchestration(
         blueprintId: z.string().trim().min(1).optional().describe("Blueprint override. Defaults to this session's blueprint."),
         modelId: z.string().trim().min(1).optional().describe("Model override. Defaults to this session's model."),
         operationKey: z.string().trim().min(1).max(200).optional().describe("Optional idempotency key so retries reuse the same child session and initial turn instead of creating duplicates."),
+        files: z.array(z.string().trim().min(1).max(1024)).min(1).max(PARENT_FILE_LIMITS.files).optional()
+          .describe(`Paths relative to your workspace root to copy into the child as attachments of its first message. Requires prompt. Up to ${PARENT_FILE_LIMITS.files} image, PDF, ZIP, text or source files, ${PARENT_FILE_LIMITS.fileBytes / 1024 / 1024} MiB each and ${PARENT_FILE_LIMITS.totalBytes / 1024 / 1024} MiB in total.`),
       },
-    }, async ({ title, prompt, harnessId, blueprintId, modelId, operationKey }) => {
+    }, async ({ title, prompt: brief, harnessId, blueprintId, modelId, operationKey, files }) => {
+      let paths: string[] | undefined
+      try {
+        paths = files && parentFilePaths(files)
+      } catch (error) {
+        return textResult({ error: (error as Error).message }, "orchestration.operation_failed")
+      }
+      if (paths && !brief) return textResult({ error: "files requires a prompt." }, "orchestration.operation_failed")
+      const prompt = brief && paths ? withParentFilesNote(brief, paths) : brief
+      const owner = { id: caller.userId, teamId: caller.teamId }
+      const parentFiles: ParentFileStore = {
+        read: async path => orchestrator.sharedWorkspaceFile((await store.getSession(caller.id)) ?? caller, path),
+        draft: (file, bytes) => store.attachments.draft(owner, file, bytes, { staged: true }),
+        discard: id => store.attachments.discard(owner, id),
+      }
+      // Only a run whose opening message was recorded counts as started; a partial admission does not.
+      const startedTurn = async (sessionId: string, key: string) => {
+        const existing = await store.findRunByOperationKey(sessionId, key)
+        return !!existing && !!(await store.turnStart(sessionId, existing.id))
+      }
       const settings = {
-        title: title ?? ((prompt && readableTitle(prompt, 80)) || "Child session"),
+        title: title ?? ((brief && readableTitle(brief, 80)) || "Child session"),
         harnessId: harnessId ?? caller.harnessId,
         blueprintId: blueprintId ?? caller.blueprintId,
         modelId: modelId ?? caller.modelId,
@@ -503,10 +525,16 @@ export function registerOrchestration(
             const prepared = await orchestrator.prepareBotChild(caller, bot, settings, operationKey)
             return textResult({ session: summarizeSession(prepared), run: null })
           }
-          const started = await orchestrator.startTask({
+          const delegation = await ownerTask()
+          const started = await startWithParentFiles(paths, parentFiles, async () => {
+            if (!operationKey) return false
+            const key = botChildKey(caller.id, operationKey)
+            const previous = await store.findTask(key)
+            return !!previous && await startedTurn(previous.id, key)
+          }, uploads => orchestrator.startTask({
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
-            bot, child: settings, prompt, operationKey, ...await ownerTask(),
-          })
+            bot, child: settings, prompt, operationKey, ...delegation, ...(uploads && { uploads }),
+          }))
           if (!started) return textResult({ error: "This bot has reached its background task limit." }, "orchestration.task_limit")
           return textResult({
             session: summarizeSession(started.session), run: { id: started.run.id, status: started.run.status },
@@ -539,16 +567,21 @@ export function registerOrchestration(
         let initialRun: { id: string; status: string } | null = null
         let deduplicated = false
         if (prompt) {
-          const started = await orchestrator.startWebTurn({
-            sessionId: child.id,
-            prompt,
-            modelId: child.modelId,
-            operationKey: operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`,
-            userId: caller.userId,
-            teamId: caller.teamId,
-            interactive: !restricted, background,
-            ...childGrant(!!child.botId),
-          })
+          const turnKey = operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`
+          const created = child
+          const started = await startWithParentFiles(paths, parentFiles,
+            async () => !!operationKey && await startedTurn(created.id, turnKey),
+            uploads => orchestrator.startWebTurn({
+              sessionId: created.id,
+              prompt,
+              ...(uploads && { uploads }),
+              modelId: created.modelId,
+              operationKey: turnKey,
+              userId: caller.userId,
+              teamId: caller.teamId,
+              interactive: !restricted, background,
+              ...childGrant(!!created.botId),
+            }))
           if (started) {
             if (operationKey && started.deduplicated && started.run.prompt !== prompt) {
               return textResult({
