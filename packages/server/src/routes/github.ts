@@ -169,6 +169,7 @@ function verifyGitHubSignature(rawBody: Buffer | undefined, signature: unknown, 
 export function registerGitHubHook(
   app: FastifyInstance, config: AppConfig, store: Store, events: PullRequestEvents, connections: GitHubConnections,
   onIssue?: (body: unknown, deliveryId: string) => Promise<boolean>,
+  onMention?: (body: unknown) => Promise<boolean>,
 ): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
@@ -200,6 +201,7 @@ export function registerGitHubHook(
       }
       try {
         const result = event === "issues" && onIssue ? { handled: await onIssue(body, deliveryId) }
+          : secret && event === "issue_comment" && onMention && await onMention(body) ? { handled: true }
           : await events.handleWebhook(event, body as Record<string, unknown>, deliveryId)
         return { ok: true, deduplicated: false, deliveryId, ...result }
       } catch {

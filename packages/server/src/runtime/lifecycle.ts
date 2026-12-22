@@ -104,7 +104,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
-  initiator?: { source: "web" | ChatSurfaceId; userId: string | null }
+  initiator?: { source: "web" | "github" | ChatSurfaceId; userId: string | null }
   uploads?: string[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean

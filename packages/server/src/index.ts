@@ -78,6 +78,7 @@ import { TeamsChat } from "./teams/index.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { dispatchIssue } from "./github-issues.js"
+import { GitHubMentions } from "./github-mentions.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
@@ -427,8 +428,11 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   app.addHook("onReady", async () => chats.start())
   app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)
+  const mentions = new GitHubMentions(config, store, github, orchestrator)
   registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections,
-    (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId))
+    (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId), body => mentions.handle(body))
+  app.addHook("onReady", async () => { void mentions.start().catch(error => app.log.warn({ err: error }, "GitHub mention recovery failed")) })
+  app.addHook("onClose", async () => mentions.close())
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()

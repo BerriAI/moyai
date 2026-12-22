@@ -412,6 +412,10 @@ export class GitHubAccess {
     }
   }
 
+  usersForLogin(login: string): Promise<string[]> {
+    return this.connections.usersForLogin(login)
+  }
+
   async isRegisteredGitHubLogin(login: string): Promise<boolean> {
     return this.connections.isRegisteredGitHubLogin(login)
   }
