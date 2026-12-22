@@ -111,6 +111,7 @@ async function setup(options: {
   concurrentRace?: boolean
   repositoryStatus?: () => number
   repositoryName?: () => string
+  repositoryPushPermission?: () => boolean | undefined
   createStatus?: () => number
   pushError?: Parameters<typeof makeRunnerServer>[0]
   rebaseResult?: { status?: number; body: Record<string, unknown> }
@@ -211,10 +212,11 @@ async function setup(options: {
         case "/repos/Example/project":
           githubCalls.push("repository")
           if (options.repositoryStatus?.() === 401) return new Response(null, { status: 401 })
+          const push = options.repositoryPushPermission ? options.repositoryPushPermission() : true
           return Response.json({
             id: 7, owner: { login: "Example" }, name: options.repositoryName?.() ?? "project",
             description: null, default_branch: "main", private: true, archived: false,
-            permissions: { push: true },
+            ...(push === undefined ? {} : { permissions: { push } }),
           })
         case "/repos/Example/project/branches/release":
           return Response.json({ name: "renamed-release" })
@@ -294,6 +296,34 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
   await assert.rejects(sessions.credentials.github.gitWrite(relay.capability, prInput.repository, undefined,
     new AbortController().signal), /Connect your GitHub account/)
   assert.equal(githubCalls.includes("installation"), false)
+})
+
+it("tells the agent how to proceed when GitHub does not confirm push access", async t => {
+  let push: boolean | undefined = false
+  const { config, sessions, run, store, github, githubCalls, pushBodies, runnerServer } = await setup({
+    repositoryPushPermission: () => push,
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions, github)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { url, token } = internalMcpAccess(config, "delegation", {
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch, repositories: [prInput.repository],
+  })
+
+  for (push of [false, undefined]) {
+    const response = await app.inject({
+      method: "POST", url: new URL(url).pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+    })
+    assert.equal(response.statusCode, 200)
+    const result = response.json().result
+    assert.equal(result.isError, true)
+    assert.equal(result.content[0].text, "GitHub did not confirm push access to this repository for your linked account. Ask a repository maintainer to check your write access or open the pull request from your patch. Do not retry until access changes.")
+  }
+  assert.deepEqual(githubCalls, ["repository", "repository"])
+  assert.equal(pushBodies.length, 0)
 })
 
 it("checks the requesting and approving scopes before creating, notifying or consuming a handoff", async t => {
