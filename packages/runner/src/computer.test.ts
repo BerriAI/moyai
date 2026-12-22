@@ -392,6 +392,33 @@ it("bounds concurrent frame password checks and never snapshots an unchecked pag
   assert.equal(refresh.isError, true)
   assert.match(JSON.stringify(refresh), /computer\.browser_frame_unavailable/)
   assert.equal(ariaSnapshot.mock.callCount(), 1)
+
+  const replaceDuringCheck = (check: () => Promise<boolean>) => {
+    const replacement = frame(check)
+    let detached = false
+    return frame(async () => {
+      detached = true
+      frames = [main, replacement]
+      throw new Error("Frame was detached")
+    }, () => detached)
+  }
+  const clearReplacement = t.mock.fn(async () => false)
+  frames = [main, replaceDuringCheck(clearReplacement)]
+  assert.deepEqual(await call("snapshot"), { content: [{ type: "text", text: "Tabs: 1* Demo\n- heading Demo" }] })
+  assert.equal(clearReplacement.mock.callCount(), 1)
+
+  const passwordInReplacement = t.mock.fn(async () => true)
+  frames = [main, replaceDuringCheck(passwordInReplacement)]
+  const signInRequired = { isError: true, content: [{ type: "text", text:
+    "Moyai tool error: computer.browser_action_failed\nSign-in is still open. Request a handoff and ask the user to finish or dismiss it.",
+  }] }
+  assert.deepEqual(await call("snapshot"), signInRequired)
+  assert.equal(passwordInReplacement.mock.callCount(), 1)
+
+  let detachedWithPassword = false
+  frames = [main, frame(async () => { detachedWithPassword = true; return true }, () => detachedWithPassword)]
+  assert.deepEqual(await call("snapshot"), signInRequired)
+  assert.equal(ariaSnapshot.mock.callCount(), 2)
 })
 
 it("reports a cancelled handoff as a tool failure without suggesting a retry", async t => {

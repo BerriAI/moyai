@@ -2,7 +2,7 @@ import { addAbortListener } from "node:events"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import { SpanStatusCode } from "@opentelemetry/api"
-import { errors, type Page } from "playwright-core"
+import { errors, type Frame, type Page } from "playwright-core"
 import { z } from "zod"
 import { getRunnerTracer } from "../telemetry.js"
 import { failedTool, type BrowserErrorClass, type ComputerErrorClass } from "../tool-errors.js"
@@ -54,28 +54,38 @@ function validateBrowserInput({ action, url, ref }: BrowserInput) {
 }
 
 async function checkPasswordFields(page: Page) {
+  const checked = new Set<Frame>()
+  const detachedSubframe = (frame: Frame) => frame.isDetached() && frame !== page.mainFrame()
+  let finished = false
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new PasswordCheckTimeoutError()), PASSWORD_CHECK_TIMEOUT_MS)
   })
+  const checkFrame = async (frame: Frame) => {
+    let hasPassword: boolean
+    try {
+      hasPassword = await frame.locator('input[type="password" i]').evaluateAll(fields =>
+        fields.some(field => !!(field as { value?: string }).value))
+    } catch (error) {
+      if (detachedSubframe(frame)) return
+      throw error
+    }
+    if (hasPassword) {
+      throw new BrowserActionError("Sign-in is still open. Request a handoff and ask the user to finish or dismiss it.")
+    }
+  }
+  const checkFrames = async () => {
+    while (!finished) {
+      const frames = page.frames().filter(frame => !checked.has(frame) && !detachedSubframe(frame))
+      if (!frames.length) return
+      for (const frame of frames) checked.add(frame)
+      await Promise.all(frames.map(checkFrame))
+    }
+  }
   try {
-    const checks = page.frames().map(async frame => {
-      const detachedSubframe = () => frame.isDetached() && frame !== page.mainFrame()
-      if (detachedSubframe()) return
-      let hasPassword: boolean
-      try {
-        hasPassword = await frame.locator('input[type="password" i]').evaluateAll(fields =>
-          fields.some(field => !!(field as { value?: string }).value))
-      } catch (error) {
-        if (detachedSubframe()) return
-        throw error
-      }
-      if (hasPassword && !detachedSubframe()) {
-        throw new BrowserActionError("Sign-in is still open. Request a handoff and ask the user to finish or dismiss it.")
-      }
-    })
-    await Promise.race([Promise.all(checks), timeout])
+    await Promise.race([checkFrames(), timeout])
   } finally {
+    finished = true
     clearTimeout(timer)
   }
 }
