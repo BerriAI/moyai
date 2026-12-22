@@ -22,3 +22,8 @@ test("an empty or oversized reply sends no markdown block", () => {
   assert.equal(new SlackMarkdownMessage("a".repeat(SlackMarkdownMessage.blockLimit + 1)).blocks, undefined)
   assert.equal(new SlackMarkdownMessage("a".repeat(SlackMarkdownMessage.blockLimit)).blocks?.length, 1)
 })
+
+test("leading indentation survives so indented code stays code", () => {
+  const code = "    const a = 1\n    const b = 2"
+  assert.deepEqual(new SlackMarkdownMessage(`\n\n${code}\n\n`).blocks, [{ type: "markdown", text: code }])
+})

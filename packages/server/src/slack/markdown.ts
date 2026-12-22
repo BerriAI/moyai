@@ -41,7 +41,8 @@ export class SlackMarkdownMessage {
    * reply is empty or too long for a markdown block. Without blocks, Slack shows `text`.
    */
   get blocks(): KnownBlock[] | undefined {
-    const markdown = this.markdown.trim()
+    // Drop blank lines only. Leading spaces can be Markdown, such as an indented code block.
+    const markdown = this.markdown.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd()
     if (!hasVisibleText(markdown) || markdown.length > SlackMarkdownMessage.blockLimit) return
     const link: KnownBlock[] = this.link ? [{ type: "context", elements: [{ type: "mrkdwn", text: this.link }] }] : []
     return [{ type: "markdown", text: markdown }, ...link]
