@@ -23,6 +23,7 @@ import { SessionMediaButton, SessionMediaPanel } from "./SessionMedia"
 import { SessionGoal } from "./SessionGoal"
 import { SlackSessions } from "./SlackThread"
 import { SlackAccess } from "./SlackAccount"
+import { useChatSharing } from "./ChatSurfaceAccount"
 import type { PromptEditor } from "./PromptInput"
 import { useComputer } from "./useComputer"
 import "./session.css"
@@ -367,11 +368,12 @@ export function SessionView({
     && appliedProfile.modelId === selectedModel ? appliedProfileName : ""
   const startedInTeams = timeline.items.some(item => item.kind === "message"
     && (item.event.payload.source as { kind?: string } | undefined)?.kind === "teams")
-  const chatDestination = slackDestination ?? (startedInTeams ? "the Teams conversation" : undefined)
+  const sharedInTeams = useChatSharing("teams", startedInTeams && !slackDestination ? session?.id : undefined)
+  const chatDestination = slackDestination ?? (sharedInTeams ? "the Teams conversation" : undefined)
   const composer = <>
     {(submissionError || shownRefusal) && <ErrorNotice>{submissionError || shownRefusal}</ErrorNotice>}
     {hint && <p className="composer-hint" role="status">{hint}</p>}
-    {chatDestination && <p className="composer-hint">Your new messages here{slackReplies || startedInTeams ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
+    {chatDestination && <p className="composer-hint">Your new messages here{(slackDestination ? slackReplies : sharedInTeams) ? " and Moyai’s replies" : ""} also appear in {chatDestination}.</p>}
     {uploads.error && <ErrorNotice>{uploads.error}</ErrorNotice>}
     <form className="composer" onSubmit={submit} onPasteCapture={uploads.paste}>
       {uploads.previews}

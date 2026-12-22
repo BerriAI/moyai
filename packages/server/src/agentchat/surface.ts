@@ -75,7 +75,7 @@ export abstract class AgentChatSurface {
   private readonly following = new Set<string>()
   private readonly typing = new Map<string, ReturnType<typeof setInterval>>()
   /** The owner's account link when each watched turn was queued, so output stops if they unlink. */
-  protected readonly owners = new Map<string, { senderId: string; linkId: string }>()
+  protected readonly owners = new Map<string, { senderId: string; linkId: string; /** The turn came from the web app. */ web?: boolean }>()
 
   constructor(
     readonly definition: AgentChatDefinition,
@@ -118,6 +118,12 @@ export abstract class AgentChatSurface {
 
   /** Optional. Shows a typing indicator; called every few seconds while a turn runs. */
   showTyping?(ref: ConversationRef): Promise<void>
+
+  /**
+   * Optional. Whether a person can currently read a shared conversation. Web turns have no
+   * chat message showing the owner is there, so without this hook they only reach direct chats.
+   */
+  isMember?(ref: ConversationRef, senderId: string): Promise<boolean>
 
   /** Webhook surfaces: the one bot registration this surface serves. Used for account linking. */
   readonly installation?: string
@@ -225,12 +231,22 @@ export abstract class AgentChatSurface {
     return {
       onQueued: async (_tx, runId, cursor) => {
         seq = cursor
-        this.owners.set(runId, owner)
+        this.owners.set(runId, { ...owner, web: true })
       },
       publish: runId => void this.shareWebMessage(ref, session.id, runId, seq)
         .catch(() => console.warn(`${this.displayName} could not share a web message`))
         .then(() => this.followWebTurn(session.id, runId, seq, notice => this.notifyTurn(ref, runId, notice))),
     }
+  }
+
+  /** Whether a web message sent now would be shared, for the composer's hint. */
+  async sharesWebMessages(session: Pick<Session, "id" | "userId" | "teamId">) {
+    const thread = await this.startedConversation(session)
+    return !!thread && this.canRead(thread.ref, thread.senderId)
+  }
+
+  private async canRead(ref: ConversationRef, senderId: string) {
+    return ref.direct || await this.isMember?.(ref, senderId) === true
   }
 
   /** The conversation this session is bound to, addressed by the last message it received from there. */
@@ -314,7 +330,8 @@ export abstract class AgentChatSurface {
   /**
    * Sends a turn's output only while the owner who queued it is still linked
    * with the same account link. Checked before every attempt, including retries,
-   * so `unlink` stops the rest of a running turn's replies.
+   * so `unlink` stops the rest of a running turn's replies. A web turn also needs the
+   * session to still hold the conversation and the owner to still be in it.
    */
   private deliverTurnReply(key: string, ref: ConversationRef, runId: string, reply: string | AgentChatReply) {
     return this.deliverReply(key, ref, reply, async () => {
@@ -323,7 +340,13 @@ export abstract class AgentChatSurface {
       const session = run && await this.store.getSession(run.sessionId)
       const sender = session && await this.messages.linkedSender(ref.installation,
         { userId: session.userId, teamId: session.teamId }, owner.senderId)
-      if (!owner || sender?.linkId !== owner.linkId) throw new OwnerUnlinked()
+      if (!owner || !session || sender?.linkId !== owner.linkId) throw new ReplyWithheld("The turn's owner is no longer linked.")
+      if (!owner.web) return
+      const conversationId = ref.thread ? `${ref.conversation}:${ref.thread}` : ref.conversation
+      if (!await this.messages.ownsConversation(ref.installation, owner.senderId, conversationId, session)
+        || !await this.canRead(ref, owner.senderId)) {
+        throw new ReplyWithheld("The turn's owner no longer shares this conversation.")
+      }
     })
   }
 
@@ -415,8 +438,8 @@ export abstract class AgentChatSurface {
           released = error instanceof UnpublishedDeliveryError || this.isRejected(error)
           throw error
         }), beforeSend && (() => beforeSend().catch(error => {
-          // Nothing was sent. A transient check failure is retried; a definite unlink is not.
-          released = !(error instanceof OwnerUnlinked)
+          // Nothing was sent. A transient check failure is retried; a definite refusal is not.
+          released = !(error instanceof ReplyWithheld)
           throw error
         })))
       } catch (error) {
@@ -447,7 +470,5 @@ export abstract class AgentChatSurface {
   }
 }
 
-/** The turn's owner unlinked or relinked after it was queued, so its output stays in Moyai. */
-class OwnerUnlinked extends Error {
-  constructor() { super("The turn's owner is no longer linked.") }
-}
+/** The turn's owner unlinked, relinked or left the conversation after it was queued, so its output stays in Moyai. */
+class ReplyWithheld extends Error {}
