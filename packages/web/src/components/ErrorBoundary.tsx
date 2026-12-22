@@ -48,8 +48,8 @@ export function ErrorFallback({ error, onReload }: { error: unknown; onReload: (
   )
 }
 
-type ErrorBoundaryProps = { children: React.ReactNode; onError?: (error: unknown) => void }
-type ErrorBoundaryState = { failed: boolean; error: unknown }
+type ErrorBoundaryProps = { children: React.ReactNode; onError?: (error: unknown) => boolean | void }
+type ErrorBoundaryState = { failed: boolean; error: unknown; reloading?: boolean }
 
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = { failed: false, error: undefined }
@@ -59,11 +59,15 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo) {
-    this.props.onError?.(error)
+    if (this.props.onError?.(error)) {
+      this.setState({ reloading: true })
+      return
+    }
     console.error("Unhandled render error", error, info.componentStack)
   }
 
   render() {
+    if (this.state.reloading) return <p role="status">Reloading Moyai…</p>
     if (this.state.failed) {
       return <ErrorFallback error={this.state.error} onReload={() => window.location.reload()} />
     }

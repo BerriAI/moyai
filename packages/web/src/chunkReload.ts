@@ -1,7 +1,3 @@
-// After a deploy, a cached index.html can reference fingerprinted chunks that
-// no longer exist; one reload fetches the new index.html and recovers. The
-// sessionStorage guard keeps a genuinely broken deploy from turning that
-// recovery into an infinite reload loop.
 const RELOAD_STATE_KEY = "moyai:chunk-reload"
 const RELOAD_WINDOW_MS = 60_000
 
@@ -22,23 +18,33 @@ export interface ChunkReloadDeps {
   reload: () => void
   now: () => number
   href: () => string
+  build: string
 }
 
-/** Reloads the page unless this URL already got its one recent attempt. Returns whether it reloaded. */
+type ReloadAttempt = { href: string; build: string; at: number }
+
+function isReloadAttempt(value: unknown): value is ReloadAttempt {
+  return typeof value === "object" && value !== null &&
+    "href" in value && typeof value.href === "string" &&
+    "build" in value && typeof value.build === "string" &&
+    "at" in value && typeof value.at === "number"
+}
+
+/** Reloads once per URL and build within the recovery window. */
 export function reloadOnceOnChunkError(deps: ChunkReloadDeps): boolean {
   const href = deps.href()
   const now = deps.now()
-  let previous: { href?: unknown; at?: unknown } | null = null
+  const { build } = deps
+  let recent: ReloadAttempt[] = []
   try {
-    previous = JSON.parse(deps.storage.getItem(RELOAD_STATE_KEY) ?? "null")
-  } catch {
-    previous = null
-  }
-  if (previous && previous.href === href && typeof previous.at === "number" && now - previous.at < RELOAD_WINDOW_MS) {
-    return false
-  }
+    const previous: unknown = JSON.parse(deps.storage.getItem(RELOAD_STATE_KEY) ?? "null")
+    if (Array.isArray(previous)) {
+      recent = previous.filter(isReloadAttempt).filter(attempt => now - attempt.at < RELOAD_WINDOW_MS)
+    }
+  } catch { /* Invalid state is equivalent to no previous attempt. */ }
+  if (recent.some(attempt => attempt.href === href && attempt.build === build)) return false
   try {
-    deps.storage.setItem(RELOAD_STATE_KEY, JSON.stringify({ href, at: now }))
+    deps.storage.setItem(RELOAD_STATE_KEY, JSON.stringify([...recent, { href, build, at: now }]))
   } catch {
     // Without storage the attempt can't be recorded, so reloading could loop forever.
     return false
