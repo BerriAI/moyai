@@ -165,6 +165,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
 export function registerGitHubHook(
   app: FastifyInstance, config: AppConfig, store: Store, events: PullRequestEvents, connections: GitHubConnections,
   onIssue?: (body: unknown, deliveryId: string) => Promise<boolean>,
+  onAutomationEvent?: (event: string, body: Record<string, unknown>) => Promise<string[]>,
 ): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
@@ -197,7 +198,16 @@ export function registerGitHubHook(
       try {
         const result = event === "issues" && onIssue ? { handled: await onIssue(body, deliveryId) }
           : await events.handleWebhook(event, body as Record<string, unknown>, deliveryId)
-        return { ok: true, deduplicated: false, deliveryId, ...result }
+        // GitHub event automations start only from signed deliveries. A failure here
+        // must not release the claim: redelivery would repeat the handling above.
+        const automationSessions = secret && onAutomationEvent
+          ? await onAutomationEvent(event, body as Record<string, unknown>).catch((error: unknown) => {
+            request.log.error({ err: error }, "GitHub event automations failed")
+            return []
+          })
+          : []
+        return { ok: true, deduplicated: false, deliveryId, ...result,
+          ...(automationSessions.length ? { triggeredSessions: automationSessions } : {}) }
       } catch {
         // Release the claim so a redelivery can be processed.
         await store.deleteWebhookDelivery(deliveryKey).catch(() => {})

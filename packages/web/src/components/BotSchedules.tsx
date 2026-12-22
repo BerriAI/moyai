@@ -1,6 +1,6 @@
 import React from "react"
 import type { Automation, Bot, Session } from "@moyai/shared"
-import { CalendarClock, Check, Loader2, Pause, Pencil, Play, Plus, Webhook } from "lucide-react"
+import { CalendarClock, Check, GitPullRequest, Loader2, Pause, Pencil, Play, Plus, Webhook } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -11,7 +11,7 @@ import "./automations.css"
 type AutomationList = Awaited<ReturnType<typeof api.listAutomations>>
 const automationsKey = ["automations"]
 
-type Trigger = "schedule" | "webhook"
+type Trigger = "schedule" | "webhook" | "github"
 type Frequency = "daily" | "weekdays" | "weekly" | "custom"
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
@@ -19,7 +19,11 @@ function timeLabel(hour: string, minute: string) {
   const h = Number(hour)
   return `${h % 12 || 12}:${minute.padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`
 }
-export function automationScheduleLabel(auto: Pick<Automation, "triggerType" | "webhookProvider" | "cronExpression">) {
+export function automationScheduleLabel(auto: Pick<Automation, "triggerType" | "webhookProvider" | "cronExpression"> & { triggerFilter?: Automation["triggerFilter"] }) {
+  if (auto.triggerType === "webhook" && auto.webhookProvider === "github") {
+    const repository = auto.triggerFilter?.repository ?? "a repository"
+    return auto.triggerFilter?.eventType ? `On ${auto.triggerFilter.eventType} in ${repository}` : `On GitHub events in ${repository}`
+  }
   if (auto.triggerType === "webhook") return auto.webhookProvider === "slack" ? "When mentioned in Slack" : "When a webhook arrives"
   const parts = auto.cronExpression?.trim().split(/\s+/) ?? []
   const [minute, hour, day, month, weekday] = parts
@@ -44,9 +48,9 @@ function initialSchedule(auto?: Automation) {
   }
   return { frequency: auto?.cronExpression ? "custom" as Frequency : "weekdays" as Frequency, time: "09:00", day: "1" }
 }
-// Bots own scheduled runs and dedicated-webhook one-shot tasks.
+// Bots own scheduled runs, dedicated-webhook one-shot tasks and GitHub event runs.
 function belongsToBot(item: Automation, botId: string) {
-  return item.botId === botId && (item.triggerType === "cron" || item.webhookProvider === "webhook")
+  return item.botId === botId && (item.triggerType === "cron" || item.webhookProvider === "webhook" || item.webhookProvider === "github")
 }
 
 const accountBrief = { name: "Weekly account brief", frequency: "weekly" as const, prompt: "Prepare a brief for my upcoming customer conversations. Summarize recent updates, open questions, commitments, and next steps. Link to the sources and call out missing context." }
@@ -68,6 +72,8 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
   const [time, setTime] = React.useState("09:00")
   const [day, setDay] = React.useState("1")
   const [cron, setCron] = React.useState("0 9 * * 1-5")
+  const [repository, setRepository] = React.useState("")
+  const [events, setEvents] = React.useState("")
   const [formError, setFormError] = React.useState("")
   const [removing, setRemoving] = React.useState<Automation>()
   const [history, setHistory] = React.useState<Automation>()
@@ -144,7 +150,9 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
     setEditing(auto)
     setName(auto?.name ?? "")
     setPrompt(auto?.prompt ?? "")
-    setTrigger(auto?.triggerType === "webhook" ? "webhook" : "schedule")
+    setTrigger(auto?.triggerType !== "webhook" ? "schedule" : auto.webhookProvider === "github" ? "github" : "webhook")
+    setRepository(auto?.triggerFilter?.repository ?? "")
+    setEvents(auto?.triggerFilter?.eventType ?? "")
     setFrequency(schedule.frequency)
     setTime(schedule.time)
     setDay(schedule.day)
@@ -170,13 +178,17 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
     if (trigger === "schedule" && (frequency !== "custom" && !/^\d{2}:\d{2}$/.test(time) || frequency === "custom" && !cron.trim())) {
       setFormError("Choose a time or enter a custom cron expression."); return
     }
+    if (trigger === "github" && !/^[\w-]+\/[\w.-]+$/.test(repository.trim())) {
+      setFormError("Enter the GitHub repository as owner/name."); return
+    }
     setFormError("")
     saveMutation.mutate({
       name: name.trim(), prompt: prompt.trim(), botId: scopedBot.id,
       triggerType: trigger === "schedule" ? "cron" : "webhook",
       cronExpression: trigger === "schedule" ? scheduleExpression : null,
       timezone: trigger === "schedule" ? scheduleTimezone : undefined,
-      webhookProvider: trigger === "schedule" ? null : "webhook",
+      webhookProvider: trigger === "schedule" ? null : trigger,
+      triggerFilter: trigger === "github" ? { repository: repository.trim(), ...(events.trim() ? { eventType: events.trim() } : {}) } : null,
       enabled: editing?.enabled ?? true,
     })
   }
@@ -190,9 +202,9 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
       {notice && <div className="action-toast" role="status"><Check size={16} />{notice}</div>}
       {loading ? <p className="management-muted loading-hint" role="status">Loading triggers…</p>
         : !items.length && !error ? <EmptyState icon={CalendarClock} title="No triggers yet"
-          description="Run this bot on a schedule or when a webhook arrives." />
+          description="Run this bot on a schedule, when a webhook arrives, or on a GitHub event." />
         : <div>{items.map(item => {
-          const Icon = item.triggerType === "cron" ? CalendarClock : Webhook
+          const Icon = item.triggerType === "cron" ? CalendarClock : item.webhookProvider === "github" ? GitPullRequest : Webhook
           const action = busy?.item.id === item.id ? busy.action : undefined
           const toggleLabel = item.enabled ? "Pause" : "Resume"
           return <article className="management-row automation-row" key={item.id}>
@@ -242,7 +254,7 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
           value={name} onChange={event => setName(event.target.value)} /></Field>
         <Field label="Trigger">
           <SearchSelect<Trigger> label="Trigger" value={trigger} onChange={setTrigger} options={[
-            { value: "schedule", label: "Schedule" }, { value: "webhook", label: "Webhook" },
+            { value: "schedule", label: "Schedule" }, { value: "webhook", label: "Webhook" }, { value: "github", label: "GitHub event" },
           ]} />
         </Field>
         {trigger === "schedule" ? <div className="automation-schedule">
@@ -262,9 +274,17 @@ export function BotSchedules({ scopedBot, sessions = [], onOpenSession }: {
               : <Field label="Time"><input type="time" required value={time} onChange={e => setTime(e.target.value)} /></Field>}
           </div>
           <small role="status">{schedulePreview} · {scheduleTimezone ?? (timezone || "Server time")}</small>
+        </div> : trigger === "github" ? <div className="automation-schedule">
+          <div>
+            <Field label="Repository"><input required placeholder="owner/name" autoComplete="off" value={repository}
+              onChange={event => setRepository(event.target.value)} /></Field>
+            <Field label="Events"><input placeholder="pull_request.opened, pull_request_review.submitted" autoComplete="off" value={events}
+              onChange={event => setEvents(event.target.value)} /></Field>
+          </div>
+          <small>Runs when the Moyai GitHub App sends a matching event. Leave Events empty to run on every event. Events caused by the App itself are ignored.</small>
         </div> : <div className="automation-trigger-help">
           Each request runs one task with this bot. An optional <code>prompt</code> field adds the task for that run. The rest of the JSON body is passed as event context.
-          {!editing || editing.triggerType !== "webhook" ? " You get a dedicated URL and token after saving." : ""}
+          {editing?.webhookProvider !== "webhook" ? " You get a dedicated URL and token after saving." : ""}
         </div>}
         <Field label="What should run?"><textarea required rows={4} placeholder="What should run?"
           value={prompt} onChange={event => setPrompt(event.target.value)} /></Field>

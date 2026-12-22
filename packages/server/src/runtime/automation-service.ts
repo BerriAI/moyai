@@ -28,7 +28,7 @@ export type CreateAutomationInput = {
   triggerType?: "cron" | "webhook"
   cronExpression?: string | null
   timezone?: string
-  webhookProvider?: "slack" | "webhook" | null
+  webhookProvider?: "slack" | "webhook" | "github" | null
   harnessId?: string
   blueprintId?: string
   maxConcurrency?: number
@@ -54,7 +54,11 @@ export function validateAutomationSchedule(auto: Automation): string | null {
   if (!auto.name.trim()) return "Give this automation a name."
   if (!auto.prompt.trim()) return "Add instructions for each run."
   if (auto.triggerType === "webhook") {
-    return auto.webhookProvider ? null : "Choose a trigger: Slack mention or webhook."
+    if (!auto.webhookProvider) return "Choose a trigger: Slack mention, webhook or GitHub event."
+    if (auto.webhookProvider === "github" && !auto.triggerFilter?.repository) {
+      return "Choose the GitHub repository, as owner/name, whose events start this automation."
+    }
+    return null
   }
   if (!auto.cronExpression?.trim()) return "Choose when this automation should run."
   if (!isValidTimezone(auto.timezone)) return `Enter a valid IANA timezone, for example UTC or America/Los_Angeles.`
