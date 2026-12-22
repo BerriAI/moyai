@@ -296,7 +296,8 @@ export function registerOrchestration(
     }
 
     registerTool("schedule_task", {
-      description: "Resume this session once or periodically. Choose one of delaySeconds, at or cron. For requested heartbeats use cron. Finish your turn after scheduling.",
+      description: "Resume this session once or periodically. Choose one of delaySeconds, at or cron. For requested heartbeats use cron. "
+        + "A timer scheduled in a turn the owner started keeps the owner's access, on every tick for cron. One scheduled from a wake does not, so don't chain one-time timers for repeated checks: schedule one cron up front and cancel it when done. Finish your turn after scheduling.",
       inputSchema: {
         prompt: wakePrompt,
         delaySeconds: z.number().int().positive().optional().describe("Seconds from now for a one-time check."),
@@ -593,6 +594,10 @@ export function registerOrchestration(
           delivery: "started",
           sessionId: target.id,
           run: { id: started.run.id, status: started.run.status },
+          ...(!target.botId && !started.run.initiatorUserId && {
+            notice: "This turn started without the owner's access, so it has no pull request, Slack, scheduling, session or connector tools. "
+              + "Access passes only from the owner's own turn to sessions created under this one. If the task needs those tools, ask the owner to message that session directly, or its parent session to send the request.",
+          }),
         })
       } catch (error) {
         return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")

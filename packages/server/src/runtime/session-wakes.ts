@@ -4,6 +4,7 @@ import type { OrchestrationToolErrorClass, Run, Session } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
 import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
+import { BotPolicy } from "./bot-policy.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export class SessionWakeError extends Error {
@@ -60,6 +61,21 @@ function nextTime(expression: string, timezone: string, now: Date) {
 function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
   return { id, prompt, dueAt, cron, timezone, watch, destination: slack ? "slack" : "session" }
 }
+
+// A timer or cron wake replays a request the owner authorized in their own
+// conversation, so it keeps that conversation's access. A GitHub watch fires
+// on untrusted external events, task sessions carry delegated authority, and
+// timers minted by background turns or system wakes carry no owner authority,
+// so those wakes stay restricted.
+export async function wakeKeepsAccess(store: Store, session: Session, wake: SessionWake) {
+  if (wake.watch || wake.connectorId || wake.authorized !== true) return false
+  if (session.taskKey || session.automationId || session.parentSessionId) return false
+  return session.botId ? (await BotPolicy.load(store, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat
+}
+
+const restrictedWakeNotice = "This wake will run without the owner's access: no pull request, Slack, scheduling or session tools, so it cannot schedule another check. "
+  + "Only timers scheduled in a turn the owner started, in their own conversation, keep that access. "
+  + "For repeated checks, one cron timer scheduled in such a turn keeps it on every tick. If the task needs those tools, tell the owner now and ask them to reply here."
 
 type Enqueue = (tx: Store, session: Session, wake: SessionWake) => Promise<(() => void) | undefined>
 
@@ -185,6 +201,9 @@ export class SessionWakes {
 
   private save(session: Session, run: Run, prompt: string, trigger: Pick<SessionWake, "cron" | "timezone" | "watch" | "dueAt" | "delaySeconds">) {
     return this.edit(session, run, async (tx, rows, slack, authorized) => {
+      const saved = async (wake: SessionWake) => ({
+        ...summary(wake), ...(!await wakeKeepsAccess(tx, session, wake) && { notice: restrictedWakeNotice }),
+      })
       const existing = rows.find(w => !!w.slack === !!slack && w.prompt === prompt && w.cron === trigger.cron && w.timezone === trigger.timezone &&
         (trigger.watch ? w.watch?.repository === trigger.watch.repository && w.watch.prNumber === trigger.watch.prNumber &&
           w.watch.event === trigger.watch.event && w.watch.checkName === trigger.watch.checkName &&
@@ -198,14 +217,14 @@ export class SessionWakes {
           existing.originRunId = run.id
           await tx.saveWake(existing)
         }
-        return summary(existing)
+        return saved(existing)
       }
       const wake: SessionWake = {
         id: randomUUID(), sessionId: session.id, userId: session.userId, teamId: session.teamId,
         originRunId: run.id, slack, prompt, ...trigger, ...(authorized && { authorized }),
       }
       await tx.saveWake(wake)
-      return summary(wake)
+      return saved(wake)
     })
   }
 

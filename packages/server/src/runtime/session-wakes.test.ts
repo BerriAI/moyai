@@ -209,6 +209,33 @@ it("upgrades a duplicate schedule to the owner's authority without ever downgrad
   assert.equal((await store.sessionWakes({ sessionId: session.id }))[0].authorized, true)
 })
 
+it("keeps the owner's authority on every cron tick, but not on a timer chained from a wake", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const delivered: Array<boolean | undefined> = []
+  const wakes = new SessionWakes(store, { async sessionPullRequestDetails() { throw new Error() } },
+    async (_tx, _session, wake) => { delivered.push(wake.authorized); return () => {} })
+  const turn = async (payload: Record<string, unknown>) => {
+    const live = await store.createRun({ ...run, id: randomUUID(), operationKey: randomUUID(),
+      initiatorUserId: session.userId, initiatorSource: "web" })
+    await store.appendEvent(session.id, live.id, "user_message", { text: "check", ...payload })
+    return live
+  }
+  await store.updateRun(run.id, { finishedAt: new Date().toISOString(), status: "completed" })
+  const owner = await turn({ userId: session.userId })
+  const now = new Date("2027-01-01T00:00:00Z")
+  const cron = await wakes.schedule(session, owner, "Check", { cron: "*/15 * * * *" }, now)
+  assert.equal(cron.notice, undefined)
+  await store.updateRun(owner.id, { finishedAt: now.toISOString(), status: "completed" })
+  await wakes.tick(new Date("2027-01-01T00:15:00Z"))
+  await wakes.tick(new Date("2027-01-01T00:30:00Z"))
+  assert.deepEqual(delivered, [true, true])
+
+  const wake = await turn({ automatic: true, background: true, interactive: true })
+  const chained = await wakes.schedule(session, wake, "Check again", { delaySeconds: 60 }, now)
+  assert.match(chained.notice ?? "", /without the owner's access.*one cron timer/)
+})
+
 it("rechecks idle watches on a retry of the same close without waking an open PR", async () => {
   const store = new MemoryStore()
   const { session, run } = await setup(store)

@@ -799,6 +799,8 @@ describe("delegated LiteLLM sign-in", () => {
       const resumed = await next(2)
       assert.notEqual(resumed.runId, first.runId)
       assert.ok(resumed.prompt.includes("keeps the access of the conversation"))
+      assert.equal(wake.notice, undefined)
+      assert.doesNotMatch(resumed.prompt, /without the owner's access/)
       assert.ok(resumed.gatewayMcpToken)
       assert.ok(resumed.gatewayScriptToken)
       assert.ok(resumed.skills?.token)
@@ -811,6 +813,7 @@ describe("delegated LiteLLM sign-in", () => {
       const chained = await orchestrator.wakes.schedule(
         (await store.getSession(session.id))!, (await store.getRun(resumed.runId))!, "Check later", { delaySeconds: 60 })
       assert.ok(chained.dueAt)
+      assert.match(chained.notice ?? "", /without the owner's access/)
       resumed.finish()
       for (let i = 0; i < 400 && !(await store.getRun(resumed.runId))?.finishedAt; i++) {
         await new Promise(resolve => setTimeout(resolve, 5))
@@ -818,6 +821,9 @@ describe("delegated LiteLLM sign-in", () => {
       await orchestrator.wakes.tick(new Date(chained.dueAt))
       const restricted = await next(3)
       assert.ok(restricted.prompt.includes("not new authorization"))
+      assert.match(restricted.prompt, /without the owner's access/)
+      assert.equal(restricted.orchestration, undefined)
+      assert.equal(restricted.delegation, undefined)
       assert.equal(restricted.gatewayMcpToken, undefined)
       assert.equal(restricted.skills, undefined)
       assert.equal(restricted.computerKey, undefined)

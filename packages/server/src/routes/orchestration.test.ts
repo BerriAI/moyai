@@ -486,6 +486,56 @@ describe("control plane orchestration MCP", () => {
     releaseChildTurn?.()
   })
 
+  it("tells both sides when a message to a session outside the caller's subtree starts a turn without the owner's access", async (t) => {
+    const turns: RunnerTurnRequest[] = []
+    const runner = Fastify({ logger: false })
+    runner.get("/health", async () => ({ status: "ok" }))
+    runner.get("/activity", async () => ({ sessionId: null, writerEpoch: 0, activeTurns: 0, backgroundProcesses: 0 }))
+    runner.post("/reset", async () => ({ ok: true }))
+    runner.post("/turns", async (request, reply) => {
+      turns.push(request.body as RunnerTurnRequest)
+      return reply.type("application/x-ndjson").send(`${JSON.stringify({ type: "complete", text: "done" })}\n`)
+    })
+    const url = await runner.listen({ host: "127.0.0.1", port: 0 })
+    const { app, store, orchestrator, config, close } = await fixture("dev", [url])
+    t.after(async () => {
+      await close()
+      await runner.close()
+    })
+    const call = toolCaller(app, config, store)
+    const caller = await orchestrator.createSession({ userId: "alex", title: "Slack thread" })
+    await activeRun(store, caller.id, "run-caller")
+    const send = async (sessionId: string) => {
+      const count = turns.length
+      const sent = parseJson((await call("run-caller", undefined, "send_message", { sessionId, prompt: "Open the PR" })).result)
+      assert.equal(sent.delivery, "started")
+      for (let i = 0; i < 250 && turns.length === count; i++) await new Promise(r => setTimeout(r, 20))
+      assert.equal(turns.length, count + 1)
+      for (let i = 0; i < 250 && !(await store.getRun(sent.run.id))?.finishedAt; i++) await new Promise(r => setTimeout(r, 20))
+      return { sent, turn: turns[count]!, run: (await store.getRun(sent.run.id))! }
+    }
+
+    // Another tree's worker, like a coordinator's child messaged from a Slack thread.
+    const coordinator = await orchestrator.createSession({ userId: "alex", title: "Coordinator" })
+    const worker = await orchestrator.createSession({ userId: "alex", parentSessionId: coordinator.id })
+    const outside = await send(worker.id)
+    // The boundary itself stays: the turn holds no owner principal or tools.
+    assert.equal(outside.run.initiatorUserId, null)
+    for (const grant of ["orchestration", "delegation", "sessionLookup", "slackToken", "gatewayMcpToken"] as const) {
+      assert.equal(outside.turn[grant], undefined)
+    }
+    assert.match(outside.turn.prompt, /without the owner's access/)
+    assert.match(outside.sent.notice, /without the owner's access/)
+
+    // The caller's own child inherits its grant, so nothing is announced.
+    const child = await orchestrator.createSession({ userId: "alex", parentSessionId: caller.id })
+    const inside = await send(child.id)
+    assert.equal(inside.run.initiatorUserId, "alex")
+    assert.ok(inside.turn.orchestration)
+    assert.doesNotMatch(inside.turn.prompt, /without the owner's access/)
+    assert.equal(inside.sent.notice, undefined)
+  })
+
   it("withholds delegation from a background turn that never held the owner's grant", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
