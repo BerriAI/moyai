@@ -54,13 +54,13 @@ test("a server matches its catalog entry by id when the name differs", () => {
   assert.equal(entry!.serverId, "linear")
 })
 
-test("installed servers pick up category and icon without overriding their own", () => {
-  const catalog = [{ name: "GitHub", category: "Developer tools", icon: "github" }, { name: "Linear", category: "Project management", icon: "linear" }]
+test("installed servers pick up category, icon and auth type without overriding their own", () => {
+  const catalog = [{ name: "GitHub", category: "Developer tools", icon: "github", authType: "oauth2" }, { name: "Linear", category: "Project management", icon: "linear", authType: "api_key" }]
   assert.deepEqual(annotateInstalled([
     { id: "1", name: "GitHub" }, { id: "2", name: "Linear", category: "Custom" }, { id: "3", name: "Other" },
   ], catalog), [
-    { id: "1", name: "GitHub", category: "Developer tools", icon: "github" },
-    { id: "2", name: "Linear", category: "Custom", icon: "linear" },
+    { id: "1", name: "GitHub", category: "Developer tools", icon: "github", authType: "oauth2" },
+    { id: "2", name: "Linear", category: "Custom", icon: "linear", authType: "api_key" },
     { id: "3", name: "Other" },
   ])
 })

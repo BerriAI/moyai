@@ -1,3 +1,4 @@
+import { isConnectorState, type ConnectorFilter } from "./connectorCatalog"
 import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
@@ -14,7 +15,7 @@ export type AppRoute =
   | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
   | { tab: "artifacts"; artifactId: string | null; q: string }
   | { tab: "skills"; skillName: string | null; q: string }
-  | { tab: "integrations"; category: IntegrationCategory; q: string }
+  | { tab: "integrations"; category: IntegrationCategory; q: string; filter: ConnectorFilter }
   | { tab: "settings"; section: SettingsSection }
 
 export type NavTab = AppRoute["tab"]
@@ -26,7 +27,7 @@ export function defaultRoute(tab: NavTab): AppRoute {
     case "bots": return { tab, q: "", outcomeId: null, archived: false }
     case "artifacts": return { tab, artifactId: null, q: "" }
     case "skills": return { tab, skillName: null, q: "" }
-    case "integrations": return { tab, category: "connectors", q: "" }
+    case "integrations": return { tab, category: "connectors", q: "", filter: {} }
     case "settings": return { tab, section: "profile" }
   }
 }
@@ -78,7 +79,11 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
     case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null, archived: params.get("view") === "archived" }
     // Automations moved into each bot's settings.
     case "automations": return defaultRoute("bots")
-    case "integrations": return { tab: page, q, category: params.get("tab") === "triggers" ? "triggers" : "connectors" }
+    case "integrations": {
+      const state = params.get("state"), auth = params.get("auth"), category = params.get("category")
+      const filter: ConnectorFilter = { ...(isConnectorState(state) && { state }), ...(auth && { auth }), ...(category && { category }) }
+      return { tab: page, q, category: params.get("tab") === "triggers" ? "triggers" : "connectors", filter }
+    }
   }
   return defaultRoute("sessions")
 }
@@ -107,7 +112,10 @@ export function appRouteUrl(
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
       if (route.layout === "list") params.set("layout", "list")
       break
-    case "integrations": if (route.category !== "connectors") params.set("tab", route.category); break
+    case "integrations":
+      if (route.category !== "connectors") params.set("tab", route.category)
+      for (const key of ["state", "auth", "category"] as const) if (route.filter[key]) params.set(key, route.filter[key])
+      break
   }
   if ("q" in route && route.q && !(route.tab === "skills" && route.skillName)) params.set("q", route.q)
   if (route.tab === "board" && route.agent) params.set("agent", route.agent)

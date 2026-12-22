@@ -4,7 +4,7 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { SpanKind } from "@opentelemetry/api"
 import { z } from "zod"
-import { parseCatalogEntries, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
+import { parseCatalogEntries, mcpAuthTypeNeedsUserOAuth, isMcpHeaderId, AUTO_ROUTER_MODEL_PREFIX, BotMcpToolName, MAX_MCP_TOOLS_PER_SERVER, looksLikeAutoRouterModel, REASONING_EFFORTS } from "@moyai/shared"
 import type { AttributionHeaders, CatalogEntry, GatewayMcpServer, ModelPolicy, ReasoningEffort, SkillRef } from "@moyai/shared"
 import { AccountError } from "../auth/accounts.js"
 import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin } from "./login.js"
@@ -661,7 +661,9 @@ export class LiteLLMGateway {
                 ...(rec.transport ? { transport: String(rec.transport) } : {}),
                 ...(rec.description ? { description: String(rec.description) } : {}),
                 ...(logoUrl ? { logoUrl } : {}),
-                ...(this.login?.connectorRequest && requiresUserOAuth(rec) && !rec.is_byok ? { authType: "oauth2" } : {}),
+                ...(this.login?.connectorRequest && requiresUserOAuth(rec) && !rec.is_byok ? { authType: "oauth2" }
+                  // Other schemes only label the server; OAuth stays tied to the checks above.
+                  : typeof rec.auth_type === "string" && rec.auth_type && !mcpAuthTypeNeedsUserOAuth(rec.auth_type) ? { authType: rec.auth_type } : {}),
                 ...(userConnection ? { userConnection } : {}),
               } satisfies GatewayMcpServer
             })

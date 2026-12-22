@@ -127,7 +127,7 @@ export function mergeConnectorCatalog(catalog: CatalogEntry[], installed: Gatewa
   })
 }
 
-/** Adds the catalog's category and icon to installed servers that lack them. */
+/** Adds the catalog's category, icon and auth type to installed servers that lack them. */
 export function annotateInstalled(servers: GatewayMcpServer[], catalog: CatalogEntry[]): GatewayMcpServer[] {
   const byName = new Map(catalog.map(entry => [connectorKey(entry.name), entry]))
   return servers.map(server => {
@@ -137,6 +137,7 @@ export function annotateInstalled(servers: GatewayMcpServer[], catalog: CatalogE
       ...server,
       ...(entry.category && !server.category && { category: entry.category }),
       ...(entry.icon && !server.icon && { icon: entry.icon }),
+      ...(entry.authType && !server.authType && { authType: entry.authType }),
     }
   })
 }

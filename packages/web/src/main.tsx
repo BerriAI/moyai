@@ -1065,7 +1065,9 @@ function App({ account, onAccountChange }: {
           <IntegrationsPanel
             query={route.q}
             category={route.category}
+            filter={route.filter}
             onQueryChange={q => navigate({ ...route, q }, { replace: true })}
+            onFilterChange={(filter, q = route.q) => navigate({ ...route, filter, q }, { replace: true })}
             onCategoryChange={(category, options) => navigate(
               { ...route, category, q: options?.clearQuery ? "" : route.q },
               { replace: category === route.category },

@@ -64,23 +64,74 @@ const matches = (query: string, ...fields: (string | undefined)[]) =>
 export const OTHER_CATEGORY = "Other"
 export const categoryOf = (value?: string) => value?.trim() || OTHER_CATEGORY
 
-/** Catalog entries still to install, filtered by search text and category chip. */
-export function filterCatalog(catalog: readonly CatalogConnector[], search: string, category?: string): CatalogConnector[] {
+export type ConnectorState = "installed" | "available" | "requestable"
+export const CONNECTOR_STATES: readonly ConnectorState[] = ["installed", "available", "requestable"]
+
+/** Narrowing shared by the installed list and the catalog. An absent key means "All". */
+export interface ConnectorFilter { state?: ConnectorState; auth?: string; category?: string }
+
+export const isConnectorState = (value: unknown): value is ConnectorState => CONNECTOR_STATES.includes(value as ConnectorState)
+export const hasFilter = (filter: ConnectorFilter) => Boolean(filter.state || filter.auth || filter.category)
+
+/** Auth filter key: OAuth spellings collapse, a missing type is its own bucket. */
+export function authKey(type?: string): string {
+  const value = type?.trim().toLowerCase()
+  return !value ? "unspecified" : value === "oauth" ? "oauth2" : value
+}
+
+/** The state a catalog entry falls under for this person; undefined when it can only be added by hand. */
+export function catalogState(connector: Parameters<typeof connectorCardState>[0], actions: readonly string[] | undefined): ConnectorState | undefined {
+  const { installed, action } = connectorCardState(connector, actions)
+  return installed ? "installed" : action.kind === "add" ? "available" : action.kind === "request" ? "requestable" : undefined
+}
+
+const passes = (filter: ConnectorFilter, entry: { category?: string; authType?: string }) =>
+  (!filter.category || categoryOf(entry.category) === filter.category) && (!filter.auth || authKey(entry.authType) === filter.auth)
+
+/** Catalog entries still to install, filtered by search text, category, auth and state. */
+export function filterCatalog(
+  catalog: readonly CatalogConnector[], search: string, filter: ConnectorFilter = {}, actions?: readonly string[],
+): CatalogConnector[] {
   const query = search.trim().toLowerCase()
   return catalog.filter(entry => !entry.installed
-    && (!category || categoryOf(entry.category) === category)
+    && passes(filter, entry)
+    && (!filter.state || catalogState(entry, actions) === filter.state)
     && matches(query, entry.name, entry.title, entry.description, entry.category))
 }
 
-/** Category chips for the catalog entries still to install, with counts, largest first. */
-export function catalogCategories(catalog: readonly CatalogConnector[]): { name: string; count: number }[] {
-  const counts = new Map<string, number>()
-  for (const entry of catalog) if (!entry.installed) counts.set(categoryOf(entry.category), (counts.get(categoryOf(entry.category)) ?? 0) + 1)
-  return [...counts].map(([name, count]) => ({ name, count }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+export function filterInstalled(
+  servers: readonly GatewayMcpServer[], search: string, host: (url?: string) => string, filter: ConnectorFilter = {},
+): GatewayMcpServer[] {
+  const query = search.trim().toLowerCase()
+  if (filter.state && filter.state !== "installed") return []
+  return servers.filter(server => passes(filter, server)
+    && matches(query, server.name, server.description, server.transport, server.category, host(server.url)))
 }
 
-export function filterInstalled(servers: readonly GatewayMcpServer[], search: string, host: (url?: string) => string): GatewayMcpServer[] {
-  const query = search.trim().toLowerCase()
-  return servers.filter(server => matches(query, server.name, server.description, server.transport, server.category, host(server.url)))
+export interface Facet { name: string; count: number }
+export interface ConnectorFacets { categories: Facet[]; auths: Facet[] }
+
+const tally = (values: string[]): Facet[] => {
+  const counts = new Map<string, number>()
+  for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1)
+  return [...counts].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+}
+
+/** Category and auth choices across installed servers and catalog entries still to install, largest first. */
+export function connectorFacets(servers: readonly GatewayMcpServer[], catalog: readonly CatalogConnector[] = []): ConnectorFacets {
+  const entries = [...servers, ...catalog.filter(entry => !entry.installed)]
+  return { categories: tally(entries.map(entry => categoryOf(entry.category))), auths: tally(entries.map(entry => authKey(entry.authType))) }
+}
+
+/**
+ * Drop stored values that can't match anything right now, so they can't leave an empty page: a category or
+ * auth no connector has, and Available/Requestable when there is no catalog or no permission to add or request.
+ * The stored filter is untouched, so the values apply again once the data arrives.
+ */
+export function effectiveFilter(filter: ConnectorFilter, facets: ConnectorFacets, catalogStates = true): ConnectorFilter {
+  return {
+    ...(filter.state && (catalogStates || filter.state === "installed") && { state: filter.state }),
+    ...(filter.auth && facets.auths.some(item => item.name === filter.auth) && { auth: filter.auth }),
+    ...(filter.category && facets.categories.some(item => item.name === filter.category) && { category: filter.category }),
+  }
 }
