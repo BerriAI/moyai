@@ -159,9 +159,11 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
         {active === "git" && <section className="settings-section">
           <PanelHeader title="Git" />
-          <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
-          {gitProviders.map(provider => <GitProviderAccess key={provider.id} provider={provider} admin={admin}
-            result={gitReturn.get(provider.id)} returnError={gitReturn.get(`${provider.id}_error`)} />)}
+          <div className="git-providers">
+            <GitHubAccess admin={admin} result={githubReturn.result} returnError={githubReturn.error} onReturnHandled={onGitHubReturnHandled} />
+            {gitProviders.map(provider => <GitProviderAccess key={provider.id} provider={provider} admin={admin}
+              result={gitReturn.get(provider.id)} returnError={gitReturn.get(`${provider.id}_error`)} />)}
+          </div>
         </section>}
       </div>
     </div>

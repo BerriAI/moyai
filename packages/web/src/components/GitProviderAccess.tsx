@@ -1,5 +1,5 @@
 import React from "react"
-import { ExternalLink, FolderGit2, GitBranch, Gitlab, LockKeyhole, RefreshCw, type LucideIcon } from "lucide-react"
+import { ExternalLink, FolderGit2, GitBranch, Gitlab, LockKeyhole, RefreshCw, Webhook, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api, type GitHubRepository, type GitProviderId, type GitProviderStatus } from "../v2-api"
 import { CopyValue, EmptyState, ErrorNotice, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
@@ -32,6 +32,7 @@ export function GitProviderAccess({ provider, admin, result, returnError }: {
   const [error, setError] = React.useState("")
   const [actionError, setActionError] = React.useState(returnError ?? "")
   const [open, setOpen] = React.useState(false)
+  const [setupOpen, setSetupOpen] = React.useState(false)
   const [confirm, setConfirm] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [search, setSearch] = React.useState("")
@@ -64,6 +65,7 @@ export function GitProviderAccess({ provider, admin, result, returnError }: {
     try {
       await api.disconnectGitProvider(providerId)
       setConfirm(false)
+      setOpen(false)
       await refresh()
     } catch (e) { setActionError(errorMessage(e)) }
     finally { setBusy(false) }
@@ -89,7 +91,7 @@ export function GitProviderAccess({ provider, admin, result, returnError }: {
         {configured && status.oauth && !status.connected && <Button variant="outline" asChild>
           <a href={`/api/${providerId}/oauth/start`}>Link account</a>
         </Button>}
-        {configured && status.connected && <Button variant="ghost" onClick={() => setConfirm(true)}>Disconnect</Button>}
+        {error && configured && status.connected && <Button variant="ghost" onClick={() => setConfirm(true)}>Disconnect</Button>}
       </div>
     </div>
     {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -97,18 +99,42 @@ export function GitProviderAccess({ provider, admin, result, returnError }: {
     {result === "connected" && configured && status.connected &&
       <p className="management-status active" role="status">{label} account linked.</p>}
     {admin && configured && <div className="management-row integration-access">
+      <Webhook size={21} aria-hidden />
       <div className="management-row-copy">
-        <h2>{label} webhook</h2>
-        <p>{status.webhook
-          ? `Add this URL as a ${repositoryNoun} or group webhook with ${envPrefix}_WEBHOOK_SECRET as the secret token. Events: ${provider.webhookEvents.join(", ")}.`
-          : `Set ${envPrefix}_WEBHOOK_SECRET so ${changeNoun} comments and pipelines can wake sessions.`}</p>
-        <CopyValue label="Webhook URL" value={`${window.location.origin}/hooks/${providerId}`} />
-        {status.oauth && <CopyValue label="OAuth redirect URI" value={`${window.location.origin}/api/${providerId}/oauth/callback`} />}
+        <h2>{label} webhooks</h2>
+        <p>Let {label} send {changeNoun} and CI activity to Moyai.</p>
+        <span className={`management-status${status.webhook ? " active" : ""}`}>
+          {status.webhook ? "Signing secret configured" : "Signing secret not configured"}
+        </span>
       </div>
+      <Button variant="outline" onClick={() => setSetupOpen(true)}>View setup</Button>
     </div>}
 
+    <ManagementDialog open={setupOpen} onOpenChange={setSetupOpen} title={`${label} setup`}
+      description={`Copy these values into ${label}.`}
+      footer={<Button onClick={() => setSetupOpen(false)}>Done</Button>}>
+      <div className="management-form">
+        <CopyValue label="Webhook URL" value={`${window.location.origin}/hooks/${providerId}`} />
+        <div className="github-webhook-events">
+          <h3>Webhook events</h3>
+          <p>Add the URL as a {repositoryNoun} or group webhook and subscribe to these events.</p>
+          <ul>{provider.webhookEvents.map(event => <li key={event}>{event}</li>)}</ul>
+        </div>
+        <div className="github-webhook-signing">
+          <h3>Signing secret</h3>
+          <p>{configured && status.webhook
+            ? <>Use the value of <code>{envPrefix}_WEBHOOK_SECRET</code> as the webhook's secret token.</>
+            : <>Set <code>{envPrefix}_WEBHOOK_SECRET</code> on this deployment, then use the same value as the webhook's secret token.</>}</p>
+        </div>
+        {configured && status.oauth &&
+          <CopyValue label="OAuth redirect URI" value={`${window.location.origin}/api/${providerId}/oauth/callback`} />}
+      </div>
+    </ManagementDialog>
     <ManagementDialog wide open={open} onOpenChange={setOpen} title={`${label} ${repositoryNoun}s`} description={host || undefined}
-      footer={<Button onClick={() => { setOpen(false); void refresh() }}>Done</Button>}>
+      footer={<>
+        {configured && status.connected && <Button variant="ghost" onClick={() => setConfirm(true)}>Disconnect</Button>}
+        <Button onClick={() => { setOpen(false); void refresh() }}>Done</Button>
+      </>}>
       <div className="management-toolbar">
         <SearchField value={search} onChange={setSearch} placeholder={`Search ${repositoryNoun}s`} />
         <Button variant="ghost" size="icon" aria-label={`Refresh ${label} access`} disabled={loading}
