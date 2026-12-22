@@ -19,16 +19,21 @@ export type WorkspaceTools = (
 export class SlackCredentials {
   constructor(private readonly tools?: WorkspaceTools) {}
 
-  forTurn(session: Session, run: Run, actor: TurnActor, source: unknown) {
+  async forTurn(session: Session, run: Run, actor: TurnActor, source: unknown) {
     if (run.initiatorSource === "automation") return
-    // Slack tools belong to Slack and web turns. Another chat surface's turn
-    // (for example Microsoft Teams) runs without them instead of failing as revoked.
-    const kind = source && typeof source === "object" && "kind" in source ? source.kind : undefined
-    if (isChatSurfaceId(kind) && kind !== "slack") return
-    return this.tools?.(session, run, actor, source).catch(error => {
+    const turn = this.tools?.(session, run, actor, source).catch(error => {
       if (error instanceof WorkspaceAccessRevoked || (source && run.operationKey.startsWith(wakePrefix))) throw error
       return undefined
     })
+    // Slack tools belong to Slack and web turns. Another chat surface's turn (for
+    // example Microsoft Teams) runs without them; the tools callback only runs that
+    // surface's access check, which still stops an unlinked owner's turn.
+    const kind = source && typeof source === "object" && "kind" in source ? source.kind : undefined
+    if (isChatSurfaceId(kind) && kind !== "slack") {
+      await turn
+      return
+    }
+    return turn
   }
 
   reply(source: unknown) {

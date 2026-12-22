@@ -285,12 +285,17 @@ test("Teams: a throttled reply waits for Retry-After before trying again", async
   await teams.close()
 })
 
-test("Teams turns run without Slack tools instead of failing as revoked", async () => {
-  const revoked = new SlackCredentials(async () => { throw new WorkspaceAccessRevoked() })
+test("Teams turns run without Slack tools, but still stop when their own access check fails", async () => {
   const run = { initiatorSource: "teams", operationKey: "op" } as never
   const session = {} as never
   const actor = { userId: "u", teamId: null, interactive: false }
-  assert.equal(await revoked.forTurn(session, run, actor, { kind: "teams", senderId: senderAad, channel: "a:1" }), undefined)
+  const teamsSource = { kind: "teams", senderId: senderAad, channel: "a:1", linkId: "l" }
+  // Whatever the tools callback returns, a Teams turn gets no Slack token.
+  const granted = new SlackCredentials(async () => ({ slackToken: "slack-token", instructions: "use Slack" }))
+  assert.equal(await granted.forTurn(session, run, actor, teamsSource), undefined)
+  // The callback runs the Teams link check; an unlinked owner's turn is revoked.
+  const revoked = new SlackCredentials(async () => { throw new WorkspaceAccessRevoked() })
+  await assert.rejects(revoked.forTurn(session, run, actor, teamsSource), WorkspaceAccessRevoked)
   // Slack-sourced turns keep their revocation check.
   await assert.rejects(Promise.resolve(revoked.forTurn(session, { initiatorSource: "slack", operationKey: "op" } as never, actor,
     { kind: "slack", senderId: "U1", channel: "D1", linkId: "l" })), WorkspaceAccessRevoked)
@@ -309,11 +314,13 @@ function harness() {
     config, store, createSandboxProvider(config), createCheckpointStorage(config), new LiteLLMGateway(config, login),
   )
   const prompts: string[] = []
+  const starts: Parameters<WorkspaceSessions["startTurn"]>[0][] = []
   const sessions: WorkspaceSessions = {
     createSession: orchestrator.createSession.bind(orchestrator),
     watchEvents: orchestrator.watchEvents.bind(orchestrator),
     async startTurn(params) {
       prompts.push(params.prompt)
+      starts.push(params)
       const run = RunSchema.parse({
         ...params, id: randomUUID(), status: "completed", modelId: config.defaultModel, harnessId: "codex", writerEpoch: 1,
         startedAt: new Date().toISOString(),
@@ -336,11 +343,11 @@ function harness() {
   const signIn = () => store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
     user, revision: "first", expires: Date.now() + 60_000, renewAt: Date.now() + 60_000,
   }))
-  return { app, teams, bf, post, prompts, store, signIn, login }
+  return { app, teams, bf, post, prompts, starts, store, signIn, login }
 }
 
 test("Teams end to end: link from a DM, start a session, reply in the same chat", async () => {
-  const { app, teams, bf, post, prompts, signIn } = harness()
+  const { app, teams, bf, post, prompts, starts, store, signIn } = harness()
   try {
     await signIn()
     assert.equal((await post(activity("link"), "Bearer nope.nope.nope")).statusCode, 401)
@@ -362,6 +369,14 @@ test("Teams end to end: link from a DM, start a session, reply in the same chat"
     await until(() => bf.sent.some(sent => sent.body.text === "answer to fix the flaky test"), "turn reply")
     assert.equal(prompts.length, 1)
     assert.equal(prompts[0], "fix the flaky test")
+
+    // A queued turn keeps the owner's credentials only while the owner stays linked.
+    const session = (await store.getSession(starts[0].sessionId))!
+    const source = starts[0].message?.source
+    await teams.turnAccess(session, source)
+    assert.equal((await post(activity("unlink", { id: "unlink-1" }))).statusCode, 200)
+    await until(() => bf.sent.some(sent => /unlinked/.test(String(sent.body.text))), "unlink reply")
+    await assert.rejects(teams.turnAccess(session, source), WorkspaceAccessRevoked)
 
     // A different tenant is ignored even with a valid token.
     const foreign = activity("hi", { conversation: { id: "a:other", conversationType: "personal", tenantId: "other-tenant" } })
