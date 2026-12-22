@@ -430,7 +430,7 @@ export class SlackWorkspace extends AgentChatSurface {
       cached = { name, until: now + 5 * 60_000 }
       this.rooms.set(key, cached)
     }
-    return Promise.race([cached.name, delay(750, undefined, { ref: false })])
+    return cached.name
   }
 
   async sessionThreads(owner: Pick<AuthUser, "id" | "teamId">) {
@@ -866,7 +866,8 @@ export class SlackWorkspace extends AgentChatSurface {
       }
       page.turns = turns
     }
-    if (channelName) page.channelName = await channelName
+    // Only time spent waiting after the thread is ready counts toward the label budget.
+    if (channelName) page.channelName = await Promise.race([channelName, delay(750, undefined, { ref: false })])
     return page
   }
 

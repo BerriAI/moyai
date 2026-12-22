@@ -5815,6 +5815,20 @@ test("a refusal names the session the thread moved to while the catalog loaded",
     /couldn’t find model `missing-model`.*Your session stays on Codex with model `openai\/gpt-5`\./)
 })
 
+test("direct links include a late channel name when the thread takes longer to load", async t => {
+  const { workspace, teammate, id, slack } = await sharedWeb(t)
+  let release!: () => void
+  slack.label = new Promise<void>(resolve => { release = resolve })
+  const read = workspace.readThread.bind(workspace)
+  t.mock.method(workspace, "readThread", async (...args: Parameters<typeof read>) => {
+    // The label takes longer than the optional wait budget, but finishes before the thread.
+    await new Promise(resolve => setTimeout(resolve, 800))
+    release()
+    return read(...args)
+  })
+  assert.equal((await workspace.sessionThread(teammate, id)).channelName, "release")
+})
+
 test("a slow channel label does not hide a shared session or persist a miss", async t => {
   const { id, guest, send, reply, slack } = await sharedWeb(t)
   await send(reply("1700.150", "from Slack"))
