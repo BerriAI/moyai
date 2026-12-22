@@ -15,17 +15,19 @@ final class WebController: NSObject {
     configuration.websiteDataStore = .default()
     configuration.allowsInlineMediaPlayback = true
     configuration.userContentController.addUserScript(Bridge.script)
-    configuration.userContentController.addUserScript(Bridge.viewport)
+    if Variant.name != "defaults" { configuration.userContentController.addUserScript(Bridge.viewport) }
     webView = WKWebView(frame: .zero, configuration: configuration)
     super.init()
     configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: Bridge.handlerName)
     webView.navigationDelegate = self
     webView.uiDelegate = self
-    webView.allowsLinkPreview = false
-    webView.isOpaque = false
-    webView.backgroundColor = .clear
-    webView.scrollView.bounces = false
-    webView.scrollView.contentInsetAdjustmentBehavior = .never
+    if Variant.name != "defaults" {
+      webView.allowsLinkPreview = false
+      webView.isOpaque = false
+      webView.backgroundColor = .clear
+      webView.scrollView.bounces = false
+      webView.scrollView.contentInsetAdjustmentBehavior = .never
+    }
     webView.accessibilityIdentifier = "moyai-web"
     #if DEBUG
     webView.isInspectable = true

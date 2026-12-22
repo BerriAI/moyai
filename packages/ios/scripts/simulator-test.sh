@@ -42,16 +42,19 @@ TEST_RUNNER_MOYAI_TEST_SERVER="http://localhost:$PORT" xcodebuild test-without-b
   -destination "$DESTINATION" -derivedDataPath "$OUT/DerivedData" -only-testing:MoyaiTests -resultBundlePath "$OUT/unit.xcresult" \
   || STATUS=$?
 
+xcrun simctl spawn "$UDID" log stream --style compact --predicate 'process == "Moyai"' > "$OUT/app.log" 2>&1 &
+LOGGER=$!
 rm -f "$OUT/demo.mov"
 xcrun simctl io "$UDID" recordVideo --codec h264 --force "$OUT/demo.mov" &
 RECORDER=$!
 sleep 2
-TEST_RUNNER_MOYAI_TEST_SERVER_ADDRESS="http://localhost:$PORT" xcodebuild test-without-building -project Moyai.xcodeproj -scheme Moyai \
+TEST_RUNNER_MOYAI_VARIANT="${MOYAI_VARIANT:-}" TEST_RUNNER_MOYAI_TEST_SERVER_ADDRESS="http://localhost:$PORT" xcodebuild test-without-building -project Moyai.xcodeproj -scheme Moyai \
   -destination "$DESTINATION" -derivedDataPath "$OUT/DerivedData" -only-testing:MoyaiUITests -resultBundlePath "$OUT/ui.xcresult" \
   || STATUS=$?
 sleep 1
 kill -INT $RECORDER 2>/dev/null || true
 wait $RECORDER || true
+kill $LOGGER 2>/dev/null || true
 # Keep crash reports from the app for the uploaded results.
 mkdir -p "$OUT/crashes"
 find "$HOME/Library/Logs/DiagnosticReports" -name 'Moyai*' -newer "$OUT/server.log" -exec cp {} "$OUT/crashes/" \; 2>/dev/null || true

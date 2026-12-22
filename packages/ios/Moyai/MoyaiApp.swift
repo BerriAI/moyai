@@ -20,10 +20,21 @@ struct MoyaiApp: App {
   }
 }
 
+// TEMPORARY: CI runs variants side by side to find a crash. Removed before merge.
+enum Variant { static let name = ProcessInfo.processInfo.environment["MOYAI_VARIANT"] ?? "" }
+
 struct RootView: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
+    if Variant.name == "minimal" && model.screen == .web {
+      WebView(webView: model.web.webView).ignoresSafeArea()
+    } else {
+      full
+    }
+  }
+
+  @ViewBuilder private var full: some View {
     @Bindable var model = model
     ZStack {
       model.background.ignoresSafeArea()
