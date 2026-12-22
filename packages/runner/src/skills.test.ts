@@ -144,7 +144,7 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
     const status = statuses.shift()
     if (status) return reply.code(status).send({ error: "Unavailable" })
     if (allowed.includes("scan_submission")) return reply.code(503).send({ detail: "Security scanning is not configured" })
-    if (allowed.includes("download")) return reply.type("application/zip").send(archive)
+    if (allowed.some(action => /^download(?:$|_)/.test(action))) return reply.type("application/zip").send(archive)
     return reply.send({ status: "pending_review" })
   })
   const root = await app.listen({ port: 0, host: "localhost" })
@@ -232,6 +232,24 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.deepEqual(await readFile(path), archive)
   assert.equal((await stat(dirname(path))).mode & 0o777, agentDirectoryMode)
   assert.equal((await stat(path)).mode & 0o777, agentFileMode)
+  await t.test("retries transient Skills archive downloads before saving", async () => {
+    for (const operation of [
+      { action: "download", name: ref.name },
+      { action: "download_version", name: ref.name, version_id: ref.version },
+      { action: "download_submission", submission_id: "pending" },
+    ]) {
+      allowed = [operation.action]
+      statuses = [503]
+      const before: number = calls.length
+      const result = await client.callTool({ name: "manage_skills", arguments: { operation } })
+      assert.equal(result.isError, false, operation.action)
+      assert.deepEqual(calls.slice(before), Array(2).fill({ group: "skills", operation }))
+      const text = (result.content as { text: string }[])[0].text
+      const path = /^Downloaded to (.+) for this turn\.$/.exec(text)?.[1]
+      assert.ok(path)
+      assert.deepEqual(await readFile(path), archive)
+    }
+  })
   allowed = []
   assert.equal(await schema(), undefined)
   await skills.end()

@@ -11,7 +11,8 @@ const relayError = z.object({ detail: z.unknown() })
 type Save = (name: string, bytes: Buffer) => Promise<string>
 type Send = <T>(body: object, read: (response: Response) => Promise<T>, safe: boolean) => Promise<T>
 const safeSkillReads = new Set([
-  "list", "get", "versions", "version", "submissions", "submission",
+  "list", "get", "download", "versions", "version", "download_version",
+  "submissions", "submission", "download_submission",
   "submission_scan", "downloads", "export_downloads", "schedule",
 ])
 
