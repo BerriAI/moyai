@@ -11,7 +11,7 @@ import { dmSessionTag } from "./dm-metadata.js"
 import { result } from "./result.js"
 import { registerSearch } from "./search.js"
 import { pageInfo, replyPage, threadMessage } from "./thread.js"
-import { formatSlackReply } from "./workspace.js"
+import { formatSlackReply } from "./markdown.js"
 
 const cursor = z.string().optional().describe("nextCursor from the previous page")
 const connectorCardTtlMs = 30 * 60_000

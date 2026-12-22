@@ -3,7 +3,6 @@ import { setTimeout as delay } from "node:timers/promises"
 import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
 import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
-import { slackifyMarkdown } from "slackify-markdown"
 import { slackClient } from "./client.js"
 import { definitelyRejected, deliverOnce, digestOf, slackDeliveryPolicy, type Receipt } from "./delivery.js"
 import { dmSessionMetadata, dmSessionTag } from "./dm-metadata.js"
@@ -19,6 +18,7 @@ import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type Slac
 import { ProfileStore } from "../profiles.js"
 import { SlackSteering } from "./steering.js"
 import { slackApprovalPostResult, slackDecision, slackPostDelivered, slackRouting, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
+import { formatSlackReply, SlackMarkdownMessage } from "./markdown.js"
 import { checkMembership, replyPage, slackFiles, slackShares, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -173,27 +173,6 @@ export interface SlackTarget {
   senderId: string
 }
 
-function formatSlackBody(text: string) {
-  try {
-    return slackifyMarkdown(text).trimEnd() || text
-  } catch {
-    // An unparseable link must not prevent delivery of the reply.
-    return text
-  }
-}
-
-function withSessionLink(body: string, link?: string) {
-  if (!link) return body
-  body = body.trimEnd()
-  // Slack strips zero-width characters on chat.postMessage, so an
-  // invisible-only body would deliver as a bare link. Send just the link.
-  return hasVisibleText(body) ? `${body}${body.includes("\n") ? "\n" : " "}${link}` : link
-}
-
-export function formatSlackReply(text: string, link?: string) {
-  return withSessionLink(formatSlackBody(text), link)
-}
-
 export async function deliverSlackReply(
   botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[], author?: SlackAuthorship,
   sessionId?: string,
@@ -202,11 +181,12 @@ export async function deliverSlackReply(
   // bare session-link message. Skip delivery entirely.
   if (!blocks && !hasVisibleText(text)) return
   const client = slackClient(botToken)
-  const body = formatSlackBody(text)
+  const message = new SlackMarkdownMessage(text, link)
+  const body = message.body
   const sent = await withSlackAuthorship(author, identity => client.chat.postMessage({
     channel: target.channel,
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-    text: withSessionLink(body, link),
+    text: message.text,
     ...(blocks && { blocks }),
     ...dmSessionTag(target.channel, target.threadTs, sessionId),
     ...identity,
@@ -1181,7 +1161,10 @@ export class SlackWorkspace extends AgentChatSurface {
 
   async prepareReply(installation: string, sessionId: string, managedBotId?: string) {
     const { token, author } = await this.replyIdentity(installation, managedBotId)
-    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId), undefined, author, sessionId)
+    const link = this.sessionLink(sessionId)
+    // Agent answers are Markdown, so Slack renders them natively in a markdown block.
+    return (target: SlackTarget, text: string) =>
+      this.deliver(token, target, text, link, new SlackMarkdownMessage(text, link).blocks, author, sessionId)
   }
 
   private async dmParentSession(settings: SlackSettings, request: SlackRequest, threadTs: string) {
