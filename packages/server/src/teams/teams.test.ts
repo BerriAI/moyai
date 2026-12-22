@@ -46,6 +46,7 @@ function botFramework() {
   const jwk = { ...publicKey.export({ format: "jwk" }), kid, endorsements: ["msteams"] }
   const sent: { method: string; url: string; body: Record<string, unknown> }[] = []
   let tokenRequests = 0
+  const roster = { member: true, lookups: [] as string[] }
   const fetcher: typeof fetch = async (input, init) => {
     const url = String(input)
     if (url.endsWith("openidconfiguration")) return Response.json({ jwks_uri: "https://login.botframework.com/v1/.well-known/keys" })
@@ -53,6 +54,10 @@ function botFramework() {
     if (url.startsWith("https://login.microsoftonline.com/")) {
       tokenRequests++
       return Response.json({ access_token: `bot-token-${tokenRequests}`, expires_in: 3600 })
+    }
+    if (url.includes("/members/")) {
+      roster.lookups.push(url)
+      return roster.member ? Response.json({ aadObjectId: senderAad }) : new Response("", { status: 404 })
     }
     if (url.startsWith("https://smba.trafficmanager.net/")) {
       assert.match(String((init?.headers as Record<string, string>).authorization), /^Bearer bot-token-/)
@@ -70,7 +75,7 @@ function botFramework() {
     const signature = sign("RSA-SHA256", Buffer.from(`${header}.${payload}`), key).toString("base64url")
     return `Bearer ${header}.${payload}.${signature}`
   }
-  return { fetcher, token, sent, tokenRequests: () => tokenRequests }
+  return { fetcher, token, sent, roster, tokenRequests: () => tokenRequests }
 }
 
 function activity(text: string, options: Partial<TeamsActivity> & { channel?: boolean; mention?: boolean } = {}): TeamsActivity {
@@ -390,6 +395,89 @@ test("Teams end to end: link from a DM, start a session, reply in the same chat"
   } finally {
     await teams.close()
     await app.close()
+  }
+})
+
+test("Teams: a web message and its answers are posted in the chat where the session started", async () => {
+  const { app, teams, bf, post, starts, store, signIn } = harness()
+  try {
+    await signIn()
+    await post(activity("link"))
+    await until(() => bf.sent.length === 1, "link code")
+    const code = /`([^`]+)`/.exec(String(bf.sent[0].body.text))![1]
+    await teams.messages.link((await teams.currentInstallation())!, code, user, false, false)
+    await post(activity("fix the flaky test", { channel: true, mention: true, id: "1700" }))
+    await until(() => bf.sent.some(sent => sent.body.text === "answer to fix the flaky test"), "turn reply")
+    const session = (await store.getSession(starts[0].sessionId))!
+    // The harness starts turns without recording their message, so add it as the engine does.
+    await store.appendEvent(session.id, null, "user_message", { text: "fix the flaky test", source: starts[0].message!.source })
+    assert.equal(await teams.webMessage({ ...session, userId: "other" }), undefined)
+    assert.equal(await teams.webMessage({ ...session, id: "other" }), undefined)
+
+    const ask = async (text: string) => {
+      const run = RunSchema.parse({
+        id: randomUUID(), sessionId: session.id, operationKey: text, status: "completed", prompt: text,
+        modelId: config.defaultModel, harnessId: "codex", writerEpoch: 1, startedAt: new Date().toISOString(),
+      })
+      await store.createRun(run)
+      const event = await store.appendEvent(session.id, run.id, "user_message", { text, userId: user.id })
+      const shared = await teams.webMessage(session)
+      await shared?.onQueued(store, run.id, event.seq)
+      await store.appendEvent(session.id, run.id, "assistant_message", { text: `answer to ${text}` })
+      shared?.publish(run.id)
+      return shared
+    }
+    const before = bf.sent.length
+    assert.ok(await ask("go on"))
+    const messages = () => bf.sent.slice(before).filter(sent => sent.body.type === "message")
+    await until(() => messages().length === 2, "web message and answer")
+    assert.deepEqual(messages().map(sent => sent.body.text), ["Sent from Moyai:\n\ngo on", "answer to go on"])
+    const thread = `${serviceUrl}v3/conversations/${encodeURIComponent("19:channel@thread.tacv2;messageid=1700")}/activities`
+    assert.deepEqual([...new Set(messages().map(sent => sent.url))], [thread])
+
+    assert.deepEqual([...new Set(bf.roster.lookups)],
+      [`${serviceUrl}v3/conversations/${encodeURIComponent("19:channel@thread.tacv2")}/members/${senderAad}`])
+
+    // The composer's hint follows the current link and membership, for the owner only.
+    const shared = async (as = user) => (await app.inject({
+      method: "GET", url: `/api/integrations/teams/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${signSessionToken({ ...as, name: "Member", email: "member@example.test", role: "member" }, config.sessionSecret)}` },
+    })).json().shared
+    assert.equal(await shared(), true)
+    assert.equal(await shared({ ...user, id: "other" }), false)
+
+    // Once the owner leaves the channel, neither the message nor the answer reaches it.
+    bf.roster.member = false
+    assert.equal(await shared(), false)
+    const posted = messages().length
+    const checks = bf.roster.lookups.length
+    await ask("after leaving")
+    await until(() => bf.roster.lookups.length === checks + 2, "membership checks")
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(messages().length, posted)
+    bf.roster.member = true
+
+    // The same holds once the conversation belongs to another session.
+    const binding = `teams:conversation:${appId}:${senderAad}:${user.id}:19:channel@thread.tacv2:1700`
+    const box = new SecretBox(config.sessionSecret)
+    const late = await teams.webMessage(session)
+    const saved = await store.getGatewayGrant(binding)
+    assert.ok(saved)
+    await store.updateGatewayGrant(binding, async () => box.seal(binding, { id: "another" }))
+    const [run] = (await store.listRuns(session.id)).slice(-1)
+    await late!.onQueued(store, run.id, (await store.appendEvent(session.id, run.id, "user_message", { text: "moved" })).seq)
+    late!.publish(run.id)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(messages().length, posted)
+    await store.updateGatewayGrant(binding, async () => saved)
+
+    await post(activity("unlink", { id: "unlink-1" }))
+    await until(() => bf.sent.some(sent => /unlinked/.test(String(sent.body.text))), "unlink reply")
+    assert.equal(await shared(), false)
+    assert.equal(await ask("after unlink"), undefined)
+  } finally {
+    await app.close()
+    await teams.close()
   }
 })
 
