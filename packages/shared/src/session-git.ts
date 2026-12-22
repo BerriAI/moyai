@@ -19,16 +19,18 @@ export type GitHubActionErrorReason = typeof githubActionFailures[GitHubClassifi
 
 const gitCommandMs = 5_000
 const scanMs = 7_000
+const pushPrefetchMs = 10_000
 const pushMs = 45_000
 const handoffMs = 45_000
 const requestMarginMs = 5_000
 export const SESSION_GIT_TIMEOUTS = {
   commandMs: gitCommandMs,
   scanMs,
+  pushPrefetchMs,
   pushMs,
   handoffMs,
   statusRequestMs: scanMs + requestMarginMs,
-  pushRequestMs: scanMs + 2 * gitCommandMs + pushMs + requestMarginMs,
+  pushRequestMs: scanMs + 2 * gitCommandMs + pushPrefetchMs + pushMs + requestMarginMs,
   rebaseRequestMs: scanMs + 6 * gitCommandMs + 4 * pushMs + requestMarginMs,
   handoffRequestMs: handoffMs + requestMarginMs,
 }
@@ -92,12 +94,14 @@ export const SessionGitStatus = z.object({
 export type SessionGitStatus = z.infer<typeof SessionGitStatus>
 
 export const SessionGitBinding = z.object({ sessionId: z.string().min(1), writerEpoch: z.number().int().positive() })
-export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
-  relay: z.object({ url: z.string().url(), capability: z.string().regex(/^[\w-]+$/) }),
+const gitRelayCapability = z.string().regex(/^[\w-]+$/)
+const RunnerGitWrite = SessionGitBinding.merge(selection).extend({
+  relay: z.object({ url: z.string().url(), capability: gitRelayCapability }),
   // When present, the push comes from an active run via the open_pull_request MCP tool.
   runId: z.string().optional(),
 })
-export const RunnerGitRebase = RunnerGitPush
+export const RunnerGitPush = RunnerGitWrite.extend({ readCapability: gitRelayCapability.optional() })
+export const RunnerGitRebase = RunnerGitWrite
 export const RunnerGitRebaseResult = z.object({
   ok: z.literal(true),
   commit: commitId,

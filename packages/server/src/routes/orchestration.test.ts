@@ -152,12 +152,13 @@ describe("control plane orchestration MCP", () => {
 
       const listed = await request("tools/list", {})
       assert.equal(listed.statusCode, 200)
-      const names = listed.json<{ result: { tools: { name: string }[] } }>().result.tools.map(tool => tool.name)
+      const tools = listed.json<{ result: { tools: { name: string; description: string }[] } }>().result.tools
+      const names = tools.map(tool => tool.name)
       assert.equal(names.includes("watch"), configured)
       assert.ok(names.includes("schedule_task"))
+      assert.match(tools.find(tool => tool.name === "get_session")!.description, /not_found_or_inaccessible result is final; do not retry or poll/)
       if (configured) {
-        const watch = listed.json<{ result: { tools: { name: string; description: string }[] } }>()
-          .result.tools.find(tool => tool.name === "watch")!
+        const watch = tools.find(tool => tool.name === "watch")!
         assert.match(watch.description, /registered Moyai collaborators/)
         assert.match(watch.description, /Use schedule_task to check external review bots/)
       }
@@ -310,13 +311,33 @@ describe("control plane orchestration MCP", () => {
     assert.equal((await deliver(rotated)).statusCode, 503)
   })
 
+  it("returns a terminal get_session result for missing and inaccessible targets", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const caller = await orchestrator.createSession({ userId: "alex" })
+    const foreign = await orchestrator.createSession({ userId: "sam" })
+    await activeRun(store, caller.id, "run-lookup")
+    const call = toolCaller(app, config, store)
+
+    const missing = await call("run-lookup", undefined, "get_session", { sessionId: "missing-session" })
+    const inaccessible = await call("run-lookup", undefined, "get_session", { sessionId: foreign.id })
+    assert.equal(missing.statusCode, 200)
+    assert.deepEqual(inaccessible, missing)
+    assert.notEqual(missing.result?.isError, true)
+    assert.equal(missing.result?.content.length, 1)
+    assert.deepEqual(parseJson(missing.result), {
+      code: "not_found_or_inaccessible",
+      retryable: false,
+      message: "Session not found or inaccessible. Do not retry or poll this session ID.",
+    })
+  })
+
   it("supports session CRUD, ACP endpoint discovery, ownership scoping, and bot delegation", async (t) => {
     const { app, store, orchestrator, config, close } = await fixture()
     t.after(close)
     const call = toolCaller(app, config, store)
 
     const parent = await orchestrator.createSession({ userId: "alex", title: "Orchestrator" })
-    const foreign = await orchestrator.createSession({ userId: "sam", title: "Foreign" })
     await activeRun(store, parent.id, "run-parent")
 
     // create_session without prompt
@@ -337,16 +358,6 @@ describe("control plane orchestration MCP", () => {
     // list_sessions scoped to children vs all
     const listedChildren = parseJson((await call("run-parent", undefined, "list_sessions", { scope: "children" })).result)
     assert.deepEqual(listedChildren.sessions.map((s: { id: string }) => s.id), [childId])
-
-    // Cross-user isolation
-    const foreignRead = await call("run-parent", undefined, "get_session", { sessionId: foreign.id })
-    assert.equal(foreignRead.result?.isError, true)
-    assert.match(JSON.stringify(foreignRead.result), /Moyai tool error: orchestration\.not_found_or_inaccessible/)
-    const missingRead = await call("run-parent", undefined, "get_session", { sessionId: "missing-session" })
-    assert.deepEqual(missingRead.result, foreignRead.result)
-    assert.match(missingRead.result?.content.map(block => block.text.trimEnd()).join("\n") ?? "",
-      /^Moyai tool error: orchestration\.not_found_or_inaccessible\n\{/)
-    assert.deepEqual(parseJson(missingRead.result), { error: "Session not found." })
 
     // get_session returns peer ACP endpoint & matching token when sandbox is bound
     await store.updateSession(childId, { sandboxId: "child-sandbox", sandboxEndpoint: "http://10.0.0.42:8788", writerEpoch: 3 })
@@ -420,7 +431,7 @@ describe("control plane orchestration MCP", () => {
     assert.equal(botChildRes.session.botId, "bot-enabled")
     await activeRun(store, botChildRes.session.id, "run-bot-child")
     const escapedRead = await call("run-bot-child", undefined, "get_session", { sessionId: parent.id })
-    assert.equal(escapedRead.result?.isError, true)
+    assert.equal(parseJson(escapedRead.result).code, "not_found_or_inaccessible")
   })
 
   it("lets a session name itself once and keeps a title the user chose", async (t) => {
@@ -533,6 +544,112 @@ describe("control plane orchestration MCP", () => {
     assert.deepEqual(steeredTexts, ["Actually prioritize edge cases first"])
 
     releaseChildTurn?.()
+  })
+
+  it("reports each turn the parent starts in a plain child back to the parent", async (t) => {
+    const turns: RunnerTurnRequest[] = []
+    const release: Array<(event?: object) => void> = []
+    let completed = 0
+    const runners = [Fastify({ logger: false }), Fastify({ logger: false })]
+    for (const fakeRunner of runners) {
+      fakeRunner.get("/health", async () => ({ status: "ok" }))
+      fakeRunner.get("/activity", async () => ({ sessionId: null, writerEpoch: 0, activeTurns: 0, backgroundProcesses: 0 }))
+      fakeRunner.post("/reset", async () => ({ ok: true }))
+      fakeRunner.post("/turns", async (request, reply) => {
+        const body = request.body as RunnerTurnRequest
+        turns.push(body)
+        reply.raw.writeHead(200, { "content-type": "application/x-ndjson" })
+        const event = await new Promise<object | undefined>(resolve => release.push(resolve))
+        reply.raw.write(`${JSON.stringify(event ?? { type: "complete", text: `Result ${++completed}` })}\n`)
+        reply.raw.end()
+        reply.hijack()
+      })
+      await fakeRunner.listen({ host: "127.0.0.1", port: 0 })
+    }
+    const urls = runners.map(runner => {
+      const addr = runner.server.address()
+      assert.ok(addr && typeof addr !== "string")
+      return `http://127.0.0.1:${addr.port}`
+    })
+    const { app, store, orchestrator, config, close } = await fixture("dev", urls)
+    t.after(async () => {
+      for (const resolve of release) resolve()
+      await close()
+      for (const runner of runners) await runner.close()
+    })
+    const wait = async (check: () => Promise<boolean> | boolean) => {
+      for (let i = 0; i < 250 && !(await check()); i++) await new Promise(r => setTimeout(r, 20))
+      assert.ok(await check())
+    }
+    const results = async () => (await store.listEvents(parent.id)).filter(event => event.kind === "task_result")
+    const idle = (id: string) => wait(async () => !(await store.hasUnfinishedRun(id)) && (await store.getSession(id))?.status === "idle")
+    const call = toolCaller(app, config, store)
+    const parent = await orchestrator.createSession({ userId: "alex", title: "Parent" })
+    const parentTurn = async (operationKey: string) => {
+      const started = await orchestrator.startWebTurn({
+        sessionId: parent.id, prompt: "Orchestrate", operationKey, userId: "alex", interactive: true,
+        initiator: { source: "web", userId: "alex" },
+      })
+      await wait(() => turns.some(turn => turn.runId === started!.run.id))
+      return started!.run.id
+    }
+    const turnIndex = (runId: string) => turns.findIndex(turn => turn.runId === runId)
+
+    // The parent spawns a child, the child finishes first, then the parent ends its turn.
+    const firstParentRun = await parentTurn("parent-1")
+    const created = parseJson((await call(firstParentRun, undefined, "create_session", {
+      title: "Repro lane", prompt: "Reproduce the bug",
+    })).result)
+    const childId = created.session.id as string
+    await wait(() => turnIndex(created.run.id) >= 0)
+    release[turnIndex(created.run.id)]()
+    await wait(async () => (await results()).length === 1)
+    const [first] = await results()
+    assert.equal(first.payload.taskId, childId)
+    assert.equal(first.payload.status, "completed")
+    assert.equal(first.payload.text, "Result 1")
+    assert.deepEqual(first.payload.followup, {
+      sessionId: parent.id, parentRunId: firstParentRun, operationKey: `delegation-result:${created.run.id}`,
+    })
+    // The parent wakes with the result only once the turn that spawned the child has ended.
+    assert.equal(turns.filter(turn => turn.sessionId === parent.id).length, 1)
+    release[turnIndex(firstParentRun)]()
+    await wait(() => turns.filter(turn => turn.sessionId === parent.id).length === 2)
+    const wake = turns.filter(turn => turn.sessionId === parent.id)[1]
+    assert.match(wake.prompt, /delegated task result/)
+    assert.match(wake.prompt, /Result 1/)
+    release[turnIndex(wake.runId)]()
+    await idle(parent.id)
+    assert.equal(turns.filter(turn => turn.sessionId === parent.id).length, 2)
+
+    // A later turn the parent starts with send_message reports and wakes the parent too, even when interrupted.
+    await idle(childId)
+    const secondParentRun = await parentTurn("parent-2")
+    const sent = parseJson((await call(secondParentRun, undefined, "send_message", {
+      sessionId: childId, prompt: "Try the older release", steerIfRunning: false,
+    })).result)
+    assert.equal(sent.delivery, "started")
+    await wait(() => turns.filter(turn => turn.sessionId === childId).length === 2)
+    const secondChildTurn = turns.filter(turn => turn.sessionId === childId)[1]
+    release[turnIndex(secondChildTurn.runId)]({ type: "interrupted" })
+    await wait(async () => (await results()).length === 2)
+    assert.equal((await results())[1].payload.status, "interrupted")
+    release[turnIndex(secondParentRun)]()
+    await wait(() => turns.filter(turn => turn.sessionId === parent.id).length === 4)
+    const interruptedWake = turns.filter(turn => turn.sessionId === parent.id)[3]
+    assert.match(interruptedWake.prompt, /"status":"interrupted"/)
+    release[turnIndex(interruptedWake.runId)]()
+    await idle(parent.id)
+
+    // A turn the owner starts in the child directly is not reported to the parent.
+    await idle(childId)
+    const direct = await orchestrator.startWebTurn({
+      sessionId: childId, prompt: "Owner check", operationKey: "owner-direct", userId: "alex", interactive: true,
+    })
+    await wait(() => turnIndex(direct!.run.id) >= 0)
+    release[turnIndex(direct!.run.id)]()
+    await wait(async () => !!(await store.getRun(direct!.run.id))?.finishedAt)
+    assert.equal((await results()).length, 2)
   })
 
   it("copies requested parent workspace files into the child's first message", async (t) => {
@@ -866,8 +983,6 @@ describe("bot child sessions", () => {
       const bot = created.json().bot
       const target = mode !== "specialist" ? bot : (await app.inject({ method: "POST", url: "/api/bots",
         payload: { name: "Schema expert", systemPrompt: "Check rollback steps.", harnessId: "codex", maxChildSessions: 1 } })).json().bot
-      const memory = { url: "https://memory.example.test/mcp/reviewer", token: randomBytes(32).toString("hex") }
-      config.hindsightMcp = { [userId]: { [bot.id]: memory, [target.id]: memory } }
       const chat = await app.inject({ method: "POST", url: `/api/bots/${bot.id}/chat` })
       const parent = chat.json().session
       const detail = await app.inject({ method: "GET", url: "/api/sessions/" + parent.id })
@@ -935,11 +1050,10 @@ describe("bot child sessions", () => {
       assert.deepEqual(access.mock.calls.map(call => call.arguments[3]), [true, false])
       assert.ok(turns[0].prompt.includes(bot.systemPrompt))
       assert.ok(turns[1].prompt.includes(target.systemPrompt))
-      assert.ok(turns[0].hindsight && turns[0].computerKey && turns[0].sessionLookup && turns[0].orchestration && turns[0].steeringKey)
+      assert.ok(turns[0].computerKey && turns[0].sessionLookup && turns[0].orchestration && turns[0].steeringKey)
       const childTurn = turns[1]
       assert.equal((await store.getRun(childTurn.runId))?.initiatorSource, "system")
       assert.equal(childTurn.initiatorUserId, null)
-      assert.equal(childTurn.hindsight, undefined)
       assert.equal(childTurn.computerKey, undefined)
       assert.equal(childTurn.sessionLookup, undefined)
       assert.equal(childTurn.orchestration, undefined)
@@ -1170,7 +1284,7 @@ describe("session scheduling tools", () => {
       assert.equal(turns[0].orchestration !== undefined, personal)
       const wakeRun = turns[0].runId
       const lookup = await call(wakeRun, undefined, "get_session", { sessionId: other.id })
-      if (personal) assert.equal(lookup.result?.isError, true)
+      if (personal) assert.equal(parseJson(lookup.result).code, "not_found_or_inaccessible")
       else {
         assert.equal(lookup.statusCode, 403)
         assert.equal((await call(wakeRun, undefined, "create_session", { prompt: "Check the patch" })).statusCode, 403)

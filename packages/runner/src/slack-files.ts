@@ -4,7 +4,7 @@ import type { FastifyInstance } from "fastify"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { registerTurnMcp } from "./turn-mcp.js"
 import { z } from "zod"
-import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload } from "@moyai/shared"
+import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload, SlackUploadDenial, SlackUploadInvalid } from "@moyai/shared"
 import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
 import { failedTool, type SlackFileErrorClass } from "./tool-errors.js"
 import type { ShareMedia } from "./publications.js"
@@ -13,8 +13,32 @@ const result = (text: string, isError = false) => ({ content: [{ type: "text" as
 
 const deliveryUnconfirmed = "File delivery is unconfirmed. Check the Slack conversation. Do not resend automatically."
 
+const uploadDenial = z.object({ reason: SlackUploadDenial })
+const uploadInvalid = z.object({ reason: SlackUploadInvalid })
+const uploadRecovery: Record<z.infer<typeof SlackUploadDenial> | z.infer<typeof SlackUploadInvalid>, string> = {
+  invalid_grant: "The Slack upload is not authorized for this request. Ask the user to start a new Slack turn.",
+  turn_inactive: "This turn no longer has an active Slack upload grant. Ask the user to start a new Slack turn.",
+  access_denied: "Slack access is unavailable for this turn. Ask the user to check their Slack link and permissions.",
+  destination_mismatch: "If this turn started in Slack, omit channel and threadTs to reply in the originating conversation. Otherwise, choose a shared Slack channel instead of a DM.",
+  channel_access_denied: "Check that Moyai and the requester have access to the Slack channel before trying again.",
+  thread_paused: "Replies are paused in this Slack thread. Wait for the user to resume replies.",
+  bot_not_in_channel: "This bot isn’t in that Slack channel, so no file was shared. Ask its owner to add it to the channel, then try again.",
+  bot_update_required: "This bot can’t share files yet, so no file was shared. Ask its owner to open the bot’s Slack settings in Moyai and select Update app.",
+  upload_url_rejected: "Slack did not return an acceptable upload URL. No file was shared.",
+  invalid_framing: "Moyai could not read the file upload. Check that the workspace file is saved and readable before trying again.",
+  invalid_metadata: "Check the filename, destination, and file comment before trying again.",
+  invalid_destination: "Choose an accessible Slack channel or omit the destination in a Slack-linked turn.",
+  request_id_conflict: "This request ID was already used for a different upload. Start a new tool call to send a different file.",
+  slack_rejected: "Slack rejected the upload. Check the destination, file comment, and Slack app permissions.",
+}
+
 async function failure(response: Response, upload = false) {
-  await response.body?.cancel()
+  if (upload && (response.status === 400 || response.status === 403)) {
+    const { data } = (response.status === 400 ? uploadInvalid : uploadDenial).safeParse(await response.json().catch(() => undefined))
+    if (data) return failedTool(response.status === 400 ? "slack.file_invalid_metadata" : "slack.file_access_denied",
+      `[${data.reason}] ${uploadRecovery[data.reason]}`)
+  }
+  if (!response.bodyUsed) await response.body?.cancel()
   if (upload) {
     const reason = response.headers.get("x-moyai-slack-upload-error")
     if (response.status === 504 && reason === "transfer_timeout") {
@@ -106,7 +130,7 @@ function fileMcp(
   })
 
   server.registerTool("send_file", {
-    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Images and videos also show inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread. To put the file itself in the main channel, set topLevel. A link posted with send_message does not show a preview.",
+    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) in Slack. Images and videos also show inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread. To put the file itself in the main channel, set topLevel. A link posted with send_message does not show a preview.",
     inputSchema: {
       ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text,
       topLevel: SlackUpload.shape.topLevel, requestTs: SlackUpload.shape.requestTs,

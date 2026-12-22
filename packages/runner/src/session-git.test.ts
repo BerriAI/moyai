@@ -186,7 +186,7 @@ it("correlates a rejected Git HTTP push without recording response content", asy
         sessionId: "session", writerEpoch: 1, path: ".", repository: "example/project403",
         branch: "feature", commit: git("rev-parse", "HEAD"),
         relay: { url: `http://127.0.0.1:${port}/api/internal/git/example/project403.git`, capability: "<TEST_CAPABILITY>" },
-      }), { statusCode: 413, reason: "request_body_limit", message: /too large.*rebase/ })
+      }), { statusCode: 413, reason: "request_body_limit", message: /too large.*64 MiB.*rebase.*patch/ })
       const { traceId, spanId } = span.spanContext()
       assert.equal(traceparent, `00-${traceId}-${spanId}-01`)
     } finally {
