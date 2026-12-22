@@ -1,5 +1,5 @@
 import React from "react"
-import { Gauge, RotateCcw } from "lucide-react"
+import { RotateCcw } from "lucide-react"
 import { Popover } from "radix-ui"
 import type { ReasoningEffort } from "@moyai/shared"
 import { api } from "../v2-api"
@@ -12,6 +12,19 @@ export function effortLabel(effort: ReasoningEffort) {
 /** Fraction along the track for a stop, with the lone stop of a one-level model centered. */
 function position(index: number, count: number) {
   return count > 1 ? index / (count - 1) : 0.5
+}
+
+/** Rising bars showing the chosen level against the model's range, like T3's effort glyph. */
+function EffortGlyph({ selectedIndex, count }: { selectedIndex: number; count: number }) {
+  const bars = [4, 7, 10, 13]
+  // Map the model's levels onto four bars so the glyph reads the same for 2- and 5-level models.
+  const lit = selectedIndex < 0 ? 0 : Math.max(1, Math.round(((selectedIndex + 1) / count) * bars.length))
+  return <svg className="effort-glyph" width="14" height="14" viewBox="0 0 14 14" aria-hidden>
+    {bars.map((height, index) => (
+      <rect key={index} x={index * 3.5 + 0.5} y={13 - height} width="2.5" height={height} rx="1.25"
+        className={index < lit ? "lit" : undefined} />
+    ))}
+  </svg>
 }
 
 interface EffortSelectProps {
@@ -47,12 +60,27 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
   if (!efforts?.length) return null
   const selectedIndex = value ? efforts.indexOf(value) : -1
   const label = value && selectedIndex >= 0 ? effortLabel(value) : null
+  const at = (index: number) => `calc(16px + (100% - 32px) * ${position(index, efforts.length)})`
+
+  const step = (delta: number) => {
+    const next = selectedIndex < 0 ? (delta > 0 ? 0 : efforts.length - 1) : Math.min(efforts.length - 1, Math.max(0, selectedIndex + delta))
+    if (next !== selectedIndex) void onChange(efforts[next])
+  }
+  const onTrackKeyDown = (event: React.KeyboardEvent) => {
+    const moves: Record<string, () => void> = {
+      ArrowRight: () => step(1), ArrowUp: () => step(1),
+      ArrowLeft: () => step(-1), ArrowDown: () => step(-1),
+      Home: () => void onChange(efforts[0]), End: () => void onChange(efforts[efforts.length - 1]),
+    }
+    const move = moves[event.key]
+    if (move) { event.preventDefault(); move() }
+  }
 
   return <Popover.Root open={open} onOpenChange={setOpen}>
     <Popover.Trigger type="button" className="search-select compact effort-trigger" disabled={disabled}
       aria-label={`Reasoning effort, ${label ?? "model default"}`}
       title={`Reasoning effort: ${label ?? "model default"}`}>
-      <Gauge size={14} aria-hidden />
+      <EffortGlyph selectedIndex={selectedIndex} count={efforts.length} />
       <span className="select-value">{label ?? "Effort"}</span>
     </Popover.Trigger>
     <Popover.Portal>
@@ -65,15 +93,17 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
           </button>
         </div>
         <div className="effort-model" title={modelId}>{modelId}</div>
-        <div className="effort-track" role="radiogroup" aria-label="Reasoning effort" id={group}>
+        <div className="effort-track" role="radiogroup" aria-label="Reasoning effort" id={group} onKeyDown={onTrackKeyDown}>
           <span className="effort-rail" aria-hidden />
-          {selectedIndex >= 0 &&
-            <span className="effort-fill" aria-hidden style={{ width: `calc(16px + (100% - 32px) * ${position(selectedIndex, efforts.length)})` }} />}
+          {selectedIndex >= 0 && <>
+            <span className="effort-fill" aria-hidden style={{ width: at(selectedIndex) }} />
+            <span className="effort-thumb" aria-hidden style={{ left: at(selectedIndex) }} />
+          </>}
           {efforts.map((effort, index) => (
             <button key={effort} type="button" role="radio" aria-checked={effort === value}
               aria-label={effortLabel(effort)} title={effortLabel(effort)}
               className={`effort-stop${selectedIndex >= 0 && index <= selectedIndex ? " reached" : ""}${effort === value ? " selected" : ""}`}
-              style={{ left: `calc(16px + (100% - 32px) * ${position(index, efforts.length)})` }}
+              style={{ left: at(index) }}
               onClick={() => void onChange(effort)}>
               <span className="effort-dot" aria-hidden />
             </button>
