@@ -12,6 +12,8 @@ import {
   trace,
   type Attributes,
   type Context,
+  type Meter,
+  type MeterProvider,
   type Span,
   type Tracer,
 } from "@opentelemetry/api"
@@ -104,8 +106,6 @@ export function currentTracestate(ctx: Context = context.active()): string | und
   return injectTraceHeaders({}, ctx).tracestate
 }
 
-const meter = metrics.getMeter("moyai-server", "2.0.0")
-
 export function observePostgresPool(
   pool: { totalCount: number; idleCount: number; waitingCount: number },
   name: "main" | "checkpoint",
@@ -127,32 +127,45 @@ export function observePostgresPool(
   return () => poolMeter.removeBatchObservableCallback(collect, instruments)
 }
 
-export const moyaiMetrics = {
-  warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
-    description: "Number of sandbox allocations served from warm pool",
-  }),
-  warmPoolMisses: meter.createCounter("moyai.sandbox.warm_pool_misses", {
-    description: "Number of sandbox allocations that missed warm pool",
-  }),
-  get timeToFirstOutputMs() {
-    return metrics.getMeter("moyai-server", "2.0.0").createHistogram("moyai.run.time_to_first_output_ms", {
+function createMoyaiMetrics(meter: Meter) {
+  return {
+    warmPoolHits: meter.createCounter("moyai.sandbox.warm_pool_hits", {
+      description: "Number of sandbox allocations served from warm pool",
+    }),
+    warmPoolMisses: meter.createCounter("moyai.sandbox.warm_pool_misses", {
+      description: "Number of sandbox allocations that missed warm pool",
+    }),
+    timeToFirstOutputMs: meter.createHistogram("moyai.run.time_to_first_output_ms", {
       description: "Latency from run start to first streamed token",
       unit: "ms",
-    })
-  },
-  get resumedTimeToFirstOutputMs() {
-    return metrics.getMeter("moyai-server", "2.0.0").createHistogram("moyai.run.resumed_time_to_first_output_ms", {
+    }),
+    resumedTimeToFirstOutputMs: meter.createHistogram("moyai.run.resumed_time_to_first_output_ms", {
       description: "Latency from run recovery to first streamed delta on a reattached runner stream",
       unit: "ms",
-    })
-  },
-  checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
-    description: "Duration of workspace + harness state checkpointing",
-    unit: "ms",
-  }),
-  runFailures: meter.createCounter("moyai.run.failures", {
-    description: "Total failed runs",
-  }),
+    }),
+    checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
+      description: "Duration of workspace + harness state checkpointing",
+      unit: "ms",
+    }),
+    runFailures: meter.createCounter("moyai.run.failures", {
+      description: "Total failed runs",
+    }),
+    runOutcomes: meter.createCounter("moyai.run.outcomes", {
+      description: "Finalized runs by outcome",
+    }),
+  }
+}
+
+const metricsByProvider = new WeakMap<MeterProvider, ReturnType<typeof createMoyaiMetrics>>()
+
+export function getMoyaiMetrics() {
+  const provider = metrics.getMeterProvider()
+  let instruments = metricsByProvider.get(provider)
+  if (!instruments) {
+    instruments = createMoyaiMetrics(provider.getMeter("moyai-server", "2.0.0"))
+    metricsByProvider.set(provider, instruments)
+  }
+  return instruments
 }
 
 export interface WithSpanOptions {

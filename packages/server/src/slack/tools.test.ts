@@ -2823,6 +2823,39 @@ test("concurrent approval cards identify the same requests as the session withou
   }
 })
 
+test("channel approval posts log the Slack API result under the approval ID", async t => {
+  const { store, start, workspace, sessions } = await fixture(t)
+  const { runId, sessionId } = await start()
+  await workspace.close()
+  const worker = new SlackWorkspace(store, config, sessions)
+  t.after(() => worker.close())
+  const info = t.mock.method(console, "info", (_line: string) => {})
+  const warn = t.mock.method(console, "warn", (_line: string) => {})
+  const apiCall = WebClient.prototype.apiCall
+  let attempts = 0
+  t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
+    if (method !== "chat.postEphemeral") return apiCall.call(this, method, args)
+    const failure = { ok: false, error: "user_not_in_channel", detail: "private detail" }
+    if (attempts++ === 0) throw new WebAPIPlatformError(failure)
+    return { ok: true, message_ts: "1800.101" }
+  })
+  const id = "12345678-abcd-4000-8000-000000000001"
+  await store.createApproval(ApprovalSchema.parse({
+    id, runId, sessionId, toolName: "private.csv", summary: "private details", createdAt: new Date().toISOString(),
+  }))
+  await worker.recover()
+  await worker.recover()
+  await worker.recover()
+  assert.equal(attempts, 2)
+  const results = (calls: typeof info.mock.calls) => calls.map(call => JSON.parse(call.arguments[0]))
+    .filter(log => log["moyai.approval_id"] === id)
+  const common = { message: "Slack approval post result", "moyai.approval_id": id, "slack.post.method": "chat.postEphemeral" }
+  assert.deepEqual(results(warn.mock.calls), [
+    { ...common, "slack.post.outcome": "failed", "error.type": "WebAPIPlatformError", "slack.api.error": "user_not_in_channel" },
+  ])
+  assert.deepEqual(results(info.mock.calls), [{ ...common, "slack.post.outcome": "accepted" }])
+})
+
 test("after restart, approval notices remain private, deduplicated and independent of posting", async t => {
   const { store, start, workspace, sessions, call, sends, complete, controls } = await fixture(t)
   controls.question = "Post progress in <#C1> as a new thread."
