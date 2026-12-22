@@ -287,6 +287,42 @@ test("the shared loop posts the opening, answers to steered directions and the f
   await echo.close()
 })
 
+test("the shared loop posts a wait that came before a reply, even when both arrive in one pass", async () => {
+  const store = new MemoryStore()
+  const echo = new EchoSurface(store)
+  const { sessionId, run } = await echoTurn(store)
+  echo.linkedOwner()
+  echo.owned(run.id, "u1", "link-1")
+  const event = (kind: string, payload: Record<string, unknown>) => store.appendEvent(sessionId, run.id, kind as never, payload)
+  const ref: ConversationRef = { surface: echo.id, installation: "echo-bot", conversation: "c1", direct: true }
+  await event("tool_call", { name: "Bash", callId: "t1" })
+  await event("status", { code: "long_wait", message: "Still installing." })
+  await event("user_message", { text: "status?", steered: true })
+  await event("assistant_segment", { text: "Almost done." })
+  await echo.notify(ref, run.id, "message")
+  assert.deepEqual(echo.sent.map(item => item.reply.text), ["Still installing.", "Almost done."])
+  await echo.close()
+})
+
+test("a wait whose send failed is not posted after the reply it preceded", async () => {
+  const store = new MemoryStore()
+  const echo = new EchoSurface(store)
+  const { sessionId, run } = await echoTurn(store)
+  echo.linkedOwner()
+  echo.owned(run.id, "u1", "link-1")
+  const event = (kind: string, payload: Record<string, unknown>) => store.appendEvent(sessionId, run.id, kind as never, payload)
+  const ref: ConversationRef = { surface: echo.id, installation: "echo-bot", conversation: "c1", direct: true }
+  await event("tool_call", { name: "Bash", callId: "t1" })
+  await event("status", { code: "long_wait", message: "Still installing." })
+  await event("user_message", { text: "status?", steered: true })
+  await event("assistant_segment", { text: "Almost done." })
+  echo.reject = 1
+  await assert.rejects(echo.notify(ref, run.id, "message"), /rejected/)
+  await echo.notify(ref, run.id, "message")
+  assert.deepEqual(echo.sent.map(item => item.reply.text), ["Almost done."])
+  await echo.close()
+})
+
 test("the shared loop reports a long tool wait until the chat gets a reply", async () => {
   const store = new MemoryStore()
   const echo = new EchoSurface(store)

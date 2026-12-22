@@ -250,14 +250,20 @@ export abstract class AgentChatSurface {
     const opening = first?.kind !== "tool_call" ? messages[0] : undefined
     const outgoing = messages
       .filter(message => message === opening || replies.get(message.seq) === "answered" || (completed && message.final))
-      .map(({ seq, index, text }) => ({ key: `message:${seq}:${index ?? 0}`, text }))
-    // Like Slack, a long tool wait is reported while the chat has had no reply yet.
-    if (!completed && !outgoing.length) {
+      .map(({ seq, index, text }) => ({ seq, key: `message:${seq}:${index ?? 0}`, text }))
+    // Like Slack, a long tool wait is reported while the chat has no reply yet:
+    // every wait before the first reply is posted, in order, ahead of that reply.
+    // Once that reply has been sent (it has a delivery record), waits stay in Moyai.
+    const replied = outgoing[0] && await this.store.getGatewayGrant(`${this.id}:turn:${runId}:${outgoing[0].key}`)
+    if (!completed && !replied) {
+      const firstReply = outgoing[0]?.seq ?? Infinity
       for (const event of events) {
-        if (event.kind === "status" && event.payload.code === "long_wait" && typeof event.payload.message === "string") {
-          outgoing.push({ key: `status:${event.seq}`, text: event.payload.message })
+        if (event.kind === "status" && event.payload.code === "long_wait" && typeof event.payload.message === "string"
+          && event.seq < firstReply) {
+          outgoing.push({ seq: event.seq, key: `status:${event.seq}`, text: event.payload.message })
         }
       }
+      outgoing.sort((a, b) => a.seq - b.seq)
     }
     // One failed message must not hold back the rest, especially the final answer.
     let failure: unknown
