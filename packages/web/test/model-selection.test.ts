@@ -266,10 +266,10 @@ test("prefers direct family models over auto routers with family tokens in their
 })
 
 test("applies saved reasoning effort only when starting on the same model and the model still offers it", () => {
-  assert.equal(preferredEffortForModel("openai/gpt-5.4", "openai/gpt-5.4", "high"), "high")
+  assert.equal(preferredEffortForModel("openai/gpt-5.4", "openai/gpt-5.4", "high"), null)
   assert.equal(preferredEffortForModel("openai/gpt-5.4", "openai/gpt-5.4", "high", ["low", "high"]), "high")
   assert.equal(preferredEffortForModel("openai/gpt-5.4", "openai/gpt-5.4", "high", ["low"]), null)
   assert.equal(preferredEffortForModel("anthropic/claude-fable-5", "openai/gpt-5.4", "high", ["low", "high"]), null)
   assert.equal(preferredEffortForModel("openai/gpt-5.4", "openai/gpt-5.4", null, ["low", "high"]), null)
-  assert.equal(preferredEffortForModel("", "openai/gpt-5.4", "high"), null)
+  assert.equal(preferredEffortForModel("", "openai/gpt-5.4", "high", ["low", "high"]), null)
 })

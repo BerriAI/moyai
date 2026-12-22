@@ -370,6 +370,8 @@ function NewTaskDialog({
   hasPersonalDefault,
   preferredModelId,
   preferredReasoningEffort,
+  effortsRevision,
+  onSaveModelPreference,
   modelsLoading,
   personalDefaultStatus,
   modelError,
@@ -387,6 +389,8 @@ function NewTaskDialog({
   hasPersonalDefault?: boolean
   preferredModelId?: string
   preferredReasoningEffort?: ReasoningEffort | null
+  effortsRevision?: string | number | null
+  onSaveModelPreference?: (modelId: string, reasoningEffort: ReasoningEffort | null) => void
   modelsLoading: boolean
   personalDefaultStatus?: ReturnType<typeof draftPreferenceCatalogStatus>
   modelError: string
@@ -432,6 +436,8 @@ function NewTaskDialog({
 
   function selectModel(next: string) {
     setDraftChoice(current => ({ ...current, modelId: next }))
+    const keepEffort = next === preferredModelId ? preferredReasoningEffort ?? null : null
+    onSaveModelPreference?.(next, keepEffort)
   }
   const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null | undefined>(undefined)
   const [supportedEfforts, setSupportedEfforts] = React.useState<ReasoningEffort[] | undefined>(undefined)
@@ -580,8 +586,11 @@ function NewTaskDialog({
         )}
 
         {selectedModel && (
-          <EffortSelect modelId={selectedModel} value={resolvedDraftEffort} disabled={busy}
-            onEffortsChange={setSupportedEfforts} onChange={effort => setDraftEffort(effort)} />
+          <EffortSelect modelId={selectedModel} revision={effortsRevision} value={resolvedDraftEffort} disabled={busy}
+            onEffortsChange={setSupportedEfforts} onChange={effort => {
+              setDraftEffort(effort)
+              onSaveModelPreference?.(selectedModel, effort)
+            }} />
         )}
 
         {error && <ErrorNotice>{error}</ErrorNotice>}
@@ -599,6 +608,8 @@ export function KanbanBoard({
   hasPersonalDefault,
   preferredModelId,
   preferredReasoningEffort,
+  effortsRevision,
+  onSaveModelPreference,
   modelsLoading,
   personalDefaultStatus,
   modelError,
@@ -627,6 +638,8 @@ export function KanbanBoard({
   hasPersonalDefault?: boolean
   preferredModelId?: string
   preferredReasoningEffort?: ReasoningEffort | null
+  effortsRevision?: string | number | null
+  onSaveModelPreference?: (modelId: string, reasoningEffort: ReasoningEffort | null) => void
   modelsLoading: boolean
   personalDefaultStatus?: ReturnType<typeof draftPreferenceCatalogStatus>
   modelError: string
@@ -945,6 +958,8 @@ export function KanbanBoard({
         hasPersonalDefault={hasPersonalDefault}
         preferredModelId={preferredModelId}
         preferredReasoningEffort={preferredReasoningEffort}
+        effortsRevision={effortsRevision}
+        onSaveModelPreference={onSaveModelPreference}
         modelsLoading={modelsLoading}
         personalDefaultStatus={personalDefaultStatus}
         modelError={modelError}

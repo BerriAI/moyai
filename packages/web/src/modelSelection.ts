@@ -155,7 +155,7 @@ export function preferredEffortForModel(
   supportedEfforts?: readonly ReasoningEffort[],
 ): ReasoningEffort | null {
   if (!preferredReasoningEffort || !modelId || modelId !== preferredModelId) return null
-  if (supportedEfforts && !supportedEfforts.includes(preferredReasoningEffort)) return null
+  if (!supportedEfforts || !supportedEfforts.includes(preferredReasoningEffort)) return null
   return preferredReasoningEffort
 }
 

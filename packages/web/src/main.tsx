@@ -249,6 +249,29 @@ function App({ account, onAccountChange }: {
     if (activeSessionId) setSessionChoice({ harnessId: harness, modelId: modelFor(harness) ?? selectedModel })
     else setDraftChoice(selectDraftHarness(models, harness, draft))
   }
+  const preferenceSaveSeq = React.useRef(0)
+  const preferenceSaveQueue = React.useRef(Promise.resolve())
+  const persistModelPreference = React.useCallback((
+    modelId: string,
+    reasoningEffort: ReasoningEffort | null,
+    token = ++preferenceSaveSeq.current,
+    errorLabel: "model" | "effort" = "model",
+  ) => {
+    if (!account || !modelId || preferenceSaveSeq.current !== token) return
+    const owner = account.directoryId ?? account.subject ?? account.id
+    onAccountChange({ preferredModelId: modelId, preferredReasoningEffort: reasoningEffort })
+    preferenceSaveQueue.current = preferenceSaveQueue.current.then(async () => {
+      if (preferenceSaveSeq.current !== token) return
+      try {
+        await api.saveModelPreference(owner, modelId, reasoningEffort)
+      } catch {
+        if (preferenceSaveSeq.current === token) {
+          setSessionError(`Couldn’t save your ${errorLabel} choice for future sessions.`)
+        }
+      }
+    })
+  }, [account, onAccountChange])
+
   const setSelectedModel = async (modelId: string) => {
     if (activeSession?.isBotChat) {
       await switchSessionHarness(activeSession.harnessId, modelId)
@@ -259,9 +282,7 @@ function App({ account, onAccountChange }: {
     // The pick is also this person's starting model for new web and Slack sessions.
     if (!account) return
     const keepEffort = modelId === account.preferredModelId ? account.preferredReasoningEffort ?? null : null
-    onAccountChange({ preferredModelId: modelId, preferredReasoningEffort: keepEffort })
-    api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId, keepEffort)
-      .catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
+    persistModelPreference(modelId, keepEffort, ++preferenceSaveSeq.current, "model")
   }
   const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null | undefined>(undefined)
   const [supportedEfforts, setSupportedEfforts] = React.useState<ReasoningEffort[] | undefined>(undefined)
@@ -276,6 +297,7 @@ function App({ account, onAccountChange }: {
   const selectedEffort = activeSessionId && !switchingModel ? activeSession?.reasoningEffort ?? null : resolvedDraftEffort
   React.useEffect(() => setDraftEffort(undefined), [activeSessionId, selectedModel, gatewayRevision])
   const setSelectedEffort = async (reasoningEffort: ReasoningEffort | null) => {
+    const saveToken = ++preferenceSaveSeq.current
     if (!activeSessionId || switchingModel) {
       setDraftEffort(reasoningEffort)
     } else {
@@ -284,9 +306,7 @@ function App({ account, onAccountChange }: {
         ? { ...current, reasoningEffort: session.reasoningEffort } : current)
     }
     if (!account || activeSession?.isBotChat || !selectedModel) return
-    onAccountChange({ preferredModelId: selectedModel, preferredReasoningEffort: reasoningEffort })
-    api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, selectedModel, reasoningEffort)
-      .catch(() => setSessionError("Couldn’t save your effort choice for future sessions."))
+    persistModelPreference(selectedModel, reasoningEffort, saveToken, "effort")
   }
   const closeMobileSidebar = React.useCallback(() => setMobileOpen(false), [])
 
@@ -946,6 +966,7 @@ function App({ account, onAccountChange }: {
             selectedEffort={selectedEffort}
             onChangeEffort={setSelectedEffort}
             onEffortsChange={setSupportedEfforts}
+            effortsRevision={gatewayRevision}
             homeFolders={folders}
             homeFolderId={homeFolderId ?? null}
             onChangeHomeFolder={setHomeProject}
@@ -1009,6 +1030,8 @@ function App({ account, onAccountChange }: {
             hasPersonalDefault={Boolean(personalDefaults)}
             preferredModelId={account?.preferredModelId}
             preferredReasoningEffort={account?.preferredReasoningEffort}
+            effortsRevision={gatewayRevision}
+            onSaveModelPreference={(modelId, reasoningEffort) => persistModelPreference(modelId, reasoningEffort)}
             modelsLoading={modelsLoading}
             personalDefaultStatus={personalDefaultStatus}
             modelError={modelError}

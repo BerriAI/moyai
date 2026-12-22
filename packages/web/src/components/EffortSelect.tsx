@@ -11,6 +11,7 @@ export function effortLabel(effort: ReasoningEffort) {
 
 interface EffortSelectProps {
   modelId: string
+  revision?: string | number | null
   value: ReasoningEffort | null
   onChange: (value: ReasoningEffort | null) => void | Promise<void>
   onEffortsChange?: (efforts: ReasoningEffort[] | undefined) => void
@@ -22,7 +23,7 @@ interface EffortSelectProps {
  * and renders nothing when it takes none. The picked level rides on the session
  * (or the new-session draft); "default" hands control back to the model.
  */
-export function EffortSelect({ modelId, value, onChange, onEffortsChange, disabled }: EffortSelectProps) {
+export function EffortSelect({ modelId, revision, value, onChange, onEffortsChange, disabled }: EffortSelectProps) {
   const [efforts, setEfforts] = React.useState<ReasoningEffort[]>()
   const [open, setOpen] = React.useState(false)
   const group = React.useId()
@@ -49,7 +50,7 @@ export function EffortSelect({ modelId, value, onChange, onEffortsChange, disabl
       },
     )
     return () => controller.abort()
-  }, [modelId])
+  }, [modelId, revision])
 
   if (!efforts?.length) return null
   const selectedIndex = value ? efforts.indexOf(value) : -1
