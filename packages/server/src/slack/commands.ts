@@ -457,7 +457,7 @@ export class SlackSessionCommands {
     const scope = controlScope(request)
     if (!scope) return
     if (!session) {
-      // A mentioned !model, !agent or !profile opens the session instead (openingCommand).
+      // A mentioned !model, !harness or !profile opens the session instead (openingCommand).
       if (!command || ((request.isMention || direct) && opensSession(command))) return
       return opensSession(command)
         ? "Start a session in this thread first, or mention me with the command (like `@Moyai !model`) to start one."
