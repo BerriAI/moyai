@@ -1,0 +1,24 @@
+.sso-question, .sso-steps h2, .sso-check h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.sso-providers { display: grid; border: 1px solid var(--ui-border); border-radius: 10px; overflow: hidden; }
+.sso-providers button { display: flex; align-items: center; gap: 14px; min-height: 56px; padding: 14px 16px; text-align: left; font-weight: 560; }
+.sso-providers button + button { border-top: 1px solid var(--ui-border); }
+.sso-providers button:hover { background: var(--ui-hover); }
+.sso-providers button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.sso-providers button > span:nth-child(2) { flex: 1; min-width: 0; }
+.sso-logo { display: inline-flex; flex: none; }
+.sso-logo svg { width: 20px; height: 20px; }
+.sso-provider { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sso-provider strong, .sso-choice strong { font-weight: 560; }
+.sso-provider button { margin-left: auto; }
+.sso-provider a, .sso-steps a { text-decoration: underline; text-underline-offset: 3px; }
+.sso-steps { margin: 0; padding: 0; list-style: none; counter-reset: sso-step; }
+.sso-steps > li { display: grid; gap: 16px; counter-increment: sso-step; padding: 24px 0; }
+.sso-steps > li:first-child { padding-top: 0; }
+.sso-steps > li + li { border-top: 1px solid var(--ui-border); }
+.sso-steps > li > h2::before { content: counter(sso-step) ". "; }
+.sso-instructions { display: grid; gap: 6px; margin: 0; padding-left: 20px; list-style: decimal; font-size: 14px; }
+.sso-choice { display: grid; gap: 12px; margin: 0; padding: 0; border: 0; }
+.sso-choice label { display: flex; align-items: flex-start; gap: 10px; font-size: 14px; }
+.sso-choice input { margin-top: 3px; }
+.sso-choice small { display: block; color: var(--ui-muted); font-size: 13px; }
+.sso-check { display: grid; gap: 14px; padding: 16px; border: 1px solid var(--ui-border); border-radius: 10px; }

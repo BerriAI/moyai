@@ -137,7 +137,7 @@ export class SsoConfiguration {
     try {
       await this.build(settings).check()
     } catch {
-      throw new AccountError("Moyai could not read OpenID Connect discovery from this issuer. Check the issuer URL.", 400)
+      throw new AccountError("Moyai could not read OpenID Connect discovery from this issuer. Check the tenant ID or issuer URL.", 400)
     }
     await this.store.withDirectoryLock(async store => {
       if (replacesIssuer) await requirePasswordAdmin(store, switchMessage)
