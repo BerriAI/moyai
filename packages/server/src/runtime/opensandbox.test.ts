@@ -14,7 +14,7 @@ import pg from "pg"
 import { loadConfig, type AppConfig } from "../config.js"
 import { MemoryStore, PostgresStore } from "../db/store.js"
 import {
-  createSandboxProvider, OpenSandboxProvider, waitForReadyReserve, WarmPoolExhausted, type SandboxProvider,
+  createSandboxProvider, OpenSandboxProvider, waitForSandboxController, WarmPoolExhausted, type SandboxProvider,
 } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
 import { RuntimeSettings } from "./runtime-settings.js"
@@ -1261,12 +1261,12 @@ describe("OpenSandbox durable overflow queue", () => {
     assert.ok(coldCreates >= 2)
   })
 
-  it("opens the worker gate when the reserve verifies and stops waiting on shutdown", async () => {
+  it("opens the worker gate when the pool controller is ready and stops waiting on shutdown", async () => {
     let verify!: (ready: boolean) => void
     const verified = new Promise<boolean>(resolve => { verify = resolve })
-    const provider = { ready: () => verified } as unknown as SandboxProvider
+    const provider = { controllerReady: () => verified } as unknown as SandboxProvider
     const gate = new AbortController()
-    const waited = waitForReadyReserve(provider, gate.signal)
+    const waited = waitForSandboxController(provider, gate.signal)
     verify(true)
     assert.equal(await waited, true)
 
@@ -1276,18 +1276,18 @@ describe("OpenSandbox durable overflow queue", () => {
     let finishProbe!: (ready: boolean) => void
     const pending = new Promise<boolean>(resolve => { finishProbe = resolve })
     const blocked = {
-      ready: () => {
+      controllerReady: () => {
         enter()
         return pending
       },
     } as unknown as SandboxProvider
-    const held = waitForReadyReserve(blocked, aborting.signal)
+    const held = waitForSandboxController(blocked, aborting.signal)
     await entered
     aborting.abort()
     assert.equal(await held, false, "shutdown closes the gate even while the readiness probe is pending")
     finishProbe(true)
 
-    assert.equal(await waitForReadyReserve({} as SandboxProvider, new AbortController().signal), true,
+    assert.equal(await waitForSandboxController({} as SandboxProvider, new AbortController().signal), true,
       "providers without a ready gate are immediately ready")
   })
 })
