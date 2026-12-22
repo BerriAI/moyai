@@ -210,11 +210,11 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
               <BotDetails settings={theirs} showInstructions />
             </details>
             <div className="management-actions">
-              <Button disabled={busy} onClick={() => { const { updatedAt: _, ...settings } = theirs; void update(settings) }}>Use the workspace version</Button>
-              <Button variant="outline" disabled={busy} onClick={() => void update({ workspaceEdit: null })}>Keep my version for everyone</Button>
+              <Button disabled={busy} onClick={() => { const { updatedAt: expectedWorkspaceEdit, ...settings } = theirs; void update({ ...settings, expectedWorkspaceEdit }) }}>Use the workspace version</Button>
+              <Button variant="outline" disabled={busy} onClick={() => void update({ workspaceEdit: null, expectedWorkspaceEdit: theirs.updatedAt })}>Keep my version for everyone</Button>
             </div>
           </>}
-          {owner ? <BotSharing bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update} />
+          {owner ? <BotSharing bot={bot} canShareWithTeam={model.canShareWithTeam} busy={busy} update={update} refresh={() => void model.loadBot()} />
             : <p className="management-muted">{editable ? "Everyone in this workspace can edit this public bot’s general settings."
               : "You have chat access. Only the owner can edit this bot."}</p>}
           {error && !confirm && <ErrorNotice>{error}</ErrorNotice>}

@@ -63,7 +63,6 @@ import type {
   SkillPage,
   SkillPublication,
 } from "@moyai/shared"
-import { replacedVersion } from "@moyai/shared"
 
 export type { GitHubRepository, GitHubStatus } from "@moyai/shared"
 
@@ -385,9 +384,9 @@ export const api = {
     req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
-  updateBot: (bot: Bot, body: Partial<Bot> & { chatAccess?: BotChatAccessChange }) =>
+  updateBot: (bot: Bot, body: Partial<Bot> & { chatAccess?: BotChatAccessChange; expectedWorkspaceEdit?: string }) =>
     req<{ bot: Bot }>(`/api/bots/${encodeURIComponent(bot.id)}`, {
-      method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: replacedVersion(bot, body) }),
+      method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: bot.updatedAt }),
     }),
   deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE" }),
   openBotChat: (botId: string) => req<{ session: Session }>(`/api/bots/${botId}/chat`, { method: "POST" }),

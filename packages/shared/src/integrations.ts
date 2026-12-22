@@ -149,17 +149,6 @@ export function sharedBot(bot: Bot): Bot {
   return bot.visibility === "public" && bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
 }
 
-/**
- * The version a save must have been shown, on the sender's view of the bot. An owner's
- * save that discards the workspace version, directly or by leaving Public, is checked
- * against that version. Any other is checked against the bot's own, which no member's
- * save changes.
- */
-export function replacedVersion(bot: Bot, patch: Partial<Bot>) {
-  const keeps = (patch.visibility ?? bot.visibility) === "public" && patch.workspaceEdit !== null
-  return (keeps ? bot : sharedBot(bot)).updatedAt
-}
-
 export function botAvatarPreset(icon: Bot["avatarIcon"]): BotAvatarPreset {
   switch (icon) {
     case "code": return "fox"

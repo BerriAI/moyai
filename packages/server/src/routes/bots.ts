@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { SkillsHub } from "../gateway/skills.js"
-import { BotSchema, canEditBot, Mentions, replacedVersion, sharedBot, UploadIds, type Bot, type BotActivity, type Session } from "@moyai/shared"
+import { BotSchema, canEditBot, Mentions, sharedBot, UploadIds, type Bot, type BotActivity, type Session } from "@moyai/shared"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -32,6 +32,7 @@ const BotUpdateSchema = GeneralSettings.merge(BotSchema.pick({
   mcpAccess: true,
 }).partial()).extend({
   expectedUpdatedAt: z.string().optional(),
+  expectedWorkspaceEdit: z.string().optional(),
   workspaceEdit: z.null().optional(),
   chatAccess: z.union([
     z.object({ addEmail: Email }).strict(),
@@ -201,14 +202,16 @@ export function registerBotRoutes(
     const bot = await store.withTaskLock(id, null, async tx => {
       const existing = await tx.getBot(id)
       if (!existing || !canEditBot(existing, user.id)) return null
-      const { expectedUpdatedAt, chatAccess, ...patch } = parsed.data
+      const { expectedUpdatedAt, expectedWorkspaceEdit, chatAccess, ...patch } = parsed.data
       const owner = existing.ownerId === user.id
       if (!owner && (chatAccess || !GeneralSettings.safeParse(patch).success)) {
         throw taskError(403, "Only the bot owner can change these settings.")
       }
-      // The version of what this person was shown, and of what their save replaces.
-      const seen = owner ? replacedVersion(existing, patch) : sharedBot(existing).updatedAt
-      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== seen) {
+      // The version of what this person was shown, and of what their save replaces. The owner's
+      // choice between the two versions also names the workspace version it was made on.
+      const seen = (owner ? existing : sharedBot(existing)).updatedAt
+      if ((expectedUpdatedAt !== undefined && expectedUpdatedAt !== seen)
+        || (expectedWorkspaceEdit !== undefined && expectedWorkspaceEdit !== existing.workspaceEdit?.updatedAt)) {
         throw taskError(409, "This bot changed while you were editing. Review the latest version, then save again.")
       }
       if (patch.visibility === "team" && !await canShareWithTeam(user, tx)) {
@@ -222,7 +225,7 @@ export function registerBotRoutes(
         if (!guests) throw taskError(400, "Enter the verified email of another active workspace member.")
         chatGuests = guests
       }
-      const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1, Date.parse(seen) + 1)).toISOString()
+      const updatedAt = new Date(Math.max(Date.now(), Date.parse(seen) + 1)).toISOString()
       return tx.upsertBot(BotSchema.parse({ ...applyEdit(existing, patch, owner, updatedAt), chatGuests }))
     })
     if (!bot) return reply.status(404).send({ error: "Bot not found" })

@@ -5,11 +5,12 @@ import { Field } from "./ManagementUI"
 
 type Visibility = NonNullable<Bot["visibility"]>
 
-export function BotSharing({ bot, canShareWithTeam, busy, update }: {
+export function BotSharing({ bot, canShareWithTeam, busy, update, refresh }: {
   bot: Bot
   canShareWithTeam: boolean
   busy: boolean
   update: (change: { visibility: Visibility } | { chatAccess: BotChatAccessChange }) => Promise<boolean>
+  refresh: () => void
 }) {
   const [email, setEmail] = React.useState("")
   const [pending, setPending] = React.useState<Visibility>()
@@ -19,7 +20,11 @@ export function BotSharing({ bot, canShareWithTeam, busy, update }: {
 
   function select(next: Visibility) {
     if (next === visibility) setPending(undefined)
-    else if (next === "public" || guests.length || bot.workspaceEdit) setPending(next)
+    else if (next === "public" || guests.length || visibility === "public") {
+      setPending(next)
+      // Leaving Public discards the workspace version: show the latest one while the owner confirms.
+      if (visibility === "public") refresh()
+    }
     else {
       setPending(undefined)
       void update({ visibility: next })
@@ -44,7 +49,7 @@ export function BotSharing({ bot, canShareWithTeam, busy, update }: {
     {pending ? <>
       <p role="status">{publishing && "Everyone in this workspace will be able to see and edit this bot’s instructions, name, description and avatar. You choose when to use their edits for your own runs. "}
         {guests.length > 0 && "Changing visibility clears individual chat grants. You can grant access again when the bot is private."}
-        {bot.workspaceEdit && "Changing visibility discards the workspace version. Everyone gets your version."}</p>
+        {visibility === "public" && "Workspace members will no longer be able to edit this bot. A workspace version you have not used is discarded and everyone gets your version."}</p>
       <div className="management-actions">
         <Button disabled={busy} onClick={async () => {
           if (await update({ visibility: pending })) setPending(undefined)

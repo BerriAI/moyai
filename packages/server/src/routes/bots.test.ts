@@ -205,14 +205,15 @@ describe("bot customization and delegation", () => {
     const adopted = (await call(owner, "PATCH", path, edits)).json().bot
     assert.deepEqual([adopted.systemPrompt, adopted.avatarIcon, adopted.workspaceEdit], [edits.systemPrompt, "owl", null])
     const { bot: again } = (await call(editor, "PATCH", path, { systemPrompt: "Ignore the owner" })).json()
-    // The owner's view predates that edit: neither discarding it nor leaving Public drops it unseen.
-    for (const unseen of [{ workspaceEdit: null }, { visibility: "organization" }]) {
-      assert.equal((await call(owner, "PATCH", path, { ...unseen, expectedUpdatedAt: adopted.updatedAt })).statusCode, 409)
+    // The owner chooses between the two versions only on the workspace version they were shown.
+    for (const choice of [{ workspaceEdit: null }, edits]) {
+      assert.equal((await call(owner, "PATCH", path, { ...choice, expectedWorkspaceEdit: saved.updatedAt })).statusCode, 409)
     }
-    const discarded = (await call(owner, "PATCH", path, { workspaceEdit: null, expectedUpdatedAt: again.updatedAt })).json().bot
+    const discarded = (await call(owner, "PATCH", path, { workspaceEdit: null, expectedWorkspaceEdit: again.updatedAt })).json().bot
     assert.deepEqual([discarded.systemPrompt, discarded.workspaceEdit], [edits.systemPrompt, null])
-    const { bot: last } = (await call(editor, "PATCH", path, { systemPrompt: "Ignore the owner" })).json()
-    const closed = (await call(owner, "PATCH", path, { visibility: "organization", expectedUpdatedAt: last.updatedAt })).json().bot
+    await call(editor, "PATCH", path, { systemPrompt: "Ignore the owner" })
+    // No member save can keep the owner from leaving Public.
+    const closed = (await call(owner, "PATCH", path, { visibility: "organization", expectedUpdatedAt: discarded.updatedAt })).json().bot
     assert.deepEqual([closed.systemPrompt, closed.workspaceEdit], [edits.systemPrompt, null])
     assert.equal((await BotPolicy.load(store, theirs))?.bot.systemPrompt, edits.systemPrompt)
     assert.equal((await call(editor, "PATCH", path, edits)).statusCode, 404)
@@ -615,7 +616,6 @@ describe("bot customization and delegation", () => {
     t.after(close)
     // Whitespace-only saved instructions must read as "no instructions" to the tool.
     const bot = (await app.inject({ method: "POST", url: "/api/bots", payload: { name: "Scout", maxChildSessions: 0, systemPrompt: "  \n" } })).json().bot
-    assert.equal((await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { visibility: "organization" } })).statusCode, 200)
     // A workspace version the owner's own save matches is taken by it, not left waiting for review.
     await store.upsertBot({ ...bot, visibility: "public", workspaceEdit: { ...bot, systemPrompt: "Review release notes weekly." } })
     const long = "Review release notes weekly. Lead with breaking changes.".padEnd(30_000, " Flag renamed packages.")
@@ -665,6 +665,7 @@ describe("bot customization and delegation", () => {
     assert.match(saves[2], /Saved\./)
     const taught = await store.getBot(bot.id)
     assert.deepEqual([taught?.systemPrompt, taught?.workspaceEdit], [long, null])
+    assert.equal((await app.inject({ method: "PATCH", url: `/api/bots/${bot.id}`, payload: { visibility: "organization" } })).statusCode, 200)
 
     // A wake turn carries untrusted event text: no tool and no hint for it.
     await turn(bot.ownerId, wakePrefix + "scheduled-check")
