@@ -4,8 +4,8 @@
 }
 
 .effort-menu {
-  width: 220px;
-  padding: 12px 14px;
+  width: 240px;
+  padding: 12px 14px 14px;
 }
 
 .effort-head {
@@ -17,7 +17,7 @@
 
 .effort-current {
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--ui-accent);
 }
 
@@ -56,79 +56,72 @@
   white-space: nowrap;
 }
 
+/* Codex-style slider: a thick pill rail with the stops inside it, a blue fill
+   up to the chosen stop and a large white thumb riding over the rail edges. */
 .effort-track {
   position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin: 12px 2px 4px;
-  height: 20px;
+  height: 28px;
+  margin: 14px 0 2px;
 }
 
 .effort-rail,
 .effort-fill {
   position: absolute;
   left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  height: 8px;
-  border-radius: 4px;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 999px;
   pointer-events: none;
 }
 
 .effort-rail {
   right: 0;
-  background: var(--ui-hover);
+  background: var(--ui-secondary);
 }
 
 .effort-fill {
-  background: var(--ui-accent);
+  background: var(--ui-primary);
 }
 
 .effort-stop {
-  position: relative;
+  position: absolute;
+  top: 50%;
   z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: none;
   background: none;
   cursor: pointer;
+  transform: translate(-50%, -50%);
 }
 
 .effort-stop .effort-dot {
-  width: 4px;
-  height: 4px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: var(--ui-muted);
-  transition: transform 0.1s ease;
+  transition: transform 0.12s ease-out;
 }
 
 .effort-stop.reached .effort-dot {
-  background: color-mix(in srgb, var(--ui-accent) 40%, white);
+  background: rgb(255 255 255 / 0.65);
 }
 
 .effort-stop.selected .effort-dot {
-  width: 16px;
-  height: 16px;
-  background: white;
-  box-shadow: 0 1px 3px rgb(0 0 0 / 0.35);
+  width: 28px;
+  height: 28px;
+  background: #fff;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.3);
 }
 
 .effort-stop:hover .effort-dot {
-  transform: scale(1.5);
+  transform: scale(1.6);
 }
 
 .effort-stop.selected:hover .effort-dot {
   transform: none;
-}
-
-.effort-ends {
-  display: flex;
-  justify-content: space-between;
-  font-size: 11px;
-  color: var(--ui-muted);
 }

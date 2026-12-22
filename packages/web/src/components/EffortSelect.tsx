@@ -9,6 +9,11 @@ export function effortLabel(effort: ReasoningEffort) {
   return effort === "xhigh" ? "Extra high" : effort[0].toUpperCase() + effort.slice(1)
 }
 
+/** Fraction along the track for a stop, with the lone stop of a one-level model centered. */
+function position(index: number, count: number) {
+  return count > 1 ? index / (count - 1) : 0.5
+}
+
 interface EffortSelectProps {
   modelId: string
   value: ReasoningEffort | null
@@ -62,20 +67,17 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
         <div className="effort-model" title={modelId}>{modelId}</div>
         <div className="effort-track" role="radiogroup" aria-label="Reasoning effort" id={group}>
           <span className="effort-rail" aria-hidden />
-          {selectedIndex >= 0 && efforts.length > 1 &&
-            <span className="effort-fill" aria-hidden style={{ width: `${(selectedIndex / (efforts.length - 1)) * 100}%` }} />}
+          {selectedIndex >= 0 &&
+            <span className="effort-fill" aria-hidden style={{ width: `calc(16px + (100% - 32px) * ${position(selectedIndex, efforts.length)})` }} />}
           {efforts.map((effort, index) => (
             <button key={effort} type="button" role="radio" aria-checked={effort === value}
               aria-label={effortLabel(effort)} title={effortLabel(effort)}
               className={`effort-stop${selectedIndex >= 0 && index <= selectedIndex ? " reached" : ""}${effort === value ? " selected" : ""}`}
+              style={{ left: `calc(16px + (100% - 32px) * ${position(index, efforts.length)})` }}
               onClick={() => void onChange(effort)}>
               <span className="effort-dot" aria-hidden />
             </button>
           ))}
-        </div>
-        <div className="effort-ends" aria-hidden>
-          <span>{effortLabel(efforts[0])}</span>
-          <span>{effortLabel(efforts[efforts.length - 1])}</span>
         </div>
       </Popover.Content>
     </Popover.Portal>
