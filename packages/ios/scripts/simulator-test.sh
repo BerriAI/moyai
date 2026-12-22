@@ -36,18 +36,19 @@ xcrun simctl status_bar "$UDID" override --time 9:41 --dataNetwork wifi --wifiBa
 DESTINATION="platform=iOS Simulator,id=$UDID"
 xcodebuild build-for-testing -project Moyai.xcodeproj -scheme Moyai -destination "$DESTINATION" -derivedDataPath "$OUT/DerivedData" -quiet
 
-xcodebuild test-without-building -project Moyai.xcodeproj -scheme Moyai -destination "$DESTINATION" \
-  -derivedDataPath "$OUT/DerivedData" -only-testing:MoyaiTests -resultBundlePath "$OUT/unit.xcresult" \
-  TEST_RUNNER_MOYAI_TEST_SERVER="http://localhost:$PORT"
+# xcodebuild passes TEST_RUNNER_-prefixed environment variables on to the tests.
+STATUS=0
+TEST_RUNNER_MOYAI_TEST_SERVER="http://localhost:$PORT" xcodebuild test-without-building -project Moyai.xcodeproj -scheme Moyai \
+  -destination "$DESTINATION" -derivedDataPath "$OUT/DerivedData" -only-testing:MoyaiTests -resultBundlePath "$OUT/unit.xcresult" \
+  || STATUS=$?
 
 rm -f "$OUT/demo.mov"
 xcrun simctl io "$UDID" recordVideo --codec h264 --force "$OUT/demo.mov" &
 RECORDER=$!
 sleep 2
-STATUS=0
-xcodebuild test-without-building -project Moyai.xcodeproj -scheme Moyai -destination "$DESTINATION" \
-  -derivedDataPath "$OUT/DerivedData" -only-testing:MoyaiUITests -resultBundlePath "$OUT/ui.xcresult" \
-  TEST_RUNNER_MOYAI_TEST_SERVER_ADDRESS="localhost:$PORT" || STATUS=$?
+TEST_RUNNER_MOYAI_TEST_SERVER_ADDRESS="localhost:$PORT" xcodebuild test-without-building -project Moyai.xcodeproj -scheme Moyai \
+  -destination "$DESTINATION" -derivedDataPath "$OUT/DerivedData" -only-testing:MoyaiUITests -resultBundlePath "$OUT/ui.xcresult" \
+  || STATUS=$?
 sleep 1
 kill -INT $RECORDER
 wait $RECORDER || true

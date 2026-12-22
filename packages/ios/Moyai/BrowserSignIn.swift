@@ -168,7 +168,17 @@ final class LoopbackSignIn: @unchecked Sendable {
       "Referrer-Policy: no-referrer", "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'",
       "Content-Length: \(Data(body.utf8).count)", "Connection: close",
     ].joined(separator: "\r\n")
-    connection.send(content: Data((head + "\r\n\r\n" + body).utf8), completion: .contentProcessed { _ in connection.cancel() })
+    // End our side, then wait for the browser to close its side. Cancelling now would reset the reply before it's read.
+    connection.send(
+      content: Data((head + "\r\n\r\n" + body).utf8), contentContext: .finalMessage, isComplete: true,
+      completion: .contentProcessed { [weak self] _ in self?.drain(connection) })
+    queue.asyncAfter(deadline: .now() + 5) { connection.cancel() }
+  }
+
+  private func drain(_ connection: NWConnection) {
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] _, _, done, error in
+      if done || error != nil { connection.cancel() } else { self?.drain(connection) }
+    }
   }
 
   /// Call on `queue`.
