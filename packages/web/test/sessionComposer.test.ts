@@ -1039,6 +1039,35 @@ test("a member's edit of a public bot survives another member saving first", asy
   assert.equal(form(), null)
 })
 
+test("the owner's choice between versions names the workspace version shown, and leaving Public does not", async t => {
+  const { bot, chat } = botChat()
+  const { name, description, avatarIcon, avatarColor } = bot
+  const member = { name, description, avatarIcon, avatarColor, systemPrompt: "Member text", updatedAt: "2026-01-02T00:00:00.000Z" }
+  let workspaceEdit: typeof member | undefined
+  const patches: Record<string, unknown>[] = []
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/bots") return Response.json({ bots: [{ ...bot, visibility: "public", workspaceEdit }] })
+    if (init?.method !== "PATCH") return Response.json({ work: [], workCount: 0, pendingApprovals: [] })
+    patches.push(JSON.parse(String(init.body)))
+    return Response.json({ error: "This bot changed while you were editing." }, { status: 409 })
+  })
+  const { window, container, render } = await sessionView(t)
+  await render(false, chat("alex"))
+  await clickButton(container, "Settings")
+  // A member saves after the owner's settings loaded. Leaving Public asks first and shows that edit.
+  workspaceEdit = member
+  const select = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
+  await act(async () => { select.value = "private"; select.dispatchEvent(new window.Event("change", { bubbles: true })) })
+  assert.equal(patches.length, 0)
+  assert.match(document.querySelector('[role="dialog"]')!.textContent, /Member text.*A workspace version you have not used is discarded/s)
+  for (const label of ["Keep my version for everyone", "Use the workspace version", "Change visibility"]) await clickButton(document, label)
+  assert.deepEqual(patches.map(patch => [patch.expectedUpdatedAt, patch.expectedWorkspaceEdit, patch.workspaceEdit, patch.systemPrompt, patch.visibility]), [
+    [bot.updatedAt, member.updatedAt, null, undefined, undefined],
+    [bot.updatedAt, member.updatedAt, undefined, "Member text", undefined],
+    [bot.updatedAt, undefined, undefined, undefined, "private"],
+  ])
+})
+
 test("hiding details preserves the repository, PR draft and newly opened PR", async t => {
   const session = { ...botChat().chat("alex"), isBotChat: false, botId: null, sandboxId: "sandbox" }
   const repositories = ["first", "second"].map(path => ({

@@ -204,7 +204,7 @@ export function registerBotRoutes(
       if (!existing || !canEditBot(existing, user.id)) return null
       const { expectedUpdatedAt, expectedWorkspaceEdit, chatAccess, ...patch } = parsed.data
       const owner = existing.ownerId === user.id
-      if (!owner && (chatAccess || !GeneralSettings.safeParse(patch).success)) {
+      if (!owner && (chatAccess || expectedWorkspaceEdit !== undefined || !GeneralSettings.safeParse(patch).success)) {
         throw taskError(403, "Only the bot owner can change these settings.")
       }
       // The version of what this person was shown, and of what their save replaces. The owner's

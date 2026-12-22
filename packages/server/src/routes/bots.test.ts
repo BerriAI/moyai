@@ -189,7 +189,7 @@ describe("bot customization and delegation", () => {
     assert.equal((await call(editor, "PATCH", path, { expectedUpdatedAt: published.updatedAt, name: "Stale" })).statusCode, 409)
     assert.equal((await call(editor, "PATCH", path, {})).json().bot.updatedAt, saved.updatedAt)
     for (const denied of [{ visibility: "private" }, { enabled: false }, { mcpAccess: [] }, { modelId: "other" }, { harnessId: "other" },
-      { blueprintId: "portable-default" }, { maxChildSessions: 50 }, { workspaceEdit: null }, { chatAccess: { addEmail: editor.email } }]) {
+      { blueprintId: "portable-default" }, { maxChildSessions: 50 }, { workspaceEdit: null }, { expectedWorkspaceEdit: saved.updatedAt }, { chatAccess: { addEmail: editor.email } }]) {
       assert.equal((await call(editor, "PATCH", path, { ...denied, name: "Forbidden" })).statusCode, 403)
     }
     assert.equal((await call(editor, "DELETE", path)).statusCode, 404)
