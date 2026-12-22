@@ -87,8 +87,9 @@ async function fixture(
     const events = controls.stream.length ? controls.stream : [{ type: "complete", text: "" }]
     return new Response(events.map(event => JSON.stringify(event) + "\n").join(""))
   })
+  const gateway = new LiteLLMGateway(config)
   const sessions = new SessionOrchestrator(
-    config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config), undefined,
+    config, store, sandboxes, createCheckpointStorage(config), gateway, undefined,
     async (...args) => {
       if (controls.unavailable || controls.offlineTools) throw new Error("MCP unavailable")
       return tools.forTurn(...args)
@@ -294,7 +295,7 @@ async function fixture(
     assert.equal((await store.getRun(runId))?.status, "completed")
     return store.listEvents(sessionId)
   }
-  return { store, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files, tools, turns, receive }
+  return { store, gateway, start, complete, workspace, sessions, call, rpc, sends, notices, link, join, controls, app, files, tools, turns, receive }
 }
 
 test("Slack tools classify platform access denials without exposing provider codes", async t => {
@@ -1643,6 +1644,53 @@ test("Slack uploads wait for the thread share without publishing again", async t
   assert.equal(files.posts.length, 1)
 })
 
+test("a requested file posts at the channel root and obeys later corrections", async t => {
+  const { app, start, files, store, sends } = await fixture(t)
+  const { slackToken, sessionId, runId } = await start()
+  let duringTransfer = async () => {}
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    await new Request(url, init).text()
+    await duringTransfer()
+    return new Response("ok")
+  })
+  const upload = async (requestId: number, target: object) => {
+    const metadata = Buffer.from(JSON.stringify({ requestId, filename: "plot.png", text: "Shipped", ...target }))
+    const payload = Buffer.concat([metadata, Buffer.from("plot")])
+    return (await app.inject({
+      method: "POST", url: "/api/internal/slack/upload", payload,
+      headers: {
+        authorization: "Bearer " + slackToken, "content-type": "application/vnd.moyai.slack-file",
+        "content-length": String(payload.length), "x-moyai-upload-length": String(metadata.length),
+      },
+    })).statusCode
+  }
+
+  assert.equal(await upload(1, { topLevel: true, threadTs: "1700.123" }), 403)
+  assert.equal(await upload(2, { topLevel: true, channel: "C5" }), 403)
+  assert.equal(files.posts.length, 0)
+  assert.equal(await upload(3, { topLevel: true }), 409, "a thread share does not prove a root post")
+  files.uploadThread = ""
+  assert.equal(await upload(3, { topLevel: true }), 200)
+  assert.equal(files.posts.length, 1)
+  assert.equal(files.posts[0].channel_id, "C1")
+  assert.equal("thread_ts" in files.posts[0], false)
+  assert.equal(files.posts[0].initial_comment, "Shipped")
+
+  const source = (await store.turnStart(sessionId, runId))!.source as Record<string, string>
+  const correct = async (ts: string) => {
+    await store.appendEvent(sessionId, runId, "user_message", { source: { ...source, ts }, text: "Use <#C5> instead." })
+  }
+  await correct("1700.125")
+  assert.equal(await upload(4, { topLevel: true }), 403)
+  assert.equal(files.posts.length, 1)
+  assert.equal(await upload(5, { topLevel: true, requestTs: "1700.125" }), 200)
+  assert.equal(files.posts.length, 2)
+  duringTransfer = () => correct("1700.126")
+  assert.equal(await upload(6, { topLevel: true, requestTs: "1700.125" }), 403)
+  assert.equal(files.posts.length, 2, "a correction during the transfer stops publication")
+  assert.equal(sends.length, 0)
+})
+
 test("Slack uploads wait past 2s for large-file shares to appear without publishing again", async t => {
   const { app, start, files } = await fixture(t)
   const turn = await start()
@@ -2913,6 +2961,57 @@ test("incoming files use the active run grant in every authenticated deployment"
   }
 })
 
+test("Slack connector consent resumes with fresh, scoped tools without another message", async t => {
+  const { store, gateway, sessions, turns, complete, start, workspace, controls } = await fixture(t, undefined, "channel", {
+    hasActiveGrant: async id => id === actor.userId,
+    account: async id => ({
+      user: { id, teamId: actor.teamId, email: "", name: "Owner", role: "member" }, revision: "test-sign-in",
+    }),
+  }, true)
+  const first = await start()
+  const { sessionId, runId: originRunId } = first
+  const source = (await store.turnStart(sessionId, originRunId))!.source as Record<string, string>
+  await complete()
+  const delegated = new LiteLLMGateway(config, {
+    account: async (id: string) => ({ revision: "test-sign-in", user: { subject: id } }),
+    publicUrl: config.publicUrl,
+    seal: (purpose: string, value: { userId: string; connectorId?: string }) =>
+      `${purpose}:${value.userId}:${value.connectorId}`,
+  } as unknown as NonNullable<LiteLLMGateway["login"]>)
+  t.mock.method(gateway, "runnerAccess", delegated.runnerAccess.bind(delegated))
+  const replies: string[] = []
+  t.mock.method(workspace, "prepareReply", async () => async (target: object, text: string) => {
+    assert.deepEqual(target, { channel: "C1", threadTs: "1700.123", senderId: "U2" })
+    replies.push(text)
+    return "1800.100"
+  })
+  controls.stream = [{ type: "complete", text: "Updated the issue." }]
+  const consent = {
+    id: "consent", sessionId, originRunId, ...actor, connectorId: "linear",
+    slack: { linkId: source.linkId, senderId: source.senderId },
+    prompt: "Continue the waiting task.", dueAt: new Date().toISOString(),
+  }
+  await store.saveWake(consent)
+  await sessions.wakes.tick()
+  for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
+  const wake = turns[1]
+  assert.equal(wake.gatewayMcpToken, "run-mcp:owner:linear")
+  assert.ok(wake.gatewayMcpScope)
+  assert.equal(wake.slackScope, "wake")
+  assert.equal(wake.gatewayScriptToken, undefined)
+  assert.equal(wake.orchestration, undefined)
+  assert.equal(wake.sessionLookup, undefined)
+  assert.deepEqual(wake.personalSecrets, {})
+  await complete(wake)
+  await workspace.recover()
+  assert.ok(replies.includes("Updated the issue."))
+
+  await store.saveWake({ ...consent, id: "stale", slack: { ...consent.slack, linkId: "previous-link" } })
+  await sessions.wakes.tick()
+  assert.deepEqual(await store.sessionWakes({ sessionId }), [])
+  assert.equal(turns.length, 2)
+})
+
 for (const origin of ["channel", "dm"] as const) {
   test(`an owner-scheduled ${origin} timer retains the linked sender's tools`, async t => {
     const { store, sessions, turns, complete, start, controls, rpc, sends } = await fixture(t, undefined, origin, {
@@ -2934,14 +3033,18 @@ for (const origin of ["channel", "dm"] as const) {
     }
     await sessions.wakes.schedule(session, (await store.getRun(first.runId))!, "Send results to <#C6> and <@U3>", { delaySeconds: 30 })
     await complete()
-    let finish!: () => void
-    controls.body = new ReadableStream({ start(controller) {
-      finish = () => {
-        controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Done." }) + "\n"))
-        controller.close()
-      }
-    } })
+    let finish = () => {}
     t.after(() => finish())
+    const hold = () => {
+      controls.body = new ReadableStream({ start(controller) {
+        finish = () => {
+          controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: "complete", text: "Done." }) + "\n"))
+          controller.close()
+          finish = () => {}
+        }
+      } })
+    }
+    hold()
     await sessions.wakes.tick(new Date(Date.now() + 60_000))
     for (let i = 0; i < 100 && turns.length < 2; i++) await delay(5)
     const wake = turns[1]
@@ -2958,6 +3061,22 @@ for (const origin of ["channel", "dm"] as const) {
     assert.ok((await post(2, "U3")).isError)
     assert.equal((await post(3, "C5")).isError, undefined)
     assert.deepEqual(sends.map(s => s.channel), ["C5"])
+
+    // A timer this wake schedules keeps the same tools and the same recipients.
+    await sessions.wakes.schedule(session, (await store.getRun(wake.runId))!, "Send results to <#C6>", { delaySeconds: 30 })
+    finish()
+    for (let i = 0; i < 200 && !(await store.getRun(wake.runId))?.finishedAt; i++) await delay(5)
+    hold()
+    await sessions.wakes.tick(new Date(Date.now() + 120_000))
+    for (let i = 0; i < 100 && turns.length < 3; i++) await delay(5)
+    const chained = turns[2]
+    assert.equal(chained.initiatorUserId, actor.userId)
+    assert.ok(chained.slackToken)
+    assert.equal(chained.slackScope, first.slackScope)
+    const send = async (id: number, channel: string) =>
+      (await rpc(id, "send_message", { channel, text: "Checked again." }, chained.slackToken)).json().result
+    assert.ok((await send(4, "C6")).isError)
+    assert.equal((await send(5, "C5")).isError, undefined)
   })
 }
 
@@ -3357,6 +3476,14 @@ test("managed bot installation and signed mentions keep public threads separate 
   await store.upsertBot({ ...bot, enabled: false })
   assert.equal((await app.inject({ method: "GET", url: image.pathname + image.search })).statusCode, 404)
   await store.upsertBot(bot)
+  // Setting commands get an answer from the bot, never a turn or a changed model.
+  const answered = controls.ephemeralAuthors.length
+  const started = turns.length
+  assert.equal(await send("app_mention", undefined, undefined, "1700.126", "<@U42> !model gpt-6"), 200)
+  for (let i = 0; i < 100 && controls.ephemeralAuthors.length === answered; i++) await delay(5)
+  assert.equal(controls.ephemeralAuthors.length, answered + 1)
+  assert.equal(turns.length, started)
+  assert.equal((await store.getSession(turn.sessionId))!.modelId, thread.modelId)
   // After the Slack turn ends, a private message cannot start a task that
   // silently loses its destination or publishes to a past thread.
   await assert.rejects(sessions.startWebTurn({
@@ -3543,7 +3670,7 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   await workspace.recover()
   assert.deepEqual(notices, [])
   await managed.saveAccess(owner, bot.id, { ...revoked, audience: "shared" })
-  await send({ ts: "1800.104" })
+  await send({ ts: "1800.104", thread_ts: "1800.103" })
   for (let i = 0; i < 100 && !notices.length; i++) await delay(5)
   assert.deepEqual(notices, ["Answer."])
   assert.equal(turns[1].sessionId, dm.id)
@@ -3560,7 +3687,7 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   assert.deepEqual(notices, ["Answer.", "Answer.", "Answer."])
   await send({ ts: "1800.205", subtype: "message_changed" })
   await send({ ...room, ts: "1800.206", subtype: "message_deleted" })
-  await send({ ts: "1800.207", subtype: "file_share", text: "Check the attachment", files: [{ id: "F1" }] })
+  await send({ ts: "1800.207", thread_ts: "1800.103", subtype: "file_share", text: "Check the attachment", files: [{ id: "F1" }] })
   for (let i = 0; i < 100 && notices.length < 4; i++) await delay(5)
   await send({ ...room, ts: "1800.208", subtype: "thread_broadcast", text: "Broadcast follow-up" })
   for (let i = 0; i < 100 && notices.length < 5; i++) await delay(5)

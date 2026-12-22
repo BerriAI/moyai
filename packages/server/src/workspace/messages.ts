@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import { DEFAULT_HARNESSES, resolveSessionPreference, type InputFiles, type Session, type SessionEvent } from "@moyai/shared"
+import { DEFAULT_HARNESSES, readableTitle, resolveSessionPreference, type InputFiles, type Session, type SessionEvent } from "@moyai/shared"
 import type { AgentChatReply, ChatSurfaceId } from "../agentchat/types.js"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
@@ -162,6 +162,9 @@ export interface WorkspaceContext {
   route?(sender: SenderProfile): Promise<ConversationRoute | string | undefined>
   anonymousRoute?(): Promise<ConversationRoute | undefined>
   promptAnonymousLink?(): Promise<void>
+  /** Why the session's next turn is certain to fail; the reply replaces the turn. */
+  turnProblem?(owner: SenderProfile, session: Session): Promise<string | undefined>
+  onRefused?(): void
   linkId?: string | null
   admitted?(): Promise<void>
   onDecision?(reason: "sender_unlinked" | "needs_sign_in" | "link_changed" | "duplicate_message" | "admission_expired"
@@ -444,7 +447,7 @@ export class WorkspaceMessages {
 
   /** Existing conversation grants are authoritative, including sessions predating source metadata. */
   async conversations(installation: string, owner: Pick<AuthUser, "id" | "teamId">) {
-    const result: Array<{ sessionId: string; senderId: string; conversationId: string }> = []
+    const result: Array<{ sessionId: string; senderId: string; conversationId: string; openingMessageId?: string }> = []
     const senders = `${this.channel.id}:sender:${installation}:`
     for (const { key, encrypted } of await this.store.listGatewayGrants(senders)) {
       const account = this.box.open<SenderLink>(key, encrypted)?.account
@@ -453,8 +456,10 @@ export class WorkspaceMessages {
       const senderId = key.slice(senders.length)
       const prefix = `${this.channel.id}:conversation:${installation}:${senderId}:${owner.id}:`
       for (const grant of await this.store.listGatewayGrants(prefix)) {
-        const binding = this.box.open<{ id: string }>(grant.key, grant.encrypted)
-        if (binding) result.push({ sessionId: binding.id, senderId, conversationId: grant.key.slice(prefix.length) })
+        const binding = this.box.open<{ id: string; openingMessageId?: string }>(grant.key, grant.encrypted)
+        if (binding) result.push({
+          sessionId: binding.id, senderId, conversationId: grant.key.slice(prefix.length), openingMessageId: binding.openingMessageId,
+        })
       }
     }
     return result
@@ -504,7 +509,9 @@ export class WorkspaceMessages {
         return held ?? this.box.seal(slot(toSessionId), { conversationId })
       })
       if (!rebound) return raw
-      if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async () => null)
+      // A DM thread can share its session with the main chat, which keeps its own claim.
+      if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async held =>
+        this.box.open<{ conversationId: string }>(slot(fromSessionId), held)?.conversationId === conversationId ? null : held)
       await onBound?.(tx)
       return this.box.seal(key, { ...binding, id: toSessionId })
     })
@@ -994,7 +1001,7 @@ export class WorkspaceMessages {
         // Opening with only a model named is the person's own pick; saved first so a retry completes both.
         if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         session = await this.sessions.createSession({
-          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
+          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${readableTitle(prompt, 48) || "New session"}`,
           ...defaults,
           ...personal,
           ...selection,
@@ -1032,6 +1039,7 @@ export class WorkspaceMessages {
         }
       }
       const deadline = Date.now() + turnWaitMs
+      let checked: { settings: string; problem?: string } | undefined
       let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
       for (;;) {
         if (signal.aborted) return context.onDecision?.("shutdown", "ignored")
@@ -1101,6 +1109,17 @@ export class WorkspaceMessages {
               if (outcome === "injected") return context.onDecision?.("direction_injected", "admitted", { sessionId: session.id })
               if (outcome === "pending") throw new SessionBusy()
               if (outcome === "uncertain") return "I couldn’t confirm this direction. Check the session before sending it again."
+            }
+            // A message steered into a running turn above needs no new model or harness.
+            // Loading the catalog takes time, so go around once more to repeat the access checks.
+            const settings = JSON.stringify([session.id, session.harnessId, session.modelId])
+            if (context.turnProblem && checked?.settings !== settings) {
+              checked = { settings, problem: await context.turnProblem(owner, session) }
+              continue
+            }
+            if (checked?.problem) {
+              context.onRefused?.()
+              return checked.problem
             }
             started = await this.sessions.startTurn(turn)
             if (anonymous) await context.promptAnonymousLink?.().catch(() => {})

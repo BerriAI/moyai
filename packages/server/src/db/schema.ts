@@ -1,5 +1,5 @@
 import { pgTable, text, bigint, integer, boolean, jsonb, timestamp, uniqueIndex, primaryKey } from "drizzle-orm/pg-core"
-import type { BoardStage, Bot, Run, Session, UserRole } from "@moyai/shared"
+import type { BoardStage, Bot, PermissionMode, Run, Session, UserRole } from "@moyai/shared"
 
 // IANA zone names are plain identifiers, so they can be inlined into the
 // bootstrap SQL below; anything unexpected falls back to UTC.
@@ -28,6 +28,7 @@ export const sessionsTable = pgTable("sessions", {
   modelId: text("model_id").notNull(),
   reasoningEffort: text("reasoning_effort").$type<Session["reasoningEffort"]>(),
   runtimeProfile: text("runtime_profile").notNull().default("portable"),
+  permissionMode: text("permission_mode").$type<PermissionMode>().notNull().default("yolo"),
   status: text("status").notNull().default("idle"),
   boardStage: text("board_stage").$type<BoardStage>(),
   backlogDraft: jsonb("backlog_draft").$type<NonNullable<Session["backlogDraft"]>>(),
@@ -107,6 +108,8 @@ export const approvalsTable = pgTable("approvals", {
   status: text("status").notNull().default("pending"),
   decidedBy: text("decided_by"),
   decidedAt: timestamp("decided_at", { withTimezone: true }),
+  // The decider chose Always allow; durable delivery forwards it to the runner.
+  always: boolean("always").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 })
 
@@ -118,6 +121,8 @@ export const botsTable = pgTable("bots", {
   avatarColor: text("avatar_color").$type<Bot["avatarColor"]>().notNull().default("original"),
   ownerId: text("owner_id").notNull(),
   visibility: text("visibility").$type<NonNullable<Bot["visibility"]>>().notNull().default("private"),
+  chatGuests: jsonb("chat_guests").$type<NonNullable<Bot["chatGuests"]>>().notNull().default([]),
+  workspaceEdit: jsonb("workspace_edit").$type<NonNullable<Bot["workspaceEdit"]>>(),
   mcpAccess: jsonb("mcp_access").$type<NonNullable<Bot["mcpAccess"]>>().notNull().default("all"),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
@@ -332,6 +337,7 @@ $$`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS sandbox_boot_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_restart_notice TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS permission_mode TEXT NOT NULL DEFAULT 'yolo'`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_bot_chat ON sessions(user_id, bot_id) WHERE is_bot_chat`,
 `CREATE UNIQUE INDEX IF NOT EXISTS sessions_task_key ON sessions(task_key) WHERE task_key IS NOT NULL`,
@@ -388,6 +394,7 @@ $$`,
 )`,
 `CREATE INDEX IF NOT EXISTS web_uploads_session ON web_uploads(session_id, id)`,
 `CREATE INDEX IF NOT EXISTS web_uploads_id ON web_uploads(id)`,
+`ALTER TABLE web_uploads ADD COLUMN IF NOT EXISTS staged BOOLEAN NOT NULL DEFAULT false`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
@@ -548,6 +555,7 @@ WHERE kind = 'preview_published'`,
   decided_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
+`ALTER TABLE approvals ADD COLUMN IF NOT EXISTS always BOOLEAN NOT NULL DEFAULT FALSE`,
 `CREATE TABLE IF NOT EXISTS bots (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -566,6 +574,8 @@ WHERE kind = 'preview_published'`,
 )`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'moyai'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS chat_guests JSONB NOT NULL DEFAULT '[]'::jsonb`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS workspace_edit JSONB`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS mcp_access JSONB NOT NULL DEFAULT '"all"'::jsonb`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,

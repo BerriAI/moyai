@@ -22,7 +22,8 @@ export async function activeCredentialGrant(store: Store, grant: CredentialGrant
 }
 
 export function humanRunPrincipal(run: Run) {
-  return run.initiatorSource === "automation" ? null : run.initiatorUserId ?? null
+  // Connector consent binds the relay to the owner, not a new human turn.
+  return run.initiatorSource === "automation" || run.initiatorSource === "connector" ? null : run.initiatorUserId ?? null
 }
 
 /**
