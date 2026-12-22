@@ -65,9 +65,17 @@ createInterface({ input: process.stdin }).on("line", async line => {
     } })
     return
   }
+  // Every Claude turn sets its permission mode; a separate log keeps it out of the lifecycle assertions.
+  if (method === "session/set_mode" || method === "session/prompt") {
+    fs.appendFileSync(process.env.ACP_TEST_LOG + ".modes", JSON.stringify([params.sessionId, params.modeId ?? "prompt"]) + "\\n")
+  }
+  if (method === "session/set_mode") {
+    if (fs.existsSync(join(process.cwd(), "reject-mode"))) return send({ id, error: { code: -32602, message: "Mode not available" } })
+    return send({ id, result: {} })
+  }
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
-    model: params?.value ?? params?.modelId, mode: params?.modeId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
+    model: params?.value ?? params?.modelId, customBase: process.env.CUSTOM_BASE_URL, openAiBase: process.env.OPENAI_BASE_URL,
     managedDir: process.env.HERMES_MANAGED_DIR, openCodeConfig: process.env.OPENCODE_CONFIG_CONTENT,
     piAgentDir: process.env.PI_CODING_AGENT_DIR,
     piConfig: process.env.PI_CODING_AGENT_DIR && method === "session/new" ? Object.fromEntries(["models.json", "settings.json", "mcp.json"]
@@ -236,8 +244,6 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32602, message: "Hermes rejected model selection" } })
       return
     }
-    reply({})
-  } else if (method === "session/set_mode") {
     reply({})
   } else if (method === "moyai/health") {
     const flag = join(process.cwd(), "hang-when-probed")
@@ -670,7 +676,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; mode?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
   }
 
   function request() {
@@ -2622,17 +2628,26 @@ describe("ACP process reuse", () => {
       { outcome: { outcome: "selected", optionId: "yes" } })
   })
 
-  it("takes Claude Code out of auto mode only when the turn must ask", async t => {
+  it("runs Claude Code in bypass mode for yolo and default mode for ask", async t => {
     const bridge = new AcpBridge()
-    t.after(() => bridge.close())
+    const reject = join(root, "reject-mode")
+    t.after(async () => { await rm(reject, { force: true }); await bridge.close() })
     const req = request()
-    const before = (await messages()).length
     const nativeSessionId = await turn(bridge, req)
-    assert.ok(!(await messages()).slice(before).some(line => line.method === "session/set_mode"))
-    // The same live process must switch before the next prompt.
-    await turn(bridge, { ...req, runId: randomUUID(), nativeSessionId, permissionMode: "ask" })
-    const lines = (await messages()).filter(line => ["session/set_mode", "session/prompt"].includes(line.method))
-    assert.deepEqual(lines.slice(-2).map(line => [line.method, line.mode]), [["session/set_mode", "default"], ["session/prompt", undefined]])
+    const modes = async () => (await readFile(`${log}.modes`, "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line) as [string, string]).filter(([id]) => id === nativeSessionId).map(([, mode]) => mode)
+    const start = (await modes()).length - 2
+    // The same live process switches before each prompt.
+    await turn(bridge, { ...req, runId: "ask", nativeSessionId, permissionMode: "ask" })
+    await turn(bridge, { ...req, runId: "yolo", nativeSessionId, permissionMode: "yolo" })
+    assert.deepEqual((await modes()).slice(start), ["bypassPermissions", "prompt", "default", "prompt", "bypassPermissions", "prompt"])
+
+    // Without bypass (root, or disabled in settings) yolo keeps Claude's own mode. Ask must never run unasked.
+    await writeFile(reject, "")
+    await turn(bridge, { ...req, runId: "no-bypass", nativeSessionId, permissionMode: "yolo" })
+    const before = (await modes()).filter(mode => mode === "prompt").length
+    await assert.rejects(turn(bridge, { ...req, runId: "no-ask", nativeSessionId, permissionMode: "ask" }))
+    assert.equal((await modes()).filter(mode => mode === "prompt").length, before)
   })
 
   it("starts OpenCode with approval rules only when the turn must ask", async t => {
@@ -2653,6 +2668,23 @@ describe("ACP process reuse", () => {
     assert.deepEqual(starts[1][0], { action: "*", resource: "*", effect: "ask" })
     assert.ok(!starts[1].some((rule: { action: string; effect: string }) =>
       ["*", "shell", "edit"].includes(rule.action) && rule.effect === "allow"))
+
+    // A supplied config keeps its settings and stricter rules, but cannot skip approval.
+    const deny = { action: "shell", resource: "git push *", effect: "deny" }
+    const permissions = [deny, { action: "shell", resource: "*", effect: "allow" }]
+    const supplied = JSON.stringify({ model: "custom/model", permissions, agents: { reviewer: { mode: "primary", permissions } } })
+    const custom = { ...request(), harness, env: { ACP_TEST_LOG: log, OPENCODE_CONFIG_CONTENT: supplied } }
+    await turn(bridge, custom)
+    await turn(bridge, { ...custom, runId: randomUUID(), sessionId: randomUUID(), permissionMode: "ask" })
+    const configs = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+      .filter(line => line.method === "initialize").slice(2).map(line => line.openCodeConfig)
+    assert.equal(configs[0], supplied)
+    const asking = JSON.parse(configs[1])
+    assert.equal(asking.model, "custom/model")
+    assert.deepEqual(asking.permissions, [...starts[1], deny])
+    assert.equal(asking.default_agent, "build")
+    assert.deepEqual(asking.agents.build.permissions, starts[1])
+    assert.deepEqual(asking.agents.reviewer, { mode: "primary", permissions: [...starts[1], deny] })
   })
 
   it("previews a sparse Codex shell approval using the matching redacted tool call", async t => {

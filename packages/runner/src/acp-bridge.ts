@@ -643,6 +643,7 @@ function spawnEnvironment(
   // so prewarm and claim environments always match.
   const defaults = Object.fromEntries(Object.entries(harnessDefaults(harness.id).env)
     .filter(([name]) => !overrides[name] && !process.env[name]))
+  const suppliedOpenCodeConfig = overrides.OPENCODE_CONFIG_CONTENT || process.env.OPENCODE_CONFIG_CONTENT
   const spawnEnv: NodeJS.ProcessEnv = {
     ...env,
     ...defaults,
@@ -653,8 +654,9 @@ function spawnEnvironment(
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
     // OpenCode runs on one gateway provider with exactly the selected model;
     // a caller-supplied config still takes precedence.
-    ...(harness.command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
-      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model, ask) } : {}),
+    // Asking for approval still applies to a caller's config.
+    ...(harness.command === "opencode" && (ask || !suppliedOpenCodeConfig)
+      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model, ask, suppliedOpenCodeConfig) } : {}),
   }
   if (harness.command === "codex-acp" && moyaiGateway) {
     spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
@@ -686,8 +688,32 @@ const OPENCODE_ASK_PERMISSIONS = [
   ...["*.env", "*.env.*"].map(resource => ({ action: "read", resource, effect: "ask" })),
 ]
 
-function openCodeConfig(model: string, ask: boolean) {
-  return JSON.stringify({
+// Agent rules override global ones, and a repository's opencode.json can set them or pick its own
+// default agent. So each built-in agent gets the ask rules too, and the default agent is fixed here.
+// The caller's ask and deny rules go last so they still win.
+function withOpenCodeAskRules(config: Record<string, unknown>) {
+  const record = (value: unknown) => (value && typeof value === "object" && !Array.isArray(value) ? value : {}) as Record<string, unknown>
+  const stricter = (permissions: unknown) => [...OPENCODE_ASK_PERMISSIONS,
+    ...(Array.isArray(permissions) ? permissions : []).filter(rule => rule?.effect !== "allow")]
+  const defaultAgent = typeof config.default_agent === "string" && config.default_agent ? config.default_agent : "build"
+  const agents: Record<string, unknown> = { build: {}, plan: {}, general: {}, explore: {}, [defaultAgent]: {}, ...record(config.agents) }
+  return {
+    ...config, default_agent: defaultAgent, permissions: stricter(config.permissions),
+    agents: Object.fromEntries(Object.entries(agents).map(([name, agent]) =>
+      [name, { ...record(agent), permissions: stricter(record(agent).permissions) }])),
+  }
+}
+
+function openCodeConfig(model: string, ask: boolean, supplied?: string) {
+  if (supplied) {
+    let config: Record<string, unknown> | null
+    try { config = JSON.parse(supplied) } catch { config = null }
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      throw new Error("OPENCODE_CONFIG_CONTENT must be a JSON object when tools require approval")
+    }
+    return JSON.stringify(withOpenCodeAskRules(config))
+  }
+  const config = {
     $schema: "https://opencode.ai/config.json",
     autoupdate: false,
     share: "disabled",
@@ -700,12 +726,12 @@ function openCodeConfig(model: string, ask: boolean) {
       },
     },
     model: openCodeModelId(model),
-    ...(ask ? { permissions: OPENCODE_ASK_PERMISSIONS } : {}),
     policies: [
       { action: "provider.use", resource: "*", effect: "deny" },
       { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
     ],
-  })
+  }
+  return JSON.stringify(ask ? withOpenCodeAskRules(config) : config)
 }
 
 // Pi has no inline config, so each spawn reads one gateway provider with exactly the
@@ -2437,10 +2463,16 @@ export class AcpBridge {
                 entry.sessionId = sessionId
                 entry.cwd = cwd
               }
-              // Claude's auto mode decides on its own without sending a permission request. A failure here
-              // ends the turn, so tools never run unasked.
-              if (req.harness.command === "claude-code-acp" && permissionMode === "ask") {
-                await agent.request(methods.agent.session.setMode, { sessionId: sessionId!, modeId: "default" })
+              // Claude's auto mode decides on its own: it can deny a tool, or run one without asking.
+              if (req.harness.command === "claude-code-acp") {
+                const ask = permissionMode === "ask"
+                await agent.request(methods.agent.session.setMode, {
+                  sessionId: sessionId!, modeId: ask ? "default" : "bypassPermissions",
+                }).catch((error: unknown) => {
+                  // Never run unasked when approval is required. Claude refuses bypass as root or when settings disable it.
+                  if (ask) throw error
+                  console.warn(`[moyai-runner] Claude Code kept its own permission mode run=${req.runId}: bypass is unavailable`)
+                })
               }
               if (req.replyServer && (!receivesHttpMcp(entry) || !upstreamMcp.some(server => server.name === req.replyServer))) {
                 emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })
