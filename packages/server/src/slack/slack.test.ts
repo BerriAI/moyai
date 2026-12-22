@@ -4049,6 +4049,22 @@ test("a merged session PR gets a check mark on its thread root", async t => {
   assert.equal(reactions.length, 1)
 })
 
+test("a merged PR marks the mid-thread message that started its session, not the root or a follow-up", async t => {
+  const { workspace, store, starts, send, reactions } = await sharedThread(t)
+  const inThread = (ts: string, text: string) => slackEvent(text, "channel", "U2", { ts, threadTs: "1700.200" })
+  await send(inThread("1700.205", "fix this"))
+  await send(inThread("1700.206", "also the docs"))
+  const { sessionId } = starts[1]
+  assert.equal(starts[2].sessionId, sessionId)
+  for (const { message } of starts.slice(1)) await store.appendEvent(sessionId, null, "user_message", { ...message })
+  await workspace.reactToMerge(sessionId)
+  assert.deepEqual(reactions, [{ channel: "C1", timestamp: "1700.205", name: "white_check_mark" }])
+  // A session that began on the web and synced here has no starting message, so its thread root is marked.
+  t.mock.method(store, "openingSource", async () => undefined)
+  await workspace.reactToMerge(sessionId)
+  assert.equal(reactions[1].timestamp, "1700.200")
+})
+
 test("a tagged sleep silently pauses just this thread until the next mention", async t => {
   const { starts, send, reply, reactions } = await sharedThread(t)
   assert.equal(await send(reply("1700.101", "sleep", "U2")), undefined)

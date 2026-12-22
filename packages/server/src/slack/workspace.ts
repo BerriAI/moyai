@@ -777,15 +777,19 @@ export class SlackWorkspace extends AgentChatSurface {
     return slackClient(token)
   }
 
-  /** Marks a merged session PR with a check mark on the Slack thread the session runs in. */
+  /** Marks a merged session PR with a check mark on the Slack message that started the session. */
   async reactToMerge(sessionId: string) {
     const session = await this.store.getSession(sessionId)
     if (!session || session.status === "archived") return
     const thread = await this.threadFor(session)
     if (!thread?.threadTs) return
+    // Moyai can be tagged partway down a thread. Sessions started elsewhere and synced here use the root.
+    const opening = await this.store.openingSource(sessionId) as Partial<Record<string, string>> | null | undefined
+    const startedHere = opening?.kind === "slack" && opening.channel === thread.channel && opening.threadTs === thread.threadTs
+    const timestamp = startedHere && opening.ts ? opening.ts : thread.threadTs
     const bot = await this.botClient(thread.installation)
     try {
-      await bot.reactions.add({ channel: thread.channel, timestamp: thread.threadTs, name: "white_check_mark" })
+      await bot.reactions.add({ channel: thread.channel, timestamp, name: "white_check_mark" })
     } catch (error) {
       // Redeliveries (already_reacted) and installs predating reactions:write stay silent.
       if (!(error instanceof WebAPIPlatformError)) throw error

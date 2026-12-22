@@ -278,6 +278,8 @@ export interface Store {
   turnStart(sessionId: string, runId: string): Promise<{ seq: number; mentions: unknown; source?: unknown; uploads?: unknown; taskOrigin?: unknown; background?: boolean; interactive?: boolean } | undefined>
   pendingTaskFollowup(sessionId: string): Promise<SessionEvent["payload"] | undefined>
   latestUserMessage(sessionId: string, runId: string): Promise<{ seq: number; text: string; source?: unknown } | undefined>
+  /** Where the session's opening message came from. */
+  openingSource(sessionId: string): Promise<unknown>
   recentTranscript(sessionId: string, before: number, kinds: readonly SessionEventKind[], budget: number, mode: "history" | "handoff" | "in-place-handoff"): Promise<TranscriptContext>
 
   // Approvals
@@ -1681,6 +1683,15 @@ export class PostgresStore implements Store {
     return result.rows[0]?.payload
   }
 
+  async openingSource(sessionId: string): Promise<unknown> {
+    const result = await this.db.execute<{ source: unknown }>(sql`
+      SELECT payload->'source' AS source FROM session_events
+      WHERE session_id = ${sessionId} AND kind = 'user_message'
+      ORDER BY seq LIMIT 1
+    `)
+    return result.rows[0]?.source
+  }
+
   async latestUserMessage(sessionId: string, runId: string) {
     const result = await this.db.execute<{ seq: number; text: string; source?: unknown }>(sql`
       SELECT seq, payload->>'text' AS text, payload->'source' AS source FROM session_events
@@ -2873,6 +2884,10 @@ export class MemoryStore implements Store {
           (run.status === "completed" || run.status === "failed"))) continue
       return event.payload
     }
+  }
+
+  async openingSource(sessionId: string): Promise<unknown> {
+    return this.events.get(sessionId)?.find(e => e.kind === "user_message")?.payload.source
   }
 
   async latestUserMessage(sessionId: string, runId: string) {
