@@ -76,6 +76,11 @@ const messageKey = (id: string) => `message:${id}`
 const activityKey = (id: string) => `activity:${id}`
 const pageKey = (id: string) => `page:${id}`
 
+function artifactLinks(text: string) {
+  return Array.from(text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi),
+    match => match[1].toLowerCase())
+}
+
 function planEntries(value: unknown): PlanEntry[] | undefined {
   if (!Array.isArray(value) || value.length > PLAN_LIMITS.entries) return undefined
   if (value.length === 0) return []
@@ -217,11 +222,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   function collectLinks(parts: string[], event: SessionEvent) {
     // Older sessions only have links. Use the same completed segments as the transcript.
     for (const text of parts) {
-      for (const match of text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi)) {
-        const id = match[1].toLowerCase()
-        if (artifacts.has(id) || mentioned.has(id)) continue
-        mentioned.set(id, event.id)
-        insert(pageKey(id), { kind: "page", id: event.id, artifactId: id })
+      for (const id of artifactLinks(text)) {
+        if (!artifacts.has(id) && !mentioned.has(id)) mentioned.set(id, event.id)
       }
     }
   }
@@ -237,6 +239,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     const streamed = turn.messages.map(message => message.text)
     while (streamed.length && !streamed.at(-1)!.trim()) streamed.pop()
     const parts = finalParts(event, messages, atTail, streamed)
+    collectLinks(parts, event)
     const slots = messageSlots(parts, messages)
     const { segments } = event.payload
     const hasAnswer = Boolean(event.payload.text) || (Array.isArray(segments) && Boolean(segments.at(-1)))
@@ -255,7 +258,6 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       if (previous) items.set(messageKey(id), pieces)
       else insert(messageKey(id), pieces[0])
     }
-    collectLinks(parts, event)
     turn.messages = []
   }
 
@@ -468,7 +470,16 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const { kind } = item.event
       return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
     })
-    return { items: visible, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
+    // A page that was only linked follows the first reply that linked it.
+    const linked = new Map(mentioned)
+    const placed = visible.flatMap((item): (typeof item)[] => {
+      if (!linked.size || item.kind !== "message" || !item.event.kind.startsWith("assistant_")) return [item]
+      return [item, ...artifactLinks(item.text).flatMap(artifactId => {
+        const id = linked.get(artifactId)
+        return id && linked.delete(artifactId) ? [{ kind: "page" as const, id, artifactId }] : []
+      })]
+    })
+    return { items: placed, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
       compactions: new Map(compactions), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }

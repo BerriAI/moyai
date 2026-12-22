@@ -13,7 +13,7 @@ import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { ErrorNotice } from "./ManagementUI"
 import { Button } from "@/components/ui/button"
 import { tabHref, type ArtifactTab } from "./artifactTabs"
-import { InlineArtifact } from "./Artifacts"
+import { InlineArtifact, type ArtifactCache } from "./Artifacts"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -102,7 +102,9 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const previousUserMessageId = React.useRef<string | undefined>(undefined)
   const [showJump, setShowJump] = React.useState(false)
   const pending = approvals.filter(a => a.status === "pending")
-  const last = items.at(-1)
+  const [artifactCache] = React.useState<ArtifactCache>(() => new Map())
+  // A published page can land while its tool is still running. Keep that activity live.
+  const last = items.filter(item => item.kind !== "page").at(-1)
   const live = running && !pending.length
   const active = selectLiveActivity(last, live, queued, compactionStartedAt)
   const streaming = last?.kind === "message" && last.event.kind === "assistant_delta"
@@ -148,7 +150,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             const end = items.findIndex((next, at) => at > index && next.kind !== "page")
             const pages = items.slice(index, end < 0 ? undefined : end).filter(next => next.kind === "page")
             return <div key={`pages-${item.artifactId}`} className="inline-artifacts">
-              {pages.map(page => <InlineArtifact key={page.artifactId + page.id} id={page.artifactId}
+              {pages.map(page => <InlineArtifact key={page.artifactId + page.id} id={page.artifactId} version={page.id} cache={artifactCache}
                 selected={page.artifactId === openArtifact} open={() => onOpenArtifact(page.artifactId)} />)}
             </div>
           }

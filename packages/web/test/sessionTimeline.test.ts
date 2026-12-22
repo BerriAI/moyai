@@ -46,6 +46,17 @@ test("shows gateway pages from older replies and promotes republished pages with
     ["message", "message", second, "message", linked, first])
 })
 
+test("a linked page follows the message that linked it, not later messages or prompts", () => {
+  const id = crypto.randomUUID()
+  const kinds = (events: SessionEvent[]) => sessionTimeline(events).map(item => item.kind === "message" ? item.text : item.kind)
+  const link = "See /artifacts/" + id
+  assert.deepEqual(kinds([event("assistant_message", { text: "Done", segments: [link, "Done"] })]), [link, "page", "Done"])
+  assert.deepEqual(kinds([
+    event("assistant_delta", { text: link }), event("user_message", { text: "Next" }, "queued"),
+    event("assistant_message", { text: link }),
+  ]), [link, "page", "Next"])
+})
+
 test("keeps links from visible streamed text after interruption or failure", () => {
   for (const end of [event("status", { status: "interrupted" }), event("error", { message: "Stopped" })]) {
     const id = crypto.randomUUID()
