@@ -124,11 +124,19 @@ export const RunnerTurnRequestSchema = z.object({
   }).optional(),
   inputFiles: InputFiles.optional(),
   uploadToken: z.string().min(1).optional(),
+  publication: z.object({
+    token: z.string().min(1),
+    previewsEnabled: z.boolean(),
+    previewKey: z.string().min(1).optional(),
+  }).optional(),
   history: z.array(ConversationMessageSchema).default([]),
   // "handoff": the prompt already embeds the prior conversation, so a new native session
   // must not also be given the history.
   priorContext: z.literal("handoff").optional(),
   harness: HarnessEntrySchema,
+  // Admin-managed settings document deep-merged into the harness's native
+  // config file in the workspace before the harness starts.
+  harnessSettings: z.record(z.unknown()).optional(),
   modelId: z.string(),
   nativeSessionId: z.string().nullable().default(null),
   gatewayBaseUrl: z.string(),
@@ -182,6 +190,11 @@ export const RUNNER_BOOT_ID_HEADER = "x-moyai-runner-boot-id"
 export const RUNNER_TURN_SCOPE_HEADER = "x-moyai-runner-turn-scope"
 export const RUNNER_SCOPED_TURN_CONTENT_TYPE = "application/vnd.moyai.scoped-turn+json"
 export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
+// A 409 whose body carries this code was rejected before any admission or
+// workspace claim: the reservation (admission scope, session, writer epoch)
+// is intact and nothing ran, so the same submission may be retried once the
+// runner finishes its workspace operation. A STALE_WRITER 409 never is.
+export const RUNNER_BUSY_CODE = "RUNNER_BUSY"
 
 export const RunnerSteerRequestSchema = z.object({
   sessionId: z.string().min(1),
@@ -221,6 +234,7 @@ export const RunnerActivitySchema = z.object({
   reason: z.string().optional(),
   needsRestore: z.boolean().optional(),
   canStartTurn: z.boolean().optional(),
+  resetting: z.boolean().optional(),
   turnAdmissionScope: z.string().uuid().optional(),
   supportsWorkspacePreparation: z.boolean().optional(),
   supportsPreparedMcpAttach: z.boolean().optional(),
@@ -276,7 +290,7 @@ export const RunnerStreamEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tool_result"), callId: z.string(), output: z.string(), isError: z.boolean().default(false), details: ToolActivityDetailsSchema.optional() }),
   z.object({ type: z.literal("approval_request"), approvalId: z.string(), toolName: z.string(), summary: z.string(), input: z.record(z.unknown()) }),
   z.object({ type: z.literal("approval_expired"), approvalId: z.string() }),
-  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing"]).optional() }),
+  z.object({ type: z.literal("status"), message: z.string(), code: z.enum(["reply_unavailable", "checkpoint_missing", "long_wait"]).optional() }),
   z.object({ type: z.literal("interrupted"), reason: z.literal("sandbox_shutdown").optional() }),
   z.object({
     type: z.literal("complete"),

@@ -1,7 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
-import { ConnectionSchema, IntegrationProviderSchema, McpServerId, type Automation, type IntegrationProvider } from "@moyai/shared"
+import { ConnectionSchema, IntegrationProviderSchema, McpServerId, annotateInstalled, mergeConnectorCatalog, type Automation, type IntegrationProvider } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { ConnectorOAuthError, type ConnectorOAuth } from "../gateway/connector-oauth.js"
@@ -11,6 +11,8 @@ import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
+
+const MAX_WEBHOOK_PROMPT = 20_000
 
 export function hookVerificationRequired(config: AppConfig): boolean {
   return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey].some(Boolean)
@@ -130,11 +132,20 @@ export function registerIntegrationRoutes(
       const bot = botId ? await store.getBot(botId) : undefined
       if (botId && bot?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found." })
       const selection = bot?.mcpAccess
-      const servers = await gateway.listMcpServers(user.id)
-      const mcps = Array.isArray(selection)
+      const [servers, entries] = await Promise.all([
+        gateway.listMcpServers(user.id),
+        // A bot's tool picker only needs installed servers.
+        botId ? undefined : gateway.listMcpCatalog(user.id),
+      ])
+      const installed = Array.isArray(selection)
         ? servers.filter(server => selection.some(entry => entry.serverId === server.id)) : servers
-      if (connectorFlow) await connectorFlow.decorateAuthStatus(user.id, mcps)
-      return { mcps, ...await gateway.endpoints() }
+      if (connectorFlow) await connectorFlow.decorateAuthStatus(user.id, installed)
+      // `catalog` is absent (not empty) when the gateway has no catalog, so the page shows installed servers only.
+      const mcps = entries ? annotateInstalled(installed, entries) : installed
+      return {
+        mcps, ...(entries && { catalog: mergeConnectorCatalog(entries, installed) }),
+        ...await gateway.endpoints(),
+      }
     } catch (error) {
       if (error instanceof SignInRequired || error instanceof AccountError) throw error
       return reply.status(502).send({
@@ -365,6 +376,14 @@ export function registerIntegrationRoutes(
         return reply.status(401).send({ error: "Invalid automation webhook token." })
       }
       if (!isRecord(request.body)) return reply.status(400).send({ error: "Expected a JSON object." })
+      const { prompt: rawPrompt, ...event } = request.body
+      if (rawPrompt !== undefined && rawPrompt !== null && typeof rawPrompt !== "string") {
+        return reply.status(400).send({ error: "prompt must be a string." })
+      }
+      const requestPrompt = typeof rawPrompt === "string" ? rawPrompt.trim() : ""
+      if (requestPrompt.length > MAX_WEBHOOK_PROMPT) {
+        return reply.status(400).send({ error: `prompt must be at most ${MAX_WEBHOOK_PROMPT} characters.` })
+      }
       const body = request.body
       const rawDelivery = String(request.headers["x-webhook-id"] ?? request.headers["x-delivery-id"] ?? randomUUID())
       // A newline cannot appear in an HTTP delivery header, so a shared
@@ -389,7 +408,10 @@ export function registerIntegrationRoutes(
         // Admission serializes identical operation keys across replicas. Only
         // acknowledge a duplicate after the original task has committed.
         const receipt: NonNullable<Parameters<AutomationScheduler["trigger"]>[6]> = { key: deliveryKey }
-        const sessionId = await scheduler.trigger(auto, JSON.stringify(body), deliveryKey, false, true, undefined, receipt)
+        const sessionId = await scheduler.trigger(
+          auto, Object.keys(event).length ? JSON.stringify(event) : undefined, deliveryKey, false, true, undefined, receipt,
+          requestPrompt || undefined,
+        )
         if (!sessionId && !receipt.result) {
           return reply.status(503).send({ ok: false, deduplicated: false, deliveryId: rawDelivery, triggeredSessions: [] })
         }

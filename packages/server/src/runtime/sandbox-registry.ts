@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import {
   DEFAULT_BLUEPRINTS,
   DEFAULT_SANDBOX_PLUGINS,
@@ -13,6 +14,7 @@ import {
 } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import { GitPluginLoader } from "./git-plugin-loader.js"
+import { readSandboxPoolsConfig, SANDBOX_POOLS_CONFIG_KEY } from "./sandbox-pools.js"
 
 export interface SandboxListFilter {
   teamId?: string | null
@@ -290,7 +292,13 @@ export class SandboxRegistry {
         )
       }
     }
-    const deleted = await this.store.deleteSandboxPlugin(id)
+    const deleted = await this.store.withSettingLock(SANDBOX_POOLS_CONFIG_KEY, async tx => {
+      const settings = await readSandboxPoolsConfig(tx)
+      if (!await tx.deleteSandboxPlugin(id)) return false
+      delete settings.blueprintOverrides[id]
+      await tx.putSetting(SANDBOX_POOLS_CONFIG_KEY, { ...settings, revision: randomUUID() })
+      return true
+    })
     if (deleted) this.custom.delete(id)
     return deleted
   }

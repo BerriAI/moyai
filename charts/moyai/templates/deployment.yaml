@@ -129,6 +129,10 @@ spec:
           ports:
             - name: http
               containerPort: 8787
+            {{- with .Values.previews.domain }}
+            - name: previews
+              containerPort: 8789
+            {{- end }}
           env:
             - name: NODE_ENV
               value: "production"
@@ -142,6 +146,10 @@ spec:
               {{- end }}
             - name: MOYAI_INTERNAL_URL
               value: "http://{{ include "moyai.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+            {{- with .Values.previews.domain }}
+            - name: MOYAI_PREVIEW_DOMAIN
+              value: {{ . | quote }}
+            {{- end }}
             {{- with (.Values.a2a | default dict).advertisedBaseUrl }}
             - name: MOYAI_A2A_ADVERTISED_BASE_URL
               value: {{ . | quote }}
@@ -182,12 +190,6 @@ spec:
             - name: MOYAI_TEMPORAL_ENABLED
               value: "false"
             {{- end }}
-            - name: MOYAI_DEFAULT_MODEL
-              value: {{ .Values.gateway.defaultModel | quote }}
-            - name: MOYAI_GATEWAY_REQUEST_TAGS_ENABLED
-              value: {{ dig "requestTagsEnabled" true .Values.gateway | quote }}
-            - name: MOYAI_GATEWAY_EXTRA_REQUEST_TAGS
-              value: {{ join "," .Values.gateway.extraRequestTags | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.otel.endpoint | quote }}
             - name: OTEL_SERVICE_NAME
@@ -202,42 +204,10 @@ spec:
             {{- end }}
             - name: MOYAI_SANDBOX_IMAGE
               value: {{ include "moyai.sandboxImage" . | quote }}
-            {{- if .Values.opensandbox.readyTimeoutSeconds }}
-            - name: MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS
-              value: {{ .Values.opensandbox.readyTimeoutSeconds | quote }}
-            {{- end }}
-            {{- if ne .Values.opensandbox.warmPoolSize nil }}
-            - name: MOYAI_OPENSANDBOX_WARM_POOL_SIZE
-              value: {{ .Values.opensandbox.warmPoolSize | quote }}
-            {{- end }}
-            {{- if ne .Values.opensandbox.warmPoolMin nil }}
-            - name: MOYAI_OPENSANDBOX_WARM_POOL_MIN
-              value: {{ .Values.opensandbox.warmPoolMin | quote }}
-            {{- end }}
-            {{- if ne .Values.opensandbox.warmPoolMax nil }}
-            - name: MOYAI_OPENSANDBOX_WARM_POOL_MAX
-              value: {{ .Values.opensandbox.warmPoolMax | quote }}
-            {{- end }}
-            - name: MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES
-              value: {{ .Values.opensandbox.warmPoolMaxConcurrentCreates | quote }}
             {{- if ne .Values.opensandbox.readyReserve nil }}
             - name: MOYAI_OPENSANDBOX_READY_RESERVE
               value: {{ .Values.opensandbox.readyReserve | quote }}
             {{- end }}
-            {{- with .Values.opensandbox.blueprintResources }}
-            - name: MOYAI_BLUEPRINT_RESOURCES
-              value: {{ . | mustToJson | quote }}
-            {{- end }}
-            {{- with .Values.opensandbox.blueprintPrepareCommands }}
-            - name: MOYAI_BLUEPRINT_PREPARE_COMMANDS
-              value: {{ . | mustToJson | quote }}
-            {{- end }}
-            {{- with .Values.opensandbox.blueprintIdleTimeouts }}
-            - name: MOYAI_BLUEPRINT_IDLE_TIMEOUTS
-              value: {{ . | mustToJson | quote }}
-            {{- end }}
-            - name: MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN
-              value: {{ .Values.opensandbox.releaseTaskSandboxesAfterTurn | default false | quote }}
             {{- if .Values.opensandbox.staticEndpoints }}
             - name: MOYAI_SANDBOX_ENDPOINTS
               value: {{ .Values.opensandbox.staticEndpoints | quote }}
@@ -269,13 +239,6 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.gateway.existingSecret }}
                   key: LITELLM_API_KEY
-            {{- end }}
-            {{- if .Values.hindsight.existingSecret }}
-            - name: MOYAI_HINDSIGHT_MCP
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.hindsight.existingSecret | quote }}
-                  key: MOYAI_HINDSIGHT_MCP
             {{- end }}
             {{- if .Values.testServices.existingSecret }}
             {{- if or (not .Values.testServices.blueprints) (not .Values.testServices.bots) }}

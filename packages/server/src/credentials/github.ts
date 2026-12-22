@@ -10,6 +10,8 @@ import type { SecretBox } from "../workspace/messages.js"
 import { relayGraphql } from "./github-graphql.js"
 import { activeCredentialGrant, humanRunPrincipal, inheritedTaskScope, type CredentialGrant } from "./grants.js"
 
+const receivePackProbe = Buffer.from("0000")
+
 function parseRepository(repository: string) {
   const match = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(repository)
   if (!match || match[0] !== repository || match[2] === "." || match[2]!.includes("..")) return
@@ -134,13 +136,36 @@ export class GitHubCredentials {
     }
   }
 
+  gitReadRelay(session: Session, repository: string, run?: Run) {
+    if (run && !humanRunPrincipal(run)) throw new Error("A Git read requires a human principal.")
+    const parsed = parseRepository(repository)
+    if (!parsed) throw new Error("Invalid GitHub repository.")
+    const grant: GitReadGrant = {
+      runId: run?.id, sessionId: session.id, userId: run?.initiatorUserId ?? session.userId,
+      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch, expires: Date.now() + 120_000,
+      repositories: [parsed.key],
+    }
+    return {
+      url: new URL(`/api/internal/git/${parsed.owner}/${parsed.name}.git`, this.config.internalUrl || this.config.publicUrl).href,
+      capability: this.gitBox.seal("git-read", grant),
+    }
+  }
+
   async gitRead(token: string, repository: string, service: "info/refs" | "git-upload-pack", init: RequestInit) {
     const parsed = parseRepository(repository)
-    const grant = this.gitBox.open<CredentialGrant & { repositories: string[] }>("git-read", token)
-    if (!parsed || !grant?.userId || !grant.repositories?.includes(parsed.key) || !await activeCredentialGrant(this.store, grant)) return
-    if (usesDirectory(this.config) && !await isActiveDirectoryUser(this.store, grant.userId)) return
+    const grant = this.gitBox.open<GitReadGrant>("git-read", token)
+    if (!parsed || !grant?.userId || !grant.repositories?.includes(parsed.key)) return
+    const active = async (store: Store) => {
+      if (grant.expires <= Date.now() || !grant.sandboxId
+        || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
+      if (grant.runId) return !!await activeCredentialGrant(store, { ...grant, runId: grant.runId })
+      const session = await store.getSession(grant.sessionId)
+      return !!session && session.userId === grant.userId && session.sandboxId === grant.sandboxId
+        && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
+    }
+    if (!await active(this.store)) return
     const credential = await this.github.gitReadAccess(grant.userId, repository)
-    if (!await activeCredentialGrant(this.store, grant)) return
+    if (!await active(this.store)) return
     const url = new URL("https://github.com")
     url.pathname = `/${parsed.owner}/${parsed.name}.git/${service === "info/refs" ? "info/refs" : "git-upload-pack"}`
     if (service === "info/refs") url.searchParams.set("service", "git-upload-pack")
@@ -164,10 +189,12 @@ export class GitHubCredentials {
     }
   }
 
-  async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal) {
+  async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal,
+    onFailure?: (kind: "github_access" | "upstream_timeout" | "upstream_fetch") => void) {
     const parsed = parseRepository(repository)
     const grant = this.gitBox.open<GitPushGrant>("git-write", capability)
-    if (!parsed || !grant || grant.repository !== repository || (body && !allowedGitPush(body, grant))) return
+    const isProbe = body?.equals(receivePackProbe)
+    if (!parsed || !grant || grant.repository !== repository || (body && !isProbe && !allowedGitPush(body, grant))) return
     const active = async (store: Store) => {
       if (grant.expires <= Date.now() || !grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
@@ -177,9 +204,12 @@ export class GitHubCredentials {
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
     }
     if (!await active(this.store)) return
-    const token = await this.github.gitWriteAccess(grant.userId, repository, grant.branch, grant.mode ?? "linked-user")
+    const token = await this.github.gitWriteAccess(grant.userId, repository, grant.branch, grant.mode ?? "linked-user").catch(error => {
+      onFailure?.("github_access")
+      throw error
+    })
     if (!token || !await active(this.store)) return
-    if (body) {
+    if (body && !isProbe) {
       let admitted = false
       await this.store.updateGatewayGrant(`git-write-used:${grant.nonce}`, async (raw, tx) => {
         if (raw || !await active(tx)) return raw
@@ -193,7 +223,10 @@ export class GitHubCredentials {
     const headers = new Headers({ authorization: `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` })
     if (body) headers.set("content-type", "application/x-git-receive-pack-request")
     else url.searchParams.set("service", "git-receive-pack")
-    return fetch(url, { method: body ? "POST" : "GET", body: body && new Uint8Array(body), headers, signal, redirect: "error" })
+    return fetch(url, { method: body ? "POST" : "GET", body: body && new Uint8Array(body), headers, signal, redirect: "error" }).catch(error => {
+      onFailure?.(signal.aborted || (error instanceof DOMException && error.name === "TimeoutError") ? "upstream_timeout" : "upstream_fetch")
+      throw error
+    })
   }
 
   async originalRequester(sessionId: string) {
@@ -278,6 +311,12 @@ type PendingPullRequest = {
   createdAt: number
   expires: number
   consumed?: boolean
+}
+
+type GitReadGrant = Omit<CredentialGrant, "runId" | "userId"> & {
+  runId?: string
+  userId: string
+  repositories: string[]
 }
 
 type GitPushGrant = Omit<CredentialGrant, "runId" | "userId"> & {

@@ -3,11 +3,11 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { access, constants, lstat, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { delimiter, join, resolve } from "node:path"
+import { basename, delimiter, dirname, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util"
-import { context, SpanKind, SpanStatusCode, type Context, type Span } from "@opentelemetry/api"
+import { context, SpanKind, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api"
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION,
   type AgentCapabilities, type ClientConnection, type McpServer, type SessionConfigOption,
@@ -15,17 +15,19 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
 import { MOYAI_PRODUCT_PROMPT } from "./product-prompt.js"
 import { backgroundWaitInstructions } from "./background-wait.js"
+import { cgroupConcurrencyEnv, readCgroupCpuQuota } from "./cgroup-limits.js"
 import { AcpRelay, type AcpRelaySession } from "./acp-relay.js"
 import { GitHubCredentialLease, hasGitHubCredentials, withGitHubCredentialFile, withGitHubCredentials, withoutGitHubCredentials, type GitHubTurnFiles } from "./github-credentials.js"
 import { configuredRelay, configuredServer } from "./relay.js"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
+import { readBuiltinToolErrorClass, readToolErrorClass } from "./tool-errors.js"
 import type { InputImage } from "./attachments.js"
 import type { TurnSteering } from "./steering.js"
 
@@ -241,6 +243,15 @@ function terminalText(update: ToolCall | ToolCallUpdate, key: "terminal_output" 
   if (textField(value, "terminal_id") === update.toolCallId) return textField(value, "data")
 }
 
+function terminalExit(update: ToolCall | ToolCallUpdate) {
+  const exit = update._meta?.terminal_exit
+  if (textField(exit, "terminal_id") === update.toolCallId) return exit
+}
+
+function isShellTool(update: ToolCall | ToolCallUpdate) {
+  return update.kind === "execute" || update.name === "Bash" || textField(update._meta?.claudeCode, "toolName") === "Bash"
+}
+
 function claudePermissionDenial(update: ToolCall | ToolCallUpdate) {
   if (update.status !== "failed") return
   const meta = update._meta?.claudeCode
@@ -275,10 +286,34 @@ function pullRequestFailureOutput(update: ToolCall | ToolCallUpdate, name: strin
   }
 }
 
-function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
+type ToolFailureState = {
   details?: ToolActivityDetails; stderrBuffer?: ToolActivityOutput
-}, permissionDenial?: string) {
-  if (permissionDenial) return "permission denied"
+}
+
+function shellToolFailure(update: ToolCall | ToolCallUpdate, exitCode: number | undefined, signals: string[]) {
+  const signal = textField(terminalExit(update), "signal")
+  if (signal && /^SIG[A-Z0-9]+$/.test(signal)) {
+    return { type: "Signal", reason: "command terminated by signal" }
+  }
+  if ((exitCode !== undefined && exitCode !== 0) || signals.some(text => /^Exit code [1-9]\d*\b/m.test(text))) {
+    return { type: "NonZeroExitCode", reason: "command exited with a non-zero code" }
+  }
+  if (signals.some(text => /^(?:Error: )?spawn [^\r\n]*\b(?:ENOENT|EACCES|EPERM|ENOEXEC|EAGAIN|ENOMEM)\b/m.test(text))) {
+    return { type: "SpawnError", reason: "failed to spawn command" }
+  }
+}
+
+function isSkillsManagementCall(update: ToolCall | ToolCallUpdate) {
+  const isCanonicalName = (name: unknown) => name === "mcp__skills__manage_skills" || name === "mcp__skills__manage_mcp"
+  if (isCanonicalName(update.name) || isCanonicalName(update.title) ||
+      isCanonicalName(textField(update._meta?.claudeCode, "toolName"))) return true
+  const input = update.rawInput
+  const tool = textField(input, "tool")
+  return update._meta?.is_mcp_tool_call === true && textField(input, "server") === "skills" &&
+    (tool === "manage_skills" || tool === "manage_mcp")
+}
+
+function toolFailureSignals(update: ToolCall | ToolCallUpdate) {
   const raw = update.rawOutput
   const error = field(raw, "error")
   const signals = [
@@ -297,22 +332,71 @@ function toolCallFailureReason(update: ToolCall | ToolCallUpdate, tool: {
       if (field(block, "type") === "text") signals.push(textField(block, "text"))
     }
   }
-  signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
-  for (const signal of signals) {
-    const text = signal && (signal.length > FAILURE_SIGNAL_WINDOW * 2
-      ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
-    if (!text) continue
-    const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
-    if (httpStatus) return `HTTP ${httpStatus}`
-    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return "permission denied"
-    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return "request timed out"
-    if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return "request cancelled"
-    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues))\b/i.test(text)) return "invalid arguments"
-    if (/\b(?:not found|missing upload|upload (?:is )?missing)\b/i.test(text)) return "not found"
-    if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return "rate or quota limit exceeded"
-    if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return "network error"
+  return signals
+}
+
+function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
+  if (name === "Read" || name === "WebSearch") {
+    for (const text of signals) {
+      const errorClass = readBuiltinToolErrorClass(name, text)
+      if (errorClass) return errorClass
+    }
+    return name === "Read" ? "read.failed" : "web_search.failed"
   }
-  return "tool call failed"
+  const raw = update.rawOutput
+  for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
+    if (!Array.isArray(blocks)) continue
+    for (const block of blocks.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+      const value = field(block, "type") === "content" ? field(block, "content") : block
+      if (field(value, "type") !== "text") continue
+      const errorClass = readToolErrorClass(name, textField(value, "text"))
+      if (errorClass) return errorClass
+    }
+  }
+}
+
+function toolCallFailure(update: ToolCall | ToolCallUpdate, tool: ToolFailureState & {
+  name: string; shell: boolean; skillsManagement: boolean
+}, permissionDenial?: string): { reason: string; type?: string } {
+  if (permissionDenial) return { reason: "permission denied" }
+  const signals = toolFailureSignals(update)
+  const raw = update.rawOutput
+  if (tool.skillsManagement) {
+    const resultContent = field(field(raw, "result"), "content")
+    if (Array.isArray(resultContent)) {
+      for (const block of resultContent.slice(0, MAX_TOOL_CONTENT_BLOCKS)) {
+        if (field(block, "type") === "text") signals.push(textField(block, "text"))
+      }
+    }
+    for (const signal of signals) {
+      const match = /^(?:Error: )?HTTP ([45]\d{2}): ([^\r\n]+)$/m.exec(signal?.slice(0, FAILURE_SIGNAL_WINDOW) ?? "")
+      const detail = safeManagementErrorDetail(match?.[2])
+      if (match && detail) return { reason: `HTTP ${match[1]}: ${redactRunnerText(detail)}` }
+    }
+  }
+  signals.push(tool.stderrBuffer?.failureTail, tool.details?.stderr, textField(raw, "output"), textField(raw, "stdout"), tool.details?.output)
+  const boundedSignals = signals.filter((signal): signal is string => !!signal).map(signal =>
+    signal.length > FAILURE_SIGNAL_WINDOW * 2
+      ? signal.slice(-FAILURE_SIGNAL_WINDOW) + "\n" + signal.slice(0, FAILURE_SIGNAL_WINDOW) : signal)
+  const errorClass = toolCallErrorClass(update, tool.name, boundedSignals)
+  if (errorClass) return { reason: errorClass, type: errorClass }
+  if (tool.shell) {
+    const failure = shellToolFailure(update, tool.details?.exitCode, boundedSignals)
+    if (failure) return failure
+  }
+  for (const text of boundedSignals) {
+    const httpStatus = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s+)?([45]\d{2})\b/i.exec(text)?.[1]
+    if (httpStatus) return { reason: `HTTP ${httpStatus}` }
+    if (/\b(?:permission (?:denied|refused)|access denied|not authori[sz]ed|forbidden)\b/i.test(text)) return { reason: "permission denied" }
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT|MCP error -32001)\b/i.test(text)) return { reason: "request timed out", ...(tool.shell && { type: "TimeoutError" }) }
+    if (/\b(?:aborted|cancelled|canceled|AbortError)\b/i.test(text)) return { reason: "request cancelled" }
+    if (/\b(?:invalid (?:arguments?|parameters?|input)|validation (?:error|failed|failure|issues)|MCP error -32602)\b/i.test(text)) return { reason: "invalid arguments" }
+    if (/\b(?:original requester must start a fresh turn|credential_handoff_required)\b/i.test(text)) return { reason: "credential handoff required" }
+    if (/\b(?:not found|missing upload|upload (?:is )?missing|no such tool|MCP error -32601)\b/i.test(text)) return { reason: "not found" }
+    if (/\b(?:rate[ -]limit(?:ed|ing)?|limit (?:is )?exceeded|reached (?:its |the )?.{0,40}\blimit|quota exceeded|too many requests)\b/i.test(text)) return { reason: "rate or quota limit exceeded" }
+    if (/\b(?:network error|fetch failed|failed to connect|connection (?:error|refused|reset|closed|failed)|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b/i.test(text)) return { reason: "network error" }
+  }
+  return { reason: "tool call failed" }
 }
 
 const provisionalEdits = new WeakSet<ToolActivityDetails>()
@@ -339,8 +423,7 @@ export function normalizeToolActivity(
   const stderr = textField(raw, "stderr")
   const delta = terminalText(update, "terminal_output_delta")
   const snapshot = terminalText(update, "terminal_output")
-  const exit = update._meta?.terminal_exit
-  const terminalExitCode = textField(exit, "terminal_id") === update.toolCallId ? integerField(exit, "exit_code") : undefined
+  const terminalExitCode = integerField(terminalExit(update), "exit_code")
   const exitCode = terminalExitCode ?? integerField(raw, "exit_code") ?? integerField(raw, "exitCode")
   const canInferExecute = update.kind == null && !details.kind
   if (canInferExecute && (command?.trim() || stdout || stderr || delta || snapshot || terminalExitCode !== undefined)) details.kind = "execute"
@@ -525,8 +608,22 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "codex-acp": return { executable: "codex-acp", args: [] }
     case "hermes": return { executable: "hermes", args: ["acp"] }
     case "agy": return { executable: "agy", args: ["acp"] }
+    case "opencode": return { executable: "opencode", args: ["acp"] }
+    case "pi-acp": return { executable: "pi-acp", args: [] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
   }
+}
+
+function codexContextConfig(configJson: string | undefined, model: string) {
+  if (!/^anthropic\/|(?:^|[/.])claude-/i.test(model)) return configJson
+  const config = JSON.parse(configJson || "{}")
+  if (config?.model_context_window != null && config?.model_auto_compact_token_limit != null) return configJson
+  const window = config?.model_context_window ?? 200_000
+  return JSON.stringify({
+    ...config,
+    model_context_window: window,
+    model_auto_compact_token_limit: config?.model_auto_compact_token_limit ?? Math.floor(window * 0.85),
+  })
 }
 
 function spawnEnvironment(
@@ -538,8 +635,9 @@ function spawnEnvironment(
   const inherited = { ...process.env }
   delete inherited.NODE_ENV
   const env = { ...inherited, ...overrides }
-  return {
+  const spawnEnv: NodeJS.ProcessEnv = {
     ...env,
+    ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env),
     // OpenSandbox still constrains egress; the adapter keeps its approval,
     // reviewer and filesystem policies when applying this workspace-write default.
     ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
@@ -548,6 +646,10 @@ function spawnEnvironment(
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
+    // OpenCode runs on one gateway provider with exactly the selected model;
+    // a caller-supplied config still takes precedence.
+    ...(harness.command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
+      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model) } : {}),
     // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
     // uniformly for all claude-code turns so prewarm and claim envs always match.
     ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
@@ -555,9 +657,127 @@ function spawnEnvironment(
     ...(harness.id === "claude-code" && !overrides.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_EFFORT_LEVEL
       ? { CLAUDE_CODE_EFFORT_LEVEL: "medium" } : {}),
   }
+  if (harness.command === "codex-acp" && moyaiGateway) {
+    spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
+  }
+  return harness.command === "pi-acp" ? piEnvironment(spawnEnv, model, gateway, overrides) : spawnEnv
 }
 
 const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
+
+// The early attach runs before the turn arrives, so it may wait out a briefly
+// slow adapter instead of discarding the prepared process, but it must stay
+// short: a turn that lands immediately after queues behind it, so a hung
+// adapter would push time-to-first-response out by the whole deadline.
+export const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 3_000
+const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
+
+// OpenCode addresses models as "<provider>/<model>"; route every turn through one
+// OpenAI-compatible provider on the gateway. The key is read from the spawn env.
+const OPENCODE_PROVIDER = "moyai"
+function openCodeModelId(model: string) {
+  return `${OPENCODE_PROVIDER}/${model}`
+}
+
+function openCodeConfig(model: string) {
+  return JSON.stringify({
+    $schema: "https://opencode.ai/config.json",
+    autoupdate: false,
+    share: "disabled",
+    providers: {
+      [OPENCODE_PROVIDER]: {
+        package: "@opencode/ai/providers/openai-compatible",
+        name: "Moyai",
+        settings: { baseURL: "${OPENAI_BASE_URL}", apiKey: "{env:OPENAI_API_KEY}" },
+        models: { [model]: { name: model } },
+      },
+    },
+    model: openCodeModelId(model),
+    policies: [
+      { action: "provider.use", resource: "*", effect: "deny" },
+      { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
+    ],
+  })
+}
+
+// Pi has no inline config, so each spawn reads one gateway provider with exactly the
+// selected model from its own generated agent directory, removed when the process is
+// disposed. Pi lists a built-in provider whenever its API key is set, so the gateway key
+// moves to a Pi-only variable and the provider keys are removed. Sessions stay in ~/.pi.
+const PI_PROVIDER = "moyai"
+const PI_AGENT_DIRECTORY_PREFIX = "moyai-pi-"
+function piModelId(model: string) {
+  return `${PI_PROVIDER}/${model}`
+}
+
+// Every variable Pi 1.10 reads as a built-in provider credential (pi-ai env-api-keys.ts),
+// plus Moyai's CODEX_API_KEY. Ambient cloud credentials (AWS_*, GOOGLE_APPLICATION_CREDENTIALS,
+// GOOGLE_CLOUD_PROJECT) stay because shell tools need them, so Bedrock and Vertex ADC can
+// still surface as providers in a sandbox that carries them.
+const PI_PROVIDER_KEY_VARS = [
+  "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "GEMINI_API_KEY",
+  "CODEX_API_KEY", "AI_GATEWAY_API_KEY", "ANT_LING_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "AZURE_OPENAI_API_KEY",
+  "BASETEN_API_KEY", "CEREBRAS_API_KEY", "CLOUDFLARE_API_KEY", "COPILOT_GITHUB_TOKEN", "DEEPSEEK_API_KEY",
+  "FIREWORKS_API_KEY", "GOOGLE_CLOUD_API_KEY", "GROQ_API_KEY", "HF_TOKEN", "KIMI_API_KEY", "META_API_KEY",
+  "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MISTRAL_API_KEY", "MOONSHOT_API_KEY", "NVIDIA_API_KEY",
+  "OPENCODE_API_KEY", "OPENROUTER_API_KEY", "QWEN_TOKEN_PLAN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY",
+  "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+  "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "RADIUS_API_KEY", "TOGETHER_API_KEY", "TYPESAFE_API_KEY", "XAI_API_KEY",
+  "XIAOMI_API_KEY", "XIAOMI_TOKEN_PLAN_AMS_API_KEY", "XIAOMI_TOKEN_PLAN_CN_API_KEY", "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+  "ZAI_API_KEY", "ZAI_CODING_CN_API_KEY",
+]
+
+function piEnvironment(env: NodeJS.ProcessEnv, model: string, gateway: string, overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (overrides.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_DIR) return env
+  const rest = { ...env }
+  for (const name of PI_PROVIDER_KEY_VARS) delete rest[name]
+  return { ...rest, MOYAI_PI_API_KEY: env.OPENAI_API_KEY, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: piAgentDirectory(model, gateway) }
+}
+
+function piAgentDirectory(model: string, gateway: string) {
+  const directory = mkdtempSync(join(tmpdir(), PI_AGENT_DIRECTORY_PREFIX))
+  try {
+    // Pi takes lock files beside its config, so the isolated agent group needs write access.
+    chmodSync(directory, agentIsolation ? 0o770 : 0o700)
+    writeFileSync(join(directory, "models.json"), JSON.stringify({
+      providers: {
+        [PI_PROVIDER]: {
+          name: "Moyai", baseUrl: gateway, api: "openai-completions", apiKey: "$MOYAI_PI_API_KEY",
+          models: [{ id: model, name: model }],
+        },
+      },
+    }), { mode: agentFileMode })
+    writeFileSync(join(directory, "settings.json"), JSON.stringify({
+      defaultProvider: PI_PROVIDER, defaultModel: model, quietStartup: true,
+      sessionDir: "~/.pi/agent/sessions", defaultProjectTrust: "never",
+    }), { mode: agentFileMode })
+    return directory
+  } catch (error) {
+    rmSync(directory, { recursive: true, force: true })
+    throw error
+  }
+}
+
+// pi-acp accepts ACP mcpServers without passing them to Pi, but Pi reads its own
+// mcp.json when the adapter starts it for session/new or session/load.
+function writePiMcpServers(directory: string, servers: McpServer[]) {
+  const mcpServers = Object.fromEntries(servers.flatMap(server => "type" in server && server.type === "http" ? [[server.name, {
+    url: server.url, headers: Object.fromEntries(server.headers.map(header => [header.name, header.value])), timeout: 900,
+  }]] : []))
+  writeFileSync(join(directory, "mcp.json"), JSON.stringify({ mcpServers }), { mode: agentFileMode })
+}
+
+// pi-acp advertises mcpCapabilities.http as false, yet Pi reads the turn's servers from the
+// generated agent directory's mcp.json, so MCP guidance and the reply check must count it.
+function receivesHttpMcp(entry: { capabilities?: AgentCapabilities; piAgentDirectory?: string }): boolean {
+  return Boolean(entry.capabilities?.mcpCapabilities?.http || entry.piAgentDirectory)
+}
+
+function generatedPiAgentDirectory(env: NodeJS.ProcessEnv) {
+  const directory = env.PI_CODING_AGENT_DIR
+  return directory && dirname(directory) === tmpdir() && basename(directory).startsWith(PI_AGENT_DIRECTORY_PREFIX)
+    ? directory : undefined
+}
 
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, relay: AcpRelaySession,
@@ -681,7 +901,7 @@ type TurnHandlers = {
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
-  | "early_attach_mismatch" | "early_attach_finalize_failed"
+  | "early_attach_mismatch" | "early_attach_finalize_failed" | "settings_ineligible"
 
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
@@ -734,6 +954,7 @@ type LiveProcess = {
   prewarmModel?: string
   preparedSession?: NewSessionResponse
   hermesRelayProfile?: ReturnType<typeof hermesRelayProfile>
+  piAgentDirectory?: string
   capabilities?: AgentCapabilities
   handlers?: TurnHandlers
   relay?: AcpRelaySession
@@ -814,7 +1035,7 @@ function positiveInteger(value: number | string | undefined, fallback: number): 
   return Number.isInteger(number) && number > 0 && number <= 2_147_483_647 ? number : fallback
 }
 
-async function repositoryCwd(workspace: string): Promise<string> {
+export async function repositoryCwd(workspace: string): Promise<string> {
   const repositories = join(workspace, "repositories")
   try {
     if (!(await lstat(repositories)).isDirectory()) return workspace
@@ -887,6 +1108,13 @@ export class AcpBridge {
   private readonly maxPromptDurationMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
+  /** PIDs of live harness adapters. Each is spawned detached, so the PID is also its process group. */
+  harnessPids(): number[] {
+    const pids = new Set<number>()
+    const entries = [...this.processes.values(), ...[...this.prepared.values()].map(p => p.entry), ...this.earlyAttaches.values()]
+    for (const { child } of entries) if (child.pid && child.exitCode === null && child.signalCode === null) pids.add(child.pid)
+    return [...pids]
+  }
   // Fence delayed requests, including when DELETE arrives before POST.
   private readonly cancelledAttaches = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly earlyAttaches = new Map<string, LiveProcess>()
@@ -963,16 +1191,20 @@ export class AcpBridge {
     if (!upstreamMcp.length) return none
     entry.relay.begin(undefined, upstreamMcp, traceHeaders, entry.connection.signal, undefined, true)
     const servers = upstreamMcp.map(server => server.name)
-    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "moyai.runner.acp.attach_prepared_mcp_early")
+    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "moyai.runner.acp.attach_prepared_mcp_early",
+      EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS)
     entry.earlyAttach = { key, routes, settled }
     this.earlyAttaches.set(key, entry)
     return await settled ? { attached: true, servers } : none
   }
 
-  private async attachPreparedRoutes(entry: LiveProcess, routes: Extract<McpServer, { type: "http" }>[], key: string, span: string) {
+  private async attachPreparedRoutes(
+    entry: LiveProcess, routes: Extract<McpServer, { type: "http" }>[], key: string, span: string,
+    deadlineMs: number = FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS,
+  ) {
     const mcpServers = entry.relay!.localMcp(routes)
     const names = mcpServers.map(server => server.name).sort()
-    const deadline = setTimeout(() => { void this.dispose(entry) }, 5_000).unref()
+    const deadline = setTimeout(() => { void this.dispose(entry) }, deadlineMs).unref()
     try {
       const result = await withRunnerSpan(span, {},
         () => entry.connection.agent.request<{ attached: boolean; servers?: string[] }>(
@@ -1016,8 +1248,8 @@ export class AcpBridge {
       clearTimeout(force)
       if (process.platform !== "win32") signalHarness(entry.child, "SIGKILL")
     })
-    const profileRemoved = exited.then(() => entry.hermesRelayProfile &&
-      rm(entry.hermesRelayProfile.directory, { recursive: true, force: true }))
+    const profileRemoved = exited.then(() => Promise.all([entry.hermesRelayProfile?.directory, entry.piAgentDirectory]
+      .map(directory => directory && rm(directory, { recursive: true, force: true }))))
     entry.disposal = Promise.allSettled([exited, relayClosed, gitClosed, profileRemoved]).then(() => {
       if (entry.earlyAttach) this.earlyAttaches.delete(entry.earlyAttach.key)
       for (const [id, prepared] of this.prepared) {
@@ -1034,6 +1266,8 @@ export class AcpBridge {
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
+          // Keep CLI notices out of assistant chunks; standalone notices are not replies.
+          session: { notices: {} },
           _meta: { terminal_output: true, terminal_output_delta: true },
         },
         clientInfo: { name: "moyai-runner", version: "2.0.0" },
@@ -1238,14 +1472,25 @@ export class AcpBridge {
           ? entry.sessionId === nativeSessionId && restore.runId === req.runId && restore.sessionId === req.sessionId
             && restore.writerEpoch === req.writerEpoch && restore.modelId === req.modelId
           : !nativeSessionId
+        const expectedEnvironment = () => {
+          const expected = withoutGitHubCredentials(relaySpawnEnvironment(
+            req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
+          ))
+          if (req.harness.command === "codex-acp") {
+            expected.CODEX_CONFIG = codexContextConfig(expected.CODEX_CONFIG, req.modelId)
+          }
+          return expected
+        }
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
           ? "dead"
           : !canClaimPrewarm ? "relay_ineligible" : !resumeMatches ? "resume_ineligible"
+          // The prewarmed process started before this turn merged the admin
+          // settings document into the harness's settings file, so it read the
+          // file without them (or with a previous document's values).
+          : !restore && req.harness.settingsFile && Object.keys(req.harnessSettings ?? {}).length ? "settings_ineligible"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
-          : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
-            req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
-          )))
+          : prewarmEnvironmentMismatch(prepared.env, expectedEnvironment())
         if (!rejection && early) {
           let finalizeRejection: PrewarmRejection | undefined
           const routes = turnMcpServers(req, entry.initialized?.agentCapabilities, {})
@@ -1337,16 +1582,20 @@ export class AcpBridge {
     const relay = relayBase ? this.relay.open(relayBase) : undefined
     let git: GitHubCredentialLease | undefined
     let child: ChildProcessWithoutNullStreams
+    let piAgentDirectory: string | undefined
     try {
       git = gitWorkspaceRoot === undefined ? undefined : new GitHubCredentialLease(gitWorkspaceRoot)
+      const env = environment(relay, git)
+      piAgentDirectory = generatedPiAgentDirectory(env)
       const launch = isolatedHarness(invocation.executable, invocation.args)
       child = spawn(launch.executable, launch.args, {
-        cwd: workspaceDir, env: environment(relay, git), stdio: ["pipe", "pipe", "pipe"],
+        cwd: workspaceDir, env, stdio: ["pipe", "pipe", "pipe"],
         detached: process.platform !== "win32",
       })
     } catch (error) {
       relay?.close()
       git?.close()
+      if (piAgentDirectory) rmSync(piAgentDirectory, { recursive: true, force: true })
       throw error
     }
     const exited = new Promise<void>(resolve => child.once("close", () => resolve()))
@@ -1356,7 +1605,7 @@ export class AcpBridge {
       .onRequest(methods.client.session.requestPermission, async ({ params }) =>
         entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
       .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
-    entry = { command: invocation.executable, cwd: workspaceDir, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId, relay, git, stderrTail: "" }
+    entry = { command: invocation.executable, cwd: workspaceDir, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId, relay, git, piAgentDirectory, stderrTail: "" }
     // Capture a bounded tail of adapter stderr for redacted server-side diagnostics only.
     child.stderr.setEncoding("utf8")
     child.stderr.on("data", (chunk: string) => {
@@ -1383,20 +1632,44 @@ export class AcpBridge {
     emit: (event: RunnerStreamEvent) => void,
     addSecret?: (secret: string) => void,
   ): Promise<void> {
-    if (this.closed) throw new Error("ACP bridge is closed")
-    signal.throwIfAborted()
-    const workspaceRoot = resolve(workspaceDir)
+    const setup = this.startSetup(req)
     const prepared = this.prepared.get(req.harness.id)
-    if (prepared && !prepared.restore && !prepared.claim && !prepared.entry.disposal && prepared.entry.busy
-      && prepared.workspaceRoot === workspaceRoot && !req.nativeSessionId && canUsePrewarm(req)
-      && JSON.stringify(prepared.harness) === JSON.stringify(req.harness)
-      && (req.attribution["x-litellm-tags"] || req.gatewayModelMetadata || stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1"))) {
-      prepared.claim = req
-    }
     try {
-      await this.dispatchTurn(req, workspaceRoot, signal, emit, addSecret)
+      if (this.closed) throw new Error("ACP bridge is closed")
+      signal.throwIfAborted()
+      const workspaceRoot = resolve(workspaceDir)
+      if (prepared && !prepared.restore && !prepared.claim && !prepared.entry.disposal && prepared.entry.busy
+        && prepared.workspaceRoot === workspaceRoot && !req.nativeSessionId && canUsePrewarm(req)
+        && JSON.stringify(prepared.harness) === JSON.stringify(req.harness)
+        && (req.attribution["x-litellm-tags"] || req.gatewayModelMetadata || stripTrailingSlashes(req.gatewayBaseUrl).endsWith("/api/internal/gateway/v1"))) {
+        prepared.claim = req
+      }
+      await this.dispatchTurn(req, workspaceRoot, signal, emit, setup, addSecret)
     } finally {
+      setup.end()
       if (prepared?.claim === req && this.prepared.get(req.harness.id) === prepared) await this.dispose(prepared.entry)
+    }
+  }
+
+  private startSetup(req: AcpTurn, parent = context.active()) {
+    const span = getRunnerTracer().startSpan("moyai.runner.acp.setup", {
+      attributes: {
+        "moyai.session_id": req.sessionId,
+        "moyai.run_id": req.runId,
+        "moyai.harness_id": req.harness.id,
+        "gen_ai.request.model": req.modelId,
+        "moyai.acp.resumed_session": false,
+      },
+    }, parent)
+    let ended = false
+    return {
+      parent, span, context: trace.setSpan(parent, span),
+      end(ready = false) {
+        if (ended) return
+        ended = true
+        span.setStatus({ code: ready ? SpanStatusCode.OK : SpanStatusCode.ERROR })
+        span.end()
+      },
     }
   }
 
@@ -1405,6 +1678,7 @@ export class AcpBridge {
     workspaceRoot: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
+    setup: ReturnType<AcpBridge["startSetup"]>,
     addSecret?: (secret: string) => void,
   ): Promise<void> {
     await Promise.all([...this.processes.values()]
@@ -1417,9 +1691,9 @@ export class AcpBridge {
     if (cached?.command === req.harness.command || await isCommandAvailable(req.harness.command)) {
       const cwd = await repositoryCwd(workspaceRoot)
       if (REUSABLE_HARNESS_COMMANDS.has(req.harness.command) || req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY) {
-        await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret)
+        await this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret)
       } else {
-        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, addSecret, files), workspaceRoot)
+        await withGitHubCredentialFile(req.env, files => this.runAcpStdio(req, cwd, workspaceRoot, key, signal, emit, setup, addSecret, files), workspaceRoot)
       }
       return
     }
@@ -1431,6 +1705,7 @@ export class AcpBridge {
       message: `Adapter '${req.harness.command}' not installed in sandbox; routing via LiteLLM gateway`,
     })
     const base = assertHttpUrl(stripTrailingSlashes(req.gatewayBaseUrl))
+    setup.end(true)
     await withRunnerSpan(
       "moyai.runner.gateway_direct",
       {
@@ -1443,7 +1718,7 @@ export class AcpBridge {
       async (span) => {
         await this.runGatewayDirect(req, signal, emit, span)
       },
-      { kind: SpanKind.CLIENT },
+      { kind: SpanKind.CLIENT, earlyParent: true },
     )
   }
 
@@ -1454,6 +1729,7 @@ export class AcpBridge {
     key: string,
     signal: AbortSignal,
     emit: (event: RunnerStreamEvent) => void,
+    initialSetup: ReturnType<AcpBridge["startSetup"]>,
     addSecret?: (secret: string) => void,
     githubFiles?: GitHubTurnFiles,
   ): Promise<void> {
@@ -1497,7 +1773,7 @@ export class AcpBridge {
         const acpTraceHeaders = traceHeaders()
         const upstreamMcp = turnMcpServers(req, { mcpCapabilities: { http: true } }, turnScoped ? acpTraceHeaders : {})
           .filter((server): server is Extract<McpServer, { type: "http" }> => "type" in server && server.type === "http")
-        const relayBase = useGatewayRelay || (!turnScoped && upstreamMcp.length) ? await this.relay.listen() : undefined
+        const needsRelay = useGatewayRelay || (!turnScoped && upstreamMcp.length)
         const leaseGit = (!turnScoped || req.harness.command === "hermes" || Boolean(req.gitHubRefresh || req.env.MOYAI_GIT_READ_RELAY)) && hasGitCredentials
 
         let isOpenAiDirect = false
@@ -1532,7 +1808,9 @@ export class AcpBridge {
 
         const directGatewayKey = useGatewayRelay ? undefined : req.gatewayApiKey
         const fingerprint = createHmac("sha256", this.fingerprintKey).update(JSON.stringify([
-          req.harness, req.modelId, req.gatewayBaseUrl, useGatewayRelay,
+          // Admin harness settings are read by the harness at startup, so a
+          // changed document must invalidate a kept process.
+          req.harness, req.harnessSettings ?? null, req.modelId, req.gatewayBaseUrl, useGatewayRelay,
           Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
           // Harnesses cache MCP discovery for the lifetime of a process.
           upstreamMcp.map(server => server.name), req.gatewayMcpScope, req.slackScope, leaseGit,
@@ -1546,10 +1824,13 @@ export class AcpBridge {
           span.setAttribute("moyai.acp.prewarm.rejection", reason)
         }
         let retryWithoutPrewarm = false
-        for (let attempt = 0; ; attempt++) {
-          const entry = await this.acquire(key, fingerprint, directGatewayKey, req, nativeSessionId, cwd, workspaceRoot,
-            environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible && !retryWithoutPrewarm,
-            relayBase, leaseGit)
+        const attemptTurn = async (attempt: number, setupTiming: ReturnType<AcpBridge["startSetup"]>) => {
+          const entry = await context.with(setupTiming.context, async () => {
+            const relayBase = needsRelay ? await this.relay.listen() : undefined
+            return this.acquire(key, fingerprint, directGatewayKey, req, nativeSessionId, cwd, workspaceRoot,
+              environment, signal, reportCache, reportPrewarmRejection, useGatewayRelay && prewarmEligible && !retryWithoutPrewarm,
+              relayBase, leaseGit)
+          })
           entry.stderrTail = ""
           const relaySecret = entry.relay && new URL(entry.relay.url).pathname.slice(1)
           const relaySecrets = [relaySecret, entry.relay?.scriptKey]
@@ -1572,7 +1853,8 @@ export class AcpBridge {
           const finishSegment = () => {
             if (hasVisibleText(currentSegment)) {
               segments.push(currentSegment)
-              if (req.streamMessages) emit({ type: "message", text: currentSegment })
+              // The turn decides whether to forward it (see the runner's emit).
+              emit({ type: "message", text: currentSegment })
             }
             currentSegment = ""
             messageId = undefined
@@ -1589,6 +1871,9 @@ export class AcpBridge {
           const activeTools = new Map<string, {
             span: Span
             name: string
+            kind: ToolCall["kind"]
+            shell: boolean
+            skillsManagement: boolean
             details?: ToolActivityDetails
             terminal?: ToolActivityOutput
             stderrBuffer?: ToolActivityOutput
@@ -1745,6 +2030,7 @@ export class AcpBridge {
                 const name = computerName ?? activityText(
                   typeof update.name === "string" ? update.name : typeof update.title === "string" ? update.title : "Tool", 256,
                 )
+                const shell = !computerName && (isShellTool(update) || details?.kind === "execute")
                 const toolSpan = getRunnerTracer().startSpan(
                   "moyai.runner.tool_call",
                   {
@@ -1752,7 +2038,7 @@ export class AcpBridge {
                       "moyai.session_id": req.sessionId,
                       "moyai.run_id": req.runId,
                       "moyai.tool.call_id": callId,
-                      "moyai.tool.name": name,
+                      "moyai.tool.name": shell ? "Bash" : name,
                     },
                   },
                   promptContext,
@@ -1761,6 +2047,9 @@ export class AcpBridge {
                 tool = {
                   span: toolSpan,
                   name,
+                  kind: update.kind,
+                  shell,
+                  skillsManagement: isSkillsManagementCall(update),
                   details,
                   terminal,
                   stderrBuffer,
@@ -1772,13 +2061,24 @@ export class AcpBridge {
                 activeTools.set(callId, tool)
                 emit({ type: "tool_call", callId, name, input: {}, details })
               } else if (tool && update.sessionUpdate === "tool_call_update") {
-                tool.computer ||= !!computerName
+                if (computerName) {
+                  tool.computer = true
+                  if (computerName !== "Computer" || !tool.name.startsWith("Computer · ")) {
+                    tool.name = computerName
+                    tool.span.setAttribute("moyai.tool.name", computerName)
+                  }
+                }
+                tool.skillsManagement ||= isSkillsManagementCall(update)
                 if (tool.computer) {
                   tool.terminal = undefined
                   tool.stderrBuffer = undefined
                   tool.inlineOutput = undefined
                 }
                 tool.details = tool.computer ? undefined : normalizeToolActivity(update, tool.details, tool.terminal, tool.stderrBuffer, tool.inlineOutput)
+                if (!tool.computer && !tool.shell && (isShellTool(update) || (tool.kind == null && tool.details?.kind === "execute"))) {
+                  tool.shell = true
+                  tool.span.setAttribute("moyai.tool.name", "Bash")
+                }
               }
               if (update.status !== "completed" && update.status !== "failed") {
                 if (tool && update.sessionUpdate === "tool_call_update" && tool.details) {
@@ -1809,7 +2109,8 @@ export class AcpBridge {
                 }
                 return
               }
-              const isError = update.status === "failed"
+              const isError = update.status === "failed" || (tool?.skillsManagement === true &&
+                update.status === "completed" && field(field(update.rawOutput, "result"), "isError") === true)
               const denial = isError && req.harness.id === "claude-code" && tool && !tool.computer
                 ? claudePermissionDenial(update) : undefined
               if (tool) {
@@ -1819,7 +2120,8 @@ export class AcpBridge {
                 }
                 activeTools.delete(callId)
                 if (isError) {
-                  const reason = toolCallFailureReason(update, tool, denial)
+                  const { reason, type } = toolCallFailure(update, tool, denial)
+                  if (type) tool.span.setAttribute("moyai.tool.error.type", type)
                   tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
                   tool.span.recordException({ message: reason })
                 } else {
@@ -1838,9 +2140,13 @@ export class AcpBridge {
               }
               finishSegment()
               const approvalId = randomUUID()
-              const toolName = params.toolCall.title ?? "permission"
-              pending.add(approvalId)
               const callId = params.toolCall.toolCallId
+              const tool = activeTools.get(callId)
+              const shell = isCodex && (params.toolCall.kind === "execute" || tool?.shell)
+              const toolName = params.toolCall.title ?? (shell ? "Shell command requires approval" : "permission")
+              const command = shell && params.toolCall.rawInput == null ? tool?.details?.command : undefined
+              const input = command ? { ...params.toolCall, rawInput: { command } } : params.toolCall
+              pending.add(approvalId)
               // Hermes can resume on its own timeout before its ACP failure notification arrives.
               const tracked = isHermes ? { id: approvalId, release: req.onApprovalExpiry && entry.relay?.holdModelRequests(),
                 expired: false } : undefined
@@ -1862,7 +2168,7 @@ export class AcpBridge {
               try {
                 const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
                 emit({ type: "approval_request", approvalId, toolName,
-                  summary: params.toolCall.kind ?? "Harness requested tool permission", input: params.toolCall })
+                  summary: params.toolCall.kind ?? "Harness requested tool permission", input })
                 const { approved } = await decision
                 if (activeApprovalSpans.delete(approvalId)) {
                   approvalSpan.setAttribute("moyai.approval.approved", approved)
@@ -1901,7 +2207,8 @@ export class AcpBridge {
           }
           signal.addEventListener("abort", onAbort, { once: true })
           const finished = await withRedactedSecrets(relaySecrets, async () => {
-            try {
+            let recoveringNativeSession = false
+            const setup = async () => {
               signal.throwIfAborted()
               if (entry.earlyAttach) await entry.relay?.end()
               signal.throwIfAborted()
@@ -1949,7 +2256,7 @@ export class AcpBridge {
                   requestTimer = timeout("setup", this.setupTimeoutMs)
                 }
               }
-              let recoveringNativeSession = false
+              let continuedSession = Boolean(sessionId)
               // A handoff prompt already embeds the prior conversation. It needs no history prefix, and
               // every retry carries it again, so a new native session can be published before the prompt.
               const promptHasContext = req.priorContext === "handoff"
@@ -1975,6 +2282,7 @@ export class AcpBridge {
                   }
                 }
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
+                if (entry.piAgentDirectory) writePiMcpServers(entry.piAgentDirectory, entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp)
                 const setup = {
                   cwd, mcpServers,
                   ...productSystemPromptField(caps),
@@ -1991,6 +2299,7 @@ export class AcpBridge {
                   sessionId = created.sessionId
                   options = created.configOptions
                   resumedSession = false
+                  continuedSession = false
                 }
                 const preparedSession = !sessionId && !req.history.length ? entry.preparedSession : undefined
                 const canRestore = caps.sessionCapabilities?.resume || caps.loadSession
@@ -2072,6 +2381,8 @@ export class AcpBridge {
                     ? adoptedPreparedSession && useGatewayRelay && !modelChanged &&
                       entry.hermesRelayProfile?.gatewayUrl === modelBaseUrl && model.currentValue === entry.hermesRelayProfile.selection
                     : model.currentValue === req.modelId ||
+                      (req.harness.command === "opencode" && model.currentValue === openCodeModelId(req.modelId)) ||
+                      (req.harness.command === "pi-acp" && model.currentValue === piModelId(req.modelId)) ||
                       (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
                 if (!modelAlreadySelected) {
                   try {
@@ -2107,7 +2418,7 @@ export class AcpBridge {
                 entry.sessionId = sessionId
                 entry.cwd = cwd
               }
-              if (req.replyServer && (!entry.capabilities?.mcpCapabilities?.http || !upstreamMcp.some(server => server.name === req.replyServer))) {
+              if (req.replyServer && (!receivesHttpMcp(entry) || !upstreamMcp.some(server => server.name === req.replyServer))) {
                 emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })
               }
               clearTimeout(requestTimer)
@@ -2120,6 +2431,17 @@ export class AcpBridge {
                 nativeSessionId = sessionId
                 emit({ type: "native_session", nativeSessionId: sessionId })
               }
+              setupTiming.span.setAttribute("moyai.acp.resumed_session", continuedSession)
+              return true
+            }
+            try {
+              let ready = false
+              try {
+                ready = await context.with(setupTiming.context, setup)
+              } finally {
+                setupTiming.end(ready)
+              }
+              if (!ready) return false
               const result = await withRunnerSpan(
                 "moyai.runner.acp.prompt",
                 {
@@ -2137,8 +2459,8 @@ export class AcpBridge {
                   const prompt = [
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
-                    req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
-                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http
+                    req.skillServer && receivesHttpMcp(entry) ? req.skillServer.instructions : null,
+                    req.additionalServers?.wait && receivesHttpMcp(entry)
                       ? backgroundWaitInstructions(req.harness.command, workspaceRoot) : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
@@ -2177,6 +2499,7 @@ export class AcpBridge {
                   })
                   try { return await result } finally { await req.steering?.disconnect() }
                 },
+                { earlyParent: true },
               )
               reusable = true
               signal.throwIfAborted()
@@ -2278,9 +2601,18 @@ export class AcpBridge {
               }
             }
           })
-          if (finished) return
+          return finished
+        }
+        for (let attempt = 0; ; attempt++) {
+          const setup = attempt === 0 ? initialSetup : this.startSetup(req, initialSetup.parent)
+          try {
+            if (await attemptTurn(attempt, setup)) return
+          } finally {
+            setup.end()
+          }
         }
       },
+      { earlyParent: true },
     )
   }
 
