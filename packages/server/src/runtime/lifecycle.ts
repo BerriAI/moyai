@@ -937,7 +937,9 @@ export class SessionOrchestrator {
 
   private newSession(params: NewSession & { harnessId: string; modelId: string }): Session {
     const harness = this.getHarness(params.harnessId)
-    const blueprint = this.getBlueprint(params.blueprintId)
+    // Every new session, including bot tasks and children, refuses a disabled
+    // blueprint. Callers that act for a user also check team access.
+    const blueprint = this.getBlueprint(params.blueprintId, { isAdmin: true })
     const now = new Date().toISOString()
     return {
       id: `sess-${randomUUID()}`,
