@@ -379,9 +379,9 @@ type CheckoutMismatch = "path" | "repository" | "branch" | "head" | "unresolved"
 
 export class GitPushError extends Error {
   constructor(message: string, statusCode: 409, reason?: RunnerGitPushConflictReason, checkoutMismatch?: CheckoutMismatch)
-  constructor(message: string, statusCode: 403 | 404 | 502, reason: "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed")
+  constructor(message: string, statusCode: 403 | 404 | 413 | 502, reason: "relay_authentication" | "relay_not_found" | "relay_denied" | "request_body_limit" | "git_failed")
   constructor(message: string, readonly statusCode: number,
-    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "git_failed",
+    readonly reason?: RunnerGitPushConflictReason | "relay_authentication" | "relay_not_found" | "relay_denied" | "request_body_limit" | "git_failed",
     readonly checkoutMismatch?: CheckoutMismatch) { super(message) }
 }
 
@@ -434,6 +434,14 @@ export async function pushWorkspaceBranch(root: string, input: z.infer<typeof Ru
   if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", "path")
 }
 
+/** What Git and the remote said about a failed push, without the relay's address or credential. */
+function pushFailureDetail(stderr: string, stdout: string, relay: { url: string; capability: string }) {
+  const lines = `${stderr}\n${stdout}`.replaceAll(relay.url, "the remote").replaceAll(relay.capability, "[redacted]")
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/[^\P{Cc}\n]/gu, " ")
+    .split("\n").map(line => line.trim()).filter(line => line && !/^(?:remote:|To the remote|Done|error: failed to push some refs.*)$/.test(line))
+  return lines.join("\n").slice(0, 2_000)
+}
+
 async function pushCheckout(root: string, cwd: string, input: z.infer<typeof RunnerGitPush>) {
   const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.scanMs)
   await verifyCheckoutHead(root, cwd, input, signal)
@@ -446,13 +454,17 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
     Object.entries(headers).forEach(([name, value], index) => {
       Object.assign(env, { [`GIT_CONFIG_KEY_${index + 1}`]: "http.extraHeader", [`GIT_CONFIG_VALUE_${index + 1}`]: `${name}: ${value}` })
     })
+    // GitHub may no longer advertise a shallow checkout's base. Without negotiation, Git would then send the whole tree.
     await git(bare, [
-      "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "push", "--porcelain", "--",
+      "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true", "push", "--porcelain", "--",
       url.href, `${input.commit}:refs/heads/${input.branch}`,
     ], env, SESSION_GIT_TIMEOUTS.pushMs, undefined, true).catch((error: {
       stderr?: string; stdout?: string; killed?: boolean; signal?: NodeJS.Signals
     }) => {
-      const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`
+      // A failed negotiation is optional and precedes the push; its errors must not be reported as the push's.
+      const stderr = (error.stderr ?? "").split("push negotiation failed; proceeding anyway with push").at(-1)!
+      const output = `${error.stdout ?? ""}\n${stderr}`
+      const detail = pushFailureDetail(stderr, error.stdout ?? "", input.relay)
       if (/non-fast-forward|fetch first/i.test(output)) {
         throw new GitPushError("The remote branch has newer commits. Update your branch before opening a pull request.", 409, "non_fast_forward")
       }
@@ -464,7 +476,8 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
         throw new GitPushError("GitHub could not find this repository. Check your access and the GitHub App installation.", 404, "relay_not_found")
       }
       if (relayStatus === "403" || (!relayStatus && /permission|denied|protected branch|repository rule/i.test(output))) {
-        throw new GitPushError("GitHub denied the push. Check Contents write access and branch protection rules.", 403, "relay_denied")
+        throw new GitPushError("GitHub denied the push. Check Contents write access and branch protection rules."
+          + (relayStatus ? "" : `\n${detail}`), 403, "relay_denied")
       }
       const span = trace.getActiveSpan()
       if (relayStatus) span?.setAttribute("moyai.git.push.relay_status", Number(relayStatus))
@@ -472,7 +485,13 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
         : relayStatus ? "relay_http" : error.killed && error.signal === "SIGTERM" ? "git_timeout"
           : /failed to connect|could not resolve|connection reset|timed out|early EOF|unexpected disconnect|remote end hung up/i.test(output)
             ? "relay_transport" : "git_exit")
-      throw new GitPushError("Could not push the branch to GitHub. Try again shortly.", 502, "git_failed")
+      if (relayStatus === "413") {
+        throw new GitPushError("The push is too large for the Git relay (HTTP 413). If this checkout is shallow, its base may be out of date: fetch the latest base branch, rebase your commits onto it, and try again. Otherwise, remove large files from your commits.", 413, "request_body_limit")
+      }
+      const reason = error.killed && error.signal === "SIGTERM"
+        ? `The push did not finish within ${SESSION_GIT_TIMEOUTS.pushMs / 1000} seconds.` : ""
+      throw new GitPushError(["Could not push the branch to GitHub.", reason, detail && `Git said:\n${detail}`]
+        .filter(Boolean).join(" "), 502, "git_failed")
     })
   })
   return true
