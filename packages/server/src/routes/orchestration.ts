@@ -109,8 +109,9 @@ const MAX_API_RESPONSE_CHARS = 24000
 
 /**
  * Routes the agent may not call through moyai_api: platform internals,
- * sign-in, browser OAuth redirects, live streams, entering secrets, and
- * deciding the approvals that gate the agent itself.
+ * sign-in, browser OAuth redirects, live streams, entering secrets,
+ * sign-in-method-specific gateway settings, and deciding the approvals that
+ * gate the agent itself.
  */
 const BLOCKED_API_ROUTES: Array<{ method?: string, pattern: RegExp }> = [
   { pattern: /^\/api\/internal(\/|$)/ },
@@ -118,6 +119,10 @@ const BLOCKED_API_ROUTES: Array<{ method?: string, pattern: RegExp }> = [
   { pattern: /^\/api\/github\/(oauth|install)\// },
   { pattern: /^\/api\/integrations\/connectors\/[^/]+\/oauth\// },
   { method: "PUT", pattern: /^\/api\/integrations\/mcps\/[^/]+\/credential$/ },
+  // These branch on how the owner signed in (SSO subject vs password), which
+  // the acting identity doesn't carry, so they stay in the web app.
+  { pattern: /^\/api\/settings\/gateway-key$/ },
+  { pattern: /^\/api\/management$/ },
   { method: "POST", pattern: /^\/api\/approvals\/[^/]+\/decide$/ },
   { method: "GET", pattern: /^\/api\/sessions\/stream$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/events$/ },
