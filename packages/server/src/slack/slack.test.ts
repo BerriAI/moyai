@@ -593,8 +593,8 @@ for (const dm of [false, true]) {
     await new Promise(resolve => setImmediate(resolve))
     await Promise.all([workspace.recover(), replica.recover()])
     assert.deepEqual(posts.slice(before).map(({ channel, thread_ts, username, icon_url, text }) => ({ channel, thread_ts, username, icon_url, text })), [
-      { channel: dm ? "D1" : "C1", thread_ts: dm ? undefined : "1700.5", username: "Member", icon_url: "https://avatars.slack-edge.com/member-192.png", text: "sent from the web &lt;!channel&gt;" },
-      { channel: dm ? "D1" : "C1", thread_ts: dm ? undefined : "1700.5", username: "Member", icon_url: "https://avatars.slack-edge.com/member-192.png", text: "a second web message" },
+      { channel: dm ? "D1" : "C1", thread_ts: "1700.5", username: "Member", icon_url: "https://avatars.slack-edge.com/member-192.png", text: "sent from the web &lt;!channel&gt;" },
+      { channel: dm ? "D1" : "C1", thread_ts: "1700.5", username: "Member", icon_url: "https://avatars.slack-edge.com/member-192.png", text: "a second web message" },
     ])
     const events = await store.listEvents(id)
     assert.equal(events.filter(e => e.payload.mirrored).length, 2)
@@ -602,7 +602,7 @@ for (const dm of [false, true]) {
     assert.ok(await replica.webMessage({ id, userId: user.id, teamId: user.teamId }))
     // Once the thread belongs to another session, this one's web messages stay in Moyai.
     const { installation } = (await workspace.current())!
-    assert.ok(await workspace.messages.rebindConversation(installation, "U2", user.id, dm ? "D1" : "C1:1700.5", id, "another"))
+    assert.ok(await workspace.messages.rebindConversation(installation, "U2", user.id, dm ? "D1:1700.5" : "C1:1700.5", id, "another"))
     assert.equal(await workspace.webMessage({ id, userId: user.id, teamId: user.teamId }), undefined)
   })
 }
@@ -733,7 +733,7 @@ test("only a linked sender's opted-in DM can request interactive Gateway tools",
   const dm = slackEvent("hello")
   assert.equal(await send(dm), undefined)
   assert.equal(await send(dm), undefined)
-  assert.equal(await send(slackEvent("follow up")), undefined)
+  assert.equal(await send(slackEvent("follow up", "im", "U2", { threadTs: dm.event.ts })), undefined)
   assert.equal(await send(slackEvent("mention", "channel")), undefined)
   assert.match((await send(slackEvent("mention", "channel", "U3")))!, /direct message/)
   assert.equal(await send(slackEvent("another", "im", "U2", { teamId: "other" })), undefined)
@@ -780,12 +780,15 @@ test("concurrent first messages create one session and use distinct operation ke
   await signIn("first")
   const code = (await send(slackEvent("link")))!.split("`")[1]
   await link(code, false)
-  assert.deepEqual(await Promise.all([send(slackEvent("first")), send(slackEvent("second"))]), [undefined, undefined])
+  assert.deepEqual(await Promise.all([
+    send(slackEvent("first", "im", "U2", { threadTs: "1700.100" })),
+    send(slackEvent("second", "im", "U2", { threadTs: "1700.100" })),
+  ]), [undefined, undefined])
   assert.equal(create.mock.callCount(), 1)
   assert.equal(starts[0].sessionId, starts[1].sessionId)
   assert.notEqual(starts[0].operationKey, starts[1].operationKey)
   await store.deleteSession(starts[0].sessionId)
-  assert.equal(await send(slackEvent("after deletion")), undefined)
+  assert.equal(await send(slackEvent("after deletion", "im", "U2", { threadTs: "1700.100" })), undefined)
   assert.notEqual(starts[2].sessionId, starts[0].sessionId)
   assert.equal(create.mock.callCount(), 2)
 })
@@ -877,11 +880,12 @@ test("a pending or abandoned relink keeps the current account and tool choice un
   const replaced = await code()
   const pending = await code()
   await assert.rejects(link(replaced, false), WorkspaceError)
-  assert.equal(await send(slackEvent("hello")), undefined)
+  const first = slackEvent("hello")
+  assert.equal(await send(first), undefined)
   assert.equal(starts[0].interactive, true)
   await link(pending, false)
   await assert.rejects(link(pending, true), WorkspaceError)
-  assert.equal(await send(slackEvent("follow up")), undefined)
+  assert.equal(await send(slackEvent("follow up", "im", "U2", { threadTs: first.event.ts })), undefined)
   assert.equal(starts[1].interactive, false)
   assert.equal(starts[1].sessionId, starts[0].sessionId)
 })
@@ -2366,15 +2370,17 @@ test("separate Slack threads get separate sessions while replies in one thread s
     assert.equal(await send(slackEvent("thread one start", "channel", "U2", { ts: "1700.100" })), undefined)
     assert.equal(await send(slackEvent("thread one follow up", "channel", "U2", { ts: "1700.101", threadTs: "1700.100" })), undefined)
     assert.equal(await send(slackEvent("thread two start", "channel", "U2", { ts: "1700.200" })), undefined)
-    assert.equal(await send(slackEvent("unthreaded dm 1", "im", "U2", { ts: "1700.300" })), undefined)
-    assert.equal(await send(slackEvent("unthreaded dm 2", "im", "U2", { ts: "1700.301" })), undefined)
+    assert.equal(await send(slackEvent("dm 1", "im", "U2", { ts: "1700.300" })), undefined)
+    assert.equal(await send(slackEvent("dm 2", "im", "U2", { ts: "1700.301" })), undefined)
     assert.equal(await send(slackEvent("threaded dm", "im", "U2", { ts: "1700.302", threadTs: "1700.300", parentUserId: "U2" })), undefined)
     assert.equal(await send(slackEvent("existing explicit thread", "im", "U2", { ts: "1700.303", threadTs: "1700.300", parentUserId: "U1" })), undefined)
     assert.equal(starts[0].sessionId, starts[1].sessionId)
     assert.notEqual(starts[0].sessionId, starts[2].sessionId)
-    assert.equal(starts[3].sessionId, starts[4].sessionId)
-    assert.notEqual(starts[3].sessionId, starts[5].sessionId)
+    assert.notEqual(starts[3].sessionId, starts[4].sessionId)
+    assert.equal(starts[3].sessionId, starts[5].sessionId)
     assert.equal(starts[5].sessionId, starts[6].sessionId)
+    assert.equal(starts[3].message?.source.threadTs, "1700.300")
+    assert.equal(starts[4].message?.source.threadTs, "1700.301")
   } finally {
     await workspace.close()
   }
@@ -2405,6 +2411,10 @@ test("a reply to a Moyai DM answer reuses its session and replies in the Slack t
   const log = t.mock.method(console, "info", (_line: string) => {})
   await send(slackEvent("start", "im", "U2", { ts: "1700.100" }))
   assert.equal(delivered.at(-1)?.text, "answer")
+  assert.equal(delivered.at(-1)?.target.threadTs, "1700.100")
+  // Simulate a legacy unthreaded DM session bound directly to the channel ID.
+  const { installation } = (await workspace.current())!
+  await workspace.messages.aliasConversation(installation, "U2", { userId: user.id, teamId: user.teamId }, "D1:1700.100", "D1", starts[0].sessionId)
   let failLookup = true
   const history = t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: { latest: string }) => {
     assert.equal(method, "conversations.history")
@@ -2438,7 +2448,7 @@ test("a reply to a Moyai DM answer reuses its session and replies in the Slack t
   const routes = log.mock.calls.map(call => JSON.parse(call.arguments[0]))
     .filter(line => line.message === "Slack session routing")
   assert.deepEqual(routes.map(line => [line["slack.routing.scope_key"], line["slack.routing.thread_ts_present"], line["slack.routing.session"]]), [
-    ["D1", false, "new"], [`D1:${root}`, true, "existing"], [`D1:${root}`, true, "existing"],
+    ["D1:1700.100", false, "new"], [`D1:${root}`, true, "existing"], [`D1:${root}`, true, "existing"],
     ["D1:1800.200", true, "new"], ["D1:1800.300", true, "existing"],
   ])
 })
@@ -3369,7 +3379,7 @@ test("Slack follow-ups share one waiting notice per pending approval", async t =
   const [run] = await store.listRuns(session.id)
   const { installation } = (await workspace.current())!
   const sender = (await workspace.messages.linkedSender(installation, session, "U2"))!
-  const target = { channel: "D1", senderId: "U2" }
+  const target = { channel: "D1", threadTs: "1700.200", senderId: "U2" }
   await store.updateRun(run.id, { status: "running", finishedAt: null })
   await watchTurn(store, new SecretBox(config.sessionSecret), run.id, { installation, target, cursor: 0, linkId: sender.linkId })
   turns.decideApproval = sessions.decideApproval.bind(sessions)
@@ -3379,8 +3389,8 @@ test("Slack follow-ups share one waiting notice per pending approval", async t =
     createdAt: new Date().toISOString(), decidedAt: null, decidedBy: null,
   })
   await workspace.recover()
-  const first = send(slackEvent("first follow-up", "im", "U2", { ts: "1700.201" }))
-  const second = send(slackEvent("second follow-up", "im", "U2", { ts: "1700.202" }))
+  const first = send(slackEvent("first follow-up", "im", "U2", { ts: "1700.201", threadTs: "1700.200" }))
+  const second = send(slackEvent("second follow-up", "im", "U2", { ts: "1700.202", threadTs: "1700.200" }))
   try {
     await new Promise(resolve => setTimeout(resolve, 1100))
     assert.equal(starts.length, 1)
@@ -3590,6 +3600,46 @@ for (const channelType of ["im", "channel"] as const) {
     }
   })
 }
+
+test("legacy unthreaded DM preview still clears on root edit when a separate thread session exists", async t => {
+  const { send, signIn, link, workspace, starts, store, sessions } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  const settings = (await workspace.current())!
+  const root = "1700.200"
+  const legacy = await sessions.createSession({
+    userId: user.id,
+    teamId: user.teamId,
+    title: "Legacy DM",
+    conversation: { key: `slack:conversation:${settings.installation}:U2:${user.id}:D1` },
+  })
+  await store.appendEvent(legacy.id, null, "user_message", {
+    text: "legacy root dm",
+    source: { kind: "slack", ts: root, channel: "D1", senderId: "U2", delivery: "dm" },
+  }, { userAuthored: true })
+  const reply = slackEvent("follow up in thread", "im", "U2", { ts: "1700.201", threadTs: root, parentUserId: "U2" })
+  await send(reply)
+  assert.notEqual(starts.at(-1)!.sessionId, legacy.id)
+  const preview = async () => (await store.listSessions(user.id, { sidebar: true }))
+    .find(s => s.id === legacy.id)?.lastUserMessage
+  const before = await preview()
+  assert.equal(before?.text, "legacy root dm")
+  const original = { ts: root, thread_ts: root, user: "U2", text: "legacy root dm" }
+  await workspace.observeEvent({
+    ...reply,
+    event_id: randomUUID(),
+    event: {
+      type: "message",
+      channel: "D1",
+      channel_type: "im",
+      subtype: "message_changed",
+      previous_message: original,
+      message: { ...original, text: "edited legacy root dm" },
+    },
+  }, settings)
+  assert.deepEqual(await preview(), { at: before!.at, text: "" })
+})
 
 test("signed thread edits, deletions and bot posts survive retries and replica changes without copying text", async t => {
   const { send, signIn, link, workspace, makeWorkspace, starts, store } = await setup()
