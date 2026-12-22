@@ -10,13 +10,15 @@ interface ChatSurfaceAccessProps {
   /** Display name, matching what the bot tells users to click: "Link <name>". */
   name: string
   allowToolChoice?: boolean
+  /** For admins: shown instead while the surface isn't set up, given a callback for when it is. */
+  setup?: (done: () => void) => React.ReactNode
 }
 
 /**
  * Links a Moyai account to an AgentChat surface that uses the shared linking
  * routes (`/api/integrations/<surface>`). Hidden when the surface isn't set up.
  */
-export function ChatSurfaceAccess({ surface, name, allowToolChoice }: ChatSurfaceAccessProps) {
+export function ChatSurfaceAccess({ surface, name, allowToolChoice, setup }: ChatSurfaceAccessProps) {
   const [status, setStatus] = React.useState<{ available: boolean; linked: boolean } | null>()
   const [failed, setFailed] = React.useState(false)
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
@@ -52,7 +54,7 @@ export function ChatSurfaceAccess({ surface, name, allowToolChoice }: ChatSurfac
     finally { setBusy(false) }
   }
 
-  if (status === null || status?.available === false) return null
+  if (status === null || status?.available === false) return setup?.(refresh) ?? null
   const linked = !!status?.linked
   return <>
     <section className="management-row integration-access" aria-label={name}>
