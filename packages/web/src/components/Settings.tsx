@@ -3,12 +3,13 @@ import { DropdownMenu } from "radix-ui"
 import { BarChart3, Blocks, BookOpenText, Box, Check, Cpu, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api, type HarnessRoleScope, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
+import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
+import { HarnessSettings } from "./HarnessSettings"
 import { KnowledgeSettings } from "./KnowledgeSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
@@ -530,191 +531,6 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
     footer={<><Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button><Button variant="destructive" disabled={busy} onClick={() => void remove()}>{busy ? "Removing…" : "Remove user"}</Button></>}>
     {error ? <ErrorNotice>{error}</ErrorNotice> : <Person user={user} />}
   </ManagementDialog>
-}
-
-function HarnessSettings({ directory, defaults, onChanged }: { directory: boolean; defaults: React.ReactNode; onChanged: () => Promise<void> }) {
-  return <section className="settings-section">
-    <PanelHeader title="Coding harnesses"
-      description="Choose what new sessions start with, which harnesses people can use, and how each one is configured." />
-    {defaults}
-    {directory && <HarnessAvailability onChanged={onChanged} />}
-    {directory && <HarnessPermissions onChanged={onChanged} />}
-  </section>
-}
-
-function HarnessAvailability({ onChanged }: { onChanged: () => Promise<void> }) {
-  const { data, error } = useLoad(api.listTeams)
-  const [teamId, setTeamId] = React.useState("")
-  const [role, setRole] = React.useState<UserRole>("member")
-  const scope = React.useMemo(() => teamId ? { teamId, role } : undefined, [teamId, role])
-
-  return <div className="settings-section-group">
-    <h3 className="settings-subheading">Harness configuration</h3>
-    <p className="management-muted">Enable harnesses globally or restrict them for a role on a team. Settings merge into the harness's own config in every sandbox before it starts — for Claude Code, the workspace .claude/settings.json (for example extraKnownMarketplaces). At least one harness stays enabled.</p>
-    {error && <ErrorNotice>{error}</ErrorNotice>}
-    {!!data?.teams.length && <div className="settings-person">
-      <Field label="Team">
-        <select className="management-input" value={teamId} onChange={event => setTeamId(event.target.value)}>
-          <option value="">All teams (global)</option>
-          {data.teams.map(team => <option key={team.id} value={team.id}>{team.alias ?? team.id}</option>)}
-        </select>
-      </Field>
-      {scope && <Field label="Role">
-        <select className="management-input" value={role} onChange={event => setRole(event.target.value as UserRole)}>
-          {roles.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
-        </select>
-      </Field>}
-    </div>}
-    <HarnessToggles key={JSON.stringify(scope)} scope={scope} onChanged={onChanged} />
-  </div>
-}
-
-function HarnessPermissions({ onChanged }: { onChanged: () => Promise<void> }) {
-  const { data, setData, error } = useLoad(api.harnessPermissions)
-  const [busy, setBusy] = React.useState(false)
-  const [saveError, setSaveError] = React.useState("")
-
-  async function toggle(allowYolo: boolean) {
-    setBusy(true); setSaveError("")
-    try {
-      setData(await api.saveHarnessPermissions(allowYolo))
-      await onChanged()
-    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  return <div className="settings-section-group">
-    <h3 className="settings-subheading">Governance</h3>
-    <p className="management-muted">YOLO mode auto-approves every harness's tool and command requests. Turn it off to make sessions ask before tools run, and to hide Always allow. Pi never sends permission requests, so it can't ask; disable it above if every tool must be approved.</p>
-    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
-    {data && <div className="settings-card">
-      <label className="management-check">
-        <input type="checkbox" checked={data.allowYolo} disabled={busy}
-          aria-label="Allow YOLO mode" onChange={event => void toggle(event.target.checked)} />
-        {data.allowYolo ? "YOLO mode allowed (default)" : "YOLO mode disabled: sessions ask for approval"}
-      </label>
-    </div>}
-  </div>
-}
-
-function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChanged: () => Promise<void> }) {
-  const load = React.useCallback(() => api.harnessSettings(scope), [scope])
-  const { data, setData, error } = useLoad(load)
-  const [busy, setBusy] = React.useState(false)
-  const [saveError, setSaveError] = React.useState("")
-  const [saved, setSaved] = React.useState(false)
-  const [editing, setEditing] = React.useState<string | null>(null)
-  const [draft, setDraft] = React.useState("")
-  const rows = data?.harnesses ?? []
-  const enabledCount = rows.filter(harness => !harness.disabled).length
-  const editingRow = rows.find(harness => harness.id === editing)
-
-  async function toggle(id: string, disabled: boolean) {
-    if (!data) return
-    const next = disabled ? [...data.disabledHarnessIds, id] : data.disabledHarnessIds.filter(value => value !== id)
-    setBusy(true); setSaveError(""); setSaved(false)
-    try {
-      await saveAndRefreshCatalog(
-        () => api.saveHarnessSettings(next, scope),
-        setData, onChanged,
-      )
-      setSaved(true)
-    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  function openEditor(harness: { id: string; settings: Record<string, unknown> | null }) {
-    setSaveError(""); setSaved(false)
-    setEditing(harness.id)
-    setDraft(JSON.stringify(harness.settings ?? {}, null, 2))
-  }
-
-  async function saveSettings(settings: Record<string, unknown> | null, harnessId = editing) {
-    if (!harnessId) return
-    setBusy(true); setSaveError(""); setSaved(false)
-    try {
-      await api.saveHarnessConfig(harnessId, settings)
-      setData(await load())
-      if (harnessId === editing) setEditing(null)
-      setSaved(true)
-    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  const validation = React.useMemo((): { error: string; settings?: undefined } | { error?: undefined; settings: Record<string, unknown> } => {
-    let parsed: unknown
-    try { parsed = JSON.parse(draft.trim() || "{}") } catch (err) {
-      return { error: err instanceof SyntaxError ? `Not valid JSON: ${err.message}` : "Not valid JSON." }
-    }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return { error: "Settings must be a JSON object, like { \"extraKnownMarketplaces\": … }." }
-    }
-    return { settings: parsed as Record<string, unknown> }
-  }, [draft])
-  const draftKeys = validation.settings ? Object.keys(validation.settings) : []
-
-  function submitDraft() {
-    if (!validation.settings) return
-    void saveSettings(draftKeys.length ? validation.settings : null)
-  }
-
-  return <>
-    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
-    {!data && !error && <p role="status">Loading harnesses…</p>}
-    {data && <div className="settings-card">
-      <table className="settings-table">
-        <thead><tr><th>Harness</th><th>Status</th>{!scope && <th>Settings</th>}</tr></thead>
-        <tbody>{rows.map(harness => {
-          const lastEnabled = !harness.disabled && enabledCount === 1
-          const configured = harness.settings && Object.keys(harness.settings).length > 0
-          return <tr key={harness.id} className={harness.disabled ? "settings-disabled" : undefined}>
-            <td><div className="settings-person"><HarnessLogo harnessId={harness.id} label={`${harness.name} logo`} size={18} />
-              <span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
-            <td>
-              <label className="management-check" title={lastEnabled ? "At least one harness must stay enabled." : undefined}>
-                <input type="checkbox" checked={!harness.disabled} disabled={busy || lastEnabled || harness.inherited}
-                  aria-label={`Enable ${harness.name}`} onChange={event => void toggle(harness.id, !event.target.checked)} />
-                {harness.inherited ? "Disabled globally" : harness.disabled ? "Disabled" : "Enabled"}
-              </label>
-            </td>
-            {!scope && <td>
-              {harness.settingsFile ? <div className="settings-person">
-                <Button variant="outline" size="sm" disabled={busy} onClick={() => openEditor(harness)}>
-                  {configured ? "Edit settings" : "Add settings"}
-                </Button>
-                {configured && <small className="management-muted">Customized</small>}
-              </div> : configured ? <div className="settings-person">
-                <Button variant="destructive" size="sm" disabled={busy} onClick={() => void saveSettings(null, harness.id)}>
-                  Remove settings
-                </Button>
-                <small className="management-muted">No longer applied</small>
-              </div> : <small className="management-muted">Not configurable yet</small>}
-            </td>}
-          </tr>
-        })}</tbody>
-      </table>
-    </div>}
-    {!scope && editingRow && <div className="settings-card">
-      <PanelHeader title={`${editingRow.name} settings`}
-        description={`This JSON object is merged into ${editingRow.settingsFile} in every sandbox workspace before ${editingRow.name} starts, on top of whatever the repository already has there. Nested objects merge; lists and values you set here win.`} />
-      <Field label={`Settings JSON — merged into ${editingRow.settingsFile}`}>
-        <textarea rows={12} value={draft} spellCheck={false}
-          aria-label={`${editingRow.name} settings JSON`} disabled={busy}
-          aria-invalid={Boolean(validation.error)}
-          onChange={event => setDraft(event.target.value)} />
-      </Field>
-      <p role="status" className="management-muted">
-        {validation.error ? validation.error
-          : draftKeys.length === 0 ? "Empty object — saving removes the customization."
-          : `Valid JSON. Saving applies ${draftKeys.length === 1 ? "1 setting" : `${draftKeys.length} settings`} (${draftKeys.join(", ")}) to every new ${editingRow.name} turn.`}
-      </p>
-      <div className="management-actions">
-        <Button disabled={busy || Boolean(validation.error)} onClick={submitDraft}>{busy ? "Saving…" : "Save settings"}</Button>
-        <Button variant="outline" disabled={busy || Boolean(validation.error)}
-          onClick={() => setDraft(JSON.stringify(validation.settings ?? {}, null, 2))}>Format</Button>
-        <Button variant="outline" disabled={busy} onClick={() => { setEditing(null); setSaveError("") }}>Cancel</Button>
-        <Button variant="destructive" disabled={busy || !editingRow.settings} onClick={() => void saveSettings(null)}>Remove</Button>
-      </div>
-    </div>}
-    <span role="status" className="management-muted">{saved ? "Harness settings saved. New turns pick up changes; existing sessions on a disabled harness can no longer run turns." : ""}</span>
-  </>
 }
 
 function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary, "id" | "alias">) => void }) {
