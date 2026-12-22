@@ -1,6 +1,8 @@
 import { workspaceOutput } from "./workspace/output.js"
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
+import { context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
@@ -19,6 +21,7 @@ import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
+import { PostgresWebAssets } from "./db/web-assets.js"
 import { GitHubAccess } from "./github.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
@@ -36,6 +39,7 @@ import {
 } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
+import { registerStaticWeb } from "./static-web.js"
 
 it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
   const config = loadConfig({
@@ -239,6 +243,81 @@ describe("built web delivery", () => {
     }
   }
 
+  it("serves both builds' assets from either replica during a rolling deploy", {
+    skip: !process.env.MOYAI_TEST_DATABASE_URL,
+  }, async t => {
+    async function replica(version: string) {
+      const dir = await mkdtemp(join(tmpdir(), "moyai-static-rollout-"))
+      t.after(() => rm(dir, { recursive: true, force: true }))
+      const chunk = `assets/PromptInput-${crypto.randomUUID().slice(0, 8)}.js`
+      const script = `export const version = ${JSON.stringify(version)};`
+      const html = `<script type="module" src="/${chunk}"></script>`
+      await mkdir(join(dir, "assets"))
+      await Promise.all([
+        writeFile(join(dir, "index.html"), html),
+        writeFile(join(dir, chunk), script),
+        writeFile(join(dir, chunk + ".br"), brotliCompressSync(script)),
+      ])
+      const server = await createServer({ config: loadConfig({
+        DATABASE_URL: process.env.MOYAI_TEST_DATABASE_URL,
+        MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+      }) })
+      t.after(() => server.close())
+      return { server, chunk, script, html }
+    }
+
+    const old = await replica("old")
+    const next = await replica("next")
+    for (const [page, other] of [[next, old], [old, next]]) {
+      const index = await page.server.app.inject({ url: "/" })
+      assert.equal(index.body, page.html)
+      assert.equal(index.headers["cache-control"], "no-cache")
+      const url = `/${page.chunk}`
+      const script = await other.server.app.inject({ url })
+      assert.equal(script.statusCode, 200)
+      assert.equal(script.body, page.script)
+      assert.equal(script.headers["cache-control"], "public, max-age=31536000, immutable")
+      assert.match(String(script.headers["content-type"]), /^application\/javascript/)
+      const compressed = await other.server.app.inject({ url, headers: { "accept-encoding": "gzip, br" } })
+      assert.equal(compressed.headers["content-encoding"], "br")
+      assert.match(String(compressed.headers.vary), /Accept-Encoding/)
+      assert.equal(brotliDecompressSync(compressed.rawPayload).toString(), page.script)
+      const excluded = await other.server.app.inject({ url, headers: { "accept-encoding": "gzip, identity;q=0" } })
+      assert.equal(excluded.statusCode, 406)
+      assert.equal(excluded.headers["cache-control"], "no-store")
+      const sidecar = await other.server.app.inject({ url: url + ".br" })
+      assert.equal(sidecar.statusCode, 404)
+      assert.equal(sidecar.headers["cache-control"], "no-store")
+    }
+  })
+
+  it("warns when shared web asset renewal fails with Fastify logging disabled", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-static-renewal-"))
+    const app = Fastify({ logger: false })
+    t.after(async () => {
+      await app.close()
+      await rm(dir, { recursive: true, force: true })
+    })
+    await mkdir(join(dir, "assets"))
+    await writeFile(join(dir, "assets", "index-DrSoQojV.js"), "export {};")
+    const pool = new pg.Pool()
+    t.after(() => pool.end())
+    const assets = new PostgresWebAssets(pool)
+    const publish = t.mock.method(assets, "publish", async () => {})
+    const warn = t.mock.method(console, "warn", () => {})
+    t.mock.timers.enable({ apis: ["setInterval"] })
+
+    await registerStaticWeb(app, dir, undefined, assets)
+    const error = new Error("Renewal failed")
+    publish.mock.mockImplementationOnce(async () => { throw error })
+    t.mock.timers.tick(12 * 60 * 60 * 1000)
+    await app.close()
+
+    assert.equal(publish.mock.callCount(), 2)
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [["Failed to renew shared web assets", error]])
+  })
+
   it("revalidates HTML and only marks fingerprinted JS and CSS as immutable", async t => {
     const { server, html } = await fixture(t)
     for (const url of ["/", "/index.html", "/settings?tab=models"]) {
@@ -396,6 +475,34 @@ describe("built web delivery", () => {
     } finally {
       await reader.cancel()
     }
+  })
+
+  it("records the approval ID on the SSE request span when the event is written", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    await server.store.appendEvent(session.id, null, "approval_request", { approvalId: "approval-sse", input: "private input" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const response = await fetch(`${address}/api/sessions/${session.id}/events`, { signal: AbortSignal.timeout(5000) })
+    const reader = response.body!.getReader()
+    try {
+      const { value } = await reader.read()
+      assert.match(Buffer.from(value!).toString(), /approval-sse/)
+    } finally {
+      await reader.cancel()
+    }
+    const requestSpan = () => exporter.getFinishedSpans().find(span => span.name === "GET /api/sessions/:id/events")
+    for (let i = 0; i < 100 && !requestSpan(); i++) await delay(10)
+    assert.deepEqual(requestSpan()?.events.map(event => [event.name, event.attributes]), [
+      ["approval_request", { "moyai.approval_id": "approval-sse" }],
+    ])
   })
 })
 
@@ -631,19 +738,21 @@ async function harnessSwitchFixture(t: TestContext, onCheckpoint?: () => Promise
   await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
   const address = gateway.address()
   assert.ok(address && typeof address !== "string")
-  const server = await createServer({ config: loadConfig({
-    MOYAI_CHECKPOINT_STORAGE: "local",
-    MOYAI_AUTH_MODE: "dev",
-    MOYAI_TEMPORAL_ENABLED: "false",
-    MOYAI_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
-    MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
-    LITELLM_API_BASE: `http://127.0.0.1:${address.port}/v1`,
-    LITELLM_API_KEY: gatewayApiKey,
-    DATABASE_URL: databaseUrl,
-    MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
-    MOYAI_BLUEPRINT_IDLE_TIMEOUTS: blueprintIdleTimeouts,
-    MOYAI_RELEASE_TASK_SANDBOXES_AFTER_TURN: releaseTaskSandboxesAfterTurn,
-  }) })
+  const server = await createServer({ config: {
+    ...loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_AUTH_MODE: "dev",
+      MOYAI_TEMPORAL_ENABLED: "false",
+      MOYAI_SANDBOX_ENDPOINTS: runners.map(runner => runner.endpoint).join(","),
+      MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
+      LITELLM_API_BASE: `http://127.0.0.1:${address.port}/v1`,
+      LITELLM_API_KEY: gatewayApiKey,
+      DATABASE_URL: databaseUrl,
+      MOYAI_LOCAL_CHECKPOINT_DIR: join(directory, "checkpoints"),
+    }),
+    ...(blueprintIdleTimeouts ? { blueprintIdleTimeouts: JSON.parse(blueprintIdleTimeouts) } : {}),
+    ...(releaseTaskSandboxesAfterTurn !== undefined ? { releaseTaskSandboxesAfterTurn: releaseTaskSandboxesAfterTurn === "true" } : {}),
+  } })
   t.after(() => server.close())
 
   async function workspaceFor(sessionId: string) {
@@ -947,7 +1056,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
       durable: Store; config: ReturnType<typeof loadConfig>; sandboxes: SandboxProvider
     }
     orchestrator.durable = server.store
-    orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+    const savedRuntime = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: { blueprints: { "portable-default": { idleTimeoutSeconds: 0 } } },
+    })
+    assert.equal(savedRuntime.statusCode, 200, savedRuntime.body)
     const renewals: [string, number][] = []
     orchestrator.sandboxes.renew = async (sandboxId, seconds) => { renewals.push([sandboxId, seconds]) }
 
@@ -1044,7 +1158,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
       getCommandTrace: async () => ({}),
       withSession: server.store.withSession.bind(server.store),
     }
-    orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+    const savedRuntime = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: { blueprints: { "portable-default": { idleTimeoutSeconds: 0 } } },
+    })
+    assert.equal(savedRuntime.statusCode, 200, savedRuntime.body)
 
     const delivery = server.orchestrator.deliverControl({
       id: `interrupt-${run!.id}`, kind: "interrupt", runId: run!.id, sessionId,
@@ -1084,7 +1203,12 @@ describe("@moyai/server end-to-end lifecycle", () => {
             hasDeliveredInterrupt: async () => true,
           }), session)),
       }
-      orchestrator.config.blueprintIdleTimeouts = { "portable-default": 0 }
+      const savedRuntime = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: { blueprints: { "portable-default": { idleTimeoutSeconds: 0 } } },
+    })
+    assert.equal(savedRuntime.statusCode, 200, savedRuntime.body)
 
       if (path === "interruptSession") {
         assert.equal(await server.orchestrator.interruptSession(sessionId), true)
@@ -1311,16 +1435,34 @@ describe("@moyai/server end-to-end lifecycle", () => {
       requests.push(request)
       return Response.json({ code: "INVALID_PARAMETER", message: "test sandbox unavailable" }, { status: 400 })
     })
-    const config = loadConfig({
-      MOYAI_CHECKPOINT_STORAGE: "local",
-      MOYAI_TEMPORAL_ENABLED: "false",
-      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
-      MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
-      MOYAI_OPENSANDBOX_WARM_POOL_MAX: "0",
-      ...(blueprintResources ? { MOYAI_BLUEPRINT_RESOURCES: JSON.stringify(blueprintResources) } : {}),
-    })
+    const config = {
+      ...loadConfig({
+        MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_TEMPORAL_ENABLED: "false",
+        OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      }),
+      openSandboxWarmPoolMin: 0,
+      openSandboxWarmPoolMax: 0,
+    }
     const server = await createServer({ config })
     t.after(() => server.close())
+    if (blueprintResources) {
+      const blueprints: Record<string, { cpu?: string; cpuRequest?: string; memory?: string }> = {}
+      for (const [id, spec] of Object.entries(blueprintResources)) {
+        const res = spec as { cpu?: string | number; cpuRequest?: string | number; memory?: string }
+        blueprints[id] = {
+          ...(res.cpu !== undefined ? { cpu: String(res.cpu) } : {}),
+          ...(res.cpuRequest !== undefined ? { cpuRequest: String(res.cpuRequest) } : {}),
+          ...(res.memory !== undefined ? { memory: res.memory } : {}),
+        }
+      }
+      const saved = await server.app.inject({
+        method: "PUT",
+        url: "/api/admin/settings/runtime",
+        payload: { blueprints },
+      })
+      assert.equal(saved.statusCode, 200, saved.body)
+    }
     const blueprint = server.orchestrator.getBlueprint(blueprintId)
     await assert.rejects(server.sandboxes.allocate("sess-default", blueprint), /test sandbox unavailable/)
     assert.equal(requests.length, 1)
@@ -1370,13 +1512,20 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const config = loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({
-        "portable-default": { cpu: 4, memory: "32Gi" },
-        "fast-sandbox-kvm": { memory: "16Gi" },
-      }),
     })
     const server = await createServer({ config })
     t.after(() => server.close())
+    const saved = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: {
+        blueprints: {
+          "portable-default": { cpu: "4", memory: "32Gi" },
+          "fast-sandbox-kvm": { memory: "16Gi" },
+        },
+      },
+    })
+    assert.equal(saved.statusCode, 200, saved.body)
     const portable = server.orchestrator.getBlueprint("portable-default")
     const kvm = server.orchestrator.getBlueprint("fast-sandbox-kvm")
     assert.equal(portable.cpuLimit, "4")
@@ -1391,36 +1540,70 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const config = loadConfig({
       MOYAI_CHECKPOINT_STORAGE: "local",
       MOYAI_TEMPORAL_ENABLED: "false",
-      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpuRequest: "250m" } }),
     })
     const server = await createServer({ config })
     t.after(() => server.close())
+    const saved = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: { blueprints: { "portable-default": { cpuRequest: "250m" } } },
+    })
+    assert.equal(saved.statusCode, 200, saved.body)
     const portable = server.orchestrator.getBlueprint("portable-default")
     assert.equal(portable.cpuLimit, "1")
     assert.equal(portable.cpuRequest, "250m")
     assert.equal(portable.memoryLimit, "4Gi")
   })
 
-  it("parses non-negative integer idle timeouts by blueprint ID", () => {
-    const parse = (timeouts?: Record<string, unknown>) => loadConfig({
-      MOYAI_BLUEPRINT_IDLE_TIMEOUTS: timeouts && JSON.stringify(timeouts),
+  it("validates non-negative integer idle timeouts by blueprint ID via admin runtime settings", async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
     })
-    assert.equal(parse().blueprintIdleTimeouts, undefined)
-    assert.deepEqual(parse({ "portable-default": 0, "fast-sandbox-kvm": 42 }).blueprintIdleTimeouts, {
-      "portable-default": 0, "fast-sandbox-kvm": 42,
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const saved = await server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: {
+        blueprints: {
+          "portable-default": { idleTimeoutSeconds: 0 },
+          "fast-sandbox-kvm": { idleTimeoutSeconds: 42 },
+        },
+      },
     })
-    for (const invalid of [{ unknown: 0 }, { "portable-default": -1 }, { "portable-default": 1.5 }, { "portable-default": "0" }]) {
-      assert.throws(() => parse(invalid), /blueprintIdleTimeouts/)
+    assert.equal(saved.statusCode, 200, saved.body)
+    for (const invalid of [
+      { unknown: { idleTimeoutSeconds: 0 } },
+      { "portable-default": { idleTimeoutSeconds: -1 } },
+      { "portable-default": { idleTimeoutSeconds: 1.5 } },
+      { "portable-default": { idleTimeoutSeconds: "0" } },
+    ]) {
+      const res = await server.app.inject({
+        method: "PUT",
+        url: "/api/admin/settings/runtime",
+        payload: { blueprints: invalid },
+      })
+      assert.equal(res.statusCode, 400)
     }
   })
 
-  it("rejects CPU requests above the blueprint's effective limit", () => {
-    const parse = (cpuRequest: string, cpu?: number) => loadConfig({
-      MOYAI_BLUEPRINT_RESOURCES: JSON.stringify({ "portable-default": { cpu, cpuRequest } }),
+  it("rejects CPU requests above the blueprint's effective limit via admin runtime settings", async t => {
+    const config = loadConfig({
+      MOYAI_CHECKPOINT_STORAGE: "local",
+      MOYAI_TEMPORAL_ENABLED: "false",
     })
-    assert.throws(() => parse("1001m"), /CPU request must not exceed the CPU limit/)
-    assert.throws(() => parse("501m", 0.5), /CPU request must not exceed the CPU limit/)
-    assert.equal(parse("1001m", 1.001).blueprintResources?.["portable-default"]?.cpuRequest, "1001m")
+    const server = await createServer({ config })
+    t.after(() => server.close())
+    const save = (cpuRequest: string, cpu?: string) => server.app.inject({
+      method: "PUT",
+      url: "/api/admin/settings/runtime",
+      payload: { blueprints: { "portable-default": { ...(cpu ? { cpu } : {}), cpuRequest } } },
+    })
+    assert.equal((await save("1001m")).statusCode, 400)
+    assert.equal((await save("501m", "0.5")).statusCode, 400)
+    assert.equal((await save("1001m", "1.001")).statusCode, 200)
+    assert.equal(server.orchestrator.getBlueprint("portable-default").cpuRequest, "1001m")
   })
 
   it("runs a turn on a warm sandbox, deduplicates by operationKey, checkpoints/releases, resumes, and switches harness", async t => {
@@ -1452,6 +1635,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
       if (req.url?.endsWith("/mcp/server")) {
         res.writeHead(200, { "content-type": "application/json" })
         res.end(JSON.stringify([{ server_id: "mcp-linear", alias: "linear", transport: "sse" }]))
+        return
+      }
+      if (req.url?.includes("/mcp/discover")) {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify([
+          { name: "linear", description: "Issues", category: "Project management", icon: "linear" },
+          { name: "notion", description: "Docs", category: "Productivity", icon: "notion" },
+        ]))
         return
       }
       assert.ok(req.headers["x-moyai-user-id"], "must attach user attribution header")
@@ -1527,7 +1718,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       // 1. Catalog endpoints
       const harnessesRes = await server.app.inject({ method: "GET", url: "/api/harnesses" })
       assert.equal(harnessesRes.statusCode, 200)
-      assert.equal(harnessesRes.json().harnesses.length, 6)
+      assert.equal(harnessesRes.json().harnesses.length, 7)
 
       // 2. Create session with initial prompt + operationKey
       const createRes = await server.app.inject({
@@ -1840,6 +2031,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(mcpsRes.statusCode, 200)
       assert.equal(mcpsRes.json().mcps.length, 1)
       assert.equal(mcpsRes.json().mcps[0].name, "linear")
+      const catalog = mcpsRes.json().catalog as Array<{ name: string; installed: boolean }>
+      assert.deepEqual(catalog.map(entry => [entry.name, entry.installed]).sort(), [["linear", true], ["notion", false]])
 
       const slackChallenge = await server.app.inject({
         method: "POST",
@@ -1872,7 +2065,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
-  it("truncates automatic session titles to 64 UTF-16 units without splitting surrogate pairs", async t => {
+  it("shortens automatic session titles to 64 characters without splitting surrogate pairs", async t => {
     const server = await createServer({
       config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
@@ -1902,7 +2095,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
     const splitPrompt = `${"a".repeat(63)}\u{1F600} tail`
     const split = await create({ prompt: splitPrompt })
-    assert.equal(split.session.title, "a".repeat(63))
+    assert.equal(split.session.title, `${"a".repeat(63)}…`)
     assert.equal(split.run?.prompt, splitPrompt)
     assert.equal(split.event?.kind, "user_message")
     assert.equal(split.event?.runId, split.run?.id)
@@ -1911,12 +2104,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     const fitPrompt = `${"a".repeat(62)}\u{1F600} tail`
     const fit = await create({ prompt: fitPrompt })
-    assert.equal(fit.session.title, `${"a".repeat(62)}\u{1F600}`)
+    assert.equal(fit.session.title, `${"a".repeat(62)}\u{1F600}…`)
     assert.equal(fit.run?.prompt, fitPrompt)
 
     const explicitTitle = `${"b".repeat(80)}\u{1F600}`
     const explicit = await create({ title: explicitTitle, prompt: splitPrompt })
     assert.equal(explicit.session.title, explicitTitle)
+    assert.equal((await server.store.getSession(explicit.session.id))?.titleEdited, true)
+    assert.equal((await server.store.getSession(split.session.id))?.titleEdited ?? false, false)
     assert.equal(explicit.run?.prompt, splitPrompt)
     const list = await server.app.inject({ method: "GET", url: "/api/sessions" })
     const row = list.json().sessions.find((item: { id: string }) => item.id === explicit.session.id)
@@ -1966,6 +2161,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
         await server.store.appendEvent(session.id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
         const switched = await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex" })
         assert.equal(switched.statusCode, 200, switched.body)
+        assert.ok((await server.store.listEvents(session.id)).some(event =>
+          event.kind === "status" && event.payload.message === "Switched harness from Claude Code to Codex"))
         const first = await send(session.id, "Continue from the switch")
         const handoff = await readFile(join(await workspaceFor(session.id), ".moyai", "handoff-context.md"), "utf8")
         assert.match(handoff, /Tool failed: Read[\s\S]+Found a regression/)
@@ -2770,7 +2967,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal((await store.getSession(sourceId))?.status, "idle")
 
     // Recovery: a checkpoint whose renewal used the whole window and whose POST is still in flight.
-    const session = { id: sourceId, status: "checkpointing", sandboxId: "sb", updatedAt: new Date(startedAt).toISOString() }
+    const session = { id: sourceId, status: "checkpointing", sandboxId: "sb", checkpointStartedAt: new Date(startedAt).toISOString() }
     const run = { id: "run-1", sessionId: sourceId, finishedAt: null }
     let claims = 0
     const recovery = orchestrator as unknown as { durable: unknown }
@@ -2795,7 +2992,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(checkpointAbandonedAfterMs(storage), budget + CHECKPOINT_RECOVERY_MARGIN_MS)
     assert.equal(checkpointAbandonedAfterMs(storage, true), budget + CHECKPOINT_RECOVERY_MARGIN_MS + CHECKPOINT_LEASE_RENEWAL_WINDOW_MS)
     delete sandboxes.renew
-    session.updatedAt = new Date(Date.now() - budget - CHECKPOINT_RECOVERY_MARGIN_MS).toISOString()
+    session.checkpointStartedAt = new Date(Date.now() - budget - CHECKPOINT_RECOVERY_MARGIN_MS).toISOString()
     await orchestrator.recoverTurn(command, signal)
     assert.equal(claims, 2)
   })
@@ -3014,6 +3211,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(sw1.statusCode, 201)
     const s1 = sw1.json().session as { id: string; title: string }
     assert.equal(s1.title, "Fix parser (draft) (codex)")
+    // A title chosen at creation stays chosen on the linked session.
+    assert.equal((await server.store.getSession(s1.id))?.titleEdited, true)
 
     const sw2 = await server.app.inject({
       method: "POST",

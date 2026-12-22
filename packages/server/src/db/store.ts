@@ -2,6 +2,7 @@ import type { SessionFolder } from "@moyai/shared"
 import { randomUUID } from "node:crypto"
 import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
+import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
@@ -139,6 +140,10 @@ export interface SessionTextMatch {
 type PreviewOptions = { userAuthored?: boolean }
 type SidebarMessage = NonNullable<Session["lastUserMessage"]> & { slackTs?: string }
 
+function eventUpdatesActivity(kind: SessionEventKind, payload: Record<string, unknown>) {
+  return kind !== "sandbox_checkpoint_failed" && !(kind === "status" && payload.code === "checkpoint_abandoned")
+}
+
 // Project only the authored event text. Run prompts can include private thread context.
 function sidebarMessage(kind: SessionEventKind, payload: Record<string, unknown>, options?: PreviewOptions) {
   if (kind !== "user_message" || !options?.userAuthored || typeof payload.text !== "string") return
@@ -185,6 +190,7 @@ type AutomationOutcome = {
 
 export interface Store {
   readonly attachments: AttachmentStore
+  readonly media: MediaStore
   withSession<T>(id: string, fn: (store: Store, session: Session) => Promise<T>): Promise<T>
   hasUnfinishedRun(sessionId: string): Promise<boolean>
   getGatewayGrant(userId: string): Promise<string | null>
@@ -348,6 +354,7 @@ export interface Store {
   putSetting(key: string, value: Record<string, unknown> | null): Promise<void>
   /** Inserts only when the key is absent and returns the stored winner, so concurrent replicas converge on one value. */
   initSetting(key: string, value: Record<string, unknown>): Promise<StoredSetting>
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T>
   /** Runs `fn` while admin changes to the directory wait, so its checks stay true until it returns. */
   withDirectoryLock<T>(fn: (store: Store) => Promise<T>): Promise<T>
 
@@ -443,6 +450,7 @@ async function bootstrapSchema(pool: pg.Pool): Promise<void> {
 
 export class PostgresStore implements Store {
   readonly attachments: PostgresAttachments
+  readonly media: PostgresMedia
   private pool: pg.Pool
   private db: NodePgDatabase<Record<string, unknown>>
   private readonly transactional: boolean
@@ -457,32 +465,49 @@ export class PostgresStore implements Store {
   private listenerBackoffMs = LISTENER_MIN_BACKOFF_MS
   private closed = false
 
-  constructor(connection: string | pg.Pool, db?: NodePgDatabase<Record<string, unknown>>) {
+  constructor(
+    connection: string | pg.Pool,
+    db?: NodePgDatabase<Record<string, unknown>>,
+    private readonly commitCallbacks?: Array<() => void>,
+  ) {
     this.pool = typeof connection === "string" ? new pg.Pool({ connectionString: connection, max: 10 }) : connection
     this.db = db ?? drizzle(this.pool)
     this.transactional = db !== undefined
     this.attachments = new PostgresAttachments(this.pool, this.db)
+    this.media = new PostgresMedia(this.pool)
   }
 
   warmSlots(pool: string) {
     return new PostgresWarmSlots(this.pool, pool)
   }
 
+  afterCommit(callback: () => void): void {
+    if (this.commitCallbacks) this.commitCallbacks.push(callback)
+    else callback()
+  }
+
+  private async transaction<T>(fn: (store: PostgresStore, db: PostgresStore["db"]) => Promise<T>): Promise<T> {
+    const callbacks: Array<() => void> = []
+    const result = await this.db.transaction(tx => fn(new PostgresStore(this.pool, tx, callbacks), tx))
+    for (const callback of callbacks) this.afterCommit(callback)
+    return result
+  }
+
   // Use the same lock order as changeApproval. Network operations stay outside
   // this transaction so an idle agent never occupies a database connection.
   async withSession<T>(id: string, fn: (tx: PostgresStore, session: Session) => Promise<T>): Promise<T> {
-    return this.db.transaction(async tx => {
+    return this.transaction(async (store, tx) => {
       const [row] = await tx.select().from(sessionsTable).where(eq(sessionsTable.id, id)).for("update")
       if (!row) throw new SessionNotFound(id)
-      return fn(new PostgresStore(this.pool, tx), mapSession(row))
+      return fn(store, mapSession(row))
     })
   }
 
   async withTaskLock<T>(botId: string | null, automationId: string | null, fn: (store: Store) => Promise<T>): Promise<T> {
-    return this.db.transaction(async tx => {
+    return this.transaction(async (store, tx) => {
       if (automationId) await tx.execute(sql`SELECT id FROM automations WHERE id = ${automationId} FOR UPDATE`)
       if (botId) await tx.execute(sql`SELECT id FROM bots WHERE id = ${botId} FOR UPDATE`)
-      return fn(new PostgresStore(this.pool, tx))
+      return fn(store)
     })
   }
 
@@ -780,26 +805,27 @@ export class PostgresStore implements Store {
     })
   }
 
-  async recoverAbandonedRuns(sessionId?: string, onRecovered?: (store: PostgresStore, session: Session, runIds: string[]) => Promise<void>) {
+  async recoverAbandonedRuns(sessionId?: string, onRecovered?: (
+    store: PostgresStore, session: Session, runs: Pick<Run, "id" | "harnessId">[],
+  ) => Promise<void>) {
     const sessionIds = sessionId ? [sessionId] : (await this.db.execute<{ id: string }>(sql`
       SELECT DISTINCT s.id FROM sessions s JOIN runs r ON r.session_id = s.id
       WHERE s.updated_at < now() - interval '2 minutes'
         AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
     `)).rows.map(row => row.id)
     for (const id of sessionIds) {
-      await this.db.transaction(async tx => {
+      await this.transaction(async (recoveryStore, tx) => {
         const locked = await tx.execute(sql`
           SELECT id FROM sessions WHERE id = ${id} AND updated_at < now() - interval '2 minutes' FOR UPDATE
         `)
         if (!locked.rows.length) return
-        const { rows } = await tx.execute<{ id: string }>(sql`
+        const { rows } = await tx.execute<Pick<Run, "id" | "harnessId">>(sql`
           UPDATE runs r
           SET status = 'failed', error = COALESCE(r.error, 'Interrupted by server restart'), finished_at = now()
           WHERE r.session_id = ${id} AND r.finished_at IS NULL AND (${unstartedTaskFollowup}) IS NOT TRUE
-          RETURNING r.id
+          RETURNING r.id, r.harness_id AS "harnessId"
         `)
         if (!rows.length) return
-        const recoveryStore = new PostgresStore(this.pool, tx)
         for (const { id: runId } of rows) {
           await recoveryStore.appendEvent(id, runId, "error", { message: "Interrupted by server restart", status: "failed" })
         }
@@ -812,7 +838,7 @@ export class PostgresStore implements Store {
         if (typeof userId === "string") await this.notifyUserSessions(tx, userId)
         if (onRecovered) {
           const session = await recoveryStore.getSession(id)
-          if (session) await onRecovered(recoveryStore, session, rows.map(row => row.id))
+          if (session) await onRecovered(recoveryStore, session, rows)
         }
       })
     }
@@ -1102,12 +1128,12 @@ export class PostgresStore implements Store {
   }
 
   async updateGatewayGrant(userId: string, update: GrantUpdate): Promise<void> {
-    await this.db.transaction(async (tx) => {
+    await this.transaction(async (store, tx) => {
       // Lock even when a first login hasn't created the row yet.
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))`)
       const result = await tx.execute(sql`SELECT encrypted FROM gateway_grants WHERE user_id = ${userId}`)
       const previous = (result.rows[0]?.encrypted as string | undefined) ?? null
-      const next = await update(previous, new PostgresStore(this.pool, tx))
+      const next = await update(previous, store)
       if (next === previous) return
       if (next === null) {
         await tx.execute(sql`DELETE FROM gateway_grants WHERE user_id = ${userId}`)
@@ -1177,6 +1203,7 @@ export class PostgresStore implements Store {
   private async insertSession(s: Session): Promise<Session> {
     const insert = this.db.insert(sessionsTable).values({
       ...s,
+      checkpointStartedAt: s.checkpointStartedAt ? new Date(s.checkpointStartedAt) : null,
       lastActiveAt: new Date(s.lastActiveAt),
       createdAt: new Date(s.createdAt),
       updatedAt: new Date(s.updatedAt),
@@ -1328,6 +1355,7 @@ export class PostgresStore implements Store {
   async updateSession(id: string, patch: Partial<Session>, requireCheckpointArchive = false): Promise<Session | null> {
     const values: Record<string, unknown> = { ...patch, updatedAt: new Date() }
     if (patch.lastActiveAt) values.lastActiveAt = new Date(patch.lastActiveAt)
+    if (patch.checkpointStartedAt) values.checkpointStartedAt = new Date(patch.checkpointStartedAt)
     if (patch.createdAt) delete values.createdAt
     const update = async (db: typeof this.db) => {
       const [row] = await db.update(sessionsTable).set(values).where(eq(sessionsTable.id, id)).returning()
@@ -1346,12 +1374,14 @@ export class PostgresStore implements Store {
   }
 
   async deleteSession(id: string): Promise<boolean> {
-    const [files, res] = await this.db.transaction(async tx => [
+    const [files, media, res] = await this.db.transaction(async tx => [
       await this.attachments.held(tx, id),
+      await this.media.held(tx, id),
       await tx.delete(sessionsTable).where(eq(sessionsTable.id, id)).returning({ userId: sessionsTable.userId }),
     ] as const)
     if (res[0]) await this.notifyUserSessions(this.db, res[0].userId)
     await this.attachments.sweep(files)
+    await this.media.sweep(media)
     return res.length > 0
   }
 
@@ -1504,7 +1534,7 @@ export class PostgresStore implements Store {
     const message = sidebarMessage(kind, payload, options)
     const preview = message
       ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now())` : sql``
-    const activity = kind === "sandbox_checkpoint_failed" ? sql`` : sql`last_active_at = now(),`
+    const activity = eventUpdatesActivity(kind, payload) ? sql`last_active_at = now(),` : sql``
     // A replica must never see sequence N+1 before N has committed.
     // pg_notify executes in the same transaction and delivers only after commit.
     const result = await this.db.execute(sql`
@@ -1608,6 +1638,7 @@ export class PostgresStore implements Store {
         )
       `)
     }
+    if (copied.rowCount && kinds.includes("shared_file")) await this.media.copy(this.db, source.id, targetId)
     if (copied.rowCount) await this.updateSession(targetId, { latestEventSeq: copied.rowCount })
   }
 
@@ -1841,6 +1872,8 @@ export class PostgresStore implements Store {
           avatarIcon: b.avatarIcon,
           avatarColor: b.avatarColor,
           visibility: b.visibility ?? "private",
+          chatGuests: b.chatGuests ?? [],
+          workspaceEdit: b.workspaceEdit ?? null,
           mcpAccess: b.mcpAccess ?? "all",
           harnessId: b.harnessId,
           blueprintId: b.blueprintId,
@@ -2206,9 +2239,9 @@ export class PostgresStore implements Store {
 
   // Admin changes serialize on one lock so concurrent edits cannot remove every admin.
   private withAdminLock<T>(fn: (tx: PostgresStore) => Promise<T>): Promise<T> {
-    return this.db.transaction(async tx => {
+    return this.transaction(async (store, tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('moyai-directory-admins', 0))`)
-      return fn(new PostgresStore(this.pool, tx))
+      return fn(store)
     })
   }
 
@@ -2284,6 +2317,13 @@ export class PostgresStore implements Store {
     const stored = await this.getSetting(key)
     if (!stored) throw new Error(`Setting ${key} could not be initialized.`)
     return stored
+  }
+
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T> {
+    return this.transaction(async (store, tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`moyai-setting:${key}`}, 0))`)
+      return fn(store)
+    })
   }
 
   async listSandboxPlugins(): Promise<SandboxPlugin[]> {
@@ -2389,6 +2429,7 @@ export class MemoryStore implements Store {
   }
 
   readonly attachments = new MemoryAttachments()
+  readonly media = new MemoryMedia()
   private grants = new Map<string, string>()
   private grantUpdates = new Map<string, Promise<void>>()
 
@@ -2639,6 +2680,7 @@ export class MemoryStore implements Store {
     this.sidebarMessages.delete(id)
     this.events.delete(id)
     this.images.delete(id)
+    this.media.delete(id)
     this.attachments.delete(id, !existing?.latestEventSeq)
     const deleted = this.sessions.delete(id)
     if (deleted && existing) this.notifyUserSessions(existing.userId)
@@ -2756,7 +2798,7 @@ export class MemoryStore implements Store {
     if (!session) throw new Error(`Session ${sessionId} not found`)
     session.latestEventSeq += 1
     const now = new Date().toISOString()
-    if (kind !== "sandbox_checkpoint_failed") session.lastActiveAt = now
+    if (eventUpdatesActivity(kind, payload)) session.lastActiveAt = now
     session.updatedAt = now
     const evt: SessionEvent = {
       id: `evt-${randomUUID()}`,
@@ -2787,6 +2829,7 @@ export class MemoryStore implements Store {
     const transcript = this.events.get(targetId)!
     const visible = new Set(kinds)
     if (visible.has("user_message")) this.attachments.copyUploads(source.id, targetId)
+    if (visible.has("shared_file")) this.media.copy(source.id, targetId)
     const events = this.events.get(source.id) ?? []
     const completed = new Set(events.filter(event => event.seq <= source.latestEventSeq && event.kind === "assistant_message").map(event => event.runId))
     for (const event of events) {
@@ -3267,6 +3310,18 @@ export class MemoryStore implements Store {
     return (await this.getSetting(key))!
   }
 
+  private settingUpdates = new Map<string, Promise<void>>()
+
+  withSettingLock<T>(key: string, fn: (store: Store) => Promise<T>): Promise<T> {
+    const result = (this.settingUpdates.get(key) ?? Promise.resolve()).then(() => fn(this))
+    const tail = result.then(() => {}, () => {})
+    this.settingUpdates.set(key, tail)
+    void tail.then(() => {
+      if (this.settingUpdates.get(key) === tail) this.settingUpdates.delete(key)
+    })
+    return result
+  }
+
   async listSandboxPlugins(): Promise<SandboxPlugin[]> {
     return [...this.sandboxPlugins.values()]
       .sort((a, b) => a.id.localeCompare(b.id))
@@ -3304,6 +3359,7 @@ function mapSession(r: typeof sessionsTable.$inferSelect): Session {
     ...r,
     runtimeProfile: r.runtimeProfile as Session["runtimeProfile"],
     status: r.status as Session["status"],
+    checkpointStartedAt: r.checkpointStartedAt ? toIso(r.checkpointStartedAt) : null,
     lastActiveAt: toIso(r.lastActiveAt),
     createdAt: toIso(r.createdAt),
     updatedAt: toIso(r.updatedAt),

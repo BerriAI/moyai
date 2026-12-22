@@ -16,10 +16,12 @@ function fakeGateway() {
     connected: false,
     exchanges: [] as URLSearchParams[],
     stored: [] as unknown[],
+    /** Body for GET /v1/mcp/discover; a gateway without the endpoint leaves this unset. */
+    catalog: undefined as unknown,
   }
   const server = createHttpServer((request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? "/", "http://gateway.example")
-    const catalog = url.pathname === "/mcp" || url.pathname === "/v1/mcp/server" || url.pathname.endsWith("/user-credentials")
+    const catalog = url.pathname === "/mcp" || url.pathname === "/v1/mcp/server" || url.pathname === "/v1/mcp/discover" || url.pathname.endsWith("/user-credentials")
     if (request.headers.authorization !== (catalog ? `Bearer ${gatewayKey}` : "Bearer example-delegated-grant")) {
       response.writeHead(401).end()
       return
@@ -33,6 +35,10 @@ function fakeGateway() {
         { server_id: "linear-1", alias: "Linear", url: "http://gateway.example/mcp", transport: "http", auth_type: "oauth2", oauth2_flow: "authorization_code" },
         { server_id: "docs-1", alias: "Docs", transport: "http" },
       ])
+    }
+    if (url.pathname === "/v1/mcp/discover" && state.catalog !== undefined) {
+      assert.equal(url.searchParams.get("deployment_mode"), "remote")
+      return send(200, state.catalog)
     }
     if (url.pathname === "/v1/mcp/server/linear-1/oauth-user-credential/status") {
       return send(200, { server_id: "linear-1", has_credential: state.connected, is_expired: false })
@@ -118,6 +124,32 @@ describe("connector OAuth routes", () => {
     assert.equal((await tools("linear-1")).statusCode, 403)
     state.connected = true
     assert.deepEqual((await tools("linear-1")).json(), { tools: [{ name: "Linear-search" }, { name: "Linear-get" }] })
+  })
+
+  it("merges the gateway catalog with installed servers and this user's connection", async t => {
+    const { call, admin, state } = await moyai(t)
+    state.catalog = { servers: [
+      { name: "Linear", category: "Project management", icon: "linear" },
+      { name: "Sentry", category: "Developer tools", icon: "sentry", url: "https://mcp.sentry.example/mcp", auth_type: "oauth2" },
+    ] }
+    const body = (await call("GET", "/api/integrations/mcps", admin)).json()
+    assert.deepEqual(body.catalog, [
+      { name: "Linear", category: "Project management", icon: "linear", installed: true, serverId: "linear-1", userConnection: "needed", authStatus: "needs_auth" },
+      { name: "Sentry", category: "Developer tools", icon: "sentry", url: "https://mcp.sentry.example/mcp", authType: "oauth2", installed: false },
+    ])
+    assert.equal(body.mcps.find((server: { id: string }) => server.id === "linear-1").icon, "linear")
+    state.connected = true
+    const after = (await call("GET", "/api/integrations/mcps", admin)).json()
+    assert.equal(after.catalog[0].userConnection, "connected")
+  })
+
+  it("shows installed servers only when the gateway has no catalog", async t => {
+    const { call, admin } = await moyai(t)
+    const response = await call("GET", "/api/integrations/mcps", admin)
+    assert.equal(response.statusCode, 200)
+    const body = response.json()
+    assert.equal(body.catalog, undefined)
+    assert.deepEqual(body.mcps.map((server: { id: string }) => server.id), ["linear-1", "docs-1"])
   })
 
   it("does not authorize personal connectors using a shared deployment credential", async t => {

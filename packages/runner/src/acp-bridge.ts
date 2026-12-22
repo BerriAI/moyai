@@ -3,7 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { access, constants, lstat, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { delimiter, join, resolve } from "node:path"
+import { basename, delimiter, dirname, join, resolve } from "node:path"
 import { Readable, Writable } from "node:stream"
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util"
@@ -609,8 +609,21 @@ function harnessInvocation(command: string): { executable: string; args: string[
     case "hermes": return { executable: "hermes", args: ["acp"] }
     case "agy": return { executable: "agy", args: ["acp"] }
     case "opencode": return { executable: "opencode", args: ["acp"] }
+    case "pi-acp": return { executable: "pi-acp", args: [] }
     case "moyai-custom-acp": return { executable: "moyai-custom-acp", args: [] }
   }
+}
+
+function codexContextConfig(configJson: string | undefined, model: string) {
+  if (!/^anthropic\/|(?:^|[/.])claude-/i.test(model)) return configJson
+  const config = JSON.parse(configJson || "{}")
+  if (config?.model_context_window != null && config?.model_auto_compact_token_limit != null) return configJson
+  const window = config?.model_context_window ?? 200_000
+  return JSON.stringify({
+    ...config,
+    model_context_window: window,
+    model_auto_compact_token_limit: config?.model_auto_compact_token_limit ?? Math.floor(window * 0.85),
+  })
 }
 
 function spawnEnvironment(
@@ -622,7 +635,7 @@ function spawnEnvironment(
   const inherited = { ...process.env }
   delete inherited.NODE_ENV
   const env = { ...inherited, ...overrides }
-  return {
+  const spawnEnv: NodeJS.ProcessEnv = {
     ...env,
     ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env),
     // OpenSandbox still constrains egress; the adapter keeps its approval,
@@ -644,9 +657,20 @@ function spawnEnvironment(
     ...(harness.id === "claude-code" && !overrides.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_EFFORT_LEVEL
       ? { CLAUDE_CODE_EFFORT_LEVEL: "medium" } : {}),
   }
+  if (harness.command === "codex-acp" && moyaiGateway) {
+    spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
+  }
+  return harness.command === "pi-acp" ? piEnvironment(spawnEnv, model, gateway, overrides) : spawnEnv
 }
 
 const DEFAULT_MCP_STARTUP_WAIT_MS = "5000"
+
+// The early attach runs before the turn arrives, so it may wait out a briefly
+// slow adapter instead of discarding the prepared process, but it must stay
+// short: a turn that lands immediately after queues behind it, so a hung
+// adapter would push time-to-first-response out by the whole deadline.
+export const EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS = 3_000
+const FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS = 5_000
 
 // OpenCode addresses models as "<provider>/<model>"; route every turn through one
 // OpenAI-compatible provider on the gateway. The key is read from the spawn env.
@@ -674,6 +698,85 @@ function openCodeConfig(model: string) {
       { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
     ],
   })
+}
+
+// Pi has no inline config, so each spawn reads one gateway provider with exactly the
+// selected model from its own generated agent directory, removed when the process is
+// disposed. Pi lists a built-in provider whenever its API key is set, so the gateway key
+// moves to a Pi-only variable and the provider keys are removed. Sessions stay in ~/.pi.
+const PI_PROVIDER = "moyai"
+const PI_AGENT_DIRECTORY_PREFIX = "moyai-pi-"
+function piModelId(model: string) {
+  return `${PI_PROVIDER}/${model}`
+}
+
+// Every variable Pi 1.10 reads as a built-in provider credential (pi-ai env-api-keys.ts),
+// plus Moyai's CODEX_API_KEY. Ambient cloud credentials (AWS_*, GOOGLE_APPLICATION_CREDENTIALS,
+// GOOGLE_CLOUD_PROJECT) stay because shell tools need them, so Bedrock and Vertex ADC can
+// still surface as providers in a sandbox that carries them.
+const PI_PROVIDER_KEY_VARS = [
+  "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "GEMINI_API_KEY",
+  "CODEX_API_KEY", "AI_GATEWAY_API_KEY", "ANT_LING_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "AZURE_OPENAI_API_KEY",
+  "BASETEN_API_KEY", "CEREBRAS_API_KEY", "CLOUDFLARE_API_KEY", "COPILOT_GITHUB_TOKEN", "DEEPSEEK_API_KEY",
+  "FIREWORKS_API_KEY", "GOOGLE_CLOUD_API_KEY", "GROQ_API_KEY", "HF_TOKEN", "KIMI_API_KEY", "META_API_KEY",
+  "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MISTRAL_API_KEY", "MOONSHOT_API_KEY", "NVIDIA_API_KEY",
+  "OPENCODE_API_KEY", "OPENROUTER_API_KEY", "QWEN_TOKEN_PLAN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY",
+  "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+  "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "RADIUS_API_KEY", "TOGETHER_API_KEY", "TYPESAFE_API_KEY", "XAI_API_KEY",
+  "XIAOMI_API_KEY", "XIAOMI_TOKEN_PLAN_AMS_API_KEY", "XIAOMI_TOKEN_PLAN_CN_API_KEY", "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+  "ZAI_API_KEY", "ZAI_CODING_CN_API_KEY",
+]
+
+function piEnvironment(env: NodeJS.ProcessEnv, model: string, gateway: string, overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (overrides.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_DIR) return env
+  const rest = { ...env }
+  for (const name of PI_PROVIDER_KEY_VARS) delete rest[name]
+  return { ...rest, MOYAI_PI_API_KEY: env.OPENAI_API_KEY, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: piAgentDirectory(model, gateway) }
+}
+
+function piAgentDirectory(model: string, gateway: string) {
+  const directory = mkdtempSync(join(tmpdir(), PI_AGENT_DIRECTORY_PREFIX))
+  try {
+    // Pi takes lock files beside its config, so the isolated agent group needs write access.
+    chmodSync(directory, agentIsolation ? 0o770 : 0o700)
+    writeFileSync(join(directory, "models.json"), JSON.stringify({
+      providers: {
+        [PI_PROVIDER]: {
+          name: "Moyai", baseUrl: gateway, api: "openai-completions", apiKey: "$MOYAI_PI_API_KEY",
+          models: [{ id: model, name: model }],
+        },
+      },
+    }), { mode: agentFileMode })
+    writeFileSync(join(directory, "settings.json"), JSON.stringify({
+      defaultProvider: PI_PROVIDER, defaultModel: model, quietStartup: true,
+      sessionDir: "~/.pi/agent/sessions", defaultProjectTrust: "never",
+    }), { mode: agentFileMode })
+    return directory
+  } catch (error) {
+    rmSync(directory, { recursive: true, force: true })
+    throw error
+  }
+}
+
+// pi-acp accepts ACP mcpServers without passing them to Pi, but Pi reads its own
+// mcp.json when the adapter starts it for session/new or session/load.
+function writePiMcpServers(directory: string, servers: McpServer[]) {
+  const mcpServers = Object.fromEntries(servers.flatMap(server => "type" in server && server.type === "http" ? [[server.name, {
+    url: server.url, headers: Object.fromEntries(server.headers.map(header => [header.name, header.value])), timeout: 900,
+  }]] : []))
+  writeFileSync(join(directory, "mcp.json"), JSON.stringify({ mcpServers }), { mode: agentFileMode })
+}
+
+// pi-acp advertises mcpCapabilities.http as false, yet Pi reads the turn's servers from the
+// generated agent directory's mcp.json, so MCP guidance and the reply check must count it.
+function receivesHttpMcp(entry: { capabilities?: AgentCapabilities; piAgentDirectory?: string }): boolean {
+  return Boolean(entry.capabilities?.mcpCapabilities?.http || entry.piAgentDirectory)
+}
+
+function generatedPiAgentDirectory(env: NodeJS.ProcessEnv) {
+  const directory = env.PI_CODING_AGENT_DIR
+  return directory && dirname(directory) === tmpdir() && basename(directory).startsWith(PI_AGENT_DIRECTORY_PREFIX)
+    ? directory : undefined
 }
 
 function relaySpawnEnvironment(
@@ -798,7 +901,7 @@ type TurnHandlers = {
 type CacheOutcome = "miss" | "hit" | "prewarmed" | "config_changed" | "credential_changed" | "session_changed" | "disconnected" | "health_failed" | "turn_scoped"
 type PrewarmRejection = "absent" | "not_ready" | "dead" | "relay_ineligible" | "resume_ineligible"
   | "workspace_mismatch" | "harness_mismatch" | "mcp_timeout_mismatch" | "spawn_env_mismatch"
-  | "early_attach_mismatch" | "early_attach_finalize_failed"
+  | "early_attach_mismatch" | "early_attach_finalize_failed" | "settings_ineligible"
 
 function prewarmEnvironmentMismatch(prepared: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv): PrewarmRejection | undefined {
   if (isDeepStrictEqual(prepared, expected)) return
@@ -851,6 +954,7 @@ type LiveProcess = {
   prewarmModel?: string
   preparedSession?: NewSessionResponse
   hermesRelayProfile?: ReturnType<typeof hermesRelayProfile>
+  piAgentDirectory?: string
   capabilities?: AgentCapabilities
   handlers?: TurnHandlers
   relay?: AcpRelaySession
@@ -931,7 +1035,7 @@ function positiveInteger(value: number | string | undefined, fallback: number): 
   return Number.isInteger(number) && number > 0 && number <= 2_147_483_647 ? number : fallback
 }
 
-async function repositoryCwd(workspace: string): Promise<string> {
+export async function repositoryCwd(workspace: string): Promise<string> {
   const repositories = join(workspace, "repositories")
   try {
     if (!(await lstat(repositories)).isDirectory()) return workspace
@@ -1004,6 +1108,13 @@ export class AcpBridge {
   private readonly maxPromptDurationMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
+  /** PIDs of live harness adapters. Each is spawned detached, so the PID is also its process group. */
+  harnessPids(): number[] {
+    const pids = new Set<number>()
+    const entries = [...this.processes.values(), ...[...this.prepared.values()].map(p => p.entry), ...this.earlyAttaches.values()]
+    for (const { child } of entries) if (child.pid && child.exitCode === null && child.signalCode === null) pids.add(child.pid)
+    return [...pids]
+  }
   // Fence delayed requests, including when DELETE arrives before POST.
   private readonly cancelledAttaches = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly earlyAttaches = new Map<string, LiveProcess>()
@@ -1080,16 +1191,20 @@ export class AcpBridge {
     if (!upstreamMcp.length) return none
     entry.relay.begin(undefined, upstreamMcp, traceHeaders, entry.connection.signal, undefined, true)
     const servers = upstreamMcp.map(server => server.name)
-    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "moyai.runner.acp.attach_prepared_mcp_early")
+    const settled = this.attachPreparedRoutes(entry, upstreamMcp, key, "moyai.runner.acp.attach_prepared_mcp_early",
+      EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS)
     entry.earlyAttach = { key, routes, settled }
     this.earlyAttaches.set(key, entry)
     return await settled ? { attached: true, servers } : none
   }
 
-  private async attachPreparedRoutes(entry: LiveProcess, routes: Extract<McpServer, { type: "http" }>[], key: string, span: string) {
+  private async attachPreparedRoutes(
+    entry: LiveProcess, routes: Extract<McpServer, { type: "http" }>[], key: string, span: string,
+    deadlineMs: number = FINALIZE_PREPARED_MCP_ATTACH_DEADLINE_MS,
+  ) {
     const mcpServers = entry.relay!.localMcp(routes)
     const names = mcpServers.map(server => server.name).sort()
-    const deadline = setTimeout(() => { void this.dispose(entry) }, 5_000).unref()
+    const deadline = setTimeout(() => { void this.dispose(entry) }, deadlineMs).unref()
     try {
       const result = await withRunnerSpan(span, {},
         () => entry.connection.agent.request<{ attached: boolean; servers?: string[] }>(
@@ -1133,8 +1248,8 @@ export class AcpBridge {
       clearTimeout(force)
       if (process.platform !== "win32") signalHarness(entry.child, "SIGKILL")
     })
-    const profileRemoved = exited.then(() => entry.hermesRelayProfile &&
-      rm(entry.hermesRelayProfile.directory, { recursive: true, force: true }))
+    const profileRemoved = exited.then(() => Promise.all([entry.hermesRelayProfile?.directory, entry.piAgentDirectory]
+      .map(directory => directory && rm(directory, { recursive: true, force: true }))))
     entry.disposal = Promise.allSettled([exited, relayClosed, gitClosed, profileRemoved]).then(() => {
       if (entry.earlyAttach) this.earlyAttaches.delete(entry.earlyAttach.key)
       for (const [id, prepared] of this.prepared) {
@@ -1357,14 +1472,25 @@ export class AcpBridge {
           ? entry.sessionId === nativeSessionId && restore.runId === req.runId && restore.sessionId === req.sessionId
             && restore.writerEpoch === req.writerEpoch && restore.modelId === req.modelId
           : !nativeSessionId
+        const expectedEnvironment = () => {
+          const expected = withoutGitHubCredentials(relaySpawnEnvironment(
+            req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
+          ))
+          if (req.harness.command === "codex-acp") {
+            expected.CODEX_CONFIG = codexContextConfig(expected.CODEX_CONFIG, req.modelId)
+          }
+          return expected
+        }
         const rejection = entry.disposal || entry.connection.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null
           ? "dead"
           : !canClaimPrewarm ? "relay_ineligible" : !resumeMatches ? "resume_ineligible"
+          // The prewarmed process started before this turn merged the admin
+          // settings document into the harness's settings file, so it read the
+          // file without them (or with a previous document's values).
+          : !restore && req.harness.settingsFile && Object.keys(req.harnessSettings ?? {}).length ? "settings_ineligible"
           : prepared.workspace !== resolve(cwd) ? "workspace_mismatch"
           : JSON.stringify(prepared.harness) !== JSON.stringify(req.harness) ? "harness_mismatch"
-          : prewarmEnvironmentMismatch(prepared.env, withoutGitHubCredentials(relaySpawnEnvironment(
-            req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
-          )))
+          : prewarmEnvironmentMismatch(prepared.env, expectedEnvironment())
         if (!rejection && early) {
           let finalizeRejection: PrewarmRejection | undefined
           const routes = turnMcpServers(req, entry.initialized?.agentCapabilities, {})
@@ -1456,16 +1582,20 @@ export class AcpBridge {
     const relay = relayBase ? this.relay.open(relayBase) : undefined
     let git: GitHubCredentialLease | undefined
     let child: ChildProcessWithoutNullStreams
+    let piAgentDirectory: string | undefined
     try {
       git = gitWorkspaceRoot === undefined ? undefined : new GitHubCredentialLease(gitWorkspaceRoot)
+      const env = environment(relay, git)
+      piAgentDirectory = generatedPiAgentDirectory(env)
       const launch = isolatedHarness(invocation.executable, invocation.args)
       child = spawn(launch.executable, launch.args, {
-        cwd: workspaceDir, env: environment(relay, git), stdio: ["pipe", "pipe", "pipe"],
+        cwd: workspaceDir, env, stdio: ["pipe", "pipe", "pipe"],
         detached: process.platform !== "win32",
       })
     } catch (error) {
       relay?.close()
       git?.close()
+      if (piAgentDirectory) rmSync(piAgentDirectory, { recursive: true, force: true })
       throw error
     }
     const exited = new Promise<void>(resolve => child.once("close", () => resolve()))
@@ -1475,7 +1605,7 @@ export class AcpBridge {
       .onRequest(methods.client.session.requestPermission, async ({ params }) =>
         entry.handlers?.permission(params) ?? { outcome: { outcome: "cancelled" } })
       .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
-    entry = { command: invocation.executable, cwd: workspaceDir, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId, relay, git, stderrTail: "" }
+    entry = { command: invocation.executable, cwd: workspaceDir, fingerprint, directGatewayKey, child, exited, connection, busy: true, sessionId, relay, git, piAgentDirectory, stderrTail: "" }
     // Capture a bounded tail of adapter stderr for redacted server-side diagnostics only.
     child.stderr.setEncoding("utf8")
     child.stderr.on("data", (chunk: string) => {
@@ -1588,7 +1718,7 @@ export class AcpBridge {
       async (span) => {
         await this.runGatewayDirect(req, signal, emit, span)
       },
-      { kind: SpanKind.CLIENT },
+      { kind: SpanKind.CLIENT, earlyParent: true },
     )
   }
 
@@ -1678,7 +1808,9 @@ export class AcpBridge {
 
         const directGatewayKey = useGatewayRelay ? undefined : req.gatewayApiKey
         const fingerprint = createHmac("sha256", this.fingerprintKey).update(JSON.stringify([
-          req.harness, req.modelId, req.gatewayBaseUrl, useGatewayRelay,
+          // Admin harness settings are read by the harness at startup, so a
+          // changed document must invalidate a kept process.
+          req.harness, req.harnessSettings ?? null, req.modelId, req.gatewayBaseUrl, useGatewayRelay,
           Object.entries(turnScoped ? req.env : withoutGitHubCredentials(req.env)).sort(([left], [right]) => left.localeCompare(right)),
           // Harnesses cache MCP discovery for the lifetime of a process.
           upstreamMcp.map(server => server.name), req.gatewayMcpScope, req.slackScope, leaseGit,
@@ -1721,7 +1853,8 @@ export class AcpBridge {
           const finishSegment = () => {
             if (hasVisibleText(currentSegment)) {
               segments.push(currentSegment)
-              if (req.streamMessages) emit({ type: "message", text: currentSegment })
+              // The turn decides whether to forward it (see the runner's emit).
+              emit({ type: "message", text: currentSegment })
             }
             currentSegment = ""
             messageId = undefined
@@ -1928,7 +2061,13 @@ export class AcpBridge {
                 activeTools.set(callId, tool)
                 emit({ type: "tool_call", callId, name, input: {}, details })
               } else if (tool && update.sessionUpdate === "tool_call_update") {
-                tool.computer ||= !!computerName
+                if (computerName) {
+                  tool.computer = true
+                  if (computerName !== "Computer" || !tool.name.startsWith("Computer · ")) {
+                    tool.name = computerName
+                    tool.span.setAttribute("moyai.tool.name", computerName)
+                  }
+                }
                 tool.skillsManagement ||= isSkillsManagementCall(update)
                 if (tool.computer) {
                   tool.terminal = undefined
@@ -2001,9 +2140,13 @@ export class AcpBridge {
               }
               finishSegment()
               const approvalId = randomUUID()
-              const toolName = params.toolCall.title ?? "permission"
-              pending.add(approvalId)
               const callId = params.toolCall.toolCallId
+              const tool = activeTools.get(callId)
+              const shell = isCodex && (params.toolCall.kind === "execute" || tool?.shell)
+              const toolName = params.toolCall.title ?? (shell ? "Shell command requires approval" : "permission")
+              const command = shell && params.toolCall.rawInput == null ? tool?.details?.command : undefined
+              const input = command ? { ...params.toolCall, rawInput: { command } } : params.toolCall
+              pending.add(approvalId)
               // Hermes can resume on its own timeout before its ACP failure notification arrives.
               const tracked = isHermes ? { id: approvalId, release: req.onApprovalExpiry && entry.relay?.holdModelRequests(),
                 expired: false } : undefined
@@ -2025,7 +2168,7 @@ export class AcpBridge {
               try {
                 const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
                 emit({ type: "approval_request", approvalId, toolName,
-                  summary: params.toolCall.kind ?? "Harness requested tool permission", input: params.toolCall })
+                  summary: params.toolCall.kind ?? "Harness requested tool permission", input })
                 const { approved } = await decision
                 if (activeApprovalSpans.delete(approvalId)) {
                   approvalSpan.setAttribute("moyai.approval.approved", approved)
@@ -2139,6 +2282,7 @@ export class AcpBridge {
                   }
                 }
                 const mcpServers = !caps.mcpCapabilities?.http ? [] : entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp
+                if (entry.piAgentDirectory) writePiMcpServers(entry.piAgentDirectory, entry.relay?.localMcp(upstreamMcp) ?? upstreamMcp)
                 const setup = {
                   cwd, mcpServers,
                   ...productSystemPromptField(caps),
@@ -2238,6 +2382,7 @@ export class AcpBridge {
                       entry.hermesRelayProfile?.gatewayUrl === modelBaseUrl && model.currentValue === entry.hermesRelayProfile.selection
                     : model.currentValue === req.modelId ||
                       (req.harness.command === "opencode" && model.currentValue === openCodeModelId(req.modelId)) ||
+                      (req.harness.command === "pi-acp" && model.currentValue === piModelId(req.modelId)) ||
                       (!resumedSession && req.harness.id === "claude-code" && !modelInOptions && !modelChanged))
                 if (!modelAlreadySelected) {
                   try {
@@ -2273,7 +2418,7 @@ export class AcpBridge {
                 entry.sessionId = sessionId
                 entry.cwd = cwd
               }
-              if (req.replyServer && (!entry.capabilities?.mcpCapabilities?.http || !upstreamMcp.some(server => server.name === req.replyServer))) {
+              if (req.replyServer && (!receivesHttpMcp(entry) || !upstreamMcp.some(server => server.name === req.replyServer))) {
                 emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })
               }
               clearTimeout(requestTimer)
@@ -2314,8 +2459,8 @@ export class AcpBridge {
                   const prompt = [
                     entry.capabilities?.sessionCapabilities?.systemPrompt ? null : MOYAI_PRODUCT_PROMPT,
                     req.workspaceInstructions,
-                    req.skillServer && entry.capabilities?.mcpCapabilities?.http ? req.skillServer.instructions : null,
-                    req.additionalServers?.wait && entry.capabilities?.mcpCapabilities?.http
+                    req.skillServer && receivesHttpMcp(entry) ? req.skillServer.instructions : null,
+                    req.additionalServers?.wait && receivesHttpMcp(entry)
                       ? backgroundWaitInstructions(req.harness.command, workspaceRoot) : null,
                     cwd !== workspaceRoot ? [
                       `Moyai workspace root: ${workspaceRoot} (separate from the repository working directory).`,
@@ -2354,6 +2499,7 @@ export class AcpBridge {
                   })
                   try { return await result } finally { await req.steering?.disconnect() }
                 },
+                { earlyParent: true },
               )
               reusable = true
               signal.throwIfAborted()
@@ -2466,6 +2612,7 @@ export class AcpBridge {
           }
         }
       },
+      { earlyParent: true },
     )
   }
 

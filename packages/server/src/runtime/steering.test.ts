@@ -186,7 +186,7 @@ test("a private run, replaced identity, changed audience or stale writer cannot 
   assert.equal(await (await fixture(true)).send(), "pending")
   const { store, run, send, input } = await fixture()
   assert.equal(await send({ userId: "someone else" }), "uncertain")
-  for (const key of ["channel", "linkId"]) {
+  for (const key of ["channel", "linkId", "threadTs"]) {
     assert.equal(await send({ message: { text: "updated", source: { ...input.message.source, [key]: "replacement" } } }), "pending")
   }
   await store.updateRun(run.id, { writerEpoch: 1 })

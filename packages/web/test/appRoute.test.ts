@@ -17,11 +17,10 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, layout: "board", q: "", agent: null }],
     ["/board?project=folder%2F1&layout=list", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, layout: "list", q: "", agent: null }],
     ["/settings/knowledge", { tab: "settings", section: "knowledge" }],
-    ["/bots", { tab: "bots", q: "" }],
-    ["/bots?q=review", { tab: "bots", q: "review" }],
-    ["/automations", { tab: "automations", filter: "all", q: "" }],
-    ["/automations?filter=active", { tab: "automations", filter: "active", q: "" }],
-    ["/automations?filter=paused&q=CI", { tab: "automations", filter: "paused", q: "CI" }],
+    ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
+    ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
+    ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
+    ["/bots?outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: false }],
     ["/skills", { tab: "skills", skillName: null, q: "" }],
     ["/skills?q=helper", { tab: "skills", skillName: null, q: "helper" }],
     ["/skills/v1.0-helper%2F%E2%9C%A8", { tab: "skills", skillName: "v1.0-helper/✨", q: "" }],
@@ -35,9 +34,11 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     assert.deepEqual(parseAppRoute(pathname, search), state, path)
     assert.equal(appRouteUrl(state), path)
   }
+  assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
+  assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
-    "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
-    "cloud-access", "gateway", "harnesses", "session-defaults", "profiles", "feedback",
+    "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "microsoft-teams", "github",
+    "cloud-access", "gateway", "harnesses", "profiles", "feedback",
   ]) {
     const path = "/settings/" + section
     assert.deepEqual(parseAppRoute(path), { tab: "settings", section })
@@ -53,10 +54,11 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/board/?view=all&q=&agent=", "/board"], ["/board?view=unknown&project=", "/board"],
     ["/board?view=attention&project=42", "/board?project=42"],
     ["/board?view=active&layout=unknown&q=triage", "/board?q=triage"],
-    ["/automations?filter=unknown&q=ping", "/automations?q=ping"],
+    ["/automations?filter=paused&q=ping", "/bots"],
     ["/integrations?tab=connectors", "/integrations"], ["/integrations?tab=unknown", "/integrations"],
     ["/skills/%E0%A4%A?q=check", "/skills?q=check"], ["/skills/name/?q=list-only", "/skills/name"],
     ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"],
+    ["/settings/session-defaults", "/settings/harnesses"],
     ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
   ]) {
     const { pathname, search } = new URL(path, base)
@@ -115,7 +117,7 @@ test("known settings sections fall back to profile when hidden for this account"
 test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
-    "/board?layout=list&q=triage&agent=codex", "/bots?q=triage", "/automations?filter=paused",
+    "/board?layout=list&q=triage&agent=codex", "/bots?q=triage",
     "/settings/harnesses", "/sessions/sess-123", "/skills/helper", "/integrations?tab=triggers",
   ]) {
     savePendingRoute(path, storage)

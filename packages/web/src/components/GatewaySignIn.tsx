@@ -2,7 +2,7 @@ import React from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowLeft, ArrowRight } from "lucide-react"
 import "./sign-in.css"
-import type { AuthOptions, UserRole } from "@moyai/shared"
+import type { AuthOptions, SessionPreference, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { MoyaiBrand } from "../brand"
 import liteLLMBlue from "../assets/litellm-logo-blue.png"
@@ -21,6 +21,7 @@ export interface GatewayAccount {
   teamAlias?: string | null
   /** The model this person last picked; it starts their new sessions. */
   preferredModelId?: string
+  sessionPreference?: SessionPreference | null
   role: UserRole
   signIn: "password" | "sso" | null
   mode: AuthOptions["mode"]
@@ -42,7 +43,7 @@ function claimsSetup(mode: AuthOptions["mode"]) {
 const SIGNIN_MESSAGES: Record<string, string> = {
   cancelled: "Sign-in cancelled.",
   failed: "Sign-in failed. Please try again.",
-  disabled: "Your Commit account is disabled. Ask an admin to restore access.",
+  disabled: "Your Moyai account is disabled. Ask an admin to restore access.",
 }
 
 export type AccountUpdate = (patch: Partial<GatewayAccount>) => void
@@ -96,10 +97,10 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, preferredModelId, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
+        const { user, directoryId, teamAlias, preferredModelId, sessionPreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
         if (!isCurrent()) return
         setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, preferredModelId, sessionPreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
           gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
           canSignOut: config.mode === "accounts" || config.mode === "litellm",
         })
@@ -205,7 +206,7 @@ export function GatewaySignIn({ children }: {
   if (status === "setup") return <main className="center"><div className="login">
     <MoyaiBrand />
     <div className="login-heading">
-      <h1>Set up Commit</h1>
+      <h1>Set up Moyai</h1>
       <p className="muted">{options && claimsSetup(options.mode)
         ? "You’ll be the first workspace admin."
         : "Create the first admin account for this workspace."}</p>

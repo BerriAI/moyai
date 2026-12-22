@@ -98,6 +98,7 @@ export const SessionSchema = z.object({
   sandboxBootId: z.string().uuid().nullable().optional(),
   workspaceRestartNotice: z.string().nullable().optional(),
   writerEpoch: z.number().int().min(0).default(0),
+  checkpointStartedAt: z.string().nullable().optional(),
   latestCheckpointKey: z.string().nullable().default(null),
   // Native session captured by latestCheckpointKey. Null or absent when unknown: a checkpoint
   // published before this was recorded, or one inherited from another harness.
@@ -116,7 +117,7 @@ export const RunSchema = z.object({
   sessionId: z.string(),
   operationKey: z.string(),
   initiatorUserId: z.string().nullable().optional(),
-  initiatorSource: z.enum(["web", "slack", "automation", "system"]).optional(),
+  initiatorSource: z.enum(["web", "slack", "teams", "automation", "system"]).optional(),
   status: RunStatusSchema,
   prompt: z.string(),
   harnessId: z.string(),
@@ -146,6 +147,7 @@ export const SessionEventKindSchema = z.enum([
   "tool_result",
   "generated_image",
   "artifact_published",
+  "shared_file",
   "preview_published",
   "gateway_artifact",
   "approval_request",

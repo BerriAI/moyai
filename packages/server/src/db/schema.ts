@@ -37,6 +37,7 @@ export const sessionsTable = pgTable("sessions", {
   sandboxBootId: text("sandbox_boot_id"),
   workspaceRestartNotice: text("workspace_restart_notice"),
   writerEpoch: integer("writer_epoch").notNull().default(0),
+  checkpointStartedAt: timestamp("checkpoint_started_at", { withTimezone: true }),
   latestCheckpointKey: text("latest_checkpoint_key"),
   checkpointNativeSessionId: text("checkpoint_native_session_id"),
   latestEventSeq: integer("latest_event_seq").notNull().default(0),
@@ -117,6 +118,8 @@ export const botsTable = pgTable("bots", {
   avatarColor: text("avatar_color").$type<Bot["avatarColor"]>().notNull().default("original"),
   ownerId: text("owner_id").notNull(),
   visibility: text("visibility").$type<NonNullable<Bot["visibility"]>>().notNull().default("private"),
+  chatGuests: jsonb("chat_guests").$type<NonNullable<Bot["chatGuests"]>>().notNull().default([]),
+  workspaceEdit: jsonb("workspace_edit").$type<NonNullable<Bot["workspaceEdit"]>>(),
   mcpAccess: jsonb("mcp_access").$type<NonNullable<Bot["mcpAccess"]>>().notNull().default("all"),
   harnessId: text("harness_id").notNull().default("claude-code"),
   blueprintId: text("blueprint_id").notNull().default("portable-default"),
@@ -316,6 +319,17 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bot_chat_model_override BOOLEAN NOT NULL DEFAULT FALSE`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS automation_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS task_key TEXT`,
+`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_started_at TIMESTAMPTZ`,
+`CREATE OR REPLACE FUNCTION clear_session_checkpoint_start() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.checkpoint_started_at := NULL;
+  RETURN NEW;
+END;
+$$`,
+`CREATE OR REPLACE TRIGGER clear_session_checkpoint_start
+  BEFORE UPDATE OF status ON sessions FOR EACH ROW
+  WHEN (OLD.status = 'checkpointing' AND NEW.status <> 'checkpointing' AND NEW.checkpoint_started_at IS NOT NULL)
+  EXECUTE FUNCTION clear_session_checkpoint_start()`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint_native_session_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS sandbox_boot_id TEXT`,
 `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS workspace_restart_notice TEXT`,
@@ -376,12 +390,35 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 )`,
 `CREATE INDEX IF NOT EXISTS web_uploads_session ON web_uploads(session_id, id)`,
 `CREATE INDEX IF NOT EXISTS web_uploads_id ON web_uploads(id)`,
+`ALTER TABLE web_uploads ADD COLUMN IF NOT EXISTS staged BOOLEAN NOT NULL DEFAULT false`,
 `CREATE TABLE IF NOT EXISTS session_images (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   bytes BYTEA NOT NULL,
   PRIMARY KEY (session_id, name)
 )`,
+`CREATE TABLE IF NOT EXISTS session_media (
+  storage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  blob_id UUID NOT NULL,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  request_key TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size BIGINT NOT NULL,
+  chunks INTEGER,
+  published BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (session_id, name),
+  UNIQUE (session_id, request_key)
+)`,
+`CREATE TABLE IF NOT EXISTS session_media_chunks (
+  storage_id UUID NOT NULL REFERENCES session_media(storage_id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  PRIMARY KEY (storage_id, seq)
+)`,
+`CREATE INDEX IF NOT EXISTS session_media_created ON session_media(created_at)`,
+`CREATE INDEX IF NOT EXISTS session_media_blob ON session_media(blob_id)`,
 `CREATE INDEX IF NOT EXISTS sessions_latest_checkpoint ON sessions (latest_checkpoint_key) WHERE latest_checkpoint_key IS NOT NULL`,
 `CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
@@ -402,6 +439,7 @@ export const BOOTSTRAP_STATEMENTS: readonly string[] = [
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS reasoning_effort TEXT`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS relay_activity_expires_at TIMESTAMPTZ`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
+`CREATE INDEX IF NOT EXISTS runs_started_at ON runs (started_at)`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
@@ -531,6 +569,8 @@ WHERE kind = 'preview_published'`,
 )`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_icon TEXT NOT NULL DEFAULT 'moyai'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS chat_guests JSONB NOT NULL DEFAULT '[]'::jsonb`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS workspace_edit JSONB`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS mcp_access JSONB NOT NULL DEFAULT '"all"'::jsonb`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
@@ -618,6 +658,11 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   key TEXT PRIMARY KEY,
   value JSONB NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+`CREATE TABLE IF NOT EXISTS web_assets (
+  path TEXT PRIMARY KEY,
+  body BYTEA NOT NULL,
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `CREATE TABLE IF NOT EXISTS sandbox_plugins (
   id TEXT PRIMARY KEY,

@@ -7,6 +7,7 @@ import type {
   Blueprint,
   Bot,
   BotActivity,
+  BotChatAccessChange,
   BotSlackAccess,
   BotSlackDirectory,
   BotSlackOption,
@@ -15,23 +16,33 @@ import type {
   Connection,
   ComputerAction,
   ComputerState,
+  CatalogConnector,
   GatewayMcpServer,
+  GatewayOptionsInput,
+  GatewayOptionsView,
   GatewaySettingsInput,
   GatewaySettingsView,
   GitHubRepository,
   GitHubStatus,
   HarnessEntry,
   KnowledgeResult,
+  HindsightEntryInput,
+  HindsightSettingsView,
   LiveSessionWake,
   ManualBoardStage,
   ReasoningEffort,
   Run,
   SandboxPlugin,
+  SandboxPoolsUpdate,
+  SandboxPoolsView,
   CreateSandboxPluginInput,
   InstallGitSandboxPluginInput,
   UpdateSandboxPluginInput,
+  RuntimeSettingsInput,
+  RuntimeSettingsView,
   Session,
   SessionGoal,
+  SessionPreference,
   SessionProfile,
   SessionProfiles,
   SessionFolder,
@@ -50,10 +61,14 @@ import type {
   SlackSyncRequest,
   SlackThreadPage,
   SlackStatus,
+  TeamsStatus,
+  TeamsSetupView,
   AuthOptions,
   FeedbackStatus,
   MoyaiUser,
   SessionFeedbackSummary,
+  EntraConnectResult,
+  EntraConnectStart,
   SsoSettingsView,
   WorkloadIdentitySettingsInput,
   WorkloadIdentitySettingsView,
@@ -76,6 +91,12 @@ export interface ModelItem {
   isAutoRouter?: boolean
 }
 
+export interface TelemetrySettingsView {
+  enabled: boolean
+  /** False when this server can't run the daily heartbeat (no DATABASE_URL). */
+  available: boolean
+}
+
 export interface SessionDefaults {
   harnessId: string
   modelId: string
@@ -88,7 +109,11 @@ export interface SessionDefaultsView {
 }
 
 export interface HarnessSettingsView {
-  harnesses: Array<{ id: string; name: string; description: string; disabled: boolean; inherited?: boolean }>
+  harnesses: Array<{
+    id: string; name: string; description: string; disabled: boolean; inherited?: boolean
+    settings: Record<string, unknown> | null
+    settingsFile: string | null
+  }>
   disabledHarnessIds: string[]
 }
 
@@ -183,6 +208,8 @@ export const api = {
   team: () => req<TeamView>("/api/settings/team"),
   saveModelPreference: (accountId: string, modelId: string) =>
     req<{ ok: true }>("/api/me/model-preference", { method: "PUT", body: JSON.stringify({ accountId, modelId }), keepalive: true }),
+  saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
+    req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
   profiles: () => req<{ profiles: SessionProfiles }>("/api/profiles"),
   saveProfile: (name: string, profile: SessionProfile) => req<{ profiles: SessionProfiles }>(`/api/profiles/${encodeURIComponent(name)}`, {
@@ -204,6 +231,8 @@ export const api = {
   ssoSettings: () => req<SsoSettingsView>("/api/admin/sso"),
   saveSso: (body: { issuer: string; clientId: string; clientSecret?: string; removeClientSecret?: boolean; scopes?: string; teamClaim?: string; audience?: string }) =>
     req<SsoSettingsView>("/api/admin/sso", { method: "PUT", body: JSON.stringify(body) }),
+  startEntra: () => req<EntraConnectStart>("/api/admin/sso/entra/start", { method: "POST" }),
+  finishEntra: (attempt: string, signal: AbortSignal) => req<EntraConnectResult>("/api/admin/sso/entra/finish", { method: "POST", body: JSON.stringify({ attempt }), signal }),
   clearSso: () => req<SsoSettingsView>("/api/admin/sso", { method: "DELETE" }),
   workloadIdentity: () => req<WorkloadIdentitySettingsView>("/api/admin/workload-identity"),
   saveWorkloadIdentity: (body: WorkloadIdentitySettingsInput) =>
@@ -215,9 +244,28 @@ export const api = {
   harnessSettings: (scope?: HarnessRoleScope) => req<HarnessSettingsView>(harnessSettingsPath(scope)),
   saveHarnessSettings: (disabledHarnessIds: string[], scope?: HarnessRoleScope) =>
     req<HarnessSettingsView>(harnessSettingsPath(scope), { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
+  saveHarnessConfig: (harnessId: string, settings: Record<string, unknown> | null) =>
+    req<HarnessSettingsView>(`/api/admin/settings/harnesses/${encodeURIComponent(harnessId)}/settings`,
+      { method: "PUT", body: JSON.stringify({ settings }) }),
+  telemetrySettings: () => req<TelemetrySettingsView>("/api/admin/settings/telemetry"),
+  saveTelemetrySettings: (enabled: boolean) =>
+    req<TelemetrySettingsView>("/api/admin/settings/telemetry", { method: "PUT", body: JSON.stringify({ enabled }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
+  runtimeSettings: () => req<RuntimeSettingsView>("/api/admin/settings/runtime"),
+  saveRuntimeSettings: (body: RuntimeSettingsInput) =>
+    req<RuntimeSettingsView>("/api/admin/settings/runtime", { method: "PUT", body: JSON.stringify(body) }),
+  resetRuntimeSettings: () => req<RuntimeSettingsView>("/api/admin/settings/runtime", { method: "DELETE" }),
+  gatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options"),
+  saveGatewayOptions: (body: GatewayOptionsInput) =>
+    req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "PUT", body: JSON.stringify(body) }),
+  resetGatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "DELETE" }),
+  hindsightSettings: () => req<HindsightSettingsView>("/api/admin/settings/hindsight"),
+  saveHindsightEntry: (body: HindsightEntryInput) =>
+    req<HindsightSettingsView>("/api/admin/settings/hindsight", { method: "PUT", body: JSON.stringify(body) }),
+  deleteHindsightEntry: (userId: string, botId: string) =>
+    req<HindsightSettingsView>(`/api/admin/settings/hindsight/${encodeURIComponent(userId)}/${encodeURIComponent(botId)}`, { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {
@@ -364,6 +412,9 @@ export const api = {
     }),
 
   listSandboxes: () => req<{ sandboxes: SandboxPlugin[] }>("/api/sandboxes"),
+  getSandboxPools: () => req<SandboxPoolsView>("/api/admin/sandboxes/pools"),
+  updateSandboxPools: (body: SandboxPoolsUpdate) =>
+    req<SandboxPoolsView>("/api/admin/sandboxes/pools", { method: "PUT", body: JSON.stringify(body) }),
   getSandbox: (id: string) => req<{ sandbox: SandboxPlugin }>(`/api/sandboxes/${encodeURIComponent(id)}`),
   createSandbox: (body: CreateSandboxPluginInput) =>
     req<{ sandbox: SandboxPlugin }>("/api/admin/sandboxes", { method: "POST", body: JSON.stringify(body) }),
@@ -381,7 +432,8 @@ export const api = {
       { method: "POST" },
     ),
 
-  botSlack: (id: string, checkOnly = false) => req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`),
+  botSlack: (id: string, checkOnly = false, signal?: AbortSignal) =>
+    req<BotSlackStatus>(`/api/bots/${encodeURIComponent(id)}/slack${checkOnly ? "?checkOnly=true" : ""}`, { signal }),
   addBotToSlack: (id: string, setup: BotSlackSetup) => req<{ url: string } | { name: string; appId: string }>(
     `/api/bots/${encodeURIComponent(id)}/slack`, { method: "POST", body: JSON.stringify(setup) }),
   botSlackChoices: (id: string, kind: BotSlackDirectory) =>
@@ -395,7 +447,7 @@ export const api = {
     req<BotActivity>(`/api/bots/${encodeURIComponent(id)}/activity?offset=${offset}&limit=${limit}`),
   createBot: (body: Partial<Bot> & { name: string }) =>
     req<{ bot: Bot }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
-  updateBot: (bot: Bot, body: Partial<Bot>) =>
+  updateBot: (bot: Bot, body: Partial<Bot> & { chatAccess?: BotChatAccessChange; expectedWorkspaceEdit?: string }) =>
     req<{ bot: Bot }>(`/api/bots/${encodeURIComponent(bot.id)}`, {
       method: "PATCH", body: JSON.stringify({ ...body, expectedUpdatedAt: bot.updatedAt }),
     }),
@@ -417,16 +469,16 @@ export const api = {
   runOutcome: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/outcomes/${encodeURIComponent(id)}/run`, { method: "POST" }),
 
-  listAutomations: () => req<{
+  listAutomations: (signal?: AbortSignal) => req<{
     automations: Automation[]
     schedulerTimezone?: string
     nextRuns?: Record<string, string | null>
     sessionWakes?: LiveSessionWake[]
-  }>("/api/automations"),
+  }>("/api/automations", { signal }),
   createAutomation: (body: Partial<Automation>) =>
-    req<{ automation: Automation }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
+    req<{ automation: Automation; webhookUrl?: string | null }>("/api/automations", { method: "POST", body: JSON.stringify(body) }),
   updateAutomation: (id: string, body: Partial<Automation>) =>
-    req<{ automation: Automation }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+    req<{ automation: Automation; webhookUrl?: string | null }>(`/api/automations/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteAutomation: (id: string) =>
     req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),
   cancelSessionWake: (id: string) =>
@@ -434,6 +486,24 @@ export const api = {
   runAutomation: (id: string) =>
     req<{ ok: boolean; sessionId: string | null }>(`/api/automations/${id}/run`, { method: "POST" }),
 
+  teamsStatus: () => req<TeamsStatus>("/api/admin/integrations/teams"),
+  /** Saves verified bot credentials, or disconnects without them. */
+  saveTeams: (revision: string | null, credentials?: { clientId: string; tenantId: string; clientSecret: string }) =>
+    req<TeamsStatus>("/api/admin/integrations/teams", {
+      method: credentials ? "PUT" : "DELETE", body: JSON.stringify({ revision, ...credentials }),
+    }),
+  /** "Add to Microsoft Teams": starts a Microsoft device code sign-in. Moyai then creates and saves the bot. */
+  startTeamsSetup: (revision: string | null) =>
+    req<TeamsSetupView>("/api/admin/integrations/teams/setup", { method: "POST", body: JSON.stringify({ revision }) }),
+  teamsSetup: (id: string) => req<TeamsSetupView>(`/api/admin/integrations/teams/setup/${encodeURIComponent(id)}`),
+  chooseTeamsSubscription: (id: string, subscriptionId: string) =>
+    req<TeamsSetupView>(`/api/admin/integrations/teams/setup/${encodeURIComponent(id)}/subscription`, {
+      method: "PUT", body: JSON.stringify({ subscriptionId }),
+    }),
+  cancelTeamsSetup: (id: string) =>
+    fetch(`/api/admin/integrations/teams/setup/${encodeURIComponent(id)}`, { method: "DELETE" }).then(() => undefined, () => undefined),
+  /** The Teams app ZIP for the saved bot, for uploading as a custom app. */
+  teamsPackageUrl: "/api/admin/integrations/teams/package",
   slackStatus: () => req<SlackStatus>("/api/admin/integrations/slack"),
   saveSlackApp: (revision: string | null, credentials: { clientId: string; clientSecret: string; signingSecret: string }) =>
     req<SlackStatus>("/api/admin/integrations/slack", { method: "PUT", body: JSON.stringify({ revision, ...credentials }) }),
@@ -462,6 +532,15 @@ export const api = {
     req<{ ok: true; allowOrganization: boolean }>("/api/integrations/slack/link", {
       method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
     }).then(slackChanged),
+  /** AgentChat surfaces with the shared linking routes, such as Microsoft Teams. 404 when the surface is off. */
+  chatSurfaceStatus: (surface: string) =>
+    req<{ available: boolean; linked: boolean }>(`/api/integrations/${encodeURIComponent(surface)}`),
+  linkChatSurface: (surface: string, code: string, allowTools: boolean) =>
+    req<{ ok: true; allowOrganization: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/link`, {
+      method: "POST", body: JSON.stringify({ code, allowTools, allowChannelTools: allowTools }),
+    }),
+  confirmChatSignIn: (surface: string, token: string) =>
+    req<{ ok: true; resuming?: boolean }>(`/api/integrations/${encodeURIComponent(surface)}/sign-in`, { method: "POST", body: JSON.stringify({ token }) }),
   confirmSlackSignIn: (token: string) =>
     req<{ ok: true; resuming?: boolean }>("/api/integrations/slack/sign-in", { method: "POST", body: JSON.stringify({ token }) }),
   previewSlackProfileLink: (token: string) =>
@@ -471,7 +550,7 @@ export const api = {
       method: "POST", body: JSON.stringify({ token, allowTools }),
     }).then(slackChanged),
   listGatewayMcps: (signal?: AbortSignal, botId?: string) =>
-    req<{ mcps: GatewayMcpServer[]; dashboardUrl?: string; connectUrl?: string }>(
+    req<{ mcps: GatewayMcpServer[]; catalog?: CatalogConnector[]; dashboardUrl?: string; connectUrl?: string }>(
       `/api/integrations/mcps${botId ? `?botId=${encodeURIComponent(botId)}` : ""}`, { signal }),
   listGatewayTools: (signal: AbortSignal, serverId: string) =>
     req<{ tools: { name: string; description?: string }[] }>(`/api/integrations/mcps/${encodeURIComponent(serverId)}/tools`, { signal }),
@@ -487,6 +566,7 @@ export const api = {
       feature?: UsageAnalyticsFeature
       teamId?: string
       harnessId?: string
+      timeZone?: string
       refresh?: boolean
     } = {},
     signal?: AbortSignal,
@@ -497,6 +577,7 @@ export const api = {
     if (params.feature) query.set("feature", params.feature)
     if (params.teamId) query.set("teamId", params.teamId)
     if (params.harnessId) query.set("harnessId", params.harnessId)
+    if (params.timeZone) query.set("timeZone", params.timeZone)
     if (params.refresh) query.set("refresh", "1")
     const suffix = query.toString() ? `?${query.toString()}` : ""
     return req<UsageAnalyticsResponse>(`/api/analytics/usage${suffix}`, { signal })

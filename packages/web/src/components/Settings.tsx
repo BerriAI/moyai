@@ -1,20 +1,25 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, BookOpenText, Box, Check, Cloud, Download, Github, Slack, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
-import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, SsoSettingsView, TeamSummary, TeamView, UserRole } from "@moyai/shared"
+import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, Github, Slack, KeyRound, MessageSquareWarning, MessagesSquare, Minus, MoreHorizontal, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
-import { CopyValue, EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
 import { KnowledgeSettings } from "./KnowledgeSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
+import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { SearchSelect } from "./SearchSelect"
 import { GitHubAccess } from "./GitHubAccess"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
+import { RuntimeSettings } from "./RuntimeSettings"
+import { GatewayOptionsCard } from "./GatewayOptionsCard"
+import { HindsightSettings } from "./HindsightSettings"
 import { SlackAccess } from "./SlackAccount"
+import { SsoSettings } from "./SsoSettings"
 import { SandboxesSettings } from "./SandboxesSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
@@ -22,6 +27,7 @@ import { personalSecretNamesLoader, savePersonalSecret } from "../personalSecret
 import { resolveSettingsSection, type SettingsSection } from "../appRoute"
 import "./settings.css"
 
+const MicrosoftTeams = React.lazy(() => import("./MicrosoftTeams"))
 const WorkspaceIntegrations = React.lazy(() => import("./WorkspaceIntegrations"))
 const UsageAnalyticsPanel = React.lazy(() => import("./UsageAnalyticsPanel"))
 
@@ -58,13 +64,16 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(directory ? [["members", "Users", UsersRound] as [SettingsSection, string, LucideIcon]] : []),
     ...(directory ? [["teams", "Teams", Tag] as [SettingsSection, string, LucideIcon]] : []),
     ["usage", "Usage", BarChart3],
+    ...(directory ? [["telemetry", "Telemetry", Activity] as [SettingsSection, string, LucideIcon]] : []),
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
-    ...(account?.mode === "accounts" ? [["gateway", "AI Gateway", Server] as [SettingsSection, string, LucideIcon]] : []),
-    ...(directory ? [["harnesses", "Harnesses", Blocks] as [SettingsSection, string, LucideIcon]] : []),
-    ...(directory ? [["session-defaults", "Session defaults", SlidersHorizontal] as [SettingsSection, string, LucideIcon]] : []),
+    ["gateway", "AI Gateway", Server],
+    ["harnesses", "Harnesses", Blocks],
     ["sandboxes", "Sandboxes", Box],
+    ["runtime", "Runtime", Cpu],
+    ["memory", "Memory", Brain],
     ["feedback", "Feedback", MessageSquareWarning],
     ["slack", "Slack", Slack],
+    ["microsoft-teams", "Microsoft Teams", MessagesSquare],
     ["github", "GitHub", Github],
     ["cloud-access", "Cloud access", Cloud],
   ]
@@ -95,6 +104,8 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
         {active === "profile" && account?.personalGateway && <PersonalGateway accountId={account.id} />}
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
+        {active === "profile" && account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
+          harnesses={harnesses} models={models} profiles={profiles} />}
         {active === "knowledge" && <KnowledgeSettings key={account?.id} />}
         {active === "secrets" && <>
           <PersonalSecrets />
@@ -114,12 +125,23 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
           if (id === account?.teamId) onAccountChange({ teamAlias: alias })
         }} />}
         {active === "sso" && admin && <SsoSettings />}
-        {active === "gateway" && admin && account?.mode === "accounts" &&
-          <GatewaySettings accountId={account.id} onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />}
-        {active === "harnesses" && admin && <HarnessSettings onChanged={onCatalogChange} />}
-        {active === "session-defaults" && admin && <SessionDefaultsSettings harnesses={harnesses} models={models}
-          modelsError={modelsError} onSave={onCatalogChange} />}
+        {active === "gateway" && admin && (
+          account?.mode === "accounts"
+            ? <GatewaySettings accountId={account.id} onSave={onGatewayChange} signedInWithSso={account.signIn === "sso"} />
+            : <section className="settings-section">
+                <PanelHeader title="AI Gateway"
+                  description={account?.mode === "litellm"
+                    ? "Configure LiteLLM request tags and static OAuth login registration for this deployment."
+                    : "Configure LiteLLM request tags for this deployment."} />
+                <GatewayOptionsCard showLoginRegistration={account?.mode === "litellm"} />
+              </section>
+        )}
+        {active === "harnesses" && admin && <HarnessSettings directory={directory} onChanged={onCatalogChange}
+          defaults={<SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />} />}
         {active === "sandboxes" && admin && <SandboxesSettings />}
+        {active === "telemetry" && admin && <TelemetrySettings />}
+        {active === "runtime" && admin && <RuntimeSettings />}
+        {active === "memory" && admin && <HindsightSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
         {active === "slack" && (admin
           ? <React.Suspense fallback={<p role="status">Loading Slack settings…</p>}>
@@ -129,6 +151,9 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
               <PanelHeader title="Slack" />
               <SlackAccess allowToolChoice={account?.gatewaySignIn} />
             </section>)}
+        {active === "microsoft-teams" && admin && <React.Suspense fallback={<p role="status">Loading Teams settings…</p>}>
+          <MicrosoftTeams allowToolChoice={account?.gatewaySignIn} />
+        </React.Suspense>}
         {active === "cloud-access" && admin && <WorkloadIdentitySettings />}
         {active === "github" && <section className="settings-section">
           <PanelHeader title="GitHub" />
@@ -370,7 +395,7 @@ const PERMISSIONS: Array<[string, boolean]> = [
   ["Add, edit, disable, and remove users", false],
   ["Change anyone’s role", false],
   ["Configure single sign-on", false],
-  ["Connect the Slack workspace", false],
+  ["Connect Slack and Microsoft Teams workspace bots", false],
 ]
 
 function RolesSettings() {
@@ -521,15 +546,24 @@ function RemoveUser({ user, onClose, onRemoved }: { user: MoyaiUser; onClose: ()
   </ManagementDialog>
 }
 
-function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
+function HarnessSettings({ directory, defaults, onChanged }: { directory: boolean; defaults: React.ReactNode; onChanged: () => Promise<void> }) {
+  return <section className="settings-section">
+    <PanelHeader title="Coding harnesses"
+      description="Choose what new sessions start with, which harnesses people can use, and how each one is configured." />
+    {defaults}
+    {directory && <HarnessAvailability onChanged={onChanged} />}
+  </section>
+}
+
+function HarnessAvailability({ onChanged }: { onChanged: () => Promise<void> }) {
   const { data, error } = useLoad(api.listTeams)
   const [teamId, setTeamId] = React.useState("")
   const [role, setRole] = React.useState<UserRole>("member")
   const scope = React.useMemo(() => teamId ? { teamId, role } : undefined, [teamId, role])
 
-  return <section className="settings-section">
-    <PanelHeader title="Harnesses"
-      description="Choose which harnesses people can use globally or restrict them further for a role on a team. At least one harness stays enabled." />
+  return <div className="settings-section-group">
+    <h3 className="settings-subheading">Harness configuration</h3>
+    <p className="management-muted">Enable harnesses globally or restrict them for a role on a team. Settings merge into the harness's own config in every sandbox before it starts — for Claude Code, the workspace .claude/settings.json (for example extraKnownMarketplaces). At least one harness stays enabled.</p>
     {error && <ErrorNotice>{error}</ErrorNotice>}
     {!!data?.teams.length && <div className="settings-person">
       <Field label="Team">
@@ -545,7 +579,7 @@ function HarnessSettings({ onChanged }: { onChanged: () => Promise<void> }) {
       </Field>}
     </div>}
     <HarnessToggles key={JSON.stringify(scope)} scope={scope} onChanged={onChanged} />
-  </section>
+  </div>
 }
 
 function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChanged: () => Promise<void> }) {
@@ -554,8 +588,11 @@ function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChan
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
   const [saved, setSaved] = React.useState(false)
+  const [editing, setEditing] = React.useState<string | null>(null)
+  const [draft, setDraft] = React.useState("")
   const rows = data?.harnesses ?? []
   const enabledCount = rows.filter(harness => !harness.disabled).length
+  const editingRow = rows.find(harness => harness.id === editing)
 
   async function toggle(id: string, disabled: boolean) {
     if (!data) return
@@ -570,14 +607,49 @@ function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChan
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
+  function openEditor(harness: { id: string; settings: Record<string, unknown> | null }) {
+    setSaveError(""); setSaved(false)
+    setEditing(harness.id)
+    setDraft(JSON.stringify(harness.settings ?? {}, null, 2))
+  }
+
+  async function saveSettings(settings: Record<string, unknown> | null, harnessId = editing) {
+    if (!harnessId) return
+    setBusy(true); setSaveError(""); setSaved(false)
+    try {
+      await api.saveHarnessConfig(harnessId, settings)
+      setData(await load())
+      if (harnessId === editing) setEditing(null)
+      setSaved(true)
+    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  const validation = React.useMemo((): { error: string; settings?: undefined } | { error?: undefined; settings: Record<string, unknown> } => {
+    let parsed: unknown
+    try { parsed = JSON.parse(draft.trim() || "{}") } catch (err) {
+      return { error: err instanceof SyntaxError ? `Not valid JSON: ${err.message}` : "Not valid JSON." }
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { error: "Settings must be a JSON object, like { \"extraKnownMarketplaces\": … }." }
+    }
+    return { settings: parsed as Record<string, unknown> }
+  }, [draft])
+  const draftKeys = validation.settings ? Object.keys(validation.settings) : []
+
+  function submitDraft() {
+    if (!validation.settings) return
+    void saveSettings(draftKeys.length ? validation.settings : null)
+  }
+
   return <>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {!data && !error && <p role="status">Loading harnesses…</p>}
     {data && <div className="settings-card">
       <table className="settings-table">
-        <thead><tr><th>Harness</th><th>Status</th></tr></thead>
+        <thead><tr><th>Harness</th><th>Status</th>{!scope && <th>Settings</th>}</tr></thead>
         <tbody>{rows.map(harness => {
           const lastEnabled = !harness.disabled && enabledCount === 1
+          const configured = harness.settings && Object.keys(harness.settings).length > 0
           return <tr key={harness.id} className={harness.disabled ? "settings-disabled" : undefined}>
             <td><div className="settings-person"><HarnessLogo harnessId={harness.id} label={`${harness.name} logo`} size={18} />
               <span><strong>{harness.name}</strong><small>{harness.description}</small></span></div></td>
@@ -588,11 +660,46 @@ function HarnessToggles({ scope, onChanged }: { scope?: HarnessRoleScope; onChan
                 {harness.inherited ? "Disabled globally" : harness.disabled ? "Disabled" : "Enabled"}
               </label>
             </td>
+            {!scope && <td>
+              {harness.settingsFile ? <div className="settings-person">
+                <Button variant="outline" size="sm" disabled={busy} onClick={() => openEditor(harness)}>
+                  {configured ? "Edit settings" : "Add settings"}
+                </Button>
+                {configured && <small className="management-muted">Customized</small>}
+              </div> : configured ? <div className="settings-person">
+                <Button variant="destructive" size="sm" disabled={busy} onClick={() => void saveSettings(null, harness.id)}>
+                  Remove settings
+                </Button>
+                <small className="management-muted">No longer applied</small>
+              </div> : <small className="management-muted">Not configurable yet</small>}
+            </td>}
           </tr>
         })}</tbody>
       </table>
     </div>}
-    <span role="status" className="management-muted">{saved ? "Harness settings saved. Existing sessions on a disabled harness can no longer run turns." : ""}</span>
+    {!scope && editingRow && <div className="settings-card">
+      <PanelHeader title={`${editingRow.name} settings`}
+        description={`This JSON object is merged into ${editingRow.settingsFile} in every sandbox workspace before ${editingRow.name} starts, on top of whatever the repository already has there. Nested objects merge; lists and values you set here win.`} />
+      <Field label={`Settings JSON — merged into ${editingRow.settingsFile}`}>
+        <textarea rows={12} value={draft} spellCheck={false}
+          aria-label={`${editingRow.name} settings JSON`} disabled={busy}
+          aria-invalid={Boolean(validation.error)}
+          onChange={event => setDraft(event.target.value)} />
+      </Field>
+      <p role="status" className="management-muted">
+        {validation.error ? validation.error
+          : draftKeys.length === 0 ? "Empty object — saving removes the customization."
+          : `Valid JSON. Saving applies ${draftKeys.length === 1 ? "1 setting" : `${draftKeys.length} settings`} (${draftKeys.join(", ")}) to every new ${editingRow.name} turn.`}
+      </p>
+      <div className="management-actions">
+        <Button disabled={busy || Boolean(validation.error)} onClick={submitDraft}>{busy ? "Saving…" : "Save settings"}</Button>
+        <Button variant="outline" disabled={busy || Boolean(validation.error)}
+          onClick={() => setDraft(JSON.stringify(validation.settings ?? {}, null, 2))}>Format</Button>
+        <Button variant="outline" disabled={busy} onClick={() => { setEditing(null); setSaveError("") }}>Cancel</Button>
+        <Button variant="destructive" disabled={busy || !editingRow.settings} onClick={() => void saveSettings(null)}>Remove</Button>
+      </div>
+    </div>}
+    <span role="status" className="management-muted">{saved ? "Harness settings saved. New turns pick up changes; existing sessions on a disabled harness can no longer run turns." : ""}</span>
   </>
 }
 
@@ -601,7 +708,7 @@ function TeamsSettings({ onAliasSaved }: { onAliasSaved: (team: Pick<TeamSummary
   const teams = data?.teams ?? []
   return <section className="settings-section">
     <PanelHeader title="Teams"
-      description="Give each team a readable alias. People see the alias wherever Commit shows their team; the team ID stays the identifier." />
+      description="Give each team a readable alias. People see the alias wherever Moyai shows their team; the team ID stays the identifier." />
     {error && <ErrorNotice>{error}<Button variant="ghost" onClick={refresh}>Retry</Button></ErrorNotice>}
     {data && !teams.length && <EmptyState icon={Tag} title="No teams yet"
       description="Teams appear here once a user belongs to one, from SSO or from the Users page." />}
@@ -645,6 +752,32 @@ function TeamAliasRow({ team, onSaved }: { team: TeamSummary; onSaved: (saved: P
   </tr>
 }
 
+function TelemetrySettings() {
+  const { data, setData, error } = useLoad(api.telemetrySettings)
+  const [busy, setBusy] = React.useState(false)
+  const [saveError, setSaveError] = React.useState("")
+
+  async function toggle(enabled: boolean) {
+    setBusy(true); setSaveError("")
+    try { setData(await api.saveTelemetrySettings(enabled)) } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
+  }
+
+  return <section className="settings-section">
+    <PanelHeader title="Telemetry"
+      description="Once a day, Moyai sends LiteLLM an anonymous count of how much this deployment uses the AI gateway, MCP gateway and skills. It never sends prompts, code, names, emails, repositories, MCP server names or skill names. Nothing is sent during the first 24 hours after install." />
+    {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
+    {!data && !error && <p role="status">Loading telemetry settings…</p>}
+    {data && <div className="settings-card">
+      <label className="management-check">
+        <input type="checkbox" checked={data.enabled} disabled={busy} aria-label="Send anonymous usage telemetry"
+          onChange={event => void toggle(event.target.checked)} />
+        {!data.enabled ? "Telemetry is off" : data.available ? "Sending anonymous usage telemetry" : "Telemetry is on"}
+      </label>
+      {!data.available && <p className="management-muted">This deployment doesn't send telemetry because Moyai isn't using its own database (DATABASE_URL).</p>}
+    </div>}
+  </section>
+}
+
 function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
   harnesses: HarnessEntry[]
   models: ModelItem[]
@@ -680,12 +813,12 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
     modelOptions.push({ value: data.modelId, label: data.modelId + " (unavailable)" })
   }
 
-  return <section className="settings-section">
-    <PanelHeader title="Session defaults" />
+  return <div className="settings-section-group">
+    <h3 className="settings-subheading">Session defaults</h3>
     {(error || saveError) && <ErrorNotice>{error || saveError}</ErrorNotice>}
     {data && <form className="settings-card" onSubmit={event => { event.preventDefault(); void save(draft) }}>
       <div className="settings-card-body">
-        <p className="management-muted">Choose the default harness and model for new sessions. Each person’s last model pick starts their own new web and Slack sessions while the AI Gateway still offers it.</p>
+        <p className="management-muted">Choose the organization’s default harness and model for new sessions. Personal defaults and available recent model picks can override these settings.</p>
         {modelsError && <ErrorNotice>{modelsError}</ErrorNotice>}
         <div className="settings-form-grid">
           <Field label="Default harness">
@@ -708,7 +841,7 @@ function SessionDefaultsSettings({ harnesses, models, modelsError, onSave }: {
           onClick={() => void save({ harnessId: null, modelId: null })}>Reset to deployment defaults</Button>
       </footer>
     </form>}
-  </section>
+  </div>
 }
 
 const FEEDBACK_STATUS_LABEL: Record<FeedbackStatus, string> = { new: "New", triaged: "Triaged", exported: "Exported", resolved: "Resolved" }
@@ -823,6 +956,7 @@ function GatewaySettings({ accountId, onSave, signedInWithSso }: {
     {settings?.method === "personal-key" && !signedInWithSso && <PersonalGateway accountId={accountId} key={settings.updatedAt} />}
     {settings && <GatewaySettingsForm key={settings.updatedAt ?? "new"} settings={settings} signedInWithSso={signedInWithSso}
       saved={saved} onEdit={() => setSaved(false)} onSave={next => { setData(next); setSaved(true); onSave(next) }} />}
+    <GatewayOptionsCard showLoginRegistration={false} />
   </section>
 }
 
@@ -885,7 +1019,7 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
         Each user signs in with a password and adds a LiteLLM virtual key in Settings → Profile. Use HTTPS to protect keys in transit.
       </p>}
       {method === "token-exchange" && <p className="management-muted">
-        Commit sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
+        Moyai sends each user's identity provider token directly to LiteLLM. Configure Single sign-on first, save the gateway settings,
         then sign in with SSO to test. Password accounts cannot use this method.
       </p>}
     </div>
@@ -896,90 +1030,4 @@ function GatewaySettingsForm({ settings, signedInWithSso, saved, onEdit, onSave 
         disabled={busy || !settings.url || (settings.method === "token-exchange" && !signedInWithSso)}>Test saved connection</Button>}
     </footer>
   </form>
-}
-
-function SsoSettings() {
-  const { data: settings, setData, error } = useLoad<SsoSettingsView>(api.ssoSettings)
-  const [busy, setBusy] = React.useState(false)
-  const [saveError, setSaveError] = React.useState("")
-  const [saved, setSaved] = React.useState("")
-  const [confirmRemove, setConfirmRemove] = React.useState(false)
-  const [removeError, setRemoveError] = React.useState("")
-  const [editing, setEditing] = React.useState(false)
-
-  async function save(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const text = (key: string) => String(form.get(key) ?? "").trim()
-    setBusy(true); setSaveError(""); setSaved("")
-    try {
-      setData(await api.saveSso({
-        issuer: text("issuer"), clientId: text("clientId"), clientSecret: text("clientSecret") || undefined,
-        removeClientSecret: form.get("removeClientSecret") === "on",
-        teamClaim: text("teamClaim"), scopes: text("scopes"), audience: text("audience"),
-      }))
-      setSaved("Single sign-on is ready. People who open Commit now go straight to your identity provider.")
-    } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  async function remove() {
-    setBusy(true); setRemoveError("")
-    try { setData(await api.clearSso()); setConfirmRemove(false); setSaved(""); setEditing(false) } catch (err) { setRemoveError(errorMessage(err)) } finally { setBusy(false) }
-  }
-
-  return <section className="settings-section">
-    <PanelHeader title="Single sign-on">
-      {settings?.configured && <span className="management-status active">Enabled</span>}
-    </PanelHeader>
-    {error && <ErrorNotice>{error}</ErrorNotice>}
-    {settings && !settings.configured && !editing && <EmptyState icon={KeyRound} title="No SSO connection yet"
-      description="Connect an OIDC identity provider so your team can sign in with their work accounts. Password accounts keep working.">
-      <Button onClick={() => setEditing(true)}><Plus size={14} /> Set up SSO</Button>
-    </EmptyState>}
-    {settings && (settings.configured || editing) && <>
-      <div className="settings-card">
-        <div className="settings-card-body">
-          <p className="management-muted">Use the authorization code flow in your OIDC app.</p>
-          <CopyValue label="Sign-in redirect URI" value={settings.callbackUrl} />
-        </div>
-      </div>
-      <form className="settings-card" onSubmit={save} key={settings.updatedAt ?? "new"}>
-        <div className="settings-card-body">
-          {saveError && <ErrorNotice>{saveError}</ErrorNotice>}
-          <div className="settings-form-grid">
-            <Field label="Issuer URL">
-              <input className="management-input" name="issuer" type="url" required defaultValue={settings.issuer} />
-            </Field>
-            <Field label="Client ID"><input className="management-input" name="clientId" required defaultValue={settings.clientId} autoComplete="off" /></Field>
-            <div><Field label="Client secret" hint={settings.hasClientSecret ? "Saved. Leave blank to keep it." : "Leave blank for a public client that uses PKCE only."}>
-              <input className="management-input" name="clientSecret" type="password" autoComplete="off" placeholder={settings.hasClientSecret ? "••••••••••••" : ""} />
-            </Field>
-              {settings.hasClientSecret && <label className="management-check"><input type="checkbox" name="removeClientSecret" /> Remove the saved secret</label>}
-            </div>
-            <Field label="Team claim" hint="Your identity provider must include this claim in the ID token with the LiteLLM team ID.">
-              <input className="management-input" name="teamClaim" defaultValue={settings.teamClaim} required />
-            </Field>
-          </div>
-          <details className="management-details">
-            <summary>Advanced</summary>
-            <div className="settings-form-grid">
-              <Field label="Scopes"><input className="management-input" name="scopes" defaultValue={settings.scopes} /></Field>
-              <Field label="Audience" hint="Only needed when your gateway expects a specific audience."><input className="management-input" name="audience" defaultValue={settings.audience} /></Field>
-            </div>
-          </details>
-        </div>
-        <footer className="settings-card-footer">
-          <span role="status" className="management-muted">{saved}</span>
-          {!settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => { setEditing(false); setSaveError("") }}>Cancel</Button>}
-          {settings.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => { setRemoveError(""); setConfirmRemove(true) }}>Turn off SSO</Button>}
-          <Button type="submit" disabled={busy}>{busy ? "Checking…" : settings.configured ? "Save changes" : "Enable SSO"}</Button>
-        </footer>
-      </form>
-    </>}
-    {confirmRemove && <ManagementDialog open onOpenChange={open => { if (!open && !busy) setConfirmRemove(false) }} title="Turn off single sign-on?"
-      description="People who use SSO are signed out and can no longer sign in until you turn it back on. Password accounts keep working."
-      footer={<><Button variant="outline" disabled={busy} onClick={() => setConfirmRemove(false)}>Cancel</Button><Button variant="destructive" disabled={busy} onClick={() => void remove()}>Turn off SSO</Button></>}>
-      {removeError ? <ErrorNotice>{removeError}</ErrorNotice> : <p className="management-muted">Your saved settings are removed.</p>}
-    </ManagementDialog>}
-  </section>
 }

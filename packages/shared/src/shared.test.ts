@@ -28,9 +28,9 @@ it("treats zero-width and other format characters as blank text", () => {
 })
 
 describe("@moyai/shared schemas", () => {
-  it("provides certified default harnesses for Claude Code, Codex, Hermes, Antigravity, OpenCode, and Custom", () => {
+  it("provides certified default harnesses for Claude Code, Codex, Hermes, Antigravity, OpenCode, Pi, and Custom", () => {
     const ids = DEFAULT_HARNESSES.map((h) => h.id)
-    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "antigravity", "opencode", "custom"])
+    assert.deepEqual(ids, ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "custom"])
     for (const h of DEFAULT_HARNESSES) {
       assert.equal(h.capabilities.acpVersion, "1")
     }
