@@ -248,7 +248,7 @@ function BotSettings({ model, session, sessions, onOpenSession }: {
         </div> : activeTab === "Slack" ? <BotSlack key={bot.id} bot={bot} sessionId={session.id} />
         : <BotSchedules scopedBot={bot} sessions={sessions} onOpenSession={id => { select(null); onOpenSession(id) }} />}
     </ManagementDialog>
-    {edit && bot && editable && <BotEditor open bot={bot} owner={owner} onClose={() => setEdit(false)} onSaved={saved} />}
+    {edit && bot && editable && <BotEditor open bot={bot} onClose={() => setEdit(false)} onSaved={saved} />}
     {confirm && <ManagementDialog open title="Archive bot?" onOpenChange={open => { if (!open && !busy) setConfirm(false) }}
       footer={<><Button variant="ghost" disabled={busy} onClick={() => setConfirm(false)}>Cancel</Button>
         <Button variant="destructive" disabled={busy} onClick={() => void update({ enabled: false })}>{busy ? "Archiving…" : "Archive bot"}</Button></>}>

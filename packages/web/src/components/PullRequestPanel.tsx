@@ -16,6 +16,8 @@ import "./pull-request.css"
 const CHECK_POLL_MS = 30_000
 // GitHub usually settles a merge verdict within seconds of a push.
 const VERDICT_POLL_MS = 5_000
+// Long enough for a bot to pick up a push. One that never returns must not keep the panel loading forever.
+const BOT_WAIT_MS = 15 * 60_000
 const states = {
   open: { label: "Open", Icon: GitPullRequest },
   merged: { label: "Merged", Icon: GitMerge },
@@ -61,8 +63,10 @@ export function PullRequestPanel({ sessionId, pullRequests, selected, onSelect, 
     return () => controller.abort()
   }, [sessionId, key, completedTurn, refresh])
 
-  const pollMs = details?.state !== "open" ? 0 : details.mergeState === "checking" ? VERDICT_POLL_MS
-    : details.checks?.some(check => check.state === "pending") || details.bots?.some(bot => bot.state === "running" || bot.state === "outdated") ? CHECK_POLL_MS : 0
+  const botsUntil = React.useMemo(() => Date.now() + BOT_WAIT_MS, [details?.headSha])
+  const waiting = details?.checks?.some(check => check.state === "pending") || details?.bots?.some(bot =>
+    bot.state === "running" || (bot.state === "outdated" && Date.now() < botsUntil))
+  const pollMs = details?.state !== "open" ? 0 : details.mergeState === "checking" ? VERDICT_POLL_MS : waiting ? CHECK_POLL_MS : 0
   React.useEffect(() => {
     // A poll would cancel a load still in flight, so a slow one could never finish.
     if (!pollMs || loading) return

@@ -92,7 +92,10 @@ export function latestChecks(checkRuns: z.output<typeof CheckRunsSchema>, status
   }
   return [
     ...[...runs.values()].map(run => ({
-      name: run.name, state: checkState(run.status, run.conclusion), ...(run.html_url && { url: run.html_url }),
+      name: run.name,
+      // Bugbot reports findings as neutral.
+      state: isReviewBotCheck(run.name) && run.conclusion === "neutral" ? "failed" as const : checkState(run.status, run.conclusion),
+      ...(run.html_url && { url: run.html_url }),
     })),
     ...statuses.map(status => ({
       name: status.context,
@@ -196,6 +199,9 @@ export async function pullRequestDetails(github: PullRequestGitHub, userId: stri
     allowedMergeMethods(read, pull.base.ref).catch(() => null),
     github.linkedUserPermissions(userId, repository).catch(() => undefined),
   ])
+  // All three are needed to know which bots looked, so a missing one leaves the answer unknown.
+  const bots = checkResults && reviews && comments
+    && reviewBots({ headSha: pull.head.sha, checkRuns: checkResults.runs, comments, reviews })
   return {
     provider: "GitHub",
     noun: "pull request",
@@ -220,10 +226,10 @@ export async function pullRequestDetails(github: PullRequestGitHub, userId: stri
       additions: file.additions, deletions: file.deletions, sha: file.sha,
       ...(file.patch !== undefined && { patch: file.patch }),
     })),
-    checks: checkResults && latestChecks(checkResults.runs.filter(run => !isReviewBotCheck(run.name)), checkResults.statuses, checkResults.workflows),
-    // All three are needed to know which bots looked, so a missing one leaves the answer unknown.
-    bots: checkResults && reviews && comments
-      && reviewBots({ headSha: pull.head.sha, checkRuns: checkResults.runs, comments, reviews }),
+    // A bot's run moves to its own list. Without that list it stays here, so its failure still shows.
+    checks: checkResults && latestChecks(bots ? checkResults.runs.filter(run => !isReviewBotCheck(run.name)) : checkResults.runs,
+      checkResults.statuses, checkResults.workflows),
+    bots,
     reviews: reviews && latestReviews(reviews),
     mergeState: mergeState(pull),
     mergeMethods,

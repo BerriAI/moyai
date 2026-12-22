@@ -191,6 +191,8 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
     ["access_denied", "check their Slack link and permissions"],
     ["destination_mismatch", "omit channel and threadTs"],
     ["channel_access_denied", "have access to the Slack channel"],
+    ["bot_not_in_channel", "add it to the channel"],
+    ["bot_update_required", "select Update app"],
     ["thread_paused", "Wait for the user to resume replies"],
     ["upload_url_rejected", "No file was shared"],
   ]) {

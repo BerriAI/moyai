@@ -31,6 +31,8 @@ interface ManagedApp {
   customName?: boolean
   // Original installations receive only app_mention until the owner upgrades.
   messagesEnabled?: boolean
+  // Set once the app requests every scope file sharing needs.
+  filesEnabled?: boolean
   hasJoined?: boolean
   access?: BotSlackAccess
   manifestUrl?: string
@@ -47,6 +49,9 @@ const initialAccess: BotSlackAccess = { revision: null, audience: "shared", memb
 export function managedConversation(botId: string, channel: string, threadTs?: string) {
   return `${botId}/${channel}/${threadTs ?? "dm"}`
 }
+
+// Permissions are added only when the owner approves an update.
+const upgraded = (app: ManagedApp) => !!app.messagesEnabled && !!app.filesEnabled
 
 function botManifest(name: string, requestUrl: string): AppsManifestCreateArguments["manifest"] {
   return {
@@ -170,7 +175,7 @@ export class ManagedApps {
       migrating: claimed || this.migrations.has(key),
       workspace: settings.workspace, workspaceId: settings.workspaceId, redirectUrl: this.publicUrl + managerCallback,
       linked: !!sender, authorized: !!grant && (!app || !!grant.manifestRead), name: app?.botToken ? app.name : null,
-      needsUpdate: !!app?.botToken && (!app.messagesEnabled || reauthorize),
+      needsUpdate: !!app?.botToken && (!upgraded(app) || reauthorize),
       hasJoined: !!app?.hasJoined,
       access: app?.botToken ? app.access ?? initialAccess : undefined,
     }
@@ -271,7 +276,7 @@ export class ManagedApps {
       throw new WorkspaceError("Ask an admin to connect Slack to Moyai first.")
     }
     const { sender, managerKey, grant } = await this.manager(settings, user)
-    if (!sender) throw new WorkspaceError("Link your Slack account in Integrations first.")
+    if (!sender) throw new WorkspaceError("Link your Slack account in Settings → Connections first.")
     return { bot, settings, sender, managerKey, grant }
   }
 
@@ -365,7 +370,7 @@ export class ManagedApps {
         }
         pending.app = current && "claim" in current ? current.app : current
         migrate = !!(pending.app && this.needsMigration(pending.app, bot.id))
-        if (pending.app?.botToken && !migrate && (!upgrade || pending.app.messagesEnabled) && (!name || name === pending.app.name)) {
+        if (pending.app?.botToken && !migrate && (!upgrade || upgraded(pending.app)) && (!name || name === pending.app.name)) {
           return current && "claim" in current ? this.box.seal(key, pending.app) : raw
         }
         pending.expires = Date.now() + 6 * slackTimeout
@@ -399,18 +404,18 @@ export class ManagedApps {
         if (!created.app_id || !created.credentials?.signing_secret) throw new Error()
         pending.app = {
           appId: created.app_id, signingSecret: created.credentials.signing_secret, name: displayName,
-          customName: !!name, manifestUrl: url, messagesEnabled: true,
+          customName: !!name, manifestUrl: url, messagesEnabled: true, filesEnabled: true,
         }
         await save(false)
-      } else if (pending.app.manifestUrl !== url || (upgrade && !pending.app.messagesEnabled) || (name && name !== pending.app.name)) {
+      } else if (pending.app.manifestUrl !== url || (upgrade && !upgraded(pending.app)) || (name && name !== pending.app.name)) {
         const { manifest } = await client.apps.manifest.export({ app_id: pending.app.appId })
         if (!manifest?.display_information) throw new Error("Slack manifest unavailable")
         const events = manifest.settings?.event_subscriptions
         const scopes = manifest.oauth_config?.scopes?.bot ?? []
         // Automatic URL migrations preserve the original permissions. Only an
-        // owner's explicit upgrade adds DMs, channel replies and channel joins.
-        const enableMessages = upgrade && !pending.app.messagesEnabled
-        if (enableMessages || name || events?.request_url !== url || !scopes.includes(slackCustomizeScope)) {
+        // owner's explicit upgrade adds DMs, channel replies, channel joins and files.
+        const addScopes = upgrade && !upgraded(pending.app)
+        if (addScopes || name || events?.request_url !== url || !scopes.includes(slackCustomizeScope)) {
           const required = upgrade ? slackManagedBotScopes : [slackCustomizeScope]
           const subscriptions = { ...events, request_url: url }
           if (upgrade) {
@@ -425,7 +430,7 @@ export class ManagedApps {
           }
           // Persist before the write. If Slack applies it and the response is
           // lost, even a subsequent permissions_updated=false must reinstall.
-          const mustReinstall = pending.app.reinstall || enableMessages
+          const mustReinstall = pending.app.reinstall || addScopes
           pending.app.reinstall = true
           await save(false)
           const updated = await client.apps.manifest.update({ app_id: pending.app.appId, manifest: {
@@ -436,7 +441,10 @@ export class ManagedApps {
             } },
           } as Parameters<typeof client.apps.manifest.update>[0]["manifest"] })
           pending.app.reinstall = mustReinstall || updated.permissions_updated !== false
-          if (upgrade) pending.app.messagesEnabled = true
+          if (upgrade) {
+            pending.app.messagesEnabled = true
+            pending.app.filesEnabled = true
+          }
           if (name) {
             pending.app.name = name
             pending.app.customName = true

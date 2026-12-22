@@ -62,7 +62,7 @@ it("reads a merge request into the same shape as a GitHub pull request", async (
   assert.deepEqual(details.reviews, [{ author: "bob", state: "approved" }])
   assert.deepEqual(details.mergeMethods, ["squash", "rebase"])
   assert.equal(details.access, "write")
-  assert.match(details.bodyHtml, new RegExp(`src="${ORIGIN}/uploads/abc/shot.png"`))
+  assert.ok(details.bodyHtml.includes(`src="${ORIGIN}/uploads/abc/shot.png"`))
 })
 
 it("says unknown, never passed, when GitLab won't return the pipeline or approvals", async () => {

@@ -141,11 +141,12 @@ export class GitHubProvider implements GitProvider {
   readonly id = "github" as const
   readonly label = "GitHub"
   readonly changeNoun = "pull request"
-  readonly host = HOST
   readonly credentials: CredentialFacet
   readonly repositories: RepositoryFacet
   readonly changes: ChangeFacet
   readonly webhooks = githubWebhooks
+
+  async host() { return HOST }
 
   constructor(readonly access: GitHubAccess) {
     this.credentials = {

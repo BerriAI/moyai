@@ -85,20 +85,6 @@ export const sessionEventsTable = pgTable(
   (t) => [uniqueIndex("session_events_seq_idx").on(t.sessionId, t.seq)],
 )
 
-// No FK to sessions: a feedback record must outlive the session it reports on.
-export const sessionFeedbackTable = pgTable("session_feedback", {
-  id: text("id").primaryKey(),
-  sessionId: text("session_id").notNull(),
-  sessionTitle: text("session_title").notNull(),
-  reporter: text("reporter").notNull(),
-  surface: text("surface").notNull(),
-  expectations: text("expectations").notNull(),
-  snapshotSeq: integer("snapshot_seq").notNull(),
-  trajectory: jsonb("trajectory").notNull().$type<Record<string, unknown>>(),
-  status: text("status").notNull().default("new"),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-})
-
 export const approvalsTable = pgTable("approvals", {
   id: text("id").primaryKey(),
   sessionId: text("session_id").notNull(),
@@ -543,19 +529,7 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
 `CREATE INDEX IF NOT EXISTS consumed_preview_tickets_expiry ON consumed_preview_tickets (expires_at)`,
 `CREATE INDEX IF NOT EXISTS session_events_preview_id ON session_events ((payload->>'id'))
 WHERE kind = 'preview_published'`,
-`CREATE TABLE IF NOT EXISTS session_feedback (
-  id TEXT PRIMARY KEY,
-  session_id TEXT NOT NULL,
-  session_title TEXT NOT NULL,
-  reporter TEXT NOT NULL,
-  surface TEXT NOT NULL,
-  expectations TEXT NOT NULL,
-  snapshot_seq INTEGER NOT NULL,
-  trajectory JSONB NOT NULL DEFAULT '{}'::jsonb,
-  status TEXT NOT NULL DEFAULT 'new',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-)`,
-`CREATE INDEX IF NOT EXISTS session_feedback_created ON session_feedback (created_at DESC)`,
+`DROP TABLE IF EXISTS session_feedback`,
 `CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -732,4 +706,5 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `CREATE INDEX IF NOT EXISTS outcome_posts_outcome ON outcome_posts (outcome_id, created_at DESC, id DESC)`,
+`DELETE FROM app_settings WHERE key = 'hindsight_memory'`,
 ]

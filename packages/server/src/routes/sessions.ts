@@ -18,7 +18,6 @@ import {
   SendMessageInputSchema,
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
-  summarizeFeedback,
   type PullRequestRef,
   type Run,
   type Session,
@@ -38,7 +37,7 @@ import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
 import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
-import { captureSessionFeedback } from "../session-feedback.js"
+import { PostHogFeedback } from "../posthog-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
 import { GitHubAccessError } from "../github.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
@@ -99,6 +98,7 @@ export function registerSessionRoutes(
   authenticate: Authenticator,
   chats?: Pick<AgentChatRegistry, "webMessage">,
   slack?: SlackWorkspace,
+  postHog = new PostHogFeedback(config, store),
 ): void {
   const eventStreams = new Set<ServerResponse>()
 
@@ -182,13 +182,13 @@ export function registerSessionRoutes(
         const { id } = request.params as { id?: string }
         if ("isDefault" in input && id) {
           if (!await store.setDefaultFolder(user.id, input.isDefault ? id : null, id)) {
-            return reply.code(404).send({ error: "Folder not found" })
+            return reply.code(404).send({ error: "Project not found" })
           }
           return { ok: true }
         }
-        if (!("name" in input)) return reply.code(400).send({ error: "Folder name required" })
+        if (!("name" in input)) return reply.code(400).send({ error: "Project name required" })
         const folder = await store.saveFolder(user.id, input.name, id)
-        if (!folder) return reply.code(409).send({ error: "Folder name already in use or folder no longer available." })
+        if (!folder) return reply.code(409).send({ error: "Project name already in use or project no longer available." })
         return { folder }
       },
     })
@@ -198,7 +198,7 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const { id } = request.params as { id: string }
-    if (!await store.deleteFolder(user.id, id)) return reply.code(404).send({ error: "Folder not found" })
+    if (!await store.deleteFolder(user.id, id)) return reply.code(404).send({ error: "Project not found" })
     return { ok: true }
   })
 
@@ -234,7 +234,7 @@ export function registerSessionRoutes(
       if (!session) return reply.code(404).send({ error: "Session not found" })
       return { ok: true, session: { ...session, sandboxEndpoint: null } }
     } else if (!await store.moveSession(user.id, id, input.folderId)) {
-      return reply.code(404).send({ error: "Session or folder not found" })
+      return reply.code(404).send({ error: "Session or project not found" })
     }
     return { ok: true }
   })
@@ -368,7 +368,7 @@ export function registerSessionRoutes(
     if (folderId !== null && (folderId !== undefined || !input.botId)) {
       const folders = await store.listFolders(user.id)
       if (folderId !== undefined && !folders.some(folder => folder.id === folderId)) {
-        return reply.code(404).send({ error: "Folder not found" })
+        return reply.code(404).send({ error: "Project not found" })
       }
       folderId ??= folders.find(folder => folder.isDefault)?.id
     }
@@ -584,7 +584,7 @@ export function registerSessionRoutes(
   const trackedChange = async (id: string, ref: PullRequestRef) => {
     const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
     if (tracked?.sessionId !== id) throw new GitHubAccessError("This session has no such pull request.", 404)
-    const { provider, repo } = orchestrator.git.registry.route(ref.repository)
+    const { provider, repo } = await orchestrator.git.registry.route(ref.repository)
     return { provider, ref: { repo, number: ref.number } }
   }
   app.get("/api/sessions/:id/pull-request", async (request, reply) => {
@@ -668,7 +668,6 @@ export function registerSessionRoutes(
     return reply.status(202).send({ run: result.run, deduplicated: result.deduplicated })
   })
 
-  // The /flag command: freezes the session so far and files it for admin review.
   app.post("/api/sessions/:id/feedback", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
@@ -676,10 +675,10 @@ export function registerSessionRoutes(
     const input = SessionFeedbackInputSchema.parse(request.body)
     const session = await store.getSession(id)
     if (!session) return reply.status(404).send({ error: "Session not found" })
-    const feedback = await captureSessionFeedback(store, session, {
-      expectations: input.expectations, reporter: user.email || user.id, surface: "web",
+    const outcome = await postHog.capture(session, {
+      expectations: input.expectations, userId: user.id, surface: "web",
     })
-    return reply.status(201).send({ feedback: summarizeFeedback(feedback) })
+    return { outcome }
   })
 
   app.post("/api/sessions/:id/interrupt", async (request, reply) => {

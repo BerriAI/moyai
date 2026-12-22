@@ -53,6 +53,33 @@ describe("workload identity lease", () => {
     assert.throws(() => readGrant({ [GRANT_FILE_ENV]: grantFile }), /no turn is active/)
     assert.throws(() => readGrant({}), /not enabled/)
   })
+
+  it("reports a withheld grant during the turn without contacting the issuer", async t => {
+    const lease = new WorkloadIdentityLease()
+    t.after(() => lease.close())
+    const env: NodeJS.ProcessEnv = {}
+    lease.install(env)
+    const fetch = t.mock.fn<typeof globalThis.fetch>()
+
+    lease.begin(undefined, "not_session_owner")
+    await assert.rejects(run(["token", "--audience", "aud"], fetch, env),
+      /grant withheld.*session owner must start.*start your own session/i)
+    assert.equal(fetch.mock.callCount(), 0)
+
+    lease.begin(undefined, "unavailable_for_turn")
+    assert.throws(() => readGrant(env), /no workload identity grant was issued for this turn/i)
+
+    lease.end()
+    assert.throws(() => readGrant(env), /no turn is active/)
+  })
+
+  it("reports an unreadable grant file instead of assuming the turn ended", t => {
+    const lease = new WorkloadIdentityLease()
+    t.after(() => lease.close())
+    const env: NodeJS.ProcessEnv = {}
+    lease.install(env)
+    assert.throws(() => readGrant({ [GRANT_FILE_ENV]: env.PATH!.split(":")[0] }), /grant file.*could not be read/i)
+  })
 })
 
 describe("moyai-oidc CLI", () => {

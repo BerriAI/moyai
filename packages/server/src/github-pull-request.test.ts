@@ -144,6 +144,7 @@ it("lists review bots apart from checks, and as unknown when comments cannot be 
   assert.deepEqual(details.bots, [{ name: "Bugbot", state: "findings", url: "https://ci.test/2" }])
   const denied = await pullRequestDetails(fakeGitHub({ ...checks, "issues/7/comments": () => Response.json({}, { status: 403 }) }).github, "user-1", ref)
   assert.equal(denied.bots, null)
+  assert.deepEqual(denied.checks!.map(check => [check.name, check.state]), [["verify", "passed"], ["Cursor Bugbot", "failed"]])
 })
 
 it("keeps only the newest run of a check, including a queued rerun", () => {

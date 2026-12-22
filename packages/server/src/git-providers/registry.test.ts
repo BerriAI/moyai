@@ -26,7 +26,7 @@ function bitbucket(): GitProvider {
   const id = "bitbucket" as GitProviderId
   const repo = (path: string): RepoRef => ({ provider: id, host: HOST, path })
   return {
-    id, label: "Bitbucket", changeNoun: "pull request", host: HOST,
+    id, label: "Bitbucket", changeNoun: "pull request", host: async () => HOST,
     credentials: { readToken: async () => "read", writeToken: async () => "write", botLogin: async () => "moyai-bot",
       commitIdentity: async userId => ({ name: userId ?? "moyai-bot", email: `${userId ?? "moyai-bot"}@bitbucket.example` }) },
     repositories: {
@@ -123,9 +123,9 @@ describe("a new Git provider plugs in without engine changes", () => {
     const config = loadConfig({ MOYAI_SESSION_SECRET: randomBytes(32).toString("hex") })
     const broker = new CredentialBroker(config, store, githubAccess(), {} as never, undefined, router.registry)
     const gitIdentities = { [HOST]: { name: "alice", email: "alice@bitbucket.example" } }
-    const { env } = broker.github.workspaceEnv(session, run, { ...emptyWorkspace(), repositories: [KEY], gitIdentities })
+    const { env } = await broker.github.workspaceEnv(session, run, { ...emptyWorkspace(), repositories: [KEY], gitIdentities })
     assert.deepEqual(JSON.parse(env.MOYAI_GIT_READ_RELAY!).identities, gitIdentities)
-    const relay = broker.github.gitRelay(session, run, [KEY, "org/repo", `${HOST}/too/many/parts`])!
+    const relay = (await broker.github.gitRelay(session, run, [KEY, "org/repo", `${HOST}/too/many/parts`]))!
     assert.deepEqual(relay.hosts, [HOST])
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       assert.equal(url.href, `https://${KEY}.git/info/refs?service=git-upload-pack`)
@@ -169,8 +169,25 @@ describe("a new Git provider plugs in without engine changes", () => {
   it("rejects hosts nobody configured instead of asking GitHub", async () => {
     const router = new GitRouter(githubAccess(), [bitbucket()])
     await assert.rejects(router.sessionPullRequestDetails("alice", "gitlab.com/a/b", 1), /not on a Git host connected/)
-    assert.equal(router.registry.resolve("github.com/org/repo"), undefined)
-    assert.equal(router.registry.resolve("org/.."), undefined)
-    assert.equal(router.registry.resolve("org/repo")?.provider.id, "github")
+    assert.equal(await router.registry.resolve("github.com/org/repo"), undefined)
+    assert.equal(await router.registry.resolve("org/.."), undefined)
+    assert.equal((await router.registry.resolve("org/repo"))?.provider.id, "github")
+  })
+
+  it("snapshots non-GitHub provider hosts once per batch in resolveMany", async () => {
+    let hostReads = 0
+    const provider = bitbucket()
+    provider.host = async () => {
+      hostReads += 1
+      return HOST
+    }
+    const router = new GitRouter(githubAccess(), [provider])
+    const githubOnly = await router.registry.resolveMany(["org/a", "org/b"])
+    assert.equal(hostReads, 0)
+    assert.deepEqual(githubOnly.map(route => route?.provider.id), ["github", "github"])
+
+    const mixed = await router.registry.resolveMany([KEY, `${HOST}/acme/web`, "org/repo", `${HOST}/too/many/parts`])
+    assert.equal(hostReads, 1)
+    assert.deepEqual(mixed.map(route => route?.provider.id), ["bitbucket", "bitbucket", "github", undefined])
   })
 })
