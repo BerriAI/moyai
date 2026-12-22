@@ -162,6 +162,9 @@ export interface WorkspaceContext {
   route?(sender: SenderProfile): Promise<ConversationRoute | string | undefined>
   anonymousRoute?(): Promise<ConversationRoute | undefined>
   promptAnonymousLink?(): Promise<void>
+  /** Why the session's next turn is certain to fail; the reply replaces the turn. */
+  turnProblem?(owner: SenderProfile, session: Session): Promise<string | undefined>
+  onRefused?(): void
   linkId?: string | null
   admitted?(): Promise<void>
   onDecision?(reason: "sender_unlinked" | "needs_sign_in" | "link_changed" | "duplicate_message" | "admission_expired"
@@ -505,7 +508,9 @@ export class WorkspaceMessages {
         return held ?? this.box.seal(slot(toSessionId), { conversationId })
       })
       if (!rebound) return raw
-      if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async () => null)
+      // A DM thread can share its session with the main chat, which keeps its own claim.
+      if (fromSessionId) await tx.updateGatewayGrant(slot(fromSessionId), async held =>
+        this.box.open<{ conversationId: string }>(slot(fromSessionId), held)?.conversationId === conversationId ? null : held)
       await onBound?.(tx)
       return this.box.seal(key, { ...binding, id: toSessionId })
     })
@@ -1045,6 +1050,7 @@ export class WorkspaceMessages {
         }
       }
       const deadline = Date.now() + turnWaitMs
+      let checked: { settings: string; problem?: string } | undefined
       let started: Awaited<ReturnType<WorkspaceSessions["startTurn"]>>
       for (;;) {
         if (signal.aborted) return context.onDecision?.("shutdown", "ignored")
@@ -1114,6 +1120,17 @@ export class WorkspaceMessages {
               if (outcome === "injected") return context.onDecision?.("direction_injected", "admitted", { sessionId: session.id })
               if (outcome === "pending") throw new SessionBusy()
               if (outcome === "uncertain") return "I couldn’t confirm this direction. Check the session before sending it again."
+            }
+            // A message steered into a running turn above needs no new model or harness.
+            // Loading the catalog takes time, so go around once more to repeat the access checks.
+            const settings = JSON.stringify([session.id, session.harnessId, session.modelId])
+            if (context.turnProblem && checked?.settings !== settings) {
+              checked = { settings, problem: await context.turnProblem(owner, session) }
+              continue
+            }
+            if (checked?.problem) {
+              context.onRefused?.()
+              return checked.problem
             }
             started = await this.sessions.startTurn(turn)
             if (anonymous) await context.promptAnonymousLink?.().catch(() => {})

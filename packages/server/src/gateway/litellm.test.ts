@@ -325,6 +325,16 @@ describe("gateway model metadata", () => {
 })
 
 describe("gateway model catalog cache", () => {
+  it("reports a failed discovery instead of default models when the caller needs the real list", async t => {
+    const gateway = new LiteLLMGateway(loadConfig({ LITELLM_API_BASE: "https://gateway.example.test/v1", LITELLM_API_KEY: "sk-test" }))
+    let models: Array<{ id: string }> | undefined
+    t.mock.method(globalThis, "fetch", async () => models ? Response.json({ data: models }) : new Response(null, { status: 500 }))
+    assert.ok((await gateway.listModels()).length)
+    await assert.rejects(gateway.listModels(undefined, undefined, undefined, { fallback: false }), /Unable to load models/)
+    models = []
+    assert.deepEqual(await gateway.listModels(undefined, undefined, undefined, { fallback: false }), [])
+  })
+
   it("does not cache a catalog fallback when its metadata waiter times out", { timeout: 5000 }, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] })
     let resolveMetadata!: (response: Response) => void

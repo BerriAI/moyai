@@ -12,6 +12,7 @@ import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
   DEFAULT_BLUEPRINTS,
   DEFAULT_HARNESSES,
+  harnessDefaults,
   hasVisibleText,
   joinTextSegments,
   redactRunnerEvent,
@@ -73,6 +74,8 @@ import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/mes
 import { slackContinuation } from "../slack/turn-watch.js"
 import { SessionWakes, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
+import { configuredProviders } from "../git-providers/index.js"
+import { GitRouter } from "../git-providers/router.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
 import { canUseBot } from "./bot-access.js"
@@ -81,7 +84,10 @@ import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
-import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
+import {
+  assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy,
+  readYoloAllowed, YoloDisabledError, type HarnessSubject,
+} from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession extends HarnessSubject {
@@ -99,6 +105,7 @@ interface NewSession extends HarnessSubject {
   linkedFromSessionId?: string | null
   botId?: string | null
   isBotChat?: boolean
+  permissionMode?: Session["permissionMode"]
   conversation?: { key: string; loginRevision?: string; openingMessageId?: string }
 }
 
@@ -375,6 +382,8 @@ export class SessionOrchestrator {
   private reaperTimer: NodeJS.Timeout | null = null
   private readonly eventWatches = new Map<string, EventWatchState>()
   readonly pullRequestEvents: PullRequestEvents
+  /** Repository-keyed git provider calls (GitHub, plus any other configured provider). */
+  readonly git: GitRouter
   /** Set by the Slack integration to mark merged PRs in their session's thread. */
   onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
   readonly wakes: SessionWakes
@@ -400,11 +409,13 @@ export class SessionOrchestrator {
       throw new Error("Workspace preparation requires MOYAI_RUNNER_BIND_PRIVATE_KEY.")
     }
     this.box = new SecretBox(config.sessionSecret)
-    this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools)
-    this.wakes = new SessionWakes(store, this.github, (tx, session, wake) => this.enqueueWake(tx, session, wake))
+    this.git = new GitRouter(github, configuredProviders(config, store))
+    this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools, this.git.registry)
+    this.wakes = new SessionWakes(store, this.git, (tx, session, wake) => this.enqueueWake(tx, session, wake))
     this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
     this.pullRequestEvents = new PullRequestEvents(store, this.github, {
       notify: event => this.wakes.notify(event),
+      providers: this.git.registry,
       onMerged: async pr => this.onPullRequestMerged?.(pr),
     })
     if (config.temporalEnabled) {
@@ -933,6 +944,11 @@ export class SessionOrchestrator {
   }
 
   private async resolveNewSession(params: NewSession, store = this.store) {
+    if (params.parentSessionId && !params.permissionMode &&
+      (await store.getSession(params.parentSessionId))?.permissionMode === "ask") {
+      // A child must not auto-approve what its asking parent would have to ask for.
+      params = { ...params, permissionMode: "ask" }
+    }
     const { harnessId, modelId } = params
     const policy = await readHarnessPolicy(store, this.harnessSubject(params), this.config)
     if (harnessId !== undefined) assertHarnessAllowed(policy, harnessId)
@@ -964,6 +980,7 @@ export class SessionOrchestrator {
       modelId: params.modelId,
       reasoningEffort: params.reasoningEffort ?? null,
       runtimeProfile: blueprint.runtimeProfile,
+      permissionMode: params.permissionMode ?? harnessDefaults(harness.id).permissionMode,
       status: "idle",
       nativeSessionId: null,
       sandboxId: null,
@@ -1722,7 +1739,7 @@ export class SessionOrchestrator {
     if (path !== undefined) return parsed.data
     const repositories = await Promise.all(parsed.data.repositories.map(async repo => {
       const status = repo.branch && repo.lastCommit
-        ? await this.github.sessionPullRequestStatus(session.userId, repo.repository, repo.branch).catch(() => undefined)
+        ? await this.git.sessionPullRequestStatus(session.userId, repo.repository, repo.branch).catch(() => undefined)
         : undefined
       return { ...repo, defaultBranch: status?.defaultBranch, openPullRequest: status?.openPullRequest }
     }))
@@ -1784,7 +1801,7 @@ export class SessionOrchestrator {
       throw new GitHubAccessError("The checkout changed or is not active. Refresh its Git status and try again.", 409)
     }
     let pushedCommit = input.commit
-    const opened = await this.github.openSessionPullRequest(session.userId, input, async () => {
+    const opened = await this.git.openSessionPullRequest(session.userId, input, async () => {
       pushedCommit = await this.pushSessionBranch(session, input)
     })
     await this.pullRequestEvents.trackPullRequest(session, { ...input, commit: pushedCommit }, opened.url).catch(() => {})
@@ -2211,6 +2228,8 @@ export class SessionOrchestrator {
       history, priorContext: handoff.priorContext,
       harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
       modelId: run.modelId, nativeSessionId: session.nativeSessionId,
+      // Governance can turn YOLO off for everyone; the session's own choice applies only when it is allowed.
+      permissionMode: await readYoloAllowed(this.store) ? session.permissionMode ?? harnessDefaults(harness.id).permissionMode : "ask",
       steeringKey, uploadToken: fileToken,
       publication: {
         token: publicationToken(this.config, run.id, session.writerEpoch),
@@ -3064,10 +3083,13 @@ export class SessionOrchestrator {
     return false
   }
 
-  async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string) {
+  async decideApproval(approvalId: string, approved: boolean, userId: string, reason?: string, always = false) {
+    // "Always allow" only widens an approval; a denial never switches the session to yolo.
+    always &&= approved
+    if (always && !await readYoloAllowed(this.store)) throw new YoloDisabledError()
     return withSpan(
       "moyai.approval.decide",
-      { "moyai.approval_id": approvalId, "moyai.approval.approved": approved, "moyai.user_id": userId },
+      { "moyai.approval_id": approvalId, "moyai.approval.approved": approved, "moyai.approval.always": always, "moyai.user_id": userId },
       async (span) => {
         const approval = await this.store.getApproval(approvalId)
         if (!approval) throw Object.assign(new Error(`Approval ${approvalId} not found`), { statusCode: 404 })
@@ -3082,9 +3104,10 @@ export class SessionOrchestrator {
         if (this.durable) {
           return this.durable.withSession(session.id, async tx => {
             const updated = await tx.changeApproval(approval, session, {
-              status: approved ? "approved" : "denied", decidedBy: userId, decidedAt: new Date().toISOString(),
+              status: approved ? "approved" : "denied", decidedBy: userId, decidedAt: new Date().toISOString(), always,
             })
             if (!updated) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
+            if (always) await tx.updateSession(session.id, { permissionMode: "yolo" })
             const traceHeaders = injectTraceHeaders()
             await tx.enqueue(
               { id: approvalId, sessionId: session.id, runId: approval.runId, kind: "approval" },
@@ -3094,7 +3117,7 @@ export class SessionOrchestrator {
               traceHeaders.traceparent ?? null,
               traceHeaders.tracestate ?? null,
             )
-            await tx.appendEvent(session.id, approval.runId, "approval_decision", { approvalId, approved, decidedBy: userId, reason })
+            await tx.appendEvent(session.id, approval.runId, "approval_decision", { approvalId, approved, ...(always && { always }), decidedBy: userId, reason })
             return updated
           })
         }
@@ -3106,6 +3129,7 @@ export class SessionOrchestrator {
           status: approved ? "approved" : "denied",
           decidedBy: userId,
           decidedAt: new Date().toISOString(),
+          always,
         })
         if (!updated) throw Object.assign(new Error("Approval is no longer active"), { statusCode: 409 })
         let decisionStatus: number | undefined
@@ -3114,7 +3138,7 @@ export class SessionOrchestrator {
             method: "POST",
             headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
             redirect: "error",
-            body: JSON.stringify({ approvalId, approved, reason }),
+            body: JSON.stringify({ approvalId, approved, always, reason }),
           })
           decisionStatus = res.status
           if (!res.ok) throw new Error(`Runner rejected approval decision (${res.status})`)
@@ -3122,13 +3146,15 @@ export class SessionOrchestrator {
           if (decisionStatus === 404) {
             await this.expireRunnerApproval(this.store, session, approval.runId, approvalId)
           } else {
-            await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null })
+            await this.store.changeApproval(updated, session, { status: "pending", decidedBy: null, decidedAt: null, always: false })
           }
           throw error
         }
+        if (always) await this.store.updateSession(session.id, { permissionMode: "yolo" })
         await this.emitEvent(session.id, approval.runId, "approval_decision", {
           approvalId,
           approved,
+          ...(always && { always }),
           decidedBy: userId,
           reason,
         })
@@ -3197,10 +3223,14 @@ export class SessionOrchestrator {
         } else if (command.kind === "approval") {
           const approval = await this.store.getApproval(command.id)
           if (!approval || approval.runId !== run.id || approval.status === "pending" || approval.status === "expired") return
+          const approved = approval.status === "approved"
+          // Forward the decider's own Always allow choice exactly as recorded. Governance was checked when it
+          // was made; rechecking here could change a retry, which the runner rejects as a different decision.
+          const always = approved && approval.always === true
           const res = await fetch(`${endpoint}/approvals/${encodeURIComponent(approval.id)}/decide`, {
             ...options,
             headers: injectTraceHeaders({ ...headers, "content-type": "application/json" }),
-            body: JSON.stringify({ approvalId: approval.id, approved: approval.status === "approved" }),
+            body: JSON.stringify({ approvalId: approval.id, approved, always }),
           })
           if (!res.ok) throw new Error("Approval delivery failed")
         }
@@ -3372,8 +3402,8 @@ export class SessionOrchestrator {
     // A timer or cron wake replays a request the owner authorized in their own
     // conversation, so it keeps that conversation's access. A GitHub watch fires
     // on untrusted external events, task sessions carry delegated authority, and
-    // timers minted by background turns or system wakes carry no owner authority,
-    // so those wakes stay restricted.
+    // timers minted by restricted background turns carry no owner authority, so
+    // those wakes stay restricted. Timers chained from an authorized wake keep it.
     const personal = !session.taskKey && !session.automationId && !session.parentSessionId
       && (session.botId ? (await BotPolicy.load(tx, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat)
     const scheduled = !wake.watch && !wake.connectorId && wake.authorized === true && personal
@@ -3500,6 +3530,7 @@ export class SessionOrchestrator {
       titleEdited: source.titleEdited,
       folderId: source.folderId,
       linkedFromSessionId: source.id,
+      permissionMode: source.permissionMode,
     })
 
     const sourceHarnessName = this.harnesses.get(source.harnessId)?.name ?? source.harnessId
