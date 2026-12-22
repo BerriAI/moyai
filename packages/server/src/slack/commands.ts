@@ -1,7 +1,6 @@
 import { DEFAULT_HARNESSES, FEEDBACK_EXPECTATIONS_MAX, profileNamePattern, ReasoningEffortSchema, SLACK_COMMAND_KEYWORDS, slackMessageUrl, stripFeedbackQuotes } from "@moyai/shared"
 import type { HarnessEntry, ReasoningEffort, Session, SessionProfile } from "@moyai/shared"
 import type { Store } from "../db/store.js"
-import { rememberModel } from "../session-defaults.js"
 import { enabledHarnesses, readHarnessPolicy, type HarnessPolicyConfig, type HarnessSubject } from "../harness-policy.js"
 import { captureSessionFeedback, FEEDBACK_ACK, FEEDBACK_USAGE } from "../session-feedback.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
@@ -29,7 +28,7 @@ export type SlackEffortCatalog = (
 export const slackCommandHelp = [
   "Commands for this session (send them bare, like `!model`, or tagged, like `@Moyai !model`; tagged commands also take `/`, like `@Moyai /model`):",
   "• `!model` — show this session’s harness and model, with a dropdown and a Save button to pick another model",
-  "• `!model <model-id>` — use another model from the next turn and for your new sessions",
+  "• `!model <model-id>` — use another model in this session from the next turn",
   "• `!harness` — pick a harness from a dropdown and tap Save to switch",
   "• `!harness <harness> [model-id]` — switch harnesses; the thread continues in a linked session",
   "• `!effort` — show this session’s reasoning effort, with a dropdown and a Save button when the model supports levels",
@@ -494,7 +493,7 @@ export class SlackSessionCommands {
     }
     const current = `This session runs ${this.harnessName(catalog, session.harnessId)} with model \`${session.modelId}\`.`
     if (command.action === "model") {
-      return command.modelId ? this.setModel(session, command.modelId, sender, known) : this.modelPicker(scope, sender, session, catalog, current)
+      return command.modelId ? this.setModel(session, command.modelId, known) : this.modelPicker(scope, sender, session, catalog, current)
     }
     if (!command.harnessId) {
       return agentPickerReply(`${current} Available harnesses: ${this.available(catalog)}.`, scope,
@@ -507,7 +506,7 @@ export class SlackSessionCommands {
         ?? `I don’t know the harness \`${command.harnessId}\`. Available harnesses: ${this.available(catalog)}.`)
     }
     if (target.id === session.harnessId) {
-      if (command.modelId) return this.setModel(session, command.modelId, undefined, known)
+      if (command.modelId) return this.setModel(session, command.modelId, known)
       return `${current} Pick a different harness to switch: ${this.available(catalog)}.`
     }
     return this.switchTo(request, sender.senderId, session, target, command.modelId, sender.account.revision)
@@ -631,7 +630,7 @@ export class SlackSessionCommands {
     pick: { harnessId: string } | { modelId: string } | { effort: ReasoningEffort | typeof effortDefault },
   ): Promise<string> {
     if ("effort" in pick) return this.setEffort(session, pick.effort, sender)
-    if ("modelId" in pick) return this.setModel(session, pick.modelId, sender, true)
+    if ("modelId" in pick) return this.setModel(session, pick.modelId, true)
     const catalog = await this.harnessCatalog(sender.account)
     const target = this.findHarness(catalog, pick.harnessId)
     if (!target) {
@@ -661,7 +660,7 @@ export class SlackSessionCommands {
     // The session's model can change while the catalog loads.
     const latest = await this.store.getSession(session.id)
     if (!latest) return null
-    if (target.id === latest.harnessId) return this.setModel(latest, model.modelId, undefined, model.known)
+    if (target.id === latest.harnessId) return this.setModel(latest, model.modelId, model.known)
     return this.switchTo(request, sender.senderId, latest, target, model.modelId, sender.account.revision)
   }
 
@@ -734,12 +733,9 @@ export class SlackSessionCommands {
     return `Using *${effortLabel(parsed.data)}* reasoning effort from the next turn. Send \`!effort default\` to undo.`
   }
 
-  /** A model the owner picks by name is also their default for new sessions, like the web picker. */
-  private async setModel(session: Session, modelId: string, picker?: SenderProfile, known = false) {
+  private async setModel(session: Session, modelId: string, known: boolean) {
     if (modelId.length > modelIdMax) return "That model id is too long."
     if (modelId === session.modelId) return `Already using \`${modelId}\`.`
-    // Saved before the thread changes: a retry after a failure completes both, and a repeat of a finished switch saves nothing.
-    if (picker) await rememberModel(this.store, picker.account.directoryId ?? picker.account.userId, modelId)
     // A level picked for the previous model may not exist on this one.
     const updated = await this.store.updateSession(session.id, { modelId, reasoningEffort: null })
     if (!updated) return "Start a session in this thread first."

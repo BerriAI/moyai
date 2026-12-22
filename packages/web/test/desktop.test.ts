@@ -1,0 +1,47 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { readDesktopRequest, sessionAlerts } from "../src/desktop"
+import { straightToSso } from "../src/sessionRecovery"
+
+const request = { key: "k".repeat(43), port: 50123, state: "s".repeat(32) }
+const link = { pathname: "/desktop/sign-in", search: `?key=${request.key}&port=${request.port}&state=${request.state}` }
+
+function memory() {
+  const values = new Map<string, string>()
+  return {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => void values.set(key, value),
+    removeItem: (key: string) => void values.delete(key),
+  }
+}
+
+test("a desktop sign-in survives the identity provider redirect, then expires", () => {
+  const storage = memory()
+  const pending = { request, expires: 9 * 60_000 }
+  assert.deepEqual(readDesktopRequest(link, storage, 0), pending)
+  assert.deepEqual(readDesktopRequest({ pathname: "/", search: "" }, storage, 60_000), pending)
+  assert.equal(readDesktopRequest({ pathname: "/", search: "" }, storage, 11 * 60_000), null)
+  assert.equal(readDesktopRequest({ pathname: "/", search: "" }, storage, 0), null)
+})
+
+test("a malformed desktop link opens Moyai as usual", () => {
+  assert.equal(readDesktopRequest({ ...link, search: link.search.replace("50123", "80") }, memory()), null)
+  assert.equal(readDesktopRequest({ ...link, search: "" }, memory()), null)
+})
+
+test("alerts cover finished, failed and waiting sessions once, but not children or first loads", () => {
+  const session = (id: string, status: "running" | "idle" | "failed" | "waiting_approval", parentSessionId: string | null = null) =>
+    ({ id, title: id, status, parentSessionId })
+  const before = new Map([["a", "running"], ["b", "running"], ["c", "running"], ["d", "idle"], ["e", "running"], ["f", "waiting_approval"]] as const)
+  assert.deepEqual(sessionAlerts(before, [
+    session("a", "idle"), session("b", "failed"), session("c", "waiting_approval"), session("d", "running"),
+    session("e", "idle", "a"), session("f", "idle"), session("new", "idle"),
+  ]).map(({ id, body }) => [id, body]), [["a", "Finished"], ["b", "Failed"], ["c", "Needs your approval"], ["f", "Finished"]])
+  assert.deepEqual(sessionAlerts(new Map([["a", "idle"]]), [session("a", "idle")]), [])
+})
+
+test("the desktop app never loads the identity provider in its own window", () => {
+  const options = { mode: "accounts", ssoSignIn: true, passwordSignIn: true, setupRequired: false } as const
+  assert.equal(straightToSso(options, "", false), true)
+  assert.equal(straightToSso(options, "", true), false)
+})

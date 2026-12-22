@@ -51,3 +51,14 @@ test("harnesses without a preferred model family retain the harness when an alte
       { harnessId, modelId: "openai/gpt-5" })
   }
 })
+
+test("a harness default keeps the configured model when it suits the harness, over an earlier catalog entry", () => {
+  const catalog = [{ id: "bedrock/ca.anthropic.claude-haiku-5-5" }, { id: "anthropic/claude-fable-5" }, { id: "openai/gpt-5" }]
+  const configured = { harnessId: "codex", modelId: "anthropic/claude-fable-5" }
+  assert.deepEqual(resolveSessionPreference({ kind: "harness", id: "claude-code" }, configured, enabled, catalog),
+    { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" })
+  assert.deepEqual(resolveSessionPreference({ kind: "harness", id: "codex" }, configured, enabled, catalog),
+    { harnessId: "codex", modelId: "openai/gpt-5" })
+  assert.deepEqual(resolveSessionPreference({ kind: "harness", id: "claude-code" }, { ...configured, modelId: "anthropic/gone" }, enabled, catalog),
+    { harnessId: "claude-code", modelId: "bedrock/ca.anthropic.claude-haiku-5-5" })
+})

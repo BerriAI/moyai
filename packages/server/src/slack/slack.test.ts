@@ -15,7 +15,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import { registerSessionRoutes } from "../routes/sessions.js"
 import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
-import { preferredModel, rememberModel, writeSessionPreference } from "../session-defaults.js"
+import { writeSessionPreference } from "../session-defaults.js"
 import { ProfileStore } from "../profiles.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
@@ -133,6 +133,12 @@ async function setup(
       }
       if (params.prompt === "interrupt") {
         await store.appendEvent(params.sessionId, run.id, "status", { status: "interrupted" })
+      } else if (params.prompt === "invalid-model" || params.prompt === "invalid-request") {
+        const error = params.prompt === "invalid-model"
+          ? 'Internal error: API Error: 400 litellm.BadRequestError: BedrockException - {"message":"The provided model identifier is invalid."}'
+          : "Internal error: API Error: 400 invalid messages: private request detail"
+        await store.updateRun(run.id, { status: "failed", error, finishedAt: now })
+        await store.appendEvent(params.sessionId, run.id, "error", { status: "failed", message: error })
       } else {
         if (params.prompt === "expire-renewal") {
           await store.updateGatewayGrant(user.id, async () => login.seal(`grant:${user.id}`, {
@@ -700,7 +706,7 @@ for (const dm of [false, true]) {
     const web = posts.length
     const before = delivered.length
     const answers = () => delivered.slice(before).map(({ target, text }) => ({ ...target, text }))
-    const target = { channel: dm ? "D1" : "C1", ...(!dm && { threadTs: "1700.5" }), senderId: "U2" }
+    const target = { channel: dm ? "D1" : "C1", threadTs: "1700.5", senderId: "U2" }
     const emit = (runId: string, kind: "tool_call" | "assistant_segment" | "assistant_message" | "error", payload: Record<string, unknown>) =>
       (sessions as unknown as { emitEvent(...args: unknown[]): Promise<unknown> }).emitEvent(id, runId, kind, payload)
 
@@ -874,22 +880,33 @@ test("new Slack threads infer the harness from the effective model unless an adm
   }
 })
 
-test("a new Slack session starts on the model its owner last picked while the gateway still offers it", async () => {
-  let offered = ["openai/gpt-5.4"]
+test("Slack model picks affect only that session and new sessions use the available Settings default", async () => {
+  const modelId = "openai/gpt-5.4"
+  const other = "openai/gpt-5.5"
+  let offered = [config.defaultModel, modelId, other]
   const { send, link, starts, signIn, store } = await setup(undefined, undefined, undefined, config,
-    async (_id, _revision, options) => {
-      assert.deepEqual(options, { includeAutoRouterLabels: false })
-      return offered.map(id => ({ id, provider: "litellm" }))
-    })
+    async () => offered.map(id => ({ id, provider: "litellm" })))
   await signIn("first")
   await link((await send(slackEvent("link")))!.split("`")[1], false)
-  await rememberModel(store, user.subject, "openai/gpt-5.4")
   const opened = async () => {
+    const count = starts.length
     await send(slackEvent("start", "channel"))
+    assert.equal(starts.length, count + 1)
     return (await store.getSession(starts.at(-1)!.sessionId))?.modelId
   }
-  assert.equal(await opened(), "openai/gpt-5.4")
-  offered = []
+  assert.equal(await opened(), config.defaultModel)
+  await writeSessionPreference(store, user.subject, { kind: "model", id: modelId })
+  const root = "1700.110"
+  await send(slackEvent("start", "channel", "U2", { ts: root }))
+  const sessionId = starts.at(-1)!.sessionId
+  assert.equal((await store.getSession(sessionId))?.modelId, modelId)
+  assert.match((await send(slackEvent(`!model ${other}`, "channel", "U2", { threadTs: root, ts: "1700.111" })))!, /Switching to/)
+  assert.equal((await store.getSession(sessionId))?.modelId, other)
+  assert.equal(await opened(), modelId)
+
+  assert.match((await send(slackEvent(`!model ${other}`, "channel", "U2", { ts: "1700.120" })))!, /Started a session/)
+  assert.equal(await opened(), modelId)
+  offered = [config.defaultModel, other]
   assert.equal(await opened(), config.defaultModel)
 })
 
@@ -3131,8 +3148,8 @@ test("Slack opening switch mentions start the first turn with the requested mode
     { text: "switch to codex", harnessId: "codex", modelId: config.defaultModel },
     { text: "switch to haiku", harnessId: "claude-code", modelId: "anthropic/claude-haiku-5-5" },
     { text: "use codex with haiku", harnessId: "codex", modelId: "anthropic/claude-haiku-5-5" },
-    // No single model matches, so this is a prompt; the haiku picked by name above is now the owner's default.
-    { text: "switch to gpt", harnessId: "claude-code", modelId: "anthropic/claude-haiku-5-5" },
+    // No single model matches, so this is a prompt on the workspace default.
+    { text: "switch to gpt", harnessId: "claude-code", modelId: config.defaultModel },
   ]
   const startTurn = turns.startTurn
   t.mock.method(turns, "startTurn", async (params: Parameters<typeof startTurn>[0]) => {
@@ -3194,14 +3211,13 @@ for (const { winningTs, harness } of [
       const deadline = Date.now() + 2000
       while (!starts.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20))
       assert.deepEqual(starts.map(turn => turn.message?.text), ["start"])
-      // A model named alone is saved as the owner's default before its session opens, so the winning mention starts on it.
-      assert.equal((await store.getSession(starts[0].sessionId))?.modelId, harness ? config.defaultModel : modelId)
+      assert.equal((await store.getSession(starts[0].sessionId))?.modelId, config.defaultModel)
       if (harness) await store.updateSession(starts[0].sessionId, { status: "running" })
     } finally {
       resume()
     }
     const deadline = Date.now() + 2000
-    const reply = harness ? "This session is busy." : "Already using"
+    const reply = harness ? "This session is busy." : "Switching to"
     while (!delivered.some(({ text }) => text.includes(reply)) && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 20))
     }
@@ -3211,7 +3227,7 @@ for (const { winningTs, harness } of [
       assert.equal(busy.target.senderId, "U2")
       assert.match(busy.text, /Try again after the current turn finishes/)
     } else {
-      assert.ok(delivered.some(({ text }) => text.includes(`Already using \`${modelId}\``)))
+      assert.ok(delivered.some(({ text }) => text.includes(`Switching to \`${modelId}\``)))
     }
     assert.deepEqual(starts.map(turn => turn.message?.text), ["start"])
     assert.equal((await store.getSession(starts[0].sessionId))?.modelId, harness ? config.defaultModel : modelId)
@@ -3891,6 +3907,44 @@ test("a turn without a reply tool sends one private notice and keeps its final t
   assert.match((await send(slackEvent("fallback")))!, /Open the session in Moyai/)
 })
 
+test("a rejected model gets a private Slack recovery notice without exposing the raw gateway error", async t => {
+  const { send, signIn, link, workspace, store, turns, login, starts } = await setup()
+  const notices: { target: SlackTarget; text: string }[] = []
+  const replica = new SlackWorkspace(store, config, turns, login, undefined, undefined, undefined,
+    async () => { assert.fail("Unexpected public delivery") },
+    async (_token, target, text) => { notices.push({ target, text }) }, async () => {})
+  t.after(async () => { await workspace.close(); await replica.close() })
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await replica.handleEvent(slackEvent("invalid-model", "channel", "U2", { ts: "1700.101" }))
+  await replica.handleEvent(slackEvent("invalid-request", "channel", "U2", { ts: "1700.102" }))
+  assert.deepEqual(starts.map(start => start.prompt), ["invalid-model", "invalid-request"])
+  assert.deepEqual(notices, [
+    {
+      target: { channel: "C1", threadTs: "1700.101", senderId: "U2" },
+      text: `Model \`${config.defaultModel}\` can’t be called: the provider rejected the model identifier. The session owner can switch with \`!model\`, then resend the request.`,
+    },
+    {
+      target: { channel: "C1", threadTs: "1700.102", senderId: "U2" },
+      text: "The task failed. Open the session in Moyai for details.",
+    },
+  ])
+})
+
+test("a thread reply that opens by tagging someone else starts no turn, and a later mention still steers", async t => {
+  const { send, signIn, link, workspace, starts } = await setup()
+  t.after(() => workspace.close())
+  await signIn("first")
+  await link((await send(slackEvent("link")))!.split("`")[1], false)
+  await workspace.handleEvent(slackEvent("normal", "channel", "U2", { ts: "1700.100" }))
+  const before = starts.length
+  assert.equal(before, 1)
+  await workspace.handleEvent(slackEvent("<@U9OTHER> update support router", "channel", "U2", { ts: "1700.101", threadTs: "1700.100", type: "message" }))
+  assert.equal(starts.length, before)
+  await workspace.handleEvent(slackEvent("thanks <@U9OTHER>, keep going", "channel", "U2", { ts: "1700.102", threadTs: "1700.100", type: "message" }))
+  assert.equal(starts.length, before + 1)
+})
+
 async function sharedThread(t: import("node:test").TestContext, listModels?: SlackModelCatalog, listEfforts?: SlackEffortCatalog) {
   const ctx = await setup(undefined, undefined, undefined, config, listModels, listEfforts)
   const { store, workspace, signIn, login, send } = ctx
@@ -4547,12 +4601,7 @@ test("session commands show and change the model for the thread owner only", asy
   assert.match((await send(reply("1700.105", "!model test/model-x", "U2")))!, /Switching to `test\/model-x`/)
   assert.equal((await store.getSession(sessionId))!.reasoningEffort, null)
   assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
-  assert.equal(await preferredModel(store, user.subject), "test/model-x")
   assert.match((await send(reply("1700.106", "!model test/model-x", "U2")))!, /Already using/)
-  // A save that fails leaves the thread unchanged, so sending the command again completes both.
-  t.mock.method(store, "putSetting", async () => { throw new Error("database down") }, { times: 1 })
-  await send(reply("1700.1061", "!model test/model-y", "U2")).catch(() => undefined)
-  assert.equal((await store.getSession(sessionId))!.modelId, "test/model-x")
   // A malformed known command replies with usage instead of starting a turn.
   assert.equal(await send(reply("1700.107", "!model one two", "U2")), slackCommandHelp)
   assert.equal(starts.length, 1)
@@ -4746,7 +4795,7 @@ test("an unreadable catalog keeps the typed model ID", async t => {
   assert.equal((await store.getSession(starts[0].sessionId))!.modelId, "claude-opus-5-6")
 })
 
-test("DM commands change the DM's session instead of prompting the agent", async t => {
+test("DM commands change the thread's session instead of prompting the agent", async t => {
   const { send, store, starts, turns, delivered, responses, workspace } = await sharedThread(t, opusCatalog)
   const dm = (text: string, ts: string, threadTs?: string) => send(slackEvent(text, "im", "U2", { ts, threadTs, parentUserId: threadTs && "U2" }))
   assert.match((await dm("!effort", "1900.100"))!, /Send me a task first/)
@@ -4754,12 +4803,13 @@ test("DM commands change the DM's session instead of prompting the agent", async
   assert.equal(await dm("!help", "1900.102"), slackCommandHelp)
   assert.equal((await store.listSessions()).length, 1)
   // With no session yet, the command opens one.
-  assert.match((await dm("!model", "1900.103"))!, /Started a session.*Send a message here to give it a task/)
+  const root = "1900.103"
+  assert.match((await dm("!model", root))!, /Started a session.*Reply in the thread on \[your original command\]\(https:\/\/slack\.com\/archives\/D1\/p1900103\) to give it a task/)
   const session = (await store.listSessions()).find(item => item.id !== starts[0].sessionId)!
-  assert.match((await dm("!model claude-opus-5-6", "1900.104"))!, /Switching to `anthropic\/claude-opus-5-6`/)
+  assert.match((await dm("!model claude-opus-5-6", "1900.104", root))!, /Switching to `anthropic\/claude-opus-5-6`/)
   assert.equal((await store.getSession(session.id))!.modelId, "anthropic/claude-opus-5-6")
-  assert.match((await dm(" /model", "1900.105"))!, /This session runs Claude Code with model `anthropic\/claude-opus-5-6`/)
-  const block = "moyai_pick_model:0.0"
+  assert.match((await dm(" /model", "1900.105", root))!, /This session runs Claude Code with model `anthropic\/claude-opus-5-6`/)
+  const block = `moyai_pick_model:${root}`
   assert.ok((delivered.at(-1)!.blocks as KnownBlock[]).some(item => item.block_id === block))
   assert.equal(starts.length, 1)
   const save = (user: string, actionTs: string, blockId: string, select: string, value: string, channel = "D1") => ({
@@ -4773,21 +4823,21 @@ test("DM commands change the DM's session instead of prompting the agent", async
   assert.equal((await store.getSession(session.id))!.modelId, "anthropic/claude-opus-5-6")
   await workspace.handleInteraction(save("U2", "1901.003", block, "pick_model", "openai/gpt-5"))
   assert.equal((await store.getSession(session.id))!.modelId, "openai/gpt-5")
-  // A harness switch moves the whole DM to the linked session.
+  // A harness switch moves the DM thread to the linked session.
   turns.switchHarness = async params => store.createSession({
     ...session, id: `sess-${randomUUID()}`, harnessId: params.harnessId, linkedFromSessionId: session.id,
   })
-  await workspace.handleInteraction(save("U2", "1901.004", "moyai_pick:0.0", "pick_agent", "codex"))
-  assert.match(responses.at(-1)!.text, /Switched to Codex.*This chat now continues there/)
+  await workspace.handleInteraction(save("U2", "1901.004", `moyai_pick:${root}`, "pick_agent", "codex"))
+  assert.match(responses.at(-1)!.text, /Switched to Codex.*This thread now continues there/)
   const linked = (await store.listSessions()).find(item => item.linkedFromSessionId === session.id)!
-  await dm("do the thing", "1900.106")
+  await dm("do the thing", "1900.106", root)
   assert.equal(starts.at(-1)!.sessionId, linked.id)
   // Prompts meant for the agent still reach it.
-  await dm(" /review", "1900.107")
+  await dm(" /review", "1900.107", root)
   assert.equal(starts.length, 3)
 })
 
-test("a DM thread switching harness leaves the main chat's session claimed", async t => {
+test("a DM thread switching harness leaves the legacy unthreaded session claimed", async t => {
   const { send, store, starts, workspace, installation } = await sharedThread(t)
   const { messages } = workspace
   await send(slackEvent("start", "im", "U2", { ts: "1900.100" }))
@@ -4796,7 +4846,7 @@ test("a DM thread switching harness leaves the main chat's session claimed", asy
   const [main, side] = [await link(), await link()]
   const bind = (conversation: string, from: string | null, to: string) =>
     messages.rebindConversation(installation, "U2", user.id, conversation, from, to)
-  assert.ok(await bind("D1", original.id, main))
+  assert.ok(await bind("D1", null, main))
   await messages.aliasConversation(installation, "U2", { userId: user.id, teamId: user.teamId }, "D1", "D1:1900.200", main)
   assert.ok(await bind("D1:1900.200", main, side))
   assert.equal((await messages.conversationSession(installation, "U2", user.id, "D1"))?.id, main)

@@ -1,14 +1,16 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserRouter } from "react-router"
-import { FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
+import { DESKTOP_SIGN_IN_PATH, FEEDBACK_EXPECTATIONS_MAX, feedbackCommand, resolveSessionPreference } from "@moyai/shared"
 import type { Approval, HarnessEntry, ReasoningEffort, Run, Session, SessionFolder, SessionEvent, SessionGoal, SessionProfile, SessionProfiles, Mention, SkillRef } from "@moyai/shared"
 import "@/theme.css"
 import "./style.css"
+import "./desktop.css"
 import { initializeAppearance } from "./appearance"
 import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./components/GatewaySignIn"
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
+import { DesktopSignIn } from "./components/DesktopSignIn"
 import { Sidebar } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
@@ -34,6 +36,7 @@ import {
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
+import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
 import { computeFollowUpRuns } from "./sessionQueue"
 import { beginProfileApply, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, profileAfterDraftCreation, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, type AppliedProfile } from "./modelSelection"
 import { createCatalogRefresher } from "./catalogRefresh"
@@ -206,7 +209,7 @@ function App({ account, onAccountChange }: {
   const personalDefaults = defaults && resolveSessionPreference(account?.sessionPreference, defaults,
     id => harnesses.some(harness => harness.id === id), models, profiles)
   const composerDefaults = personalDefaults ?? defaults
-  const draft = resolveDraftChoice(models, draftChoice, personalDefaults ? undefined : account?.preferredModelId)
+  const draft = resolveDraftChoice(models, draftChoice)
   const { harnessId: selectedHarness, modelId: selectedModel } = activeSessionId
     ? sessionChoice : selectDraftDefaults(models, composerDefaults ?? initialDefaults, draft)
   const refreshProfiles = React.useCallback(async () => {
@@ -259,11 +262,6 @@ function App({ account, onAccountChange }: {
     }
     if (activeSessionId) setSessionChoice({ harnessId: selectedHarness, modelId })
     else setDraftChoice(current => ({ ...current, modelId }))
-    // The pick is also this person's starting model for new web and Slack sessions.
-    if (!account) return
-    onAccountChange({ preferredModelId: modelId })
-    api.saveModelPreference(account.directoryId ?? account.subject ?? account.id, modelId)
-      .catch(() => setSessionError("Couldn’t save your model choice for future sessions."))
   }
   const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
   // A new model isn't persisted until send. Keep its pick off the previous model.
@@ -691,7 +689,7 @@ function App({ account, onAccountChange }: {
     }
     const current = activeSessionId
       ? `This session runs ${harnessName(selectedHarness)} with model ${selectedModel}.`
-      : `New sessions start with ${harnessName(selectedHarness)} and model ${selectedModel}.`
+      : `This draft uses ${harnessName(selectedHarness)} and model ${selectedModel}.`
     if (command.action === "model") {
       if (!command.modelId) {
         setFeedbackNotice(`${current} Pick another from the Model dropdown or send !model <model-id>.`)
@@ -714,7 +712,7 @@ function App({ account, onAccountChange }: {
     if (!activeSessionId) {
       setSelectedHarness(target.id)
       if (modelId) await setSelectedModel(modelId)
-      setFeedbackNotice(`New sessions start with ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
+      setFeedbackNotice(`This draft uses ${target.name}${modelId ? ` and model ${modelId}` : ""}.`)
       return
     }
     if (target.id === selectedHarness) {
@@ -824,6 +822,16 @@ function App({ account, onAccountChange }: {
       item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
     ))
   }, [])
+  useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
+    newSession: () => navigateSession(null),
+    showSessions: () => {
+      setSessionsCollapsed(false)
+      // A bot chat replaces the sessions pane with its bot's.
+      const current = sessions.find(session => session.id === activeSessionId)
+      if (current?.botId && (current.isBotChat || current.taskKey)) navigateSession(null)
+      else if (activeTab !== "sessions") navigateSession(activeSessionId)
+    },
+  })
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
   return (
@@ -1126,10 +1134,14 @@ function App({ account, onAccountChange }: {
   )
 }
 
-function Root({ initialSlack }: { initialSlack: ReturnType<typeof readSlackReturn> }) {
+function Root({ initialSlack, initialDesktop }: {
+  initialSlack: ReturnType<typeof readSlackReturn>; initialDesktop: ReturnType<typeof readDesktopRequest>
+}) {
   React.useLayoutEffect(initializeAppearance, [])
   const [slack, setSlack] = React.useState(initialSlack)
+  const [desktopRequest, setDesktopRequest] = React.useState(initialDesktop)
   return <GatewaySignIn>{(account, update) => {
+    if (desktopRequest) return <DesktopSignIn {...desktopRequest} account={account?.email || account?.name} onDone={() => setDesktopRequest(null)} />
     if (!slack) return <AccountQueries><App account={account} onAccountChange={update} /></AccountQueries>
     const props = { token: slack.token, account: account?.email || account?.name, onDone: () => setSlack(null) }
     return slack.signIn ? <SlackSignIn {...props} surface={slack.surface} /> : <SlackProfileLink {...props} allowToolChoice={account?.gatewaySignIn} />
@@ -1163,10 +1175,14 @@ const slackReturn = readSlackReturn(slackFragment)
 // The private token must not stay in the address bar.
 if (parseSlackReturn(slackFragment)) history.replaceState(history.state, "", location.pathname + location.search)
 
+const desktopRequest = readDesktopRequest(location)
+if (location.pathname === DESKTOP_SIGN_IN_PATH) history.replaceState(history.state, "", "/")
+if (desktop) document.documentElement.dataset.desktop = desktop.platform
+
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={error => chunkReloadPending || (isChunkLoadError(error) && reloadOnceOnChunkError(chunkReloadDeps))}>
     <BrowserRouter>
-      <Root initialSlack={slackReturn} />
+      <Root initialSlack={slackReturn} initialDesktop={desktopRequest} />
     </BrowserRouter>
   </ErrorBoundary>,
 )

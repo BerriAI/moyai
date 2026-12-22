@@ -1959,6 +1959,7 @@ export class PostgresStore implements Store {
           modelId: b.modelId,
           systemPrompt: b.systemPrompt,
           maxChildSessions: b.maxChildSessions,
+          githubIdentity: b.githubIdentity ?? "owner",
           enabled: b.enabled,
           updatedAt: new Date(b.updatedAt),
         },

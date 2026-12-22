@@ -15,7 +15,7 @@ import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { withSpan } from "../telemetry.js"
-import { registerGitHubTools } from "./github-tools.js"
+import { actAsGitHubApp, registerGitHubTools } from "./github-tools.js"
 
 const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
@@ -165,7 +165,10 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
       }
     }))
 
-    if (github && grant.repositories?.length) registerGitHubTools(server, github, run.initiatorUserId, grant.repositories)
+    if (github && grant.repositories?.length) {
+      registerGitHubTools(server, grant.githubApp ? actAsGitHubApp(github, run.initiatorUserId, run.id) : github,
+        run.initiatorUserId, grant.repositories)
+    }
 
     // Available only to bot chats with sub-task delegation configured.
     if (run.initiatorUserId === parent.userId && parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {

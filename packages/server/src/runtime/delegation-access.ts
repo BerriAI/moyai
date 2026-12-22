@@ -7,7 +7,7 @@ import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 const localSecret = randomBytes(32)
 
-type InternalMcpGrant = CredentialGrant & { revision?: string; botId?: string | null; repositories?: string[]; handoffOnly?: boolean; localHandoffOnly?: boolean }
+type InternalMcpGrant = CredentialGrant & { revision?: string; botId?: string | null; repositories?: string[]; handoffOnly?: boolean; localHandoffOnly?: boolean; githubApp?: boolean }
 
 type InternalMcpKind = "knowledge" | "delegation" | "session-lookup" | "orchestration"
 

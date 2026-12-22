@@ -9,6 +9,7 @@ import { GatewayLogin } from "../gateway/login.js"
 import { Accounts, SSO_SETTING_KEY, hashPassword } from "./accounts.js"
 import { SsoConfiguration } from "./sso.js"
 import { createServer } from "../index.js"
+import { desktopKeyPair, openSignIn } from "@moyai/shared/desktop-sign-in"
 import { LiteLLMGateway } from "../gateway/litellm.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import { ProfileStore } from "../profiles.js"
@@ -115,12 +116,36 @@ describe("accounts, roles and settings", () => {
       assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, choice)
       assert.equal((await call("GET", "/api/me", admin)).json().sessionPreference, null)
     }
-    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "another-model" })).statusCode, 200)
-    assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, profile)
     assert.equal((await save(null)).statusCode, 200)
     const me = (await call("GET", "/api/me", member)).json()
     assert.equal(me.sessionPreference, null)
-    assert.equal(me.preferredModelId, "another-model")
+  })
+
+  it("hands a signed-in browser's session to the desktop app and nobody else", async t => {
+    const { app, call, cookieFrom } = await moyai(t)
+    const cookie = "__Host-moyai_account"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), cookie)
+    const desktop = desktopKeyPair()
+    const request = { key: desktop.publicKey, port: 50123, state: "s".repeat(43) }
+    assert.equal((await call("POST", "/api/auth/desktop", {}, request)).statusCode, 401)
+    assert.equal((await call("POST", "/api/auth/desktop", admin, { ...request, port: 80 })).statusCode, 400)
+    // An all-zero X25519 key would make the encryption key predictable.
+    assert.equal((await call("POST", "/api/auth/desktop", admin, { ...request, key: "A".repeat(43) })).statusCode, 400)
+    assert.equal((await app.inject({
+      method: "POST", url: "/api/auth/desktop", cookies: admin, payload: request, headers: { origin: "https://evil.example.test" },
+    })).statusCode, 403)
+
+    const approved = await app.inject({
+      method: "POST", url: "/api/auth/desktop", cookies: { ...admin, unrelated: "private" }, payload: request,
+      headers: { "cf-access-jwt-assertion": "access-token" },
+    })
+    assert.equal(approved.statusCode, 200)
+    const url = new URL(approved.json().url)
+    assert.equal(url.origin, "http://127.0.0.1:50123")
+    assert.equal(url.searchParams.get("state"), request.state)
+    const cookies = openSignIn(url.searchParams.get("session")!, desktop, request.state)
+    assert.deepEqual(cookies, [{ name: cookie, value: admin[cookie] }, { name: "CF_Authorization", value: "access-token" }])
+    assert.equal((await call("GET", "/api/me", { [cookie]: cookies[0].value })).json().user.email, "ada@example.test")
   })
 
   it("refuses to start without a database, so a restart cannot reopen first-run setup", async () => {
@@ -163,10 +188,6 @@ describe("accounts, roles and settings", () => {
     const { call, cookieFrom, store } = await moyai(t)
     const ada = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const adaId = (await call("GET", "/api/me", ada)).json().user.id
-    await call("PUT", "/api/me/model-preference", ada, { accountId: adaId, modelId: "openai/gpt-5" })
-    // A page loaded for someone else must not save its pick on this account.
-    assert.equal((await call("PUT", "/api/me/model-preference", ada, { accountId: "other", modelId: "x/y" })).statusCode, 409)
-    assert.equal((await call("GET", "/api/me", ada)).json().preferredModelId, "openai/gpt-5")
     await call("PUT", "/api/admin/sso", ada, { issuer: idpIssuer, clientId: "moyai-web" })
     const start = await call("POST", "/api/auth/oidc/start")
     const authorize = new URL(start.json().url)

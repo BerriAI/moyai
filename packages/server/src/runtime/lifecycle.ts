@@ -44,6 +44,7 @@ import {
   Upload,
   readableTitle,
   RunnerActivitySchema,
+  RUNNER_ADMISSION_SCOPE_MISMATCH,
   RUNNER_BOOT_ID_HEADER,
   RUNNER_BUSY_CODE,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
@@ -2219,7 +2220,26 @@ export class SessionOrchestrator {
         ...(handoffOnly ? { handoffOnly: true } : {}),
         ...(localHandoffOnly ? { localHandoffOnly: true } : {}),
       }) : undefined
-    if (delegationPayload) secrets.push(delegationPayload.token)
+    // The admitted automation task turn of a bot set to the Moyai GitHub App
+    // identity has no human principal, so it gets GitHub tools that act as the
+    // App, limited to repositories the bot owner can see. Writes also need the
+    // owner's own write access (checked per call in the delegation route).
+    const appGitHub = !delegationPayload && automation && taskMcp && session.sandboxId && bot?.githubIdentity === "app"
+      && run.initiatorUserId && run.initiatorUserId === session.userId && policy?.isOwnedBy(run.initiatorUserId)
+      ? await this.credentials.github.appRepositories(run.initiatorUserId).catch(async (error: unknown) => {
+        // Keep the turn running, but say why its GitHub tools are missing.
+        const reason = error instanceof Error ? error.message : "unknown error"
+        await this.writeRun(run, recovery, store => this.record(store, sessionId, run.id, "status", {
+          message: `GitHub tools unavailable: the Moyai GitHub App repository list could not be loaded (${reason}).`,
+        })).catch(() => undefined)
+        return []
+      })
+      : undefined
+    const delegation = delegationPayload ?? (appGitHub?.length ? internalMcpAccess(this.config, "delegation", {
+      sessionId, runId: run.id, userId: run.initiatorUserId ?? null, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+      repositories: appGitHub, githubApp: true,
+    }) : undefined)
+    if (delegation) secrets.push(delegation.token)
     const sessionLookup = allowTools && toolBinding && (!policy || policy.canSearchSessions) ? internalMcpAccess(this.config, "session-lookup", toolBinding) : undefined
     const onePasswordGrant = allowTools ? await this.credentials.onePassword.forTurn(session, run) : undefined
     if (onePasswordGrant) secrets.push(onePasswordGrant)
@@ -2269,7 +2289,7 @@ export class SessionOrchestrator {
       sessionId, runId: run.id, writerEpoch: session.writerEpoch,
       ...bundle.credentials,
       workspacePreparation,
-      delegation: delegationPayload, sessionLookup, knowledge, onePasswordGrant, orchestration, hindsight, acpPeerToken: peerAcp,
+      delegation, sessionLookup, knowledge, onePasswordGrant, orchestration, hindsight, acpPeerToken: peerAcp,
       computerKey: allowTools && harness.capabilities.supportsComputerUse ? this.computerKey(session) : undefined,
       workspaceInstructions: canExportLocalHandoff && delegationPayload && !repositories.promptPrefix && !handoffOnly
         ? workspaceInstructions + "\n" + localHandoffInstructions : workspaceInstructions,
@@ -2480,12 +2500,13 @@ export class SessionOrchestrator {
       let reapAfterTurn = false
       const finish = async (
         status: "completed" | "interrupted" | "failed", text: string,
-        completion?: { usage?: Record<string, number>; segments?: string[]; blankFinal?: boolean },
+        completion?: { usage?: Record<string, number>; segments?: string[]; blankFinal?: boolean; retireScopeMismatch?: boolean },
         reclaimed?: Session,
         allowCancelledAllocationFailure = false,
         releaseReclaimed = true,
         workspaceRestartNotice?: string,
       ): Promise<boolean> => {
+        const retireScopeMismatch = completion?.retireScopeMismatch === true
         let released: Session | undefined
         const apply = async (store: Store) => {
           const current = await store.getRun(run.id)
@@ -2497,7 +2518,9 @@ export class SessionOrchestrator {
           }
           if (reclaimed) {
             const session = await store.getSession(sessionId)
-            if (session && session.sandboxId === reclaimed.sandboxId && session.writerEpoch === reclaimed.writerEpoch) {
+            if (session && session.sandboxId === reclaimed.sandboxId && session.writerEpoch === reclaimed.writerEpoch &&
+                (!retireScopeMismatch || (session.sandboxEndpoint === reclaimed.sandboxEndpoint &&
+                  !(await store.listRuns(sessionId, { unfinishedOnly: true })).some(other => other.id !== run.id)))) {
               await store.updateSession(sessionId, lostWorkspace(session, workspaceRestartNotice))
               await this.record(store, sessionId, run.id, "sandbox_released", { sandboxId: reclaimed.sandboxId })
               released = session
@@ -2510,7 +2533,9 @@ export class SessionOrchestrator {
               await store.updateSession(sessionId, { workspaceRestartNotice: null })
             }
           }
-          followup = await this.finishRun(store, current, status, text, { ...completion, submitted })
+          followup = await this.finishRun(store, current, status, text, {
+            ...completion, submitted, preserveSessionStatus: retireScopeMismatch && !released,
+          })
           return true
         }
         // Commit the terminal event with the finished run and session, so its notification never precedes them.
@@ -2783,24 +2808,31 @@ export class SessionOrchestrator {
                 return
               }
             }
-            if (response.status === 409 && admissionScope) {
+            const conflict = response.status === 409 && admissionScope
+              ? await response.clone().json().catch(() => undefined) as { code?: string; reason?: string } | undefined
+              : undefined
+            if (conflict?.code === RUNNER_BUSY_CODE) {
               // A typed busy conflict was rejected before any admission on the runner:
               // our reservation (scope, session, writer epoch) is intact and nothing ran,
               // so the turn retries with admission backoff instead of failing. Every
               // other 409 keeps its stale-writer fencing semantics.
-              const conflict = await response.clone().json().catch(() => undefined) as { code?: string } | undefined
-              if (conflict?.code === RUNNER_BUSY_CODE) {
-                // Prepared MCP cancellation also fences this run ID, which must stay retryable.
-                cancelPreparedMcp = undefined
-                throw new RunnerBusy("The runner workspace is busy with a checkpoint or restore")
-              }
+              // Prepared MCP cancellation also fences this run ID, which must stay retryable.
+              cancelPreparedMcp = undefined
+              throw new RunnerBusy("The runner workspace is busy with a checkpoint or restore")
             }
             if (recovery?.submitted) {
               // The runner has discarded the cursor or reservation. Never replay it elsewhere.
               if (response.status === 409 || response.status === 415) {
                 const failure = await this.diagnoseRunnerLoss(session, signal)
                 turnSpan.setStatus({ code: SpanStatusCode.ERROR, message: failure ?? unavailable })
-                if (await finish("failed", failure ?? unavailable) && !failure) await this.interruptRunner(session, run.id)
+                const scopeMismatch = !failure && conflict?.code === "STALE_WRITER" &&
+                  conflict.reason === RUNNER_ADMISSION_SCOPE_MISMATCH
+                const finished = scopeMismatch
+                  ? await finish("failed", unavailable, { retireScopeMismatch: true }, session)
+                  : await finish("failed", failure ?? unavailable)
+                if (finished && !failure && !scopeMismatch) {
+                  await this.interruptRunner(session, run.id)
+                }
                 return
               }
             }

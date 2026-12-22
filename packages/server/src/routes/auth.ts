@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
-import { DEFAULT_HARNESSES, SessionPreferenceSchema, type AuthOptions } from "@moyai/shared"
+import { ACCESS_COOKIE, DEFAULT_HARNESSES, DesktopSignInRequest, SessionPreferenceSchema, type AuthOptions } from "@moyai/shared"
+import { sealSignIn } from "@moyai/shared/desktop-sign-in"
 import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
@@ -8,7 +9,7 @@ import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accoun
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
-import { ModelPreferenceInput, preferredModel, readSessionPreference, rememberModel, writeSessionPreference } from "../session-defaults.js"
+import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
 import type { ProfileStore } from "../profiles.js"
 import { teamAlias } from "../team-aliases.js"
 
@@ -55,7 +56,6 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       user,
       directoryId: account?.id ?? null,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
-      preferredModelId: store && await preferredModel(store, directoryId(user)),
       sessionPreference: store && await readSessionPreference(store, account?.id ?? directoryId(user)),
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.
@@ -66,17 +66,6 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
     }
-  })
-
-  if (store) app.put("/api/me/model-preference", async (request, reply) => {
-    const user = getRequestUser(request, config)
-    if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const { accountId, modelId } = ModelPreferenceInput.parse(request.body)
-    const owner = (await accounts?.me(user))?.id ?? directoryId(user)
-    // Another tab may have signed this browser in as someone else since the page loaded.
-    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your model." })
-    await rememberModel(store, owner, modelId)
-    return { ok: true }
   })
 
   if (store && profiles) app.put("/api/me/session-preference", async (request, reply) => {
@@ -184,6 +173,25 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       return reply.redirect("/", 303)
     })
   }
+
+  // Copies this browser's sign-in to the desktop app that asked for it. The reply only ever goes to
+  // a loopback address, encrypted to the app's one-time key.
+  app.post("/api/auth/desktop", { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
+    if (!getRequestUser(request, config)) return reply.status(401).send({ error: "Not authenticated" })
+    const { key, port, state } = DesktopSignInRequest.parse(request.body)
+    const accessToken = request.headers["cf-access-jwt-assertion"]
+    const cookies = [accounts?.cookie, login?.sessionCookie, ACCESS_COOKIE].flatMap(name => {
+      const value = name && (request.cookies[name]
+        ?? (name === ACCESS_COOKIE && typeof accessToken === "string" ? accessToken : undefined))
+      return name && value ? [{ name, value }] : []
+    })
+    let session: string
+    try { session = sealSignIn(cookies, key, state) }
+    catch { return reply.status(400).send({ error: "This sign-in link isn’t valid. Start again from the Moyai app." }) }
+    const url = new URL(`http://127.0.0.1:${port}/signed-in`)
+    url.search = new URLSearchParams({ state, session }).toString()
+    return reply.header("cache-control", "no-store").send({ url: url.href })
+  })
 
   app.post("/api/auth/logout", async (request, reply) => {
     if (accounts) reply.clearCookie(accounts.cookie, { path: "/", secure: accounts.cookieOptions.secure })

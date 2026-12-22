@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
+import { gzipSync } from "node:zlib"
 import { test } from "node:test"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
@@ -200,6 +201,71 @@ test("the Git push relay records upstream status and safe failure classes", asyn
   assert.equal(exporter.getFinishedSpans().at(-1)?.attributes["moyai.git.relay.error_class"], "request_body_limit")
   accessError = true
   await expectFailure("github_access")
+})
+
+test("the Git relay forwards only gzip encoding on fetches and refuses compressed pushes", async t => {
+  const { broker, config, session, turn } = await fixture({
+    async gitReadAccess() { return "test" },
+    async gitWriteAccess() { return "test" },
+  })
+  const app = Fastify()
+  t.after(() => app.close())
+  registerCredentialRoutes(app, config, broker)
+  const run = await turn("gzip", "bob")
+  const { token } = broker.github.gitRelay(session, run, ["org/repo"])!
+  const upstream: { encoding: string | null; body: Buffer; other: string | null }[] = []
+  t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
+    const headers = new Headers(init.headers)
+    upstream.push({ encoding: headers.get("content-encoding"), body: Buffer.from(init.body as Uint8Array), other: headers.get("x-other") })
+    return new Response("packfile")
+  })
+  const post = (service: string, capability: string, payload: Buffer, encoding?: string) => app.inject({
+    method: "POST", url: `/api/internal/git/org/repo.git/${service}`, payload,
+    headers: { authorization: `Bearer ${capability}`, "content-type": `application/x-${service}-request`, "x-other": "dropped",
+      ...(encoding ? { "content-encoding": encoding } : {}) },
+  })
+  const body = gzipSync("0032want " + "a".repeat(40) + "\n00000009done\n")
+  for (const [sent, forwarded] of [["gzip", "gzip"], [undefined, null], ["br", null], ["gzip, br", null]] as const) {
+    assert.equal((await post("git-upload-pack", token, body, sent)).statusCode, 200)
+    assert.deepEqual(upstream.pop(), { encoding: forwarded, body, other: null })
+  }
+
+  // Git never compresses pushes, and the ref check cannot read one.
+  const input = { repository: "org/repo", path: "repo", branch: "feature", commit: "b".repeat(40), title: "Change", body: "" }
+  const { capability } = broker.github.gitPushRelay(session, input, run)
+  const command = `${"0".repeat(40)} ${input.commit} refs/heads/${input.branch}\0report-status`
+  const pack = Buffer.from((Buffer.byteLength(command) + 4).toString(16).padStart(4, "0") + command + "0000PACK")
+  assert.equal((await post("git-receive-pack", capability, gzipSync(pack), "gzip")).statusCode, 403)
+  assert.equal(upstream.length, 0)
+  assert.equal((await post("git-receive-pack", capability, pack)).statusCode, 200)
+})
+
+test("a Git push capability can read only its own repository, for its own principal and turn", async t => {
+  const { broker, session, turn, finish } = await fixture({
+    async gitReadAccess(principal, repository) {
+      assert.deepEqual([principal, repository], ["bob", "org/repo"])
+      return "test"
+    },
+    async gitWriteAccess() { return "test" },
+  })
+  const run = await turn("negotiate", "bob")
+  const input = { repository: "org/repo", path: "repo", branch: "feature", commit: "b".repeat(40), title: "Change", body: "" }
+  const { capability } = broker.github.gitPushRelay(session, input, run)
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("refs"))
+  assert.equal((await broker.github.gitRead(capability, "org/repo", "info/refs", {}))?.ok, true)
+  assert.equal(await broker.github.gitRead(capability, "org/other", "info/refs", {}), undefined)
+  // Reads leave the single-use write intact, and the used write still cannot be replayed.
+  const command = `${"0".repeat(40)} ${input.commit} refs/heads/${input.branch}\0report-status`
+  const pack = Buffer.from((Buffer.byteLength(command) + 4).toString(16).padStart(4, "0") + command + "0000PACK")
+  const write = () => broker.github.gitWrite(capability, "org/repo", pack, AbortSignal.timeout(2_000))
+  assert.equal((await write())?.ok, true)
+  assert.equal(await write(), undefined)
+  // The reverse stays closed: a read capability cannot push.
+  const read = broker.github.gitReadRelay(session, "org/repo", run)
+  assert.equal(await broker.github.gitWrite(read.capability, "org/repo", undefined, AbortSignal.timeout(2_000)), undefined)
+  await finish(run.id)
+  assert.equal(await broker.github.gitRead(capability, "org/repo", "info/refs", {}), undefined)
+  assert.equal(fetch.mock.callCount(), 2)
 })
 
 test("a smart HTTP push probe does not consume the Git write grant", async t => {
