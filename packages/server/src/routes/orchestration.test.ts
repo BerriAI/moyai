@@ -1,6 +1,7 @@
 import { wakePrefix } from "../runtime/tasks.js"
 import assert from "node:assert/strict"
 import { createHmac, randomBytes } from "node:crypto"
+import { EventEmitter, once } from "node:events"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
 import type { RunnerTurnRequest } from "@moyai/shared"
@@ -81,7 +82,9 @@ function toolCaller(
 
 function parseJson(result: ToolResult | undefined) {
   assert.ok(result, "Expected MCP tool result")
-  return JSON.parse(result.content[0].text)
+  const block = result.content.at(-1)
+  assert.ok(block, "Expected MCP tool content")
+  return JSON.parse(block.text)
 }
 
 describe("control plane orchestration MCP", () => {
@@ -152,12 +155,19 @@ describe("control plane orchestration MCP", () => {
       const names = listed.json<{ result: { tools: { name: string }[] } }>().result.tools.map(tool => tool.name)
       assert.equal(names.includes("watch"), configured)
       assert.ok(names.includes("schedule_task"))
+      if (configured) {
+        const watch = listed.json<{ result: { tools: { name: string; description: string }[] } }>()
+          .result.tools.find(tool => tool.name === "watch")!
+        assert.match(watch.description, /registered Moyai collaborators/)
+        assert.match(watch.description, /Use schedule_task to check external review bots/)
+      }
 
       const initialized = await request("initialize", {
         protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" },
       })
       assert.equal(initialized.statusCode, 200)
       assert.equal(initialized.json<{ result: { instructions: string } }>().result.instructions.includes("watch for GitHub events"), configured)
+      assert.match(initialized.json<{ result: { instructions: string } }>().result.instructions, /survive sandbox restarts/)
     })
   }
 
@@ -314,6 +324,12 @@ describe("control plane orchestration MCP", () => {
     // Cross-user isolation
     const foreignRead = await call("run-parent", undefined, "get_session", { sessionId: foreign.id })
     assert.equal(foreignRead.result?.isError, true)
+    assert.match(JSON.stringify(foreignRead.result), /Moyai tool error: orchestration\.not_found_or_inaccessible/)
+    const missingRead = await call("run-parent", undefined, "get_session", { sessionId: "missing-session" })
+    assert.deepEqual(missingRead.result, foreignRead.result)
+    assert.match(missingRead.result?.content.map(block => block.text.trimEnd()).join("\n") ?? "",
+      /^Moyai tool error: orchestration\.not_found_or_inaccessible\n\{/)
+    assert.deepEqual(parseJson(missingRead.result), { error: "Session not found." })
 
     // get_session returns peer ACP endpoint & matching token when sandbox is bound
     await store.updateSession(childId, { sandboxId: "child-sandbox", sandboxEndpoint: "http://10.0.0.42:8788", writerEpoch: 3 })
@@ -444,8 +460,8 @@ describe("control plane orchestration MCP", () => {
     })).result)
     const childId = created.session.id as string
 
-    // Wait until the child turn reaches the runner
-    for (let i = 0; i < 50 && turns.length === 0; i++) {
+    // Wait until the child turn reaches the runner. Starting it can take over a second on a busy machine.
+    for (let i = 0; i < 250 && turns.length === 0; i++) {
       await new Promise((r) => setTimeout(r, 20))
     }
     assert.equal(turns.length, 1)
@@ -843,22 +859,20 @@ describe("bot child sessions", () => {
       name: "What If", systemPrompt: "Gather customer intel.", harnessId: "codex", maxChildSessions: 3,
     } })).json().bot
     const thread = await orchestrator.createSession({ userId, botId: bot.id })
-    const turns: RunnerTurnRequest[] = []
+    const runner = new EventEmitter()
     const pending = new Map<string, () => void>()
     t.after(() => { for (const finish of pending.values()) finish() })
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (!String(url).endsWith("/turns")) return Response.json({ ok: true })
       const turn = JSON.parse(String(init.body)) as RunnerTurnRequest
-      turns.push(turn)
-      await new Promise<void>(resolve => pending.set(turn.runId, resolve))
+      await new Promise<void>(resolve => {
+        pending.set(turn.runId, resolve)
+        runner.emit(turn.runId)
+      })
       return new Response(JSON.stringify({ type: "complete", text: "Done." }) + "\n")
     })
-    const wait = async (condition: () => boolean | Promise<boolean>) => {
-      for (let i = 0; i < 250; i++) {
-        if (await condition()) return
-        await new Promise(resolve => setTimeout(resolve, 5))
-      }
-      assert.fail("Expected bot turn did not arrive")
+    const waitForTurn = async (runId: string) => {
+      if (!pending.has(runId)) await once(runner, runId, { signal: t.signal })
     }
     const start = async (key: string, interactive: boolean) => (await orchestrator.startTurn({
       userId, sessionId: thread.id, followup: true, interactive, operationKey: wakePrefix + key, prompt: "Scheduled drop",
@@ -866,18 +880,27 @@ describe("bot child sessions", () => {
     })).run
     // The owner's own timer: the wake and its worker both act for the owner.
     const wake = await start("owner:1", true)
-    await wait(() => pending.has(wake.id))
+    await waitForTurn(wake.id)
     const invoke = (runId: string) => toolCaller(app, config, store)(runId, undefined, "create_session",
       { prompt: "Collect Linear issues", operationKey: "worker-" + runId })
-    assert.ok(!(await invoke(wake.id)).result?.isError)
-    await wait(() => turns.length === 2)
-    assert.equal((await store.getRun(turns[1].runId))?.initiatorUserId, userId)
-    assert.equal(access.mock.calls.at(-1)?.arguments[6], "owner-task")
-    pending.get(wake.id)?.()
-    await wait(async () => !!(await store.getRun(wake.id))?.finishedAt)
+    const worker = await invoke(wake.id)
+    assert.ok(!worker.result?.isError)
+    const workerId = parseJson(worker.result).run.id as string
+    await waitForTurn(workerId)
+    assert.equal((await store.getRun(workerId))?.initiatorUserId, userId)
+    assert.equal(access.mock.calls.find(call => call.arguments[1] === workerId)?.arguments[6], "owner-task")
+    const wakeFinished = new Promise<void>((resolve, reject) => {
+      t.after(orchestrator.watchEvents(thread.id, 0, event => {
+        if (event.runId !== wake.id) return
+        if (event.kind === "assistant_message") resolve()
+        else if (event.kind === "error") reject(new Error(String(event.payload.message)))
+      }, reject))
+    })
+    pending.get(wake.id)!()
+    await wakeFinished
     // An automatic wake without the owner's grant still hands workers nothing.
     const automatic = await start("automatic:1", false)
-    await wait(() => pending.has(automatic.id))
+    await waitForTurn(automatic.id)
     // It has no principal, so orchestration refuses it outright.
     const refused = await invoke(automatic.id)
     assert.equal(refused.result, undefined)
@@ -1144,6 +1167,19 @@ describe("platform tools catalog and conversational automations", () => {
       const result = await call(id, undefined, "delete_automation", { id: created.automation.id })
       assert.ok(!result.result || result.result.isError)
       assert.ok(await store.getAutomation(created.automation.id))
+    }
+    // A Microsoft Teams turn from the owner's linked account is the owner's turn,
+    // like Slack; a teammate's turn there stays shared.
+    const teams = { kind: "teams", senderId: "aad-2", linkId: "link-2" }
+    for (const [id, source, owner] of [["teams-owner", teams, true], ["teams-participant", { ...teams, ownerId: "aad-1" }, false]] as const) {
+      await activeRun(store, aliceSession.id, id)
+      await store.appendEvent(aliceSession.id, id, "user_message", { text: "list", source })
+      const listed = parseJson((await call(id, undefined, "list_automations")).result)
+      assert.equal(listed.automations[0].prompt === undefined, !owner, id)
+      // Teams turns don't record the owner's tool choice, so children never inherit the owner's grant.
+      const spawned = parseJson((await call(id, undefined, "create_session", { title: `child of ${id}`, prompt: "work" })).result)
+      const childStart = await store.turnStart(spawned.session.id, spawned.run.id)
+      assert.equal((childStart?.taskOrigin as { delegateMcp?: boolean } | undefined)?.delegateMcp, undefined, id)
     }
     const child = await orchestrator.createSession({ userId: "alice", parentSessionId: aliceSession.id })
     await activeRun(store, child.id, "run-child")
