@@ -1855,6 +1855,7 @@ export class AcpBridge {
           let currentSegment = ""
           // Text not yet streamed because the segment may still be the placeholder.
           let heldText = ""
+          let endedWithPlaceholder = false
           let messageId: string | undefined
           const flushHeldText = () => {
             if (heldText) emit({ type: "delta", text: heldText })
@@ -1862,9 +1863,13 @@ export class AcpBridge {
           }
           const isPlaceholder = () => isClaude && currentSegment.trim() === CLAUDE_BLANK_PLACEHOLDER
           const finishSegment = () => {
-            if (isPlaceholder()) heldText = currentSegment = ""
+            if (isPlaceholder()) {
+              heldText = currentSegment = ""
+              endedWithPlaceholder = true
+            }
             flushHeldText()
             if (hasVisibleText(currentSegment)) {
+              endedWithPlaceholder = false
               segments.push(currentSegment)
               // The turn decides whether to forward it (see the runner's emit).
               emit({ type: "message", text: currentSegment })
@@ -2530,7 +2535,7 @@ export class AcpBridge {
               flushThought(true)
               flushUnfinishedTools()
               const hasFinalSegment = hasVisibleText(currentSegment) && !isPlaceholder()
-              const blankFinal = Boolean(currentSegment) && !hasFinalSegment
+              const blankFinal = (Boolean(currentSegment) || endedWithPlaceholder) && !hasFinalSegment
               finishSegment()
               const text = isCodex ? segments.at(-1) ?? "" : joinTextSegments(segments)
               emit({
@@ -2568,6 +2573,8 @@ export class AcpBridge {
               throw formatAcpError(error, req.modelId, gatewayError)
             } finally {
               if (streamingPrompt) {
+                // A failed or stopped turn never reaches finishSegment.
+                if (!isPlaceholder()) flushHeldText()
                 flushThought(true)
                 flushUnfinishedTools()
               }

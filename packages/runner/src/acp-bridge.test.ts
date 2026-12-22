@@ -503,6 +503,11 @@ createInterface({ input: process.stdin }).on("line", async line => {
       reply({ stopReason: "end_turn" })
       return
     }
+    if (text.startsWith("chunk-then-fail:")) {
+      chunk(text.slice("chunk-then-fail:".length))
+      send({ id, error: { code: -32603, message: "fixture failed" } })
+      return
+    }
     if (text.startsWith("thought-exit:")) {
       thought("Buffered thought")
       if (text.endsWith("error")) send({ id, error: { code: -32603, message: "fixture failed" } })
@@ -592,7 +597,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
       chunk("Checking.", "progress")
       chunk("\u200b", "answer")
     } else if (text.startsWith("chunks:")) {
-      for (const [value, id] of JSON.parse(text.slice("chunks:".length))) chunk(value, id)
+      for (const [value, id] of JSON.parse(text.slice("chunks:".length))) {
+        if (value === null) update({ sessionUpdate: "tool_call", toolCallId: id, title: "Tool", status: "completed" })
+        else chunk(value, id)
+      }
     } else if (text === "progress only") {
       chunk("Step 1.")
       update({ sessionUpdate: "tool_call", toolCallId: "one", title: "First step", status: "pending" })
@@ -1905,7 +1913,7 @@ describe("ACP process reuse", () => {
   it("treats Claude Code's blank-reply placeholder as a blank answer", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
-    const run = async (chunks: [string, string][], harness = claude) => {
+    const run = async (chunks: [string | null, string][], harness = claude) => {
       const events: RunnerStreamEvent[] = []
       const req = { ...request(), harness, prompt: "chunks:" + JSON.stringify(chunks), streamMessages: true, env: { ACP_TEST_LOG: join(root, "placeholder.log") } }
       await bridge.runTurn(req, root, new AbortController().signal, event => events.push(event))
@@ -1921,11 +1929,21 @@ describe("ACP process reuse", () => {
       { deltas: [], messages: [], text: "", blankFinal: true })
     assert.deepEqual(await run([["Checking.", "a"], ["No response requested.", "b"]]),
       { deltas: ["Checking."], messages: ["Checking."], text: "Checking.", blankFinal: true })
+    // A trailing tool call does not turn the earlier note into the answer.
+    assert.deepEqual(await run([["Checking.", "a"], ["No response requested.", "b"], [null, "tool"]]),
+      { deltas: ["Checking."], messages: ["Checking."], text: "Checking.", blankFinal: true })
     // Real answers that share the opening words are kept whole.
     assert.deepEqual(await run([["No", "a"], [" response requested.", "a"], [" CI is green.", "a"]]),
       { deltas: ["No response requested. CI is green."], messages: ["No response requested. CI is green."],
         text: "No response requested. CI is green.", blankFinal: false })
     assert.deepEqual(await run([["No", "a"]]), { deltas: ["No"], messages: ["No"], text: "No", blankFinal: false })
+    // A failed turn still streams a held short answer, but not the placeholder.
+    for (const [prompt, deltas] of [["No", ["No"]], ["No response requested.", []]] as const) {
+      const events: RunnerStreamEvent[] = []
+      const req = { ...request(), prompt: "chunk-then-fail:" + prompt, env: { ACP_TEST_LOG: join(root, "placeholder.log") } }
+      await assert.rejects(bridge.runTurn(req, root, new AbortController().signal, event => events.push(event)), /fixture failed/)
+      assert.deepEqual(events.filter(e => e.type === "delta").map(e => e.text), deltas)
+    }
     // Only Claude Code writes the placeholder.
     assert.equal((await run([["No response requested.", "a"]], codex)).text, "No response requested.")
   })
