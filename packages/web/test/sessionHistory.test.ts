@@ -3,7 +3,7 @@ import test from "node:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema } from "@moyai/shared"
-import { filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
+import { botSession, botSessions, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, timeAgo } from "../src/components/SessionHistory"
 
 const original = "2026-11-22T12:00:00Z"
 const later = "2026-11-24T12:00:00Z"
@@ -208,4 +208,18 @@ test("bot chats, their tasks and bot-run threads stay off the personal session l
   const orphan = { ...first, id: "orphan", botId: "bot", parentSessionId: "gone" }
   const kept = personalSessions([first, chat, task, followUp, thread, delegated, orphan])
   assert.deepEqual(kept.map(session => session.id), ["first", "delegated"])
+})
+
+test("a bot thread kept off the session list opens beside its bot, with a row of its own", () => {
+  const chat = { ...first, id: "chat", botId: "bot", isBotChat: true }
+  const task = { ...first, id: "task", botId: "bot", taskKey: "weekly", parentSessionId: "chat" }
+  const thread = { ...first, id: "thread", botId: "bot" }
+  const delegated = { ...first, id: "delegated", botId: "bot", parentSessionId: "first" }
+  const sessions = [first, chat, task, thread, delegated]
+  const personal = personalSessions(sessions)
+  assert.deepEqual([chat, task, thread].map(session => botSession(session, personal)), [chat, task, thread])
+  // Personal work, and work a personal session handed to a bot, is still listed and stays there.
+  assert.deepEqual([first, delegated, undefined].map(session => botSession(session, personal)), [null, null, null])
+  assert.deepEqual(botSessions(thread, sessions).map(session => session.id), ["task", "thread"])
+  assert.deepEqual(botSessions(chat, sessions).map(session => session.id), ["task"])
 })

@@ -7,6 +7,7 @@ import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
+import { botSessions } from "./SessionHistory"
 import { BotOutcomeRows, NewOutcome, useOutcomes } from "./OutcomesPanel"
 import "./bots.css"
 
@@ -325,7 +326,7 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
     }).catch(e => { if (active) setError(errorMessage(e)) })
     return () => { active = false }
   }, [current.botId])
-  const tasks = sessions.filter(s => s.taskKey && (s.botId === current.botId || s.parentSessionId === current.id))
+  const tasks = botSessions(current, sessions)
   const mine = bots.filter(bot => !accountId || bot.ownerId === accountId)
   const shared = bots.filter(bot => accountId && bot.ownerId !== accountId)
   const row = (bot: Bot) => <button key={bot.id} className="sidebar-link" disabled={Boolean(chat.opening)}

@@ -98,6 +98,17 @@ export function personalSessions(sessions: Session[]) {
   })
 }
 
+/** The open session when it belongs beside its bot: the bot's chat, a task, or a thread kept off the list. */
+export function botSession(selected: Session | undefined, personal: readonly Session[]) {
+  return selected?.botId && (selected.isBotChat || selected.taskKey || !personal.includes(selected)) ? selected : null
+}
+
+/** A bot's tasks, plus the open session when it is another thread the bot ran. */
+export function botSessions(current: Session, sessions: Session[]) {
+  return sessions.filter(session => !session.isBotChat && (session.id === current.id
+    || (session.taskKey && (session.botId === current.botId || session.parentSessionId === current.id))))
+}
+
 export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
   return sessions.map(session => {
     const message = session.lastUserMessage
