@@ -983,8 +983,6 @@ describe("bot child sessions", () => {
       const bot = created.json().bot
       const target = mode !== "specialist" ? bot : (await app.inject({ method: "POST", url: "/api/bots",
         payload: { name: "Schema expert", systemPrompt: "Check rollback steps.", harnessId: "codex", maxChildSessions: 1 } })).json().bot
-      const memory = { url: "https://memory.example.test/mcp/reviewer", token: randomBytes(32).toString("hex") }
-      config.hindsightMcp = { [userId]: { [bot.id]: memory, [target.id]: memory } }
       const chat = await app.inject({ method: "POST", url: `/api/bots/${bot.id}/chat` })
       const parent = chat.json().session
       const detail = await app.inject({ method: "GET", url: "/api/sessions/" + parent.id })
@@ -1052,11 +1050,10 @@ describe("bot child sessions", () => {
       assert.deepEqual(access.mock.calls.map(call => call.arguments[3]), [true, false])
       assert.ok(turns[0].prompt.includes(bot.systemPrompt))
       assert.ok(turns[1].prompt.includes(target.systemPrompt))
-      assert.ok(turns[0].hindsight && turns[0].computerKey && turns[0].sessionLookup && turns[0].orchestration && turns[0].steeringKey)
+      assert.ok(turns[0].computerKey && turns[0].sessionLookup && turns[0].orchestration && turns[0].steeringKey)
       const childTurn = turns[1]
       assert.equal((await store.getRun(childTurn.runId))?.initiatorSource, "system")
       assert.equal(childTurn.initiatorUserId, null)
-      assert.equal(childTurn.hindsight, undefined)
       assert.equal(childTurn.computerKey, undefined)
       assert.equal(childTurn.sessionLookup, undefined)
       assert.equal(childTurn.orchestration, undefined)

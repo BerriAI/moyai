@@ -26,8 +26,6 @@ import type {
   GitHubStatus,
   HarnessEntry,
   KnowledgeResult,
-  HindsightEntryInput,
-  HindsightSettingsView,
   LiveSessionWake,
   ManualBoardStage,
   ReasoningEffort,
@@ -272,11 +270,6 @@ export const api = {
   saveGatewayOptions: (body: GatewayOptionsInput) =>
     req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "PUT", body: JSON.stringify(body) }),
   resetGatewayOptions: () => req<GatewayOptionsView>("/api/admin/settings/gateway-options", { method: "DELETE" }),
-  hindsightSettings: () => req<HindsightSettingsView>("/api/admin/settings/hindsight"),
-  saveHindsightEntry: (body: HindsightEntryInput) =>
-    req<HindsightSettingsView>("/api/admin/settings/hindsight", { method: "PUT", body: JSON.stringify(body) }),
-  deleteHindsightEntry: (userId: string, botId: string) =>
-    req<HindsightSettingsView>(`/api/admin/settings/hindsight/${encodeURIComponent(userId)}/${encodeURIComponent(botId)}`, { method: "DELETE" }),
   startGatewayLogin: () => req<{ url: string }>("/api/auth/litellm/start", { method: "POST" }),
   startOidcLogin: (signal?: AbortSignal) => req<{ url: string }>("/api/auth/oidc/start", { method: "POST", signal }),
   logout: async () => {

@@ -41,7 +41,6 @@ import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/
 import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
 import { registerAppSettingsRoutes } from "./routes/app-settings.js"
 import { RuntimeSettings } from "./runtime/runtime-settings.js"
-import { HindsightSettings } from "./runtime/hindsight-settings.js"
 import { GatewayAppOptions } from "./gateway/app-options.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
 import { ProfileStore } from "./profiles.js"
@@ -126,7 +125,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
   if (store instanceof PostgresStore) store.attachments.bucket = store.media.bucket = createUploadBucket(config)
   const gatewayOptions = new GatewayAppOptions(config, store)
-  const hindsightSettings = new HindsightSettings(config, store)
   const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store, gatewayOptions) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
@@ -208,7 +206,6 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     workloadIdentity,
     sandboxRegistry,
     runtimeSettings,
-    hindsightSettings,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
@@ -350,7 +347,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerSessionDefaultsRoutes(app, config, store)
   if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
-  registerAppSettingsRoutes(app, config, gatewayOptions, hindsightSettings)
+  registerAppSettingsRoutes(app, config, gatewayOptions)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
   registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack)
   registerCredentialRoutes(app, config, orchestrator.credentials)

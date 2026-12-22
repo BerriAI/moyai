@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { Activity, BarChart3, Blocks, BookOpenText, Box, Brain, Check, Cloud, Cpu, Download, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plug, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { Activity, BarChart3, Blocks, BookOpenText, Box, Check, Cloud, Cpu, Download, KeyRound, MessageSquareWarning, Minus, MoreHorizontal, Plug, Plus, Server, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { FeedbackStatus, GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type HarnessRoleScope, type ModelItem, type SessionDefaultsView } from "../v2-api"
@@ -16,7 +16,6 @@ import { SearchSelect } from "./SearchSelect"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
 import { RuntimeSettings } from "./RuntimeSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
-import { HindsightSettings } from "./HindsightSettings"
 import { SsoSettings } from "./SsoSettings"
 import { SandboxesSettings } from "./SandboxesSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
@@ -64,7 +63,6 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ["harnesses", "Harnesses", Blocks],
     ["sandboxes", "Sandboxes", Box],
     ["runtime", "Runtime", Cpu],
-    ["memory", "Memory", Brain],
     ["feedback", "Feedback", MessageSquareWarning],
     ["connections", "Connections", Plug],
     ["cloud-access", "Cloud access", Cloud],
@@ -133,7 +131,6 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         {active === "sandboxes" && admin && <SandboxesSettings />}
         {active === "telemetry" && admin && <TelemetrySettings />}
         {active === "runtime" && admin && <RuntimeSettings />}
-        {active === "memory" && admin && <HindsightSettings />}
         {active === "feedback" && admin && <FeedbackSettings />}
         {active === "connections" && connections}
         {active === "cloud-access" && admin && <WorkloadIdentitySettings />}

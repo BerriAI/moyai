@@ -134,7 +134,6 @@ function collectTurnSecrets(req: {
   sessionLookup?: { token?: string }
   onePasswordGrant?: string
   orchestration?: { token?: string }
-  hindsight?: { token?: string }
   acpPeerToken?: string
   env?: Record<string, string>
   personalSecrets?: Record<string, string>
@@ -169,7 +168,6 @@ function collectTurnSecrets(req: {
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
-  if (req.hindsight?.token) secrets.push(req.hindsight.token)
   if (req.acpPeerToken) secrets.push(req.acpPeerToken)
   for (const [key, value] of Object.entries(process.env)) {
     if (isEnvironmentSecret(key, value)) secrets.push(value)

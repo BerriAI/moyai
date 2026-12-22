@@ -81,22 +81,6 @@ Open **Bots → Chat** to resume your private conversation with a bot. Moyai kee
 
 With Temporal enabled, Moyai reconciles cron automations into Temporal Schedules on startup and after edits. Grant the worker permission to manage schedules. Use the same timezone, task queue and signing secret across replicas. Replace all process-local schedulers together during an upgrade to avoid duplicate runs. Single-process mode uses Croner locally.
 
-#### Optional Hindsight memory
-
-To share decisions across a bot's chat, background tasks and automations, connect Hindsight's HTTP MCP server. Set `MOYAI_HINDSIGHT_MCP` on the Moyai server to a JSON object keyed by session user ID and then bot ID. In Helm, set `hindsight.existingSecret` to a Secret containing that key.
-
-```json
-{
-  "user-id": {
-    "bot-id": { "url": "https://memory.example.org/mcp/release-bot/", "token": "<scoped-token>" }
-  }
-}
-```
-
-Only matching sessions receive the configured endpoint. Use a separate bank per user and bot. The `/mcp/<bank>/` path selects the bank. Enforce access with an isolated tenant or a credential restricted to that bank. The runner receives this credential directly. For self-hosted Hindsight, limit tools with `HINDSIGHT_API_MCP_ENABLED_TOOLS=retain,recall,reflect`. If runners use `MOYAI_ALLOWED_GATEWAY_HOSTS`, include the Hindsight hostname.
-
-An ACP adapter with HTTP MCP support exposes these tools to the harness, which decides when to use memory. For example, add “Recall relevant decisions from Hindsight before starting work. Retain confirmed decisions and final outcomes. Omit secrets.” to the bot's instructions. Hindsight indexes retained content asynchronously.
-
 ### Kubernetes
 
 Follow the [deployment guide](docs/deploy.md) for installation. For single-process development installs without Temporal, leave `temporal.address` empty.

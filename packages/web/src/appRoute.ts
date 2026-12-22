@@ -2,7 +2,7 @@ import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
   "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "connections",
-  "cloud-access", "gateway", "harnesses", "sandboxes", "runtime", "memory", "feedback", "telemetry",
+  "cloud-access", "gateway", "harnesses", "sandboxes", "runtime", "feedback", "telemetry",
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
