@@ -196,6 +196,8 @@ function matchingModels(ids: string[], target: string, currentModel: string) {
   return [ranked[0].id]
 }
 
+type SwitchRequest = Pick<SlackRequest, "installation" | "channel" | "threadTs">
+
 // Executes a session command for the thread owner. Ownership was already
 // established by SlackSteering; the conversation binding scopes every change
 // to the session this sender owns in this thread.
@@ -242,9 +244,17 @@ export class SlackSessionCommands {
     return `The ${disabled.name} harness is disabled by an administrator. Available harnesses: ${this.available(catalog)}.`
   }
 
-  /** Why a switch was refused, plus the settings the session keeps. Loading catalogs takes time, so those are read fresh. */
-  private async refused(session: Session, problem: string) {
-    const { harnessId, modelId } = await this.store.getSession(session.id) ?? session
+  /** The session this chat uses now. Loading catalogs takes time, and a harness switch meanwhile moves the chat to a linked session. */
+  private async currentSession(request: SwitchRequest, sender: SenderProfile, session: Session) {
+    const { installation, channel, threadTs } = request
+    return await this.messages.conversationSession(
+      installation, sender.senderId, sender.account.userId, slackConversationId(channel, threadTs),
+    ) ?? await this.store.getSession(session.id) ?? session
+  }
+
+  /** Why a switch was refused, plus the settings the session keeps. */
+  private async refused(request: SwitchRequest, sender: SenderProfile, session: Session, problem: string) {
+    const { harnessId, modelId } = await this.currentSession(request, sender, session)
     const name = this.allHarnesses().find(harness => harness.id === harnessId)?.name ?? harnessId
     return `${problem} Your session stays on ${name} with model \`${modelId}\`.`
   }
@@ -454,14 +464,14 @@ export class SlackSessionCommands {
       const resolved = await this.resolveChatSwitch(catalog, chat, sender, session.modelId)
       if (await stale()) return null
       if (!resolved) return
-      if (typeof resolved === "string") return this.refused(session, resolved)
+      if (typeof resolved === "string") return this.refused(request, sender, session, resolved)
       command = resolved
     } else if ((command?.action === "model" || command?.action === "agent") && command.modelId && command.modelId !== session.modelId) {
       const model = await this.resolveModel(sender, command.modelId, session.modelId)
       if (await stale()) return null
       if ("problem" in model) {
-        const refusal = await this.refused(session, model.problem)
-        return withNotice(refusal, await this.modelPicker(scope, sender, session, catalog, refusal))
+        const refusal = await this.refused(request, sender, session, model.problem)
+        return withNotice(refusal, await this.modelPicker(scope, sender, await this.currentSession(request, sender, session), catalog, refusal))
       }
       known = model.known
       command = { ...command, modelId: model.modelId }
@@ -484,7 +494,7 @@ export class SlackSessionCommands {
     }
     const target = this.findHarness(catalog, command.harnessId)
     if (!target) {
-      return this.refused(session, this.disabledRefusal(catalog, command.harnessId)
+      return this.refused(request, sender, session, this.disabledRefusal(catalog, command.harnessId)
         ?? `I don’t know the harness \`${command.harnessId}\`. Available harnesses: ${this.available(catalog)}.`)
     }
     if (target.id === session.harnessId) {
@@ -495,7 +505,7 @@ export class SlackSessionCommands {
   }
 
   private async switchTo(
-    request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
+    request: SwitchRequest,
     senderId: string, session: Session, target: HarnessEntry, modelId: string | undefined, loginRevision?: string,
   ): Promise<string> {
     const { installation, channel, threadTs } = request
@@ -601,7 +611,7 @@ export class SlackSessionCommands {
 
   /** Applies an agent button, model dropdown or effort dropdown pick for the thread owner. */
   async applyPick(
-    request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
+    request: SwitchRequest,
     sender: SenderProfile, session: Session,
     pick: { harnessId: string } | { modelId: string } | { effort: ReasoningEffort | typeof effortDefault },
   ): Promise<string> {
@@ -610,7 +620,7 @@ export class SlackSessionCommands {
     const catalog = await this.harnessCatalog(sender.account)
     const target = this.findHarness(catalog, pick.harnessId)
     if (!target) {
-      return this.refused(session, this.disabledRefusal(catalog, pick.harnessId)
+      return this.refused(request, sender, session, this.disabledRefusal(catalog, pick.harnessId)
         ?? `I don’t know the harness \`${pick.harnessId}\`. Available harnesses: ${this.available(catalog)}.`)
     }
     if (target.id === session.harnessId) {
@@ -621,18 +631,18 @@ export class SlackSessionCommands {
 
   /** Applies a saved profile for the thread owner; shared by the command and the picker's Save button. */
   async applyProfile(
-    request: Pick<SlackRequest, "installation" | "channel" | "threadTs">,
+    request: SwitchRequest,
     sender: SenderProfile, session: Session, profile: SessionProfile, stale?: () => Promise<boolean>,
   ): Promise<string | null> {
     const catalog = await this.harnessCatalog(session)
     const target = this.findHarness(catalog, profile.harnessId)
     if (!target) {
-      return this.refused(session, this.disabledRefusal(catalog, profile.harnessId)
+      return this.refused(request, sender, session, this.disabledRefusal(catalog, profile.harnessId)
         ?? `This profile uses the harness \`${profile.harnessId}\`, which isn’t available anymore.`)
     }
     const model = await this.resolveModel(sender, profile.modelId, session.modelId)
     if (await stale?.()) return null
-    if ("problem" in model) return this.refused(session, model.problem)
+    if ("problem" in model) return this.refused(request, sender, session, model.problem)
     // The session's model can change while the catalog loads.
     const latest = await this.store.getSession(session.id)
     if (!latest) return null

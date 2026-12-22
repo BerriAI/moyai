@@ -5452,3 +5452,22 @@ test("a profile is applied to the session's latest model when it changes while t
   assert.doesNotMatch(answer!, /already/i)
   assert.equal((await store.getSession(sessionId))!.modelId, modelId)
 })
+
+test("a refusal names the session the thread moved to while the catalog loaded", async t => {
+  let duringLoad: (() => Promise<unknown>) | undefined
+  const { send, reply, store, starts, workspace, installation, root } = await sharedThread(t, async () => {
+    await duringLoad?.()
+    return [{ id: config.defaultModel, provider: "litellm" }]
+  })
+  const source = (await store.getSession(starts[0].sessionId))!
+  duringLoad = async () => {
+    duringLoad = undefined
+    const linked = await store.createSession({
+      ...source, id: `sess-${randomUUID()}`, harnessId: "codex", modelId: "openai/gpt-5", linkedFromSessionId: source.id,
+    })
+    assert.equal(await workspace.messages.rebindConversation(
+      installation, "U2", source.userId, `C1:${root}`, source.id, linked.id), true)
+  }
+  assert.match((await send(reply("1700.101", "!model missing-model", "U2")))!,
+    /couldn’t find model `missing-model`.*Your session stays on Codex with model `openai\/gpt-5`\./)
+})
