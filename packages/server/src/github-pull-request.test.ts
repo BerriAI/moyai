@@ -37,8 +37,8 @@ function fakeGitHub(overrides: Record<string, () => Response> = {}) {
           file("new.png", { previous_filename: "old.png", status: "renamed", patch: undefined }),
         ])
         case "pulls/7/reviews?per_page=100&page=1": return Response.json([{ user: { login: "reviewer" }, state: "APPROVED" }])
-        case `commits/${sha}/check-runs?per_page=100`: return Response.json({ check_runs: [run(1, "verify", "success")] })
-        case `commits/${sha}/status`: return Response.json({ state: "pending", statuses: [] })
+        case `commits/${sha}/check-runs?per_page=100&page=1`: return Response.json({ check_runs: [run(1, "verify", "success")] })
+        case `commits/${sha}/status?per_page=100&page=1`: return Response.json({ state: "pending", statuses: [] })
         default: throw new Error(`Unexpected GitHub request: ${path}`)
       }
     },
@@ -120,11 +120,22 @@ it("still shows the pull request when merge settings cannot be read", async () =
 })
 
 it("keeps only the newest run of a check, including a queued rerun", () => {
-  const snapshot = (...runs: ReturnType<typeof run>[]) => ({
-    checkRuns: runs.map(({ html_url, ...rest }) => ({ ...rest, htmlUrl: html_url, startedAt: null, completedAt: null })), commitStatuses: [],
-  })
-  assert.deepEqual(latestChecks(snapshot(run(2, "verify", "success"), run(1, "verify", "cancelled"))).map(check => check.state), ["passed"])
-  assert.deepEqual(latestChecks(snapshot(run(1, "verify", "success"), run(3, "verify", null, "queued"))).map(check => check.state), ["pending"])
+  const states = (...runs: ReturnType<typeof run>[]) => latestChecks(runs, []).map(check => check.state)
+  assert.deepEqual(states(run(2, "verify", "success"), run(1, "verify", "cancelled")), ["passed"])
+  assert.deepEqual(states(run(1, "verify", "success"), run(3, "verify", null, "queued")), ["pending"])
+})
+
+it("finds a failed check beyond GitHub's first page", async () => {
+  const { github } = fakeGitHub()
+  const request = github.apiRequest
+  github.apiRequest = async (userId, path, options) => {
+    const page = /check-runs\?per_page=100&page=(\d)$/.exec(path)?.[1]
+    if (!page) return request(userId, path, options)
+    return Response.json({ check_runs: page === "1" ? Array.from({ length: 100 }, (_, i) => run(i + 1, `check-${i}`, "success")) : [run(101, "late", "failure")] })
+  }
+  const details = await pullRequestDetails(github, "user-1", { repository: "example/project", number: 7 })
+  assert.equal(details.checks!.length, 101)
+  assert.deepEqual(details.checks!.filter(check => check.state === "failed").map(check => check.name), ["late"])
 })
 
 it("keeps a verdict through later comments and drops it when dismissed", () => {

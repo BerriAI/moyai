@@ -94,7 +94,7 @@ export async function readApiJson<T = unknown>(response: Response): Promise<T> {
   return parsed as T
 }
 
-export async function fetchChecksSnapshot(github: Pick<GitHubAccess, "apiRequest">, userId: string, repository: string, ref: string, signal?: AbortSignal) {
+async function fetchChecksSnapshot(github: GitHubAccess, userId: string, repository: string, ref: string, signal?: AbortSignal) {
   const base = repoPath(repository)
   const [runsRes, statusRes] = await Promise.all([
     github.apiRequest(userId, `${base}/commits/${encodeURIComponent(ref)}/check-runs?per_page=100`, { repository, signal }),
