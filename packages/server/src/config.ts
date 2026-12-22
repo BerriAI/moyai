@@ -162,18 +162,6 @@ const ConfigSchema = z.object({
   githubUserAppClientId: z.string().optional(),
   githubUserAppClientSecret: z.string().optional(),
 
-  // GitLab repository access (gitlab.com or self-managed). Users link through a GitLab OAuth
-  // application; the optional bot token (group/project access token or service account) acts
-  // for automations and signs bot activity.
-  gitlabUrl: z.string().url().refine(value => {
-    const url = new URL(value)
-    return url.protocol === "https:" && url.pathname === "/" && !url.search && !url.hash && !url.username && !url.password
-  }, "GITLAB_URL must be the https:// root of the instance, such as https://gitlab.example.com. Plain HTTP and relative URL roots are not supported.").optional(),
-  gitlabClientId: z.string().optional(),
-  gitlabClientSecret: z.string().optional(),
-  gitlabBotToken: z.string().optional(),
-  gitlabWebhookSecret: z.string().optional(),
-
   // Inbound automation verification (required outside isolated dev deployments).
   slackSigningSecret: z.string().min(1).optional(),
   slackApp: z.object({
@@ -319,11 +307,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     githubAppPrivateKey: env.GITHUB_APP_PRIVATE_KEY,
     githubUserAppClientId: env.GITHUB_USER_APP_CLIENT_ID,
     githubUserAppClientSecret: env.GITHUB_USER_APP_CLIENT_SECRET,
-    gitlabUrl: env.GITLAB_URL?.trim() || (env.GITLAB_CLIENT_ID?.trim() || env.GITLAB_BOT_TOKEN?.trim() ? "https://gitlab.com" : undefined),
-    gitlabClientId: env.GITLAB_CLIENT_ID?.trim() || undefined,
-    gitlabClientSecret: env.GITLAB_CLIENT_SECRET?.trim() || undefined,
-    gitlabBotToken: env.GITLAB_BOT_TOKEN?.trim() || undefined,
-    gitlabWebhookSecret: env.GITLAB_WEBHOOK_SECRET?.trim() || undefined,
     slackSigningSecret: env.SLACK_SIGNING_SECRET || undefined,
     slackApp: env.SLACK_CLIENT_ID && env.SLACK_CLIENT_SECRET && env.SLACK_SIGNING_SECRET
       ? { clientId: env.SLACK_CLIENT_ID, clientSecret: env.SLACK_CLIENT_SECRET, signingSecret: env.SLACK_SIGNING_SECRET }

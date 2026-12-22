@@ -12,8 +12,9 @@ import { equalSecret } from "./secret.js"
 import { SecretBox } from "../workspace/messages.js"
 import { repoKey, validRepoPath } from "./registry.js"
 import type {
-  AccountFacet, ChangeDetails, ChangeFacet, ChangeRef, CredentialFacet, GitEvent, GitProvider, GitRepository, RepoRef,
-  RepositoryFacet, WebhookFacet, WebhookHeaders, WriteMode,
+  AccountFacet, ChangeDetails, ChangeFacet, ChangeRef, CredentialFacet, GitAccountStatus, GitEvent, GitProvider,
+  GitProviderAdminInput, GitProviderAdminView, GitRepository, ProviderAdminFacet, RepoRef, RepositoryFacet,
+  WebhookFacet, WebhookHeaders, WriteMode,
 } from "./types.js"
 
 export const GITLAB_CALLBACK_PATH = "/api/gitlab/oauth/callback"
@@ -24,11 +25,25 @@ const REQUEST_TIMEOUT_MS = 10_000
 const MAX_PROJECT_PAGES = 20
 const sha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 
-type Link = { token: string; refreshToken?: string; expires?: number; username: string; gitlabUserId: number }
+type Link = { token: string; refreshToken?: string; expires?: number; username: string; gitlabUserId: number; origin?: string; clientId?: string }
 type State = { userId: string; origin: string; expires: number }
+type StoredSettings = { url: string; clientId?: string; clientSecret?: string; botToken?: string; webhookSecret?: string }
 
+const settingsKey = "workspace:gitlab:settings"
 const linkKey = (userId: string) => `workspace:gitlab:link:${userId}`
 const loginKey = (login: string) => `workspace:gitlab:login:${login.toLowerCase()}`
+
+export function normalizeGitLabUrl(raw: string): string {
+  const trimmed = raw.trim()
+  let parsed: URL
+  try { parsed = new URL(trimmed) } catch {
+    throw new GitAccessError("Enter the https:// root of your GitLab instance, such as https://gitlab.com.", 400)
+  }
+  if (parsed.protocol !== "https:" || parsed.pathname !== "/" || parsed.search || parsed.hash || parsed.username || parsed.password) {
+    throw new GitAccessError("GitLab URL must be the https:// root of the instance, such as https://gitlab.example.com. Plain HTTP and relative URL roots are not supported.", 400)
+  }
+  return parsed.origin
+}
 
 const TokenResponse = z.object({
   access_token: z.string().min(1),
@@ -105,9 +120,64 @@ const JobHook = z.object({
 // GitLab pipeline/job statuses that are final, mapped to the GitHub-style conclusions watches already report.
 const FINAL_STATUS: Record<string, string> = { success: "success", failed: "failure", canceled: "cancelled", skipped: "skipped" }
 
-/** Webhook translation for one GitLab host. */
-export function gitlabWebhooks(host: string): WebhookFacet {
+function normalizeGitLabHook(host: string, payload: Record<string, unknown>): GitEvent[] {
   const repo = (path: string): RepoRef => ({ provider: "gitlab", host, path })
+  switch (payload.object_kind) {
+    case "merge_request": {
+      const parsed = MergeRequestHook.safeParse(payload)
+      if (!parsed.success) return []
+      const { object_attributes: mr, project } = parsed.data
+      const ref = { repo: repo(project.path_with_namespace), number: mr.iid }
+      const headSha = mr.last_commit?.id ?? ""
+      if (mr.action === "merge") return [{ type: "change.closed", ref, headSha, merged: true }]
+      if (mr.action === "close") return [{ type: "change.closed", ref, headSha, merged: false }]
+      if (mr.action === "reopen" && headSha) return [{ type: "change.updated", ref, headSha, action: "reopened" }]
+      // GitLab only sets oldrev on updates that pushed new commits.
+      if (mr.action === "update" && mr.oldrev && headSha) return [{ type: "change.updated", ref, headSha, action: "synchronize" }]
+      return []
+    }
+    case "note": {
+      const parsed = NoteHook.safeParse(payload)
+      if (!parsed.success) return []
+      const { object_attributes: note, merge_request, user, project } = parsed.data
+      if (note.noteable_type !== "MergeRequest" || !merge_request || note.system || !note.note.trim()
+        || (note.action && note.action !== "create")) return []
+      return [{
+        type: "change.comment", ref: { repo: repo(project.path_with_namespace), number: merge_request.iid },
+        author: user.username, body: note.note, commitSha: note.commit_id ?? undefined,
+        // GitLab only delivers notes to project hooks from people who can see the MR. Moyai still
+        // requires the author to be a linked Moyai user before anything wakes.
+        trusted: true,
+      }]
+    }
+    case "pipeline": {
+      const parsed = PipelineHook.safeParse(payload)
+      const conclusion = parsed.success ? FINAL_STATUS[parsed.data.object_attributes.status] : undefined
+      if (!parsed.success || !conclusion) return []
+      const { object_attributes: pipeline, merge_request, project } = parsed.data
+      return [{
+        type: "checks.completed", repo: repo(project.path_with_namespace), headSha: pipeline.sha, conclusion,
+        name: pipeline.name || "GitLab pipeline", changes: merge_request ? [merge_request.iid] : [],
+      }]
+    }
+    case "build": {
+      const parsed = JobHook.safeParse(payload)
+      const conclusion = parsed.success ? FINAL_STATUS[parsed.data.build_status] : undefined
+      if (!parsed.success || !conclusion || !parsed.data.project) return []
+      return [{
+        type: "checks.completed", repo: repo(parsed.data.project.path_with_namespace), headSha: parsed.data.sha, conclusion,
+        name: parsed.data.build_name, checkName: parsed.data.build_name, changes: [],
+      }]
+    }
+    default:
+      return []
+  }
+}
+
+/** Webhook translation for one GitLab host. */
+export function gitlabWebhooks(host: string): WebhookFacet & { normalize(event: string, payload: Record<string, unknown>): GitEvent[] }
+export function gitlabWebhooks(host: () => Promise<string | null>): WebhookFacet
+export function gitlabWebhooks(host: string | (() => Promise<string | null>)): WebhookFacet {
   const header = (headers: WebhookHeaders, name: string) => {
     const value = headers[name]
     return typeof value === "string" && value ? value : undefined
@@ -121,57 +191,10 @@ export function gitlabWebhooks(host: string): WebhookFacet {
     },
     eventName: headers => header(headers, "x-gitlab-event"),
     deliveryId: headers => header(headers, "x-gitlab-event-uuid") ?? header(headers, "idempotency-key"),
-    normalize(_event, payload): GitEvent[] {
-      switch (payload.object_kind) {
-        case "merge_request": {
-          const parsed = MergeRequestHook.safeParse(payload)
-          if (!parsed.success) return []
-          const { object_attributes: mr, project } = parsed.data
-          const ref = { repo: repo(project.path_with_namespace), number: mr.iid }
-          const headSha = mr.last_commit?.id ?? ""
-          if (mr.action === "merge") return [{ type: "change.closed", ref, headSha, merged: true }]
-          if (mr.action === "close") return [{ type: "change.closed", ref, headSha, merged: false }]
-          if (mr.action === "reopen" && headSha) return [{ type: "change.updated", ref, headSha, action: "reopened" }]
-          // GitLab only sets oldrev on updates that pushed new commits.
-          if (mr.action === "update" && mr.oldrev && headSha) return [{ type: "change.updated", ref, headSha, action: "synchronize" }]
-          return []
-        }
-        case "note": {
-          const parsed = NoteHook.safeParse(payload)
-          if (!parsed.success) return []
-          const { object_attributes: note, merge_request, user, project } = parsed.data
-          if (note.noteable_type !== "MergeRequest" || !merge_request || note.system || !note.note.trim()
-            || (note.action && note.action !== "create")) return []
-          return [{
-            type: "change.comment", ref: { repo: repo(project.path_with_namespace), number: merge_request.iid },
-            author: user.username, body: note.note, commitSha: note.commit_id ?? undefined,
-            // GitLab only delivers notes to project hooks from people who can see the MR. Moyai still
-            // requires the author to be a linked Moyai user before anything wakes.
-            trusted: true,
-          }]
-        }
-        case "pipeline": {
-          const parsed = PipelineHook.safeParse(payload)
-          const conclusion = parsed.success ? FINAL_STATUS[parsed.data.object_attributes.status] : undefined
-          if (!parsed.success || !conclusion) return []
-          const { object_attributes: pipeline, merge_request, project } = parsed.data
-          return [{
-            type: "checks.completed", repo: repo(project.path_with_namespace), headSha: pipeline.sha, conclusion,
-            name: pipeline.name || "GitLab pipeline", changes: merge_request ? [merge_request.iid] : [],
-          }]
-        }
-        case "build": {
-          const parsed = JobHook.safeParse(payload)
-          const conclusion = parsed.success ? FINAL_STATUS[parsed.data.build_status] : undefined
-          if (!parsed.success || !conclusion || !parsed.data.project) return []
-          return [{
-            type: "checks.completed", repo: repo(parsed.data.project.path_with_namespace), headSha: parsed.data.sha, conclusion,
-            name: parsed.data.build_name, checkName: parsed.data.build_name, changes: [],
-          }]
-        }
-        default:
-          return []
-      }
+    normalize(_event, payload, boundHost) {
+      if (boundHost) return normalizeGitLabHook(boundHost, payload)
+      if (typeof host === "string") return normalizeGitLabHook(host, payload)
+      return host().then(current => current ? normalizeGitLabHook(current, payload) : [])
     },
   }
 }
@@ -194,20 +217,15 @@ export class GitLabProvider implements GitProvider {
   readonly id = "gitlab" as const
   readonly label = "GitLab"
   readonly changeNoun = "merge request"
-  readonly host: string
-  readonly origin: string
   readonly credentials: CredentialFacet
   readonly repositories: RepositoryFacet
   readonly changes: ChangeFacet
   readonly webhooks: WebhookFacet
   readonly account: AccountFacet
+  readonly admin: ProviderAdminFacet
+  private readonly secret: string
   private readonly box: SecretBox
-  private botAccountCache?: Promise<Account | null>
-
-  static fromConfig(config: AppConfig, store: Store, fetcher: typeof fetch = fetch, now: () => number = Date.now) {
-    return config.gitlabUrl && (config.gitlabClientId || config.gitlabBotToken)
-      ? new GitLabProvider(config, store, fetcher, now) : undefined
-  }
+  private botAccountCache?: { key: string; promise: Promise<Account | null> }
 
   constructor(
     private readonly config: AppConfig,
@@ -215,24 +233,35 @@ export class GitLabProvider implements GitProvider {
     private readonly fetcher: typeof fetch = fetch,
     private readonly now: () => number = Date.now,
   ) {
-    const url = new URL(config.gitlabUrl ?? "https://gitlab.com")
-    this.origin = url.origin
-    this.host = url.host.toLowerCase()
-    this.box = new SecretBox(githubDeploymentSecret(config, store), "moyai-gitlab-v1")
-    this.webhooks = gitlabWebhooks(this.host)
+    this.secret = githubDeploymentSecret(config, store)
+    this.box = new SecretBox(this.secret, "moyai-gitlab-v1")
+    this.webhooks = gitlabWebhooks(() => this.host())
     this.credentials = {
-      readToken: (userId, _repo) => this.token(userId, "user-or-app"),
+      readToken: async (userId, repo) => {
+        const settings = await this.requireSettings()
+        if (!this.matchesHost(settings, repo)) {
+          throw new GitAccessError("GitLab instance configuration changed. Retry the request.", 409)
+        }
+        return this.token(userId, "user-or-app", settings)
+      },
       writeToken: async (userId, repo, branch, mode = "user-or-app") => {
-        const token = await this.token(userId, mode)
-        const project = await this.project(repo, token)
+        const settings = await this.requireSettings()
+        if (!this.matchesHost(settings, repo)) return undefined
+        const token = await this.token(userId, mode, settings)
+        const project = await this.project(settings.url, repo, token)
         return project.archived || project.default_branch === branch || !writable(project) ? undefined : token
       },
-      botLogin: async () => (await this.botAccount())?.username ?? null,
+      botLogin: async () => {
+        const settings = await this.safeSettings()
+        return settings ? (await this.botAccount(settings))?.username ?? null : null
+      },
       commitIdentity: async userId => {
-        const link = userId ? await this.storedLink(userId) : undefined
-        const account = link ? { id: link.gitlabUserId, username: link.username } : await this.botAccount()
+        const settings = await this.safeSettings()
+        if (!settings) return undefined
+        const link = userId ? await this.storedLink(userId, settings) : undefined
+        const account = link ? { id: link.gitlabUserId, username: link.username } : await this.botAccount(settings)
         // GitLab links commits with this private address to the account, whatever its public email is.
-        return account ? { name: account.username, email: `${account.id}-${account.username}@users.noreply.${new URL(this.origin).hostname}` } : undefined
+        return account ? { name: account.username, email: `${account.id}-${account.username}@users.noreply.${new URL(settings.url).hostname}` } : undefined
       },
     }
     this.account = {
@@ -241,54 +270,188 @@ export class GitLabProvider implements GitProvider {
       completeOAuth: (code, state, user, origin) => this.completeOAuth(code, state, user, origin),
       disconnect: userId => this.disconnect(userId),
     }
+    this.admin = {
+      settings: () => this.adminSettings(),
+      saveSettings: input => this.saveAdminSettings(input),
+      clearSettings: () => this.clearAdminSettings(),
+      saveWebhookSecret: secret => this.saveWebhookSecret(secret),
+    }
     this.repositories = {
       catalog: userId => this.catalog(userId),
       isRegisteredLogin: login => this.isRegisteredLogin(login),
     }
     this.changes = {
-      details: async (userId, ref) => this.details(await this.token(userId, "user-or-app"), ref),
+      details: async (userId, ref) => {
+        const settings = await this.requireSettings()
+        if (!this.matchesHost(settings, ref.repo)) {
+          throw new GitAccessError("GitLab instance configuration changed. Retry the request.", 409)
+        }
+        return this.details(settings.url, await this.token(userId, "user-or-app", settings), ref)
+      },
       forBranch: (userId, repo, branch) => this.forBranch(userId, repo, branch),
       open: (userId, input, push, assertActive, mode) => this.open(userId, input, push, assertActive, mode),
       urlToRef: url => this.urlToRef(url),
     }
   }
 
-  /** Projects sit under one group and up to 20 nested subgroups. */
-  parseRepo(path: string): RepoRef | undefined {
-    return validRepoPath(path, 2, 21) ? { provider: "gitlab", host: this.host, path } : undefined
+  private requireSecret(): void {
+    if (!this.secret) {
+      throw new GitAccessError("GitLab credentials require a secure deployment session secret.", 503)
+    }
   }
-  gitRemote(repo: RepoRef) { return { origin: this.origin, path: `/${repo.path}.git`, username: "oauth2" } }
-  async webhookSecret() { return this.config.gitlabWebhookSecret || null }
 
-  get oauthConfigured() { return !!(this.config.gitlabClientId && this.config.gitlabClientSecret) }
-  get botConfigured() { return !!this.config.gitlabBotToken }
+  private decode<T>(key: string, raw: string | null): T | null {
+    if (!raw) return null
+    this.requireSecret()
+    const value = this.box.open<T>(key, raw)
+    if (!value) throw new GitAccessError("Could not decrypt GitLab settings. Check the deployment session secret.", 503)
+    return value
+  }
+
+  private async storedSettings(): Promise<StoredSettings | null> {
+    const raw = await this.store.getGatewayGrant(settingsKey)
+    const settings = this.decode<StoredSettings>(settingsKey, raw)
+    if (!settings?.url || (!settings.clientId && !settings.botToken)) return null
+    return settings
+  }
+
+  private async safeSettings(): Promise<StoredSettings | null> {
+    try { return await this.storedSettings() }
+    catch (error) {
+      if (error instanceof GitAccessError) return null
+      throw error
+    }
+  }
+
+  private async requireSettings(): Promise<StoredSettings> {
+    const settings = await this.storedSettings()
+    if (!settings) throw new GitAccessError("GitLab is not configured. Ask an admin to configure GitLab in Settings.", 400, "gitlab_not_configured")
+    return settings
+  }
+
+  async host(): Promise<string | null> {
+    const settings = await this.safeSettings()
+    return settings ? new URL(settings.url).host.toLowerCase() : null
+  }
+
+  /** Projects sit under one group and up to 20 nested subgroups. */
+  parseRepo(path: string, host?: string): RepoRef | undefined {
+    return host && validRepoPath(path, 2, 21) ? { provider: "gitlab", host, path } : undefined
+  }
+  gitRemote(repo: RepoRef) { return { origin: `https://${repo.host}`, path: `/${repo.path}.git`, username: "oauth2" } }
+
+  private matchesHost(settings: StoredSettings, repo: RepoRef): boolean {
+    return new URL(settings.url).host.toLowerCase() === repo.host.toLowerCase()
+  }
+
+  async webhookBinding(): Promise<{ host: string; secret: string } | null> {
+    const settings = await this.safeSettings()
+    if (!settings?.webhookSecret) return null
+    return { host: new URL(settings.url).host.toLowerCase(), secret: settings.webhookSecret }
+  }
+
+  async webhookSecret(): Promise<string | null> {
+    return (await this.webhookBinding())?.secret ?? null
+  }
+
+  // ---- Admin settings --------------------------------------------------
+
+  private toAdminView(settings: StoredSettings | null): GitProviderAdminView {
+    return {
+      configured: Boolean(settings),
+      url: settings?.url ?? null,
+      clientId: settings?.clientId ?? null,
+      hasClientSecret: Boolean(settings?.clientSecret),
+      hasBotToken: Boolean(settings?.botToken),
+    }
+  }
+
+  async adminSettings(): Promise<GitProviderAdminView> {
+    return this.toAdminView(await this.safeSettings())
+  }
+
+  async saveAdminSettings(input: GitProviderAdminInput): Promise<GitProviderAdminView> {
+    this.requireSecret()
+    const url = normalizeGitLabUrl(input.url)
+    let saved: StoredSettings | null = null
+    await this.store.updateGatewayGrant(settingsKey, async raw => {
+      let current: StoredSettings | null = null
+      try { current = this.decode<StoredSettings>(settingsKey, raw) }
+      catch (error) { if (!(error instanceof GitAccessError)) throw error }
+      // Do not carry OAuth secrets, bot tokens, or webhook secrets across different GitLab instances.
+      const reusable = current && current.url === url ? current : null
+      const clientId = input.clientId === undefined ? reusable?.clientId : (input.clientId?.trim() || undefined)
+      let clientSecret: string | undefined
+      if (clientId) {
+        if (input.clientSecret === null) clientSecret = undefined
+        else if (typeof input.clientSecret === "string" && input.clientSecret.trim()) clientSecret = input.clientSecret.trim()
+        // Do not reuse a saved OAuth secret when the Application ID changed.
+        else clientSecret = reusable && clientId === reusable.clientId ? reusable.clientSecret : undefined
+        if (!clientSecret) {
+          throw new GitAccessError("Enter both the GitLab OAuth Application ID and secret.", 400)
+        }
+      }
+      let botToken: string | undefined
+      if (input.botToken === null) botToken = undefined
+      else if (typeof input.botToken === "string" && input.botToken.trim()) botToken = input.botToken.trim()
+      else botToken = reusable?.botToken
+      if (!clientId && !botToken) {
+        throw new GitAccessError("Configure a GitLab OAuth application, a bot token, or both.", 400)
+      }
+      saved = { url, clientId, clientSecret, botToken, webhookSecret: reusable?.webhookSecret }
+      return this.box.seal(settingsKey, saved)
+    })
+    this.botAccountCache = undefined
+    return this.toAdminView(saved)
+  }
+
+  async clearAdminSettings(): Promise<void> {
+    this.requireSecret()
+    await this.store.updateGatewayGrant(settingsKey, async () => null)
+    this.botAccountCache = undefined
+  }
+
+  async saveWebhookSecret(secret: string | null): Promise<void> {
+    this.requireSecret()
+    await this.store.updateGatewayGrant(settingsKey, async raw => {
+      const current = this.decode<StoredSettings>(settingsKey, raw)
+      if (!current?.url || (!current.clientId && !current.botToken)) {
+        if (secret === null) return null
+        throw new GitAccessError("GitLab is not configured. Ask an admin to configure GitLab in Settings.", 400, "gitlab_not_configured")
+      }
+      return this.box.seal(settingsKey, { ...current, webhookSecret: secret ?? undefined })
+    })
+  }
 
   // ---- OAuth user link -------------------------------------------------
 
-  authorizeUrl(user: AuthUser, origin: string): string {
-    if (!this.oauthConfigured) throw new GitAccessError("GitLab sign-in is not configured.", 400)
+  async authorizeUrl(user: AuthUser, origin: string): Promise<string> {
+    const settings = await this.requireSettings()
+    if (!settings.clientId || !settings.clientSecret) throw new GitAccessError("GitLab sign-in is not configured.", 400)
     const state = this.box.seal("gitlab-oauth-state", { userId: user.id, origin, expires: this.now() + STATE_TTL_MS } satisfies State)
-    const url = new URL("/oauth/authorize", this.origin)
+    const url = new URL("/oauth/authorize", settings.url)
     url.search = new URLSearchParams({
-      client_id: this.config.gitlabClientId!, redirect_uri: `${origin}${GITLAB_CALLBACK_PATH}`,
+      client_id: settings.clientId, redirect_uri: `${origin}${GITLAB_CALLBACK_PATH}`,
       response_type: "code", scope: "api", state,
     }).toString()
     return url.href
   }
 
   async completeOAuth(code: string, stateValue: string | undefined, user: AuthUser, origin: string): Promise<void> {
+    const settings = await this.requireSettings()
+    if (!settings.clientId || !settings.clientSecret) throw new GitAccessError("GitLab sign-in is not configured.", 400)
     const state = this.box.open<State>("gitlab-oauth-state", stateValue)
     if (!state || state.userId !== user.id || state.origin !== origin || state.expires <= this.now()) {
       throw new GitAccessError("GitLab sign-in expired. Start again from Settings.", 400)
     }
-    const token = await this.oauthToken({ grant_type: "authorization_code", code, redirect_uri: `${origin}${GITLAB_CALLBACK_PATH}` })
-    const response = await this.api("/user", token.access_token)
+    const token = await this.oauthToken(settings, { grant_type: "authorization_code", code, redirect_uri: `${origin}${GITLAB_CALLBACK_PATH}` })
+    const response = await this.api(settings.url, "/user", token.access_token)
     const me = UserResponse.safeParse(response.ok ? await response.json() : null)
     if (!me.success) throw new GitAccessError("GitLab did not return your account.", 502)
     const previous = await this.storedLink(user.id)
     await this.store.updateGatewayGrant(linkKey(user.id), async () => this.box.seal(linkKey(user.id), {
       token: token.access_token, refreshToken: token.refresh_token, username: me.data.username, gitlabUserId: me.data.id,
-      expires: token.expires_in ? this.now() + token.expires_in * 1000 : undefined,
+      expires: token.expires_in ? this.now() + token.expires_in * 1000 : undefined, origin: settings.url, clientId: settings.clientId,
     } satisfies Link))
     if (previous && previous.username.toLowerCase() !== me.data.username.toLowerCase()) {
       // Someone else may have claimed and linked the old username since.
@@ -303,31 +466,43 @@ export class GitLabProvider implements GitProvider {
     if (link) await this.store.updateGatewayGrant(loginKey(link.username), async raw => raw === userId ? null : raw)
   }
 
-  async status(userId: string) {
-    const link = await this.storedLink(userId)
+  async status(userId: string): Promise<GitAccountStatus> {
+    const settings = await this.safeSettings()
+    if (!settings) return { configured: false }
+    const link = await this.storedLink(userId, settings)
     return {
-      configured: true as const, host: this.host, url: this.origin, oauth: this.oauthConfigured, bot: this.botConfigured,
-      webhook: !!this.config.gitlabWebhookSecret, connected: !!link, username: link?.username ?? null,
+      configured: true as const, host: new URL(settings.url).host.toLowerCase(), url: settings.url,
+      oauth: Boolean(settings.clientId && settings.clientSecret), bot: Boolean(settings.botToken),
+      webhook: Boolean(settings.webhookSecret), connected: !!link, username: link?.username ?? null,
     }
   }
 
   /** The login index outlives a disconnect, a rename or a disabled account, so check the user behind it. */
   private async isRegisteredLogin(login: string): Promise<boolean> {
+    const settings = await this.safeSettings()
+    if (!settings) return false
     const userId = await this.store.getGatewayGrant(loginKey(login))
     if (!userId) return false
-    const link = await this.storedLink(userId).catch(() => undefined)
+    const link = await this.storedLink(userId, settings).catch(() => undefined)
     if (link?.username.toLowerCase() !== login.toLowerCase()) return false
     return !usesDirectory(this.config) || isActiveDirectoryUser(this.store, userId)
   }
 
-  private async storedLink(userId: string) {
-    return this.box.open<Link>(linkKey(userId), await this.store.getGatewayGrant(linkKey(userId)))
+  private async storedLink(userId: string, expected?: StoredSettings) {
+    if (!this.secret) return undefined
+    const link = this.box.open<Link>(linkKey(userId), await this.store.getGatewayGrant(linkKey(userId)))
+    if (!link) return undefined
+    if (expected) {
+      if (link.origin !== expected.url) return undefined
+      if (!expected.clientId || !expected.clientSecret || link.clientId !== expected.clientId) return undefined
+    }
+    return link
   }
 
-  private async oauthToken(params: Record<string, string>) {
-    const response = await this.fetcher(new URL("/oauth/token", this.origin), {
+  private async oauthToken(settings: StoredSettings, params: Record<string, string>) {
+    const response = await this.fetcher(new URL("/oauth/token", settings.url), {
       method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-      body: new URLSearchParams({ client_id: this.config.gitlabClientId ?? "", client_secret: this.config.gitlabClientSecret ?? "", ...params }),
+      body: new URLSearchParams({ client_id: settings.clientId ?? "", client_secret: settings.clientSecret ?? "", ...params }),
       redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
     const parsed = TokenResponse.safeParse(response.ok ? await response.json().catch(() => null) : null)
@@ -336,62 +511,69 @@ export class GitLabProvider implements GitProvider {
   }
 
   /** The user's linked token, refreshed when close to expiry. */
-  async userToken(userId: string): Promise<string | undefined> {
-    const link = await this.storedLink(userId)
+  async userToken(userId: string, settings?: StoredSettings): Promise<string | undefined> {
+    const resolved = settings ?? await this.safeSettings()
+    if (!resolved) return
+    const link = await this.storedLink(userId, resolved)
     if (!link) return
     if (!needsTokenRefresh(link.expires, this.now()) || !link.refreshToken) return link.token
     let token = link.token
     await this.store.updateGatewayGrant(linkKey(userId), async raw => {
       const current = this.box.open<Link>(linkKey(userId), raw)
-      if (!current) return raw
+      if (!current || current.origin !== resolved.url || !resolved.clientId || !resolved.clientSecret || current.clientId !== resolved.clientId) return raw
       if (current.refreshToken !== link.refreshToken) {
         token = current.token
         return raw
       }
-      const next = await this.oauthToken({ grant_type: "refresh_token", refresh_token: current.refreshToken! })
+      const next = await this.oauthToken(resolved, { grant_type: "refresh_token", refresh_token: current.refreshToken! })
       token = next.access_token
       return this.box.seal(linkKey(userId), {
         ...current, token: next.access_token, refreshToken: next.refresh_token ?? current.refreshToken,
-        expires: next.expires_in ? this.now() + next.expires_in * 1000 : undefined,
+        expires: next.expires_in ? this.now() + next.expires_in * 1000 : undefined, origin: resolved.url, clientId: resolved.clientId,
       } satisfies Link)
     })
     return token
   }
 
   /** linked-user requires the user's own GitLab identity; user-or-app falls back to the bot token. */
-  async token(userId: string | undefined, mode: WriteMode): Promise<string> {
-    const user = userId ? await this.userToken(userId) : undefined
+  async token(userId: string | undefined, mode: WriteMode, settings?: StoredSettings): Promise<string> {
+    const resolved = settings ?? await this.requireSettings()
+    const user = userId ? await this.userToken(userId, resolved) : undefined
     if (user) return user
-    if (mode === "user-or-app" && this.config.gitlabBotToken) return this.config.gitlabBotToken
+    if (mode === "user-or-app" && resolved.botToken) return resolved.botToken
     throw new GitAccessError("Connect your GitLab account in Settings first.", 403, "gitlab_not_connected")
   }
 
-  private botAccount(): Promise<Account | null> {
-    if (!this.config.gitlabBotToken) return Promise.resolve(null)
-    return this.botAccountCache ??= this.api("/user", this.config.gitlabBotToken)
+  private botAccount(settings: StoredSettings): Promise<Account | null> {
+    if (!settings.botToken) return Promise.resolve(null)
+    const cacheKey = `${settings.url}\0${settings.botToken}`
+    if (this.botAccountCache?.key === cacheKey) return this.botAccountCache.promise
+    const promise = this.api(settings.url, "/user", settings.botToken)
       .then(async response => UserResponse.parse(response.ok ? await response.json() : null))
       .catch(() => {
-        this.botAccountCache = undefined
+        if (this.botAccountCache?.key === cacheKey) this.botAccountCache = undefined
         return null
       })
+    this.botAccountCache = { key: cacheKey, promise }
+    return promise
   }
 
   // ---- REST ------------------------------------------------------------
 
-  api(path: string, token: string, init: RequestInit = {}) {
+  api(origin: string, path: string, token: string, init: RequestInit = {}) {
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${token}`)
     headers.set("accept", "application/json")
     if (init.body) headers.set("content-type", "application/json")
-    return this.fetcher(`${this.origin}/api/v4${path}`, {
+    return this.fetcher(`${origin}/api/v4${path}`, {
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), ...init, headers, redirect: "error",
     })
   }
 
   private projectPath(repo: RepoRef) { return `/projects/${encodeURIComponent(repo.path)}` }
 
-  private async project(repo: RepoRef, token: string): Promise<Project> {
-    const response = await this.api(this.projectPath(repo), token)
+  private async project(origin: string, repo: RepoRef, token: string): Promise<Project> {
+    const response = await this.api(origin, this.projectPath(repo), token)
     if (!response.ok) throw apiError(response.status)
     const parsed = ProjectResponse.safeParse(await response.json())
     if (!parsed.success || parsed.data.path_with_namespace.toLowerCase() !== repo.path.toLowerCase()) {
@@ -401,8 +583,11 @@ export class GitLabProvider implements GitProvider {
   }
 
   private async catalog(userId?: string): Promise<{ organization: string | null; repositories: GitRepository[] }> {
-    const token = await this.token(userId, "user-or-app").catch(() => undefined)
-    if (!token) return { organization: this.host, repositories: [] }
+    const settings = await this.safeSettings()
+    if (!settings) return { organization: null, repositories: [] }
+    const host = new URL(settings.url).host.toLowerCase()
+    const token = await this.token(userId, "user-or-app", settings).catch(() => undefined)
+    if (!token) return { organization: host, repositories: [] }
     const query = new URLSearchParams({
       membership: "true", min_access_level: String(DEVELOPER_ACCESS), archived: "false",
       order_by: "last_activity_at", per_page: "100",
@@ -413,7 +598,7 @@ export class GitLabProvider implements GitProvider {
     for (let page: string | null = "1", count = 0; page && count < MAX_PROJECT_PAGES; count++) {
       query.set("page", page)
       try {
-        const response: Response = await this.api(`/projects?${query}`, token, { signal })
+        const response: Response = await this.api(settings.url, `/projects?${query}`, token, { signal })
         if (!response.ok) throw apiError(response.status)
         const parsed = ProjectResponse.array().safeParse(await response.json())
         if (!parsed.success) throw new GitAccessError("GitLab returned invalid project details.", 502, "invalid_gitlab_response")
@@ -425,10 +610,10 @@ export class GitLabProvider implements GitProvider {
       }
     }
     return {
-      organization: this.host,
+      organization: host,
       repositories: projects.map(project => ({
         id: `gitlab:${project.id}`, name: project.path,
-        fullName: repoKey({ provider: "gitlab", host: this.host, path: project.path_with_namespace }),
+        fullName: repoKey({ provider: "gitlab", host, path: project.path_with_namespace }),
         description: project.description ?? "", htmlUrl: project.web_url, cloneUrl: project.http_url_to_repo,
         defaultBranch: project.default_branch ?? "main", private: project.visibility !== "public", archived: project.archived,
       })),
@@ -436,18 +621,18 @@ export class GitLabProvider implements GitProvider {
   }
 
   /** The open merge request for a branch of this project. Forks can use the same branch name, so their requests are skipped. */
-  private async mergeRequestForBranch(repo: RepoRef, token: string, branch: string, target?: string) {
+  private async mergeRequestForBranch(origin: string, repo: RepoRef, token: string, branch: string, target?: string) {
     const query = new URLSearchParams({ state: "opened", source_branch: branch, per_page: "100" })
     if (target !== undefined) query.set("target_branch", target)
-    const response = await this.api(`${this.projectPath(repo)}/merge_requests?${query}`, token)
+    const response = await this.api(origin, `${this.projectPath(repo)}/merge_requests?${query}`, token)
     if (!response.ok) throw apiError(response.status)
     const parsed = MergeRequestResponse.array().safeParse(await response.json())
     if (!parsed.success) throw new GitAccessError("GitLab returned invalid merge request details.", 502, "invalid_gitlab_response")
     return parsed.data.find(item => item.source_project_id === item.target_project_id)
   }
 
-  private async details(token: string, ref: ChangeRef): Promise<ChangeDetails> {
-    const response = await this.api(`${this.projectPath(ref.repo)}/merge_requests/${ref.number}`, token)
+  private async details(origin: string, token: string, ref: ChangeRef): Promise<ChangeDetails> {
+    const response = await this.api(origin, `${this.projectPath(ref.repo)}/merge_requests/${ref.number}`, token)
     if (!response.ok) throw apiError(response.status)
     const parsed = MergeRequestResponse.safeParse(await response.json())
     if (!parsed.success || parsed.data.iid !== ref.number || !parsed.data.sha) {
@@ -464,10 +649,14 @@ export class GitLabProvider implements GitProvider {
   }
 
   private async forBranch(userId: string, repo: RepoRef, branch: string) {
-    const token = await this.token(userId, "user-or-app")
+    const settings = await this.requireSettings()
+    if (!this.matchesHost(settings, repo)) {
+      throw new GitAccessError("GitLab instance configuration changed. Retry the request.", 409)
+    }
+    const token = await this.token(userId, "user-or-app", settings)
     const [project, mr] = await Promise.all([
-      this.project(repo, token).catch(() => undefined),
-      this.mergeRequestForBranch(repo, token, branch).catch(() => undefined),
+      this.project(settings.url, repo, token).catch(() => undefined),
+      this.mergeRequestForBranch(settings.url, repo, token, branch).catch(() => undefined),
     ])
     return {
       defaultBranch: project?.default_branch ?? undefined,
@@ -477,9 +666,11 @@ export class GitLabProvider implements GitProvider {
 
   private async open(userId: string | undefined, input: OpenSessionPullRequest, push: (token: string) => Promise<void>,
     assertActive?: () => Promise<void>, mode: WriteMode = "user-or-app"): Promise<{ url: string }> {
-    const repo = this.resolveKey(input.repository)
-    const token = await this.token(userId, mode)
-    const project = await this.project(repo, token)
+    const settings = await this.requireSettings()
+    const host = new URL(settings.url).host.toLowerCase()
+    const repo = this.resolveKeyForHost(input.repository, host)
+    const token = await this.token(userId, mode, settings)
+    const project = await this.project(settings.url, repo, token)
     if (project.archived) throw new GitAccessError("GitLab projects that are archived cannot accept merge requests.", 403, "repo_archived")
     if (!writable(project)) throw new GitAccessError("Your GitLab identity needs Developer access to this project.", 403, "repo_write_denied")
     const base = input.baseBranch ?? project.default_branch ?? "main"
@@ -490,15 +681,15 @@ export class GitLabProvider implements GitProvider {
     // GitLab reads draft state from the title, so a new title keeps the prefix of a request that is still a draft.
     const updateDescription = async ({ iid, draft }: { iid: number; draft?: boolean }) => {
       await assertActive?.()
-      const response = await this.api(`${this.projectPath(repo)}/merge_requests/${iid}`, token, {
+      const response = await this.api(settings.url, `${this.projectPath(repo)}/merge_requests/${iid}`, token, {
         method: "PUT", body: JSON.stringify({ title: draft ? `Draft: ${input.title}` : input.title, description }),
       })
       if (!response.ok) throw apiError(response.status)
     }
     if (input.updateExisting) {
       const existing = input.updateDescription
-        ? await this.mergeRequestForBranch(repo, token, input.branch, base) ?? await this.mergeRequestForBranch(repo, token, input.branch)
-        : await this.mergeRequestForBranch(repo, token, input.branch)
+        ? await this.mergeRequestForBranch(settings.url, repo, token, input.branch, base) ?? await this.mergeRequestForBranch(settings.url, repo, token, input.branch)
+        : await this.mergeRequestForBranch(settings.url, repo, token, input.branch)
       if (existing) {
         if (input.updateDescription && existing.target_branch !== base) {
           throw new GitAccessError(`The existing merge request targets ${existing.target_branch}, not ${base}. Retarget it manually before updating the description.`, 422, "existing_pr_base_mismatch")
@@ -509,13 +700,13 @@ export class GitLabProvider implements GitProvider {
       }
     }
     if (input.baseBranch !== undefined) {
-      const branch = await this.api(`${this.projectPath(repo)}/repository/branches/${encodeURIComponent(base)}`, token)
+      const branch = await this.api(settings.url, `${this.projectPath(repo)}/repository/branches/${encodeURIComponent(base)}`, token)
       if (branch.status === 404) throw new GitAccessError("The base branch does not exist in this GitLab project.", 422, "base_branch_not_found")
       if (!branch.ok) throw apiError(branch.status)
     }
     await push(token)
     await assertActive?.()
-    const created = await this.api(`${this.projectPath(repo)}/merge_requests`, token, {
+    const created = await this.api(settings.url, `${this.projectPath(repo)}/merge_requests`, token, {
       method: "POST",
       body: JSON.stringify({
         source_branch: input.branch, target_branch: base, description,
@@ -524,7 +715,7 @@ export class GitLabProvider implements GitProvider {
     })
     if (created.status === 409 || created.status === 422) {
       const detail = await created.text().catch(() => "")
-      const existing = /already exists/i.test(detail) ? await this.mergeRequestForBranch(repo, token, input.branch, base) : undefined
+      const existing = /already exists/i.test(detail) ? await this.mergeRequestForBranch(settings.url, repo, token, input.branch, base) : undefined
       if (!existing) throw apiError(created.status, detail)
       if (input.updateDescription) await updateDescription(existing)
       return { url: existing.web_url }
@@ -535,21 +726,23 @@ export class GitLabProvider implements GitProvider {
     return { url: parsed.data.web_url }
   }
 
-  /** "host/group/project" → RepoRef. Throws for keys on another host. */
-  resolveKey(key: string): RepoRef {
+  private resolveKeyForHost(key: string, host: string): RepoRef {
     const slash = key.indexOf("/")
-    const repo = key.slice(0, slash).toLowerCase() === this.host ? this.parseRepo(key.slice(slash + 1)) : undefined
+    const repo = key.slice(0, slash).toLowerCase() === host ? this.parseRepo(key.slice(slash + 1), host) : undefined
     if (!repo) throw new GitAccessError("This repository is not on the configured GitLab host.", 404, "repo_not_found")
     return repo
   }
 
-  urlToRef(url: string): ChangeRef | undefined {
+  async urlToRef(url: string): Promise<ChangeRef | undefined> {
+    const settings = await this.safeSettings()
+    if (!settings) return
     let parsed: URL
     try { parsed = new URL(url) } catch { return }
-    if (parsed.origin !== this.origin) return
+    if (parsed.origin !== settings.url) return
+    const host = parsed.host.toLowerCase()
     const match = /^\/(.+)\/-\/merge_requests\/(\d+)$/.exec(parsed.pathname)
     const number = Number(match?.[2])
-    const repo = match && this.parseRepo(match[1]!)
+    const repo = match && this.parseRepo(match[1]!, host)
     return repo && Number.isSafeInteger(number) && number > 0 ? { repo, number } : undefined
   }
 }

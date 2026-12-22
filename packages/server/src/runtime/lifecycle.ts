@@ -1703,8 +1703,8 @@ export class SessionOrchestrator {
           body: JSON.stringify({
             sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
             repository: input.repository, branch: input.branch, commit,
-            relay: this.credentials.github.gitPushRelay(session, { ...input, commit }, options.run, options.mode),
-            readCapability: this.credentials.github.gitReadRelay(session, input.repository, options.run).capability,
+            relay: await this.credentials.github.gitPushRelay(session, { ...input, commit }, options.run, options.mode),
+            readCapability: (await this.credentials.github.gitReadRelay(session, input.repository, options.run)).capability,
             ...(options.run ? { runId: options.run.id } : {}),
           }),
         }, (reason, mismatch) => {
@@ -1733,7 +1733,7 @@ export class SessionOrchestrator {
           body: JSON.stringify({
             sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
             repository: input.repository, branch: input.branch, commit,
-            relay: this.credentials.github.gitReadRelay(session, input.repository, options.run),
+            relay: await this.credentials.github.gitReadRelay(session, input.repository, options.run),
             ...(options.run ? { runId: options.run.id } : {}),
           }),
         }, reason => { options.span?.setAttribute("moyai.pull_request.push_reason", reason) })

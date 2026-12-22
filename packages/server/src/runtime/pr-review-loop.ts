@@ -62,7 +62,8 @@ export class PullRequestEvents {
   }
 
   async trackPullRequest(session: Session, input: OpenSessionPullRequest, url: string): Promise<void> {
-    const change = this.options.providers?.resolve(input.repository)?.provider.changes.urlToRef(url)
+    const resolved = await this.options.providers?.resolve(input.repository)
+    const change = await resolved?.provider.changes.urlToRef(url)
     const prNumber = change?.number ?? Number(/\/pull\/(\d+)$/.exec(url)?.[1])
     if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return
     await this.store.upsertSessionPullRequest({
@@ -77,7 +78,7 @@ export class PullRequestEvents {
 
   /** GitHub entry point, kept for callers that pass raw GitHub payloads. */
   async handleWebhook(event: string, payload: Record<string, unknown>, eventId: string): Promise<{ handled: boolean }> {
-    return this.handleEvents(githubWebhooks.normalize(event, payload), eventId)
+    return this.handleEvents(await githubWebhooks.normalize(event, payload), eventId)
   }
 
   async handleEvents(events: GitEvent[], deliveryId: string): Promise<{ handled: boolean }> {
