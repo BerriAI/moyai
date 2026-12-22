@@ -29,6 +29,7 @@ import {
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
   workspacePreparationPayload,
+  hasVisibleText,
   SessionGitBinding,
   SESSION_WORKSPACE_LIMITS,
   type RunnerStreamEvent,
@@ -638,7 +639,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
           ? mismatch === "repository" ? "checkout_origin" : `checkout_${mismatch}`
           : undefined
         return reply.status(error.statusCode).send({
-          error: error.message, reason: error.statusCode === 409 ? error.reason : undefined, checkoutMismatch,
+          error: error.message, reason: error.statusCode === 409 || error.statusCode === 413 ? error.reason : undefined, checkoutMismatch,
         })
       }
       trace.getActiveSpan()?.setAttribute("moyai.git.push.error_class", "runner_internal")
@@ -987,11 +988,32 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
     let hasReply = false
+    let hasVisiblePersonalMessage = false
     let reportedLongWait = false
+    let toolFirst = false
+    let progressTimer: NodeJS.Timeout | undefined
     const reportLongWait = (message: string) => {
       if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
       reportedLongWait = true
+      clearTimeout(progressTimer)
       stream.emit({ type: "status", code: "long_wait", message }, secrets)
+    }
+    const reportToolProgress = (event: Extract<RunnerStreamEvent, { type: "tool_call" }>) => {
+      if (!parsed.progressDeadline || hasReply || hasVisiblePersonalMessage || toolFirst || reportedLongWait || event.name === "ToolSearch") return
+      toolFirst = true
+      const name = event.name.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
+      const message = event.details?.kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
+        ? "I’m running a command."
+        : event.details?.kind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(name) ? "I’m editing files."
+          : /^(read|read_file|view)$/.test(name) ? "I’m reading files."
+            : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
+              : "I’m using tools to work on this."
+      const send = () => {
+        if (!terminal && !hasVisiblePersonalMessage && (!hasReply || parsed.streamMessages)) reportLongWait(message)
+      }
+      const remaining = parsed.progressDeadline - Date.now()
+      if (remaining <= 0) send()
+      else progressTimer = setTimeout(send, remaining).unref()
     }
     const emit = (event: RunnerStreamEvent) => {
       if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
@@ -999,15 +1021,23 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       // its deltas, so a complete message (redacted as a whole) is the only way
       // the transcript can place narration between that turn's tool calls.
       if (event.type === "message" && !parsed.streamMessages) {
-        if (hasPersonalSecrets) stream.emit(event, secrets)
+        if (hasPersonalSecrets) {
+          if (hasVisibleText(event.text)) hasVisiblePersonalMessage = true
+          stream.emit(event, secrets)
+        }
         return
       }
-      if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
+      if ((event.type === "delta" || event.type === "message") && hasVisibleText(event.text)) hasReply = true
       if (event.type === "tool_call" && event.name === "Compact conversation") {
         reportLongWait("I’m compacting the conversation so I can continue.")
       }
-      if (event.type === "complete" || event.type === "error") terminal = event
-      else stream.emit(event, secrets)
+      if (event.type === "complete" || event.type === "error") {
+        terminal = event
+        clearTimeout(progressTimer)
+      } else {
+        stream.emit(event, secrets)
+        if (event.type === "tool_call") reportToolProgress(event)
+      }
     }
 
     await withRedactedSecrets(secrets, () =>
@@ -1202,6 +1232,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ),
     )
       .catch((err) => {
+        clearTimeout(progressTimer)
         terminal = {
           type: "error",
           message: redactRunnerText(err instanceof Error ? err.message : String(err), secrets),

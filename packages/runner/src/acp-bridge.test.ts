@@ -615,6 +615,13 @@ createInterface({ input: process.stdin }).on("line", async line => {
         update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
       }
       chunk("Done.")
+    } else if (text.endsWith("tool-first replay")) {
+      chunk("\u200B")
+      for (let i = 0; i < 107; i++) {
+        update({ sessionUpdate: "tool_call", toolCallId: "read-" + i, title: "Read", status: "completed" })
+      }
+      await new Promise(resolve => setTimeout(resolve, 320))
+      chunk("Done.")
     } else if (text.endsWith("wait after narration")) {
       update({ sessionUpdate: "tool_call", toolCallId: "start", title: "Start background task", status: "completed" })
       chunk("The task is running.")
@@ -770,6 +777,67 @@ describe("ACP process reuse", () => {
         assert.equal(events.at(-1)?.type, "complete")
       }
     }
+  })
+
+  it("emits one safe progress notice during a tool-first interactive turn", async t => {
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(() => app.close())
+    const req = request()
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    for (const mode of ["baseline", "candidate"] as const) {
+      const start = Date.now()
+      const response = await fetch(address + "/turns", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...req, runId: mode, prompt: "tool-first replay",
+          progressDeadline: mode === "candidate" ? start + 100 : undefined }),
+        signal: AbortSignal.timeout(5_000),
+      })
+      assert.equal(response.status, 200)
+      let pending = ""
+      let firstTool: number | undefined
+      let firstReply: number | undefined
+      const events: RunnerStreamEvent[] = []
+      for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
+        pending += chunk
+        const lines = pending.split("\n")
+        pending = lines.pop()!
+        for (const line of lines.filter(Boolean)) {
+          const event = RunnerStreamEventSchema.parse(JSON.parse(line))
+          events.push(event)
+          if (event.type === "tool_call") firstTool ??= Date.now() - start
+          if ((event.type === "status" && event.code === "long_wait") || (event.type === "delta" && event.text === "Done.")) {
+            firstReply ??= Date.now() - start
+          }
+        }
+      }
+      assert.equal(events.filter(event => event.type === "tool_call").length, 107)
+      const statuses = events.filter(event => event.type === "status")
+      assert.deepEqual(statuses, mode === "baseline" ? [] : [
+        { type: "status", code: "long_wait", message: "I’m reading files." },
+      ])
+      if (mode === "candidate") {
+        assert.ok(events.indexOf(statuses[0]) < events.findIndex(event => event.type === "delta" && event.text === "Done."))
+        assert.ok(firstReply! >= 100)
+      }
+      assert.equal(events.at(-1)?.type, "complete")
+      t.diagnostic(`${mode}: first tool ${firstTool} ms, first visible-reply event ${firstReply} ms`)
+    }
+  })
+
+  it("does not report tool progress after sending a complete personal-secret message", async t => {
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(() => app.close())
+    const response = await app.inject({ method: "POST", url: "/turns", payload: {
+      ...request(), prompt: "segmented", streamMessages: false,
+      personalSecrets: { EXAMPLE: randomUUID() }, progressDeadline: Date.now(),
+    } })
+    assert.equal(response.statusCode, 200)
+    const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+    const narration = events.findIndex(event => event.type === "message" && event.text === "Running tests.")
+    assert.ok(narration >= 0 && narration < events.findIndex(event => event.type === "tool_call"))
+    assert.ok(!events.some(event => event.type === "delta"))
+    assert.ok(!events.some(event => event.type === "status" && event.code === "long_wait"))
+    assert.equal(events.at(-1)?.type, "complete")
   })
 
   it("leaves long-wait visibility to the workspace when streaming individual messages", async t => {
@@ -3167,7 +3235,7 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { result: { content: [{ type: "text", text: "Artifact not found" }] } } } },
       { name: "mcp__orchestration__create_session", reason: "invalid arguments",
         terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
-      { name: "orchestration: get_session", reason: "orchestration.not_found_or_inaccessible", errorClass: "orchestration.not_found_or_inaccessible",
+      { name: "orchestration: read_session", reason: "orchestration.not_found_or_inaccessible", errorClass: "orchestration.not_found_or_inaccessible",
         terminal: { content: [...content(output('{"error":"Session not found."}')), ...content("Moyai tool error: orchestration.not_found_or_inaccessible\n")] } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",
         terminal: { content: content(output("The classifier blocked this request.")),
@@ -3182,16 +3250,28 @@ describe("ACP process reuse", () => {
       { name: "slack: start_thread", reason: "slack.access_denied", errorClass: "slack.access_denied",
         terminal: { content: content(output("Moyai tool error: slack.access_denied\nSlack access unavailable")) },
       },
-      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured",
+      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured", errorClass: "skills.management_network_error",
         terminal: { content: content("HTTP 503: Security scanning is not configured") } },
-      { name: "Manage Skills", reason: "HTTP 503: Security scanning is not configured",
+      { name: "Manage Skills", reason: "HTTP 503: Security scanning is not configured", errorClass: "skills.management_network_error",
         terminal: { _meta: { claudeCode: { toolName: "mcp__skills__manage_skills" } },
           content: content("HTTP 503: Security scanning is not configured") } },
-      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured",
+      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured", errorClass: "skills.management_network_error",
         start: { _meta: { is_mcp_tool_call: true }, rawInput: { server: "skills", tool: "manage_skills", arguments: {} } },
         terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
           { type: "text", text: "HTTP 503: Security scanning is not configured" },
         ] }, error: null } } },
+      { name: "skills: manage_skills", reason: "HTTP 503", errorClass: "skills.management_network_error",
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "Gateway returned HTTP 503. Check the current gateway state before retrying." },
+        ] } } } },
+      { name: "mcp__skills__manage_skills", reason: "network error", errorClass: "skills.management_network_error",
+        terminal: { rawOutput: { result: { content: [
+          { type: "text", text: "Could not verify the outcome due to a network error. Check gateway state before retrying." },
+        ] } } } },
+      { name: "Computer · browser", reason: "HTTP 504", errorClass: "computer.browser_navigation_network_error",
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "Moyai tool error: computer.browser_navigation_network_error\nBrowser network error (HTTP 504)." },
+        ] } } } },
       { name: "timeout", reason: "request timed out", errorClass: "TimeoutError", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },
@@ -3252,6 +3332,9 @@ describe("ACP process reuse", () => {
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], progress ? "Bash" : name)
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
+      if (errorClass?.endsWith("_network_error") && reason?.startsWith("HTTP ")) {
+        assert.equal(span.attributes["http.response.status_code"], Number(reason.slice(5, 8)))
+      }
       if (reason) {
         assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: reason }, name)
         assert.deepEqual(span.events.map(event => [event.name, event.attributes?.["exception.message"]]),

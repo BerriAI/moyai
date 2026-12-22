@@ -233,6 +233,7 @@ const handoffKinds: readonly SessionEventKind[] = [
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
 const conversationKinds: readonly SessionEventKind[] = ["user_message", "assistant_message"]
+const TOOL_FIRST_PROGRESS_DELAY_MS = 8_000
 const workspaceInstructions = [
   "Answer like a teammate speaking out loud. Give the shortest answer that fully resolves the question. Lead with yes or no when it fits. Plain words, no filler, em dashes, emoji or closing offers.",
   "Before your first tool call on a turn, write one short sentence of user-visible status text describing the concrete first step, not a generic acknowledgement. Do this even when calling several tools. Make the tool call in the same response without waiting. If you answer without tools, skip the status sentence.",
@@ -1649,6 +1650,9 @@ export class SessionOrchestrator {
     const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown; checkoutMismatch?: unknown } | null
     if (response.ok) return body
     const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
+    if (path === "/git/push" && response.status === 413 && body?.reason === "request_body_limit") {
+      throw new GitHubAccessError(message, 413, body.reason)
+    }
     if (onPushConflict && (path === "/git/push" || path === "/git/rebase") && response.status === 409) {
       const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
       if (reason.success) {
@@ -1685,6 +1689,7 @@ export class SessionOrchestrator {
             sessionId: session.id, writerEpoch: session.writerEpoch, path: input.path,
             repository: input.repository, branch: input.branch, commit,
             relay: this.credentials.github.gitPushRelay(session, { ...input, commit }, options.run, options.mode),
+            readCapability: this.credentials.github.gitReadRelay(session, input.repository, options.run).capability,
             ...(options.run ? { runId: options.run.id } : {}),
           }),
         }, (reason, mismatch) => {
@@ -2267,6 +2272,9 @@ export class SessionOrchestrator {
       },
       inputFiles: uploads ? { messageId: run.id, files: uploads } : workspaceInputs(source, this.box),
       streamMessages: reply?.streamMessages, replyServer: reply?.replyServer,
+      progressDeadline: (run.initiatorSource === "web" || (run.initiatorSource === "slack" && reply?.streamMessages))
+        && !run.operationKey.startsWith(wakePrefix) && !run.operationKey.startsWith(taskFollowupPrefix)
+        ? Date.parse(run.startedAt) + TOOL_FIRST_PROGRESS_DELAY_MS : undefined,
       workloadIdentity,
       gatewayModelMetadata,
       gatewayMcpScope, attribution, restoreUrl,
@@ -2798,8 +2806,24 @@ export class SessionOrchestrator {
             const streamedSegments: string[] = []
             const seenToolCalls = new Set<string>()
             let currentSegment = ""
+            let firstRunnerOutput = false
             for await (const event of runnerEvents(response.body, secrets)) {
               signal?.throwIfAborted()
+              if (!resumedStream && !firstRunnerOutput && (
+                (event.type === "delta" || event.type === "message" || event.type === "thought_delta" || event.type === "complete")
+                  ? hasVisibleText(event.text)
+                  : event.type === "tool_call" || event.type === "plan" || event.type === "approval_request"
+                    || event.type === "generated_image" || (event.type === "status" && event.code === "long_wait")
+              )) {
+                firstRunnerOutput = true
+                const elapsed = Math.max(0, Date.now() - Date.parse(run.startedAt))
+                const attributes = { "moyai.run.runner_first_output_ms": elapsed, "moyai.runner.output.kind": event.type }
+                span.setAttributes(attributes).addEvent("runner_first_output", attributes)
+                turnSpan.setAttributes(attributes).addEvent("runner_first_output", attributes)
+                getMoyaiMetrics().timeToRunnerFirstOutputMs.record(elapsed, {
+                  harness: run.harnessId, profile: session.runtimeProfile, kind: event.type,
+                })
+              }
               if (event.type === "prepared_mcp_prompt") {
                 cancelPreparedMcp = undefined
                 if (recovery) await this.writeRun(run, recovery, async store => {
