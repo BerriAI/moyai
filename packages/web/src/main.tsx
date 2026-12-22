@@ -1064,7 +1064,7 @@ function App({ account, onAccountChange }: {
           open={artifactId => navigate({ ...route, artifactId })}
           search={q => navigate({ ...route, q }, { replace: true })} />}
         {route.tab === "customizations" && (
-          <Customizations section={route.section} skillsEnabled={account?.skillsEnabled}>
+          <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}>
             {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}
               onQueryChange={q => navigate({ ...route, q }, { replace: true })}
               isAdmin={account.role === "admin"}
