@@ -1657,6 +1657,7 @@ setInterval(() => {}, 1000)
     const stubComputer: ComputerHandle = {
       get busy() { return true },
       get hasHumanControl() { return humanControl },
+      helperPids() { return [] },
       readCapture(_path: string) { return undefined },
       async reset() {},
       begin(_req, _signal: AbortSignal) { return undefined },

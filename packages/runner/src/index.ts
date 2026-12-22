@@ -82,6 +82,7 @@ export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
 export interface ComputerHandle {
   readonly busy: boolean
   readonly hasHumanControl: boolean
+  helperPids(): Iterable<number>
   readCapture: ReadCapture
   reset(): Promise<void>
   begin(req: RunnerTurnRequest, signal: AbortSignal): { url: string; token: string } | undefined
@@ -239,6 +240,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
       protectUid: agentIsolation ? runnerUid : undefined,
       harnessPids: () => bridge.harnessPids(),
+      protectedPids: () => computer?.helperPids() ?? [],
       kill: ({ pgid, uid }) => {
         if (uid === runnerUid) {
           process.kill(-pgid, "SIGKILL")
