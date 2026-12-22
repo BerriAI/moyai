@@ -30,6 +30,39 @@ export const SandboxPlacementSchema = z.object({
 })
 export type SandboxPlacement = z.infer<typeof SandboxPlacementSchema>
 
+const SandboxPoolIdSchema = z.string().max(63).regex(/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/)
+export const SandboxPoolSchema = SandboxPlacementSchema.partial().extend({
+  id: SandboxPoolIdSchema,
+  name: z.string().trim().min(1),
+  nodePool: z.string().trim().min(1),
+})
+export type SandboxPool = z.infer<typeof SandboxPoolSchema>
+
+export const SandboxPoolsConfigSchema = z.object({
+  pools: z.array(SandboxPoolSchema),
+  blueprintOverrides: z.record(SandboxPluginIdSchema, z.object({
+    imageRef: z.string().trim().min(1).optional(),
+    poolId: SandboxPoolIdSchema.optional(),
+  })),
+}).superRefine(({ pools, blueprintOverrides }, ctx) => {
+  const ids = new Set<string>()
+  pools.forEach(({ id }, index) => {
+    if (ids.has(id)) ctx.addIssue({ code: "custom", path: ["pools", index, "id"], message: "Pool IDs must be unique." })
+    ids.add(id)
+  })
+  for (const [id, { poolId }] of Object.entries(blueprintOverrides)) {
+    if (poolId && !ids.has(poolId)) {
+      ctx.addIssue({ code: "custom", path: ["blueprintOverrides", id, "poolId"], message: "Choose an existing sandbox pool." })
+    }
+  }
+})
+export type SandboxPoolsConfig = z.infer<typeof SandboxPoolsConfigSchema>
+export const SandboxPoolsUpdateSchema = SandboxPoolsConfigSchema.and(z.object({ revision: z.string().uuid().nullable() }))
+export type SandboxPoolsUpdate = z.infer<typeof SandboxPoolsUpdateSchema>
+export type SandboxPoolsView = SandboxPoolsUpdate & {
+  blueprints: Array<{ id: string; name: string; defaultImageRef: string; imageRef: string; nodePool?: string }>
+}
+
 export const SandboxNetworkSchema = z.object({
   mode: z.enum(["default", "restricted", "airgapped"]).default("default"),
   egressAllowlist: z.array(z.string().trim().min(1)).default([]),

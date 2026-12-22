@@ -8,6 +8,7 @@ export type SlackCommand =
   | { action: "allow" | "revoke"; target: string }
   | { action: "model"; modelId?: string }
   | { action: "agent"; harnessId?: string; modelId?: string }
+  | { action: "effort"; effort?: string }
   | { action: "feedback"; expectations: string }
   | { action: "goal"; op: "status" | "pause" | "resume" | "cancel" }
   | { action: "profile"; op: "list" } | { action: "profile"; op: "apply" | "save" | "delete"; name: string }
@@ -24,6 +25,7 @@ export interface SlackRequest {
   direct: boolean
   isMention: boolean
   isChannelReply: boolean
+  dmParentUserId?: string
   /** The agent wrote this opening message via a tool; it grants no destination authority. */
   agentAuthored?: boolean
   command?: SlackCommand

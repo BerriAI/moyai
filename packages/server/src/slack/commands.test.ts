@@ -43,6 +43,12 @@ test("thread mentions parse into session commands", () => {
   )
 })
 
+test("an explicit command can touch the bot mention", () => {
+  assert.deepEqual(parseSlackCommand("<@U1>!harness", bot), { action: "agent", harnessId: undefined, modelId: undefined })
+  assert.equal(parseSlackCommand("<@U3>!harness", bot), undefined)
+  assert.equal(parseSlackCommand("<@U1>harness", bot), undefined)
+})
+
 test("!flag keeps the raw expectation text, minus one layer of quotes", () => {
   assert.deepEqual(
     parseSlackCommand("<@U1> !flag it should have opened a PR, not pushed to main", bot),
@@ -104,6 +110,10 @@ test("bare prefixed replies parse without tagging the bot", () => {
   assert.deepEqual(parseSlackCommand("!model", bot), { action: "model", modelId: undefined })
   assert.deepEqual(parseSlackCommand("!model gpt-6", bot), { action: "model", modelId: "gpt-6" })
   assert.deepEqual(parseSlackCommand("!agent codex", bot), { action: "agent", harnessId: "codex", modelId: undefined })
+  assert.deepEqual(parseSlackCommand("!effort", bot), { action: "effort", effort: undefined })
+  assert.deepEqual(parseSlackCommand("!effort HIGH", bot), { action: "effort", effort: "high" })
+  assert.deepEqual(parseSlackCommand("<@U1> !effort xhigh", bot), { action: "effort", effort: "xhigh" })
+  assert.deepEqual(parseSlackCommand("!effort one two", bot), { action: "help" })
   assert.deepEqual(parseSlackCommand("!profile save fast", bot), { action: "profile", op: "save", name: "fast" })
   assert.deepEqual(parseSlackCommand("!allow <@U3>", bot), { action: "allow", target: "U3" })
   assert.deepEqual(parseSlackCommand("!model one two", bot), { action: "help" })

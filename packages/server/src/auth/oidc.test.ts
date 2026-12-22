@@ -565,7 +565,7 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
         selectors.push(selected)
         return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: selected.split(",").map(name => ({ name })) } })
       }
-      if (url === gatewayUrl + "/skill-hub/skills/scan") return scanResponse()
+      if (url === gatewayUrl + "/skill-hub/submissions/pending/scan") return scanResponse()
       writes.push(url.slice(gatewayUrl.length))
       if (url === gatewayUrl + "/v1/mcp/server/mail/user-credential") {
         assert.deepEqual(JSON.parse(String(init?.body)), { credential: "example-value", save: true })
@@ -662,7 +662,10 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     assert.ok(selectors.every(value => !value.toLowerCase().includes("artifacts")))
     const upload = { group: "skills", operation: { action: "upload", archive: { markdown: "---\nname: notes\ndescription: Notes\n---\nTake notes." } } }
     assert.equal((await call(upload)).json().status, "pending_review")
-    const scan = { ...upload, operation: { ...upload.operation, action: "scan_archive" } }
+    const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
+    assert.equal((await browser(remove)).statusCode, 403)
+    role = "proxy_admin"
+    const scan = { group: "skills", operation: { action: "scan_submission", submission_id: "pending" } }
     const unavailable = await call(scan)
     assert.equal(unavailable.statusCode, 503)
     assert.deepEqual(unavailable.json(), { error: "Gateway rejected the action.", detail: "Security scanning is not configured" })
@@ -674,9 +677,6 @@ describe("OIDC login and direct LiteLLM JWT forwarding", () => {
     const oversized = await call(scan)
     assert.equal(oversized.statusCode, 504)
     assert.deepEqual(oversized.json(), { error: "Gateway rejected the action." })
-    const remove = { group: "skills", operation: { action: "delete", name: "notes" } }
-    assert.equal((await browser(remove)).statusCode, 403)
-    role = "proxy_admin"
     const admin = (await call(discovery)).json()
     assert.deepEqual((await browser(discovery)).json(), admin)
     assert.ok(admin.skills.includes("delete"))
