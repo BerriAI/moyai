@@ -232,7 +232,7 @@ describe("bot customization and delegation", () => {
     const automation = await add(alex, { parentSessionId: null, automationId: randomUUID() })
     const regular = await add(alex, { botId: null, taskKey: null, parentSessionId: null })
     const delegated = await add(alex, { parentSessionId: regular.id })
-    const spoof = await add(alex, { taskKey: null })
+    const slack = await add(alex, { taskKey: null, parentSessionId: null })
     const foreign = await add(sam, { parentSessionId: alex.id, automationId: randomUUID() })
     const now = new Date().toISOString()
     const requestApproval = async (session: Session) => {
@@ -251,7 +251,7 @@ describe("bot customization and delegation", () => {
     const delegatedAsk = (await requestApproval(delegated)).approval
     const expired = await requestApproval(child)
     await store.updateRun(expired.run.id, { status: "failed", finishedAt: now })
-    await requestApproval(spoof)
+    const slackAsk = (await requestApproval(slack)).approval
     await requestApproval(foreign)
     const activity = async (query = "") => {
       const response = await app.inject({ url: path + "/activity" + query, headers: headers("alex") })
@@ -259,24 +259,24 @@ describe("bot customization and delegation", () => {
       return response.json()
     }
     const page = await activity("?limit=1")
-    assert.equal(page.workCount, 4)
+    assert.equal(page.workCount, 5)
     assert.equal(page.work.length, 1)
     assert.notEqual(page.work[0].id, child.id)
     await store.updateSession(child.id, { title: "Updated older work" })
     assert.equal((await activity("?limit=1")).work[0].id, page.work[0].id)
     assert.deepEqual(new Set(page.pendingApprovals.map((item: { id: string }) => item.id)),
-      new Set([chatAsk.id, nestedAsk.id, autoAsk.id, delegatedAsk.id]))
+      new Set([chatAsk.id, nestedAsk.id, autoAsk.id, delegatedAsk.id, slackAsk.id]))
     const all = await activity()
     assert.deepEqual(Object.fromEntries(all.work.map((row: { id: string; status: string }) => [row.id, row.status])), {
       [child.id]: "failed", [nested.id]: "waiting_approval", [automation.id]: "waiting_approval",
-      [delegated.id]: "waiting_approval",
+      [delegated.id]: "waiting_approval", [slack.id]: "waiting_approval",
     })
     assert.deepEqual((await app.inject({ url: "/api/bots?scope=mine", headers: headers("alex") })).json().bots
       .map((bot: { id: string }) => bot.id), [alexBot.id])
     assert.ok(!(await app.inject({ url: "/api/bots?scope=all", headers: headers("alex") })).json().bots
       .some((bot: { id: string }) => bot.id === samBot.id))
     await store.deleteSession(foreign.id)
-    for (const session of [spoof, nested, child, automation, delegated, regular, alex, sam]) await store.deleteSession(session.id)
+    for (const session of [slack, nested, child, automation, delegated, regular, alex, sam]) await store.deleteSession(session.id)
     await store.deleteBot(alexBot.id)
     await store.deleteBot(samBot.id)
   })
