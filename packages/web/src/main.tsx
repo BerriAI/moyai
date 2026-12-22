@@ -34,6 +34,7 @@ import {
   settleFinishedRun, settleSessionSnapshot, settleSessionStatus, type FinishedRunSettlement,
 } from "./sessionTranscript"
 import { defaultRoute, useAppRoute, type AppRoute, type NavTab, type SettingsSection } from "./routing"
+import type { ConnectionProvider } from "./appRoute"
 import { EmptyState, PanelHeader, errorMessage } from "./components/ManagementUI"
 import { parseSlackReturn, readSlackReturn } from "./sessionRoute"
 import { desktop, readDesktopRequest, useDesktopApp } from "./desktop"
@@ -60,6 +61,7 @@ function App({ account, onAccountChange }: {
     route,
     githubReturn,
     setGitHubReturn,
+    gitLabReturn,
     slackError,
     clearSlackError,
     navigate: navigateRoute,
@@ -328,6 +330,9 @@ function App({ account, onAccountChange }: {
   function openSettings(section: SettingsSection) {
     navigate({ tab: "settings", section })
   }
+  function openConnection(provider?: ConnectionProvider) {
+    navigate({ tab: "settings", section: "connections", ...(provider ? { provider } : {}) })
+  }
   const replaceSettingsSection = React.useCallback((section: SettingsSection) => {
     if (routeRef.current.tab === "settings") navigate({ tab: "settings", section }, { replace: true })
   }, [navigate])
@@ -335,8 +340,8 @@ function App({ account, onAccountChange }: {
     const current = routeRef.current
     if (current.tab === "board") navigate({ ...current, scope })
   }
-  const openSlackSettings = account?.role === "admin" ? () => openSettings("slack") : undefined
-  const openGitHubSettings = () => openSettings("git")
+  const openSlackSettings = isAdmin ? () => openConnection("slack") : undefined
+  const openGitHubSettings = () => openConnection("github")
 
   const lastAppliedSessionsGeneration = React.useRef(0)
   const onSessionsAppliedRef = React.useRef<(() => void) | null>(null)
@@ -1107,6 +1112,7 @@ function App({ account, onAccountChange }: {
         {route.tab === "settings" && account && (
           <React.Suspense fallback={<p role="status">Loading settings…</p>}>
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} onSelectSection={openSettings}
+              connectionProvider={route.section === "connections" ? route.provider : undefined} onSelectConnection={openConnection}
               onReplaceSection={replaceSettingsSection}
               harnesses={harnesses} models={models} modelsError={modelError}
               profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={refreshProfiles}
@@ -1125,6 +1131,7 @@ function App({ account, onAccountChange }: {
                 })
               }}
               githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
+              gitLabReturn={gitLabReturn}
               slackError={slackError} onSlackReturnHandled={clearSlackError}
               collapsed={settingsCollapsed} onCollapse={() => setSettingsCollapsed(true)} />
           </React.Suspense>
