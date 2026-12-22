@@ -1,4 +1,4 @@
-import { setTimeout as sleep } from "node:timers/promises"
+import timers from "node:timers/promises"
 import { aborted } from "node:util"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { GitHubRepoName, toolErrorContent, type GitHubActionErrorReason, type GitHubChecksErrorClass, type GitHubClassifiedAction } from "@moyai/shared"
@@ -6,6 +6,7 @@ import { z } from "zod"
 import { GitHubAccessError, GitHubApiError, githubHttpFailureStatus, type GitHubAccess } from "../github.js"
 
 const MAX_POLL_TIMEOUT_SECONDS = 240
+const MAX_POLL_REQUEST_TIMEOUT_MS = 30_000
 
 const PR_TEMPLATE_PATHS = [
   ".github/pull_request_template.md",
@@ -143,7 +144,10 @@ async function pollChecks(
   const intervalMs = Math.min(Math.max(pollIntervalSeconds, 2), 60) * 1_000
   let lastSnap: Awaited<ReturnType<typeof fetchChecksSnapshot>> | undefined
   for (;;) {
-    const signal = lastSnap ? AbortSignal.timeout(Math.min(30_000, Math.max(1, deadline - Date.now()))) : undefined
+    const remainingAtPollStart = deadline - Date.now()
+    const signal = lastSnap
+      ? AbortSignal.timeout(Math.min(MAX_POLL_REQUEST_TIMEOUT_MS, Math.max(1, remainingAtPollStart)))
+      : undefined
     try {
       const snapshot = fetchChecksSnapshot(github, userId, repository, ref, signal)
       lastSnap = await (signal ? Promise.race([
@@ -151,7 +155,9 @@ async function pollChecks(
         aborted(signal, snapshot).then(() => { throw signal.reason }),
       ]) : snapshot)
     } catch (error) {
-      if (lastSnap && Date.now() >= deadline && (signal?.aborted ||
+      const pollAborted = signal?.aborted
+      const deadlineReached = (pollAborted && remainingAtPollStart <= MAX_POLL_REQUEST_TIMEOUT_MS) || Date.now() >= deadline
+      if (lastSnap && deadlineReached && (pollAborted ||
         (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")))) {
         return { ...lastSnap, timedOut: true }
       }
@@ -160,7 +166,13 @@ async function pollChecks(
     if (wait === "none" || (wait === "failure" && lastSnap.failed) || !lastSnap.pending) return lastSnap
     const remaining = deadline - Date.now()
     if (remaining <= 0) return { ...lastSnap, timedOut: true }
-    await sleep(Math.min(intervalMs, remaining))
+    if (remaining <= intervalMs) {
+      for (let left = remaining; left > 0; left = deadline - Date.now()) {
+        await timers.setTimeout(left)
+      }
+      return { ...lastSnap, timedOut: true }
+    }
+    await timers.setTimeout(intervalMs)
     if (Date.now() >= deadline) return { ...lastSnap, timedOut: true }
   }
 }
@@ -214,6 +226,49 @@ async function requireReviewThread(
     after = endCursor
   }
   throw new GitHubAccessError("Review thread does not belong to this pull request.", 403)
+}
+
+/**
+ * GitHub access that acts as the Moyai GitHub App for a bot owner. Reads use the
+ * App's installation token. Writes also require the owner's own write access to
+ * the repository, so the App never does more than the owner could.
+ */
+// Owner write checks, shared across the separate tool calls of one run. Each
+// entry expires so a changed GitHub permission takes effect within minutes.
+const OWNER_WRITE_TTL_MS = 5 * 60_000
+const ownerWriteChecks = new Map<string, { expires: number; allowed: Promise<boolean> }>()
+
+export function actAsGitHubApp(github: GitHubAccess, ownerId: string, runId: string): GitHubAccess {
+  const canWrite = (repository: string) => {
+    const now = Date.now()
+    for (const [key, entry] of ownerWriteChecks) if (entry.expires <= now) ownerWriteChecks.delete(key)
+    const key = JSON.stringify([runId, ownerId, repository.toLowerCase()])
+    const cached = ownerWriteChecks.get(key)
+    if (cached) return cached.allowed
+    // Cache a definite answer only. A failed lookup denies every caller waiting
+    // on it, then drops out of the cache so the next call retries.
+    const entry = { expires: now + OWNER_WRITE_TTL_MS, allowed: Promise.resolve(false) }
+    entry.allowed = github.linkedUserPermissions(ownerId, repository)
+      .then(permissions => permissions?.push === true || permissions?.maintain === true || permissions?.admin === true, () => {
+        if (ownerWriteChecks.get(key) === entry) ownerWriteChecks.delete(key)
+        return false
+      })
+    ownerWriteChecks.set(key, entry)
+    return entry.allowed
+  }
+  const apiRequest: GitHubAccess["apiRequest"] = async (_userId, path, options) => {
+    const method = (options.method ?? "GET").toUpperCase()
+    const write = path === "/graphql" ? !!options.graphqlMutation : method !== "GET" && method !== "HEAD"
+    if (write && !await canWrite(options.repository)) {
+      throw new GitHubAccessError("The bot owner needs write access to this repository for the bot to change it as the Moyai GitHub App.", 403)
+    }
+    return github.apiRequest(undefined, path, options)
+  }
+  return new Proxy(github, {
+    get(target, property, receiver) {
+      return property === "apiRequest" ? apiRequest : Reflect.get(target, property, receiver)
+    },
+  })
 }
 
 export function registerGitHubTools(server: McpServer, github: GitHubAccess, userId: string, repositories: string[]): void {

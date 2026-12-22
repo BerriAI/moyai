@@ -31,23 +31,42 @@ const reserved = new Set([
   "mock_response", "metadata", "deployment", "specific_deployment", "user_config", "request_timeout",
 ])
 
-export async function scriptInput(path: string, body: unknown, contentType?: string) {
+export const reservedParameter = (name: string) => reserved.has(name.toLowerCase())
+
+export interface ScriptInput {
+  model?: string
+  input?: FormData | Buffer | Record<string, unknown>
+}
+
+/** Returns undefined for a body that must not be forwarded. */
+export async function scriptInput(body: unknown, contentType = ""): Promise<ScriptInput | undefined> {
+  if (body === undefined || body === null || (Buffer.isBuffer(body) && !body.length)) return {}
   let input: FormData | Record<string, unknown>
-  if (path === "/v1/audio/transcriptions" || path === "/v1/images/edits") {
-    if (!Buffer.isBuffer(body) || !contentType) return
+  if (Buffer.isBuffer(body)) {
+    if (!/^(?:multipart\/form-data|application\/x-www-form-urlencoded)\s*(?:;|$)/i.test(contentType)) {
+      // LiteLLM reads JSON whatever its content type. Only application/json is checked below.
+      try {
+        JSON.parse(body.toString())
+        return
+      } catch {
+        return { input: body }
+      }
+    }
     // Re-encode parsed fields so the upstream sees exactly the model checked
     // below. Keep repeated image fields and their ordering intact.
     const form = await new Response(new Uint8Array(body), { headers: { "content-type": contentType } })
       .formData().catch(() => undefined)
-    if (!form || form.getAll("model").length !== 1) return
+    // Tools must be JSON, where the relay checks inline MCP servers.
+    if (!form || form.getAll("model").length > 1 || form.has("tools") || form.has("mcp_servers")) return
     input = form
   } else {
-    if (!body || typeof body !== "object" || Array.isArray(body) || Buffer.isBuffer(body)) return
+    if (typeof body !== "object" || Array.isArray(body)) return
     input = body as Record<string, unknown>
   }
   const fields = input instanceof FormData ? input.keys() : Object.keys(input)
-  for (const name of fields) if (reserved.has(name.toLowerCase())) return
-  const model = input instanceof FormData ? input.get("model") : input.model
+  for (const name of fields) if (reservedParameter(name)) return
+  const model = (input instanceof FormData ? input.get("model") : input.model) ?? undefined
+  if (model === undefined) return { input }
   if (typeof model !== "string" || !model.trim() || /[\p{Cc}]/u.test(model)) return
   return { model, input }
 }

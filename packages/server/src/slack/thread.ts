@@ -2,6 +2,7 @@ import { SlackFileRef, type SlackShareRef, type SlackThreadMessage } from "@moya
 import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, UsersInfoResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
+import { SlackAccessDenied } from "./denial.js"
 
 export interface SlackThread {
   installation: string
@@ -9,6 +10,8 @@ export interface SlackThread {
   channel: string
   threadTs?: string
   senderId: string
+  /** The message that opened the conversation. Unset when the session began elsewhere and was synced here. */
+  openingTs?: string
 }
 
 function threadKey(installation: string, channel: string, threadTs: string) {
@@ -95,9 +98,14 @@ export class SlackThreadEvents {
       if (!invalidate || !("user" in message) || typeof message.user !== "string") return
       const sender = await this.messages.profile(installation, message.user)
       if (!sender) return
-      const conversation = threadTs === ts ? event.channel : `${event.channel}:${threadTs}`
-      const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
-      if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
+      const conversations = threadTs === ts ? [`${event.channel}:${threadTs}`, event.channel] : [`${event.channel}:${threadTs}`]
+      const seen = new Set<string>()
+      for (const conversation of conversations) {
+        const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
+        if (!session || seen.has(session.id) || session.teamId !== sender.account.teamId) continue
+        seen.add(session.id)
+        await this.store.clearSlackPreview(session.id, ts)
+      }
       return
     }
     const key = threadKey(installation, event.channel, threadTs)
@@ -140,7 +148,7 @@ export async function checkMembership(client: WebClient, channel: string, ...sen
     if (!cursor || seen.has(cursor)) break
     seen.add(cursor)
   }
-  throw new WorkspaceError("Slack channel access is unavailable.", 403)
+  throw new SlackAccessDenied("channel_access_denied", "Slack channel access is unavailable.")
 }
 
 type SlackMessage = NonNullable<(ConversationsHistoryResponse | ConversationsRepliesResponse)["messages"]>[number]
@@ -171,6 +179,8 @@ export function slackFiles(value: unknown): SlackFileRef[] {
 // permalink and quoted text; the agent reads the linked thread itself when it matters.
 const shareLimit = 5
 const shareTextLimit = 500
+const shareUrlLimit = 600
+const shareAuthorLimit = 120
 export function slackShares(value: unknown): SlackShareRef[] {
   if (!Array.isArray(value)) return []
   const shares: SlackShareRef[] = []
@@ -178,13 +188,14 @@ export function slackShares(value: unknown): SlackShareRef[] {
     if (shares.length >= shareLimit) break
     if (!item || typeof item !== "object") continue
     const record = item as Record<string, unknown>
+    // A URL cannot be truncated without breaking it; an oversized one is dropped.
     const url = [record.from_url, record.original_url, record.title_link]
-      .find((link): link is string => typeof link === "string" && /^https:\/\//.test(link))
+      .find((link): link is string => typeof link === "string" && /^https:\/\//.test(link) && link.length <= shareUrlLimit)
     const raw = typeof record.text === "string" && record.text.trim() ? record.text
       : typeof record.fallback === "string" ? record.fallback : ""
     const text = raw.trim()
-    const author = typeof record.author_name === "string" && record.author_name
-      ? record.author_name : typeof record.author_subname === "string" ? record.author_subname : ""
+    const author = (typeof record.author_name === "string" && record.author_name
+      ? record.author_name : typeof record.author_subname === "string" ? record.author_subname : "").slice(0, shareAuthorLimit)
     if (!url && !text) continue
     shares.push({
       ...(url && { url }),
@@ -205,8 +216,8 @@ export function threadMessage(message: SlackMessage, botUserId: string): SlackTh
     !file?.id && file?.name ? [file.name] : []).join(", ") || ""
   if ((!text && !files.length && !shares.length) || /^(?:!aside|\(aside\))/i.test(text)) return
   const senderId = message.user ?? message.bot_id ?? ""
-  const username = "username" in message && typeof message.username === "string" ? message.username : undefined
-  const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
+  const username = "username" in message && typeof message.username === "string" ? message.username.trim() || undefined : undefined
+  const author = username ?? message.bot_profile?.name ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
   return { ts: message.ts, senderId, author, text, ...(files.length && { files }), ...(shares.length && { shares }),
     ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
 }
@@ -251,10 +262,20 @@ export async function slackThreadContext(
     const { ts, text } = message
     if (messages.has(ts) || ts === messageTs) return
     const truncated = text.length > historyMaxMessageChars
-    const entry = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
+    let trimmed = truncated
+    let entry: SlackThreadMessage = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
+    // Shares count against the same per-message budget so one message's
+    // attachments cannot evict the rest of the thread context.
+    while (entry.shares?.length && JSON.stringify(entry).length > historyMaxMessageChars) {
+      const shares = entry.shares.slice(0, -1)
+      entry = { ...entry }
+      if (shares.length) entry.shares = shares
+      else delete entry.shares
+      trimmed = true
+    }
     messages.set(ts, entry)
     chars += JSON.stringify(entry).length + 1
-    partial ||= truncated
+    partial ||= trimmed
     while (chars > historyMaxChars && messages.size > 1) {
       const [oldest, removed] = messages.entries().next().value!
       messages.delete(oldest)

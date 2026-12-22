@@ -2,11 +2,12 @@ import { ATTACHMENT_PROMPT, hasVisibleText, type Run, type Session, type Session
 import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
-import { workspaceOutput } from "../workspace/output.js"
+import { repliesToDirections, workspaceOutput } from "../workspace/output.js"
 import { DeliveryError, deliverOnce } from "./delivery.js"
 import { canSyncTo, postWebMessage, slackConversationId } from "./sync.js"
 import { checkMembership } from "./thread.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
+import { recordRunTiming } from "../telemetry.js"
 
 export type ReplyRefusal =
   | "thread_changed"
@@ -24,8 +25,12 @@ export interface Destination {
   cursor: number
   /** Absent on older turns whose output must stay private. */
   nativeReply?: boolean
-  /** Sequences of the composer's own messages in a web-synced session. Only these are shared, never the answers. */
+  /** Sequences of the composer's own messages, shared in the session's Slack conversation. */
   webMessages?: number[]
+  /** Last of `webMessages` handled. Older records kept this in `through`. */
+  webThrough?: number
+  /** Set on a web turn in a session that started in Slack: its answers and notices go there too. */
+  webAnswers?: boolean
   issue?: "missing_scope" | "unavailable"
   refusal?: ReplyRefusal
   through?: number
@@ -78,8 +83,12 @@ async function postRefusal(
     return
   }
   const thread = await workspace.threadFor(session)
+  const conversation = slackConversationId(target.channel, target.threadTs)
   if (!thread || thread.installation !== installation || thread.senderId !== target.senderId ||
-    thread.channel !== target.channel || thread.threadTs !== target.threadTs) return "thread_changed"
+    thread.channel !== target.channel) return "thread_changed"
+  if (slackConversationId(thread.channel, thread.threadTs) !== conversation &&
+    (source.delivery !== "dm" || source.threadTs !== target.threadTs ||
+      !await workspace.messages.ownsConversation(installation, target.senderId, conversation, session))) return "thread_changed"
   if (source.delivery !== "dm") {
     const anonymous = source.anonymousRoute === "true"
     if (anonymous) {
@@ -90,7 +99,10 @@ async function postRefusal(
       }
     } else {
       const bot = await workspace.botClient(installation)
-      try {
+      if (watch.webAnswers) {
+        // No signed Slack message vouches for the room, so answers need the same check as the web message.
+        if (!await canSyncTo(bot, thread.workspaceId, target.senderId, thread.channel)) return "channel_access"
+      } else try {
         await checkMembership(bot, thread.channel, target.senderId)
       } catch (error) {
         // Older installs can post but cannot list members. A signed owner
@@ -112,38 +124,22 @@ async function postRefusal(
   const latest = await store.getSession(session.id)
   if (!latest || latest.status === "archived" || latest.userId !== session.userId || latest.teamId !== session.teamId) return "session_changed"
   const current = await workspace.messages.linkedSender(installation, latest, target.senderId)
-  const conversation = target.threadTs ? `${target.channel}:${target.threadTs}` : target.channel
   if (current?.linkId === linkId && await workspace.messages.ownsConversation(installation, target.senderId, conversation, latest)) return
   return "conversation_unlinked"
 }
 
 // A correction can arrive halfway through a message. Wait for the first
 // reply that actually started after it, including on replay.
-function repliesToDirections(events: SessionEvent[], direction = 0) {
-  const replies = new Map<number, "pending" | "answered">
-  let started: number | undefined
-  for (const event of events) {
-    if (event.kind === "user_message" && event.payload.steered) direction = event.seq
-    // The runner omits empty segments, so whitespace alone cannot start a reply.
-    if (event.kind === "assistant_delta" && typeof event.payload.text === "string" && hasVisibleText(event.payload.text)) started ??= event.seq
-    if (event.kind !== "assistant_segment") continue
-    if (direction) {
-      const answered = (started ?? event.seq) > direction
-      replies.set(event.seq, answered ? "answered" : "pending")
-      if (answered) direction = 0
-    }
-    started = undefined
-  }
-  return replies
-}
-
 export async function replyInPlace(
   store: Store, box: SecretBox, workspace: SlackWorkspace, session: Session, run: Run, watch: Destination,
   renew: () => Promise<void>,
 ) {
   const { target, installation, linkId } = watch
-  const start = await store.turnStart(session.id, run.id)
-  const source = start?.source as Record<string, string> | undefined
+  // A web turn has no Slack event. Its watch was bound to the owner's own conversation when it was queued.
+  const source = watch.webAnswers
+    ? { kind: "slack", linkId, channel: target.channel, senderId: target.senderId,
+      delivery: target.channel.startsWith("D") ? "dm" : "thread", ...(target.threadTs && { threadTs: target.threadTs }) } as Record<string, string>
+    : (await store.turnStart(session.id, run.id))?.source as Record<string, string> | undefined
   if (!watch.nativeReply || source?.kind !== "slack" || source.linkId !== linkId ||
     source.channel !== target.channel || (source.ownerId ?? source.senderId) !== target.senderId) return
   const events = (await store.listEvents(session.id, watch.through ?? watch.cursor)).filter(e => e.runId === run.id)
@@ -198,6 +194,7 @@ export async function replyInPlace(
         // Consume muted output so recovery cannot replay it after a later mention.
         if (asleep) return { channel: target.channel }
         const ts = await post(target, text)
+        if (ts) recordRunTiming(store, run, "slack", status ? "progress" : "assistant", Date.now())
         return { channel: target.channel, ts: ts || undefined }
       }, async () => {
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
@@ -259,19 +256,21 @@ export async function shareWebMessages(
       }
       await renew()
       const sent = await deliverOnce(store, box, `slack:turn:${run.id}:web:${seq}`, { target, text },
-        () => postWebMessage(bot, target, text))
-      if (sent.ts) await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
+        () => postWebMessage(bot, target, text, session.id))
+      if (sent.ts) {
+        await store.appendEvent(session.id, run.id, "conversation_changed", { ts: sent.ts, mirrored: true })
+      }
     } catch (error) {
       if (!(error instanceof DeliveryError || error instanceof WebAPIPlatformError)) throw error
       return "Slack did not accept or confirm your web message. It may be missing from the Slack thread."
     }
   }
-  for (const seq of watch.webMessages?.filter(seq => seq > (watch.through ?? 0)) ?? []) {
+  for (const seq of watch.webMessages?.filter(seq => seq > (watch.webThrough ?? watch.through ?? 0)) ?? []) {
     const { text, uploads } = (await store.listEvents(session.id, seq - 1, 1, seq))[0]?.payload ?? {}
     // Attachments stay in Moyai. So does the text the composer fills in for a message with nothing else.
     const typed = typeof text === "string" && !(uploads && text === ATTACHMENT_PROMPT) && text.trim()
     const kept = typed && await share(seq, typed)
     if (kept) await store.appendEvent(session.id, run.id, "status", { code: "web_message_kept", message: kept })
-    watch.through = seq
+    watch.webThrough = seq
   }
 }

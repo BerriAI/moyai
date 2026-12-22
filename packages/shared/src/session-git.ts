@@ -19,19 +19,30 @@ export type GitHubActionErrorReason = typeof githubActionFailures[GitHubClassifi
 
 const gitCommandMs = 5_000
 const scanMs = 7_000
+const pushPrefetchMs = 10_000
 const pushMs = 45_000
 const requestMarginMs = 5_000
 export const SESSION_GIT_TIMEOUTS = {
   commandMs: gitCommandMs,
   scanMs,
+  pushPrefetchMs,
   pushMs,
   statusRequestMs: scanMs + requestMarginMs,
-  pushRequestMs: scanMs + 2 * gitCommandMs + pushMs + requestMarginMs,
+  pushRequestMs: scanMs + 2 * gitCommandMs + pushPrefetchMs + pushMs + requestMarginMs,
   rebaseRequestMs: scanMs + 6 * gitCommandMs + 4 * pushMs + requestMarginMs,
 }
 
 export const GitHubRepoName = z.string().regex(/^[\w-]+\/[\w.-]+$/)
   .refine(name => !name.endsWith("/.") && !name.endsWith("/.."), "Invalid GitHub repository name")
+
+/**
+ * Repository key accepted from agents: bare "owner/name" for GitHub, or
+ * "host/group[/subgroup...]/project" for providers like GitLab. The host must
+ * contain a dot, which GitHub owners cannot, so the two forms never overlap.
+ */
+export const GitRepoName = z.string().max(512)
+  .regex(/^(?:[\w-]+\/[\w.-]+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?(?:\/[\w.-]+){2,21})$/i)
+  .refine(name => name.split("/").every(part => part !== "." && part !== ".."), "Invalid repository name")
 
 export const githubChecksErrorClasses = [
   "github.checks_repo_outside_grant", "github.checks_access_denied", "github.checks_not_found",
@@ -42,7 +53,7 @@ export type GitHubChecksErrorClass = typeof githubChecksErrorClasses[number]
 const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
 const selection = z.object({
   path: z.string().min(1),
-  repository: GitHubRepoName,
+  repository: GitRepoName,
   branch: z.string().min(1),
   commit: commitId,
 })
@@ -80,12 +91,14 @@ export const SessionGitStatus = z.object({
 export type SessionGitStatus = z.infer<typeof SessionGitStatus>
 
 export const SessionGitBinding = z.object({ sessionId: z.string().min(1), writerEpoch: z.number().int().positive() })
-export const RunnerGitPush = SessionGitBinding.merge(selection).extend({
-  relay: z.object({ url: z.string().url(), capability: z.string().regex(/^[\w-]+$/) }),
+const gitRelayCapability = z.string().regex(/^[\w-]+$/)
+const RunnerGitWrite = SessionGitBinding.merge(selection).extend({
+  relay: z.object({ url: z.string().url(), capability: gitRelayCapability }),
   // When present, the push comes from an active run via the open_pull_request MCP tool.
   runId: z.string().optional(),
 })
-export const RunnerGitRebase = RunnerGitPush
+export const RunnerGitPush = RunnerGitWrite.extend({ readCapability: gitRelayCapability.optional() })
+export const RunnerGitRebase = RunnerGitWrite
 export const RunnerGitRebaseResult = z.object({
   ok: z.literal(true),
   commit: commitId,
@@ -93,9 +106,13 @@ export const RunnerGitRebaseResult = z.object({
 
 export const RunnerGitPushConflictReason = z.enum([
   "sandbox_mismatch", "push_in_progress", "stale_writer", "run_inactive", "desktop_in_use",
-  "checkout_changed", "non_fast_forward", "rebase_dirty_worktree", "rebase_conflict", "rebase_failed",
+  "checkout_changed",
+  "non_fast_forward", "rebase_dirty_worktree", "rebase_conflict", "rebase_failed",
 ])
 export type RunnerGitPushConflictReason = z.infer<typeof RunnerGitPushConflictReason>
+
+export const RunnerGitCheckoutMismatch = z.enum(["checkout_path", "checkout_origin", "checkout_branch", "checkout_head"])
+export type RunnerGitCheckoutMismatch = z.infer<typeof RunnerGitCheckoutMismatch>
 
 /** Full file patches stay well above the 8 KiB transcript previews but bounded in memory. */
 export const SESSION_GIT_PATCH_LIMITS = { maxBytes: 1024 * 1024 }
@@ -110,6 +127,8 @@ export const SESSION_WORKSPACE_LIMITS = {
   entries: 500,
   changedFiles: 500,
   fileBytes: 256 * 1024,
+  /** A whole file a parent session shares with a child it starts. */
+  sharedFileBytes: 8 * 1024 * 1024,
 }
 
 export const SessionGitChange = z.object({
@@ -145,3 +164,7 @@ export const SessionWorkspaceFile = z.object({
   binary: z.boolean(),
 })
 export type SessionWorkspaceFile = z.infer<typeof SessionWorkspaceFile>
+
+export const SessionSharedFile = SessionWorkspaceFile.extend({
+  content: z.string().max(Math.ceil(SESSION_WORKSPACE_LIMITS.sharedFileBytes / 3) * 4 + 4).regex(/^(?:[A-Za-z0-9+/]+={0,2})?$/),
+})

@@ -1,17 +1,15 @@
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import markWhite from "./assets/moyai-mark-white.svg"
-import markBlue from "./assets/moyai-mark-blue.svg"
+import mark from "./assets/moyai-mark.png"
 import "./brand.css"
 
 export function MoyaiBrand({ onClick, compact }: { onClick?: () => void; compact?: boolean }) {
   const brand = <>
-    <img className="moyai-brand-mark-dark" src={markWhite} width={23} height={23} alt="" />
-    <img className="moyai-brand-mark-light" src={markBlue} width={23} height={23} alt="" />
-    {!compact && "Commit"}
+    <img src={mark} width={23} height={23} alt="" />
+    {!compact && "Moyai"}
   </>
   return onClick
-    ? <button type="button" className="moyai-brand" aria-label="Commit home" onClick={onClick}>{brand}</button>
+    ? <button type="button" className="moyai-brand" aria-label="Moyai home" onClick={onClick}>{brand}</button>
     : <span className="moyai-brand">{brand}</span>
 }
 

@@ -1,8 +1,8 @@
-# Commit
+# Moyai
 
-Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
+Self-hosted orchestration layer for coding harnesses (Claude Code, Codex, Hermes, OpenCode, Pi, and custom ACP harnesses) running inside isolated sandboxes on Kubernetes.
 
-**Installing Commit?** [Deploy Commit](docs/deploy.md) on Kubernetes with one script, then connect [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
+**Installing Moyai?** [Deploy Moyai](docs/deploy.md) on Kubernetes with one script, then connect [Microsoft Entra ID](docs/connect-entra.md) or [Okta](docs/connect-okta.md), [LiteLLM](docs/connect-litellm.md), [GitHub](docs/connect-github.md) or [GitLab](docs/connect-gitlab.md), and [Slack](docs/connect-slack.md), and [add users and teams](docs/users-and-teams.md).
 
 ## Architecture
 
@@ -11,7 +11,7 @@ packages/
   shared/   # Zod schemas, ACP/runner protocol, harness & blueprint catalogs
   runner/   # In-sandbox TypeScript ACP v1 runner, activity probe, workspace checkpointing
   server/   # Fastify API, Temporal session worker, Drizzle/Postgres, OpenSandbox SDK, LiteLLM, OTel
-  web/      # Commit React 19 / Vite / Tailwind / shadcn UI
+  web/      # Moyai React 19 / Vite / Tailwind / shadcn UI
 charts/
   moyai/    # Portable Kubernetes (default) and Fast Sandbox (Firecracker KVM) Helm chart
 ```
@@ -19,7 +19,7 @@ charts/
 ### Runtime Profiles
 
 - **Portable Kubernetes (`portable`, default)**: Warm Kubernetes Pod pool via OpenSandbox (`@alibaba-group/opensandbox`) or namespace-local StatefulSet warm endpoints. Works on any standard EKS/GKE/AKS cluster without KVM or privileged host access.
-- **Fast Sandbox (`fast-sandbox`, optional)**: Same Commit control plane and runner protocol backed by Firecracker microVM slots (`charts/moyai/values-fast-sandbox.yaml`).
+- **Fast Sandbox (`fast-sandbox`, optional)**: Same Moyai control plane and runner protocol backed by Firecracker microVM slots (`charts/moyai/values-fast-sandbox.yaml`).
 
 ### Core Guarantees
 
@@ -38,7 +38,7 @@ npm test
 npm run build
 ```
 
-Commit runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
+Moyai runs turns through Temporal by default. For local development, start a Temporal dev server in a separate terminal with `temporal server start-dev`. Point `DATABASE_URL` at a local PostgreSQL database the server can create tables in.
 
 ```bash
 export DATABASE_URL=postgresql://localhost:5432/moyai
@@ -49,13 +49,17 @@ npm run dev:web   # Vite dev server with /api proxy on http://127.0.0.1:5173
 
 For single-process development, `MOYAI_CHECKPOINT_STORAGE=local MOYAI_TEMPORAL_ENABLED=false npm run dev` runs turns in process and uses memory when `DATABASE_URL` is unset. In this mode a server restart can strand a turn.
 
+### Desktop app
+
+Prefer an app to a browser tab? [Run the macOS desktop app](docs/desktop.md).
+
 ### Computer
 
 In a Codex or Claude Code chat, use **Computer** to watch the sandbox desktop, take control, and return it to the harness. [Try a handoff or test the runner image](docs/computer.md).
 
 ### Skills and connectors
 
-Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select **Add skill** to see how to register a skill in LiteLLM Skills Hub. A LiteLLM proxy admin reviews submissions from internal users. After publication, select **Refresh** in Commit.
+Sign in with a linked LiteLLM account. Open **Skills** in the sidebar and select **Add skill** to see how to register a skill in LiteLLM Skills Hub. A LiteLLM proxy admin reviews submissions from internal users. After publication, select **Refresh** in Moyai.
 
 Select a skill to preview it, then choose **Use in chat**. You can also type `/` to pick a skill or `@` to mention a connector. Check that its name appears in blue before sending.
 
@@ -241,13 +245,13 @@ Files attached in web chat follow the same choice. With `s3` the server streams 
 
 Helm uses `Recreate` for local storage: updates cause downtime rather than letting two pods serve different local checkpoint sets. Local checkpoints do not survive pod replacement. PostgreSQL and S3 keep `RollingUpdate`.
 
-The PostgreSQL relay stores each archive as a manifest plus ordered 1 MiB `bytea` chunks (`checkpoint_archives`, `checkpoint_chunks`, created at startup). Uploads stream into one transaction and become visible only when every byte is committed; a failed, oversized, mismatched or disconnected upload publishes nothing, and replacing an archive swaps it atomically. Downloads stream from a single consistent snapshot, return `404` when the archive does not exist, and release their connection when the caller disconnects. PostgreSQL archives are capped at 1 GiB by default; set `MOYAI_CHECKPOINT_MAX_BYTES` to a smaller cap if needed. The local development relay stays at 64 MiB. A PostgreSQL relay transfer lasts at most 5 minutes, and each server runs at most 4 transfers at a time on a separate small connection pool (`503` with retry when busy). Plan for roughly 5 extra database connections per server replica, archive storage in PostgreSQL, and temporary archive space on each runner. Transfer URLs are bearer credentials, so keep them out of logs.
+The PostgreSQL relay stores each archive as a manifest plus ordered 1 MiB `bytea` chunks (`checkpoint_archives`, `checkpoint_chunks`, created at startup). Uploads stream into one transaction and become visible only when every byte is committed; a failed, oversized, mismatched or disconnected upload publishes nothing, and replacing an archive swaps it atomically. Downloads stream from a single consistent snapshot, return `404` when the archive does not exist, and release their connection when the caller disconnects. PostgreSQL archives are capped at 1 GiB by default; lower the cap under **Settings → Runtime** if needed. The local development relay stays at 64 MiB. A PostgreSQL relay transfer lasts at most 5 minutes, and each server runs at most 4 transfers at a time on a separate small connection pool (`503` with retry when busy). Plan for roughly 5 extra database connections per server replica, archive storage in PostgreSQL, and temporary archive space on each runner. Transfer URLs are bearer credentials, so keep them out of logs.
 
 Retention: every 10 minutes each server removes up to 250 archives that no session references (`sessions.latest_checkpoint_key`, including sessions that share a key after a harness switch) and that were uploaded more than 24 hours ago. Archives are never removed because a session is old or deleted, only because nothing references them.
 
 **Migrating.** Checkpoints are not copied automatically between backends, and Moyai never reads a pod-local directory as a fallback. Before switching backends, copy existing archives to the destination under the same keys.
 
-For a local-to-PostgreSQL cutover, drain active turns and stop all session, checkpoint and destination archive writers. Before Helm replaces the source pod, stage a read-only copy of its `MOYAI_LOCAL_CHECKPOINT_DIR`, preserving the full relative key of each archive. From a built Moyai checkout, set `DATABASE_URL` for the session database and set `MOYAI_CHECKPOINT_MAX_BYTES` if the destination uses a smaller cap, then run:
+For a local-to-PostgreSQL cutover, save any smaller checkpoint size cap under **Settings → Runtime** first, then drain active turns and stop all session, checkpoint and destination archive writers. Before Helm replaces the source pod, stage a read-only copy of its `MOYAI_LOCAL_CHECKPOINT_DIR`, preserving the full relative key of each archive. From a built Moyai checkout, set `DATABASE_URL` for the session database (the migration script reads the saved runtime checkpoint cap from PostgreSQL), then run:
 
 ```sh
 node packages/server/dist/runtime/checkpoint-migrate-local.js /path/to/staged-checkpoints
@@ -281,7 +285,7 @@ Moyai uses authorization code with S256 PKCE and signs hosted requests with a pe
 
 In an interactive session with delegated LiteLLM access, the harness keeps its selected chat model. Scripts can use `MOYAI_LITELLM_BASE_URL` (already includes `/v1`) and `MOYAI_LITELLM_API_KEY` as a bearer token. These connect to a runner-local relay that checks the current turn and the user's model list for each request. A shared service account or a password login cannot grant script access.
 
-Use `GET /models` to discover available models. The relay accepts `POST` requests to `/responses`, `/chat/completions`, `/messages`, `/embeddings`, `/images/generations`, `/images/edits` and `/audio/transcriptions`. Use multipart form data for edits and transcriptions. Scripts handle their own output files. Use `generate_image` for a private preview in the transcript.
+Use `GET /models` to discover available models. Scripts can call any inference endpoint the gateway serves, including `/videos`, `/audio/speech` and `/rerank`. Provider passthroughs such as `/fal_ai` also work from the same host without `/v1`. LiteLLM decides which routes count as inference, so new endpoints need no Moyai update. Sign-in through your own identity provider carries the user's full gateway role, so for routes beyond chat, embeddings, images and transcription Moyai uses a one-hour LiteLLM key limited to inference (`key_type: llm_api`). Those users must be allowed to create keys: LiteLLM denies this to team members by default, so grant the team the `/key/generate` member permission. LiteLLM can also require `allowed_passthrough_routes` on the team for a passthrough. The key appears in LiteLLM as `moyai-scripts-…` and never enters the sandbox. MCP and gateway administration are never available here. Realtime WebSockets are not supported. Scripts handle their own output files. Use `generate_image` for a private preview in the transcript.
 
 ## Slack workspace bot
 
@@ -301,7 +305,7 @@ If your profile is already linked and Moyai asks you to sign in again, choose **
 
 Linked teammates in the channel can direct your session by default. To keep a session to yourself, choose **Only me** under **Who can steer my Slack threads**; then reply `@Moyai allow @teammate` or `@Moyai revoke @teammate` to change access in one thread. Teammates work in your session with your enabled tools. You keep control of approvals.
 
-In a Slack thread, send `!model` or `@Moyai !model` to see the current harness and model. Use `!model <model-id>` to change the model for the next turn and for new web and Slack sessions. Use `!harness <harness> [model-id]` to continue the thread in a linked session with another harness. Only the session owner can change the harness or model. Send `!help` for the full list. Slack may intercept slash commands. Moyai passes slash text it receives to the harness as a prompt.
+In a Slack thread, send `!model` or `@Moyai !model` to see the current harness and model. Use `!model <model-id>` to change the model for the next turn and for new web and Slack sessions. Use `!harness <harness> [model-id]` to continue the thread in a linked session with another harness. Only the session owner can change the harness or model. Send `!help` for the full list. Every command also takes `/` when you tag Moyai, for example `@Moyai /model`. Slack intercepts a bare `/model`, so use `!model` there. Other slash text, such as `@Moyai /review`, goes to the harness as a prompt.
 
 In the web composer, type `!help` or `/help` to see the available commands. Both prefixes work for `!model`, `!harness` and `!flag <what you expected>`. Use `!profile`, `!allow` and `!revoke` in Slack.
 
@@ -321,6 +325,31 @@ If a mention starts a session in an existing thread, Moyai includes a bounded ex
 
 For deployment operators: the Slack callback needs Moyai's public HTTPS URL, and Slack must be able to POST to `/hooks/slack/events` without interactive proxy authentication. PostgreSQL and a persistent `MOYAI_SESSION_SECRET` are required for encrypted storage. To supply an app ahead of time, optionally set `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, and `SLACK_SIGNING_SECRET` on the server. No Slack environment variables are needed when setting up an app in Moyai.
 
+### Microsoft Teams (preview)
+
+Moyai can also run as a Microsoft Teams bot. Teams needs PostgreSQL, `MOYAI_SESSION_SECRET`, and Moyai on a public HTTPS URL.
+
+**Add to Microsoft Teams.** An admin opens **Settings → Microsoft Teams** (or **Integrations**) and chooses **Add to Microsoft Teams**. Moyai shows a code; the admin copies it, signs in at microsoft.com/devicelogin, and approves Moyai for the organization. Moyai then, with that sign-in:
+
+1. creates a single-tenant Entra app for the bot, a client secret and its service principal (Microsoft Graph);
+2. registers a free (F0) Azure Bot in a `moyai` resource group, with the messaging endpoint `https://<moyai>/hooks/teams/messages`, and turns on its Microsoft Teams channel (Azure Resource Manager). If the admin has more than one Azure subscription, Moyai asks which to use;
+3. adds the Moyai app to the organization's Teams app catalog;
+4. checks the bot with Microsoft, stores its credentials encrypted, and starts answering without a restart.
+
+It ends with **Open in Teams**. The admin needs to be able to consent for the organization and create app registrations (Global Administrator, or Cloud Application Administrator with Teams Administrator), and Contributor on an Azure subscription. Without Teams admin rights, the bot is still connected and Moyai offers the app package to upload instead. If a step fails, Moyai removes what it created and saves nothing. Tenants whose Conditional Access blocks the device code flow need the manual setup below.
+
+Sign-in uses BerriAI's multi-tenant public client app, because each self-hosted Moyai has its own URL and can't have a redirect URI registered for it. A deployment can use its own app instead with `MOYAI_TEAMS_SETUP_CLIENT_ID`. That app needs:
+
+- Supported account types: **Accounts in any organizational directory (multitenant)**.
+- Authentication → **Allow public client flows: Yes** (device code flow). No redirect URI or client secret.
+- API permissions, all **delegated**: Microsoft Graph `Application.ReadWrite.All`, `AppCatalog.ReadWrite.All`, `offline_access`; Azure Service Management `user_impersonation`. Each customer's admin consents to them during sign-in.
+
+**Use an existing Azure Bot.** Under **Advanced**, an admin can instead create a single-tenant Azure Bot with the Microsoft Teams channel, copy the messaging endpoint into it, and enter the Microsoft app ID, tenant ID and client secret value. Choose **App package** to download the Teams app and upload it as a custom app.
+
+Enter a new secret for the same app and tenant to rotate it. Changing the app or tenant ID means everyone links again. Instead of the in-app setup, a deployment can set `TEAMS_APP_ID`, `TEAMS_APP_PASSWORD`, and optionally `TEAMS_TENANT_ID` and `TEAMS_ALLOWED_TENANTS` on the server; settings saved in Moyai take precedence.
+
+In Teams, mention Moyai in a channel or chat, or DM it. Moyai replies in the same chat or reply chain. Send `link` to the bot in a DM to get a private code, then open **Integrations → Link Microsoft Teams** in Moyai and paste it. Send `unlink` to remove it. If your Moyai sign-in lapses, the bot sends a button that signs you back in. Approval requests link back to Moyai.
+
 ## Accounts, roles, and single sign-on
 
 See [Connect Okta](docs/connect-okta.md) for single sign-on and [Add users and teams](docs/users-and-teams.md).
@@ -338,6 +367,8 @@ On a new install, the first visitor sees **Set up Moyai** and creates the platfo
 **Settings → Single sign-on** connects an OIDC identity provider such as Okta. Create an OIDC app with the redirect URI shown on the page (`/auth/oidc/callback`), then enter the issuer URL, client ID, and client secret. Moyai checks the issuer's discovery document before saving and stores the client secret encrypted in PostgreSQL. From then on, anyone who opens Moyai goes straight to the identity provider. The password form stays at `/?local` for admins. Moyai uses Authorization Code with S256 PKCE and `nonce`, and verifies ID tokens against `jwks_uri`. Configure your identity provider to include the team claim (default `groups`) in the ID token with the LiteLLM team ID. If discovery advertises a scope with the same name as the claim, Moyai requests it automatically.
 
 **Settings → Users** lists everyone who can sign in. People who sign in with SSO for the first time join as members of the team in their claim. Admins can add password accounts, change roles, reset passwords, and disable or remove people. Moyai always keeps at least one active admin. Every user can see their team and its members under **Settings → Members**, and **Settings → Roles & permissions** lists what admins and members can do.
+
+**Settings → Telemetry** controls anonymous usage telemetry, which is on by default. Once a day, starting 24 hours after install, Moyai sends one event with counts of AI gateway, MCP gateway and skills usage. It sends no personal data and no prompts. See [packages/server/src/telemetry/README.md](packages/server/src/telemetry/README.md) for the exact payload.
 
 Roles come only from Moyai's user directory, in every sign-in mode. In `litellm` and `proxy` modes, new people also join as members, and the first person to complete setup becomes the admin.
 

@@ -5,7 +5,7 @@
 1. In your existing GitHub App's settings, set the callback URL to your Moyai public URL followed by `/api/github/oauth/callback`. Set the post-installation setup URL to the same public URL followed by `/api/github/install/callback`. Leave **Request user authorization (OAuth) during installation** unchecked so GitHub uses the setup URL; Moyai requests authorization after that step.
 2. As a Moyai administrator, open **Settings > Organization > GitHub > Configure existing GitHub App**. Enter your app's Client ID, client secret, and private key (the contents of the PEM file), then choose **Save credentials**.
 3. If the app is already installed in your GitHub organization, Moyai detects it when you save credentials or refresh GitHub access. Otherwise, choose **Install GitHub App**. On GitHub, select the organization and choose **All repositories** or **Only select repositories**. Authorize the app if prompted so Moyai can verify the installation. If GitHub offers **Request** instead of **Install**, an organization owner must approve it.
-4. Moyai returns you to **Settings > GitHub** and shows the connected organization. Choose **Connect another organization** to repeat the installation for another organization. Use **Update credentials** if you rotate the client secret or private key for the same app.
+4. Moyai returns you to **Settings > Git** and shows the connected organization. Choose **Connect another organization** to repeat the installation for another organization. Use **Update credentials** if you rotate the client secret or private key for the same app.
 
 Moyai never creates a GitHub App. It verifies your existing app and saves its credentials encrypted in the existing database. The app needs Metadata read and Contents read, plus Contents write and Pull requests write if harnesses need to push and open pull requests. The flow supports GitHub.com organizations, not personal repository installations or GitHub Enterprise Server.
 
@@ -13,7 +13,7 @@ Use the deployment's existing database, secure browser authentication, and publi
 
 ## Link your GitHub account
 
-In **Settings > GitHub**, click **Link account** and authorize on GitHub to have Moyai push and open pull requests as you. Back in Moyai, confirm your GitHub username and click **View repositories**. The list includes repositories both granted to the Moyai app in a connected organization and accessible to your GitHub user. When the requester has no usable GitHub account link, Moyai acts as the existing GitHub App and can access repositories granted to its active installations.
+In **Settings > Git**, click **Link account** and authorize on GitHub to have Moyai push and open pull requests as you. Back in Moyai, confirm your GitHub username and click **View repositories**. The list includes repositories both granted to the Moyai app in a connected organization and accessible to your GitHub user. When the requester has no usable GitHub account link, Moyai acts as the existing GitHub App and can access repositories granted to its active installations.
 
 Describe a repository task in a session; there is no repository picker required to start. A simple checkout and README summary verifies runner network access, Git authentication, and Contents permissions. When the session finishes a turn, its header shows the GitHub checkout, branch, worktree status, last commit, and commits ahead of the locally known upstream or default branch. Click the indicator to refresh it. Paused sessions show Git status again after the workspace resumes.
 
@@ -26,6 +26,16 @@ Select **Disconnect** to remove the GitHub account link from Moyai. To revoke au
 ## Receive GitHub webhooks
 
 To enable GitHub watches and pull request review updates, open **Settings > Organization > GitHub > Set up webhook** as a Moyai administrator. Copy the webhook URL into your GitHub App, enable JSON deliveries, and subscribe to the events listed in Moyai. Choose **Generate secret**, then copy the new secret into your GitHub App before closing the dialog. Moyai encrypts it and won't show it again. If your GitHub App already has a signing secret, choose **Use an existing secret** instead. To rotate or clear it, choose **Manage webhook**. Changes take effect without a restart. If you previously supplied the signing secret through the deployment, save it in Moyai before relying on webhook delivery after upgrading.
+
+### Watch GitHub issues with a bot
+
+1. In your GitHub App on GitHub, enable **Issues** events and grant the app at least **Issues: Read** on the repositories it should watch. Reuse the webhook URL and signing secret you already configured in Moyai. There is no separate Moyai admin opt-in for each repository.
+2. Create a bot from the **GitHub Issues** template and open its private chat. For example, ask: “Watch `my-org/my-repo` for opened or reopened issues labeled `bug`. Summarize each report and flag any missing reproduction steps.” The bot saves a rule like `Watch GitHub issues in my-org/my-repo when opened, reopened with label "bug"` in its standing instructions. Ask it to change or remove a rule from the same chat.
+3. Open a matching issue on GitHub. The bot starts a background task with the issue snapshot if its owner has access under the existing GitHub connection. These tasks do not inherit the owner's interactive GitHub credentials; continue in a signed-in turn to inspect the repository or publish changes.
+
+Supported actions are `opened`, `reopened`, `edited`, `labeled`, `unlabeled`, `assigned`, `unassigned`, and `closed`. Omitting the label matches any issue. For `labeled` and `unlabeled`, the filter matches the label that changed.
+
+If a delivery fails because a bot is at its task limit or its owner needs to sign back into Moyai, redeliver it from the GitHub App's delivery history once the bot can start work. GitHub does not automatically retry failed webhook deliveries.
 
 ## Optional deployment overrides
 

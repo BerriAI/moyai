@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto"
 import { Cron } from "croner"
-import type { Run, Session } from "@moyai/shared"
+import type { OrchestrationToolErrorClass, Run, Session } from "@moyai/shared"
 import { GitHubAccessError } from "../github.js"
 import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
+import { wakePrefix } from "./tasks.js"
 
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
+export class SessionWakeError extends Error {
+  constructor(readonly errorClass: OrchestrationToolErrorClass, message: string) { super(message) }
+}
 export type Watch = {
   repository: string
   prNumber: number
@@ -42,7 +46,7 @@ export type SessionWake = {
 export type WakeQuery = { sessionId: string } | { userId: string } | { pullRequest: string } | { ciRepository: string } | { due: string }
 
 function nextTime(expression: string, timezone: string, now: Date) {
-  if (expression.split(/\s+/).length !== 5) throw new Error("Use a five-field cron expression.")
+  if (expression.split(/\s+/).length !== 5) throw new SessionWakeError("orchestration.invalid_schedule", "Use a five-field cron expression.")
   try {
     new Intl.DateTimeFormat("en", { timeZone: timezone })
     const job = new Cron(expression, { timezone, paused: true })
@@ -50,8 +54,8 @@ function nextTime(expression: string, timezone: string, now: Date) {
       const next = job.nextRun(now)
       if (next) return next.toISOString()
     } finally { job.stop() }
-  } catch { throw new Error("Check the cron expression and IANA timezone.") }
-  throw new Error("This schedule has no future occurrences.")
+  } catch { throw new SessionWakeError("orchestration.invalid_schedule", "Check the cron expression and IANA timezone.") }
+  throw new SessionWakeError("orchestration.invalid_schedule", "This schedule has no future occurrences.")
 }
 
 function summary({ id, prompt, dueAt, cron, timezone, watch, slack }: SessionWake) {
@@ -103,11 +107,14 @@ export class SessionWakes {
       const live = await tx.getRun(run.id)
       if (!live || live.sessionId !== current.id || live.finishedAt || current.status === "archived" ||
         current.userId !== caller.userId || current.teamId !== caller.teamId ||
-        !["running", "waiting_approval"].includes(live.status)) throw new Error("This turn has ended.")
+        !["running", "waiting_approval"].includes(live.status)) throw new SessionWakeError("orchestration.turn_ended", "This turn has ended.")
       const turn = await tx.turnStart(current.id, run.id)
       const source = turn?.source as Record<string, string> | undefined
-      if (source && (source.kind !== "slack" || source.ownerId || !source.linkId || !source.senderId)) {
-        throw new Error("Only the originating account can manage scheduled tasks.")
+      if (
+        (source && (source.kind !== "slack" || source.ownerId || !source.linkId || !source.senderId))
+        || (await tx.listGatewayGrants(`slack:turn:${run.id}:participant:`)).length > 0
+      ) {
+        throw new SessionWakeError("orchestration.scope_denied", "Only the originating account can manage scheduled tasks.")
       }
       const rows = await tx.sessionWakes({ sessionId: current.id })
       // An owner in the web chat can also stop their Slack timers. Neither
@@ -116,9 +123,11 @@ export class SessionWakes {
       const slack = source ? {
         linkId: source.linkId, senderId: source.senderId, channel: source.channel, threadTs: source.threadTs,
       } : false
-      // Background wakes and delegated followups may schedule timers, but only a
-      // turn the owner started can mint a timer that keeps the owner's access.
-      const authorized = !!turn && !turn.background && !turn.taskOrigin
+      // Any background turn may schedule timers, but only the owner's own turn,
+      // or a timer wake that already runs with the owner's access, can mint one
+      // that keeps it. GitHub watch wakes and delegated results never do.
+      const ownerWake = live.operationKey.startsWith(wakePrefix) && turn?.interactive === true
+      const authorized = !!turn && (!turn.background || ownerWake) && !turn.taskOrigin
         && live.initiatorUserId === current.userId && live.initiatorSource === (source ? "slack" : "web")
       const visible = rows.filter(w => {
         if (w.userId !== current.userId || w.teamId !== current.teamId) return false
@@ -145,7 +154,9 @@ export class SessionWakes {
 
   cancel(session: Session, run: Run, id: string) {
     return this.edit(session, run, async (tx, rows) => {
-      if (!rows.some(row => row.id === id)) throw new Error("No such scheduled task in this session.")
+      if (!rows.some(row => row.id === id)) {
+        throw new SessionWakeError("orchestration.not_found_or_inaccessible", "No such scheduled task in this session.")
+      }
       await tx.removeWake(session.id, id)
       return { cancelled: id }
     })
@@ -154,20 +165,24 @@ export class SessionWakes {
   schedule(session: Session, run: Run, prompt: string, schedule: Schedule, now = new Date()) {
     const { at, delaySeconds, cron, timezone = "UTC" } = schedule
     if ([at, delaySeconds, cron].filter(v => v !== undefined).length !== 1 || (!cron && schedule.timezone)) {
-      throw new Error("Choose exactly one of at, delaySeconds or cron. Only cron uses timezone.")
+      throw new SessionWakeError("orchestration.invalid_schedule", "Choose exactly one of at, delaySeconds or cron. Only cron uses timezone.")
     }
     if (cron) return this.save(session, run, prompt, { cron, timezone, dueAt: nextTime(cron, timezone, now) })
     const when = at ? Date.parse(at) : now.getTime() + delaySeconds! * 1000
-    if (!Number.isFinite(new Date(when).getTime()) || when <= now.getTime()) throw new Error("Choose a future time.")
+    if (!Number.isFinite(new Date(when).getTime()) || when <= now.getTime()) {
+      throw new SessionWakeError("orchestration.invalid_schedule", "Choose a future time.")
+    }
     return this.save(session, run, prompt, { dueAt: new Date(when).toISOString(), delaySeconds })
   }
 
   async watch(session: Session, run: Run, prompt: string, watch: Watch) {
-    if (watch.checkName && watch.event !== "ci_completed") throw new Error("Only CI watches accept checkName.")
+    if (watch.checkName && watch.event !== "ci_completed") {
+      throw new SessionWakeError("orchestration.invalid_schedule", "Only CI watches accept checkName.")
+    }
     const repository = watch.repository.toLowerCase()
     const pr = await this.github.sessionPullRequestDetails(session.userId, repository, watch.prNumber)
-      .catch(() => { throw new Error("Could not verify access to that pull request.") })
-    if (pr.state !== "open") throw new Error("Choose an open pull request.")
+      .catch(() => { throw new SessionWakeError("orchestration.pr_access_unverified", "Could not verify access to that pull request.") })
+    if (pr.state !== "open") throw new SessionWakeError("orchestration.pr_closed", "Choose an open pull request.")
     return this.save(session, run, prompt, { dueAt: null, watch: { ...watch, repository } })
   }
 

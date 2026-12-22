@@ -16,6 +16,10 @@ export const GatewayMcpServerSchema = z.object({
   /** This account's authorization state, for servers whose authType needs a per-user sign-in. */
   authStatus: z.enum(["connected", "needs_auth", "expired"]).optional(),
   logoUrl: z.string().optional(),
+  /** From the gateway catalog, when the server matches an entry. */
+  category: z.string().optional(),
+  /** simple-icons slug from the gateway catalog. */
+  icon: z.string().optional(),
   // Per-user gateway connection state. "needed" means the user has not
   // connected this server on the gateway, so its tools are left out of
   // sessions. Absent for servers without per-user auth or when unknown.
@@ -83,7 +87,9 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
-export const BotVisibility = z.enum(["private", "team", "organization"])
+// Team and organization shares are chat-only. Public also lets members edit general settings.
+export const BotVisibility = z.enum(["private", "team", "organization", "public"])
+export type BotChatAccessChange = { addEmail: string } | { removeUserId: string }
 
 // Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
 export function isMcpHeaderId(id: string) {
@@ -108,25 +114,50 @@ export const BotMcpAccessSchema = z.union([
 ])
 export type BotMcpAccess = z.infer<typeof BotMcpAccessSchema>
 
-export const BotSchema = z.object({
-  id: z.string(),
+// What members of a public bot may edit.
+const generalSettings = {
   name: z.string().trim().min(1, "Enter a bot name."),
   description: z.string().default(""),
   avatarIcon: z.enum([...botAvatarPresets, "code", "terminal", "shield", "sparkles", "workflow"]).default("moyai"),
   avatarColor: z.enum(botAvatarColors).default("original"),
+  systemPrompt: z.string().default(""),
+}
+
+export const BotGitHubIdentity = z.enum(["owner", "app"])
+export type BotGitHubIdentity = z.infer<typeof BotGitHubIdentity>
+
+export const BotSchema = z.object({
+  id: z.string(),
+  ...generalSettings,
   ownerId: z.string(),
   visibility: BotVisibility.optional(),
+  chatGuests: z.array(z.object({ userId: z.string(), email: z.string() })).optional(),
+  // The general settings as members of a public bot last saved them, with their
+  // own version. A member's save never changes the bot's own fields, so nothing
+  // that runs as the owner reads a member's text or loses to a member's save.
+  workspaceEdit: z.object({ ...generalSettings, updatedAt: z.string() }).nullish(),
   mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),
-  systemPrompt: z.string().default(""),
   maxChildSessions: z.number().int().min(0).default(5),
+  // Who GitHub sees when this bot's automation runs call GitHub tools: the
+  // bot owner's linked account, or the Moyai GitHub App.
+  githubIdentity: BotGitHubIdentity.optional(),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),
 })
 export type Bot = z.infer<typeof BotSchema>
+
+export function canEditBot(bot: Bot, userId: string) {
+  return bot.ownerId === userId || (bot.enabled && bot.visibility === "public")
+}
+
+/** The bot as everyone except its owner sees and runs it. */
+export function sharedBot(bot: Bot): Bot {
+  return bot.visibility === "public" && bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
+}
 
 export function botAvatarPreset(icon: Bot["avatarIcon"]): BotAvatarPreset {
   switch (icon) {
@@ -207,3 +238,36 @@ export const LiveSessionWakeSchema = z.object({
   destination: z.enum(["slack", "session"]),
 })
 export type LiveSessionWake = z.infer<typeof LiveSessionWakeSchema>
+
+/** The Microsoft Teams bot an admin connected in Settings. Never includes the client secret. */
+export interface TeamsStatus {
+  /** The saved credentials' revision; null while nothing is saved in Moyai. */
+  revision: string | null
+  clientId?: string
+  tenantId?: string
+  /** Nothing is saved, and the server's TEAMS_* values run the bot. */
+  deployment: boolean
+  /** The Azure Bot's messaging endpoint. */
+  endpoint: string
+  /** "Add to Microsoft Teams" can set the bot up from a Microsoft sign-in. False when this server can't offer it. */
+  oneClick?: boolean
+}
+
+/** An Azure subscription the signed-in admin can create the Azure Bot in. */
+export interface TeamsSubscription {
+  id: string
+  name: string
+}
+
+/**
+ * One "Add to Microsoft Teams" run. The admin signs in with a device code, Moyai
+ * creates the bot and publishes the app, then the admin opens it in Teams.
+ */
+export type TeamsSetupView = { id: string } & (
+  | { state: "sign_in"; userCode: string; verificationUri: string; expiresAt: string }
+  | { state: "choose_subscription"; subscriptions: TeamsSubscription[] }
+  | { state: "working"; step: string }
+  /** `teamsUrl` opens the app in Teams. Null when the admin couldn't publish to the org catalog: download the package instead. */
+  | { state: "done"; status: TeamsStatus; teamsUrl: string | null }
+  | { state: "failed"; error: string }
+)

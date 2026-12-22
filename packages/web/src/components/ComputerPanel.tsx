@@ -66,7 +66,7 @@ export function ComputerPanel({ computer, session }: { computer: Computer; sessi
           <strong>{request.signIn ? "Sign in to continue" : "Your help is needed"}</strong>
           <p>{request.reason}</p>
           <p className="muted">Capture is paused. {request.signIn
-            ? "Close any password prompts before confirming."
+            ? "Close any private sign-in prompts before confirming or cancelling."
             : "The harness will wait until you confirm or cancel."}</p>
           <div>
             <Button disabled={busy || connecting} onClick={() => void finish("confirm")}>{request.signIn ? "I’m signed in" : "Done, continue"}</Button>
