@@ -64,6 +64,11 @@ test("a linked page follows the message that linked it, not later messages or pr
     event("assistant_delta", { text: "Saved under /artifacts/" }), event("tool_call", { callId: "a", name: "read" }),
     event("assistant_message", { text: id + " is the run." }),
   ]), ["Saved under /artifacts/", "activity", id + " is the run."], "separate replies never form a link")
+  for (const source of [{ sourceRunId: "first" }, {}]) assert.deepEqual(kinds([
+    event("assistant_message", { ...source, text: start }, null), event("user_message", { text: "Next" }, null),
+    event("assistant_message", { ...(source.sourceRunId && { sourceRunId: "second" }), text: end }, null),
+    event("assistant_message", { text: link }, "third"),
+  ]), [start, "Next", end, link, "page"], "copied turns stay separate")
 })
 
 test("keeps links from visible streamed text after interruption or failure", () => {

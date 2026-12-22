@@ -76,6 +76,11 @@ const messageKey = (id: string) => `message:${id}`
 const activityKey = (id: string) => `activity:${id}`
 const pageKey = (id: string) => `page:${id}`
 
+// Copied transcripts have no run of their own and keep the original one in the payload.
+function eventTurn({ runId, payload }: SessionEvent) {
+  return runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
+}
+
 function artifactLinks(text: string) {
   return Array.from(text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi),
     match => match[1].toLowerCase())
@@ -288,7 +293,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (!["user_message", "generated_image", "shared_file", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
-    const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
+    const turnId = eventTurn(event)
     const terminal = kind === "assistant_message" || kind === "error" ||
       (kind === "status" && ["idle", "error", "interrupted"].includes(String(payload.status)))
     const queueState = terminal ? "finished"
@@ -474,11 +479,12 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     // A page that was only linked follows the first reply that linked it.
     const linked = new Map(mentioned)
     // A steer can split a link across two rows, so search each row with the end of the run's previous one.
-    const tails = new Map<string | null, string>()
+    const tails = new Map<string, string>()
     const placed = visible.flatMap((item): (typeof item)[] => {
       if (!linked.size || item.kind !== "message" || !item.event.kind.startsWith("assistant_")) return [item]
-      const text = (tails.get(item.event.runId) ?? "") + item.text
-      tails.set(item.event.runId, text.slice(-64))
+      const turnId = eventTurn(item.event)
+      const text = (turnId && tails.get(turnId) || "") + item.text
+      if (turnId) tails.set(turnId, text.slice(-64))
       return [item, ...artifactLinks(text).flatMap(artifactId => {
         const id = linked.get(artifactId)
         return id && linked.delete(artifactId) ? [{ kind: "page" as const, id, artifactId }] : []
