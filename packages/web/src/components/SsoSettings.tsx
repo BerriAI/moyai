@@ -4,7 +4,7 @@ import type { GatewayAuthMethod, SsoSettingsView } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { DEFAULT_SSO_SCOPES, DEFAULT_SSO_TEAM_CLAIM, TENANT_ID_PATTERN, entraConnection, entraFields, savedProvider, type SsoProvider } from "../ssoProviders"
-import { ConnectEntra, EntraConnection, type EntraConnected } from "./ConnectEntra"
+import { ConnectEntra, EntraConnection } from "./ConnectEntra"
 import { CopyValue, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage, useLoad } from "./ManagementUI"
 import "./sso.css"
 
@@ -128,7 +128,6 @@ export function SsoSettings() {
   const { data: gateway, error: gatewayError } = useLoad(api.gatewaySettings)
   const [picked, setPicked] = React.useState<SsoProvider | "choose">()
   const [manual, setManual] = React.useState(false)
-  const [connected, setConnected] = React.useState<EntraConnected>()
   const [justEnabled, setJustEnabled] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
   const [saveError, setSaveError] = React.useState("")
@@ -145,7 +144,7 @@ export function SsoSettings() {
     : settings
 
   function show(next?: SsoProvider | "choose") {
-    setPicked(next); setManual(false); setConnected(undefined); setSaveError(""); setSaved(false); setJustEnabled(false)
+    setPicked(next); setManual(false); setSaveError(""); setSaved(false); setJustEnabled(false)
   }
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -162,7 +161,7 @@ export function SsoSettings() {
         // The form shows no saved secret while switching, so a blank one must not keep the old value.
         removeClientSecret: form.get("removeClientSecret") === "on" || (switching && !clientSecret),
       })
-      setJustEnabled(!settings?.configured); setSaved(true); setData(next); setPicked(undefined); setConnected(undefined)
+      setJustEnabled(!settings?.configured); setSaved(true); setData(next); setPicked(undefined)
     } catch (err) { setSaveError(errorMessage(err)) } finally { setBusy(false) }
   }
 
@@ -196,8 +195,8 @@ export function SsoSettings() {
         <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => show("choose")}>Change provider</Button>
       </div>
       {guided && (picked
-        ? <ConnectEntra onManual={() => setManual(true)} onConnected={result => { show(); setConnected(result); setData(result.settings) }} />
-        : <EntraConnection settings={settings} result={connected} busy={busy} onEdit={() => setManual(true)} onRemove={askRemove} />)}
+        ? <ConnectEntra method={gateway?.method} onManual={() => setManual(true)} onConnected={next => { show(); setData(next) }} />
+        : <EntraConnection settings={settings} method={gateway?.method} busy={busy} onEdit={() => setManual(true)} onRemove={askRemove} />)}
       {!guided && <form className="settings-card" onSubmit={save} key={`${provider}:${settings.updatedAt ?? "new"}`}>
         <ol className="sso-steps">
           {provider === "entra" ? <EntraSteps settings={values} method={gateway?.method} /> : <OidcSteps provider={provider} settings={values} />}

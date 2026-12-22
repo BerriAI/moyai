@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import { z } from "zod"
-import type { EntraConnectResult, EntraConnectStart } from "@moyai/shared"
+import type { EntraAppDetails, EntraConnectResult, EntraConnectStart } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import { SecretBox } from "../workspace/messages.js"
 import { AccountError } from "./accounts.js"
@@ -33,7 +33,7 @@ const DeviceCode = z.object({
 const Tokens = z.object({ access_token: z.string(), id_token: z.string() })
 const TokenError = z.object({ error: z.string(), error_codes: z.array(z.number()).optional() })
 const Created = z.object({ id: z.string(), appId: z.string() })
-const Attempt = z.object({ deviceCode: z.string(), userId: z.string(), expires: z.number() })
+const Attempt = z.object({ deviceCode: z.string(), userId: z.string(), expires: z.number(), revision: z.string().nullable() })
 
 export const EntraFinishInput = z.object({ attempt: z.string().min(1).max(8192) })
 
@@ -54,7 +54,7 @@ export class EntraSetup {
   private readonly box: SecretBox
 
   constructor(
-    config: AppConfig, private readonly sso: Pick<SsoConfiguration, "callbackUrl" | "save">,
+    config: AppConfig, private readonly sso: Pick<SsoConfiguration, "callbackUrl" | "save" | "view">,
     /** Whether people call LiteLLM with their own token, which needs a second app for LiteLLM. */
     private readonly tokenExchange: () => Promise<boolean>,
     private readonly fetcher: typeof fetch = (...args) => fetch(...args),
@@ -64,6 +64,7 @@ export class EntraSetup {
   }
 
   async start(userId: string): Promise<EntraConnectStart> {
+    const { updatedAt: revision } = await this.sso.view()
     const response = await this.form("/devicecode", { client_id: SETUP_CLIENT_ID, scope: SETUP_SCOPES })
     if (!response.ok) throw new AccountError("Microsoft did not start the sign-in. Try again.", 502)
     const code = DeviceCode.parse(await response.json())
@@ -72,11 +73,12 @@ export class EntraSetup {
       userCode: code.user_code,
       verificationUrl: code.verification_uri,
       intervalSeconds: code.interval,
-      attempt: this.box.seal(PURPOSE, { deviceCode: code.device_code, userId, expires } satisfies z.infer<typeof Attempt>),
+      attempt: this.box.seal(PURPOSE, { deviceCode: code.device_code, userId, expires, revision } satisfies z.infer<typeof Attempt>),
     }
   }
 
-  async finish(userId: string, sealed: string): Promise<EntraConnectResult> {
+  /** `signal` aborts when the admin leaves the page, so an abandoned attempt creates and saves nothing. */
+  async finish(userId: string, sealed: string, signal: AbortSignal): Promise<EntraConnectResult> {
     const attempt = Attempt.safeParse(this.box.open(PURPOSE, sealed))
     if (!attempt.success || attempt.data.userId !== userId || attempt.data.expires <= Date.now()) {
       throw new AccountError("This code expired. Get a new one.", 410)
@@ -95,14 +97,14 @@ export class EntraSetup {
       throw new AccountError("Microsoft blocked this sign-in. Your organization may not allow device codes. Enter the details by hand instead.", 409)
     }
     const tokens = Tokens.parse(await response.json())
-    return this.connect(tokens.access_token, tenantOf(tokens.id_token))
+    return this.connect(tokens.access_token, tenantOf(tokens.id_token), attempt.data.revision, signal)
   }
 
-  private async connect(token: string, tenantId: string): Promise<EntraConnectResult> {
+  private async connect(token: string, tenantId: string, revision: string | null, signal: AbortSignal): Promise<EntraConnectResult> {
     const created: string[] = []
     try {
-      const api = await this.tokenExchange() ? await this.createApi(token, created) : undefined
-      const app = await this.createApp(token, created, {
+      const api = await this.tokenExchange() ? await this.createApi(token, created, signal) : undefined
+      const app = await this.createApp(token, created, signal, {
         displayName: "Moyai",
         web: { redirectUris: [this.sso.callbackUrl] },
         requiredResourceAccess: [
@@ -110,20 +112,13 @@ export class EntraSetup {
           ...(api ? [{ resourceAppId: api.appId, resourceAccess: [{ id: api.scopeId, type: "Scope" }] }] : []),
         ],
       })
-      const graph = z.object({ id: z.string() }).parse(await this.graph(token, "GET", `/servicePrincipals(appId='${GRAPH_APP_ID}')?$select=id`))
-      await this.consent(token, app.principalId, graph.id, DEFAULT_SCOPES)
-      if (api) await this.consent(token, app.principalId, api.principalId, API_SCOPE)
+      const graph = z.object({ id: z.string() }).parse(await this.graph(token, "GET", `/servicePrincipals(appId='${GRAPH_APP_ID}')?$select=id`, undefined, signal))
+      await this.consent(token, signal, app.principalId, graph.id, DEFAULT_SCOPES)
+      if (api) await this.consent(token, signal, app.principalId, api.principalId, API_SCOPE)
       const secret = z.object({ secretText: z.string(), endDateTime: z.string() })
-        .parse(await this.graph(token, "POST", `/applications/${app.id}/addPassword`, { passwordCredential: { displayName: "Moyai" } }))
-      const settings = await this.sso.save({
-        issuer: `https://login.microsoftonline.com/${tenantId}/v2.0`,
-        clientId: app.appId,
-        clientSecret: secret.secretText,
-        scopes: api ? `${DEFAULT_SCOPES} api://${api.appId}/${API_SCOPE}` : DEFAULT_SCOPES,
-        teamClaim: DEFAULT_TEAM_CLAIM,
-      })
-      return {
-        status: "connected", settings, assignUrl: assignUrl(app), secretExpiresAt: secret.endDateTime,
+        .parse(await this.graph(token, "POST", `/applications/${app.id}/addPassword`, { passwordCredential: { displayName: "Moyai" } }, signal))
+      const details: EntraAppDetails = {
+        assignUrl: assignUrl(app), secretExpiresAt: secret.endDateTime,
         ...(api && { api: {
           assignUrl: assignUrl(api),
           environment: [
@@ -133,6 +128,14 @@ export class EntraSetup {
           ].join("\n"),
         } }),
       }
+      const settings = await this.sso.save({
+        issuer: `https://login.microsoftonline.com/${tenantId}/v2.0`,
+        clientId: app.appId,
+        clientSecret: secret.secretText,
+        scopes: api ? `${DEFAULT_SCOPES} api://${api.appId}/${API_SCOPE}` : DEFAULT_SCOPES,
+        teamClaim: DEFAULT_TEAM_CLAIM,
+      }, { details, revision, signal })
+      return { status: "connected", settings }
     } catch (error) {
       // Leave nothing half-configured in the customer's tenant.
       for (const id of created.reverse()) {
@@ -144,9 +147,9 @@ export class EntraSetup {
     }
   }
 
-  private async createApi(token: string, created: string[]) {
+  private async createApi(token: string, created: string[], signal: AbortSignal) {
     const scopeId = randomUUID()
-    const app = await this.createApp(token, created, {
+    const app = await this.createApp(token, created, signal, {
       displayName: "Moyai LiteLLM API",
       api: {
         requestedAccessTokenVersion: 2,
@@ -157,11 +160,11 @@ export class EntraSetup {
         }],
       },
     })
-    await this.graph(token, "PATCH", `/applications/${app.id}`, { identifierUris: [`api://${app.appId}`] })
+    await this.graph(token, "PATCH", `/applications/${app.id}`, { identifierUris: [`api://${app.appId}`] }, signal)
     return { ...app, scopeId }
   }
 
-  private async createApp(token: string, created: string[], body: Record<string, unknown>) {
+  private async createApp(token: string, created: string[], signal: AbortSignal, body: Record<string, unknown>) {
     const claims = [{ name: "email" }, { name: "groups" }]
     const app = Created.parse(await this.graph(token, "POST", "/applications", {
       signInAudience: "AzureADMyOrg",
@@ -169,21 +172,22 @@ export class EntraSetup {
       groupMembershipClaims: "ApplicationGroup",
       optionalClaims: { idToken: claims, accessToken: claims },
       ...body,
-    }))
+    }, signal))
     created.push(app.id)
     const principal = Created.parse(await this.graph(token, "POST", "/servicePrincipals", {
       appId: app.appId, appRoleAssignmentRequired: true, tags: ["WindowsAzureActiveDirectoryIntegratedApp"],
-    }))
+    }, signal))
     return { ...app, principalId: principal.id }
   }
 
-  private consent(token: string, clientId: string, resourceId: string, scope: string) {
-    return this.graph(token, "POST", "/oauth2PermissionGrants", { clientId, consentType: "AllPrincipals", resourceId, scope })
+  private consent(token: string, signal: AbortSignal, clientId: string, resourceId: string, scope: string) {
+    return this.graph(token, "POST", "/oauth2PermissionGrants", { clientId, consentType: "AllPrincipals", resourceId, scope }, signal)
   }
 
   /** New directory objects take a few seconds to reach every Graph replica, which answers 400 or 404 until then. */
-  private async graph(token: string, method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: object): Promise<unknown> {
+  private async graph(token: string, method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: object, signal?: AbortSignal): Promise<unknown> {
     for (let attempt = 1; ; attempt++) {
+      if (signal?.aborted) throw new AccountError("Entra setup was cancelled.", 409)
       const response = await this.fetcher(GRAPH + path, {
         method, redirect: "error", signal: AbortSignal.timeout(15_000),
         headers: { authorization: `Bearer ${token}`, ...(body && { "content-type": "application/json" }) },

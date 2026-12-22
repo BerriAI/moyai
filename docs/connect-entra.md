@@ -7,11 +7,11 @@ Set up single sign-on so your team signs in to Moyai with Microsoft Entra ID (fo
 1. Make sure one Moyai admin can sign in with a password. If people should call LiteLLM with their own access, choose **Token exchange** in **Settings → AI Gateway** first.
 2. Open **Settings → Single sign-on** and choose **Microsoft Entra ID**.
 3. Choose **Copy code and open Microsoft**, paste the code, sign in and approve. Microsoft shows **Microsoft Graph Command Line Tools**, its own setup app.
-4. Back in Moyai, choose **Assign groups** and assign one group per Moyai team. Nobody can sign in with Microsoft until you do. With token exchange, assign the same groups to the LiteLLM app and add the **LiteLLM environment** values to LiteLLM, as in [step 3](#3-let-litellm-accept-entra-tokens-token-exchange-only) below.
+4. Back in Moyai, choose **Assign groups** and assign one group per Moyai team. Nobody can sign in with Microsoft until you do. With token exchange, assign the same groups to the LiteLLM app and add the **LiteLLM environment** and **LiteLLM config** values to LiteLLM.
 5. Use each group's object ID as its team ID in LiteLLM. To show a readable name in Moyai, set an alias in **Settings → Teams**.
 6. Open Moyai in a private window and sign in. For password sign-in, open `/?local`.
 
-Moyai creates a single-tenant app with its redirect URI, groups claim, client secret and admin consent. It asks for `Application.ReadWrite.All` and `DelegatedPermissionGrant.ReadWrite.All` to do that. It uses the approval once and does not store it. If a step fails, it removes what it created.
+Moyai creates a single-tenant app with its redirect URI, groups claim, client secret and admin consent. It asks for `Application.ReadWrite.All` and `DelegatedPermissionGrant.ReadWrite.All` to do that. It uses the approval once and does not store it. If a step fails or you leave the page before it finishes, it removes what it created.
 
 The client secret expires on the date Moyai shows. Before then, choose **Change provider → Microsoft Entra ID** and connect again, then assign the groups to the new app and delete the old one.
 

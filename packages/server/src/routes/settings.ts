@@ -207,8 +207,11 @@ export function registerSettingsRoutes(
       const entra = new EntraSetup(config, sso, async () => (await gateway?.current())?.method === "token-exchange")
       const admin = (request: FastifyRequest) => getRequestUser(request, config)!.id
       routes.post("/api/admin/sso/entra/start", async request => entra.start(admin(request)))
-      routes.post("/api/admin/sso/entra/finish", async request =>
-        entra.finish(admin(request), EntraFinishInput.parse(request.body).attempt))
+      routes.post("/api/admin/sso/entra/finish", async (request, reply) => {
+        const abort = new AbortController()
+        reply.raw.once("close", () => abort.abort())
+        return entra.finish(admin(request), EntraFinishInput.parse(request.body).attempt, abort.signal)
+      })
     }
     if (gateway && gatewayLogin) {
       const personalPath = "/api/settings/gateway-key"

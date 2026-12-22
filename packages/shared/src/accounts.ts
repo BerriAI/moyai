@@ -35,6 +35,18 @@ export interface SsoSettingsView {
   audience: string
   callbackUrl: string
   updatedAt: string | null
+  /** Present when Moyai created the Entra app itself. */
+  entra?: EntraAppDetails
+}
+
+/** What the admin still needs after Moyai creates the Entra app. Contains no secrets. */
+export interface EntraAppDetails {
+  /** Where the admin chooses which groups can sign in. */
+  assignUrl: string
+  /** Missing once an admin replaces the secret by hand. */
+  secretExpiresAt?: string
+  /** The second app that lets LiteLLM accept each person's token. */
+  api?: { assignUrl: string; environment: string }
 }
 
 export interface EntraConnectStart {
@@ -45,15 +57,7 @@ export interface EntraConnectStart {
   attempt: string
 }
 
-export type EntraConnectResult = { status: "pending" } | {
-  status: "connected"
-  settings: SsoSettingsView
-  /** Where the admin chooses which groups can sign in. */
-  assignUrl: string
-  secretExpiresAt: string
-  /** The second app that lets LiteLLM accept each person's token. */
-  api?: { assignUrl: string; environment: string }
-}
+export type EntraConnectResult = { status: "pending" } | { status: "connected"; settings: SsoSettingsView }
 
 export interface AuthOptions {
   mode: string

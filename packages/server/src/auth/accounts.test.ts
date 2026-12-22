@@ -1129,6 +1129,27 @@ describe("accounts, roles and settings", () => {
     assert.equal((await call("GET", "/api/me", beforeReconnect)).statusCode, 401)
   })
 
+  it("keeps Entra setup details, and drops a setup that was abandoned or overtaken", async (t) => {
+    identityProvider(t)
+    const sso = new SsoConfiguration(config, new MemoryStore())
+    const input = { issuer: idpIssuer, clientId: "entra-app", clientSecret: "first-value" }
+    const details = { assignUrl: "https://entra.example.test/assign", secretExpiresAt: "2028-12-22T00:00:00Z" }
+    const signal = new AbortController().signal
+
+    await assert.rejects(sso.save(input, { details, revision: null, signal: AbortSignal.abort() }), /cancelled/)
+    assert.equal((await sso.view()).configured, false)
+    const { updatedAt: revision } = await sso.save(input, { details, revision: null, signal })
+    assert.deepEqual((await sso.view()).entra, details)
+    await assert.rejects(sso.save({ ...input, clientId: "late-app" }, { details, revision: null, signal }), /changed while Entra was connecting/)
+    assert.equal((await sso.view()).clientId, "entra-app")
+
+    assert.equal((await sso.save({ issuer: idpIssuer, clientId: "entra-app" })).entra?.secretExpiresAt, details.secretExpiresAt)
+    const { entra } = await sso.save({ ...input, clientSecret: "second-value" })
+    assert.deepEqual([entra?.assignUrl, entra?.secretExpiresAt], [details.assignUrl, undefined])
+    assert.equal((await sso.save({ ...input, clientId: "by-hand" })).entra, undefined)
+    await assert.rejects(sso.save(input, { details, revision, signal }), /changed while Entra was connecting/)
+  })
+
   it("starts a deployment with SSO from Helm values, no setup screen, and the first sign-in as admin", async (t) => {
     const idp = identityProvider(t)
     const seeded = loadConfig({

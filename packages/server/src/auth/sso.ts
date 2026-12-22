@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID, scryptSync } from "node:crypto"
 import { z } from "zod"
-import type { SsoSettingsView } from "@moyai/shared"
+import type { EntraAppDetails, SsoSettingsView } from "@moyai/shared"
 import type { AppConfig, SsoSeed } from "../config.js"
 import type { Store } from "../db/store.js"
 import { signInEndpoint } from "../gateway/url.js"
@@ -36,6 +36,11 @@ const StoredSso = z.object({
   teamClaim: z.string(),
   audience: z.string().nullable(),
   connectionId: z.string().optional(),
+  entra: z.object({
+    assignUrl: z.string(),
+    secretExpiresAt: z.string().optional(),
+    api: z.object({ assignUrl: z.string(), environment: z.string() }).optional(),
+  }).optional(),
 })
 type StoredSso = z.infer<typeof StoredSso>
 
@@ -63,6 +68,14 @@ export const SsoInput = z.object({
   removeClientSecret: z.boolean().optional(),
 })
 export type SsoInput = z.infer<typeof SsoInput>
+
+/** A save by automatic Entra setup, which must not land after the admin leaves or changes SSO another way. */
+export interface EntraSave {
+  details: EntraAppDetails
+  /** `updatedAt` of the settings when setup started. */
+  revision: string | null
+  signal: AbortSignal
+}
 
 /** OIDC sign-in configured by an admin in Settings. The client secret is encrypted at rest. */
 export class SsoConfiguration {
@@ -106,10 +119,11 @@ export class SsoConfiguration {
       audience: settings?.audience ?? "",
       callbackUrl: this.callbackUrl,
       updatedAt: stored?.updatedAt ?? null,
+      entra: settings?.entra,
     }
   }
 
-  async save(input: SsoInput): Promise<SsoSettingsView> {
+  async save(input: SsoInput, setup?: EntraSave): Promise<SsoSettingsView> {
     const stored = await this.store.getSetting(SETTING_KEY)
     const previous = stored ? parseStored(stored.value) : null
     let issuer: string
@@ -125,14 +139,21 @@ export class SsoConfiguration {
     const clientSecret = input.clientSecret?.trim()
       ? input.clientSecret.trim()
       : sameClient && !input.removeClientSecret ? this.readSecret(previous.clientSecret) : null
+    const scopes = input.scopes || DEFAULT_SCOPES
+    const kept = sameClient ? previous.entra : undefined
     const settings = {
       issuer,
       clientId: input.clientId,
       clientSecret,
-      scopes: input.scopes || DEFAULT_SCOPES,
+      scopes,
       teamClaim: input.teamClaim || DEFAULT_TEAM_CLAIM,
       audience: input.audience || null,
       connectionId: sameClient && previous.connectionId ? previous.connectionId : randomUUID(),
+      entra: setup?.details ?? (kept && {
+        ...kept,
+        secretExpiresAt: input.clientSecret?.trim() || input.removeClientSecret ? undefined : kept.secretExpiresAt,
+        api: scopes === previous?.scopes ? kept.api : undefined,
+      }),
     }
     try {
       await this.build(settings).check()
@@ -141,6 +162,11 @@ export class SsoConfiguration {
     }
     await this.store.withDirectoryLock(async store => {
       if (replacesIssuer) await requirePasswordAdmin(store, switchMessage)
+      if (setup) {
+        const latest = (await store.getSetting(SETTING_KEY))?.updatedAt ?? null
+        if (latest !== setup.revision) throw new AccountError("Single sign-on changed while Entra was connecting. Check the current settings, then try again.", 409)
+        if (setup.signal.aborted) throw new AccountError("Entra setup was cancelled.", 409)
+      }
       await store.putSetting(SETTING_KEY, { ...settings, clientSecret: this.encrypt(clientSecret) } satisfies StoredSso)
     })
     this.cached = undefined
