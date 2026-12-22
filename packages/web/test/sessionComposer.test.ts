@@ -1006,6 +1006,29 @@ test("General settings offer only distinct visibility choices, and only to the o
   assert.equal(visibility, "team")
 })
 
+test("bot Settings is named after the bot alone and keeps first focus off the header edit button", async t => {
+  const { bot, chat } = botChat()
+  t.mock.method(globalThis, "fetch", async (path: string) => path === "/api/bots"
+    ? Response.json({ bots: [bot] }) : Response.json({ work: [], workCount: 0, pendingApprovals: [] }))
+  const { container, render } = await sessionView(t)
+  const settings = () => [...container.querySelectorAll("button")].find(button => button.textContent === "Settings")!
+  const edit = () => document.querySelector<HTMLButtonElement>('[role="dialog"] header button[aria-label="Edit bot"]')
+  await render(false, chat("sam"))
+  await act(async () => settings().click())
+  assert.equal(document.querySelectorAll('[role="dialog"] header button').length, 1)
+  await render(false, chat(bot.ownerId))
+  await act(async () => settings().click())
+  const dialog = document.querySelector('[role="dialog"]')!
+  const title = document.getElementById(dialog.getAttribute("aria-labelledby")!)!
+  assert.equal(title.textContent, bot.name)
+  assert.equal(title.childElementCount, 0)
+  assert.equal(document.activeElement?.getAttribute("aria-label"), "Close dialog")
+  await act(async () => edit()!.click())
+  const name = document.querySelector<HTMLInputElement>("#bot-editor input")!
+  assert.equal(name.value, bot.name)
+  assert.ok(document.activeElement === name, "the editor opens on the name field")
+})
+
 test("hiding details preserves the repository, PR draft and newly opened PR", async t => {
   const session = { ...botChat().chat("alex"), isBotChat: false, botId: null, sandboxId: "sandbox" }
   const repositories = ["first", "second"].map(path => ({

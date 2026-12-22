@@ -84,6 +84,7 @@ import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
 import { LinearAgent } from "./linear/agent.js"
 import { registerLinearRoutes } from "./routes/linear.js"
+import { PostgresWebAssets } from "./db/web-assets.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
 } from "./auth/auth.js"
@@ -474,7 +475,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
-    await registerStaticWeb(app, staticDir, config.previewDomain)
+    await registerStaticWeb(app, staticDir, config.previewDomain, mainPool && new PostgresWebAssets(mainPool))
   }
 
   let closing: Promise<void> | undefined
