@@ -227,6 +227,10 @@ export class UsageAnalyticsService {
     }
 
     const usersById = new Map<string, DirectoryUser>()
+    // SSO sessions are owned by a team-scoped sign-in ID, which the directory row keeps in grantIds.
+    for (const entry of directoryUsers) {
+      for (const grantId of entry.grantIds) if (!usersById.has(grantId)) usersById.set(grantId, entry)
+    }
     for (const entry of directoryUsers) usersById.set(entry.id, entry)
 
     const filteredSessionMap = new Map<string, Session>(filteredSessions.map(s => [s.id, s]))
