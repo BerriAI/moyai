@@ -313,7 +313,7 @@ async function webChat(t: import("node:test").TestContext) {
   const app = Fastify()
   const dev = { ...config, authMode: "dev" as const }
   registerSlackRoutes(app, dev, workspace)
-  registerSessionRoutes(app, dev, store, sessions, new LiteLLMGateway(config, login).skills, async () => null, workspace)
+  registerSessionRoutes(app, dev, store, sessions, new LiteLLMGateway(config, login).skills, async () => null, workspace, workspace)
   t.after(async () => { await app.close(); await workspace.close(); await replica.close() })
   await signIn("first")
   const session = await sessions.createSession({ title: "Review <@U3> & <!channel>", userId: user.id, teamId: user.teamId })
@@ -579,7 +579,7 @@ test("a web message that cannot be shared stays in Moyai and tells the owner, an
 })
 
 for (const dm of [false, true]) {
-  test(`web messages in a session started in a Slack ${dm ? "DM" : "channel thread"} are posted there, without answers`, async t => {
+  test(`web messages in a session started in a Slack ${dm ? "DM" : "channel thread"} are posted there`, async t => {
     const { workspace, replica, store, send, starts, submit, posts } = await webChat(t)
     await send(slackEvent("started in Slack", dm ? "im" : "channel", "U2", { ts: "1700.5" }))
     const id = starts.at(-1)!.sessionId
@@ -686,6 +686,64 @@ test("a web send to a Slack-started thread completes while Slack's room check is
   }
   await new Promise(done => setImmediate(done))
   assert.equal(posts.length, before + 1)
+})
+
+for (const dm of [false, true]) {
+  test(`answers to web messages are posted live in the Slack ${dm ? "DM" : "thread"} where the session started`, async t => {
+    const { workspace, replica, store, sessions, send, starts, submit, posts, delivered } = await webChat(t)
+    t.mock.method(sessions as unknown as { executeRun(): Promise<void> }, "executeRun", async () => {})
+    await send(slackEvent("started in Slack", dm ? "im" : "channel", "U2", { ts: "1700.5" }))
+    const id = starts.at(-1)!.sessionId
+    for (const run of await store.listRuns(id)) await store.updateRun(run.id, { finishedAt: new Date().toISOString() })
+    const settle = () => new Promise(resolve => setTimeout(resolve, 50))
+    const web = posts.length
+    const before = delivered.length
+    const answers = () => delivered.slice(before).map(({ target, text }) => ({ ...target, text }))
+    const target = { channel: dm ? "D1" : "C1", ...(!dm && { threadTs: "1700.5" }), senderId: "U2" }
+    const emit = (runId: string, kind: "tool_call" | "assistant_segment" | "assistant_message" | "error", payload: Record<string, unknown>) =>
+      (sessions as unknown as { emitEvent(...args: unknown[]): Promise<unknown> }).emitEvent(id, runId, kind, payload)
+
+    const { run } = (await submit("how confident are you", id)).json()
+    await settle()
+    assert.equal(posts.length, web + 1)
+    await emit(run.id, "assistant_segment", { text: "Checking." })
+    await settle()
+    assert.deepEqual(answers(), [{ ...target, text: "Checking." }])
+    await emit(run.id, "tool_call", { name: "Bash", callId: "1" })
+    await emit(run.id, "assistant_segment", { text: "Private progress." })
+
+    // A live follow-up from the web joins the turn, and its answer is posted too.
+    await store.updateSession(id, { status: "running", sandboxId: "sandbox", sandboxEndpoint: "https://runner.example" })
+    await store.updateRun(run.id, { status: "running", sandboxId: "sandbox" })
+    t.mock.method(globalThis, "fetch", async () => Response.json({ outcome: "injected" }))
+    assert.equal((await submit("go on", id)).json().steered, true)
+    await emit(run.id, "assistant_segment", { text: "Going on." })
+    await emit(run.id, "tool_call", { name: "Bash", callId: "2" })
+    await emit(run.id, "assistant_segment", { text: "Very confident." })
+    await store.updateRun(run.id, { status: "completed", finishedAt: new Date().toISOString() })
+    await emit(run.id, "assistant_message", { text: "Very confident." })
+    await settle()
+    await Promise.all([workspace.recover(), replica.recover()])
+    assert.deepEqual(posts.slice(web).map(post => post.text), ["how confident are you", "go on"])
+    assert.deepEqual(answers().map(({ text }) => text), ["Checking.", "Going on.", "Very confident."])
+    assert.equal(await store.getGatewayGrant(`slack:turn:${run.id}:watch`), null)
+  })
+}
+
+test("answers to web messages stay in Moyai once the owner leaves the Slack channel", async t => {
+  const { workspace, store, send, starts, queue, posts, controls, delivered } = await webChat(t)
+  await send(slackEvent("started in Slack", "channel", "U2", { ts: "1700.6" }))
+  const id = starts.at(-1)!.sessionId
+  const before = posts.length
+  const answered = delivered.length
+  const runId = await queue("private question", id)
+  await store.appendEvent(id, runId, "assistant_message", { text: "private answer" })
+  controls.member = false
+  await workspace.recover()
+  assert.equal(posts.length, before)
+  assert.equal(delivered.length, answered)
+  const refused = (await store.listEvents(id)).find(e => e.payload.code === "reply_refused")
+  assert.equal(refused?.payload.reason, "channel_access")
 })
 
 test("a web message to a Slack-started thread stays in Moyai and tells the owner when delivery refuses the room", async t => {
@@ -5462,7 +5520,7 @@ async function sharedWeb(t: import("node:test").TestContext) {
   const app = Fastify()
   const dev = { ...config, authMode: "dev" as const }
   registerSlackRoutes(app, dev, workspace)
-  registerSessionRoutes(app, dev, store, sessions, new LiteLLMGateway(config, login).skills, async () => null, workspace)
+  registerSessionRoutes(app, dev, store, sessions, new LiteLLMGateway(config, login).skills, async () => null, workspace, workspace)
   t.after(() => app.close())
   const id = starts[0].sessionId
   const as = (person: { id: string; subject: string; teamId: string }) => (method: "GET" | "POST" | "PATCH" | "DELETE", path = "", payload?: object) =>
@@ -5494,6 +5552,7 @@ test("a channel member opens a teammate's session but cannot change it", async t
   assert.equal(page.senderId, "U2")
   assert.equal(page.viewerId, "U3")
   assert.equal(page.webMessages, true)
+  assert.equal(page.webAnswers, true)
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
 })
 

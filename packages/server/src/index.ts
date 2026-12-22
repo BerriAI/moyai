@@ -352,7 +352,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerRuntimeSettingsRoutes(app, config, runtimeSettings)
   registerAppSettingsRoutes(app, config, gatewayOptions, hindsightSettings)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack)
   registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
   registerPublications(app, config, store, orchestrator)
