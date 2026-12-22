@@ -27,6 +27,10 @@ const MAX_MESSAGE_CHARS = 4000
 const MAX_TOTAL_CHARS = 24000
 const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_result"])
 
+// Bounded so one read_attached_file result can't crowd out the caller's context.
+// A multiple of 3, so base64 chunks concatenate without padding in between.
+export const ATTACHED_FILE_CHUNK_BYTES = 63 * 1024
+
 const ORCHESTRATION_INSTRUCTIONS = [
   "You have access to Moyai platform-level tools filtered by this session's allowed features.",
   "Use list_automations, create_automation, update_automation, run_automation, and delete_automation (when available) to manage standalone scheduled or event-driven automations. Prefer create_automation over schedule_task for recurring or standalone automations, confirm the IANA timezone if unclear, and offer or run run_automation after creating to verify it works.",
@@ -641,12 +645,13 @@ export function registerOrchestration(
 
     registerTool("read_attached_file", {
       title: "Read attached file",
-      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work.",
+      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work. Large files come back in chunks: when nextOffset is set, call again with that offset and concatenate the content.",
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
         fileId: z.string().uuid().optional().describe("Attached file id from the listing. Omit to list the session's attached files."),
+        offset: z.number().int().nonnegative().optional().describe("Byte offset to read from; pass the previous nextOffset."),
       },
-    }, async ({ sessionId, fileId }) => {
+    }, async ({ sessionId, fileId, offset = 0 }) => {
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
@@ -664,11 +669,16 @@ export function registerOrchestration(
       const file = meta.success ? await store.attachments.readImport(target.id, `artifact:${fileId}`) : undefined
       if (!meta.success || !file) return textResult({ error: "Attached file not found." }, "orchestration.not_found_or_inaccessible")
       const bytes = await buffer(file.body)
-      const text = bytes.toString("utf8")
-      const binary = bytes.includes(0) || !Buffer.from(text, "utf8").equals(bytes)
+      const binary = bytes.includes(0) || !Buffer.from(bytes.toString("utf8"), "utf8").equals(bytes)
+      let end = Math.min(bytes.length, offset + ATTACHED_FILE_CHUNK_BYTES)
+      // Keep UTF-8 chunks on character boundaries so each one decodes cleanly.
+      if (!binary) while (end < bytes.length && end > offset && (bytes[end]! & 0xc0) === 0x80) end--
+      const chunk = bytes.subarray(Math.min(offset, bytes.length), end)
       return textResult({
         file: meta.data,
-        ...(binary ? { encoding: "base64", content: bytes.toString("base64") } : { encoding: "utf8", content: text }),
+        offset,
+        ...(binary ? { encoding: "base64", content: chunk.toString("base64") } : { encoding: "utf8", content: chunk.toString("utf8") }),
+        ...(end < bytes.length ? { nextOffset: end } : {}),
       })
     })
 
