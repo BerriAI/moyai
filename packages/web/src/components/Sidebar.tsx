@@ -384,7 +384,7 @@ function OrganizeDialog({ action, folders, onClose, onSaved }: {
         {busy ? "Saving…" : deleting ? "Delete project" : moving ? "Move" : action.kind === "New project" ? "Create" : "Save"}
       </Button>
     </>}>
-    <form id="organize-session" onSubmit={save}>
+    <form id="organize-session" className="management-form" onSubmit={save}>
       {deleting && <p>Delete “{action.folder.name}”? Its sessions won’t be deleted.</p>}
       {moving && <Field label="Project">
         <select className="management-input" value={destination} disabled={busy} onChange={event => setDestination(event.target.value)}>
