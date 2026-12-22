@@ -10,7 +10,7 @@ describe("platform tools JSON catalog", () => {
   it("parses the declarative JSON catalog with all platform feature groups", () => {
     const parsed = PlatformToolCatalogSchema.parse(PLATFORM_TOOLS_CATALOG)
     assert.equal(parsed.version, "1.0")
-    assert.deepEqual(Object.keys(parsed.features).sort(), ["automations", "bots", "outcomes", "schedules", "sessions"])
+    assert.deepEqual(Object.keys(parsed.features).sort(), ["api", "automations", "bots", "outcomes", "schedules", "sessions"])
     assert.ok(parsed.features.automations.tools.some((t) => t.name === "create_automation" && t.access === "write"))
     assert.ok(parsed.features.automations.tools.some((t) => t.name === "list_automations" && t.access === "read"))
   })
@@ -51,6 +51,14 @@ describe("platform tools JSON catalog", () => {
     for (const role of ["bot", "background"] as const) {
       const resolved = resolveAllowedPlatformTools(role)
       for (const tool of writers) assert.ok(resolved.allowedTools.includes(tool), `expected ${tool} for ${role}`)
+    }
+  })
+  it("gives the Moyai API tools only to people's own interactive turns", () => {
+    for (const tool of ["moyai_api", "moyai_api_routes"]) {
+      assert.ok(resolveAllowedPlatformTools("interactive_user").allowedTools.includes(tool))
+      for (const role of ["bot", "background"] as const) {
+        assert.ok(!resolveAllowedPlatformTools(role).allowedTools.includes(tool), `expected ${tool} to be denied for ${role}`)
+      }
     }
   })
 })

@@ -24,6 +24,18 @@ test("background activity cannot reorder history or take the place of a preview"
   assert.equal(rows[2].preview, "")
 })
 
+test("existing automatic titles drop Slack markup and raw links; renamed titles stay as typed", () => {
+  const slack = { ...first, id: "slack", title: "Slack · <https://moyai.internal.litellm.ai/sessions/sess", lastUserMessage: undefined }
+  const linear = { ...first, id: "linear", title: "https://linear.app/litellm-ai/issue/LIT-12169/unify-auth", lastUserMessage: undefined }
+  const renamed = { ...first, id: "renamed", title: ":thread: kept &amp; as typed", titleEdited: true, lastUserMessage: undefined }
+  const titles = Object.fromEntries(historyRows([slack, linear, renamed], new Set(["slack"])).map(r => [r.session.id, r.title]))
+  assert.deepEqual(titles, { slack: "moyai.internal.litellm.ai", linear: "LIT-12169 unify auth", renamed: ":thread: kept &amp; as typed" })
+  const greeting = { ...first, id: "greeting", title: "Slack · <@U1> hi", lastUserMessage: { at: original, text: "<@U1> look at &lt;https://github.com/BerriAI/moyai/pull/9&gt;" } }
+  const [row] = historyRows([greeting], new Set(["greeting"]))
+  assert.equal(row.title, "look at BerriAI/moyai#9")
+  assert.equal(row.preview, "")
+})
+
 test("nests child sessions under their parent; orphans stay top-level", () => {
   const parent = { ...first, id: "parent", title: "Build the dashboard" }
   const child = { ...first, id: "child", title: "Write the API layer", parentSessionId: "parent",

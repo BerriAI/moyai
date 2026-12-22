@@ -10,6 +10,7 @@ import { GitHubAccessError, type GitHubAccess } from "../github.js"
 import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
+import { applyEdit } from "../runtime/bot-access.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
@@ -171,7 +172,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
               const saved = existing.systemPrompt.trim()
               if (saved !== replaces.trim()) return { conflict: saved }
               const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-              return tx.upsertBot(BotSchema.parse({ ...existing, systemPrompt: instructions, updatedAt }))
+              return tx.upsertBot(BotSchema.parse(applyEdit(existing, { systemPrompt: instructions }, true, updatedAt)))
             })
             if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
             if ("conflict" in result) {
