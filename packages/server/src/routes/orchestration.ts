@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitHubRepoName, type Session, type SessionEvent } from "@moyai/shared"
+import { GitHubRepoName, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, toolErrorContent,
+  type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
@@ -14,6 +15,9 @@ import { BotPolicy } from "../runtime/bot-policy.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { AutomationService } from "../runtime/automation-service.js"
 import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "../runtime/platform-tools.js"
+import type { OutcomeService } from "../runtime/outcomes.js"
+import { isChatSurfaceId } from "../agentchat/types.js"
+import { SessionWakeError } from "../runtime/session-wakes.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -30,14 +34,20 @@ const ORCHESTRATION_INSTRUCTIONS = [
   "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested short-lived follow-up in this session. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
+  "Unlike turn-local shell monitors, schedule_task and watch (when available) survive sandbox restarts. Use schedule_task to check external review bots: pr_comment watches only match registered Moyai collaborators.",
   "When the user asks you to pursue an objective persistently until completion (for example a !goal message), or to keep working for a stated amount of time (\"work on this for 3 hours\"), call goal_create once with the objective and externally checkable acceptance criteria — pass maxHours when they gave a time box — then end every working turn with goal_update; the server re-wakes this session until the goal is done, blocked on the owner, cancelled, or past an explicitly requested budget. The owner controls it with !goal status, pause, resume and cancel.",
   "For direct sandbox-to-sandbox ACP calls, call get_session to obtain the target's acp.url and Bearer token, then POST JSON-RPC 2.0 methods (initialize, session/status, session/steer, session/cancel) or GET acp.eventsUrl.",
 ].join(" ")
 
-function textResult(data: unknown, isError = false) {
+const OUTCOME_INSTRUCTIONS = "If this bot owns an outcome, use outcome_state, read_feed, define_metric, record_metric, upsert_dashboard and post_feed to measure it, keep its dashboards current and report progress. Write tools act on the outcome this session works on."
+
+function textResult(data: unknown, failure?: true | OrchestrationToolErrorClass) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
-    ...(isError ? { isError: true } : {}),
+    content: [
+      ...(typeof failure === "string" ? [toolErrorContent(failure, "")] : []),
+      { type: "text" as const, text: JSON.stringify(data, null, 2) },
+    ],
+    ...(failure ? { isError: true } : {}),
   }
 }
 
@@ -100,6 +110,7 @@ export function registerOrchestration(
   orchestrator: SessionOrchestrator,
   connections: GitHubConnections,
   automations?: AutomationService,
+  outcomes?: OutcomeService,
 ) {
   app.post<{ Params: { runId: string } }>("/api/internal/orchestration/:runId", async (request, reply) => {
     const { runId } = request.params
@@ -118,7 +129,7 @@ export function registerOrchestration(
     // A live Slack steer leaves the opening event unchanged. Recheck the
     // participant grants on each MCP request, including calls after tools/list.
     const source = turn?.source as Record<string, string> | undefined
-    const shared = Boolean(source && (source.kind !== "slack" || !source.senderId || !source.linkId || source.ownerId))
+    const shared = Boolean(source && (!isChatSurfaceId(source.kind) || !source.senderId || !source.linkId || source.ownerId))
       || (await store.listGatewayGrants(`slack:turn:${run.id}:participant:`)).length > 0
     // Keep delegated turns inside their own subtree so they cannot steer a
     // root session into exercising the owner's account permissions.
@@ -133,7 +144,10 @@ export function registerOrchestration(
     // the grant delegate nothing, and bot turns delegate only for the bot's
     // owner.
     const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean } | undefined
-    const inheritMcp = !shared
+    // A live turn from another chat surface doesn't record whether the owner
+    // allowed personal tools there, so it passes no grant to its children.
+    const unrecordedTools = !background && !!source && isChatSurfaceId(source.kind) && source.kind !== "slack"
+    const inheritMcp = !shared && !unrecordedTools
       && (!background
         || turn?.interactive === true
         || (run.initiatorSource === "automation" && caller.taskKey === run.operationKey)
@@ -167,7 +181,11 @@ export function registerOrchestration(
     const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(connections))
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
-      { instructions: registry.allows("watch") ? `${ORCHESTRATION_INSTRUCTIONS} Use watch for GitHub events.` : ORCHESTRATION_INSTRUCTIONS },
+      { instructions: [
+        ORCHESTRATION_INSTRUCTIONS,
+        registry.allows("watch") ? "Use watch for GitHub events." : "",
+        outcomes && registry.allows("post_feed") ? OUTCOME_INSTRUCTIONS : "",
+      ].filter(Boolean).join(" ") },
     )
     const registerTool = registry.registrar(server)
 
@@ -175,7 +193,10 @@ export function registerOrchestration(
     const wakePrompt = z.string().trim().min(1).describe("Instructions for this session when it wakes. Include the goal and when to report back.")
     async function scheduled(action: () => Promise<unknown>) {
       try { return textResult(await action()) }
-      catch (error) { return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." }, true) }
+      catch (error) {
+        return textResult({ error: error instanceof Error ? error.message : "Scheduling failed." },
+          error instanceof SessionWakeError ? error.errorClass : "orchestration.operation_failed")
+      }
     }
 
     if (automations && turn) {
@@ -286,7 +307,7 @@ export function registerOrchestration(
     }, async ({ prompt, ...schedule }) => scheduled(() => wakes.schedule(caller, run, prompt, schedule)))
 
     registerTool("watch", {
-      description: "Wake this session on trusted collaborator comments or completed CI suites on an accessible GitHub PR. Requires GitHub webhook delivery.",
+      description: "Wake this session on comments from registered Moyai collaborators or completed CI suites on an accessible GitHub PR. Like schedule_task, this watch survives sandbox restarts, unlike turn-local shell monitors. Use schedule_task to check external review bots. Requires GitHub webhook delivery.",
       inputSchema: {
         repository: GitHubRepoName,
         prNumber: z.number().int().positive(),
@@ -296,7 +317,9 @@ export function registerOrchestration(
         prompt: wakePrompt,
       },
     }, async ({ prompt, ...watch }) => scheduled(async () => {
-      if (!await connections.webhookSecret()) throw new Error("Configure the GitHub webhook before adding watches.")
+      if (!await connections.webhookSecret()) {
+        throw new SessionWakeError("orchestration.webhook_unconfigured", "Configure the GitHub webhook before adding watches.")
+      }
       return wakes.watch(caller, run, prompt, watch)
     }))
 
@@ -372,7 +395,7 @@ export function registerOrchestration(
         if (caller.botId) {
           const bot = await store.getBot(caller.botId)
           if (!bot?.enabled || bot.ownerId !== caller.userId || !bot.maxChildSessions || run.operationKey.startsWith(taskFollowupPrefix)) {
-            return textResult({ error: "This turn cannot start background tasks." }, true)
+            return textResult({ error: "This turn cannot start background tasks." }, "orchestration.scope_denied")
           }
           if (!prompt) {
             const prepared = await orchestrator.prepareBotChild(caller, bot, settings, operationKey)
@@ -382,7 +405,7 @@ export function registerOrchestration(
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
             bot, child: settings, prompt, operationKey, ...await ownerTask(),
           })
-          if (!started) return textResult({ error: "This bot has reached its background task limit." }, true)
+          if (!started) return textResult({ error: "This bot has reached its background task limit." }, "orchestration.task_limit")
           return textResult({
             session: summarizeSession(started.session), run: { id: started.run.id, status: started.run.status },
             ...(started.deduplicated && { deduplicated: true }),
@@ -400,14 +423,14 @@ export function registerOrchestration(
           if (!sameChildSettings(child, settings)) {
             return textResult({
               error: `operationKey "${operationKey}" was already used with different create_session parameters.`,
-            }, true)
+            }, "orchestration.operation_conflict")
           }
           if (!prompt) {
             const existingRuns = await store.listRuns(child.id)
             if (existingRuns.some((r) => r.operationKey === `orch-create:${operationKey}`)) {
               return textResult({
                 error: `operationKey "${operationKey}" was already used with a prompt.`,
-              }, true)
+              }, "orchestration.operation_conflict")
             }
           }
         }
@@ -428,7 +451,7 @@ export function registerOrchestration(
             if (operationKey && started.deduplicated && started.run.prompt !== prompt) {
               return textResult({
                 error: `operationKey "${operationKey}" was already used with a different prompt.`,
-              }, true)
+              }, "orchestration.operation_conflict")
             }
             initialRun = { id: started.run.id, status: started.run.status }
             deduplicated = started.deduplicated
@@ -447,7 +470,7 @@ export function registerOrchestration(
         return textResult({
           error: error instanceof Error ? error.message : String(error),
           ...(child && operationKey ? { session: summarizeSession(child) } : {}),
-        }, true)
+        }, "orchestration.operation_failed")
       }
     })
 
@@ -489,7 +512,7 @@ export function registerOrchestration(
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, true)
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
       const open = await store.openTurn(target.id)
       const children = owned.filter((s) => s.parentSessionId === target.id).map(summarizeSession)
@@ -522,12 +545,12 @@ export function registerOrchestration(
       },
     }, async ({ sessionId, prompt, steerIfRunning = true, operationKey }) => {
       if (sessionId === caller.id) {
-        return textResult({ error: "Cannot send a message to the calling session itself." }, true)
+        return textResult({ error: "Cannot send a message to the calling session itself." }, "orchestration.invalid_target")
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, true)
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
       const key = operationKey ?? `orch-msg-${randomUUID()}`
       try {
@@ -564,7 +587,7 @@ export function registerOrchestration(
           ...(target.parentSessionId === caller.id && !!target.taskKey && { ownerDelegation: await ownerTask() }),
         })
         if (!started) {
-          return textResult({ error: "Could not start a turn on the target session." }, true)
+          return textResult({ error: "Could not start a turn on the target session." }, "orchestration.operation_failed")
         }
         return textResult({
           delivery: "started",
@@ -572,7 +595,7 @@ export function registerOrchestration(
           run: { id: started.run.id, status: started.run.status },
         })
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+        return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
       }
     })
 
@@ -588,7 +611,7 @@ export function registerOrchestration(
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, true)
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
       const events = (await store.listEvents(target.id)).filter(
         (event) => CONVERSATION_KINDS.has(event.kind) && (beforeSeq === undefined || event.seq < beforeSeq),
@@ -627,12 +650,12 @@ export function registerOrchestration(
       },
     }, async ({ sessionId }) => {
       if (sessionId === caller.id) {
-        return textResult({ error: "Cannot interrupt the calling session itself." }, true)
+        return textResult({ error: "Cannot interrupt the calling session itself." }, "orchestration.invalid_target")
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, true)
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
       const interrupted = await orchestrator.interruptSession(target.id)
       return textResult({ sessionId: target.id, interrupted })
@@ -646,18 +669,18 @@ export function registerOrchestration(
       },
     }, async ({ sessionId }) => {
       if (sessionId === caller.id) {
-        return textResult({ error: "Cannot delete the calling session itself." }, true)
+        return textResult({ error: "Cannot delete the calling session itself." }, "orchestration.invalid_target")
       }
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, true)
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
       }
       try {
         const deleted = await orchestrator.deleteSession(target.id)
         return textResult({ sessionId: target.id, deleted })
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+        return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
       }
     })
 
@@ -690,7 +713,7 @@ export function registerOrchestration(
     }, async ({ botId, prompt, operationKey }) => {
       const bot = await store.getBot(botId)
       if (!bot?.enabled || bot.ownerId !== caller.userId) {
-        return textResult({ error: "Bot not found or disabled." }, true)
+        return textResult({ error: "Bot not found or disabled." }, "orchestration.not_found_or_inaccessible")
       }
       try {
         const started = await orchestrator.startTask({
@@ -703,7 +726,7 @@ export function registerOrchestration(
           ...await ownerTask(),
         })
         if (!started) {
-          return textResult({ error: "Could not delegate task to bot." }, true)
+          return textResult({ error: "Could not delegate task to bot." }, "orchestration.operation_failed")
         }
         return textResult({
           botId: bot.id,
@@ -713,9 +736,117 @@ export function registerOrchestration(
           deduplicated: started.deduplicated,
         })
       } catch (error) {
-        return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+        return textResult({ error: error instanceof Error ? error.message : String(error) }, "orchestration.operation_failed")
       }
     })
+
+    if (outcomes) {
+      const service = outcomes
+      // Bots only write to the outcome their session works on. Reads may also
+      // name any outcome the session's owner has.
+      const readable = async (outcomeId?: string) => {
+        if (!outcomeId) return service.forSession(caller)
+        const outcome = await store.getOutcome(outcomeId)
+        return outcome?.ownerId === caller.userId ? outcome : null
+      }
+      const writable = async () => {
+        const outcome = await service.forSession(caller)
+        return outcome && outcome.botId === caller.botId && outcome.state !== "done" ? outcome : null
+      }
+      const noOutcome = () => textResult({ error: "This session isn't working on an outcome. Pass outcomeId, or call list_outcomes." }, true)
+      async function outcomeTool(action: () => Promise<unknown>) {
+        try {
+          const result = await action()
+          return result === null ? textResult({ error: "Outcome not found." }, true) : textResult(result)
+        } catch (error) {
+          return textResult({ error: error instanceof Error ? error.message : String(error) }, true)
+        }
+      }
+      const outcomeId = z.string().trim().min(1).optional().describe("Outcome id. Defaults to the outcome this session works on.")
+
+      registerTool("list_outcomes", {
+        title: "List outcomes",
+        description: "List the owner's outcomes with their bot, state and primary metric.",
+        inputSchema: {},
+      }, async () => outcomeTool(async () => ({ outcomes: await service.list(caller.userId) })))
+
+      registerTool("outcome_state", {
+        title: "Read outcome state",
+        description: "Read an outcome: its statement, metrics with recent points, and dashboards. Call this first on every check-in.",
+        inputSchema: { outcomeId, recentPoints: z.number().int().min(1).max(200).optional().describe("Points per metric to return (default 12).") },
+      }, async ({ outcomeId: id, recentPoints }) => {
+        const outcome = await readable(id)
+        return outcome ? outcomeTool(() => service.state(outcome, recentPoints)) : noOutcome()
+      })
+
+      registerTool("read_feed", {
+        title: "Read outcome feed",
+        description: "Read an outcome's feed posts, newest first.",
+        inputSchema: {
+          outcomeId,
+          limit: z.number().int().min(1).max(100).optional(),
+          before: z.string().optional().describe("Only posts created before this ISO timestamp, for paging."),
+        },
+      }, async ({ outcomeId: id, limit, before }) => {
+        const outcome = await readable(id)
+        return outcome ? outcomeTool(async () => ({ posts: await store.listOutcomePosts(outcome.id, limit ?? 20, before) })) : noOutcome()
+      })
+
+      registerTool("define_metric", {
+        title: "Define outcome metric",
+        description: "Create or update a metric for your outcome. Explain how it's computed so a person can audit it. Mark the one number that says whether the outcome is met as primary.",
+        inputSchema: {
+          id: z.string().describe("Stable metric id, e.g. pypi_28d_growth."),
+          name: z.string().describe("Human-readable name."),
+          howComputed: z.string().describe("Source and formula, precise enough to reproduce."),
+          unit: z.string().optional().describe("Unit, e.g. %, downloads, ms."),
+          target: z.number().nullable().optional().describe("Target value, if any."),
+          isPrimary: z.boolean().optional(),
+        },
+      }, async (input) => {
+        const outcome = await writable()
+        return outcome ? outcomeTool(async () => { await service.defineMetric(outcome, input); return { ok: true } }) : noOutcome()
+      })
+
+      registerTool("record_metric", {
+        title: "Record metric values",
+        description: "Record dated values for a metric. A value for an existing date replaces it.",
+        inputSchema: {
+          id: z.string(),
+          points: z.array(z.object({ date: z.string().describe("YYYY-MM-DD or ISO timestamp of the period."), value: z.number() })).min(1).max(OUTCOME_LIMITS.pointsPerMetric),
+        },
+      }, async (input) => {
+        const outcome = await writable()
+        return outcome ? outcomeTool(() => service.recordMetric(outcome, input)) : noOutcome()
+      })
+
+      registerTool("upsert_dashboard", {
+        title: "Create or replace dashboard",
+        description: "Create or replace a dashboard. Keep it simple. Panels: stat (latest value of one metric), line (metrics over time), bar (last N points), table (columns + rows you provide), note (markdown text).",
+        inputSchema: {
+          id: z.string(),
+          title: z.string(),
+          description: z.string().optional(),
+          panels: z.array(OutcomePanelSchema).min(1).max(OUTCOME_LIMITS.panelsPerDashboard),
+        },
+      }, async (input) => {
+        const outcome = await writable()
+        return outcome ? outcomeTool(() => service.upsertDashboard(outcome, input)) : noOutcome()
+      })
+
+      registerTool("post_feed", {
+        title: "Post to outcome feed",
+        description: "Post to your outcome's feed: update (what you did), finding (what you're seeing), blocked, win, or lesson. Short and specific.",
+        inputSchema: {
+          kind: OutcomePostKindSchema,
+          text: z.string().trim().min(1).max(OUTCOME_LIMITS.postChars),
+          metricId: z.string().optional(),
+        },
+      }, async (input) => {
+        const outcome = await writable()
+        return outcome ? outcomeTool(async () => ({ post: await service.post(outcome, input, caller.id) })) : noOutcome()
+      })
+    }
 
     return serveMcp(server, request, reply, () => {})
   })

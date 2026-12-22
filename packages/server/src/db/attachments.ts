@@ -7,7 +7,7 @@ import { sql } from "drizzle-orm"
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import type { UploadBucket } from "../runtime/storage.js"
 
-type Bytes = { size: number; signal: AbortSignal; read(): Promise<Readable> }
+export type Bytes = { size: number; signal: AbortSignal; read(): Promise<Readable> }
 interface Source extends Bytes {
   sessionId: string
   reference: string
@@ -36,7 +36,7 @@ function unavailable(): never {
 
 // Validate the declared length before publishing any part of an attachment. The last piece waits until the
 // whole file has passed its checks: a bucket keeps a file as soon as it holds every byte.
-async function* exact(source: Bytes) {
+export async function* exact(source: Bytes) {
   let total = 0, last: Buffer | undefined
   for await (const piece of await source.read()) {
     source.signal.throwIfAborted()

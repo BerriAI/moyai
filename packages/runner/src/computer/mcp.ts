@@ -5,13 +5,20 @@ import { SpanStatusCode } from "@opentelemetry/api"
 import { errors } from "playwright-core"
 import { z } from "zod"
 import { getRunnerTracer } from "../telemetry.js"
-import { failedTool } from "../tool-errors.js"
-import type { Computer } from "./computer.js"
+import { failedTool, type ComputerErrorClass } from "../tool-errors.js"
+import { RecordingError } from "./capture.js"
+import { DesktopConflict, type Computer } from "./computer.js"
 import type { Display } from "./display.js"
 
 const text = (value: string): CallToolResult => ({ content: [{ type: "text", text: value }] })
 const BROWSER_TIMEOUT_MS = 25_000
 const BROWSER_TIMEOUT_MESSAGE = "Browser operation timed out."
+const HANDOFF_TIMEOUT_MS = 240_000
+
+function handoffTimeoutMs() {
+  const timeout = Number(process.env.MOYAI_HANDOFF_TIMEOUT_MS)
+  return Number.isInteger(timeout) && timeout > 0 && timeout <= 0x7fffffff ? timeout : HANDOFF_TIMEOUT_MS
+}
 
 const browserInput = z.object({
   action: z.enum(["snapshot", "navigate", "new_tab", "switch_tab", "close_tab", "back", "click", "fill", "select", "press", "scroll"]),
@@ -109,6 +116,7 @@ function browserFailureReason(error: unknown, signal: AbortSignal, started: bool
   if (error instanceof Error && "code" in error && error.code === "ERR_INVALID_URL") {
     return "Invalid browser URL. Use a full http:// or https:// web address (or about:blank)."
   }
+  if (error instanceof DesktopConflict) return error.message
   if (isDesktopControlError(error)) return "Desktop control unavailable."
   return started ? "Browser operation failed." : "Could not prepare the desktop."
 }
@@ -122,7 +130,7 @@ function browserNavigationFailure(error: unknown, operation: string) {
   return "computer.browser_navigation_failed"
 }
 
-function browserFailureType(error: unknown, signal: AbortSignal, navigation?: ReturnType<typeof browserNavigationFailure>) {
+function computerFailureType(error: unknown, signal: AbortSignal, navigation?: ReturnType<typeof browserNavigationFailure>) {
   if (signal.aborted && error === signal.reason) return "AbortError"
   if (navigation) return navigation
   if (error instanceof BrowserDeadlineError) return "BrowserDeadlineError"
@@ -136,6 +144,55 @@ function browserFailureType(error: unknown, signal: AbortSignal, navigation?: Re
     return "Error"
   }
   return "UnknownError"
+}
+
+async function traceComputerCall<T>(
+  tool: "capture" | "handoff", action: string, signal: AbortSignal, run: () => Promise<T>,
+  outcome: (result: T) => string = () => "completed",
+) {
+  const span = getRunnerTracer().startSpan(`moyai.runner.computer.${tool}`, {
+    attributes: { "moyai.tool.name": tool === "handoff" ? "request_handoff" : tool, "moyai.tool.action": action },
+  })
+  try {
+    const result = await run()
+    span.setAttribute("moyai.tool.outcome", outcome(result))
+    span.setStatus({ code: SpanStatusCode.OK })
+    return result
+  } catch (error) {
+    const type = computerFailureType(error, signal)
+    span.setAttributes({
+      "moyai.tool.outcome": type === "AbortError" ? "cancelled" : "failed",
+      "moyai.tool.error.type": type,
+    })
+    span.setStatus({ code: SpanStatusCode.ERROR })
+    throw error
+  } finally {
+    span.end()
+  }
+}
+
+function computerFailure(error: unknown, signal: AbortSignal, fallback: ComputerErrorClass, message: string) {
+  if (signal.aborted && error === signal.reason) return failedTool("computer.cancelled", "Computer call cancelled.")
+  if (error instanceof DesktopConflict) return failedTool(error.errorClass, error.message)
+  return failedTool(fallback, message)
+}
+
+async function callDesktop(
+  computer: Computer, observe: boolean, signal: AbortSignal, action: Parameters<Computer["agent"]>[2],
+  errorClass: "computer.desktop_action_failed" | "computer.capture_failed", message: string, captureAction?: string,
+) {
+  let started = false
+  try {
+    const run = () => computer.agent(observe, signal, (display, capture) => {
+      started = true
+      return action(display, capture)
+    })
+    return await (captureAction ? traceComputerCall("capture", captureAction, signal, run) : run())
+  } catch (error) {
+    return computerFailure(error, signal, started ? errorClass : "computer.desktop_acquire_failed",
+      !started ? "Could not prepare the desktop."
+        : errorClass === "computer.capture_failed" && error instanceof RecordingError ? error.message : message)
+  }
 }
 
 async function callBrowser(computer: Computer, signal: AbortSignal, input: BrowserInput) {
@@ -174,13 +231,18 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
     const reason = browserFailureReason(error, signal, started, operation)
     const navigation = signal.aborted && error === signal.reason ? undefined : browserNavigationFailure(error, operation)
     span.setAttributes({
-      "moyai.tool.error.type": browserFailureType(error, signal, navigation),
+      "moyai.tool.error.type": computerFailureType(error, signal, navigation),
       "moyai.tool.error.operation": operation,
     })
     span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
     span.recordException({ message: reason })
     if (navigation) return failedTool(navigation, reason)
-    return { ...text(isDesktopControlError(error) ? error.message : reason), isError: true }
+    if (error instanceof errors.TimeoutError || error instanceof BrowserDeadlineError) {
+      return failedTool("computer.browser_timeout", reason)
+    }
+    const errorClass = started || operation === "input.validate"
+      ? "computer.browser_action_failed" : "computer.desktop_acquire_failed"
+    return computerFailure(error, signal, errorClass, isDesktopControlError(error) ? error.message : reason)
   } finally {
     clearTimeout(timer)
     listener?.[Symbol.dispose]()
@@ -208,6 +270,10 @@ async function native(display: Display, { action, ...args }: z.infer<typeof desk
   const result = await display.native(action, action === "get_app_state" ? { ...args, include_screenshot: false } : args)
   // OCU can attach a screenshot to every tree. Keep screen capture explicit.
   const content = (result.content as CallToolResult["content"]).filter(item => item.type === "text")
+  if (result.isError) {
+    const failure = failedTool("computer.desktop_action_failed", "Desktop operation failed.")
+    return { ...failure, content: [...failure.content, ...content] }
+  }
   return { content, isError: !!result.isError }
 }
 
@@ -217,21 +283,23 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
       "(start_recording before the steps, stop_recording when finished). This publishes a downloadable MP4 " +
       "in Moyai’s Computer panel. Recordings made with shell commands stay in the workspace.",
   })
+  const active = (request: AbortSignal) => AbortSignal.any([signal, request])
   server.registerTool("browser", {
     description: "Use Playwright in the shared visible Chromium. Returns tabs and a fresh snapshot with refs. Work directly in the browser; use request_handoff only for private sign-in or a step that requires the user.",
     inputSchema: browserInput.shape,
-  }, input => callBrowser(computer, signal, input))
+  }, (input, extra) => callBrowser(computer, active(extra.signal), input))
 
   server.registerTool("desktop", {
     description: "Operate a native Linux app using Open Computer Use on the shared desktop. Open the editor or list apps, then get_app_state and use the app name for actions.",
     inputSchema: desktopInput.shape,
-  }, input => computer.agent(input.action === "get_app_state", signal, display => native(display, input)))
+  }, (input, extra) => callDesktop(computer, input.action === "get_app_state", active(extra.signal), display => native(display, input),
+    "computer.desktop_action_failed", "Desktop operation failed."))
 
   server.registerTool("capture", {
     description: "Inspect the screen, save a screenshot or record a demo video. Saved captures appear in Computer. " +
       "Use the returned sandbox path to copy files into the workspace for later use. Never capture private data.",
     inputSchema: { action: z.enum(["inspect", "screenshot", "start_recording", "stop_recording"]) },
-  }, ({ action }) => computer.agent(action === "inspect", signal, async (_, capture) => {
+  }, ({ action }, extra) => callDesktop(computer, action === "inspect", active(extra.signal), async (_, capture) => {
     if (action === "start_recording") {
       await capture.start("agent")
       return text("Recording the visible desktop.")
@@ -245,7 +313,7 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
     const result: CallToolResult = { content: [{ type: "image", data: data.toString("base64"), mimeType: "image/png" }] }
     if (path) result.content.push({ type: "text", text: "Screenshot ready in Computer. Saved in the sandbox at " + path })
     return result
-  }))
+  }, "computer.capture_failed", "Could not capture the desktop.", action))
 
   server.registerTool("request_handoff", {
     description: "Pause for private sign-in or another necessary step that only the user can perform. Explain what they should do in reason. For login, set signIn to true. " +
@@ -254,9 +322,23 @@ export function computerMcp(computer: Computer, signal: AbortSignal) {
       reason: z.string().min(1).max(300).default("Complete the step that requires your input.").describe("Short instructions, no sensitive data"),
       signIn: z.boolean().default(false),
     },
-  }, async ({ reason, signIn }) => {
-    if (!await computer.request(reason, signIn, signal)) {
-      return text("The user cancelled. Do not assume success or repeat the action.")
+  }, async ({ reason, signIn }, extra) => {
+    const request = active(extra.signal)
+    let outcome: Awaited<ReturnType<Computer["request"]>>
+    try {
+      outcome = await traceComputerCall("handoff", "request_handoff", request,
+        () => computer.request(reason, signIn, request, handoffTimeoutMs()), result => result)
+    } catch (error) {
+      return computerFailure(error, request, "computer.handoff_failed", "Could not start the computer handoff.")
+    }
+    if (outcome === "timed_out") {
+      if (signIn) return text("The handoff timed out. Private sign-in is still active. Wait for the user to finish or dismiss it and end the handoff.")
+      return text(computer.hasHumanControl
+        ? "The handoff timed out. A person still controls the desktop. Wait for control to return, then inspect the screen before acting."
+        : "The handoff timed out. Desktop control returned. Inspect the screen before acting.")
+    }
+    if (outcome === "cancelled") {
+      return failedTool("computer.cancelled", "The user cancelled. Do not assume success or repeat the action.")
     }
     const button = signIn ? "I’m signed in" : "Done, continue"
     return text(`The user explicitly confirmed this handoff by clicking “${button}” in Moyai. ` +
