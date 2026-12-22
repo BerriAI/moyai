@@ -1411,7 +1411,7 @@ export class SessionOrchestrator {
       const current = await tx.getRun(run.id)
       if (!current || current.finishedAt) return
       if (reclaimed && currentSession.sandboxId === session.sandboxId && currentSession.writerEpoch === session.writerEpoch) {
-        await tx.updateSession(session.id, lostWorkspace(currentSession))
+        await tx.updateSession(session.id, lostWorkspace(currentSession, timedOut ? undefined : sandboxReleasedMessage(currentSession)))
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
@@ -1457,7 +1457,7 @@ export class SessionOrchestrator {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
       await finish(run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
-        preserveSessionStatus: true,
+        preserveSessionStatus: true, submitted: true,
       })
       await tx.reconcileSessionStatusFromNewestRun(session.id)
       if (run.status !== "queued") return session
@@ -3844,7 +3844,9 @@ function lostWorkspace(session: Session, workspaceRestartNotice?: string):
     sandboxEndpoint: null,
     sandboxBootId: null,
     nativeSessionId: session.latestCheckpointKey ? session.checkpointNativeSessionId ?? null : null,
-    ...(workspaceRestartNotice && { workspaceRestartNotice }),
+    ...(workspaceRestartNotice && {
+      workspaceRestartNotice: [...failedTurnNotices(session.workspaceRestartNotice), workspaceRestartNotice].join("\n\n"),
+    }),
   }
 }
 
@@ -3861,12 +3863,23 @@ function sandboxRestartMessage(session: Session): string {
 const failedTurnPrefix = "The previous turn stopped before it finished:"
 
 function failedTurnNotice(failure: string, existing?: string | null): string {
-  const notice = `${failedTurnPrefix} ${failure.trim() || "Run failed."} ` +
+  // One paragraph, so a later notice can replace it by prefix.
+  const notice = `${failedTurnPrefix} ${failure.replace(/\s+/g, " ").trim() || "Run failed."} ` +
     "Its work may be incomplete, and unsaved workspace changes may be lost. " +
     "Tell the user that turn did not finish, and check the workspace before relying on its work."
   // Keep restart notices, but only the latest failed-turn notice.
   const kept = existing?.split("\n\n").filter(part => !part.startsWith(failedTurnPrefix)) ?? []
   return [...kept, notice].join("\n\n")
+}
+
+function failedTurnNotices(existing?: string | null): string[] {
+  return existing?.split("\n\n").filter(part => part.startsWith(failedTurnPrefix)) ?? []
+}
+
+function sandboxReleasedMessage(session: Session): string {
+  return session.latestCheckpointKey
+    ? "The cancelled turn's sandbox was released. Workspace changes since the last checkpoint were lost."
+    : "The cancelled turn's sandbox was released before a checkpoint was saved. The workspace was lost."
 }
 
 function redactTokens(value: string, ...tokens: string[]): string {
