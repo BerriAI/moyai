@@ -18,6 +18,8 @@ import { PlatformToolRegistry, platformToolCatalog, resolveCallerRole } from "..
 import type { OutcomeService } from "../runtime/outcomes.js"
 import { isChatSurfaceId } from "../agentchat/types.js"
 import { SessionWakeError } from "../runtime/session-wakes.js"
+import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
+import { findDirectoryUser } from "../auth/accounts.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -105,6 +107,65 @@ function messageText(event: SessionEvent): string {
   return text.length > MAX_MESSAGE_CHARS ? `${text.slice(0, MAX_MESSAGE_CHARS)}... [truncated]` : text
 }
 
+const MAX_API_RESPONSE_CHARS = 24000
+
+/**
+ * Routes the agent may not call through moyai_api: platform internals,
+ * sign-in, browser OAuth redirects, live streams, entering secrets,
+ * sign-in-method-specific gateway settings, and deciding the approvals that
+ * gate the agent itself.
+ */
+const BLOCKED_API_ROUTES: Array<{ method?: string, pattern: RegExp }> = [
+  { pattern: /^\/api\/internal(\/|$)/ },
+  { pattern: /^\/api\/auth(\/|$)/ },
+  { pattern: /^\/api\/github\/(oauth|install)\// },
+  { pattern: /^\/api\/integrations\/connectors\/[^/]+\/oauth\// },
+  { method: "PUT", pattern: /^\/api\/integrations\/mcps\/[^/]+\/credential$/ },
+  // These branch on how the owner signed in (SSO subject vs password), which
+  // the acting identity doesn't carry, so they stay in the web app.
+  { pattern: /^\/api\/settings\/gateway-key$/ },
+  { pattern: /^\/api\/management$/ },
+  { method: "POST", pattern: /^\/api\/approvals\/[^/]+\/decide$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/stream$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/events$/ },
+]
+
+function blockedApiRoute(method: string, pathname: string) {
+  return BLOCKED_API_ROUTES.some(rule => (!rule.method || rule.method === method) && rule.pattern.test(pathname))
+}
+
+export function apiTarget(method: string, path: string): { url: string } | { error: string } {
+  let url: URL
+  try { url = new URL(path, "http://moyai.invalid") } catch { return { error: "Invalid path." } }
+  const pathname = url.pathname.toLowerCase()
+  if (url.origin !== "http://moyai.invalid" || !pathname.startsWith("/api/")) return { error: "Path must start with /api/." }
+  if (/%2e|%2f|%5c|\/\//.test(pathname)) return { error: "Path must not contain encoded separators." }
+  if (blockedApiRoute(method, pathname)) return { error: "This route isn't available to agents. Ask the owner to use the Moyai web app." }
+  return { url: `${url.pathname}${url.search}` }
+}
+
+function apiRoutes(app: FastifyInstance) {
+  const routes: string[] = []
+  for (const line of app.printRoutes({ commonPrefix: false }).split("\n")) {
+    const match = /(\/api\/\S*) \(([^)]+)\)/.exec(line)
+    if (!match) continue
+    const methods = match[2].split(",").map(method => method.trim())
+      .filter(method => ["GET", "POST", "PUT", "PATCH", "DELETE"].includes(method) && !blockedApiRoute(method, match[1].toLowerCase()))
+    if (methods.length) routes.push(`${methods.join(",")} ${match[1]}`)
+  }
+  return routes.sort()
+}
+
+async function actingAs(store: Store, config: AppConfig, caller: Session): Promise<AuthUser | null> {
+  const account = await findDirectoryUser(store, caller.userId)
+  if (account) {
+    if (account.disabled) return null
+    return { id: caller.userId, email: account.email, name: account.name, role: account.role, teamId: caller.teamId ?? account.teamId }
+  }
+  if (usesDirectory(config)) return null
+  return { id: caller.userId, email: "", name: "", role: config.authMode === "dev" ? "admin" : "member", teamId: caller.teamId ?? null }
+}
+
 export function registerOrchestration(
   app: FastifyInstance,
   config: AppConfig,
@@ -186,6 +247,9 @@ export function registerOrchestration(
       { instructions: [
         ORCHESTRATION_INSTRUCTIONS,
         registry.allows("watch") ? "Use watch for GitHub events." : "",
+        turn && !restricted && registry.allows("moyai_api")
+          ? "For anything else the owner can do in the Moyai web app, such as creating or editing bots, profiles or admin settings, call moyai_api_routes and then moyai_api."
+          : "",
         registry.allows("set_session_title") ? TITLE_INSTRUCTIONS : "",
         outcomes && registry.allows("post_feed") ? OUTCOME_INSTRUCTIONS : "",
       ].filter(Boolean).join(" ") },
@@ -296,6 +360,41 @@ export function registerOrchestration(
           id: z.string().trim().min(1).describe("Automation ID to run now."),
         },
       }, async ({ id }) => scheduled(() => automations.runNow(caller.userId, id, caller.teamId)))
+    }
+
+    // The owner's own live turn may do anything the owner can do in the web
+    // app. Requests replay through the same routes and permission checks the
+    // UI uses, so admin settings stay admin-only.
+    if (turn && !restricted) {
+      registerTool("moyai_api_routes", {
+        title: "List Moyai API routes",
+        description: "List the Moyai web API routes moyai_api can call: bots, profiles, sessions, automations, outcomes, skills, models, approvals and admin settings.",
+        inputSchema: {},
+      }, async () => textResult({ routes: apiRoutes(app) }))
+
+      registerTool("moyai_api", {
+        title: "Call Moyai API",
+        description: "Call a Moyai web API route as the session owner, exactly as the web app would. Use moyai_api_routes to discover routes. For example, POST /api/bots with {name, description, systemPrompt, modelId} creates a bot.",
+        inputSchema: {
+          method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
+          path: z.string().trim().min(1).describe("Route path starting with /api/, with any query string, e.g. /api/bots?scope=mine."),
+          body: z.record(z.unknown()).optional().describe("JSON request body for POST, PUT and PATCH."),
+        },
+      }, async ({ method, path, body }) => {
+        const target = apiTarget(method, path)
+        if ("error" in target) return textResult({ error: target.error }, "orchestration.scope_denied")
+        const user = await actingAs(store, config, caller)
+        if (!user) return textResult({ error: "The session owner's account is unavailable." }, "orchestration.scope_denied")
+        const response = await injectAsUser(user, headers => app.inject({
+          method, url: target.url, headers: body === undefined ? headers : { ...headers, "content-type": "application/json" },
+          ...(body === undefined ? {} : { payload: JSON.stringify(body) }),
+        }))
+        let data: unknown = response.body
+        try { data = JSON.parse(response.body) } catch { /* not JSON */ }
+        const text = typeof data === "string" ? data : JSON.stringify(data)
+        const result = { status: response.statusCode, body: text.length > MAX_API_RESPONSE_CHARS ? `${text.slice(0, MAX_API_RESPONSE_CHARS)}... [truncated]` : data }
+        return textResult(result, response.statusCode >= 400 ? "orchestration.operation_failed" : undefined)
+      })
     }
 
     registerTool("schedule_task", {
