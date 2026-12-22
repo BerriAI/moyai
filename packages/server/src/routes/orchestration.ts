@@ -397,6 +397,11 @@ export function registerOrchestration(
         draft: (file, bytes) => store.attachments.draft(owner, file, bytes, { staged: true }),
         discard: id => store.attachments.discard(owner, id),
       }
+      // Only a run whose opening message was recorded counts as started; a partial admission does not.
+      const startedTurn = async (sessionId: string, key: string) => {
+        const existing = await store.findRunByOperationKey(sessionId, key)
+        return !!existing && !!(await store.turnStart(sessionId, existing.id))
+      }
       const settings = {
         title: title ?? (brief ? brief.slice(0, 80) : "Child session"),
         harnessId: harnessId ?? caller.harnessId,
@@ -419,7 +424,7 @@ export function registerOrchestration(
             if (!operationKey) return false
             const key = botChildKey(caller.id, operationKey)
             const previous = await store.findTask(key)
-            return !!previous && !!(await store.findRunByOperationKey(previous.id, key))
+            return !!previous && await startedTurn(previous.id, key)
           }, uploads => orchestrator.startTask({
             userId: caller.userId, teamId: caller.teamId, parentSessionId: caller.id, parentRunId: run.id,
             bot, child: settings, prompt, operationKey, ...delegation, ...(uploads && { uploads }),
@@ -459,7 +464,7 @@ export function registerOrchestration(
           const turnKey = operationKey ? `orch-create:${operationKey}` : `orch-create-${randomUUID()}`
           const created = child
           const started = await startWithParentFiles(paths, parentFiles,
-            async () => !!operationKey && !!(await store.findRunByOperationKey(created.id, turnKey)),
+            async () => !!operationKey && await startedTurn(created.id, turnKey),
             uploads => orchestrator.startWebTurn({
               sessionId: created.id,
               prompt,

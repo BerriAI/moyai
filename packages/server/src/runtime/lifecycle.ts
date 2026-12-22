@@ -1173,66 +1173,72 @@ export class SessionOrchestrator {
       modelId = !session.botChatModelOverride && bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
-    // A web model switch and its new effort arrive together on the first message.
-    const reasoningEffort = modelId === session.modelId ? session.reasoningEffort ?? null
-      : modelId === params.modelId ? params.reasoningEffort ?? null : null
-    const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
-    if (modelId !== session.modelId || clearStage || session.backlogDraft) {
-      await store.updateSession(session.id, {
-        modelId,
-        ...(modelId !== session.modelId && { reasoningEffort }),
-        ...(clearStage && { boardStage: null }),
-        ...(session.backlogDraft && { backlogDraft: null }),
+    try {
+      // A web model switch and its new effort arrive together on the first message.
+      const reasoningEffort = modelId === session.modelId ? session.reasoningEffort ?? null
+        : modelId === params.modelId ? params.reasoningEffort ?? null : null
+      const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
+      if (modelId !== session.modelId || clearStage || session.backlogDraft) {
+        await store.updateSession(session.id, {
+          modelId,
+          ...(modelId !== session.modelId && { reasoningEffort }),
+          ...(clearStage && { boardStage: null }),
+          ...(session.backlogDraft && { backlogDraft: null }),
+        })
+      }
+      // Only an owner-authorized timer supplies a principal on a follow-up.
+      const timer = params.followup && operationKey.startsWith(wakePrefix) && params.interactive
+        && params.initiator?.userId === session.userId
+      // A non-bot child turn that orchestration delegated keeps the owner
+      // principal even when background, so its inherited MCP grant passes the
+      // relay's run-initiator check. Bot children stay on their bot's policy.
+      const delegatedChild = params.taskOrigin?.delegateMcp === true && !session.botId
+      const initiator = (!params.background || delegatedChild) && (!params.followup || timer) && params.initiator
+      const run = await store.createRun({
+        id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
+        prompt: params.prompt, harnessId: session.harnessId, modelId, reasoningEffort,
+        initiatorUserId: automationCreatorId ?? (initiator ? initiator.userId : null),
+        initiatorSource: automationCreatorId ? "automation" : initiator ? initiator.source : "system",
+        sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
+      const interactive = params.interactive === true && !params.background && (!params.followup || !!timer)
+      const event = await store.appendEvent(session.id, run.id, "user_message", {
+        ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
+        ...(params.followup ? { automatic: true } : initiator && initiator.userId ? { userId: initiator.userId } : {}),
+        ...((params.background || params.followup) && { background: true }),
+        // Restart recovery rebuilds the actor from this event, so an interactive
+        // wake must record the grant it was admitted with.
+        ...(params.followup && interactive && { interactive: true }),
+        ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
+        ...(params.mentions && { mentions: params.mentions }),
+        ...(uploads && { uploads }),
+        ...((params.message || params.followup) && { contextRunId: run.id }),
+      }, { userAuthored: params.userAuthored })
+      await params.onQueued?.(store, run.id, event.seq)
+      const actor: TurnActor = {
+        userId: params.userId, teamId: params.teamId ?? session.teamId,
+        interactive, loginRevision: params.loginRevision,
+      }
+      if (this.durable && store instanceof PostgresStore) {
+        const traceHeaders = injectTraceHeaders()
+        await store.enqueue(
+          { id: run.id, kind: "turn", sessionId: session.id, runId: run.id },
+          actor.userId,
+          actor.teamId,
+          actor.interactive,
+          traceHeaders.traceparent ?? null,
+          traceHeaders.tracestate ?? null,
+          actor.loginRevision ?? undefined,
+          queuedLoginRevision,
+        )
+      }
+      return { run, event, actor, deduplicated: false }
+    } catch (error) {
+      // A PostgreSQL rollback returns the claimed files; the memory store needs the same undo.
+      if (params.uploads && uploads && store instanceof MemoryStore) store.attachments.release(session.id, params.uploads)
+      throw error
     }
-    // Only an owner-authorized timer supplies a principal on a follow-up.
-    const timer = params.followup && operationKey.startsWith(wakePrefix) && params.interactive
-      && params.initiator?.userId === session.userId
-    // A non-bot child turn that orchestration delegated keeps the owner
-    // principal even when background, so its inherited MCP grant passes the
-    // relay's run-initiator check. Bot children stay on their bot's policy.
-    const delegatedChild = params.taskOrigin?.delegateMcp === true && !session.botId
-    const initiator = (!params.background || delegatedChild) && (!params.followup || timer) && params.initiator
-    const run = await store.createRun({
-      id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
-      prompt: params.prompt, harnessId: session.harnessId, modelId, reasoningEffort,
-      initiatorUserId: automationCreatorId ?? (initiator ? initiator.userId : null),
-      initiatorSource: automationCreatorId ? "automation" : initiator ? initiator.source : "system",
-      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
-      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
-    })
-    const interactive = params.interactive === true && !params.background && (!params.followup || !!timer)
-    const event = await store.appendEvent(session.id, run.id, "user_message", {
-      ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
-      ...(params.followup ? { automatic: true } : initiator && initiator.userId ? { userId: initiator.userId } : {}),
-      ...((params.background || params.followup) && { background: true }),
-      // Restart recovery rebuilds the actor from this event, so an interactive
-      // wake must record the grant it was admitted with.
-      ...(params.followup && interactive && { interactive: true }),
-      ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
-      ...(params.mentions && { mentions: params.mentions }),
-      ...(uploads && { uploads }),
-      ...((params.message || params.followup) && { contextRunId: run.id }),
-    }, { userAuthored: params.userAuthored })
-    await params.onQueued?.(store, run.id, event.seq)
-    const actor: TurnActor = {
-      userId: params.userId, teamId: params.teamId ?? session.teamId,
-      interactive, loginRevision: params.loginRevision,
-    }
-    if (this.durable && store instanceof PostgresStore) {
-      const traceHeaders = injectTraceHeaders()
-      await store.enqueue(
-        { id: run.id, kind: "turn", sessionId: session.id, runId: run.id },
-        actor.userId,
-        actor.teamId,
-        actor.interactive,
-        traceHeaders.traceparent ?? null,
-        traceHeaders.tracestate ?? null,
-        actor.loginRevision ?? undefined,
-        queuedLoginRevision,
-      )
-    }
-    return { run, event, actor, deduplicated: false }
   }
 
   async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent }> {

@@ -111,7 +111,7 @@ export class PostgresAttachments implements AttachmentStore {
     await this.pool.query("INSERT INTO web_uploads (storage_id, id, owner_id, team_id, name, size, staged) VALUES ($1, $1, $2, $3, $4, $5, $6)",
       [id, owner.id, owner.teamId, name, size, staged])
     try {
-      if (!staged) await this.trim(owner)
+      await this.trim(owner)
       if (this.bucket) await this.bucket.put(id, size, exact(bytes), bytes.signal)
       const chunks = this.bucket ? 0 : await ingest(bytes, async (data, seq) => {
         await this.pool.query("INSERT INTO web_upload_chunks (storage_id, seq, data) VALUES ($1, $2, $3)", [id, seq, data])
@@ -119,7 +119,7 @@ export class PostgresAttachments implements AttachmentStore {
       // A file's day, and its place among the person's newest, start when it has loaded.
       const saved = await this.pool.query("UPDATE web_uploads SET chunks = $2, created_at = now() WHERE storage_id = $1 AND session_id IS NULL", [id, chunks])
       if (!saved.rowCount) unavailable()
-      if (!staged) await this.trim(owner)
+      await this.trim(owner)
     } catch (error) {
       await this.pool.query("DELETE FROM web_uploads WHERE storage_id = $1 AND session_id IS NULL", [id])
       await this.sweep([{ id }])
@@ -231,6 +231,12 @@ export class MemoryAttachments implements AttachmentStore {
     for (const [id, held] of this.uploads) if (held.chats.delete(sessionId) && !unsent && !held.chats.size) this.uploads.delete(id)
   }
 
+  // PostgreSQL claims files in the transaction that queues the turn, so a send that fails gives them back
+  // unsent. Admission here is not transactional: undo this send's claim the same way.
+  release(sessionId: string, ids: string[]) {
+    for (const id of ids) this.uploads.get(id)?.chats.delete(sessionId)
+  }
+
   copyUploads(sessionId: string, targetId: string) {
     for (const held of this.uploads.values()) if (held.chats.has(sessionId)) held.chats.add(targetId)
   }
@@ -248,14 +254,14 @@ export class MemoryAttachments implements AttachmentStore {
   async draft(owner: Owner, file: Upload, bytes: Bytes, { staged = false }: DraftOptions = {}) {
     const draft = { owner, file, created: Date.now(), chats: new Set<string>(), staged }
     this.uploads.set(file.id, draft)
-    if (!staged) this.trim(owner)
+    this.trim(owner)
     try {
       const parts: Buffer[] = []
       await ingest(bytes, async data => { parts.push(data) })
       if (this.uploads.get(file.id) !== draft) unavailable()
       this.uploads.delete(file.id)
       this.uploads.set(file.id, { ...draft, created: Date.now(), parts })
-      if (!staged) this.trim(owner)
+      this.trim(owner)
     } catch (error) {
       if (this.uploads.get(file.id) === draft) this.uploads.delete(file.id)
       throw error

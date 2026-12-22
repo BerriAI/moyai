@@ -562,6 +562,36 @@ describe("control plane orchestration MCP", () => {
     const retry = parseJson((await call("run-parent-files", undefined, "create_session", args)).result)
     assert.equal(retry.run.id, a.run.id)
     assert.equal(retry.deduplicated, true)
+
+    // A start that fails after claiming the files leaves none of them behind, on any store.
+    const drafted: string[] = []
+    const draft = store.attachments.draft.bind(store.attachments)
+    store.attachments.draft = async (owner, file, bytes, options) => { drafted.push(file.id); return draft(owner, file, bytes, options) }
+    const createRun = store.createRun.bind(store)
+    let failNextRun = false
+    store.createRun = async run => {
+      if (failNextRun && run.sessionId !== parent.id) { failNextRun = false; throw new Error("run storage unavailable") }
+      return createRun(run)
+    }
+    const released = async (ids: string[]) => {
+      for (const id of ids) await assert.rejects(store.attachments.claim(parent, [id]), /unavailable/)
+    }
+    failNextRun = true
+    const failed = await call("run-parent-files", undefined, "create_session", { prompt: "Build it once more", files: ["mocks/catalog.html"] })
+    assert.equal(failed.result?.isError, true)
+    assert.equal(drafted.length, 1)
+    await released(drafted)
+
+    const keyed = { prompt: "Build it after a failure", files: ["mocks/catalog.html"], operationKey: "fails-first" }
+    failNextRun = true
+    assert.equal((await call("run-parent-files", undefined, "create_session", keyed)).result?.isError, true)
+    const firstAttempt = drafted.slice(1)
+    await released(firstAttempt)
+    const recovered = parseJson((await call("run-parent-files", undefined, "create_session", keyed)).result)
+    const opening = await store.turnStart(recovered.session.id as string, recovered.run.id as string)
+    const attached = (opening?.uploads as Array<{ id: string }>).map(file => file.id)
+    assert.equal(attached.length, 1)
+    assert.ok(!firstAttempt.includes(attached[0]!))
   })
 
   it("withholds delegation from a background turn that never held the owner's grant", async (t) => {

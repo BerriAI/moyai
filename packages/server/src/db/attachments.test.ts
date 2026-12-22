@@ -174,5 +174,12 @@ for (const backend of ["memory", "postgres"] as const) {
     const discarded = await draft("unused.md", true)
     await store.attachments.discard(owner, discarded)
     await assert.rejects(store.attachments.claim(session, [discarded]), /unavailable/)
+
+    // A staged write still clears expired drafts, staged or not, so a crash between staging and claim cannot leak them.
+    const expired = [await draft("old.md"), await draft("old.html", true)]
+    if (pool) await pool.query("UPDATE web_uploads SET created_at = now() - interval '2 days' WHERE id = ANY($1::uuid[])", [expired])
+    else t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 86_400_000 })
+    await draft("new.md", true)
+    for (const id of expired) await assert.rejects(store.attachments.claim(session, [id]), /unavailable/)
   })
 }
