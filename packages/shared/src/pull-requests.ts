@@ -6,6 +6,26 @@ export const PullRequestRefSchema = z.object({
 }).strict()
 export type PullRequestRef = z.infer<typeof PullRequestRefSchema>
 
+export const PullRequestMergeMethodSchema = z.enum(["squash", "merge", "rebase"])
+export type PullRequestMergeMethod = z.infer<typeof PullRequestMergeMethodSchema>
+
+export const PullRequestActionSchema = z.discriminatedUnion("action", [
+  PullRequestRefSchema.extend({
+    action: z.literal("merge"),
+    method: PullRequestMergeMethodSchema,
+    /** The commit the user reviewed. A newer push refuses the merge. */
+    headSha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+    /** Absent for a rebase, which keeps the branch's own commits. */
+    commitTitle: z.string().trim().min(1).max(256).optional(),
+  }),
+  PullRequestRefSchema.extend({ action: z.literal("close") }),
+  PullRequestRefSchema.extend({ action: z.literal("reopen") }),
+])
+export type PullRequestAction = z.infer<typeof PullRequestActionSchema>
+
+/** GitHub's own verdict. "unstable" can merge, with a check that isn't required failing or still running. */
+export type PullRequestMergeState = "ready" | "unstable" | "blocked" | "behind" | "conflicts" | "draft" | "checking"
+
 export interface PullRequestFile {
   path: string
   /** The path before a rename. */
@@ -50,4 +70,9 @@ export interface PullRequestDetails {
   /** Null when GitHub would not return them, so the page can say so instead of implying a pass. */
   checks: PullRequestCheck[] | null
   reviews: PullRequestReview[] | null
+  mergeState: PullRequestMergeState
+  /** Null when the repository's merge settings could not be read. */
+  mergeMethods: PullRequestMergeMethod[] | null
+  /** Whether the viewer's own linked GitHub account can change this pull request. */
+  access: "write" | "read" | "not_connected" | "unavailable"
 }

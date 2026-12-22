@@ -10,6 +10,7 @@ import {
   ManualBoardStageSchema,
   PermissionModeSchema,
   OpenSessionPullRequest,
+  PullRequestActionSchema,
   PullRequestRefSchema,
   ReasoningEffortSchema,
   readableTitle,
@@ -18,6 +19,7 @@ import {
   SessionFeedbackInputSchema,
   SwitchHarnessInputSchema,
   summarizeFeedback,
+  type PullRequestRef,
   type Run,
   type Session,
   type SessionEvent,
@@ -38,8 +40,8 @@ import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.
 import { findDirectoryUser } from "../auth/accounts.js"
 import { captureSessionFeedback } from "../session-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
-import type { GitHubAccess } from "../github.js"
-import { pullRequestDetails } from "../github-pull-request.js"
+import { GitHubAccessError, type GitHubAccess } from "../github.js"
+import { changePullRequest, pullRequestDetails } from "../github-pull-request.js"
 import { readYoloAllowed, YoloDisabledError } from "../harness-policy.js"
 import { recordRunTiming } from "../telemetry.js"
 
@@ -98,7 +100,7 @@ export function registerSessionRoutes(
   authenticate: Authenticator,
   chats?: Pick<AgentChatRegistry, "webMessage">,
   slack?: SlackWorkspace,
-  github?: Pick<GitHubAccess, "apiRequest">,
+  github?: Pick<GitHubAccess, "apiRequest" | "linkedUserPermissions">,
 ): void {
   const eventStreams = new Set<ServerResponse>()
 
@@ -580,18 +582,33 @@ export function registerSessionRoutes(
       .header("x-content-type-options", "nosniff").header("cross-origin-resource-policy", "same-origin").send(bytes)
   })
 
-  // Owner only: it reads GitHub as the caller, and only for pull requests this session opened.
-  if (github) app.get("/api/sessions/:id/pull-request", async (request, reply) => {
-    const { id } = request.params as { id: string }
-    const user = getRequestUser(request, config)
-    if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const ref = PullRequestRefSchema.parse(request.query)
-    const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
-    if (tracked?.sessionId !== id) return reply.status(404).send({ error: "This session has no such pull request." })
-    if (ref.repository.split("/").length !== 2) return reply.status(400).send({ error: "Only GitHub pull requests open in Moyai." })
-    reply.header("cache-control", "private, no-store")
-    return pullRequestDetails(github, user.id, ref)
-  })
+  // Owner only: these act on GitHub as the caller, and only for pull requests this session opened.
+  if (github) {
+    const requireTracked = async (id: string, ref: PullRequestRef) => {
+      const tracked = await store.getSessionPullRequest(ref.repository, ref.number)
+      if (tracked?.sessionId !== id) throw new GitHubAccessError("This session has no such pull request.", 404)
+      if (ref.repository.split("/").length !== 2) throw new GitHubAccessError("Only GitHub pull requests open in Moyai.", 400)
+    }
+    app.get("/api/sessions/:id/pull-request", async (request, reply) => {
+      const { id } = request.params as { id: string }
+      const user = getRequestUser(request, config)
+      if (!user) return reply.status(401).send({ error: "Not authenticated" })
+      const ref = PullRequestRefSchema.parse(request.query)
+      await requireTracked(id, ref)
+      reply.header("cache-control", "private, no-store")
+      return pullRequestDetails(github, user.id, ref)
+    })
+    app.post("/api/sessions/:id/pull-request", async (request, reply) => {
+      const { id } = request.params as { id: string }
+      const user = getRequestUser(request, config)
+      if (!user) return reply.status(401).send({ error: "Not authenticated" })
+      const input = PullRequestActionSchema.parse(request.body)
+      await requireTracked(id, input)
+      // The webhook records the new state and announces a merge, as for one made on GitHub.
+      await changePullRequest(github, user.id, input)
+      return { ok: true }
+    })
+  }
 
   app.post("/api/sessions/:id/pull-requests", async (request, reply) => {
     const { id } = request.params as { id: string }

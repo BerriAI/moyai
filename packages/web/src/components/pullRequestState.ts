@@ -1,4 +1,4 @@
-import type { PullRequestCheck, PullRequestDetails, PullRequestFile, PullRequestRef, Session, SessionPullRequestSummary } from "@moyai/shared"
+import type { PullRequestCheck, PullRequestDetails, PullRequestFile, PullRequestMergeMethod, PullRequestRef, Session, SessionPullRequestSummary } from "@moyai/shared"
 
 /** GitHub keys are "owner/name". Other Git hosts start with a host and keep their plain links. */
 export function reviewablePullRequests(pullRequests: SessionPullRequestSummary[] = []): PullRequestRef[] {
@@ -78,3 +78,42 @@ function textHash(text: string) {
 export type ViewedFiles = Record<string, string>
 export const viewMark = (file: PullRequestFile) => [file.status, file.from ?? "", file.sha ?? "", textHash(file.patch ?? "")].join(":")
 export const isViewed = (viewed: ViewedFiles, file: PullRequestFile) => viewed[file.path] === viewMark(file)
+
+export const mergeLabels: Record<PullRequestMergeMethod, string> = {
+  squash: "Squash and merge", merge: "Create a merge commit", rebase: "Rebase and merge",
+}
+
+/** Why Close, Reopen and Merge are off, whatever state the pull request is in. */
+export const accessNotes: Record<PullRequestDetails["access"], string | undefined> = {
+  write: undefined,
+  read: "You need write access to change this pull request",
+  not_connected: "Connect your GitHub account in Integrations to change this pull request",
+  unavailable: "Your GitHub access couldn’t be checked. Refresh to try again",
+}
+
+/** What the footer says, and whether Merge is offered. GitHub's verdict decides; checks and reviews only explain it. */
+export function mergeStatus(details: Pick<PullRequestDetails, "mergeState" | "mergeMethods" | "access" | "checks" | "reviews" | "baseBranch">): Fact & { canMerge: boolean } {
+  const blocked = (detail: string, value = "Merge blocked") => ({ value, detail, tone: "danger" as const, canMerge: false })
+  const failed = details.checks?.filter(check => check.state === "failed").map(check => check.name).join(", ")
+  const running = details.checks?.some(check => check.state === "pending")
+  switch (details.mergeState) {
+    case "draft": return { value: "Draft", detail: "Mark it ready on GitHub before merging", tone: "muted", canMerge: false }
+    case "checking": return { value: "Checking", detail: "GitHub is working out whether it can merge", tone: "warning", canMerge: false }
+    case "conflicts": return blocked(`Conflicts with ${details.baseBranch}`)
+    case "behind": return blocked(`The branch is behind ${details.baseBranch}`)
+    case "blocked": {
+      const changes = details.reviews?.filter(review => review.state === "changes_requested").map(review => review.author).join(", ")
+      return blocked(changes ? `${changes} requested changes` : failed ? `${failed} failed`
+        : running ? "Checks are still running" : "GitHub’s branch rules aren’t met, often a missing approval")
+    }
+  }
+  const canMerge = details.access === "write" && Boolean(details.mergeMethods?.length)
+  if (!details.mergeMethods && details.access === "write") {
+    return { value: "Can’t merge yet", detail: "The repository’s merge settings couldn’t be loaded. Refresh to try again", tone: "muted", canMerge }
+  }
+  if (!details.mergeMethods?.length && details.access === "write") return blocked("The repository’s rules allow no merge method")
+  if (details.mergeState === "unstable") {
+    return { value: "Can merge", detail: failed ? `${failed} failed, but isn’t required` : "Some optional checks haven’t finished", tone: "warning", canMerge }
+  }
+  return { value: "Ready to merge", detail: "GitHub’s merge rules are met", tone: "success", canMerge }
+}

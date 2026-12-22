@@ -4,7 +4,7 @@ import { createRequire } from "node:module"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { GitHubHtml } from "../src/components/Markdown"
-import { checksFact, descriptionImages, filesByFolder, isViewed, reviewablePullRequests, reviewFact, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
+import { checksFact, descriptionImages, filesByFolder, isViewed, mergeStatus, reviewablePullRequests, reviewFact, trackedPullRequest, viewMark } from "../src/components/pullRequestState"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom")
 const file = (path: string, sha = "1") => ({ path, status: "modified" as const, additions: 1, deletions: 0, sha })
@@ -62,4 +62,20 @@ test("GitHub HTML renders across blank lines and drops scripts", () => {
   assert.match(html, /one\n\n {2}two/)
   assert.match(html, /<video src="https:\/\/x.test\/a.mp4"/)
   assert.doesNotMatch(html, /script|onerror|alert/)
+})
+
+test("GitHub's verdict decides whether Merge is offered", () => {
+  const base = { mergeState: "ready", mergeMethods: ["squash"], access: "write", checks: [], reviews: [], baseBranch: "main" } satisfies Parameters<typeof mergeStatus>[0]
+  const failed = [{ name: "lint", state: "failed" as const }]
+  assert.equal(mergeStatus(base).canMerge, true)
+  assert.deepEqual(mergeStatus({ ...base, mergeState: "unstable", checks: failed }),
+    { value: "Can merge", detail: "lint failed, but isn’t required", tone: "warning", canMerge: true })
+  assert.equal(mergeStatus({ ...base, mergeState: "blocked", checks: failed }).detail, "lint failed")
+  assert.match(mergeStatus({ ...base, mergeState: "blocked" }).detail, /branch rules/)
+  assert.deepEqual([mergeStatus({ ...base, mergeMethods: null })].map(({ detail, canMerge }) => [/couldn’t be loaded/.test(detail), canMerge]), [[true, false]])
+  assert.equal(mergeStatus({ ...base, mergeMethods: [] }).canMerge, false)
+  for (const change of [{ mergeState: "draft" }, { mergeState: "checking" }, { mergeState: "conflicts" }, { mergeState: "behind" }, { mergeState: "blocked" },
+    { access: "read" }, { access: "not_connected" }, { access: "unavailable" }] as const) {
+    assert.equal(mergeStatus({ ...base, ...change }).canMerge, false, JSON.stringify(change))
+  }
 })

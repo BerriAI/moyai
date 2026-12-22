@@ -79,3 +79,12 @@
 .pull-request-tree > button[aria-current] { background: var(--ui-selection); }
 .pull-request-tree > button code { flex: 1; min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .pull-request-tree > button > svg { flex: none; width: 18px; color: var(--ui-success); }
+
+.pull-request-actions { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--ui-border); }
+.pull-request-actions > div { display: flex; flex: 1 1 180px; gap: 8px; min-width: 0; font-size: 13px; }
+.pull-request-actions > div > svg { flex: none; margin-top: 3px; }
+.pull-request-actions strong { display: block; font-weight: 500; }
+.pull-request-actions small { display: block; font-size: 12px; color: var(--ui-muted); overflow-wrap: anywhere; }
+.pull-request-actions [data-tone="success"] { color: var(--ui-success); }
+.pull-request-actions [data-tone="danger"] { color: var(--ui-danger); }
+.pull-request-actions [data-tone="warning"] { color: var(--ui-warning); }
