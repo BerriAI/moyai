@@ -31,6 +31,7 @@ type Entry = Activity | Message | { kind: "image"; id: string; sessionId: string
   | { kind: "media"; id: string; sessionId: string; file: SharedFile }
   | { kind: "artifact"; id: string; artifact: ArtifactPublication }
   | { kind: "preview"; id: string; preview: PreviewPublication }
+  | { kind: "page"; id: string; artifactId: string }
 interface Turn {
   activities: string[]
   messages: Message[]
@@ -73,6 +74,17 @@ function toolDetails(value: unknown) {
 
 const messageKey = (id: string) => `message:${id}`
 const activityKey = (id: string) => `activity:${id}`
+const pageKey = (id: string) => `page:${id}`
+
+// Copied transcripts have no run of their own and keep the original one in the payload.
+function eventTurn({ runId, payload }: SessionEvent) {
+  return runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
+}
+
+function artifactLinks(text: string) {
+  return Array.from(text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi),
+    match => match[1].toLowerCase())
+}
 
 function planEntries(value: unknown): PlanEntry[] | undefined {
   if (!Array.isArray(value) || value.length > PLAN_LIMITS.entries) return undefined
@@ -215,8 +227,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
   function collectLinks(parts: string[], event: SessionEvent) {
     // Older sessions only have links. Use the same completed segments as the transcript.
     for (const text of parts) {
-      for (const match of text.matchAll(/\/(?:ui\/artifact\?id=|artifacts\/)([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/gi)) {
-        const id = match[1].toLowerCase()
+      for (const id of artifactLinks(text)) {
         if (!artifacts.has(id) && !mentioned.has(id)) mentioned.set(id, event.id)
       }
     }
@@ -233,7 +244,8 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     const streamed = turn.messages.map(message => message.text)
     while (streamed.length && !streamed.at(-1)!.trim()) streamed.pop()
     const parts = finalParts(event, messages, atTail, streamed)
-    collectLinks(parts, event)
+    // A steer can split a link across rows. The final text still has it whole.
+    collectLinks([...parts, String(event.payload.text ?? "")], event)
     const slots = messageSlots(parts, messages)
     const { segments } = event.payload
     const hasAnswer = Boolean(event.payload.text) || (Array.isArray(segments) && Boolean(segments.at(-1)))
@@ -281,7 +293,7 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
     } else if (!["user_message", "generated_image", "shared_file", "gateway_artifact", "tool_call", "tool_result", "thought_delta", "plan", "assistant_delta", "assistant_segment", "assistant_message", "error", "status", "harness_switched"].includes(kind)) {
       return false
     }
-    const turnId = runId ?? (typeof payload.sourceRunId === "string" ? payload.sourceRunId : null)
+    const turnId = eventTurn(event)
     const terminal = kind === "assistant_message" || kind === "error" ||
       (kind === "status" && ["idle", "error", "interrupted"].includes(String(payload.status)))
     const queueState = terminal ? "finished"
@@ -302,6 +314,9 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       mentioned.delete(id)
       artifacts.delete(id)
       artifacts.set(id, event.id)
+      // A republished page moves to its newest place in the conversation.
+      items.delete(pageKey(id))
+      insert(pageKey(id), { kind: "page", id: event.id, artifactId: id })
       return true
     }
     if (kind === "generated_image") {
@@ -461,7 +476,21 @@ export function createSessionTimeline(events: SessionEvent[] = []) {
       const { kind } = item.event
       return !(kind === "assistant_delta" || kind === "assistant_segment" || kind === "assistant_message") || /\S/.test(item.text)
     })
-    return { items: visible, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
+    // A page that was only linked follows the first reply that linked it.
+    const linked = new Map(mentioned)
+    // A steer can split a link across two rows, so search each row with the end of the run's previous one.
+    const tails = new Map<string, string>()
+    const placed = visible.flatMap((item): (typeof item)[] => {
+      if (!linked.size || item.kind !== "message" || !item.event.kind.startsWith("assistant_")) return [item]
+      const turnId = eventTurn(item.event)
+      const text = (turnId && tails.get(turnId) || "") + item.text
+      if (turnId) tails.set(turnId, text.slice(-64))
+      return [item, ...artifactLinks(text).flatMap(artifactId => {
+        const id = linked.get(artifactId)
+        return id && linked.delete(artifactId) ? [{ kind: "page" as const, id, artifactId }] : []
+      })]
+    })
+    return { items: placed, artifacts: [...mentioned, ...artifacts].reverse(), files: [...paths], filesTruncated, lastUserMessageId, completedTurn,
       compactions: new Map(compactions), runQueueStates: new Map(runQueueStates) }
   }
   return { append, snapshot }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { WebAPIRateLimitedError } from "@slack/web-api"
 import { watchTurn } from "./turn-watch.js"
-import { approvalReference, type Run } from "@moyai/shared"
+import { approvalReference, profileModelPattern, type Run } from "@moyai/shared"
 import type { Store } from "../db/store.js"
 import type { SecretBox, TurnNotice, WorkspaceReply } from "../workspace/messages.js"
 import { unthreadedDM } from "./sync.js"
@@ -18,18 +18,24 @@ interface Watch extends Destination {
 
 const leaseMs = 60_000
 
-// The runner's wording for a gateway refusal. Only the model id and status are repeated: the upstream text stays in Moyai.
-function modelFailure(error: string | null | undefined, managed: boolean) {
-  const [, model, status] = /^Model '([^'`\s]+)' request failed \(HTTP (\d{3})\)/.exec(error ?? "") ?? []
-  // A managed bot's model is set by its owner, so `!model` is refused there.
-  const fix = managed ? "Ask the bot’s owner to pick another model" : "Send `!model` to pick another model"
-  return model && `The task failed: model \`${model}\` rejected the request (HTTP ${status}). ${fix}, or open the session in Moyai for details.`
-}
-
 const messages = {
   failed: "The task failed. Open the session in Moyai for details.",
   interrupted: "The task was interrupted in Moyai.",
   reply_unavailable: "I couldn’t confirm delivery of every message. Open the session in Moyai for the full reply.",
+}
+
+function failedModelNotice(run: Run, botSession: boolean): string | undefined {
+  const error = run.error
+  if (!error || !/\b(?:HTTP|API Error:)\s*(?:400|404)\b/i.test(error)) return
+  const reason = /\b(?:the provided model identifier is invalid|invalid model(?: identifier)?)\b/i.test(error)
+    ? "the provider rejected the model identifier"
+    : /\b(?:model[ _]not[ _]found|model (?:was not found|does not exist))\b/i.test(error)
+      ? "the provider couldn’t find the model" : undefined
+  if (!reason) return
+  const model = profileModelPattern.test(run.modelId) ? `Model \`${run.modelId}\`` : "This model"
+  const recover = botSession ? "Ask the bot owner to choose another model."
+    : "The session owner can switch with `!model`, then resend the request."
+  return `${model} can’t be called: ${reason}. ${recover}`
 }
 
 export class SlackNotices {
@@ -190,7 +196,7 @@ export class SlackNotices {
         ],
       }, approval.id)
     } else {
-      return notify((notice === "failed" && modelFailure(run.error, !!watch.managedBotId)) || messages[notice])
+      return notify((notice === "failed" && failedModelNotice(run, Boolean(session.botId))) || messages[notice])
     }
   }
 

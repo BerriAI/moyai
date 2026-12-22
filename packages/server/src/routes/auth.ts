@@ -9,7 +9,7 @@ import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accoun
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
-import { ModelPreferenceInput, preferredModel, readSessionPreference, rememberModel, writeSessionPreference } from "../session-defaults.js"
+import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
 import type { ProfileStore } from "../profiles.js"
 import { teamAlias } from "../team-aliases.js"
 
@@ -56,7 +56,6 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
       user,
       directoryId: account?.id ?? null,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
-      preferredModelId: store && await preferredModel(store, directoryId(user)),
       sessionPreference: store && await readSessionPreference(store, account?.id ?? directoryId(user)),
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.
@@ -67,17 +66,6 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
     }
-  })
-
-  if (store) app.put("/api/me/model-preference", async (request, reply) => {
-    const user = getRequestUser(request, config)
-    if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const { accountId, modelId } = ModelPreferenceInput.parse(request.body)
-    const owner = (await accounts?.me(user))?.id ?? directoryId(user)
-    // Another tab may have signed this browser in as someone else since the page loaded.
-    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your model." })
-    await rememberModel(store, owner, modelId)
-    return { ok: true }
   })
 
   if (store && profiles) app.put("/api/me/session-preference", async (request, reply) => {

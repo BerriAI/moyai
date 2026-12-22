@@ -192,6 +192,7 @@ export const RUNNER_TURN_INTERRUPTED_HEADER = "x-moyai-runner-turn-interrupted"
 // is intact and nothing ran, so the same submission may be retried once the
 // runner finishes its workspace operation. A STALE_WRITER 409 never is.
 export const RUNNER_BUSY_CODE = "RUNNER_BUSY"
+export const RUNNER_ADMISSION_SCOPE_MISMATCH = "admission_scope_mismatch"
 
 export const RunnerSteerRequestSchema = z.object({
   sessionId: z.string().min(1),
