@@ -142,7 +142,11 @@ export async function manageGateway(body: unknown, send: Send, reply: FastifyRep
     }
     if (!await active()) return reply.code(403).send({ error: "Inactive management grant." })
     const { path, method, body: payload, file } = target
-    const signal = AbortSignal.any([reply.request.signal, AbortSignal.timeout(35_000)])
+    const disconnect = new AbortController()
+    reply.raw.once("close", () => disconnect.abort())
+    if (reply.raw.destroyed) disconnect.abort()
+    const signal = AbortSignal.any([reply.request.signal, disconnect.signal, AbortSignal.timeout(35_000)])
+    signal.throwIfAborted()
     const sendAction = () => send(path, {
       method, body: payload, signal,
       headers: typeof payload === "string" ? { "content-type": "application/json" } : undefined,
