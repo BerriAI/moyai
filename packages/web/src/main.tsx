@@ -289,7 +289,7 @@ function App({ account, onAccountChange }: {
   }, [])
 
   React.useEffect(() => {
-    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Commit`
+    if (activeTab !== "sessions") document.title = `${activeTab[0].toUpperCase()}${activeTab.slice(1)} · Moyai`
   }, [activeTab])
 
   const sessionRefreshRef = React.useRef(0)
@@ -1076,6 +1076,7 @@ function App({ account, onAccountChange }: {
             onOpenSlackSettings={openSlackSettings}
             onOpenGitHubSettings={openGitHubSettings}
             gatewaySignIn={Boolean(account?.gatewaySignIn)}
+            teamsAdmin={account?.role === "admin"}
           />
         )}
         {route.tab === "settings" && account && (

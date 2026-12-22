@@ -1,8 +1,9 @@
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyRequest } from "fastify"
 import { z } from "zod"
 import type { AppConfig } from "../config.js"
 import { getRequestUser } from "../auth/auth.js"
 import type { Accounts } from "../auth/accounts.js"
+import { EntraFinishInput, EntraSetup } from "../auth/entra-setup.js"
 import { SsoInput, type SsoConfiguration } from "../auth/sso.js"
 import { GatewayInput, type GatewaySettings } from "../gateway/settings.js"
 import type { AccountLogin } from "../auth/account-login.js"
@@ -212,6 +213,15 @@ export function registerSettingsRoutes(
       routes.get("/api/admin/sso", async () => sso.view())
       routes.put("/api/admin/sso", async request => sso.save(SsoInput.parse(request.body)))
       routes.delete("/api/admin/sso", async () => sso.clear())
+      const entra = new EntraSetup(config, sso, async () => (await gateway?.current())?.method === "token-exchange")
+      const admin = (request: FastifyRequest) => getRequestUser(request, config)!.id
+      routes.post("/api/admin/sso/entra/start", async request => entra.start(admin(request)))
+      routes.post("/api/admin/sso/entra/finish", async (request, reply) => {
+        // A proxy timeout cancels too: that admin sees an error, so SSO must not turn on behind it.
+        const abort = new AbortController()
+        reply.raw.once("close", () => abort.abort())
+        return entra.finish(admin(request), EntraFinishInput.parse(request.body).attempt, abort.signal)
+      })
     }
     if (gateway && gatewayLogin) {
       const personalPath = "/api/settings/gateway-key"
