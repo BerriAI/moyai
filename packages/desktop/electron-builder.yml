@@ -1,0 +1,27 @@
+appId: ai.litellm.moyai
+productName: Moyai
+directories:
+  output: release
+files:
+  - dist
+  - pages
+protocols:
+  - name: Moyai
+    schemes: [moyai]
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  onlyLoadAppFromAsar: true
+mac:
+  category: public.app-category.developer-tools
+  icon: build/icon.png
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+    - target: zip
+      arch: [arm64, x64]
+# Server releases use this repository's "latest" release, so the app has its own fixed tag.
+publish:
+  provider: generic
+  url: https://github.com/BerriAI/moyai/releases/download/desktop-latest
