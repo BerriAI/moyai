@@ -121,7 +121,34 @@ test("chooseOomVictim keeps non-harness runner children, such as workspace prepa
   assert.equal(chooseOomVictim([...sandbox, ...preparation], 30, harness)?.pgid, 700)
 })
 
-test("startOomGuard reports a failed kill and moves on to the next group", async t => {
+test("startOomGuard protects live desktop process groups without protecting workspace children", t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+  const cgroup = fixture(t)
+  const proc = fixture(t)
+  for (const p of sandbox) writeProcess(proc, p)
+  writeProcess(proc, { pid: 710, ppid: 30, pgid: 710, uid: 1000, rssKiB: kiB(3000), comm: "Xvfb" })
+  writeProcess(proc, { pid: 711, ppid: 710, pgid: 710, uid: 1000, rssKiB: kiB(4000), comm: "desktop child" })
+  writeProcess(proc, { pid: 720, ppid: 30, pgid: 720, uid: 1000, rssKiB: kiB(2500), comm: "tar" })
+  writeCgroup(cgroup, { anon: 95 })
+  let helpers: number[] = []
+  const attempts: number[] = []
+  const guard = startOomGuard({
+    runnerPid: 30, harnessPids: () => [43], protectedPids: () => helpers,
+    cgroupDir: cgroup, procDir: proc, intervalMs: 100, settleMs: 0,
+    kill: victim => { attempts.push(victim.pgid); return true },
+    logger: { warn: () => {} },
+  })
+  t.after(guard.stop)
+  helpers = [710]
+  t.mock.timers.tick(100)
+  assert.deepEqual(attempts, [720])
+  helpers = []
+  t.mock.timers.tick(100)
+  assert.deepEqual(attempts, [720, 710])
+})
+
+test("startOomGuard reports a failed kill and moves on to the next group", t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] })
   const cgroup = fixture(t)
   const proc = fixture(t)
   for (const p of sandbox) writeProcess(proc, p)
@@ -129,20 +156,27 @@ test("startOomGuard reports a failed kill and moves on to the next group", async
   const attempts: number[] = []
   const messages: string[] = []
   const guard = startOomGuard({
-    runnerPid: 30, harnessPids: () => [43], cgroupDir: cgroup, procDir: proc, intervalMs: 5, settleMs: 60_000,
+    runnerPid: 30, harnessPids: () => [43], cgroupDir: cgroup, procDir: proc, intervalMs: 1_000, settleMs: 60_000,
     kill: victim => {
       attempts.push(victim.pgid)
-      if (victim.pgid === 800) throw new Error("EPERM")
+      if (victim.pgid === 800) {
+        if (attempts.length === 1) throw new Error("EPERM")
+        return true
+      }
       return false
     },
     logger: { warn: (_fields, message) => { messages.push(message) } },
   })
   t.after(() => guard.stop())
-  await new Promise(resolve => setTimeout(resolve, 60))
-  // 800 throws and 900 returns false: both are skipped, neither is retried, and no kill is claimed.
+  t.mock.timers.tick(1_000)
+  t.mock.timers.tick(1_000)
+  t.mock.timers.tick(1_000)
   assert.deepEqual(attempts, [800, 900])
   assert.deepEqual(messages, [
     "Could not kill the largest process group under memory pressure",
     "Could not kill the largest process group under memory pressure",
   ])
+  t.mock.timers.tick(1_000)
+  assert.deepEqual(attempts, [800, 900, 800])
+  assert.equal(messages[2], "Killed the largest process group to keep the sandbox under its memory limit")
 })

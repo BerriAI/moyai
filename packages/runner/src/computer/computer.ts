@@ -40,6 +40,7 @@ function busy(message: string): never {
 // the same boundary so an in-flight click cannot land after a human takes over.
 export class Computer {
   private display?: Display
+  private readonly helpers = new Set<number>()
   private capture?: Capture
   private queue = Promise.resolve()
   private readonly viewers = new Set<Viewer>()
@@ -71,6 +72,7 @@ export class Computer {
 
   readMedia(id: string) { return this.capture?.files.read(id) }
   readCapture(path: string) { return this.capture?.files.readPath(path) }
+  helperPids(): Iterable<number> { return this.helpers.values() }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     this.pending++
@@ -84,7 +86,7 @@ export class Computer {
 
   private async open() {
     if (!this.display) {
-      this.display = await Display.start()
+      this.display = await Display.start(this.helpers)
       this.capture = new Capture(this.display, work => { void this.serial(work).catch(() => {}) })
     }
     return { display: this.display, capture: this.capture! }
