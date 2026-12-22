@@ -1,6 +1,5 @@
 import { z } from "zod"
 import type { Session } from "./sessions.js"
-import { readableTitle } from "./session-title.js"
 
 export const slackToolNames = {
   listChannels: "list_channels",
@@ -280,12 +279,18 @@ export function slackTitle(title: string, page?: Pick<SlackThreadPage, "botUserI
   const text = title.replace(/^Slack · /, "")
   // Saved titles usually have the bot mention stripped already, so only drop a leading mention known to be the bot.
   const lead = bot ? text.replace(new RegExp(`^<@${bot}(?:\\|[^<>]*)?>\\s*`), "") : text
-  // Name people before readableTitle drops the remaining markup, including a tag cut off by an older title limit.
-  const named = (value: string) => readableTitle(value
-    .replace(/<@([A-Z0-9]+)(?:\|([^<>]*))?>/g, (_, id: string, label?: string) =>
+  // Decode entities last so text the user typed as escaped brackets is kept, not read as markup.
+  const clean = (value: string) => value
+    .replace(/<@([UW][A-Z0-9]+)(?:\|([^<>]*))?>/g, (_, id: string, label?: string) =>
       id === bot ? "@Moyai" : `@${page?.users?.[id] ?? label ?? id}`)
-    .replace(/<[@!#][^<>]*$/, ""), 200)
-  return named(lead) || named(text) || text
+    .replace(/<#[A-Z0-9]+\|([^<>]+)>/g, "#$1")
+    .replace(/<#[A-Z0-9]+>|<![^<>]*>/g, "")
+    .replace(/<(https?:\/\/[^<>|]+)(?:\|([^<>]+))?>/g, (_, url: string, label?: string) => label ?? url)
+    // An older title limit could cut a tag in half.
+    .replace(/<(?:@[UW][A-Z0-9]+|#C[A-Z0-9]+|![\w^]+)[^<>]*$/, "")
+    .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
+    .replace(/\s+/g, " ").trim()
+  return clean(lead) || clean(text) || text
 }
 
 /** The Slack link for a session's thread, or its DM when there is no thread. */
