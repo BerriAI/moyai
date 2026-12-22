@@ -7,6 +7,7 @@ import { z } from "zod"
 import { SlackAvatar, SlackDestination, SlackDownload, SlackUpload } from "@moyai/shared"
 import { openAttachment, saveAttachment, type ReadCapture, type ReadInput } from "./attachments.js"
 import { failedTool, type SlackFileErrorClass } from "./tool-errors.js"
+import type { ShareMedia } from "./publications.js"
 
 const result = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError })
 
@@ -65,7 +66,7 @@ export function slackInputs(slack: { url: string; token: string }): ReadInput {
 }
 
 function fileMcp(
-  endpoint: string, token: string, workspace: string, signal: AbortSignal, capture?: ReadCapture,
+  endpoint: string, token: string, workspace: string, signal: AbortSignal, capture?: ReadCapture, shareMedia?: ShareMedia,
 ) {
   const server = new McpServer({ name: "slack_files", version: "1.0.0" })
   const authorization = "Bearer " + token
@@ -105,8 +106,11 @@ function fileMcp(
   })
 
   server.registerTool("send_file", {
-    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread.",
-    inputSchema: { ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text },
+    description: "Share a workspace file or saved desktop capture (screenshot, recording, chart, or artifact) as Moyai in Slack. Images and videos also show inline in the Moyai web chat. Use this to attach visual proof when reporting UI changes or filing PRs. Include only files authorized for this conversation. Omit the destination to reply in the originating thread. To put the file itself in the main channel, set topLevel. A link posted with send_message does not show a preview.",
+    inputSchema: {
+      ...SlackDestination, path: z.string().min(1), text: SlackUpload.shape.text,
+      topLevel: SlackUpload.shape.topLevel, requestTs: SlackUpload.shape.requestTs,
+    },
   }, async ({ path, ...target }, extra) => {
     const active = AbortSignal.any([signal, extra.signal])
     const meta = SlackUpload.safeParse({ ...target, filename: basename(path), requestId: extra.requestId })
@@ -127,7 +131,10 @@ function fileMcp(
       const response = await fetch(endpoint + "/upload", init)
       if (!response.ok) return failure(response, true)
       const { channel, fileId } = await response.json() as { channel: string; fileId: string }
-      return result(JSON.stringify({ channel, fileId }))
+      // Slack delivery stands on its own. Only supported images and videos join the web chat; the same request
+      // key makes a retried call show them once.
+      const shown = await shareMedia?.(path, "file:" + extra.requestId, target.text, active).catch(() => undefined)
+      return result(JSON.stringify({ channel, fileId, ...(shown?.ok && { shownInMoyai: true }) }))
     } catch {
       return failedTool("slack.file_delivery_unconfirmed", deliveryUnconfirmed)
     } finally {
@@ -138,12 +145,12 @@ function fileMcp(
   return server
 }
 
-export function registerSlackFiles(app: FastifyInstance, workspace: string, capture?: ReadCapture) {
+export function registerSlackFiles(app: FastifyInstance, workspace: string, capture?: ReadCapture, shareMedia?: ShareMedia) {
   const mcp = registerTurnMcp(app, "/slack-files/mcp")
   return {
     begin(slack: { url: string; token: string } | undefined, abort: AbortSignal) {
       if (!slack) return
-      return mcp.begin(abort, signal => fileMcp(slack.url, slack.token, workspace, signal, capture))
+      return mcp.begin(abort, signal => fileMcp(slack.url, slack.token, workspace, signal, capture, shareMedia))
     },
     end: mcp.end,
   }

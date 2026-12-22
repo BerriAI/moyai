@@ -11,6 +11,8 @@ import type { GitLabProvider } from "../git-providers/gitlab.js"
 import { relayGraphql } from "./github-graphql.js"
 import { activeCredentialGrant, humanRunPrincipal, inheritedTaskScope, type CredentialGrant } from "./grants.js"
 
+const receivePackProbe = Buffer.from("0000")
+
 function parseRepository(repository: string) {
   const match = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(repository)
   if (!match || match[0] !== repository || match[2] === "." || match[2]!.includes("..")) return
@@ -224,10 +226,12 @@ export class GitHubCredentials {
     }
   }
 
-  async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal) {
+  async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal,
+    onFailure?: (kind: "github_access" | "upstream_timeout" | "upstream_fetch") => void) {
     const parsed = parseGitRepository(repository, this.gitlab)
     const grant = this.gitBox.open<GitPushGrant>("git-write", capability)
-    if (!parsed || !grant || grant.repository !== repository || (body && !allowedGitPush(body, grant))) return
+    const isProbe = body?.equals(receivePackProbe)
+    if (!parsed || !grant || grant.repository !== repository || (body && !isProbe && !allowedGitPush(body, grant))) return
     const active = async (store: Store) => {
       if (grant.expires <= Date.now() || !grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
@@ -237,11 +241,15 @@ export class GitHubCredentials {
         && session.writerEpoch === grant.writerEpoch && canUseSessionGit(session.status)
     }
     if (!await active(this.store)) return
-    const token = parsed.gitlab
-      ? await this.gitlab!.credentials.writeToken(grant.userId, parsed.gitlab, grant.branch, grant.mode ?? "linked-user")
-      : await this.github.gitWriteAccess(grant.userId, repository, grant.branch, grant.mode ?? "linked-user")
+    const token = await (parsed.gitlab
+      ? this.gitlab!.credentials.writeToken(grant.userId, parsed.gitlab, grant.branch, grant.mode ?? "linked-user")
+      : this.github.gitWriteAccess(grant.userId, repository, grant.branch, grant.mode ?? "linked-user")
+    ).catch(error => {
+      onFailure?.("github_access")
+      throw error
+    })
     if (!token || !await active(this.store)) return
-    if (body) {
+    if (body && !isProbe) {
       let admitted = false
       await this.store.updateGatewayGrant(`git-write-used:${grant.nonce}`, async (raw, tx) => {
         if (raw || !await active(tx)) return raw
@@ -255,7 +263,10 @@ export class GitHubCredentials {
     const headers = new Headers({ authorization: `Basic ${Buffer.from(`${upstream.username}:${token}`).toString("base64")}` })
     if (body) headers.set("content-type", "application/x-git-receive-pack-request")
     else url.searchParams.set("service", "git-receive-pack")
-    return fetch(url, { method: body ? "POST" : "GET", body: body && new Uint8Array(body), headers, signal, redirect: "error" })
+    return fetch(url, { method: body ? "POST" : "GET", body: body && new Uint8Array(body), headers, signal, redirect: "error" }).catch(error => {
+      onFailure?.(signal.aborted || (error instanceof DOMException && error.name === "TimeoutError") ? "upstream_timeout" : "upstream_fetch")
+      throw error
+    })
   }
 
   private upstream(parsed: NonNullable<ReturnType<typeof parseGitRepository>>) {

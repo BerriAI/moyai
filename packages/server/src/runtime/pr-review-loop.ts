@@ -45,6 +45,8 @@ export class PullRequestEvents {
       notify?: (event: WatchEvent) => Promise<Set<string>>
       /** Non-GitHub providers. GitHub goes through the gateway so existing wiring is unchanged. */
       providers?: GitProviderRegistry
+      /** Runs once per tracked PR, after the delivery that first records its merge. */
+      onMerged?: (pr: SessionPullRequest) => Promise<void>
     } = {},
   ) {}
 
@@ -126,9 +128,16 @@ export class PullRequestEvents {
     // A merge is final. A delayed ordinary close may already have been superseded
     // by a reopen. Keep its verification due until the watch worker can reach the provider.
     if (event.merged) {
-      if (row && row.status !== "merged") await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
-        status: "merged", headSha: event.headSha, closeCheckAt: null,
-      })
+      while (row && row.status !== "merged") {
+        // Only the delivery that wins the transition announces the merge.
+        const merged = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {
+          status: "merged", headSha: event.headSha, closeCheckAt: null,
+        }, row)
+        if (merged) {
+          await this.options.onMerged?.(merged).catch(() => {})
+          row = merged
+        } else row = await this.store.getSessionPullRequest(repository, prNumber)
+      }
     } else {
       while (row && row.status !== "merged") {
         const queued = await this.store.updateSessionPullRequest(row.repository, row.prNumber, {

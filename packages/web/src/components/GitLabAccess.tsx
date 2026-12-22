@@ -59,9 +59,9 @@ export function GitLabAccess({ admin, result, returnError, onReturnHandled }: {
   const host = configured ? status.host : ""
   const description = loading && !status ? "Checking GitLab access…"
     : !configured ? "GitLab is not configured on this deployment. An admin can set GITLAB_URL, GITLAB_CLIENT_ID and GITLAB_CLIENT_SECRET."
-    : status.connected ? `Linked as @${status.username} on ${host}. Commit pushes and opens merge requests as you.`
-    : status.oauth ? `Link your ${host} account so Commit can clone, push and open merge requests as you.`
-    : `Commit uses the deployment's GitLab bot on ${host}. Account linking is not configured.`
+    : status.connected ? `Linked as @${status.username} on ${host}. Moyai pushes and opens merge requests as you.`
+    : status.oauth ? `Link your ${host} account so Moyai can clone, push and open merge requests as you.`
+    : `Moyai uses the deployment's GitLab bot on ${host}. Account linking is not configured.`
   const query = search.trim().toLowerCase()
   const filtered = query ? repos.filter(repo => repo.fullName.toLowerCase().includes(query)) : repos
 
@@ -111,10 +111,10 @@ export function GitLabAccess({ admin, result, returnError, onReturnHandled }: {
       </div>)}</div>
       {!filtered.length && !loading && <EmptyState icon={FolderGit2}
         title={search ? "No matching projects" : "No projects with Developer access"}
-        description={search ? "Try another name." : "Commit lists projects where you have the Developer role or higher."} />}
+        description={search ? "Try another name." : "Moyai lists projects where you have the Developer role or higher."} />}
     </ManagementDialog>
     <ManagementDialog open={confirm} onOpenChange={value => { if (!busy) setConfirm(value) }} title="Disconnect GitLab?"
-      description={configured && status.username ? `Commit will lose access through @${status.username}.` : undefined}
+      description={configured && status.username ? `Moyai will lose access through @${status.username}.` : undefined}
       footer={<><Button variant="ghost" disabled={busy} onClick={() => setConfirm(false)}>Cancel</Button>
         <Button variant="destructive" disabled={busy} onClick={() => void disconnect()}>{busy ? "Disconnecting…" : "Disconnect"}</Button></>}>
       {actionError && <ErrorNotice>{actionError}</ErrorNotice>}

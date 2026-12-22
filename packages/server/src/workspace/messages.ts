@@ -1,12 +1,13 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import type { InputFiles, Session, SessionEvent } from "@moyai/shared"
-import type { KnownBlock } from "@slack/web-api"
+import { DEFAULT_HARNESSES, readableTitle, resolveSessionPreference, type InputFiles, type Session, type SessionEvent } from "@moyai/shared"
+import type { AgentChatReply, ChatSurfaceId } from "../agentchat/types.js"
 import type { AuthUser } from "../auth/auth.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { SignInRequired, type GatewayLogin } from "../gateway/login.js"
-import { preferredModel, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
+import { preferredModel, readSessionPreference, rememberModel, resolveSessionDefaults } from "../session-defaults.js"
+import { ProfileStore } from "../profiles.js"
 import { readHarnessPolicy, type HarnessPolicyConfig } from "../harness-policy.js"
 import { signInNotice } from "./sign-in-notice.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
@@ -26,20 +27,8 @@ export class WorkspaceAccessRevoked extends Error {
 }
 
 export const ownerSignIn = "The session owner needs to sign in to Moyai again."
-export const signInBlock = "moyai_sign_in"
-
-// Slack supplies a response URL for a private prompt only when its own button is pressed.
-export function signInBlocks(nonce: string, url: string, text: string, label: string): KnownBlock[] {
-  return [
-    { type: "section", text: { type: "mrkdwn", text } },
-    { type: "actions", block_id: `${signInBlock}:${nonce}`, elements: [{
-      type: "button", action_id: "sign_in", style: "primary", url, text: { type: "plain_text", text: label },
-    }] },
-  ]
-}
-
-export function invalidProfileLink() {
-  return new WorkspaceError("This Slack link is invalid or expired. Mention Moyai again for a new one.")
+export function invalidProfileLink(surface = "Slack") {
+  return new WorkspaceError(`This ${surface} link is invalid or expired. Mention Moyai again for a new one.`)
 }
 
 class WatchError extends Error {}
@@ -84,7 +73,10 @@ export class SecretBox {
 }
 
 export type WorkspaceProgress = "queued" | "starting" | "running" | "tool"
-export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | { approvalId: string }
+export type TurnNotice = "message" | "completed" | "failed" | "interrupted" | "timeout" | "reply_unavailable" | {
+  approvalId: string
+  followUpSenderId?: string
+}
 
 function toolProgress({ name, details }: SessionEvent["payload"]) {
   const kind = details && typeof details === "object" && "kind" in details ? details.kind : undefined
@@ -118,11 +110,8 @@ export interface SenderProfile {
   policyId: string
 }
 
-/** A workspace reply with optional native layout (e.g. Slack Block Kit); text is the fallback. */
-export interface WorkspaceReply {
-  text: string
-  blocks?: KnownBlock[]
-}
+/** A chat reply: fallback text plus an optional neutral card or surface-native layout. */
+export type WorkspaceReply = AgentChatReply
 
 export interface ConversationRoute {
   owner: SenderProfile
@@ -165,6 +154,8 @@ export interface WorkspaceContext {
   }
   source?: Record<string, string>
   conversation: { id: string }
+  resolveConversation?(owner: SenderProfile): Promise<string>
+  onRouting?(scope: string, sessionId: string, created: boolean): void
   onSession?(sessionId: string, ownerId: string): Promise<void>
   signal: AbortSignal
   followUpOnly?: boolean
@@ -237,12 +228,13 @@ export const turnWaitMs = 60 * 60_000
 
 export class WorkspaceMessages {
   private readonly box: SecretBox
+  private readonly profiles: ProfileStore
   private readonly sessionSecret: string
   private readonly publicUrl: string
   private readonly defaultModel: string
 
   constructor(
-    private readonly channel: { id: string; name: string },
+    private readonly channel: { id: ChatSurfaceId; name: string },
     private readonly store: Store,
     private readonly config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel"> & HarnessPolicyConfig,
     private readonly sessions: WorkspaceSessions,
@@ -252,6 +244,7 @@ export class WorkspaceMessages {
   ) {
     this.sessionSecret = config.sessionSecret
     this.box = new SecretBox(config.sessionSecret)
+    this.profiles = new ProfileStore(store, this.box)
     this.publicUrl = stripTrailingSlashes(config.publicUrl)
     this.defaultModel = config.defaultModel
   }
@@ -383,7 +376,7 @@ export class WorkspaceMessages {
     })
     const link = `${this.publicUrl}/#${this.channel.id}_sign_in=${token}`
     const notice = (button?: boolean) => signInNotice(this.channel.name, this.publicUrl, status, link, resuming, button)
-    return { text: notice(), blocks: signInBlocks(nonce, link, notice(true), "Sign in to Moyai") }
+    return { text: notice(), card: { kind: "signIn", nonce, url: link, text: notice(true), label: "Sign in to Moyai" } }
   }
 
   async storedLinkedSender(installation: string, owner: { userId: string; teamId: string | null }, senderId?: string) {
@@ -476,6 +469,19 @@ export class WorkspaceMessages {
     return session
   }
 
+  async aliasConversation(installation: string, senderId: string, account: Pick<LinkedAccount, "userId" | "teamId">,
+    source: string, alias: string, expectedSessionId: string) {
+    const key = `${this.channel.id}:conversation:${installation}:${senderId}:${account.userId}:${alias}`
+    await this.store.updateGatewayGrant(key, async (raw, tx) => {
+      if (raw) return raw
+      const sourceKey = `${this.channel.id}:conversation:${installation}:${senderId}:${account.userId}:${source}`
+      const binding = this.box.open<{ id: string }>(sourceKey, await tx.getGatewayGrant(sourceKey))
+      const session = binding?.id === expectedSessionId && await tx.getSession(binding.id)
+      if (!session || session.userId !== account.userId || session.teamId !== account.teamId || session.status === "archived") return raw
+      return this.box.seal(key, { id: session.id })
+    })
+  }
+
   /**
    * Bind a new conversation (no predecessor) or move one after an agent
    * switch. The compare-and-swap under the grant lock keeps a concurrent
@@ -545,7 +551,7 @@ export class WorkspaceMessages {
     const pending = this.box.open<{ senderId: string; linkId: string; nonce: string; expiresAt: number; messageId?: string }>(
       `${this.channel.id}:sign-in:${installation}`, token,
     )
-    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink()
+    if (!pending || pending.expiresAt <= Date.now()) throw invalidProfileLink(this.channel.name)
     // The same person may have signed back in under another team. Move the stopped
     // link to that sign-in first, as their next mention would. A working link never
     // moves. Whichever request moves it, the answer comes from the one read after.
@@ -556,7 +562,7 @@ export class WorkspaceMessages {
     }
     const sender = await this.linkedSender(installation, { userId: user.id, teamId: user.teamId }, pending.senderId)
     if (!sender || sender.linkId !== pending.linkId) {
-      throw new WorkspaceError("Sign in with the Moyai account linked to your Slack profile, then reopen the link.", 403)
+      throw new WorkspaceError(`Sign in with the Moyai account linked to your ${this.channel.name} profile, then reopen the link.`, 403)
     }
     const { senderId, linkId } = sender
     const receipt = `${this.channel.id}:sign-in:${pending.nonce}`
@@ -570,7 +576,7 @@ export class WorkspaceMessages {
     await this.store.updateGatewayGrant(key, async (raw, tx) => {
       const current = this.sender(key, raw)
       // A relink since the check above makes this prompt stale: its message must not start under another account.
-      if (current?.linkId !== linkId) throw invalidProfileLink()
+      if (current?.linkId !== linkId) throw invalidProfileLink(this.channel.name)
       first = !await tx.hasWebhookDelivery(receipt)
       if (first && pending.messageId) dispatch = await resume?.(tx, pending.messageId, pending.nonce, linkId, afterCommit)
       if (first) await this.recordSignIn(tx, receipt, !!dispatch)
@@ -828,7 +834,8 @@ export class WorkspaceMessages {
     const signIn = () => this.signInNotice(installation, sender.id, context)
     // Follow-ups share a single admission queue, including directions from teammates.
     const threadStartKey = `${this.channel.id}:starting:${installation}:${context.conversation.id}`
-    const queueKey = `${this.channel.id}:follow-ups:${installation}:${context.conversation.id}`
+    let conversationId = context.conversation.id
+    let queueKey = `${this.channel.id}:follow-ups:${installation}:${conversationId}`
     let claim: string | undefined
     let waiter: string | undefined
     let startHeartbeat: ReturnType<typeof setInterval> | undefined
@@ -919,10 +926,14 @@ export class WorkspaceMessages {
       const { owner } = route
       ownerId = owner.senderId
       const { userId, teamId, revision } = owner.account
+      if (direct && context.resolveConversation) {
+        conversationId = await context.resolveConversation(owner)
+        queueKey = `${this.channel.id}:follow-ups:${installation}:${conversationId}`
+      }
       const canDeliver = () => this.canDeliver(installation, owner.senderId, owner.linkId, userId, revision)
       const linkUnchanged = async () => await this.profileId(installation, owner.senderId) === owner.linkId
       const linkChanged = () => context.onDecision?.("link_changed", "ignored")
-      const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${context.conversation.id}`
+      const conversationKey = `${this.channel.id}:conversation:${installation}:${owner.senderId}:${userId}:${conversationId}`
       const readBinding = async () =>
         this.box.open<{ id: string; openingMessageId?: string }>(conversationKey, await this.store.getGatewayGrant(conversationKey))
       let binding = await readBinding()
@@ -956,16 +967,19 @@ export class WorkspaceMessages {
       if (existing && this.login && (await this.login.account(userId, revision)).user.teamId !== existing.teamId) return
       context.progress?.("queued")
       let session = existing
+      let created = false
       let configure = existing && binding?.openingMessageId !== message.id ? route.configure : undefined
       if (!session) {
         context.progress?.("starting")
         const { disabled } = await readHarnessPolicy(this.store, { userId, teamId }, this.config)
-        const defaults = await resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled)
-        // The model this person last picked on the web or in Slack, while their gateway still offers it.
         const person = owner.account.directoryId ?? userId
-        const picked = await preferredModel(this.store, person)
-        const offered = picked && await this.listModels?.(userId, revision, { includeAutoRouterLabels: false }).catch(() => [])
-        if (picked && (!offered || offered.some(model => model.id === picked))) defaults.modelId = picked
+        const [base, picked, preference] = await Promise.all([
+          resolveSessionDefaults(this.store, { defaultModel: this.defaultModel }, disabled),
+          preferredModel(this.store, person),
+          readSessionPreference(this.store, person),
+        ])
+        const offered = (picked || preference) ? await this.listModels?.(userId, revision, { includeAutoRouterLabels: false }).catch(() => []) : undefined
+        const defaults = picked && (!offered || offered.some(model => model.id === picked)) ? { ...base, modelId: picked } : base
         const selection = await route.openingSettings?.(defaults.modelId)
         if (route.openingSettings) {
           if (signal.aborted) return
@@ -973,11 +987,16 @@ export class WorkspaceMessages {
           if (await context.isCurrentInstallation?.() === false) return
         }
         if (typeof selection === "string") return selection
+        const personal = preference && !selection?.harnessId && !selection?.modelId && !selection?.botId && !selection?.blueprintId
+          ? resolveSessionPreference(preference, base, id => !disabled.has(id) && DEFAULT_HARNESSES.some(harness => harness.id === id),
+            offered ?? [], preference.kind === "profile" ? await this.profiles.all(userId) : undefined)
+          : undefined
         // Opening with only a model named is the person's own pick; saved first so a retry completes both.
         if (selection?.modelId && !selection.harnessId) await rememberModel(this.store, person, selection.modelId)
         session = await this.sessions.createSession({
-          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${prompt.slice(0, 48)}`,
+          userId, teamId: teamId ?? undefined, title: `${this.channel.name} · ${readableTitle(prompt, 48) || "New session"}`,
           ...defaults,
+          ...personal,
           ...selection,
           conversation: {
             key: conversationKey,
@@ -985,16 +1004,16 @@ export class WorkspaceMessages {
             openingMessageId: message.id,
           },
         })
-        if (route.configure) {
-          const saved = await readBinding()
-          if (saved && saved.openingMessageId !== message.id) {
-            configure = route.configure
-            await registerFollowUp()
-            await release()
-          }
+        const saved = route.configure || context.onRouting ? await readBinding() : undefined
+        created = saved?.openingMessageId === message.id
+        if (route.configure && saved && !created) {
+          configure = route.configure
+          await registerFollowUp()
+          await release()
         }
       }
       let threadContext: string | undefined
+      context.onRouting?.(conversationId, session.id, created)
       await context.onSession?.(session.id, owner.senderId)
       // A retry after binding must repeat the setup reply, never submit the command as a task.
       if (!configure && route.openingCommand) return await route.openingCommand(session) ?? undefined
@@ -1020,11 +1039,12 @@ export class WorkspaceMessages {
         if (signal.aborted) return context.onDecision?.("shutdown", "ignored")
         if (admission === "expired") return context.onDecision?.("admission_expired", "ignored")
         if (admission === "admitted") {
-          const current = await this.conversationSession(installation, owner.senderId, userId, context.conversation.id)
+          const current = await this.conversationSession(installation, owner.senderId, userId, conversationId)
           if (!current || current.teamId !== teamId) return
           if (this.login && (await this.login.account(userId, revision)).user.teamId !== current.teamId) return
           if (current.id !== session.id) {
             threadContext = undefined
+            context.onRouting?.(conversationId, current.id, false)
             await context.onSession?.(current.id, owner.senderId)
           }
           session = current
@@ -1052,6 +1072,12 @@ export class WorkspaceMessages {
                 if (heartbeat) clearInterval(heartbeat)
               }
             }
+            if (session.status === "waiting_approval" && context.notifyTurn) {
+              const approvals = await this.store.listPendingApprovals([session.id])
+              for (const approval of approvals) {
+                await context.notifyTurn(approval.runId, { approvalId: approval.id, followUpSenderId: sender.id }).catch(() => {})
+              }
+            }
             if (session.status === "archived" || session.status === "checkpointing" || session.status === "waiting_approval") throw new SessionBusy()
             const source = context.source && { ...context.source, ...route.source, linkId: owner.linkId,
               ...(author && message.inputs && { inputs: this.box.seal("workspace:inputs", message.inputs) }) }
@@ -1059,7 +1085,7 @@ export class WorkspaceMessages {
             const authored = source && { text: prompt, source, ...(message.files && { files: message.files }) }
             const turn = {
               userId, sessionId: session.id, teamId: session.teamId,
-              initiator: { source: "slack" as const, userId: author?.account.userId ?? null },
+              initiator: { source: this.channel.id, userId: author?.account.userId ?? null },
               onQueued: onQueued ? (tx: Store, id: string, cursor: number) => onQueued(tx, id, cursor, owner.senderId, owner.linkId) : undefined,
               message: authored, userAuthored: !!authored,
               prompt: [author && threadContext, author && message.reference, text].filter(Boolean).join("\n\n"), operationKey: message.id,

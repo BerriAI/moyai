@@ -161,8 +161,11 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   })
 }
 
-/** GitHub App webhook for PR tracking and session watches (POST /hooks/github). */
-export function registerGitHubHook(app: FastifyInstance, config: AppConfig, store: Store, events: PullRequestEvents, connections: GitHubConnections): void {
+/** GitHub App webhook for PR tracking, session watches and issue bots. */
+export function registerGitHubHook(
+  app: FastifyInstance, config: AppConfig, store: Store, events: PullRequestEvents, connections: GitHubConnections,
+  onIssue?: (body: unknown, deliveryId: string) => Promise<boolean>,
+): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
     const rawBodies = new WeakMap<FastifyRequest, Buffer>()
@@ -175,13 +178,13 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
 
     hooks.post(webhookPath, async (request, reply) => {
       const secret = await connections.webhookSecret()
-      if (!secret && hookVerificationRequired(config)) {
+      const event = githubWebhooks.eventName(request.headers)
+      if (!secret && (event === "issues" || hookVerificationRequired(config))) {
         return reply.status(503).send({ error: "This trigger's request verification is not configured." })
       }
       if (secret && !githubWebhooks.verify(request.headers, rawBodies.get(request), secret)) {
         return reply.status(401).send({ error: "Invalid trigger credentials or signature." })
       }
-      const event = githubWebhooks.eventName(request.headers)
       const body = request.body
       if (!event || body === null || typeof body !== "object" || Array.isArray(body)) {
         return reply.status(400).send({ error: "Expected a GitHub webhook event with a JSON object payload." })
@@ -192,12 +195,13 @@ export function registerGitHubHook(app: FastifyInstance, config: AppConfig, stor
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
       }
       try {
-        const result = await events.handleWebhook(event, body as Record<string, unknown>, deliveryId)
+        const result = event === "issues" && onIssue ? { handled: await onIssue(body, deliveryId) }
+          : await events.handleWebhook(event, body as Record<string, unknown>, deliveryId)
         return { ok: true, deduplicated: false, deliveryId, ...result }
       } catch {
-        // Release the claim so GitHub's retry of this delivery is processed, not deduplicated.
+        // Release the claim so a redelivery can be processed.
         await store.deleteWebhookDelivery(deliveryKey).catch(() => {})
-        return reply.status(503).send({ error: "The webhook could not be processed. GitHub retries the delivery." })
+        return reply.status(503).send({ error: "The webhook could not be processed. Redeliver it from GitHub." })
       }
     })
   })

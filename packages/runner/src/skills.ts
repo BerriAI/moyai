@@ -164,7 +164,7 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
   const mcp = registerTurnMcp(app, "/skills/mcp", GATEWAY_REQUEST_BYTES)
   let current: TurnSkills | undefined
   return {
-    async begin(req: RunnerTurnRequest, signal: AbortSignal) {
+    async begin(req: RunnerTurnRequest, signal: AbortSignal, warn?: (message: string) => void) {
       const remote = relay && relay === configuredServer(req.gatewayBaseUrl) ? req.skills : undefined
       if (!remote && req.skills?.selected.length) {
         throw new Error("Match the runner's MOYAI_INTERNAL_URL or MOYAI_PUBLIC_URL to the server to use skills.")
@@ -182,7 +182,11 @@ export function registerSkills(app: FastifyInstance, serverUrl?: string) {
       const selected = []
       for (const skill of remote?.selected ?? []) {
         try { selected.push(await turn.load(skill)) }
-        catch { throw new Error(`Couldn’t load /${skill.name}. Select it again or send without it.`) }
+        catch {
+          signal.throwIfAborted()
+          warn?.(`Couldn’t load /${skill.name}. Select it again or send without it.`)
+          selected.push(`The selected skill /${skill.name} failed to load, so its instructions and files are unavailable this turn. Mention this when replying.`)
+        }
       }
       return {
         prompt: selected.length ? `${selected.join("\n\n")}\n\nUser request:\n${req.prompt}` : req.prompt,

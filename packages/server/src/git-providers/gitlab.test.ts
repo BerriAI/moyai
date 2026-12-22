@@ -157,7 +157,7 @@ describe("GitLab provider", () => {
     const create = calls.find(call => call.method === "POST" && call.path.endsWith("/merge_requests"))!
     assert.equal((create.body as { title: string }).title, "Draft: Add retries")
     assert.equal((create.body as { target_branch: string }).target_branch, "main")
-    assert.match((create.body as { description: string }).description, /Generated with \[Commit\]/)
+    assert.match((create.body as { description: string }).description, /Generated with \[Moyai\]/)
 
     const again = await gitlab.changes.open("alice", { ...input, updateExisting: true, updateDescription: true }, async token => { pushed.push(token) })
     assert.equal(again.url, opened.url)

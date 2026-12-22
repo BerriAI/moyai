@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, sign } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { setTimeout as delay } from "node:timers/promises"
+import type { ChatSurfaceId } from "../agentchat/types.js"
 import { context, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api"
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
@@ -15,6 +16,7 @@ import {
   joinTextSegments,
   redactRunnerEvent,
   RunnerStreamEventSchema,
+  RunnerGitCheckoutMismatch,
   RunnerGitPushConflictReason,
   RunnerGitRebaseResult,
   type Blueprint,
@@ -32,13 +34,16 @@ import {
   SessionGitFilePatch,
   SessionGitStatus,
   SessionWorkspaceFile,
+  SessionSharedFile,
   SessionWorkspaceListing,
   type SessionEvent,
   type SessionEventKind,
   Mentions,
   Upload,
+  readableTitle,
   RunnerActivitySchema,
   RUNNER_BOOT_ID_HEADER,
+  RUNNER_BUSY_CODE,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_TURN_INTERRUPTED_HEADER,
   RUNNER_TURN_SCOPE_HEADER,
@@ -48,12 +53,14 @@ import {
 } from "@moyai/shared"
 import { selectedSkills } from "../gateway/skills.js"
 import type { AppConfig } from "../config.js"
-import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type Store } from "../db/store.js"
+import { MemoryStore, PostgresStore, SessionNotFound, type DeliveredTurn, type SessionCommand, type SessionPullRequest, type Store } from "../db/store.js"
 import { SignInRequired } from "../gateway/login.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
-import { currentTracestate, extractTraceContext, getTracer, injectTraceHeaders, moyaiMetrics, withSpan } from "../telemetry.js"
+import { currentTracestate, extractTraceContext, getMoyaiMetrics, getTracer, injectTraceHeaders, withSpan } from "../telemetry.js"
 import { bindSigningKey, leaseSeconds, SandboxNotReady, StaleRunnerIdentity, StaleSandboxError, WarmPoolExhausted, type RunnerEndpoint, type SandboxProvider } from "./opensandbox.js"
 import { SandboxRegistry } from "./sandbox-registry.js"
+import type { EffectiveRuntimeSettings, RuntimeSettings } from "./runtime-settings.js"
+import type { HindsightSettings } from "./hindsight-settings.js"
 import type { CheckpointStorage } from "./storage.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -76,14 +83,17 @@ import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
 import { resolveSessionDefaults } from "../session-defaults.js"
-import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
+import { assertHarnessAllowed, assertHarnessEnabled, enabledHarnesses, HarnessDisabledError, harnessSettingsFor, readDisabledHarnesses, readHarnessPolicy, type HarnessSubject } from "../harness-policy.js"
 import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 interface NewSession extends HarnessSubject {
   title?: string
+  /** The title was chosen by the person, not derived from a prompt. */
+  titleEdited?: boolean
   harnessId?: string
   blueprintId?: string
   modelId?: string
+  reasoningEffort?: Session["reasoningEffort"]
   folderId?: string | null
   boardStage?: Session["boardStage"]
   backlogDraft?: Session["backlogDraft"]
@@ -101,7 +111,7 @@ export interface AuthoredMessage {
 }
 
 interface TurnInput {
-  initiator?: { source: "web" | "slack"; userId: string | null }
+  initiator?: { source: "web" | ChatSurfaceId; userId: string | null }
   uploads?: string[]
   // Agent orchestration, scheduled work and review wakes can also enqueue user_message events.
   userAuthored?: boolean
@@ -118,14 +128,16 @@ interface TurnInput {
   sessionId: string
   prompt: string
   modelId?: string
+  reasoningEffort?: Session["reasoningEffort"]
   operationKey?: string
   userId: string
   teamId?: string | null
 }
 
 type QueuedFollowup = { run: Run; actor?: TurnActor; event?: SessionEvent }
+const terminalRunOutcomes = { completed: "success", failed: "failure", interrupted: "cancelled" } as const
 type RunFinalization = [
-  run: Run, status: "completed" | "interrupted" | "failed", text: string,
+  run: Run, status: keyof typeof terminalRunOutcomes, text: string,
   options?: {
     preserveSessionStatus?: boolean; usage?: Record<string, number>; submitted?: boolean; segments?: string[]
     /** The turn ended on an intentionally blank (invisible-only) reply, so no stored segment is the answer. */
@@ -203,7 +215,7 @@ function isUnusableSandbox(error: unknown): boolean {
 }
 
 const transcriptKinds: readonly SessionEventKind[] = [
-  "generated_image", "gateway_artifact",
+  "generated_image", "shared_file", "gateway_artifact",
   "user_message", "assistant_delta", "thought_delta", "plan", "assistant_message", "tool_call", "tool_result",
   "task_started", "task_result", "status", "error", "harness_switched",
 ]
@@ -367,6 +379,8 @@ export class SessionOrchestrator {
   readonly pullRequestEvents: PullRequestEvents
   /** Repository-keyed git provider calls (GitHub, plus GitLab when configured). */
   readonly git: GitRouter
+  /** Set by the Slack integration to mark merged PRs in their session's thread. */
+  onPullRequestMerged?: (pr: SessionPullRequest) => Promise<void>
   readonly wakes: SessionWakes
   readonly credentials: CredentialBroker
   readonly goals: GoalManager
@@ -381,6 +395,8 @@ export class SessionOrchestrator {
     workspaceTools?: WorkspaceTools,
     private readonly workloadIdentity?: WorkloadIdentity,
     sandboxRegistry?: SandboxRegistry,
+    private readonly runtimeSettings?: RuntimeSettings,
+    private readonly hindsightSettings?: HindsightSettings,
   ) {
     this.sandboxRegistry = sandboxRegistry ?? new SandboxRegistry(store)
     this.preparationKey = bindSigningKey(config.runnerBindPrivateKey)
@@ -395,6 +411,7 @@ export class SessionOrchestrator {
     this.pullRequestEvents = new PullRequestEvents(store, this.github, {
       notify: event => this.wakes.notify(event),
       providers: this.git.registry,
+      onMerged: async pr => this.onPullRequestMerged?.(pr),
     })
     if (config.temporalEnabled) {
       if (!(store instanceof PostgresStore)) {
@@ -439,8 +456,26 @@ export class SessionOrchestrator {
     return h
   }
 
+  private runtime(): Pick<
+    EffectiveRuntimeSettings,
+    | "sandboxIdleTimeoutSeconds"
+    | "releaseTaskSandboxesAfterTurn"
+    | "blueprintPrepareCommands"
+    | "blueprintIdleTimeouts"
+    | "blueprints"
+  > {
+    if (this.runtimeSettings) return this.runtimeSettings.snapshot()
+    return {
+      sandboxIdleTimeoutSeconds: this.config.sandboxIdleTimeoutSeconds,
+      releaseTaskSandboxesAfterTurn: this.config.releaseTaskSandboxesAfterTurn,
+      blueprintPrepareCommands: this.config.blueprintPrepareCommands ?? {},
+      blueprintIdleTimeouts: this.config.blueprintIdleTimeouts ?? {},
+      blueprints: this.blueprints,
+    }
+  }
+
   listBlueprints(teamId?: string | null): Blueprint[] {
-    const byId = new Map<string, Blueprint>(this.blueprints)
+    const byId = new Map<string, Blueprint>(this.runtime().blueprints)
     for (const blueprint of this.sandboxRegistry.listBlueprints(teamId !== undefined ? { teamId } : {})) {
       byId.set(blueprint.id, blueprint)
     }
@@ -448,7 +483,7 @@ export class SessionOrchestrator {
   }
 
   private findBlueprint(id: string): Blueprint | undefined {
-    return this.sandboxRegistry.getBlueprint(id) ?? this.blueprints.get(id)
+    return this.sandboxRegistry.getBlueprint(id) ?? this.runtime().blueprints.get(id)
   }
 
   getBlueprint(id = "portable-default", access?: { teamId?: string | null; isAdmin?: boolean; includeDisabled?: boolean }): Blueprint {
@@ -459,7 +494,7 @@ export class SessionOrchestrator {
       }
       return this.sandboxRegistry.getBlueprint(id)!
     }
-    const b = this.blueprints.get(id)
+    const b = this.runtime().blueprints.get(id)
     if (!b) throw new Error(`Unknown blueprint '${id}'`)
     return b
   }
@@ -829,7 +864,7 @@ export class SessionOrchestrator {
     return evt
   }
 
-  async publishWorkspaceItem(run: Run, kind: "artifact_published" | "preview_published", payload: Record<string, unknown>) {
+  async publishWorkspaceItem(run: Run, kind: "artifact_published" | "preview_published" | "shared_file", payload: Record<string, unknown>) {
     return this.emitEvent(run.sessionId, run.id, kind, payload)
   }
 
@@ -920,6 +955,7 @@ export class SessionOrchestrator {
     return {
       id: `sess-${randomUUID()}`,
       title: params.title?.trim() || "New session",
+      ...(params.titleEdited && params.title?.trim() && { titleEdited: true }),
       userId: params.userId,
       teamId: params.teamId ?? null,
       isBotChat: params.isBotChat ?? false,
@@ -932,6 +968,7 @@ export class SessionOrchestrator {
       harnessId: harness.id,
       blueprintId: blueprint.id,
       modelId: params.modelId,
+      reasoningEffort: params.reasoningEffort ?? null,
       runtimeProfile: blueprint.runtimeProfile,
       status: "idle",
       nativeSessionId: null,
@@ -1034,9 +1071,7 @@ export class SessionOrchestrator {
           ?? await store.createSession(this.newSession(await this.resolveNewSession({ ...settings, userId, teamId }, store)))
         parentSessionId = chat.id
       }
-      const promptTitle = input.prompt.trim().replace(/\s+/g, " ")
-      const boundary = promptTitle.lastIndexOf(" ", 48)
-      const summary = promptTitle.length > 48 ? `${boundary > 0 ? promptTitle.slice(0, boundary) : "Task"}…` : promptTitle
+      const summary = readableTitle(input.prompt, 48) || "Task"
       const sessionDraft = previous ?? {
         ...this.newSession(await this.resolveNewSession({
           userId, teamId, parentSessionId, botId: bot?.id, automationId: automation?.id,
@@ -1071,6 +1106,7 @@ export class SessionOrchestrator {
       const { run, event, actor } = await this.enqueueTurn(store, session, {
         sessionId: session.id, prompt: input.prompt, operationKey: key, userId, teamId, uploads: input.uploads,
         modelId: input.prepared ? input.modelId : undefined, userAuthored: input.userAuthored,
+        reasoningEffort: input.prepared ? input.reasoningEffort : undefined,
         interactive, background, loginRevision: interactive || delegateMcp ? account?.revision : undefined,
         initiator,
         mentions: input.mentions,
@@ -1128,8 +1164,8 @@ export class SessionOrchestrator {
     // Check under the same session row lock that commits the queued run.
     if (!this.durable) {
       if (recoveredFollowups && store instanceof PostgresStore) {
-        await store.recoverAbandonedRuns(session.id, async (tx, current, runIds) => {
-          const followup = await this.reportRecoveredTask(tx, current, runIds)
+        await store.recoverAbandonedRuns(session.id, async (tx, current, runs) => {
+          const followup = await this.reportRecoveredTask(tx, current, runs)
           if (followup) recoveredFollowups.push(followup)
         })
       }
@@ -1149,62 +1185,77 @@ export class SessionOrchestrator {
       modelId = !session.botChatModelOverride && bot.harnessId === session.harnessId ? bot.modelId : session.modelId
     }
     const uploads = params.uploads && await store.attachments.claim(session, params.uploads)
-    const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
-    if (modelId !== session.modelId || clearStage || session.backlogDraft) {
-      await store.updateSession(session.id, {
-        modelId,
-        ...(clearStage && { boardStage: null }),
-        ...(session.backlogDraft && { backlogDraft: null }),
+    // Once the opening message names the files they stay claimed, as a PostgreSQL commit would keep them.
+    let runId: string | undefined
+    try {
+      // A web model switch and its new effort arrive together on the first message.
+      const reasoningEffort = modelId === session.modelId ? session.reasoningEffort ?? null
+        : modelId === params.modelId ? params.reasoningEffort ?? null : null
+      const clearStage = session.boardStage === "backlog" || session.boardStage === "done"
+      if (modelId !== session.modelId || clearStage || session.backlogDraft) {
+        await store.updateSession(session.id, {
+          modelId,
+          ...(modelId !== session.modelId && { reasoningEffort }),
+          ...(clearStage && { boardStage: null }),
+          ...(session.backlogDraft && { backlogDraft: null }),
+        })
+      }
+      // Only an owner-authorized timer supplies a principal on a follow-up.
+      const timer = params.followup && operationKey.startsWith(wakePrefix) && params.interactive
+        && params.initiator?.userId === session.userId
+      // A non-bot child turn that orchestration delegated keeps the owner
+      // principal even when background, so its inherited MCP grant passes the
+      // relay's run-initiator check. Bot children stay on their bot's policy.
+      const delegatedChild = params.taskOrigin?.delegateMcp === true && !session.botId
+      const initiator = (!params.background || delegatedChild) && (!params.followup || timer) && params.initiator
+      const run = await store.createRun({
+        id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
+        prompt: params.prompt, harnessId: session.harnessId, modelId, reasoningEffort,
+        initiatorUserId: automationCreatorId ?? (initiator ? initiator.userId : null),
+        initiatorSource: automationCreatorId ? "automation" : initiator ? initiator.source : "system",
+        sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
+        traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
       })
+      runId = run.id
+      const interactive = params.interactive === true && !params.background && (!params.followup || !!timer)
+      const event = await store.appendEvent(session.id, run.id, "user_message", {
+        ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
+        ...(params.followup ? { automatic: true } : initiator && initiator.userId ? { userId: initiator.userId } : {}),
+        ...((params.background || params.followup) && { background: true }),
+        // Restart recovery rebuilds the actor from this event, so an interactive
+        // wake must record the grant it was admitted with.
+        ...(params.followup && interactive && { interactive: true }),
+        ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
+        ...(params.mentions && { mentions: params.mentions }),
+        ...(uploads && { uploads }),
+        ...((params.message || params.followup) && { contextRunId: run.id }),
+      }, { userAuthored: params.userAuthored })
+      await params.onQueued?.(store, run.id, event.seq)
+      const actor: TurnActor = {
+        userId: params.userId, teamId: params.teamId ?? session.teamId,
+        interactive, loginRevision: params.loginRevision,
+      }
+      if (this.durable && store instanceof PostgresStore) {
+        const traceHeaders = injectTraceHeaders()
+        await store.enqueue(
+          { id: run.id, kind: "turn", sessionId: session.id, runId: run.id },
+          actor.userId,
+          actor.teamId,
+          actor.interactive,
+          traceHeaders.traceparent ?? null,
+          traceHeaders.tracestate ?? null,
+          actor.loginRevision ?? undefined,
+          queuedLoginRevision,
+        )
+      }
+      return { run, event, actor, deduplicated: false }
+    } catch (error) {
+      // A PostgreSQL rollback returns the claimed files; the memory store needs the same undo.
+      if (params.uploads && uploads && store instanceof MemoryStore && !(runId && await store.turnStart(session.id, runId))) {
+        store.attachments.release(session.id, params.uploads)
+      }
+      throw error
     }
-    // Only an owner-authorized timer supplies a principal on a follow-up.
-    const timer = params.followup && operationKey.startsWith(wakePrefix) && params.interactive
-      && params.initiator?.userId === session.userId
-    // A non-bot child turn that orchestration delegated keeps the owner
-    // principal even when background, so its inherited MCP grant passes the
-    // relay's run-initiator check. Bot children stay on their bot's policy.
-    const delegatedChild = params.taskOrigin?.delegateMcp === true && !session.botId
-    const initiator = (!params.background || delegatedChild) && (!params.followup || timer) && params.initiator
-    const run = await store.createRun({
-      id: `run-${randomUUID()}`, sessionId: session.id, operationKey, status: "queued",
-      prompt: params.prompt, harnessId: session.harnessId, modelId,
-      initiatorUserId: automationCreatorId ?? (initiator ? initiator.userId : null),
-      initiatorSource: automationCreatorId ? "automation" : initiator ? initiator.source : "system",
-      sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
-      traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
-    })
-    const interactive = params.interactive === true && !params.background && (!params.followup || !!timer)
-    const event = await store.appendEvent(session.id, run.id, "user_message", {
-      ...(params.message ?? { text: params.followup && !operationKey.startsWith(wakePrefix) ? "Continue after the delegated task result." : params.prompt }),
-      ...(params.followup ? { automatic: true } : initiator && initiator.userId ? { userId: initiator.userId } : {}),
-      ...((params.background || params.followup) && { background: true }),
-      // Restart recovery rebuilds the actor from this event, so an interactive
-      // wake must record the grant it was admitted with.
-      ...(params.followup && interactive && { interactive: true }),
-      ...(params.taskOrigin && { taskOrigin: params.taskOrigin }),
-      ...(params.mentions && { mentions: params.mentions }),
-      ...(uploads && { uploads }),
-      ...((params.message || params.followup) && { contextRunId: run.id }),
-    }, { userAuthored: params.userAuthored })
-    await params.onQueued?.(store, run.id, event.seq)
-    const actor: TurnActor = {
-      userId: params.userId, teamId: params.teamId ?? session.teamId,
-      interactive, loginRevision: params.loginRevision,
-    }
-    if (this.durable && store instanceof PostgresStore) {
-      const traceHeaders = injectTraceHeaders()
-      await store.enqueue(
-        { id: run.id, kind: "turn", sessionId: session.id, runId: run.id },
-        actor.userId,
-        actor.teamId,
-        actor.interactive,
-        traceHeaders.traceparent ?? null,
-        traceHeaders.tracestate ?? null,
-        actor.loginRevision ?? undefined,
-        queuedLoginRevision,
-      )
-    }
-    return { run, event, actor, deduplicated: false }
   }
 
   async startTurn(params: TurnInput): Promise<{ run: Run; deduplicated: boolean; event?: SessionEvent }> {
@@ -1293,16 +1344,25 @@ export class SessionOrchestrator {
     return this.emitEvent(sessionId, runId, kind, payload)
   }
 
+  private checkpointInProgress(session: Session, now = Date.now()): boolean {
+    return !!session.checkpointStartedAt && now - Date.parse(session.checkpointStartedAt) <
+      checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)
+  }
+
+  private async observeCheckpoint(tx: Store, session: Session): Promise<boolean> {
+    if (session.status !== "checkpointing") return false
+    if (session.checkpointStartedAt) return this.checkpointInProgress(session)
+    await tx.updateSession(session.id, { checkpointStartedAt: new Date().toISOString() })
+    return true
+  }
+
   async recoverTurn(command: SessionCommand, signal: AbortSignal) {
     if (!await this.durable?.hasCommand(command)) return
     const workerId = randomUUID()
     const claim = await this.withRunFinalization(command.sessionId, async (tx, session, finish) => {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
-      // The abandonment clock covers both lease renewal and the storage-derived runner deadline.
-      if (session.status === "checkpointing" && Date.now() - Date.parse(session.updatedAt) < checkpointAbandonedAfterMs(this.storage, !!this.sandboxes.renew)) {
-        throw new Error("Checkpoint in progress")
-      }
+      if (await this.observeCheckpoint(tx, session)) return "checkpointing" as const
       const state = await tx.claimTurn(run.id, workerId, this.gateway.login ? Date.now() + RUN_CREDENTIAL_TTL_MS : undefined)
       if (!state) return
       if (!state.submitted) {
@@ -1312,11 +1372,15 @@ export class SessionOrchestrator {
           return
         }
         await tx.updateRun(run.id, { status: "running" })
-        await tx.updateSession(session.id, { status: session.sandboxId ? "running" : "allocating" })
+        await tx.updateSession(session.id, {
+          status: session.sandboxId ? "running" : "allocating",
+          ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
+        })
         if (run.status === "queued") await this.record(tx, session.id, run.id, "status", { status: "running" })
       }
       return { run, ...state }
     })
+    if (claim === "checkpointing") throw new Error("Checkpoint in progress")
     if (claim) await this.executeRun(claim.run, claim, { ...claim, workerId, signal })
   }
 
@@ -1371,19 +1435,20 @@ export class SessionOrchestrator {
       const current = await tx.getRun(run.id)
       if (!current || current.finishedAt) return
       if (reclaimed && currentSession.sandboxId === session.sandboxId && currentSession.writerEpoch === session.writerEpoch) {
-        await tx.updateSession(session.id, lostWorkspace(currentSession))
+        await tx.updateSession(session.id, lostWorkspace(currentSession, timedOut ? undefined : sandboxReleasedMessage(currentSession)))
         await this.record(tx, session.id, run.id, "sandbox_released", { sandboxId: session.sandboxId })
       }
       const reason = timedOut ? "The turn activity timed out" : "The turn activity was cancelled"
-      await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`)
+      await finish(current, timedOut ? "failed" : "interrupted", `${reason}. Review the workspace and any external actions before retrying.`,
+        { submitted })
     })
   }
 
   async recoverAbandonedRuns() {
     if (this.durable || !(this.store instanceof PostgresStore)) return
     const followups: QueuedFollowup[] = []
-    await this.store.recoverAbandonedRuns(undefined, async (tx, session, runIds) => {
-      const parentFollowup = await this.reportRecoveredTask(tx, session, runIds)
+    await this.store.recoverAbandonedRuns(undefined, async (tx, session, runs) => {
+      const parentFollowup = await this.reportRecoveredTask(tx, session, runs)
       if (parentFollowup) followups.push(parentFollowup)
       const followup = await this.enqueueTaskFollowup(tx, session)
       if (followup) followups.push(followup)
@@ -1392,10 +1457,11 @@ export class SessionOrchestrator {
     for (const followup of await this.store.abandonedQueuedTaskFollowups()) this.dispatchTaskFollowup(followup)
   }
 
-  private async reportRecoveredTask(store: PostgresStore, task: Session, runIds: string[]) {
+  private async reportRecoveredTask(store: PostgresStore, task: Session, runs: Pick<Run, "id" | "harnessId">[]) {
+    for (const run of runs) this.recordRunOutcome(store, run, "failed")
     if (!task.taskKey) return
     const run = await store.findRunByOperationKey(task.id, task.taskKey)
-    if (!run || !runIds.includes(run.id)) return
+    if (!run || !runs.some(recovered => recovered.id === run.id)) return
     const reason = run.error ?? "Interrupted by server restart"
     if (task.automationId) {
       await store.recordAutomationOutcome(task.automationId, {
@@ -1416,7 +1482,7 @@ export class SessionOrchestrator {
       const run = await tx.getRun(command.runId)
       if (!run || run.finishedAt || run.sessionId !== session.id) return
       await finish(run, "failed", `The session workflow ended (${status}) before the turn finished.`, {
-        preserveSessionStatus: true,
+        preserveSessionStatus: true, submitted: true,
       })
       await tx.reconcileSessionStatusFromNewestRun(session.id)
       if (run.status !== "queued") return session
@@ -1537,7 +1603,8 @@ export class SessionOrchestrator {
   }
 
   private async gitRequest(
-    session: Session, path: string, init?: RequestInit, onPushConflict?: (reason: RunnerGitPushConflictReason) => void,
+    session: Session, path: string, init?: RequestInit,
+    onPushConflict?: (reason: RunnerGitPushConflictReason, mismatch?: RunnerGitCheckoutMismatch) => void,
   ) {
     let response: Response
     try {
@@ -1552,19 +1619,21 @@ export class SessionOrchestrator {
         ),
       })
     } catch {
-      throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.")
+      throw new GitHubAccessError("Could not reach the session workspace. Try again shortly.", 502, "runner_unreachable")
     }
-    const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown } | null
+    const body = await response.json().catch(() => null) as { error?: unknown; reason?: unknown; checkoutMismatch?: unknown } | null
     if (response.ok) return body
     const message = typeof body?.error === "string" ? body.error : "Could not read the session workspace."
     if (onPushConflict && (path === "/git/push" || path === "/git/rebase") && response.status === 409) {
       const reason = RunnerGitPushConflictReason.safeParse(body?.reason)
       if (reason.success) {
-        onPushConflict(reason.data)
+        const mismatch = reason.data === "checkout_changed" ? RunnerGitCheckoutMismatch.safeParse(body?.checkoutMismatch) : undefined
+        onPushConflict(reason.data, mismatch?.success ? mismatch.data : undefined)
         throw new GitHubAccessError(`${message} (${reason.data})`, 409, reason.data)
       }
     }
-    throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status)
+    throw new GitHubAccessError(message, response.status === 401 ? 502 : response.status,
+      response.status === 401 ? "runner_unauthorized" : undefined)
   }
 
   private async pushSessionBranch(
@@ -1593,7 +1662,10 @@ export class SessionOrchestrator {
             relay: this.credentials.github.gitPushRelay(session, { ...input, commit }, options.run, options.mode),
             ...(options.run ? { runId: options.run.id } : {}),
           }),
-        }, reason => { conflictReason = reason })
+        }, (reason, mismatch) => {
+          conflictReason = reason
+          if (mismatch) options.span?.setAttribute("moyai.pull_request.checkout_mismatch", mismatch)
+        })
         return commit
       } catch (error) {
         if (conflictReason !== "non_fast_forward" || attempt >= maxRebaseRetries) {
@@ -1630,7 +1702,7 @@ export class SessionOrchestrator {
       }
       const parsed = RunnerGitRebaseResult.safeParse(rebased)
       if (!parsed.success) {
-        throw new GitHubAccessError("The session workspace returned an invalid rebase response.")
+        throw new GitHubAccessError("The session workspace returned an invalid rebase response.", 502, "invalid_rebase_response")
       }
       commit = parsed.data.commit
       options.span?.setAttribute("moyai.pull_request.rebased", true)
@@ -1697,6 +1769,12 @@ export class SessionOrchestrator {
   async workspaceFile(session: Session, file: string): Promise<SessionWorkspaceFile> {
     const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), file })
     return this.workspaceRead(session, `/workspace/file?${query}`, SessionWorkspaceFile)
+  }
+
+  /** Reads a whole workspace file, up to SESSION_WORKSPACE_LIMITS.sharedFileBytes, to share with a child session. */
+  async sharedWorkspaceFile(session: Session, file: string): Promise<SessionWorkspaceFile> {
+    const query = new URLSearchParams({ sessionId: session.id, writerEpoch: String(session.writerEpoch), file, full: "1" })
+    return this.workspaceRead(session, `/workspace/file?${query}`, SessionSharedFile)
   }
 
   async openPullRequest(session: Session, input: OpenSessionPullRequest) {
@@ -1923,7 +2001,7 @@ export class SessionOrchestrator {
   }
 
   private prepareCommands(blueprint: Blueprint): string[] {
-    return this.config.blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
+    return this.runtime().blueprintPrepareCommands?.[blueprint.id] ?? blueprint.prepareCommands
   }
 
   private async runnerRequest(
@@ -1994,7 +2072,7 @@ export class SessionOrchestrator {
     }
     const repositories = await withPreSubmitSpan("build_request.github_context", () => githubContext)
     await repositories.revalidate?.()
-    const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId)
+    const gatewayModelMetadata = await this.gateway.directModelMetadata(run.modelId, run.reasoningEffort)
     const harness = this.getHarness(run.harnessId)
     const attribution = this.gateway.buildAttributionHeaders({
       userId: userId ?? "moyai-system", teamId: this.gateway.login ? access.teamId : teamId,
@@ -2086,7 +2164,11 @@ export class SessionOrchestrator {
     if (orchestration) secrets.push(orchestration.token)
     const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
-    const hindsight = userId === session.userId && policy?.hasMemory ? this.config.hindsightMcp?.[userId]?.[policy.bot.id] : undefined
+    const hindsight = userId === session.userId && policy?.hasMemory
+      ? (this.hindsightSettings
+          ? await this.hindsightSettings.lookup(userId, policy.bot.id)
+          : this.config.hindsightMcp?.[userId]?.[policy.bot.id])
+      : undefined
     if (hindsight) secrets.push(hindsight.token)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.hasMemory ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
@@ -2127,7 +2209,8 @@ export class SessionOrchestrator {
         cloudAccessHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
-      harness, modelId: run.modelId, nativeSessionId: session.nativeSessionId,
+      harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
+      modelId: run.modelId, nativeSessionId: session.nativeSessionId,
       steeringKey, uploadToken: fileToken,
       publication: {
         token: publicationToken(this.config, run.id, session.writerEpoch),
@@ -2182,12 +2265,22 @@ export class SessionOrchestrator {
     return result
   }
 
+  private recordRunOutcome(store: Store, run: Pick<Run, "harnessId">, status: RunFinalization[1]) {
+    const record = () => {
+      const harness = run.harnessId
+      const moyaiMetrics = getMoyaiMetrics()
+      moyaiMetrics.runOutcomes.add(1, { harness, outcome: terminalRunOutcomes[status] })
+      if (status === "failed") moyaiMetrics.runFailures.add(1, { harness })
+    }
+    if (store instanceof PostgresStore) store.afterCommit(record)
+    else record()
+  }
+
   private async finishRun(store: Store, ...[run, status, text, {
     preserveSessionStatus, usage, submitted, segments, blankFinal,
   } = {}]: RunFinalization) {
     const { sessionId } = run
     const failed = status === "failed"
-    if (failed) moyaiMetrics.runFailures.add(1, { harness: run.harnessId })
     const terminal = status === "completed"
       ? await store.appendEvent(sessionId, run.id, "assistant_message", {
         text, ...(usage ? { usage } : {}), ...(segments && segments.length > 1 ? { segments } : {}),
@@ -2196,7 +2289,19 @@ export class SessionOrchestrator {
       : await store.appendEvent(sessionId, run.id, failed ? "error" : "status", { message: text, status, ...(submitted && { submitted }) })
     await store.updateRun(run.id, { status, error: failed ? text : null, finishedAt: new Date().toISOString() })
     await store.expirePendingApprovals(run.id)
-    if (!preserveSessionStatus) await store.updateSession(sessionId, { status: failed ? "failed" : "idle" })
+    // The next turn may run in a fresh native session that sees only the unanswered prompt, so tell it this turn died.
+    // Skip it when a later turn already completed, e.g. an older workflow's failure landing late.
+    const superseded = failed && submitted && (await store.listRuns(sessionId)).some(other =>
+      other.id !== run.id && other.status === "completed" && other.startedAt > run.startedAt)
+    const workspaceRestartNotice = failed && submitted && !superseded
+      ? failedTurnNotice(text, (await store.getSession(sessionId))?.workspaceRestartNotice)
+      : undefined
+    if (!preserveSessionStatus || workspaceRestartNotice) {
+      await store.updateSession(sessionId, {
+        ...(!preserveSessionStatus && { status: failed ? "failed" : "idle" }),
+        ...(workspaceRestartNotice && { workspaceRestartNotice }),
+      })
+    }
     const task = await store.getSession(sessionId)
     if (task?.automationId && task.taskKey === run.operationKey) {
       const completed = status === "completed"
@@ -2216,6 +2321,7 @@ export class SessionOrchestrator {
       if (report) this.bus.emit(`session:${report.sessionId}`, report)
     }
     if (this.durable && store instanceof PostgresStore) await store.finishTurn(run.id)
+    this.recordRunOutcome(store, run, status)
     return queued
   }
 
@@ -2245,6 +2351,7 @@ export class SessionOrchestrator {
       ? extractTraceContext(undefined, recovery.traceparent, recovery.tracestate ?? undefined)
       : undefined
     let handoff: { error: unknown } | undefined
+    const workerShuttingDown = () => recovery?.signal.reason?.message === "WORKER_SHUTDOWN"
     const withHandoff = (fn: (span: Span, traceparent: string) => Promise<void>) =>
       async (span: Span, traceparent: string) => {
         try {
@@ -2252,6 +2359,7 @@ export class SessionOrchestrator {
         } catch (error) {
           if (!recovery?.signal.aborted) throw error
           span.setAttribute("moyai.run.handoff", true)
+          if (workerShuttingDown()) span.setAttribute("moyai.run.attempt_outcome", "requeued")
           span.setStatus({ code: SpanStatusCode.OK })
           handoff = { error }
         }
@@ -2287,7 +2395,6 @@ export class SessionOrchestrator {
       }
       let response: Response | undefined
       let cancelPreparedMcp: (() => Promise<boolean>) | undefined
-      const workerShuttingDown = () => recovery?.signal.reason?.message === "WORKER_SHUTDOWN"
       const cancelOnAbort = () => {
         if (!workerShuttingDown()) void cancelPreparedMcp?.()
       }
@@ -2432,7 +2539,7 @@ export class SessionOrchestrator {
             }
             await withSpan("moyai.sandbox.lease_renew",
               { "moyai.session_id": sessionId, "moyai.sandbox.id": sandboxId },
-              () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint, this.config)))
+              () => this.sandboxes.renew!(sandboxId, leaseSeconds(blueprint, this.runtime())))
           }
           if (!leaseRenewed) await withPreSubmitSpan("lease_renew.initial", renew)
             .catch(() => console.warn(`Could not renew sandbox ${sandboxId}. Retrying on next interval.`))
@@ -2598,6 +2705,18 @@ export class SessionOrchestrator {
                 return
               }
             }
+            if (response.status === 409 && admissionScope) {
+              // A typed busy conflict was rejected before any admission on the runner:
+              // our reservation (scope, session, writer epoch) is intact and nothing ran,
+              // so the turn retries with admission backoff instead of failing. Every
+              // other 409 keeps its stale-writer fencing semantics.
+              const conflict = await response.clone().json().catch(() => undefined) as { code?: string } | undefined
+              if (conflict?.code === RUNNER_BUSY_CODE) {
+                // Prepared MCP cancellation also fences this run ID, which must stay retryable.
+                cancelPreparedMcp = undefined
+                throw new RunnerBusy("The runner workspace is busy with a checkpoint or restore")
+              }
+            }
             if (recovery?.submitted) {
               // The runner has discarded the cursor or reservation. Never replay it elsewhere.
               if (response.status === 409 || response.status === 415) {
@@ -2676,7 +2795,8 @@ export class SessionOrchestrator {
                     span.addEvent("first_token")
                     turnSpan.addEvent("first_token")
                   }
-                  const ttfr = resumedStream ? moyaiMetrics.resumedTimeToFirstOutputMs : moyaiMetrics.timeToFirstOutputMs
+                  const { resumedTimeToFirstOutputMs, timeToFirstOutputMs } = getMoyaiMetrics()
+                  const ttfr = resumedStream ? resumedTimeToFirstOutputMs : timeToFirstOutputMs
                   ttfr.record(Date.now() - startedAt, {
                     harness: run.harnessId, profile: session.runtimeProfile, stream_mode: streamMode,
                   })
@@ -2739,7 +2859,7 @@ export class SessionOrchestrator {
             }
             throw new Error("Runner stream ended without a terminal result")
           }),
-          { kind: SpanKind.CLIENT },
+          { kind: SpanKind.CLIENT, earlyParent: true },
         )
         if (handoff) throw handoff.error
       } catch (error) {
@@ -2833,7 +2953,7 @@ export class SessionOrchestrator {
         this.dispatchTaskFollowup(followup)
         if (reapAfterTurn) void this.reapAfterTurn(sessionId)
       }
-    }), { parentContext })
+    }), { parentContext, earlyParent: true })
     if (handoff) throw handoff.error
   }
 
@@ -3142,9 +3262,7 @@ export class SessionOrchestrator {
       const harness = this.getHarness(session.harnessId)
       const checkpointKey = `checkpoints/${session.id}/epoch-${session.writerEpoch}-${Date.now()}.tar.gz`
       const uploadUrl = await this.storage.getUploadUrl(checkpointKey)
-      const started = Date.now()
-
-      const previousStatus = await this.store.withSession(sessionId, async (tx, current) => {
+      const { previousStatus, checkpointStartedAt } = await this.store.withSession(sessionId, async (tx, current) => {
         if (!["idle", "failed"].includes(current.status) || current.writerEpoch !== session.writerEpoch ||
             current.sandboxId !== session.sandboxId || current.sandboxEndpoint !== session.sandboxEndpoint ||
             await hasBlockingEventsSince(tx, sessionId, session.latestEventSeq, current.latestEventSeq)) {
@@ -3157,8 +3275,9 @@ export class SessionOrchestrator {
         if ((idleReap || fork || !this.durable) && await tx.hasUnfinishedRun(sessionId)) {
           throw new SessionHasUnfinishedRun()
         }
-        await tx.updateSession(sessionId, { status: "checkpointing" })
-        return current.status
+        const checkpointStartedAt = new Date().toISOString()
+        await tx.updateSession(sessionId, { status: "checkpointing", checkpointStartedAt })
+        return { previousStatus: current.status, checkpointStartedAt }
       })
       let followup: QueuedFollowup | undefined
       try {
@@ -3167,7 +3286,7 @@ export class SessionOrchestrator {
           // Cover the whole request plus the recovery margin so normal lease expiry cannot reap the
           // sandbox mid-checkpoint. Never shorten the regular lease.
           const seconds = Math.max(
-            leaseSeconds(this.getBlueprint(session.blueprintId), this.config),
+            leaseSeconds(this.getBlueprint(session.blueprintId), this.runtime()),
             Math.ceil(checkpointAbandonedAfterMs(this.storage, true) / 1000),
           )
           // Bounded by the renewal window, which recoverTurn adds to the abandonment clock. A wedged
@@ -3207,12 +3326,12 @@ export class SessionOrchestrator {
           const detail = `Checkpoint failed (${res.status}): ${redactTokens(await res.text().catch(() => ""), uploadUrl)}`
           throw new Error(fork ? `Could not switch harnesses: ${detail}` : detail)
         }
-        moyaiMetrics.checkpointLatencyMs.record(Date.now() - started, {
+        getMoyaiMetrics().checkpointLatencyMs.record(Date.now() - Date.parse(checkpointStartedAt), {
           harness: harness.id,
           profile: session.runtimeProfile,
         })
 
-        followup = await this.finishCheckpoint(session, {
+        followup = await this.finishCheckpoint(session, checkpointStartedAt, {
           latestCheckpointKey: checkpointKey,
           sandboxId: null,
           sandboxEndpoint: null,
@@ -3227,7 +3346,7 @@ export class SessionOrchestrator {
         }))
       } catch (err) {
         if (!(err instanceof LostOwnership)) {
-          this.dispatchTaskFollowup(await this.finishCheckpoint(session, { status: previousStatus }))
+          this.dispatchTaskFollowup(await this.finishCheckpoint(session, checkpointStartedAt, { status: previousStatus }))
         }
         throw err
       }
@@ -3323,16 +3442,20 @@ export class SessionOrchestrator {
   }
 
   private async finishCheckpoint(
-    session: Session, patch: Partial<Session>, publish?: (store: Store, session: Session) => Promise<void>,
+    session: Session, checkpointStartedAt: string, patch: Partial<Session>,
+    publish?: (store: Store, session: Session) => Promise<void>,
   ) {
     const finish = async (store: Store, current: Session) => {
       if (current.status !== "checkpointing" || current.writerEpoch !== session.writerEpoch ||
-          current.sandboxId !== session.sandboxId) throw new LostOwnership()
+          current.sandboxId !== session.sandboxId || current.checkpointStartedAt !== checkpointStartedAt) {
+        throw new LostOwnership()
+      }
       if (publish) await publish(store, current)
       // The archive holds this harness's native state as of now; record which session that is
       // in the same write that publishes the key.
       const updated = await store.updateSession(session.id, {
         ...patch,
+        checkpointStartedAt: null,
         ...(patch.latestCheckpointKey && patch.checkpointNativeSessionId === undefined ? { checkpointNativeSessionId: current.nativeSessionId } : {}),
       }, this.storage.requiresArchive)
       if (updated) return this.enqueueTaskFollowup(store, updated)
@@ -3374,6 +3497,7 @@ export class SessionOrchestrator {
     const linked = this.newSession({
       ...resolved,
       title: formatSwitchedSessionTitle(source.title, params.harnessId, [...this.harnesses.keys(), source.harnessId]),
+      titleEdited: source.titleEdited,
       folderId: source.folderId,
       linkedFromSessionId: source.id,
     })
@@ -3437,12 +3561,15 @@ export class SessionOrchestrator {
     const harness = this.getHarness(params.harnessId)
     const changingRuntime = harness.id !== source.harnessId || blueprint.id !== source.blueprintId
     const botChatModelOverride = params.modelId !== undefined || source.botChatModelOverride === true
-    const patchFor = (bot: { harnessId: string; modelId: string }) => ({
-      harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
-      modelId: params.modelId ?? (source.botChatModelOverride ? source.modelId
+    const patchFor = (bot: { harnessId: string; modelId: string }) => {
+      const modelId = params.modelId ?? (source.botChatModelOverride ? source.modelId
         : bot.harnessId === harness.id ? bot.modelId
-        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId),
-    })
+        : harness.id !== source.harnessId ? params.fallbackModelId ?? source.modelId : source.modelId)
+      return {
+        harnessId: harness.id, blueprintId: blueprint.id, runtimeProfile: blueprint.runtimeProfile, botChatModelOverride,
+        modelId, ...(modelId !== source.modelId && { reasoningEffort: null }),
+      }
+    }
     const authorize = async (store: Store, current: Session) => {
       const bot = await store.getBot(botId)
       if (current.userId !== params.userId || !bot || !await canUseBot(store, bot, current.userId, current.teamId)) {
@@ -3453,7 +3580,7 @@ export class SessionOrchestrator {
       return bot
     }
     const publish = (store: Store, current: Session) => store.appendEvent(current.id, null, "status", {
-      message: `Switched agent from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
+      message: `Switched harness from ${this.getHarness(current.harnessId).name} to ${harness.name}`,
       botChatPreviousHarness: current.harnessId,
     })
     if (changingRuntime && source.sandboxId) {
@@ -3472,7 +3599,7 @@ export class SessionOrchestrator {
             await store.hasUnfinishedRun(source.id)) throw new SessionBusy()
         if (changingRuntime) {
           if (!current.latestCheckpointKey && current.writerEpoch > 0) {
-            throw taskError(409, "Cannot switch agents: the source workspace is unavailable and has no checkpoint.")
+            throw taskError(409, "Cannot switch harnesses: the source workspace is unavailable and has no checkpoint.")
           }
           await publish(store, current)
         }
@@ -3660,12 +3787,14 @@ export class SessionOrchestrator {
   }
 
   private releasesSandboxAfterTurn(session: Session): boolean {
-    return (this.config.releaseTaskSandboxesAfterTurn && !!session.taskKey) ||
-      this.config.blueprintIdleTimeouts?.[session.blueprintId] === 0 ||
+    const runtime = this.runtime()
+    return (runtime.releaseTaskSandboxesAfterTurn && !!session.taskKey) ||
+      runtime.blueprintIdleTimeouts?.[session.blueprintId] === 0 ||
       this.findBlueprint(session.blueprintId)?.cleanupMode === "after_turn"
   }
 
   private async reapAfterTurn(sessionId: string): Promise<void> {
+    await this.runtimeSettings?.current().catch(() => {})
     try {
       await this.sandboxRegistry.refreshIfStale()
       const session = await this.store.getSession(sessionId)
@@ -3678,10 +3807,31 @@ export class SessionOrchestrator {
   }
 
   private async reapIdleSession(s: Session, now = Date.now()): Promise<boolean> {
+    if (s.status === "checkpointing") {
+      if (!this.checkpointInProgress(s, now)) {
+        try {
+          const recovery = await this.store.withSession(s.id, async (tx, current) => {
+            if (current.status !== "checkpointing" || await this.observeCheckpoint(tx, current)) return
+            const updated = await tx.updateSession(s.id, { status: "idle", checkpointStartedAt: null })
+            if (!updated) return
+            const event = await tx.appendEvent(s.id, null, "status", { status: "idle", code: "checkpoint_abandoned" })
+            return { event, followup: await this.enqueueTaskFollowup(tx, updated) }
+          })
+          if (recovery) {
+            this.bus.emit(`session:${s.id}`, recovery.event)
+            this.dispatchTaskFollowup(recovery.followup)
+          }
+        } catch (error) {
+          if (!(error instanceof SessionNotFound)) console.warn(`Could not recover abandoned checkpoint for session ${s.id}.`)
+        }
+      }
+      return false
+    }
     if (!["idle", "failed"].includes(s.status) || !s.sandboxId || !s.sandboxEndpoint) return false
+    const runtime = this.runtime()
     const blueprint = this.findBlueprint(s.blueprintId)
-    const timeout = this.releasesSandboxAfterTurn(s) ? 0 : this.config.blueprintIdleTimeouts?.[s.blueprintId] ??
-      blueprint?.idleTimeoutSeconds ?? this.config.sandboxIdleTimeoutSeconds
+    const timeout = this.releasesSandboxAfterTurn(s) ? 0 : runtime.blueprintIdleTimeouts?.[s.blueprintId] ??
+      blueprint?.idleTimeoutSeconds ?? runtime.sandboxIdleTimeoutSeconds
     if (timeout !== 0 && now - new Date(s.lastActiveAt).getTime() < timeout * 1000) return false
     try {
       await this.checkpointAndRelease(s.id, undefined, true)
@@ -3696,7 +3846,7 @@ export class SessionOrchestrator {
         }
       } else if (blueprint && (error instanceof SessionHasUnfinishedRun ||
         !(error instanceof SandboxNotReady || error instanceof SessionBusy))) {
-        await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, this.config)).catch(() => {})
+        await this.sandboxes.renew?.(s.sandboxId, leaseSeconds(blueprint, runtime)).catch(() => {})
       }
       if (!(error instanceof SandboxNotReady || error instanceof SessionBusy)) {
         let host = "unknown"
@@ -3760,7 +3910,13 @@ function lostWorkspace(session: Session, workspaceRestartNotice?: string):
     sandboxEndpoint: null,
     sandboxBootId: null,
     nativeSessionId: session.latestCheckpointKey ? session.checkpointNativeSessionId ?? null : null,
-    ...(workspaceRestartNotice && { workspaceRestartNotice }),
+    ...(workspaceRestartNotice && {
+      // Keep pending notices; the newest loss notice goes last.
+      workspaceRestartNotice: [
+        ...(session.workspaceRestartNotice?.split("\n\n") ?? []).filter(part => part !== workspaceRestartNotice),
+        workspaceRestartNotice,
+      ].join("\n\n"),
+    }),
   }
 }
 
@@ -3772,6 +3928,24 @@ function sandboxRestartMessage(session: Session): string {
   return session.latestCheckpointKey
     ? "The sandbox restarted. Workspace changes since the last checkpoint were lost; the workspace will be restored from that checkpoint."
     : "The sandbox restarted before a checkpoint was saved. The workspace was lost."
+}
+
+const failedTurnPrefix = "The previous turn stopped before it finished:"
+
+function failedTurnNotice(failure: string, existing?: string | null): string {
+  // One paragraph, so a later notice can replace it by prefix.
+  const notice = `${failedTurnPrefix} ${failure.replace(/\s+/g, " ").trim() || "Run failed."} ` +
+    "Its work may be incomplete, and unsaved workspace changes may be lost. " +
+    "Tell the user that turn did not finish, and check the workspace before relying on its work."
+  // Keep restart notices, but only the latest failed-turn notice.
+  const kept = existing?.split("\n\n").filter(part => !part.startsWith(failedTurnPrefix)) ?? []
+  return [...kept, notice].join("\n\n")
+}
+
+function sandboxReleasedMessage(session: Session): string {
+  return session.latestCheckpointKey
+    ? "The cancelled turn's sandbox was released. Workspace changes since the last checkpoint were lost."
+    : "The cancelled turn's sandbox was released before a checkpoint was saved. The workspace was lost."
 }
 
 function redactTokens(value: string, ...tokens: string[]): string {

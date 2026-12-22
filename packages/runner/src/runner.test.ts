@@ -2,11 +2,15 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto"
+import { ReadStream } from "node:fs"
 import { chmod, copyFile, mkdir, mkdtemp, writeFile, readdir, readFile, rename, rm, access, symlink } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
+import { setImmediate as yieldToEventLoop, setTimeout as delay } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
+import { trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import {
   CHECKPOINT_TRANSFER_TIMEOUT_MS, CHECKPOINT_UPLOAD_TIMEOUT_MS,
   DEFAULT_HARNESSES, RUNNER_BOOT_ID_HEADER, RUNNER_SANDBOX_ID_HEADER, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER,
@@ -497,6 +501,71 @@ createInterface({ input: process.stdin }).on("line", line => {
     return { result, attempts: Number((await readFile(join(bin, "attempts"), "utf8")).trim()) }
   }
 
+  const slowTar = (started: string) => [
+    "#!/bin/sh",
+    'echo 1 > "$(dirname "$0")/attempts"',
+    `echo "$$" > "${started}"`,
+    "exec sleep 3",
+  ].join("\n")
+
+  it("stops an in-flight workspace archive when the archive deadline expires", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-deadline-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const started = join(root, "started")
+    const { attempts } = await withStubTar(t, slowTar(started), () => assert.rejects(
+      createWorkspaceBundle(root, [], async () => assert.fail("unexpected archive"), performance.now() + 500),
+      { name: "TimeoutError" },
+    ))
+    assert.equal(attempts, 1)
+    const pid = Number(await readFile(started, "utf8"))
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+  })
+
+  for (const command of ["find", "git"]) {
+    it(`cancels workspace discovery while ${command} is running`, async t => {
+      const root = await mkdtemp(join(tmpdir(), "moyai-discovery-cancel-"))
+      t.after(() => rm(root, { recursive: true, force: true }))
+      const src = join(root, "source")
+      const bin = join(root, "bin")
+      await mkdir(src)
+      await mkdir(bin)
+      execFileSync("git", ["init", "--quiet", src])
+      const started = join(root, "started")
+      const controller = new AbortController()
+      const reason = new Error("Checkpoint cancelled during discovery")
+      await writeFile(join(bin, command), slowTar(started), { mode: 0o700 })
+      const path = process.env.PATH
+      process.env.PATH = [bin, path].filter(Boolean).join(delimiter)
+      try {
+        const cancelled = assert.rejects(
+          createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), undefined, undefined, controller.signal),
+          error => error === reason,
+        )
+        try {
+          const deadline = performance.now() + 1_000
+          while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
+          await access(started)
+        } finally {
+          controller.abort(reason)
+          await cancelled
+        }
+        const pid = Number(await readFile(started, "utf8"))
+        const exitDeadline = performance.now() + 1_000
+        while (performance.now() < exitDeadline) {
+          try { process.kill(pid, 0) } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ESRCH") break
+            throw error
+          }
+          await yieldToEventLoop()
+        }
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+      } finally {
+        if (path === undefined) delete process.env.PATH
+        else process.env.PATH = path
+      }
+    })
+  }
+
   it("retries the checkpoint archive when tar reports a file changed as we read it", async t => {
     const root = await mkdtemp(join(tmpdir(), "moyai-tar-changed-"))
     t.after(() => rm(root, { recursive: true, force: true }))
@@ -542,18 +611,14 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(attempts, 1)
   })
 
-  it("still archives on the first attempt when the retry budget is exhausted", async t => {
-    const root = await mkdtemp(join(tmpdir(), "moyai-tar-expired-retry-budget-"))
+  it("does not start an archive when its deadline has already passed", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-tar-expired-budget-"))
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
-    const restored = join(root, "restored")
-    await mkdir(src)
-    await writeFile(join(src, "example"), "checkpoint contents")
     t.mock.method(performance, "now", () => 2_000)
-    const { attempts } = await withStubTar(t, changedWhileReadTar(0), () =>
-      createWorkspaceBundle(src, [], bundle => extractWorkspaceBundle(restored, bundle), 1_000))
-    assert.equal(attempts, 1)
-    assert.equal(await readFile(join(restored, "example"), "utf8"), "checkpoint contents")
+    await assert.rejects(createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), 1_000),
+      { name: "TimeoutError" })
+    await assert.rejects(access(src), { code: "ENOENT" })
   })
 
   it("retries successfully when the archive deadline allows another attempt", async t => {
@@ -575,20 +640,14 @@ createInterface({ input: process.stdin }).on("line", line => {
     t.after(() => rm(root, { recursive: true, force: true }))
     const src = join(root, "source")
     await mkdir(src)
-    let now = 1_000
-    t.mock.method(performance, "now", () => now)
-    const realSetTimeout = setTimeout
-    const backoff = t.mock.method(globalThis, "setTimeout", (callback: () => void, delay: number) =>
-      realSetTimeout(() => {
-        now += 1_001
-        callback()
-      }, delay))
+    let calls = 0
+    const now = t.mock.method(performance, "now", () => ++calls <= 3 ? 1_000 : 2_001)
     const { attempts } = await withStubTar(t, changedWhileReadTar(1), () =>
       assert.rejects(
         createWorkspaceBundle(src, [], async () => assert.fail("unexpected archive"), 2_000),
         { code: 1, message: /file changed as we read it/ },
       ))
-    assert.equal(backoff.mock.callCount(), 1)
+    assert.equal(now.mock.callCount(), 4)
     assert.equal(attempts, 1)
   })
 
@@ -761,6 +820,48 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.ok(sym, "undici agent options are inspectable")
     assert.equal(opts[sym].headersTimeout, 0)
     assert.equal(opts[sym].bodyTimeout, 0)
+  })
+
+  it("cancels a checkpoint upload while waiting for the relay to respond", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-upload-cancel-"))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const path = join(dir, "bundle.tgz")
+    await writeFile(path, "archive")
+    const controller = new AbortController()
+    const reason = new Error("Checkpoint client disconnected")
+    const relay = createServer((req, res) => {
+      req.on("end", () => {
+        controller.abort(reason)
+        const fallback = setTimeout(() => res.writeHead(500).end(), 1_000)
+        res.once("close", () => clearTimeout(fallback))
+      })
+      req.resume()
+    })
+    await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve))
+    t.after(() => { relay.closeAllConnections(); relay.close() })
+    const origin = `http://127.0.0.1:${(relay.address() as { port: number }).port}`
+    await assert.rejects(uploadBundle(`${origin}/checkpoint`, { path, bytes: 7 }, checkpointOrigins([origin]), controller.signal),
+      error => error === reason)
+  })
+
+  it("cancels a local upload after reading begins without replacing the destination or leaving a partial file", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-local-upload-cancel-"))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const source = join(dir, "bundle")
+    const destination = join(dir, "checkpoint.tar.gz")
+    await writeFile(source, "archive")
+    await writeFile(destination, "previous checkpoint")
+    const controller = new AbortController()
+    const reason = new Error("Local checkpoint cancelled")
+    const read = ReadStream.prototype._read
+    t.mock.method(ReadStream.prototype, "_read", function (this: ReadStream, size: number) {
+      read.call(this, size)
+      if (this.path === source) controller.abort(reason)
+    })
+    await assert.rejects(uploadBundle(pathToFileURL(destination).href, { path: source, bytes: 7 }, new Set(), controller.signal),
+      error => error === reason)
+    assert.equal(await readFile(destination, "utf8"), "previous checkpoint")
+    assert.deepEqual((await readdir(dir)).sort(), ["bundle", "checkpoint.tar.gz"])
   })
 
   it("rejects cloud metadata and link-local checkpoint URLs", async () => {
@@ -1040,6 +1141,155 @@ createInterface({ input: process.stdin }).on("line", line => {
     restoreUrl,
     attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session",
       "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
+  })
+
+  for (const cancellation of ["budget expiry", "client disconnect"] as const) {
+    it(`releases the checkpoint gate after ${cancellation} and admits the next turn`, async t => {
+      const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-cancel-"))
+      t.after(() => rm(root, { recursive: true, force: true }))
+      const workspaceDir = join(root, "workspace")
+      const uploadPath = join(root, "checkpoint.tar.gz")
+      const uploadUrl = pathToFileURL(uploadPath).href
+      const started = join(root, "started")
+      const app = createRunnerApp({ workspaceDir })
+      t.after(() => app.close())
+      t.mock.method(AcpBridge.prototype, "runTurn", async (...[, , , emit]: Parameters<AcpBridge["runTurn"]>) => {
+        emit({ type: "complete", text: "admitted", blankFinal: false })
+      })
+      const { turnAdmissionScope } = (await app.inject("/activity")).json()
+      const headers = { [RUNNER_TURN_SCOPE_HEADER]: turnAdmissionScope }
+      const payload = { sessionId: "session", writerEpoch: 1, uploadUrl }
+      const nextTurn = () => app.inject({
+        method: "POST", url: "/turns", headers,
+        payload: { ...restoreTurnPayload("after-checkpoint", uploadUrl), restoreUrl: undefined },
+      })
+      await withStubTar(t, slowTar(started), async () => {
+        if (cancellation === "budget expiry") {
+          const result = await app.inject({
+            method: "POST", url: "/checkpoint", headers, payload: { ...payload, archiveBudgetMs: 500 },
+          })
+          assert.equal(result.statusCode, 500)
+          assert.match(result.json().error, /timeout|timed out/i)
+        } else {
+          const address = await app.listen({ port: 0, host: "127.0.0.1" })
+          const controller = new AbortController()
+          const disconnected = assert.rejects(fetch(address + "/checkpoint", {
+            method: "POST", headers: { ...headers, "content-type": "application/json" },
+            body: JSON.stringify(payload), signal: controller.signal,
+          }), { name: "AbortError" })
+          try {
+            const deadline = performance.now() + 1_000
+            while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
+            await access(started)
+          } finally {
+            controller.abort()
+            await disconnected
+          }
+        }
+        const deadline = performance.now() + 1_000
+        let turn = await nextTurn()
+        while (cancellation === "client disconnect" && turn.statusCode === 409 && performance.now() < deadline) {
+          await delay(10)
+          turn = await nextTurn()
+        }
+        assert.equal(turn.statusCode, 200, turn.body)
+        assert.match(turn.body, /"type":"complete"/)
+        const pid = Number(await readFile(started, "utf8"))
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+        await assert.rejects(access(uploadPath), { code: "ENOENT" })
+      })
+    })
+  }
+
+  it("reports a retryable busy admission while a checkpoint is in flight and keeps scope fencing", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-checkpoint-busy-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const workspaceDir = join(root, "workspace")
+    await mkdir(workspaceDir, { recursive: true })
+    await writeFile(join(workspaceDir, "work.txt"), "content")
+    const uploadUrl = pathToFileURL(join(root, "checkpoint.tar.gz")).href
+    const started = join(root, "started")
+    const release = join(root, "release")
+    const realTar = execFileSync("sh", ["-c", "command -v tar"]).toString().trim()
+    // Holds the checkpoint archive in flight until the test releases it, so the
+    // admission race is deterministic instead of a timing window.
+    const gatedTar = [
+      "#!/bin/sh",
+      'echo 1 > "$(dirname "$0")/attempts"',
+      `echo "$$" > "${started}"`,
+      `while [ ! -e "${release}" ]; do sleep 0.05; done`,
+      `exec "${realTar}" "$@"`,
+    ].join("\n")
+    const app = createRunnerApp({ workspaceDir })
+    t.after(() => app.close())
+    t.mock.method(AcpBridge.prototype, "runTurn", async (...[, , , emit]: Parameters<AcpBridge["runTurn"]>) => {
+      emit({ type: "complete", text: "admitted", blankFinal: false })
+    })
+    const scope = (await app.inject("/activity")).json().turnAdmissionScope as string
+    const headers = { [RUNNER_TURN_SCOPE_HEADER]: scope }
+    const turnPayload = { ...restoreTurnPayload("busy-run", uploadUrl), restoreUrl: undefined }
+    await withStubTar(t, gatedTar, async () => {
+      const checkpoint = app.inject({
+        method: "POST", url: "/checkpoint", headers,
+        payload: { sessionId: "session", writerEpoch: 1, uploadUrl },
+      })
+      let finished: Awaited<typeof checkpoint>
+      try {
+        const deadline = performance.now() + 5_000
+        while (!(await access(started).then(() => true, () => false)) && performance.now() < deadline) await delay(10)
+        await access(started)
+
+        // The activity probe tells the server up front that no turn can be admitted.
+        const activity = (await app.inject("/activity")).json()
+        assert.equal(activity.resetting, true)
+        assert.equal(activity.canStartTurn, false)
+        assert.equal(activity.canRelease, true)
+        assert.match(activity.reason, /busy/i)
+        assert.equal(activity.turnAdmissionScope, scope)
+
+        // A submission holding the current reservation gets a typed, retryable busy
+        // conflict that proves nothing was admitted…
+        const busy = await app.inject({ method: "POST", url: "/turns", headers, payload: turnPayload })
+        assert.equal(busy.statusCode, 409)
+        assert.equal(busy.json().code, "RUNNER_BUSY")
+        assert.equal(busy.json().reason, "resetting")
+
+        // …while scope and legacy fencing keep their hard stale-writer conflicts.
+        const stale = await app.inject({
+          method: "POST", url: "/turns", headers: { [RUNNER_TURN_SCOPE_HEADER]: randomUUID() }, payload: turnPayload,
+        })
+        assert.equal(stale.statusCode, 409)
+        assert.equal(stale.json().code, "STALE_WRITER")
+        assert.match(stale.json().error, /admission scope changed/)
+        const legacy = await app.inject({ method: "POST", url: "/turns", payload: turnPayload })
+        assert.equal(legacy.statusCode, 409)
+        assert.equal(legacy.json().code, "STALE_WRITER")
+
+        // Recovery journal reads with the reservation report busy instead of the
+        // ambiguous 404 that would trigger zero-cursor resubmission mid-mutation.
+        const replay = "/turns/busy-run/events?sessionId=session&epoch=1&after=0"
+        const busyReplay = await app.inject({ url: replay, headers })
+        assert.equal(busyReplay.statusCode, 409)
+        assert.equal(busyReplay.json().code, "RUNNER_BUSY")
+        assert.equal((await app.inject(replay)).statusCode, 404)
+        const staleReplay = await app.inject({ url: replay, headers: { [RUNNER_TURN_SCOPE_HEADER]: randomUUID() } })
+        assert.equal(staleReplay.statusCode, 409)
+        assert.equal(staleReplay.json().code, "STALE_WRITER")
+      } finally {
+        await writeFile(release, "1")
+        finished = await checkpoint
+      }
+      assert.equal(finished.statusCode, 200, finished.body)
+
+      // The reservation survived the busy window: the identical submission is
+      // admitted with the same scope, session, and writer epoch.
+      const after = (await app.inject("/activity")).json()
+      assert.equal(after.resetting, undefined)
+      assert.equal(after.turnAdmissionScope, scope)
+      const admitted = await app.inject({ method: "POST", url: "/turns", headers, payload: turnPayload })
+      assert.equal(admitted.statusCode, 200, admitted.body)
+      assert.match(admitted.body, /"type":"complete"/)
+    })
   })
 
   const lateWriteEnotempty = (dir: string) => Object.assign(
@@ -1339,6 +1589,11 @@ setInterval(() => {}, 1000)
   })
 
   it("allows browser and agent pushes during a turn and rejects stale callers", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await provider.shutdown(); trace.disable() })
+
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-push-guard-"))
     let runStarted!: () => void
     const turnReachedGateway = new Promise<void>(r => { runStarted = r })
@@ -1381,10 +1636,24 @@ setInterval(() => {}, 1000)
     // The empty workspace should reach checkout validation for both callers.
     const checkoutReasons: unknown[] = []
     for (const payload of [push, { ...push, runId }]) {
-      const response = await app.inject({ method: "POST", url: "/git/push", payload })
+      const response = await app.inject({
+        method: "POST", url: "/git/push", payload,
+        headers: { traceparent: "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01" },
+      })
       assert.equal(response.statusCode, 409)
       assert.match(response.json().error, /checkout changed/i)
       checkoutReasons.push(response.json().reason)
+    }
+
+    const checkoutSpans = exporter.getFinishedSpans().filter(span => span.name === "POST /git/push" &&
+      span.attributes["moyai.pull_request.failure_reason"] === "checkout_changed")
+    assert.equal(checkoutSpans.length, 2)
+    for (const { attributes } of checkoutSpans) {
+      assert.equal(attributes["moyai.pull_request.stage"], "push")
+      assert.equal(attributes["moyai.pull_request.error_class"], "GitPushError")
+      assert.equal(attributes["moyai.pull_request.checkout_mismatch"], "unresolved")
+      assert.equal(attributes["http.response.status_code"], 409)
+      assert.ok(!JSON.stringify(attributes).includes(push.relay.capability))
     }
 
     // Interrupt the turn — controller is aborted but finishRun hasn't run yet.
@@ -1405,6 +1674,12 @@ setInterval(() => {}, 1000)
     assert.match(afterFinish.json().error, /no longer active|workspace has changed/i)
     assert.deepEqual([stale.json().reason, ...checkoutReasons, afterInterrupt.json().reason, afterFinish.json().reason],
       ["stale_writer", "checkout_changed", "checkout_changed", "run_inactive", "run_inactive"])
+    const missingCheckout = await app.inject({
+      method: "POST", url: "/git/push", payload: { ...push, path: "repositories/example/missing" },
+    })
+    assert.equal(missingCheckout.statusCode, 409)
+    assert.equal(missingCheckout.json().reason, "checkout_changed")
+    assert.equal(missingCheckout.json().checkoutMismatch, "checkout_path")
   })
 
   it("rejects concurrent /git/push calls regardless of admission mode", async t => {
@@ -1487,6 +1762,7 @@ setInterval(() => {}, 1000)
     const stubComputer: ComputerHandle = {
       get busy() { return true },
       get hasHumanControl() { return humanControl },
+      helperPids() { return [] },
       readCapture(_path: string) { return undefined },
       async reset() {},
       begin(_req, _signal: AbortSignal) { return undefined },

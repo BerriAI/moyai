@@ -1,4 +1,5 @@
 import { looksLikeAutoRouterModel } from "@moyai/shared"
+import type { SessionPreference, SessionProfiles } from "@moyai/shared"
 import type { SessionDefaults } from "./v2-api"
 
 const NON_CHAT_MODEL = /(?:^|\/)(?:tts-|whisper|text-embedding|dall-e|gpt-image|gpt-audio|gpt-realtime|gpt-live|gpt-transcribe|omni-moderation|ft:|sora-|container$)/i
@@ -95,10 +96,47 @@ export function draftAwaitingModels(hasSession: boolean, modelsLoading: boolean)
   return !hasSession && modelsLoading
 }
 
+export function draftPreferenceCatalogStatus(
+  preference: SessionPreference | null | undefined, choice: Partial<SessionDefaults> | undefined,
+  defaults: SessionDefaults | undefined, catalogFailed: boolean, awaitingProfile = false,
+) {
+  if (!preference || choice) return
+  if (!defaults) return catalogFailed ? "unavailable" : "loading"
+  if (awaitingProfile) return "loading"
+}
+
+export type AppliedProfile = { accountId?: string; sessionId: string | null; name: string }
+
+export function beginProfileApply(requests: Map<string, symbol>, accountId: string | undefined, sessionId: string | null) {
+  const key = JSON.stringify([accountId, sessionId])
+  const request = Symbol()
+  requests.set(key, request)
+  const isCurrent = () => requests.get(key) === request
+  return {
+    isCurrent,
+    finish() { if (isCurrent()) requests.delete(key) },
+  }
+}
+
+export function profileAfterDraftCreation(
+  applied: AppliedProfile | undefined, accountId: string | undefined, profiles: SessionProfiles | undefined,
+  session: SessionDefaults & { id: string },
+): AppliedProfile | undefined {
+  if (!applied || applied.accountId !== accountId || applied.sessionId !== null) return applied
+  const profile = profiles?.[applied.name]
+  return profile?.harnessId === session.harnessId && profile.modelId === session.modelId
+    ? { ...applied, sessionId: session.id } : undefined
+}
+
 export function draftSessionOptions(
   models: readonly { id: string }[], selectedModel: string, draftChoice: Partial<SessionDefaults> | undefined,
   defaults: SessionDefaults | undefined, signedIn: boolean, modelError: string,
+  preferenceCatalogStatus?: ReturnType<typeof draftPreferenceCatalogStatus>,
 ) {
+  if (preferenceCatalogStatus === "loading") throw new Error("Your session default is still loading.")
+  if (preferenceCatalogStatus === "unavailable") {
+    throw new Error("Couldn’t load your session default. Retry or choose a model.")
+  }
   const modelId = draftChoice?.modelId ?? (defaults ? selectedModel : undefined)
   if ((modelId || (signedIn && defaults)) && !models.some(model => model.id === modelId)) {
     throw new Error(modelError || (models.length ? "Select an available model." : "Waiting for your LiteLLM models."))
