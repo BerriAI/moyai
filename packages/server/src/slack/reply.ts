@@ -2,7 +2,7 @@ import { ATTACHMENT_PROMPT, hasVisibleText, type Run, type Session, type Session
 import { WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { WorkspaceError, type SecretBox } from "../workspace/messages.js"
-import { workspaceOutput } from "../workspace/output.js"
+import { repliesToDirections, workspaceOutput } from "../workspace/output.js"
 import { DeliveryError, deliverOnce } from "./delivery.js"
 import { canSyncTo, postWebMessage, slackConversationId } from "./sync.js"
 import { checkMembership } from "./thread.js"
@@ -122,24 +122,6 @@ async function postRefusal(
 
 // A correction can arrive halfway through a message. Wait for the first
 // reply that actually started after it, including on replay.
-function repliesToDirections(events: SessionEvent[], direction = 0) {
-  const replies = new Map<number, "pending" | "answered">
-  let started: number | undefined
-  for (const event of events) {
-    if (event.kind === "user_message" && event.payload.steered) direction = event.seq
-    // The runner omits empty segments, so whitespace alone cannot start a reply.
-    if (event.kind === "assistant_delta" && typeof event.payload.text === "string" && hasVisibleText(event.payload.text)) started ??= event.seq
-    if (event.kind !== "assistant_segment") continue
-    if (direction) {
-      const answered = (started ?? event.seq) > direction
-      replies.set(event.seq, answered ? "answered" : "pending")
-      if (answered) direction = 0
-    }
-    started = undefined
-  }
-  return replies
-}
-
 export async function replyInPlace(
   store: Store, box: SecretBox, workspace: SlackWorkspace, session: Session, run: Run, watch: Destination,
   renew: () => Promise<void>,

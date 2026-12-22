@@ -10,6 +10,8 @@ import type { SecretBox } from "../workspace/messages.js"
 import { relayGraphql } from "./github-graphql.js"
 import { activeCredentialGrant, humanRunPrincipal, inheritedTaskScope, type CredentialGrant } from "./grants.js"
 
+const receivePackProbe = Buffer.from("0000")
+
 function parseRepository(repository: string) {
   const match = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(repository)
   if (!match || match[0] !== repository || match[2] === "." || match[2]!.includes("..")) return
@@ -190,7 +192,8 @@ export class GitHubCredentials {
   async gitWrite(capability: string, repository: string, body: Buffer | undefined, signal: AbortSignal) {
     const parsed = parseRepository(repository)
     const grant = this.gitBox.open<GitPushGrant>("git-write", capability)
-    if (!parsed || !grant || grant.repository !== repository || (body && !allowedGitPush(body, grant))) return
+    const isProbe = body?.equals(receivePackProbe)
+    if (!parsed || !grant || grant.repository !== repository || (body && !isProbe && !allowedGitPush(body, grant))) return
     const active = async (store: Store) => {
       if (grant.expires <= Date.now() || !grant.sandboxId
         || (usesDirectory(this.config) && !await isActiveDirectoryUser(store, grant.userId))) return false
@@ -202,7 +205,7 @@ export class GitHubCredentials {
     if (!await active(this.store)) return
     const token = await this.github.gitWriteAccess(grant.userId, repository, grant.branch, grant.mode ?? "linked-user")
     if (!token || !await active(this.store)) return
-    if (body) {
+    if (body && !isProbe) {
       let admitted = false
       await this.store.updateGatewayGrant(`git-write-used:${grant.nonce}`, async (raw, tx) => {
         if (raw || !await active(tx)) return raw

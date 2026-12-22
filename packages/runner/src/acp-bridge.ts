@@ -1086,6 +1086,13 @@ export class AcpBridge {
   private readonly maxPromptDurationMs: number
   private readonly toolUpdateIntervalMs: number
   private closed = false
+  /** PIDs of live harness adapters. Each is spawned detached, so the PID is also its process group. */
+  harnessPids(): number[] {
+    const pids = new Set<number>()
+    const entries = [...this.processes.values(), ...[...this.prepared.values()].map(p => p.entry), ...this.earlyAttaches.values()]
+    for (const { child } of entries) if (child.pid && child.exitCode === null && child.signalCode === null) pids.add(child.pid)
+    return [...pids]
+  }
   // Fence delayed requests, including when DELETE arrives before POST.
   private readonly cancelledAttaches = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly earlyAttaches = new Map<string, LiveProcess>()
@@ -1678,7 +1685,7 @@ export class AcpBridge {
       async (span) => {
         await this.runGatewayDirect(req, signal, emit, span)
       },
-      { kind: SpanKind.CLIENT },
+      { kind: SpanKind.CLIENT, earlyParent: true },
     )
   }
 
@@ -2458,6 +2465,7 @@ export class AcpBridge {
                   })
                   try { return await result } finally { await req.steering?.disconnect() }
                 },
+                { earlyParent: true },
               )
               reusable = true
               signal.throwIfAborted()
@@ -2570,6 +2578,7 @@ export class AcpBridge {
           }
         }
       },
+      { earlyParent: true },
     )
   }
 

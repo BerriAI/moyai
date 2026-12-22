@@ -42,19 +42,21 @@ COPY packages/server/package.json ./packages/server/
 COPY packages/web/package.json ./packages/web/
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --omit=dev --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000 \
-      -w @moyai/shared -w @moyai/runner -w @moyai/server
+      -w @moyai/shared -w @moyai/runner -w @moyai/server && \
+    cd packages/server && \
+    binary="$(node -p 'require("@temporalio/core-bridge/common.js").getPrebuiltPath()')" && \
+    target="$(dirname "$binary")" && \
+    find "$(dirname "$target")" -mindepth 1 -maxdepth 1 -type d ! -path "$target" -exec rm -rf -- {} + && \
+    node -e 'require("@temporalio/worker")'
 
 FROM node AS builder
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.base.json tsconfig.json ./
-COPY packages/shared/package.json packages/shared/tsconfig.json ./packages/shared/
-COPY packages/runner/package.json packages/runner/tsconfig.json ./packages/runner/
-COPY packages/server/package.json packages/server/tsconfig.json ./packages/server/
-COPY packages/web/package.json packages/web/tsconfig.json ./packages/web/
-RUN --mount=type=cache,target=/root/.npm \
-    npm ci --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000
 COPY packages ./packages
-RUN npm run build
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --no-audit --no-fund --maxsockets=8 --fetch-timeout=60000 && \
+    npm run build && \
+    rm -rf node_modules packages/*/node_modules
 
 FROM node AS sandbox-tools
 COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/

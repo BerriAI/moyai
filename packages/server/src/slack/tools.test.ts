@@ -20,6 +20,7 @@ import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { registerHttpTelemetry } from "../telemetry.js"
 import { SecretBox, WorkspaceError, type SenderLogin, type WorkspaceReply } from "../workspace/messages.js"
+import { slackBlocks } from "./cards.js"
 import { SlackTools } from "./access.js"
 import { registerSlackFiles } from "./files.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -2776,7 +2777,7 @@ test("search reuses the active turn and both members’ channel access", async t
 
 function assertApprovalNotice(notice: WorkspaceReply) {
   assert.match(notice.text, /needs your approval/)
-  const actions = notice.blocks?.find(block => block.type === "actions")
+  const actions = slackBlocks(notice).blocks?.find(block => block.type === "actions")
   assert.deepEqual(actions?.elements.map(element => element.action_id), ["approve_once", "deny"])
 }
 
@@ -2814,9 +2815,10 @@ test("concurrent approval cards identify the same requests as the session withou
     const notice = privateNotices.find(item => item.text.includes(reference))
     assert.ok(notice)
     assert.doesNotMatch(JSON.stringify(notice), /private\.csv|private details/)
-    const section = notice.blocks?.find(block => block.type === "section")
+    const blocks = slackBlocks(notice).blocks
+    const section = blocks?.find(block => block.type === "section")
     assert.ok(section?.text?.text.includes(reference))
-    const actions = notice.blocks?.find(block => block.type === "actions")
+    const actions = blocks?.find(block => block.type === "actions")
     assert.deepEqual(actions?.elements.map(element => element.type === "button" && element.value), [id, id])
   }
 })
