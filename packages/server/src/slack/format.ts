@@ -25,11 +25,17 @@ export function formatSlackBody(text: string) {
   return toMrkdwn(text) || text
 }
 
-// Slack's own <target|label> syntax would split a table cell at its pipe.
-function unpipeSlackLinks(table: string) {
-  return table
-    .replace(/<((?:https?:\/\/|mailto:)[^<>|\s]+)\|([^<>|\n]+)>/g, "[$2]($1)")
-    .replace(/<([@#!][^<>|\s]+)\|[^<>|\n]*>/g, "<$1>")
+// Slack's own <target|label> syntax would split a table row at its pipe, so write it as Markdown.
+// Matching code first leaves it as typed.
+const labeledTarget = /(`+)[\s\S]*?\1|<((?:https?:\/\/|mailto:)[^<>|\s]+?)\\?\|([^<>|\n]+)>|<([@#]\w+|!(?:here|channel|everyone|subteam\^\w+))\\?\|[^<>|\n]*>/g
+
+function unpipeSlackLinks(text: string) {
+  return text.replace(labeledTarget, (match, code?: string, url?: string, label?: string, mention?: string) => {
+    if (code) return match
+    if (mention) return `<${mention}>`
+    const target = url!.replace(/[()]/g, char => char === "(" ? "%28" : "%29")
+    return `[${label!.replace(/\\?([[\]])/g, "\\$1")}](${target})`
+  })
 }
 
 export function withSessionLink(body: string, link?: string) {
@@ -50,6 +56,7 @@ export function formatSlackReply(text: string, link?: string) {
  * Returns undefined when the reply has no table or cannot fit in blocks.
  */
 export function slackTableBlocks(text: string, link?: string, sanitize = (value: string) => value): KnownBlock[] | undefined {
+  text = unpipeSlackLinks(text)
   const { children } = parser.parse(text)
   if (!children.some(node => node.type === "table")) return
   const source = (node: typeof children[number]) => text.slice(node.position!.start.offset, node.position!.end.offset)
@@ -61,7 +68,7 @@ export function slackTableBlocks(text: string, link?: string, sanitize = (value:
   for (const node of children) {
     if (node.type === "definition") continue
     if (node.type === "table") {
-      parts.push({ table: true, text: sanitize(withDefinitions(unpipeSlackLinks(source(node)))) })
+      parts.push({ table: true, text: sanitize(withDefinitions(source(node))) })
       continue
     }
     const prose = sanitize(toMrkdwn(withDefinitions(source(node))))

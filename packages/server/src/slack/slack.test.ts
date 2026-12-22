@@ -283,9 +283,17 @@ test("Slack sends a table reply as text when blocks cannot hold it or Slack refu
 })
 
 test("Slack table cells keep Slack links and mentions in one column, and hidden comments stay hidden", () => {
-  assert.deepEqual(slackTableBlocks(
-    "<!-- note -->\n\n| PR | Owner |\n| --- | --- |\n| <https://example.com/1|Fix> | <@U1|sam> in <#C1|eng> |",
-  ), [{ type: "markdown", text: "| PR | Owner |\n| --- | --- |\n| [Fix](https://example.com/1) | <@U1> in <#C1> |" }])
+  const cells = (header: string, cell: string) => `| ${header} | Owner |\n| --- | --- |\n| ${cell} | Sam |`
+  const cases = [
+    ["PR", "<https://example.com/1|Fix>", "PR", "[Fix](https://example.com/1)"],
+    ["PR", "<https://example.com/1\\|Fix>", "PR", "[Fix](https://example.com/1)"],
+    ["PR", "<https://example.com/a)b|Fix [1]>", "PR", "[Fix \\[1\\]](https://example.com/a%29b)"],
+    ["<https://example.com|PR>", "<@U1|sam> in <#C1\\|eng>", "[PR](https://example.com)", "<@U1> in <#C1>"],
+    ["PR", "`<https://example.com\\|Fix>`", "PR", "`<https://example.com\\|Fix>`"],
+  ]
+  for (const [header, cell, shownHeader, shownCell] of cases) {
+    assert.deepEqual(slackTableBlocks(`<!-- note -->\n\n${cells(header, cell)}`), [{ type: "markdown", text: cells(shownHeader, shownCell) }])
+  }
 })
 
 test("Slack table blocks apply the caller's sanitizer to prose and cells", () => {
