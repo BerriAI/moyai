@@ -69,7 +69,7 @@ import { proxyTeamId } from "../auth/auth.js"
 import { workloadAccessPrompt, type WorkloadIdentity } from "../auth/workload-identity.js"
 import { SecretBox, workspaceDirection, workspaceInputs } from "../workspace/messages.js"
 import { slackContinuation } from "../slack/turn-watch.js"
-import { SessionWakes, type SessionWake } from "./session-wakes.js"
+import { SessionWakes, wakeKeepsAccess, type SessionWake } from "./session-wakes.js"
 import { GoalManager, LIVE_GOAL_STATES } from "./goals.js"
 import { PullRequestEvents } from "./pr-review-loop.js"
 import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, sameChildSettings, taskError, taskFollowupPrefix, taskKey, wakePrefix, type TaskRequest } from "./tasks.js"
@@ -2147,6 +2147,13 @@ export class SessionOrchestrator {
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.hasMemory ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
     const bundle = await this.credentials.turnBundle(session, run, harness.id, repositories, access, workspace, gatewayMcpToken)
+    // Withholding is deliberate, but a missing tool looks like an outage to the
+    // agent. An admitted bot task never expects these tools, so it isn't told.
+    const accessHint = run.initiatorSource === "system" && session.taskKey !== run.operationKey
+      ? "This turn started automatically, without the owner's access. Moyai's pull request, Slack, scheduling and session tools"
+        + (gatewayMcpToken ? "" : ", and LiteLLM connectors,") + " are withheld on purpose. This is not an outage, so don't search for them or retry. "
+        + "Do what you can without them. If the task needs one, report that even on a quiet check: say once what you could not do, and that a message from the owner in this session restores access."
+      : undefined
     const pendingHint = pending.length ? `Only continue a pending pull request if the current human asks for it. Pass its handoffId and exact operation to open_pull_request.\n${JSON.stringify(pending.map(({ id, ...action }) => ({ ...action, handoffId: id })))}` : undefined
     secrets.push(...bundle.redactions)
     let workloadIdentity
@@ -2180,7 +2187,7 @@ export class SessionOrchestrator {
           && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
           ? "This private chat belongs to the bot's owner. When they describe the bot's job, standing instructions, or preferences, call the update_bot_instructions tool with the complete updated instructions, passing the instructions being replaced as replaces, so every future chat and task remembers them."
           : undefined,
-        cloudAccessHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
+        accessHint, cloudAccessHint, pendingHint, connectorHint, session.workspaceRestartNotice, handoff.prompt,
       ].filter(Boolean).join("\n\n"),
       history, priorContext: handoff.priorContext,
       harness, harnessSettings: await harnessSettingsFor(this.store, harness.id),
@@ -3343,14 +3350,7 @@ export class SessionOrchestrator {
   }
 
   private async enqueueWake(tx: Store, session: Session, wake: SessionWake) {
-    // A timer or cron wake replays a request the owner authorized in their own
-    // conversation, so it keeps that conversation's access. A GitHub watch fires
-    // on untrusted external events, task sessions carry delegated authority, and
-    // timers minted by background turns or system wakes carry no owner authority,
-    // so those wakes stay restricted.
-    const personal = !session.taskKey && !session.automationId && !session.parentSessionId
-      && (session.botId ? (await BotPolicy.load(tx, session))?.keepsOwnerAccessOnScheduledWake === true : !session.isBotChat)
-    const scheduled = !wake.watch && !wake.connectorId && wake.authorized === true && personal
+    const scheduled = await wakeKeepsAccess(tx, session, wake)
     const continuation = wake.slack ? await slackContinuation(tx, this.box, session, wake.originRunId, wake.prompt) : undefined
     if (wake.slack && !continuation) return
     if (wake.connectorId && continuation) {
