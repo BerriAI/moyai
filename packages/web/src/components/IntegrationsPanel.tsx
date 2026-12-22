@@ -59,7 +59,8 @@ export function IntegrationsPanel({
     void refreshTools()
   }
   // A card install can finish after the user opened another dialog; report it without closing that one.
-  const installed = (message: string) => { setNotice(message); void refreshTools() }
+  // Clear the search too: the new server is listed by slug, which the typed title may not match.
+  const installed = (message: string) => { setNotice(message); onQueryChange(""); void refreshTools() }
   // One install at a time across the catalog cards and the detail dialog.
   const installer = useCatalogInstall(actions)
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])

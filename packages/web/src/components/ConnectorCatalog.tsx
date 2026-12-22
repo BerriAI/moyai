@@ -80,14 +80,17 @@ export function CatalogSection({ catalog, search, actions, open, installer, done
 export function CatalogDetail({ connector, actions, installer, close, done }: {
   connector: CatalogConnector; actions: readonly string[] | undefined; installer: Installer; close: () => void; done: Done
 }) {
-  const { busy, error, install } = installer
+  const { error, pending, install } = installer
+  // The install task is shared; only this connector's own attempt locks or fails the dialog.
+  const busy = installer.busy && pending === connector.name
+  const failure = pending === connector.name ? error : ""
   const { action } = connectorCardState(connector, actions)
   const request = action.kind === "request"
   return <ManagementDialog open title={connectorTitle(connector)} description={connector.description}
     onOpenChange={open => { if (!open && !busy) close() }}
-    footer={(action.kind === "add" || request) ? <Button disabled={busy} onClick={() => install(connector, done)}>{busy ? "Working…" : request ? "Request" : "Add connector"}</Button> : undefined}>
+    footer={(action.kind === "add" || request) ? <Button disabled={installer.busy} onClick={() => install(connector, done)}>{busy ? "Working…" : request ? "Request" : "Add connector"}</Button> : undefined}>
     <div className="integration-details">
-      {error && <ErrorNotice>{error}</ErrorNotice>}
+      {failure && <ErrorNotice>{failure}</ErrorNotice>}
       {action.kind === "none" && action.note && <p className="management-muted">{action.note}</p>}
       <dl>
         {connector.category && <div><dt>Category</dt><dd>{connector.category}</dd></div>}
