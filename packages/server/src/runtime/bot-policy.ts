@@ -103,7 +103,7 @@ export class BotPolicy {
 
   /**
    * The owner's Slack tools (read the thread, post to channels they are in),
-   * posted through the workspace's Moyai app. The owner's own bot thread gets
+   * posted through the bot's own Slack app when it has one. The owner's own bot thread gets
    * the same tools as their other Slack threads; the turn must still be theirs.
    */
   canUseSlackTools(principal: string | null | undefined) {
