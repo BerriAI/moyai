@@ -48,6 +48,9 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
   const stops = React.useRef<Array<HTMLButtonElement | null>>([])
   const group = React.useId()
 
+  // The session value arrives through props after the server applies it.
+  React.useEffect(() => { setPending(undefined) }, [value])
+
   React.useEffect(() => {
     setEfforts(undefined)
     setPending(undefined)
@@ -70,7 +73,10 @@ export function EffortSelect({ modelId, value, onChange, disabled }: EffortSelec
 
   const select = (effort: ReasoningEffort | null) => {
     setPending(effort)
-    Promise.resolve(onChange(effort)).finally(() => setPending(undefined))
+    // A void onChange (the composer fires its PATCH without returning it) gives
+    // no completion signal; the pending value then clears when `value` catches
+    // up, via the effect below. A rejected promise rolls the control back.
+    Promise.resolve(onChange(effort)).catch(() => setPending(undefined))
   }
   const goTo = (index: number) => {
     if (index === selectedIndex) return
