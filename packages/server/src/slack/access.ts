@@ -1,4 +1,5 @@
 import { definitelyRejected, deliverOnce, digestOf, type Receipt } from "./delivery.js"
+import { SlackAccessDenied, SlackUploadBadRequest } from "./denial.js"
 import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
 import type { Session } from "@moyai/shared"
 import { z } from "zod"
@@ -48,7 +49,8 @@ const sourceSchema = z.object({
   kind: z.literal("slack"), senderId: z.string(), channel: z.string(), linkId: z.string(),
 }).catchall(z.string())
 const denied = () => new WorkspaceError("Slack access is no longer available for this turn.", 403)
-const originOnly = () => new WorkspaceError("Reply in the originating Slack conversation.", 403)
+const originOnly = () => new SlackAccessDenied("destination_mismatch", "Reply in the originating Slack conversation.")
+const roomDenied = () => new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.")
 
 type Room = NonNullable<ConversationsInfoResponse["channel"]>
 
@@ -62,12 +64,12 @@ export function localRoom(room: Room, workspace: string) {
 }
 
 export async function memberRoom(bot: WebClient, channel: string, senders: [string, ...string[]], publicWorkspace?: string) {
-  if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new WorkspaceError("Choose a shared Slack channel.")
+  if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new SlackUploadBadRequest("invalid_destination", "Choose a shared Slack channel.")
   const info = await bot.conversations.info({ channel })
   const room = info.channel
   if (!info.ok || !room?.is_member || room.id !== channel || room.is_im || room.is_mpim || room.is_archived
-    || !(room.is_channel || room.is_group)) throw denied()
-  if (publicWorkspace && (!localRoom(room, publicWorkspace) || !room.is_channel || room.is_group || room.is_private)) throw denied()
+    || !(room.is_channel || room.is_group)) throw roomDenied()
+  if (publicWorkspace && (!localRoom(room, publicWorkspace) || !room.is_channel || room.is_group || room.is_private)) throw roomDenied()
   await checkMembership(bot, channel, ...senders)
   return room
 }
@@ -226,8 +228,9 @@ export class SlackToolAccess {
       activeCredentialGrant(this.store, { runId: this.runId, sessionId, userId, writerEpoch, sandboxId, expires: this.grant.expires }),
       this.workspace.current(),
     ])
-    const session = live?.session
-    if (!session || !await slackToolsAllowed(this.store, session, userId)
+    if (!live) throw new SlackAccessDenied("turn_inactive", "Slack access is no longer available for this turn.")
+    const { session } = live
+    if (!await slackToolsAllowed(this.store, session, userId)
       || session.teamId !== (this.grant.sessionTeamId === undefined ? teamId : this.grant.sessionTeamId)
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
@@ -300,7 +303,7 @@ export class SlackToolAccess {
   async channel(channel: string) {
     const { bot } = await this.clients()
     const source = await this.sourceRoom(bot, channel)
-    if (source && !localRoom(source, this.binding.workspaceId)) throw denied()
+    if (source && !localRoom(source, this.binding.workspaceId)) throw roomDenied()
     await this.memberRoom(bot, channel, Boolean(source))
     await this.validate()
     return bot
@@ -415,7 +418,7 @@ export class SlackToolAccess {
   // Files and explicit replies on older turns stay in the original Slack conversation.
   async resolve(target: Partial<Target> = {}, action: "send" | "read" = "send") {
     const channel = target.channel ?? this.origin?.channel
-    if (!channel) throw new WorkspaceError("Choose a Slack channel with list_channels.")
+    if (!channel) throw new SlackUploadBadRequest("invalid_destination", "Choose a Slack channel with list_channels.")
     const threadTs = target.threadTs ?? (channel === this.origin?.channel ? this.origin.threadTs : undefined)
     const same = channel === this.origin?.channel && threadTs === this.origin.threadTs
     if (!same && (this.wake || channel.startsWith("D") || (this.fromSlack && action === "send"))) throw originOnly()
@@ -440,7 +443,7 @@ export class SlackToolAccess {
 
   async checkThread({ channel, threadTs }: Target) {
     if (threadTs && await this.workspace.steering.asleep(this.binding.installation, channel, threadTs)) {
-      throw new WorkspaceError("Replies are paused in this Slack thread.", 403)
+      throw new SlackAccessDenied("thread_paused", "Replies are paused in this Slack thread.")
     }
   }
 
