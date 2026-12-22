@@ -292,6 +292,46 @@ describe("UsageAnalyticsService", () => {
     assert.equal(report.summary.prsMergedCount, 2)
   })
 
+  it("names SSO users whose sessions are owned by a team-scoped sign-in ID", async () => {
+    const store = await seedAnalyticsFixture()
+    await store.ensureUser({
+      id: "oidc-subject-carol",
+      email: "carol@example.com",
+      name: "Carol SSO",
+      role: "member",
+      teamId: "team-core",
+      passwordHash: null,
+      disabled: false,
+      sessionEpoch: 0,
+      grantIds: ["oidc-team-scoped-carol"],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastSignInAt: null,
+    })
+    await store.createSession(makeSession({
+      id: "sess-sso",
+      userId: "oidc-team-scoped-carol",
+      teamId: "team-core",
+      createdAt: "2026-04-14T11:00:00.000Z",
+    }))
+    const spendClient: GatewaySpendFetcher = {
+      async fetchSpend() {
+        return { source: "unavailable", message: "Direct provider configured", entries: [] }
+      },
+    }
+    const service = new UsageAnalyticsService(store, spendClient, () => NOW)
+    const report = await service.getUsage(
+      { id: "user-admin", email: "admin@example.com", name: "Alice Admin", role: "admin", teamId: "team-core" },
+      { days: 7, scope: "all", refresh: false },
+    )
+
+    const carol = report.users.find(row => row.userId === "oidc-team-scoped-carol")
+    assert.equal(carol?.name, "Carol SSO")
+    assert.equal(carol?.email, "carol@example.com")
+    const session = report.sessions.find(row => row.id === "sess-sso")
+    assert.equal(session?.userName, "Carol SSO")
+    assert.equal(session?.userEmail, "carol@example.com")
+  })
+
   it("includes current-window spend from older sessions and classifies bot subagents under subagents", async () => {
     const store = await seedAnalyticsFixture()
     await store.createSession(makeSession({
