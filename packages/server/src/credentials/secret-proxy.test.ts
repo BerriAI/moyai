@@ -203,7 +203,7 @@ test("changing a secret's type or hosts keeps its value and applies to the runni
 })
 
 test("a 1Password field becomes a placeholder that survives alongside others and needs a turn token", async t => {
-  const { app, ask, item, onePassword, reads, secretProxy, session, turn } = await fixture()
+  const { app, ask, config: appConfig, item, onePassword, reads, secretProxy, session, store, turn } = await fixture()
   const run = await turn("run")
   const onePasswordGrant = await onePassword.forTurn(session, run)
   const { grant } = (await secretProxy.forTurn(session, run, { personal: true, fields: true }))!
@@ -247,14 +247,16 @@ test("a 1Password field becomes a placeholder that survives alongside others and
   const foreign = (await secretProxy.forTurn(session, other, { personal: true, fields: true }))!.grant!
   assert.equal((await use("key", foreign.token)).statusCode, 403)
   assert.deepEqual((await ask(foreign.token)).json<ProxyConfig>().secrets, [])
-  // The newer run's field survives a late request from the older one.
-  t.mock.timers.setTime(Date.now() + 1_000)
+  // The newer run's field survives a late request from the older one, even if its server's clock is behind.
+  t.mock.timers.setTime(Date.now() - 60_000)
   const newest = await turn("newest")
   const newestGrant = (await secretProxy.forTurn(session, newest, { personal: true, fields: true }))!.grant!
-  const reference = { connectionId: "c", vault: "v", item: "i", field: "key" }
+  const { id: connectionId } = new SecretBox(appConfig.sessionSecret).open<{ id: string }>("organization:onepassword", await store.getGatewayGrant("organization:onepassword"))!
+  const reference = { connectionId, vault: "v", item: "i", field: "key" }
   assert.ok(await secretProxy.addField(newestGrant.token, "newest", reference, []))
-  assert.equal(await secretProxy.addField(foreign.token, "other", reference, []), undefined)
-  assert.ok(await secretProxy.addField(newestGrant.token, "newest", { ...reference, field: "second" }, []))
+  assert.ok(await secretProxy.addField(foreign.token, "other", { ...reference, field: "second" }, []))
+  assert.deepEqual((await ask(newestGrant.token)).json<ProxyConfig>().secrets.map(secret => secret.source.value), ["real-item-key"])
+  assert.deepEqual((await ask(foreign.token)).json<ProxyConfig>().secrets.map(secret => secret.source.value), ["real-second"])
 
   const withoutFields = (await secretProxy.forTurn(session, run, { personal: true, fields: false }))!
   assert.equal(withoutFields.grant, undefined)

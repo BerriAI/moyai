@@ -16,14 +16,15 @@ const purpose = "secret-proxy-turn"
 // Iron Proxy refuses a token that expires more than 24 hours ahead.
 const TOKEN_TTL_MS = 24 * 60 * 60_000 - 60_000
 const MAX_FIELDS = 200
-// One row per session, replaced by the next run that uses 1Password.
+// One row per session. It keeps the last few runs, so a late request from an earlier one cannot displace the current run.
+const RECENT_RUNS = 4
 const fieldsKey = (sessionId: string) => `secret-proxy-fields:${sessionId}`
 export const SECRET_PROXY_CONFIG_PATH = "/api/internal/secret-proxy/config"
 
 /** A 1Password field a turn asked for. The value itself is never stored. */
 export type FieldReference = { connectionId: string; vault: string; item: string; field: string }
 type TurnGrant = CredentialGrant & { personal: boolean; fields: boolean }
-type TurnFields = { runId: string; expires: number; fields: FieldReference[] }
+type TurnFields = { runId: string; fields: FieldReference[] }
 type ReadField = (reference: FieldReference) => Promise<{ value: string; hosts: string[] } | undefined>
 
 export function certificateFingerprint(pem: string) {
@@ -111,8 +112,8 @@ export class SecretProxy {
 
   private async fields(sessionId: string, runId: string) {
     const key = fieldsKey(sessionId)
-    const saved = this.box.open<TurnFields>(key, await this.store.getGatewayGrant(key))
-    return saved?.runId === runId ? saved.fields : []
+    const runs = this.box.open<TurnFields[]>(key, await this.store.getGatewayGrant(key)) ?? []
+    return runs.find(run => run.runId === runId)?.fields ?? []
   }
 
   /**
@@ -126,14 +127,12 @@ export class SecretProxy {
     const key = fieldsKey(grant.sessionId)
     let added = false
     await this.store.updateGatewayGrant(key, async raw => {
-      const saved = this.box.open<TurnFields>(key, raw)
-      // A slow request from an earlier run must not replace a newer run's fields. Later turns expire later.
-      if (saved && saved.runId !== runId && saved.expires > grant.expires) return raw
-      const fields = (saved?.runId === runId ? saved.fields : [])
+      const runs = this.box.open<TurnFields[]>(key, raw) ?? []
+      const fields = (runs.find(run => run.runId === runId)?.fields ?? [])
         .filter(field => JSON.stringify(field) !== JSON.stringify(reference))
       if (fields.length >= MAX_FIELDS) return raw
       added = true
-      return this.box.seal(key, { runId, expires: grant.expires, fields: [...fields, reference] } satisfies TurnFields)
+      return this.box.seal(key, [...runs.filter(run => run.runId !== runId), { runId, fields: [...fields, reference] }].slice(-RECENT_RUNS))
     })
     if (!added) return
     return { value: this.fieldPlaceholder(runId, reference), secretProxy: { token: this.issue(grant), hosts: anyHost(hosts) } }
