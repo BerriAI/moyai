@@ -3,7 +3,7 @@ import { extname } from "node:path"
 import { Readable } from "node:stream"
 import type { FastifyInstance, FastifyReply } from "fastify"
 import { z } from "zod"
-import { IMAGE_EXTENSIONS, TEXT_EXTENSIONS, UPLOAD_CONTENT_TYPE, Upload, uploadError } from "@moyai/shared"
+import { IMAGE_EXTENSIONS, TEXT_EXTENSIONS, UPLOAD_CONTENT_TYPE, Upload, uploadError, uploadOwner } from "@moyai/shared"
 import { getRequestUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
@@ -68,6 +68,10 @@ export function registerUploads(app: FastifyInstance, config: AppConfig, store: 
     routes.post("/api/uploads", async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) return reply.code(401).send({ error: "Not authenticated" })
+      const owner = request.headers["x-moyai-upload-owner"]
+      if (owner !== undefined && owner !== uploadOwner(user)) {
+        return reply.code(409).send({ error: "Account or team changed. Reload before attaching files." })
+      }
       const { name } = z.object({ name: z.string() }).parse(request.query)
       const { body } = request
       const file = { id: randomUUID(), name, size: Number(request.headers["content-length"]) }

@@ -4,7 +4,7 @@ import { IMAGE_EXTENSIONS, type Upload } from "@moyai/shared"
 import "./attachment.css"
 
 // The first message mounts in a new session. A preview that never mounts must not keep the file alive.
-export const UploadPreviews = React.createContext(new Map<string, WeakRef<Blob>>())
+export const UploadPreviews = React.createContext<Map<string, WeakRef<Blob>> | null>(null)
 
 export function UploadedFiles({ sessionId, seq, files }: { sessionId: string; seq: number; files: Upload[] }) {
   return <div className="message-attachments">
@@ -17,10 +17,10 @@ export function UploadedFiles({ sessionId, seq, files }: { sessionId: string; se
 
 export function Attachment({ name, src, fallback, uploadId }: { name: string; src: string; fallback: string; uploadId?: string }) {
   const previews = React.useContext(UploadPreviews)
-  const pending = uploadId ? previews.get(uploadId) : undefined
+  const pending = uploadId ? previews?.get(uploadId) : undefined
   const [local, setLocal] = React.useState<string | null>()
   React.useLayoutEffect(() => {
-    if (!uploadId || !pending || !previews.delete(uploadId)) return
+    if (!uploadId || !pending || !previews?.delete(uploadId)) return
     const file = pending.deref()
     setLocal(file ? URL.createObjectURL(file) : null)
   }, [pending, previews, uploadId])

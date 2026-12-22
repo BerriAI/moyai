@@ -2,11 +2,12 @@ import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { randomBytes } from "node:crypto"
 import test, { type TestContext } from "node:test"
-import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
+import { ATTACHMENT_PROMPT, ApprovalSchema, AutomationSchema, BotSchema, CreateSessionInputSchema, HarnessEntrySchema, SessionSchema, type Session, type HarnessEntry, type SessionEvent } from "@moyai/shared"
 import React, { act } from "react"
 import { MemoryRouter } from "react-router"
 import { createServer } from "vite"
 import type { KanbanBoard } from "../src/components/KanbanBoard"
+import type { MessageFiles } from "../src/v2-api"
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis }
@@ -41,6 +42,8 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const server = await createServer({ configFile: "src/vite.config.ts", server: { middlewareMode: true }, appType: "custom" })
   cleanup.push(() => server.close())
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
+  const { UploadPreviews } = await server.ssrLoadModule("/components/Attachment.tsx") as typeof import("../src/components/Attachment")
+  const previews = new Map<string, WeakRef<Blob>>()
   const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
   const { SandboxesSettings } = await server.ssrLoadModule("/components/SandboxesSettings.tsx") as typeof import("../src/components/SandboxesSettings")
@@ -62,7 +65,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const noop = () => {}
   const render = (modelsLoading: boolean, session: Session | null = null, harnesses: HarnessEntry[] = [], queuesFollowUps?: boolean, sessions: Session[] = [],
     overrides?: Partial<React.ComponentProps<typeof SessionView>>) => act(() => root.render(React.createElement(AccountQueries, null,
-    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(SessionView, {
+    React.createElement(MemoryRouter, { initialEntries: [initialPath] }, React.createElement(UploadPreviews.Provider, { value: previews }, React.createElement(SessionView, {
       key: session?.id,
       session, sessions, timeline: createSessionTimeline().snapshot(), approvals: [], harnesses, queuesFollowUps,
       models: modelsLoading ? [] : [{ id: "test-model", provider: "test" }], modelsLoading,
@@ -73,7 +76,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       onInterrupt: async () => {}, onCheckpoint: async () => {}, onSwitchHarness: async () => {},
       onDecideApproval: async () => {},
       ...overrides,
-    })),
+    }))),
   )))
   const form = () => container.querySelector("form.composer")!
   const renderCatalog = () => act(() => root.render(React.createElement(MemoryRouter, null,
@@ -302,7 +305,7 @@ test("files upload on attachment, Send waits for the batch and retries only fail
       status: { value: name ? 201 : 500 },
       response: { value: name ? { id: name, name, size: 1 } : { error: "Upload failed" } },
     })
-    request.dispatchEvent(new window.Event("load"))
+    request.dispatchEvent(new window.Event("loadend"))
   })
   await render(false)
   const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
@@ -311,10 +314,7 @@ test("files upload on attachment, Send waits for the batch and retries only fail
   Object.defineProperty(picker, "files", { value: files })
   await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
   assert.equal(form().querySelectorAll(".draft-file").length, 2)
-  const waitForUploads = (count: number) => act(async () => {
-    await t.waitFor(() => assert.equal(requests.length, count))
-  })
-  await waitForUploads(2)
+  assert.equal(requests.length, 2)
   assert.equal(form().querySelectorAll("progress").length, 2)
   const input = form().querySelector("textarea")!
   const type = (text: string) => act(() => {
@@ -337,7 +337,7 @@ test("files upload on attachment, Send waits for the batch and retries only fail
   assert.equal(submit.mock.callCount(), 0)
   assert.equal(send.disabled, false)
   await act(async () => send.click())
-  await waitForUploads(3)
+  assert.equal(requests.length, 3)
   await finish(2, "a.txt")
   assert.equal(submit.mock.callCount(), 1)
   const [text, , batch] = submit.mock.calls[0].arguments
@@ -347,32 +347,66 @@ test("files upload on attachment, Send waits for the batch and retries only fail
   // A file removed before its finished upload is drawn is not sent, and its copy on the server is discarded.
   await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
   await act(async () => send.click())
-  await waitForUploads(5)
+  assert.equal(requests.length, 5)
   await act(async () => { await finish(3, "a.txt"); form().querySelector<HTMLButtonElement>('[aria-label="Stop uploading a.txt"]')!.click() })
   await finish(4, "b.txt")
   assert.equal(submit.mock.callCount(), 1)
   assert.ok(fetched.mock.calls.some(call => String(call.arguments[0]).endsWith("/api/uploads/a.txt")))
 })
 
+test("adding a file after a rejection only uploads the new file, even without AbortSignal.any", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [] }))
+  const { window, form, render, submit } = await sessionView(t)
+  await render(false)
+  const any = Object.getOwnPropertyDescriptor(AbortSignal, "any")!
+  Reflect.deleteProperty(AbortSignal, "any")
+  t.after(() => { Object.defineProperty(AbortSignal, "any", any) })
+  const uploaded: string[] = []
+  t.mock.method(window.XMLHttpRequest.prototype, "send", function (this: XMLHttpRequest, file: File) {
+    uploaded.push(file.name)
+    const failed = uploaded.length === 1
+    Object.defineProperties(this, {
+      status: { value: failed ? 400 : 201 },
+      response: { value: failed ? { error: "Rejected" } : { id: crypto.randomUUID(), name: file.name, size: file.size } },
+    })
+    queueMicrotask(() => this.dispatchEvent(new window.Event("loadend")))
+  })
+  const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
+  const add = (name: string) => act(async () => {
+    Object.defineProperty(picker, "files", { configurable: true, value: [new window.File(["a"], name)] })
+    picker.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  await add("a.txt")
+  await add("b.txt")
+  assert.deepEqual(uploaded, ["a.txt", "b.txt"])
+  assert.match(form().textContent!, /Rejected/)
+  await act(async () => form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click())
+  assert.deepEqual(uploaded, ["a.txt", "b.txt", "a.txt"])
+  assert.equal(submit.mock.callCount(), 1)
+})
+
 test("Send refreshes only unavailable uploads, once per file, with the same message key", async t => {
-  const batches: { uploadIds: string[]; operationKey: string }[] = []
+  const batches: MessageFiles[] = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
     if (path !== "/api/sessions" || init?.method !== "POST") return Response.json({ bots: [] })
-    const batch = JSON.parse(String(init.body))
-    batches.push(batch)
+    const { uploadIds, operationKey } = CreateSessionInputSchema.parse(JSON.parse(String(init.body)))
+    assert.ok(uploadIds && operationKey)
+    batches.push({ uploadIds, operationKey })
     if (batches.length === 1) return Response.json({ error: "Session busy" }, { status: 409 })
     if (batches.length <= 3) {
-      return Response.json({ error: "Expired", unavailableUploadIds: [batch.uploadIds[0]] }, { status: 409 })
+      return Response.json({ error: "Expired", unavailableUploadIds: [uploadIds[0]] }, { status: 409 })
     }
     return Response.json({}, { status: 201 })
   })
   const { window, container, form, render, api } = await sessionView(t)
   const uploaded: string[] = []
+  const ids: string[] = []
   t.mock.method(window.XMLHttpRequest.prototype, "send", function (this: XMLHttpRequest, file: File) {
     uploaded.push(file.name)
-    const id = `${file.name}-${uploaded.length}`
+    const id = crypto.randomUUID()
+    ids.push(id)
     Object.defineProperties(this, { status: { value: 201 }, response: { value: { id, name: file.name, size: file.size } } })
-    queueMicrotask(() => this.dispatchEvent(new window.Event("load")))
+    queueMicrotask(() => this.dispatchEvent(new window.Event("loadend")))
   })
   await render(false, null, [], undefined, [], {
     onSubmitPrompt: async (prompt, mentions, batch) => { await api.createSession({ prompt, mentions }, batch) },
@@ -380,10 +414,7 @@ test("Send refreshes only unavailable uploads, once per file, with the same mess
   const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
   const send = form().querySelector<HTMLButtonElement>('button[type="submit"]')!
   Object.defineProperty(picker, "files", { value: ["a.txt", "b.txt"].map(name => new window.File(["a"], name)) })
-  await act(async () => {
-    picker.dispatchEvent(new window.Event("change", { bubbles: true }))
-    await t.waitFor(() => assert.equal(uploaded.length, 2))
-  })
+  await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
   await act(async () => send.click())
   assert.match(container.textContent!, /Session busy/)
   assert.equal(batches.length, 1)
@@ -393,7 +424,7 @@ test("Send refreshes only unavailable uploads, once per file, with the same mess
   await act(async () => send.click())
   assert.deepEqual(uploaded, ["a.txt", "b.txt", "a.txt", "a.txt"])
   assert.deepEqual(batches.map(batch => batch.uploadIds), [
-    ["a.txt-1", "b.txt-2"], ["a.txt-1", "b.txt-2"], ["a.txt-3", "b.txt-2"], ["a.txt-4", "b.txt-2"],
+    [ids[0], ids[1]], [ids[0], ids[1]], [ids[2], ids[1]], [ids[3], ids[1]],
   ])
   assert.ok(batches[0].operationKey)
   assert.ok(batches.every(batch => batch.operationKey === batches[0].operationKey))
@@ -412,17 +443,18 @@ test("an image finishes while the composer is hidden and carries over to the new
   await render(false)
   const picker = form().querySelector<HTMLInputElement>('input[type="file"]')!
   Object.defineProperty(picker, "files", { value: [image] })
-  await act(async () => {
-    picker.dispatchEvent(new window.Event("change", { bubbles: true }))
-    await t.waitFor(() => assert.equal(requests.length, 1))
-  })
+  await act(async () => { picker.dispatchEvent(new window.Event("change", { bubbles: true })) })
   assert.ok(form().querySelector(".draft-thumbnail progress"))
+  const outsideDrop = () => window.document.body.dispatchEvent(new window.Event("drop", { bubbles: true, cancelable: true }))
+  assert.equal(outsideDrop(), false)
   await render(false, null, [], undefined, [], { visible: false })
+  assert.equal(outsideDrop(), true)
   await act(async () => {
     Object.defineProperties(requests[0], { status: { value: 201 }, response: { value: upload } })
-    requests[0].dispatchEvent(new window.Event("load"))
+    requests[0].dispatchEvent(new window.Event("loadend"))
   })
   await render(false)
+  assert.equal(outsideDrop(), false)
   assert.equal(form().querySelector("progress"), null)
   await act(async () => form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click())
   assert.equal(requests.length, 1)

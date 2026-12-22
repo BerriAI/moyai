@@ -5,7 +5,7 @@ import { createServer as createStandIn, request as post } from "node:http"
 import type { AddressInfo } from "node:net"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { MAX_UPLOAD_BYTES, UPLOAD_CONTENT_TYPE } from "@moyai/shared"
+import { MAX_UPLOAD_BYTES, UPLOAD_CONTENT_TYPE, uploadOwner } from "@moyai/shared"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { createServer } from "../index.js"
@@ -76,7 +76,8 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
     sandboxes, store: backend === "memory" ? undefined : new PostgresStore(database!),
   })
   t.after(close)
-  const owner = auth(randomUUID())
+  const user = { id: randomUUID(), teamId: null }
+  const owner = auth(user.id)
   const operationKey = randomUUID()
   const upload = (name: string, contents: Buffer, headers: Record<string, string> = owner) => app.inject({
     method: "POST", url: `/api/uploads?name=${name}`, payload: contents, headers: { ...headers, "content-type": UPLOAD_CONTENT_TYPE },
@@ -90,7 +91,12 @@ for (const backend of ["memory", "postgres", "bucket"]) test(`${backend} uploads
   assert.equal((await upload("large.md", bytes, { ...owner, "content-length": String(MAX_UPLOAD_BYTES + 1) })).statusCode, 400)
   const removed = (await upload("notes.md", bytes)).json().id
   assert.equal((await app.inject({ method: "DELETE", url: `/api/uploads/${removed}`, headers: owner })).statusCode, 200)
-  const saved = await upload("notes.md", bytes)
+  for (const previous of [{ ...user, id: randomUUID() }, { ...user, teamId: "other" }]) {
+    const changed = await upload("notes.md", bytes, { ...owner, "x-moyai-upload-owner": uploadOwner(previous) })
+    assert.equal(changed.statusCode, 409)
+    assert.equal(changed.json().unavailableUploadIds, undefined)
+  }
+  const saved = await upload("notes.md", bytes, { ...owner, "x-moyai-upload-owner": uploadOwner(user) })
   assert.equal(saved.statusCode, 201, saved.body)
   const { id } = saved.json()
   // With a bucket the bytes are kept there. A refused or removed file leaves nothing behind.

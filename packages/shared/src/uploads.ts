@@ -1,4 +1,5 @@
 import { z } from "zod"
+import type { MoyaiUser } from "./accounts.js"
 
 export const MAX_UPLOADS = 8
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -8,6 +9,11 @@ export const Upload = z.object({ id: z.string().min(1), name: z.string(), size: 
 export type Upload = z.infer<typeof Upload>
 export const UploadIds = z.array(z.string().uuid()).min(1).max(MAX_UPLOADS)
   .refine(ids => new Set(ids).size === ids.length, "Attach each file once.").optional()
+
+// A retry can run after another tab has switched accounts or teams.
+export function uploadOwner({ id, teamId }: Pick<MoyaiUser, "id" | "teamId">) {
+  return encodeURIComponent(JSON.stringify([id, teamId]))
+}
 
 export const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|gif)$/i
 export const TEXT_EXTENSIONS = /\.(txt|text|md|markdown|mdx|csv|tsv|json|jsonl|ndjson|log|xml|yaml|yml|toml|ini|sql|diff|patch|css|html?|js|jsx|mjs|cjs|ts|tsx|py|go|rs|rb|java|kt|swift|sh|bash|zsh|c|cc|cpp|h|hpp|cs|php|vue|svelte|r|scala|lua|ipynb)$/i

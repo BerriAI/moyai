@@ -1,3 +1,4 @@
+import { UploadIds } from "@moyai/shared"
 import type {
   Approval,
   Automation,
@@ -150,6 +151,13 @@ export class ApiError extends Error {
 // One key per set of attached files, so resending a message never sends them twice.
 export type MessageFiles = { uploadIds: string[]; operationKey: string }
 
+export function requestError(body: unknown, status: number) {
+  const details = body && typeof body === "object" ? body : {}
+  const message = "error" in details && typeof details.error === "string" ? details.error : `Request failed (${status})`
+  const ids = status === 409 && "unavailableUploadIds" in details ? UploadIds.safeParse(details.unavailableUploadIds) : undefined
+  return new ApiError(message, status, ids?.data)
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     cache: "no-store",
@@ -160,12 +168,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     },
   })
   if (res.status === 401 && !signingOut) window.dispatchEvent(new Event("moyai-session-ended"))
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}))
-    const ids = body?.unavailableUploadIds
-    throw new ApiError(body?.error ?? `Request failed (${res.status})`, res.status,
-      Array.isArray(ids) && ids.every(id => typeof id === "string") ? ids : undefined)
-  }
+  if (!res.ok) throw requestError(await res.json().catch(() => null), res.status)
   return res.json() as Promise<T>
 }
 

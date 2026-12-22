@@ -91,8 +91,8 @@ interface SessionViewProps {
 }
 
 // A hidden Activity disconnects effects. Keep the uploader alive while visiting another tab.
-export function SessionView({ visible = true, ...props }: SessionViewProps & { visible?: boolean }) {
-  const uploads = useComposerUploads()
+export function SessionView({ visible = true, owner, ...props }: SessionViewProps & { visible?: boolean; owner?: string }) {
+  const uploads = useComposerUploads(visible, owner)
   return <React.Activity mode={visible ? "visible" : "hidden"}>
     <SessionContent {...props} uploads={uploads} />
   </React.Activity>
