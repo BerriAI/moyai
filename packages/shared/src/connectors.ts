@@ -1,4 +1,5 @@
 import type { GatewayMcpServer } from "./integrations.js"
+import { mcpOperation } from "./mcp-management.js"
 
 /**
  * One well-known connector from the gateway's catalog
@@ -84,6 +85,8 @@ export function parseCatalogEntries(raw: unknown): CatalogEntry[] | undefined {
       ...(item.installed === true && { installed: true }),
     })
   }
+  // A nonempty response with no usable rows is a bad shape, not an empty catalog.
+  if (rows.length && !entries.length) return undefined
   return entries
 }
 
@@ -128,18 +131,22 @@ export function annotateInstalled(servers: GatewayMcpServer[], catalog: CatalogE
 
 /**
  * The request body that installs a catalog entry. No URL or secret is typed:
- * everything comes from the catalog. Undefined when the gateway didn't share
- * an endpoint, in which case an admin must add the connector by hand.
+ * everything comes from the catalog. Undefined when the entry can't be
+ * installed as published (no endpoint, an endpoint or auth method the
+ * management API rejects), in which case an admin must add it by hand.
  */
 export function catalogInstallServer(entry: CatalogEntry) {
   if (!entry.url) return undefined
-  const auth = ["none", "oauth2", "api_key", "bearer_token", "basic"].find(type => type === entry.authType)
-    ?? (entry.authType === "oauth" ? "oauth2" : undefined)
-  return {
+  const declared = entry.authType === "oauth" ? "oauth2" : entry.authType
+  const auth = ["none", "oauth2", "api_key", "bearer_token", "basic"].find(type => type === declared)
+  // An auth method we can't map must not silently install as unauthenticated.
+  if (declared && !auth) return undefined
+  const server = {
     server_name: entry.name.replace(/[^a-zA-Z0-9_.-]+/g, "_"),
     url: entry.url,
     transport: entry.transport === "sse" ? "sse" as const : "http" as const,
     ...(entry.description && { description: entry.description }),
     ...(auth && { auth_type: auth as "none" | "oauth2" | "api_key" | "bearer_token" | "basic" }),
   }
+  return mcpOperation.safeParse({ action: "request", server }).success ? server : undefined
 }

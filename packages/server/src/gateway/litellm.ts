@@ -676,8 +676,9 @@ export class LiteLLMGateway {
         return undefined
       }
       return parseCatalogEntries(await res.json())
-    } catch (error) {
-      if (error instanceof SignInRequired || error instanceof AccountError) throw error
+    } catch {
+      // The catalog is optional: a rejected discover (including a sign-in or
+      // account error mapped from 401/403) must not hide installed servers.
       return undefined
     }
   }

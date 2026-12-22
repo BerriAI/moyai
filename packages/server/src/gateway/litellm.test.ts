@@ -4,6 +4,7 @@ import { setImmediate } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
+import { AccountError } from "../auth/accounts.js"
 import { loadConfig, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
@@ -505,6 +506,10 @@ describe("gateway MCP registry", () => {
     fetch.mock.mockImplementation(async () => { throw new Error("gateway down") })
     assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
     fetch.mock.mockImplementation(async () => Response.json({ detail: "unexpected" }))
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => { throw new AccountError("Sign in with your password.", 403) })
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => { throw new SignInRequired() })
     assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
   })
 

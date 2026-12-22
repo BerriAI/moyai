@@ -28,6 +28,7 @@ test("a response that isn't a catalog reads as no catalog, an empty one as empty
   assert.equal(parseCatalogEntries("nope"), undefined)
   assert.equal(parseCatalogEntries(null), undefined)
   assert.deepEqual(parseCatalogEntries([]), [])
+  assert.equal(parseCatalogEntries({ servers: [{ message: "unavailable" }] }), undefined)
 })
 
 test("merging joins by name and carries this user's connection state", () => {
@@ -74,4 +75,10 @@ test("catalog entries install through the same validated operation, with nothing
 
 test("connector keys ignore case and separators", () => {
   assert.equal(connectorKey("Google Drive"), connectorKey("google-drive"))
+})
+
+test("install payload is withheld when it can't be installed as published", () => {
+  assert.equal(catalogInstallServer({ name: "Repo", url: "https://github.com/acme/mcp" }), undefined)
+  assert.equal(catalogInstallServer({ name: "Odd", url: "https://mcp.example/odd", authType: "mtls" }), undefined)
+  assert.equal(catalogInstallServer({ name: "Old", url: "https://mcp.example/old", authType: "oauth" })?.auth_type, "oauth2")
 })

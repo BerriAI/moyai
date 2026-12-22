@@ -60,7 +60,8 @@ export function CatalogSection({ catalog, search, actions, open, done }: {
         </div>
       })}
       {!entries.length && <p className="management-muted" role="status">
-        {search.trim() || active ? "No matching connectors in the catalog." : "Every catalog connector is already installed."}
+        {search.trim() || active ? "No matching connectors in the catalog."
+          : catalog.length ? "Every catalog connector is already installed." : "The gateway's catalog is empty."}
       </p>}
     </div>
   </section>

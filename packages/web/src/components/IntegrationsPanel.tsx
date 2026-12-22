@@ -57,6 +57,8 @@ export function IntegrationsPanel({
     onCategoryChange("connectors", { clearQuery: true })
     void refreshTools()
   }
+  // A card install can finish after the user opened another dialog; report it without closing that one.
+  const installed = (message: string) => { setNotice(message); void refreshTools() }
   const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
   // Undefined when the gateway has no catalog: the page then shows installed servers only.
   const [catalog, setCatalog] = React.useState<CatalogConnector[]>()
@@ -196,7 +198,7 @@ export function IntegrationsPanel({
             {toolsLoading ? "Loading connectors…" : search ? "No matching connectors." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
           </p>}
         </section>
-        {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} done={done} />}
+        {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} done={installed} />}
       </> : <section aria-label="Automation triggers">
         {TRIGGERS.map(({ provider, name, description, icon: Icon }) => {
           const count = automations.filter(a => a.enabled && a.triggerType === "webhook" && a.webhookProvider === provider).length

@@ -21,6 +21,14 @@ test("an entry without an endpoint can't be added or requested", () => {
   for (const actions of [admin, member]) assert.equal(state({}, actions).action.kind, "none")
 })
 
+test("no Add or Request when the install would be rejected or lose its auth", () => {
+  for (const actions of [admin, member]) {
+    assert.equal(state({ url: "https://github.com/acme/mcp" }, actions).action.kind, "none")
+    assert.equal(state({ url, authType: "mtls" }, actions).action.kind, "none")
+  }
+  assert.equal(state({ url, authType: "oauth" }, admin).action.kind, "add")
+})
+
 test("installed connectors show per-user Connect or Connected, never Add", () => {
   assert.deepEqual(state({ installed: true, userConnection: "needed" }, admin), { installed: true, action: { kind: "connect" } })
   assert.deepEqual(state({ installed: true, userConnection: "connected" }, member), { installed: true, action: { kind: "connected" } })
