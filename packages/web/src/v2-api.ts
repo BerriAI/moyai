@@ -241,6 +241,9 @@ export const api = {
   saveGateway: (body: GatewaySettingsInput) =>
     req<GatewaySettingsView>("/api/admin/integrations/gateway", { method: "PUT", body: JSON.stringify(body) }),
   testGateway: () => req<{ modelCount: number }>("/api/admin/integrations/gateway/test", { method: "POST" }),
+  harnessPermissions: () => req<{ allowYolo: boolean }>("/api/admin/settings/harness-permissions"),
+  saveHarnessPermissions: (allowYolo: boolean) =>
+    req<{ allowYolo: boolean }>("/api/admin/settings/harness-permissions", { method: "PUT", body: JSON.stringify({ allowYolo }) }),
   harnessSettings: (scope?: HarnessRoleScope) => req<HarnessSettingsView>(harnessSettingsPath(scope)),
   saveHarnessSettings: (disabledHarnessIds: string[], scope?: HarnessRoleScope) =>
     req<HarnessSettingsView>(harnessSettingsPath(scope), { method: "PUT", body: JSON.stringify({ disabledHarnessIds }) }),
@@ -291,7 +294,7 @@ export const api = {
   }),
   disconnectGitHub: () => req<{ ok: true }>("/api/github/disconnect", { method: "POST" }),
   health: () => req<{ status: string; version: string; runtimeProfile: string }>("/api/health"),
-  harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean }>("/api/harnesses"),
+  harnesses: () => req<{ harnesses: HarnessEntry[]; defaults: SessionDefaults; queuesFollowUps?: boolean; yoloAllowed?: boolean }>("/api/harnesses"),
   blueprints: () => req<{ blueprints: Blueprint[] }>("/api/blueprints"),
   models: () => req<{ models: ModelItem[] }>("/api/models"),
   runtimeStatus: () => req<{ pool: PoolStatus }>("/api/runtime/status"),
@@ -405,10 +408,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ harnessId, modelId, fallbackModelId }),
     }),
-  decideApproval: (approvalId: string, approved: boolean) =>
+  decideApproval: (approvalId: string, approved: boolean, always = false) =>
     req<{ approval: Approval }>(`/api/approvals/${approvalId}/decide`, {
       method: "POST",
-      body: JSON.stringify({ approved }),
+      body: JSON.stringify(always ? { approved, always } : { approved }),
     }),
 
   listSandboxes: () => req<{ sandboxes: SandboxPlugin[] }>("/api/sandboxes"),

@@ -15,7 +15,7 @@ import {
   type SessionNotification, type SystemPrompt, type ToolCall, type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable"
 import {
-  applyModelPolicy, DEFAULT_HARNESSES, hasVisibleText, joinTextSegments, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
+  applyModelPolicy, DEFAULT_HARNESSES, harnessDefaults, hasVisibleText, joinTextSegments, PLAN_LIMITS, safeManagementErrorDetail, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS,
   type PlanEntry, type RunnerStreamEvent, type RunnerTurnRequest, type ToolActivityDetails,
 } from "@moyai/shared"
 import { computerToolName } from "./computer/events.js"
@@ -629,36 +629,37 @@ function codexContextConfig(configJson: string | undefined, model: string) {
   })
 }
 
+function asksPermission(req: Pick<AcpTurn, "harness" | "permissionMode">) {
+  return (req.permissionMode ?? harnessDefaults(req.harness.id).permissionMode) === "ask"
+}
+
 function spawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string,
-  gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean,
+  gateway: string, gatewayKey: string, anthropicBase: string, anthropicKey: string, moyaiGateway: boolean, ask = false,
 ): NodeJS.ProcessEnv {
   // The runner's own NODE_ENV (production in deployments) must not reach workloads,
   // where it changes build and dependency behavior; only an explicit override sets it.
   const inherited = { ...process.env }
   delete inherited.NODE_ENV
   const env = { ...inherited, ...overrides }
+  // Catalog defaults (harnesses.json) apply only where neither the turn nor the runner sets a value,
+  // so prewarm and claim environments always match.
+  const defaults = Object.fromEntries(Object.entries(harnessDefaults(harness.id).env)
+    .filter(([name]) => !overrides[name] && !process.env[name]))
+  const suppliedOpenCodeConfig = overrides.OPENCODE_CONFIG_CONTENT || process.env.OPENCODE_CONFIG_CONTENT
   const spawnEnv: NodeJS.ProcessEnv = {
     ...env,
+    ...defaults,
     ...cgroupConcurrencyEnv(readCgroupCpuQuota(), env),
-    // OpenSandbox still constrains egress; the adapter keeps its approval,
-    // reviewer and filesystem policies when applying this workspace-write default.
-    ...(harness.command === "codex-acp" && !overrides.CODEX_CONFIG && !process.env.CODEX_CONFIG
-      ? { CODEX_CONFIG: JSON.stringify({ sandbox_workspace_write: { network_access: true } }) } : {}),
     OPENAI_BASE_URL: gateway, ANTHROPIC_BASE_URL: anthropicBase,
     OPENAI_API_KEY: gatewayKey, CODEX_API_KEY: gatewayKey, ANTHROPIC_API_KEY: anthropicKey, GEMINI_API_KEY: gatewayKey,
     OPENAI_MODEL: model, ANTHROPIC_MODEL: model, MOYAI_MODEL_ID: model,
     ...(harness.command === "hermes" && moyaiGateway ? { CUSTOM_BASE_URL: gateway } : {}),
     // OpenCode runs on one gateway provider with exactly the selected model;
     // a caller-supplied config still takes precedence.
-    ...(harness.command === "opencode" && !overrides.OPENCODE_CONFIG_CONTENT && !process.env.OPENCODE_CONFIG_CONTENT
-      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model) } : {}),
-    // A user sign-in can outlive Claude Code's default one-minute tool timeout. Apply 900 s
-    // uniformly for all claude-code turns so prewarm and claim envs always match.
-    ...(harness.id === "claude-code" && !overrides.MCP_TOOL_TIMEOUT && !process.env.MCP_TOOL_TIMEOUT
-      ? { MCP_TOOL_TIMEOUT: "900000" } : {}),
-    ...(harness.id === "claude-code" && !overrides.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_EFFORT_LEVEL
-      ? { CLAUDE_CODE_EFFORT_LEVEL: "medium" } : {}),
+    // Asking for approval still applies to a caller's config.
+    ...(harness.command === "opencode" && (ask || !suppliedOpenCodeConfig)
+      ? { OPENCODE_CONFIG_CONTENT: openCodeConfig(model, ask, suppliedOpenCodeConfig) } : {}),
   }
   if (harness.command === "codex-acp" && moyaiGateway) {
     spawnEnv.CODEX_CONFIG = codexContextConfig(spawnEnv.CODEX_CONFIG, model)
@@ -682,8 +683,40 @@ function openCodeModelId(model: string) {
   return `${OPENCODE_PROVIDER}/${model}`
 }
 
-function openCodeConfig(model: string) {
-  return JSON.stringify({
+// OpenCode allows shell commands and edits by default, so ask mode has to require approval.
+// Later rules win: everything asks except reading and searching non-secret files.
+const OPENCODE_ASK_PERMISSIONS = [
+  { action: "*", resource: "*", effect: "ask" },
+  ...["read", "glob", "grep", "skill"].map(action => ({ action, resource: "*", effect: "allow" })),
+  ...["*.env", "*.env.*"].map(resource => ({ action: "read", resource, effect: "ask" })),
+]
+
+// Agent rules override global ones, and a repository's opencode.json can set them or pick its own
+// default agent. So each built-in agent gets the ask rules too, and the default agent is fixed here.
+// The caller's ask and deny rules go last so they still win.
+function withOpenCodeAskRules(config: Record<string, unknown>) {
+  const record = (value: unknown) => (value && typeof value === "object" && !Array.isArray(value) ? value : {}) as Record<string, unknown>
+  const stricter = (permissions: unknown) => [...OPENCODE_ASK_PERMISSIONS,
+    ...(Array.isArray(permissions) ? permissions : []).filter(rule => rule?.effect !== "allow")]
+  const defaultAgent = typeof config.default_agent === "string" && config.default_agent ? config.default_agent : "build"
+  const agents: Record<string, unknown> = { build: {}, plan: {}, general: {}, explore: {}, [defaultAgent]: {}, ...record(config.agents) }
+  return {
+    ...config, default_agent: defaultAgent, permissions: stricter(config.permissions),
+    agents: Object.fromEntries(Object.entries(agents).map(([name, agent]) =>
+      [name, { ...record(agent), permissions: stricter(record(agent).permissions) }])),
+  }
+}
+
+function openCodeConfig(model: string, ask: boolean, supplied?: string) {
+  if (supplied) {
+    let config: Record<string, unknown> | null
+    try { config = JSON.parse(supplied) } catch { config = null }
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      throw new Error("OPENCODE_CONFIG_CONTENT must be a JSON object when tools require approval")
+    }
+    return JSON.stringify(withOpenCodeAskRules(config))
+  }
+  const config = {
     $schema: "https://opencode.ai/config.json",
     autoupdate: false,
     share: "disabled",
@@ -700,7 +733,8 @@ function openCodeConfig(model: string) {
       { action: "provider.use", resource: "*", effect: "deny" },
       { action: "provider.use", resource: OPENCODE_PROVIDER, effect: "allow" },
     ],
-  })
+  }
+  return JSON.stringify(ask ? withOpenCodeAskRules(config) : config)
 }
 
 // Pi has no inline config, so each spawn reads one gateway provider with exactly the
@@ -784,10 +818,11 @@ function generatedPiAgentDirectory(env: NodeJS.ProcessEnv) {
 
 function relaySpawnEnvironment(
   harness: AcpTurn["harness"], computer: boolean, overrides: NodeJS.ProcessEnv, model: string, relay: AcpRelaySession,
+  ask = false,
 ): NodeJS.ProcessEnv {
   const gateway = relay.gatewayUrl
   const env = spawnEnvironment(harness, computer, overrides, model, gateway, "<RUNNER_RELAY>",
-    gateway.slice(0, -3), "<RUNNER_RELAY>", true)
+    gateway.slice(0, -3), "<RUNNER_RELAY>", true, ask)
   env.MOYAI_LITELLM_BASE_URL = new URL("/v1", gateway).href
   env.MOYAI_LITELLM_API_KEY = relay.scriptKey
   if (harness.command === "agy") env.GOOGLE_GEMINI_BASE_URL = gateway.slice(0, -3)
@@ -894,7 +929,7 @@ function routeAdditions(early: McpServer[], admitted: McpServer[]) {
   return admitted.filter(route => !names.has(route.name))
 }
 
-export type ApprovalResolver = (decision: { approved: boolean; reason?: string }) => void
+export type ApprovalResolver = (decision: { approved: boolean; always?: boolean; reason?: string }) => void
 
 type TurnHandlers = {
   update: (params: SessionNotification) => void
@@ -1478,6 +1513,7 @@ export class AcpBridge {
         const expectedEnvironment = () => {
           const expected = withoutGitHubCredentials(relaySpawnEnvironment(
             req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, entry.prewarmModel!, entry.relay!,
+            asksPermission(req),
           ))
           if (req.harness.command === "codex-acp") {
             expected.CODEX_CONFIG = codexContextConfig(expected.CODEX_CONFIG, req.modelId)
@@ -1620,11 +1656,11 @@ export class AcpBridge {
     return entry
   }
 
-  resolveApproval(approvalId: string, approved: boolean, reason?: string): boolean {
+  resolveApproval(approvalId: string, approved: boolean, reason?: string, always = false): boolean {
     const resolve = this.pendingApprovals.get(approvalId)
     if (typeof resolve !== "function") return false
     this.pendingApprovals.delete(approvalId)
-    resolve({ approved, reason })
+    resolve({ approved, always: approved && always, reason })
     return true
   }
 
@@ -1797,9 +1833,9 @@ export class AcpBridge {
         const environment = (relay: AcpRelaySession | undefined, git: GitHubCredentialLease | undefined) => {
           const env = {
             ...(useGatewayRelay
-              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!)
+              ? relaySpawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId, relay!, asksPermission(req))
               : spawnEnvironment(req.harness, Boolean(req.computer || req.additionalServers?.images), req.env, req.modelId,
-                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway)),
+                req.gatewayBaseUrl, req.gatewayApiKey, anthropicBaseUrl, anthropicApiKey, moyaiGateway, asksPermission(req))),
             MOYAI_SESSION_ID: req.sessionId,
             ...personalEnv,
             ...(turnScoped ? { MOYAI_RUN_ID: req.runId } : {}),
@@ -1818,6 +1854,8 @@ export class AcpBridge {
           // Harnesses cache MCP discovery for the lifetime of a process.
           upstreamMcp.map(server => server.name), req.gatewayMcpScope, req.slackScope, leaseGit,
           turnScoped ? req.runId : undefined,
+          // OpenCode reads its permission rules at startup.
+          req.harness.command === "opencode" && asksPermission(req),
         ])).digest("hex")
         let nativeSessionId = req.nativeSessionId
         let prewarmRejection: PrewarmRejection | undefined
@@ -1916,6 +1954,7 @@ export class AcpBridge {
             }
           }
           const activeApprovalSpans = new Map<string, Span>()
+          let permissionMode = req.permissionMode ?? harnessDefaults(req.harness.id).permissionMode
           const pending = new Set<string>()
           const hermesApprovals = new Map<string, { id: string; release?: () => void; expired?: boolean }>()
           const thoughtStream = { output: "", truncated: false }
@@ -2160,6 +2199,9 @@ export class AcpBridge {
               if (!once || signal.aborted || !streamingPrompt || params.sessionId !== sessionId) {
                 return { outcome: { outcome: "cancelled" } }
               }
+              // Yolo: every harness gets the same immediate one-time grant. Persistent-only
+              // requests stay refused, so an adapter never writes a lasting allow rule.
+              if (permissionMode === "yolo") return { outcome: { outcome: "selected", optionId: once.optionId } }
               finishSegment()
               const approvalId = randomUUID()
               const callId = params.toolCall.toolCallId
@@ -2188,12 +2230,15 @@ export class AcpBridge {
               )
               activeApprovalSpans.set(approvalId, approvalSpan)
               try {
-                const decision = new Promise<{ approved: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
+                const decision = new Promise<{ approved: boolean; always?: boolean }>(resolve => this.pendingApprovals.set(approvalId, resolve))
                 emit({ type: "approval_request", approvalId, toolName,
                   summary: params.toolCall.kind ?? "Harness requested tool permission", input })
-                const { approved } = await decision
+                const { approved, always: alwaysAllow } = await decision
+                // "Always allow" switches the rest of this turn to yolo; the server persists it for later turns.
+                if (approved && alwaysAllow) permissionMode = "yolo"
                 if (activeApprovalSpans.delete(approvalId)) {
                   approvalSpan.setAttribute("moyai.approval.approved", approved)
+                  approvalSpan.setAttribute("moyai.approval.always", Boolean(alwaysAllow))
                   approvalSpan.setStatus({ code: SpanStatusCode.OK })
                   approvalSpan.end()
                 }
@@ -2443,6 +2488,17 @@ export class AcpBridge {
                 entry.preparedSession = undefined
                 entry.sessionId = sessionId
                 entry.cwd = cwd
+              }
+              // Claude's auto mode decides on its own: it can deny a tool, or run one without asking.
+              if (req.harness.command === "claude-code-acp") {
+                const ask = permissionMode === "ask"
+                await agent.request(methods.agent.session.setMode, {
+                  sessionId: sessionId!, modeId: ask ? "default" : "bypassPermissions",
+                }).catch((error: unknown) => {
+                  // Never run unasked when approval is required. Claude refuses bypass as root or when settings disable it.
+                  if (ask) throw error
+                  console.warn(`[moyai-runner] Claude Code kept its own permission mode run=${req.runId}: bypass is unavailable`)
+                })
               }
               if (req.replyServer && (!receivesHttpMcp(entry) || !upstreamMcp.some(server => server.name === req.replyServer))) {
                 emit({ type: "status", code: "reply_unavailable", message: "Reply tools are unavailable for this turn." })

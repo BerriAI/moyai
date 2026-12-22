@@ -46,6 +46,7 @@ if (fs.existsSync(join(process.cwd(), "slow-exit"))) {
 let active
 let mcp, mcpId
 let approval
+let approvalSession
 let codexModels = []
 let codexProvider
 let geminiAuthenticated = false
@@ -55,6 +56,23 @@ createInterface({ input: process.stdin }).on("line", async line => {
     fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ pid: process.pid, method: "permission/answer", outcome: result?.outcome }) + "\\n")
     if (id === "approve" && result?.outcome?.outcome === "selected") send({ id: approval, result: { stopReason: "end_turn" } })
     return
+  }
+  if (id === "approve-first") {
+    fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({ method: "permission_result", result }) + "\\n")
+    if (result?.outcome?.outcome !== "selected") return send({ id: approval, result: { stopReason: "end_turn" } })
+    send({ id: "approve", method: "session/request_permission", params: {
+      sessionId: approvalSession, toolCall: { toolCallId: "tool-2", title: "second" },
+      options: [{ optionId: "yes", name: "Approve", kind: "allow_once" }],
+    } })
+    return
+  }
+  // Every Claude turn sets its permission mode; a separate log keeps it out of the lifecycle assertions.
+  if (method === "session/set_mode" || method === "session/prompt") {
+    fs.appendFileSync(process.env.ACP_TEST_LOG + ".modes", JSON.stringify([params.sessionId, params.modeId ?? "prompt"]) + "\\n")
+  }
+  if (method === "session/set_mode") {
+    if (fs.existsSync(join(process.cwd(), "reject-mode"))) return send({ id, error: { code: -32602, message: "Mode not available" } })
+    return send({ id, result: {} })
   }
   fs.appendFileSync(process.env.ACP_TEST_LOG, JSON.stringify({
     pid: process.pid, command: basename(process.argv[1]), method, nativeId: params?.sessionId, processCwd: process.cwd(), setupCwd: params?.cwd,
@@ -291,6 +309,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
         await response.text()
       }
       return reply({ stopReason: "end_turn" })
+    }
+    if (text === "approve-twice") {
+      approval = id
+      approvalSession = params.sessionId
+      send({ id: "approve-first", method: "session/request_permission", params: {
+        sessionId: params.sessionId, toolCall: { toolCallId: "tool-1", title: "first" },
+        options: [{ optionId: "yes", name: "Approve", kind: "allow_once" },
+          { optionId: "forever", name: "Always", kind: "allow_always" }],
+      } })
+      return
     }
     if (text.startsWith("approve-shell:")) {
       approval = id
@@ -666,7 +694,7 @@ describe("ACP process reuse", () => {
       if (error.code !== "ENOENT") throw error
       return ""
     })).trim().split("\n").filter(Boolean)
-      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; outcome?: { outcome: string; optionId?: string }; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number } })
+      .map(line => JSON.parse(line) as { pid: number; command: string; method: string; outcome?: { outcome: string; optionId?: string }; nativeId?: string; processCwd: string; setupCwd?: string; model?: string; customBase?: string; openAiBase?: string; managedDir?: string; systemPrompt?: { mode: string; content: Array<{ type: string; text: string }> }; mcpNames?: string[]; mcpToolTimeout?: string; mcpStartupWait?: string; claudeEffort?: string; nodeEnv?: string; turnContext?: Record<string, string>; envSession?: string; envRun?: string; envTrace?: string; hasPersonalSecret?: boolean; codexLimits?: { model_context_window?: number; model_auto_compact_token_limit?: number }; result?: unknown })
   }
 
   async function permissionAnswer(mark: number) {
@@ -2645,6 +2673,91 @@ describe("ACP process reuse", () => {
     await waitForExit(pid)
   })
 
+  it("auto-approves every permission request with a one-time grant by default (yolo)", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "approve-twice" }, root, new AbortController().signal, event => events.push(event))
+    assert.ok(!events.some(event => event.type === "approval_request"))
+    assert.equal(events.at(-1)?.type, "complete")
+    const results = (await messages()).filter(line => line.method === "permission_result")
+    assert.deepEqual(results.at(-1)?.result, { outcome: { outcome: "selected", optionId: "yes" } })
+  })
+
+  it("asks in ask mode and stops asking for the rest of the turn after Always allow", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const events: RunnerStreamEvent[] = []
+    await bridge.runTurn({ ...request(), prompt: "approve-twice", permissionMode: "ask" }, root, new AbortController().signal, event => {
+      events.push(event)
+      if (event.type === "approval_request") assert.ok(bridge.resolveApproval(event.approvalId, true, undefined, true))
+    })
+    assert.equal(events.filter(event => event.type === "approval_request").length, 1)
+    assert.equal(events.at(-1)?.type, "complete")
+    // The adapter still gets a one-time grant, never a persistent rule.
+    assert.deepEqual((await messages()).filter(line => line.method === "permission_result").at(-1)?.result,
+      { outcome: { outcome: "selected", optionId: "yes" } })
+  })
+
+  it("runs Claude Code in bypass mode for yolo and default mode for ask", async t => {
+    const bridge = new AcpBridge()
+    const reject = join(root, "reject-mode")
+    t.after(async () => { await rm(reject, { force: true }); await bridge.close() })
+    const req = request()
+    const nativeSessionId = await turn(bridge, req)
+    const modes = async () => (await readFile(`${log}.modes`, "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line) as [string, string]).filter(([id]) => id === nativeSessionId).map(([, mode]) => mode)
+    const start = (await modes()).length - 2
+    // The same live process switches before each prompt.
+    await turn(bridge, { ...req, runId: "ask", nativeSessionId, permissionMode: "ask" })
+    await turn(bridge, { ...req, runId: "yolo", nativeSessionId, permissionMode: "yolo" })
+    assert.deepEqual((await modes()).slice(start), ["bypassPermissions", "prompt", "default", "prompt", "bypassPermissions", "prompt"])
+
+    // Without bypass (root, or disabled in settings) yolo keeps Claude's own mode. Ask must never run unasked.
+    await writeFile(reject, "")
+    await turn(bridge, { ...req, runId: "no-bypass", nativeSessionId, permissionMode: "yolo" })
+    const before = (await modes()).filter(mode => mode === "prompt").length
+    await assert.rejects(turn(bridge, { ...req, runId: "no-ask", nativeSessionId, permissionMode: "ask" }))
+    assert.equal((await modes()).filter(mode => mode === "prompt").length, before)
+  })
+
+  it("starts OpenCode with approval rules only when the turn must ask", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "opencode")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const log = join(root, "opencode-ask.log")
+    const req = { ...request(), harness, env: { ACP_TEST_LOG: log } }
+    const nativeSessionId = await turn(bridge, req)
+    await turn(bridge, { ...req, runId: randomUUID(), nativeSessionId, permissionMode: "ask" })
+    const starts = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+      .filter(line => line.method === "initialize").map(line => JSON.parse(line.openCodeConfig).permissions)
+    assert.equal(starts.length, 2)
+    assert.equal(starts[0], undefined)
+    assert.deepEqual(starts[1][0], { action: "*", resource: "*", effect: "ask" })
+    assert.ok(!starts[1].some((rule: { action: string; effect: string }) =>
+      ["*", "shell", "edit"].includes(rule.action) && rule.effect === "allow"))
+
+    // A supplied config keeps its settings and stricter rules, but cannot skip approval.
+    const deny = { action: "shell", resource: "git push *", effect: "deny" }
+    const permissions = [deny, { action: "shell", resource: "*", effect: "allow" }]
+    const supplied = JSON.stringify({ model: "custom/model", permissions, agents: { reviewer: { mode: "primary", permissions } } })
+    const custom = { ...request(), harness, env: { ACP_TEST_LOG: log, OPENCODE_CONFIG_CONTENT: supplied } }
+    await turn(bridge, custom)
+    await turn(bridge, { ...custom, runId: randomUUID(), sessionId: randomUUID(), permissionMode: "ask" })
+    const configs = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+      .filter(line => line.method === "initialize").slice(2).map(line => line.openCodeConfig)
+    assert.equal(configs[0], supplied)
+    const asking = JSON.parse(configs[1])
+    assert.equal(asking.model, "custom/model")
+    assert.deepEqual(asking.permissions, [...starts[1], deny])
+    assert.equal(asking.default_agent, "build")
+    assert.deepEqual(asking.agents.build.permissions, starts[1])
+    assert.deepEqual(asking.agents.reviewer, { mode: "primary", permissions: [...starts[1], deny] })
+  })
+
   it("previews a sparse Codex shell approval using the matching redacted tool call", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -2653,7 +2766,7 @@ describe("ACP process reuse", () => {
     for (const command of [`printf %s ${secret}`, ""]) {
       const events: RunnerStreamEvent[] = []
       await withRedactedSecrets([secret], () => bridge.runTurn({
-        ...req, harness: codex, runId: randomUUID(), prompt: "approve-shell:" + command,
+        ...req, harness: codex, runId: randomUUID(), prompt: "approve-shell:" + command, permissionMode: "ask",
       }, root, new AbortController().signal, event => {
         events.push(event)
         if (event.type === "approval_request") assert.ok(bridge.resolveApproval(event.approvalId, true))
@@ -2669,7 +2782,7 @@ describe("ACP process reuse", () => {
     t.after(() => bridge.close())
     const mark = (await messages()).length
     const events: RunnerStreamEvent[] = []
-    await bridge.runTurn({ ...request(), prompt: "approve:deny" }, root, new AbortController().signal, event => {
+    await bridge.runTurn({ ...request(), prompt: "approve:deny", permissionMode: "ask" }, root, new AbortController().signal, event => {
       events.push(event)
       if (event.type === "approval_request") assert.ok(bridge.resolveApproval(event.approvalId, false))
     })
@@ -2686,7 +2799,7 @@ describe("ACP process reuse", () => {
       t.after(() => bridge.close())
       const mark = (await messages()).length
       const abort = new AbortController()
-      const running = bridge.runTurn({ ...request(), prompt }, root, abort.signal, event => {
+      const running = bridge.runTurn({ ...request(), prompt, permissionMode: "ask" }, root, abort.signal, event => {
         if (event.type !== "approval_request") return
         if (deny) assert.ok(bridge.resolveApproval(event.approvalId, false))
         else abort.abort()
@@ -2708,7 +2821,7 @@ describe("ACP process reuse", () => {
     const pid = (await messages()).at(-1)!.pid
     const rotated = randomUUID()
     await withRedactedSecrets([rotated], () => bridge.runTurn({
-      ...req, runId: "approve", nativeSessionId, prompt: "approve:" + rotated,
+      ...req, runId: "approve", nativeSessionId, prompt: "approve:" + rotated, permissionMode: "ask",
     }, root, new AbortController().signal, event => {
       if (event.type === "approval_request") assert.ok(bridge.resolveApproval(event.approvalId, true))
     }))
@@ -3395,7 +3508,7 @@ describe("ACP process reuse", () => {
     t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
     const events: RunnerStreamEvent[] = []
     const mark = (await messages()).length
-    await bridge.runTurn({ ...request(), harness: hermes, prompt: "expired-edit-approval" },
+    await bridge.runTurn({ ...request(), harness: hermes, prompt: "expired-edit-approval", permissionMode: "ask" },
       root, new AbortController().signal, event => events.push(event))
     assert.deepEqual(await permissionAnswer(mark), { outcome: "cancelled" })
     const requested = events.find(event => event.type === "approval_request")
@@ -3420,7 +3533,7 @@ describe("ACP process reuse", () => {
     await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
     t.after(() => { gateway.closeAllConnections(); gateway.close() })
     const port = (gateway.address() as { port: number }).port
-    const req = { ...request(), harness: hermes, prompt: "resume-after-expiry",
+    const req = { ...request(), harness: hermes, prompt: "resume-after-expiry", permissionMode: "ask" as const,
       gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1` }
     const forwarded: boolean[] = []
     const fetchOriginal = globalThis.fetch
@@ -3488,7 +3601,7 @@ describe("ACP process reuse", () => {
 
     // Waiting on human approval pauses the inactivity timeout.
     const approvalEvents: RunnerStreamEvent[] = []
-    await bridge.runTurn({ ...req, runId: "approval-wait", prompt: "approve:slow-human" }, root, new AbortController().signal, event => {
+    await bridge.runTurn({ ...req, runId: "approval-wait", prompt: "approve:slow-human", permissionMode: "ask" }, root, new AbortController().signal, event => {
       approvalEvents.push(event)
       if (event.type === "approval_request") {
         setTimeout(() => bridge.resolveApproval(event.approvalId, true), 400)

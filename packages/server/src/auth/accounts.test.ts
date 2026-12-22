@@ -555,6 +555,21 @@ describe("accounts, roles and settings", () => {
     }
   })
 
+  it("lets only admins turn YOLO mode off for every session", async t => {
+    const { call, cookieFrom, store } = await moyai(t)
+    const path = "/api/admin/settings/harness-permissions"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
+    await call("POST", "/api/admin/users", admin, { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), "__Host-moyai_account")
+    assert.equal((await call("PUT", path, member, { allowYolo: false })).statusCode, 403)
+    assert.deepEqual((await call("GET", path, admin)).json(), { allowYolo: true })
+    assert.equal((await call("PUT", path, admin, { allowYolo: "no" })).statusCode, 400)
+    assert.deepEqual((await call("PUT", path, admin, { allowYolo: false })).json(), { allowYolo: false })
+    assert.equal((await call("GET", "/api/harnesses", member)).json().yoloAllowed, false)
+    assert.deepEqual((await call("PUT", path, admin, { allowYolo: true })).json(), { allowYolo: true })
+    assert.equal(await store.getSetting("harness_permissions"), null)
+  })
+
   it("keeps the effective default enabled after saving a configured or model-inferred disabled harness", async t => {
     const { call, cookieFrom } = await moyai(t)
     const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")

@@ -328,6 +328,12 @@ describe("control plane orchestration MCP", () => {
     assert.equal(childData.session.modelId, parent.modelId)
     const childId = childData.session.id as string
 
+    // A child of an asking session keeps asking
+    const asking = await orchestrator.createSession({ userId: "alex", title: "Asking", permissionMode: "ask" })
+    await activeRun(store, asking.id, "run-asking")
+    const askingChild = parseJson((await call("run-asking", undefined, "create_session", { title: "Asking child" })).result)
+    assert.equal((await store.getSession(askingChild.session.id))?.permissionMode, "ask")
+
     // list_sessions scoped to children vs all
     const listedChildren = parseJson((await call("run-parent", undefined, "list_sessions", { scope: "children" })).result)
     assert.deepEqual(listedChildren.sessions.map((s: { id: string }) => s.id), [childId])
