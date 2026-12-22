@@ -43,7 +43,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
   const { SessionView } = await server.ssrLoadModule("/components/SessionView.tsx") as typeof import("../src/components/SessionView")
   const { BotsPanel } = await server.ssrLoadModule("/components/BotsPanel.tsx") as typeof import("../src/components/BotsPanel")
   const { ProfilesSettings } = await server.ssrLoadModule("/components/ProfilesSettings.tsx") as typeof import("../src/components/ProfilesSettings")
-  const { SandboxesSettings } = await server.ssrLoadModule("/components/SandboxesSettings.tsx") as typeof import("../src/components/SandboxesSettings")
+  const { SessionExecutionSettings } = await server.ssrLoadModule("/components/SessionExecutionSettings.tsx") as typeof import("../src/components/SessionExecutionSettings")
   const { GitHubAccess } = await server.ssrLoadModule("/components/GitHubAccess.tsx") as typeof import("../src/components/GitHubAccess")
   const { AccountQueries } = await server.ssrLoadModule("/queries.tsx") as typeof import("../src/queries")
   const { timeoutManager } = await import("@tanstack/react-query")
@@ -116,7 +116,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     const { default: MicrosoftTeams } = await server.ssrLoadModule("/components/MicrosoftTeams.tsx") as typeof import("../src/components/MicrosoftTeams")
     await act(() => root.render(React.createElement(MicrosoftTeams, { key })))
   }
-  const renderSandboxes = () => act(() => root.render(React.createElement(SandboxesSettings)))
+  const renderSandboxes = () => act(() => root.render(React.createElement(SessionExecutionSettings)))
   const renderBoard = async (props: Partial<React.ComponentProps<typeof KanbanBoard>>) => {
     const { KanbanBoard } = await server.ssrLoadModule("/components/KanbanBoard.tsx") as typeof import("../src/components/KanbanBoard")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(KanbanBoard, {
@@ -458,6 +458,20 @@ test("Sandbox settings refresh and close a stale editor rather than retrying the
   const submissions: Array<{ revision: string }> = []
   t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
     if (path === "/api/sandboxes") return Response.json({ sandboxes: [] })
+    if (path === "/api/admin/settings/runtime") {
+      return Response.json({
+        sandboxIdleTimeoutSeconds: 900,
+        releaseTaskSandboxesAfterTurn: false,
+        openSandboxWarmPoolMin: 2,
+        openSandboxWarmPoolMax: 10,
+        openSandboxWarmPoolMaxConcurrentCreates: 3,
+        openSandboxWarmPoolOverflow: "queue",
+        openSandboxReadyTimeoutSeconds: 180,
+        checkpointMaxBytes: 1024 ** 3,
+        blueprints: [],
+        updatedAt: null,
+      })
+    }
     assert.equal(path, "/api/admin/sandboxes/pools")
     const updated = submissions.length > 0
     if (init?.method === "PUT") {
@@ -488,6 +502,159 @@ test("Sandbox settings refresh and close a stale editor rather than retrying the
   await click("Edit")
   await click("Save")
   assert.deepEqual(submissions.map(submission => submission.revision), [initialRevision, newRevision])
+})
+
+test("Session execution settings support per-section save/reset and unified blueprint configuration", async t => {
+  const revision = crypto.randomUUID()
+  const runtimePuts: Array<Record<string, unknown>> = []
+  const poolPuts: Array<Record<string, unknown>> = []
+  let warmPoolMin = 2
+  let warmPoolMinOverride: number | null = null
+  let bpPoolId: string | undefined = "general"
+  let bpCpu = "1"
+  let bpCpuOverride: string | null = null
+
+  const runtimeView = () => ({
+    sandboxIdleTimeoutSeconds: 900,
+    releaseTaskSandboxesAfterTurn: false,
+    openSandboxWarmPoolMin: warmPoolMin,
+    openSandboxWarmPoolMax: 10,
+    openSandboxWarmPoolMaxConcurrentCreates: 3,
+    openSandboxWarmPoolOverflow: "queue",
+    openSandboxReadyTimeoutSeconds: 180,
+    checkpointMaxBytes: 1024 ** 3,
+    defaults: {
+      sandboxIdleTimeoutSeconds: 900,
+      releaseTaskSandboxesAfterTurn: false,
+      openSandboxWarmPoolMin: 2,
+      openSandboxWarmPoolMax: 10,
+      openSandboxWarmPoolMaxConcurrentCreates: 3,
+      openSandboxWarmPoolOverflow: "queue",
+      openSandboxReadyTimeoutSeconds: 180,
+      checkpointMaxBytes: 1024 ** 3,
+    },
+    overrides: {
+      sandboxIdleTimeoutSeconds: null,
+      releaseTaskSandboxesAfterTurn: null,
+      openSandboxWarmPoolMin: warmPoolMinOverride,
+      openSandboxWarmPoolMax: null,
+      openSandboxWarmPoolMaxConcurrentCreates: null,
+      openSandboxWarmPoolOverflow: null,
+      openSandboxReadyTimeoutSeconds: null,
+      checkpointMaxBytes: null,
+    },
+    blueprints: [{
+      id: "portable-default",
+      name: "Portable Kubernetes (Default)",
+      description: "Warm Pod pool",
+      defaults: { cpu: "1", cpuRequest: "500m", memory: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+      overrides: { cpu: bpCpuOverride, cpuRequest: null, memory: null, idleTimeoutSeconds: null, prepareCommands: null },
+      effective: { cpu: bpCpu, cpuRequest: "500m", memory: "4Gi", idleTimeoutSeconds: 900, prepareCommands: [] },
+    }],
+    updatedAt: warmPoolMinOverride !== null || bpCpuOverride !== null ? "2026-12-22T00:00:00.000Z" : null,
+  })
+
+  const poolsView = () => ({
+    revision,
+    pools: [
+      { id: "general", name: "General pool", nodePool: "sandboxes-general" },
+      { id: "gpu", name: "GPU pool", nodePool: "sandboxes-gpu", runtimeClassName: "gvisor" },
+    ],
+    blueprintOverrides: bpPoolId ? { "portable-default": { poolId: bpPoolId } } : {},
+    blueprints: [{
+      id: "portable-default",
+      name: "Portable Kubernetes (Default)",
+      defaultImageRef: "moyai-sandbox:v2",
+      imageRef: "moyai-sandbox:v2",
+      nodePool: bpPoolId === "gpu" ? "sandboxes-gpu" : bpPoolId === "general" ? "sandboxes-general" : undefined,
+    }],
+  })
+
+  t.mock.method(globalThis, "fetch", async (path: string, init?: RequestInit) => {
+    if (path === "/api/sandboxes") return Response.json({ sandboxes: [] })
+    if (path === "/api/admin/sandboxes/pools") {
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { blueprintOverrides?: Record<string, { poolId?: string }> }
+        poolPuts.push(body)
+        bpPoolId = body.blueprintOverrides?.["portable-default"]?.poolId
+      }
+      return Response.json(poolsView())
+    }
+    if (path === "/api/admin/settings/runtime") {
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        runtimePuts.push(body)
+        if ("openSandboxWarmPoolMin" in body) {
+          warmPoolMinOverride = body.openSandboxWarmPoolMin as number | null
+          warmPoolMin = warmPoolMinOverride ?? 2
+        }
+        const bps = body.blueprints as Record<string, { cpu?: string | null } | null> | undefined
+        if (bps && "portable-default" in bps) {
+          const patch = bps["portable-default"]
+          bpCpuOverride = patch === null ? null : (patch?.cpu ?? bpCpuOverride)
+          bpCpu = bpCpuOverride ?? "1"
+        }
+      }
+      return Response.json(runtimeView())
+    }
+    throw new Error(`Unexpected fetch: ${path}`)
+  })
+
+  const { window, renderSandboxes } = await sessionView(t)
+  const setInput = async (input: HTMLInputElement, value: string) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!
+    await act(async () => {
+      setter.call(input, value)
+      input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    })
+  }
+  const click = async (name: string) => {
+    const button = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.trim() === name)
+    assert.ok(button, `Missing button: ${name}`)
+    await act(async () => button.click())
+  }
+
+  await renderSandboxes()
+  assert.match(document.body.textContent!, /Session execution/)
+  assert.match(document.body.textContent!, /1 blueprint/)
+  assert.match(document.body.textContent!, /No blueprints/)
+  assert.match(document.body.textContent!, /Global fallback: Warm pool/)
+  assert.match(document.body.textContent!, /Global fallback: Lifecycle & checkpoints/)
+
+  // Per-section warm pool save & reset sends only warm pool fields.
+  const minInput = Array.from(document.querySelectorAll("label"))
+    .find(l => l.textContent?.includes("Warm pool min"))?.querySelector("input")
+  assert.ok(minInput)
+  await setInput(minInput, "4")
+  await click("Save warm pool")
+  assert.deepEqual(runtimePuts[0], { openSandboxWarmPoolMin: 4 })
+  assert.match(document.body.textContent!, /Warm pool defaults saved/)
+
+  await click("Reset warm pool")
+  assert.deepEqual(runtimePuts[1], {
+    openSandboxWarmPoolMin: null,
+    openSandboxWarmPoolMax: null,
+    openSandboxWarmPoolMaxConcurrentCreates: null,
+    openSandboxWarmPoolOverflow: null,
+  })
+
+  // Unified blueprint dialog edits both placement and CPU resources in one save.
+  await click("Configure")
+  assert.match(document.body.textContent!, /Configure Portable Kubernetes \(Default\)/)
+  const poolSelect = document.querySelector<HTMLSelectElement>("[role=dialog] select")
+  assert.ok(poolSelect)
+  await act(async () => {
+    poolSelect.value = "gpu"
+    poolSelect.dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  const cpuInput = Array.from(document.querySelectorAll("[role=dialog] label"))
+    .find(l => l.textContent?.includes("CPU limit"))?.querySelector("input")
+  assert.ok(cpuInput)
+  await setInput(cpuInput, "4")
+  await click("Save")
+  assert.equal(poolPuts.length, 1)
+  assert.equal(bpPoolId, "gpu")
+  assert.deepEqual(runtimePuts[2], { blueprints: { "portable-default": { cpu: "4", cpuRequest: "500m" } } })
 })
 
 test("generates and rotates a webhook secret without displaying it after dismissal", async t => {

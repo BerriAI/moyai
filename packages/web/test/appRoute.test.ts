@@ -39,7 +39,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
     "personal-credentials", "usage", "team", "roles", "members", "teams", "sso",
-    "security-privacy", "gateway", "harnesses", "session-preferences",
+    "security-privacy", "gateway", "harnesses", "session-execution", "session-preferences",
   ]) {
     const path = "/settings/" + section
     assert.deepEqual(parseAppRoute(path), { tab: "settings", section })
@@ -74,6 +74,8 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
     ["/settings/secrets", "/settings/personal-credentials"],
     ["/settings/cloud-access", "/settings/security-privacy"],
     ["/settings/telemetry", "/settings/security-privacy"],
+    ["/settings/runtime", "/settings/session-execution"],
+    ["/settings/sandboxes", "/settings/session-execution"],
     ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
   ]) {
     const { pathname, search } = new URL(path, base)
@@ -82,6 +84,9 @@ test("canonicalization handles aliases, invalid values and conflicting parameter
   assert.deepEqual(parseAppRoute("/made-up"), defaultRoute("sessions"))
   for (const legacy of ["github", "gitlab", "git", "slack", "microsoft-teams"]) {
     assert.deepEqual(parseAppRoute(`/settings/${legacy}`), { tab: "settings", section: "connections", provider: legacy === "git" ? "github" : legacy, workspace: true }, legacy)
+  }
+  for (const legacy of ["/settings/runtime", "/settings/sandboxes"]) {
+    assert.deepEqual(parseAppRoute(legacy), { tab: "settings", section: "session-execution" }, legacy)
   }
 })
 

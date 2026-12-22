@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { BarChart3, Blocks, BookOpenText, Box, Check, Cpu, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
+import { BarChart3, Blocks, BookOpenText, Check, Cpu, KeyRound, Minus, MoreHorizontal, Plug, Plus, Server, Shield, ShieldCheck, SlidersHorizontal, Tag, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react"
 import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, HarnessEntry, MoyaiUser, SessionProfiles, TeamSummary, TeamView, UserRole } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
@@ -15,10 +15,9 @@ import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { SearchSelect } from "./SearchSelect"
 import { WorkloadIdentitySettings } from "./WorkloadIdentitySettings"
-import { RuntimeSettings } from "./RuntimeSettings"
+import { SessionExecutionSettings } from "./SessionExecutionSettings"
 import { GatewayOptionsCard } from "./GatewayOptionsCard"
 import { SsoSettings } from "./SsoSettings"
-import { SandboxesSettings } from "./SandboxesSettings"
 import { PostHogSettings } from "./PostHogSettings"
 import { teamAliasFor, teamLabel, userSearchText } from "../teamDisplay"
 import { saveAndRefreshCatalog } from "../catalogRefresh"
@@ -66,8 +65,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
     ...(account?.mode === "accounts" ? [["sso", "Single sign-on", KeyRound] as [SettingsSection, string, LucideIcon]] : []),
     ["gateway", "AI Gateway", Server],
     ["harnesses", "Harnesses", Blocks],
-    ["sandboxes", "Sandboxes", Box],
-    ["runtime", "Runtime", Cpu],
+    ["session-execution", "Session execution", Cpu],
     ["connections", "Connections", Plug],
     ["security-privacy", "Security & privacy", Shield],
   ]
@@ -136,8 +134,7 @@ export default function Settings({ account, onAccountChange, section, onSelectSe
         )}
         {active === "harnesses" && admin && <HarnessSettings directory={directory} onChanged={onCatalogChange}
           defaults={<SessionDefaultsSettings harnesses={harnesses} models={models} modelsError={modelsError} onSave={onCatalogChange} />} />}
-        {active === "sandboxes" && admin && <SandboxesSettings />}
-        {active === "runtime" && admin && <RuntimeSettings />}
+        {active === "session-execution" && admin && <SessionExecutionSettings />}
         {active === "connections" && connections}
         {active === "security-privacy" && admin && <>
           <PanelHeader title="Security & privacy" description="Manage your organization’s shared credentials and cloud access." />
