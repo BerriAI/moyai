@@ -67,9 +67,9 @@ test("useAppRoute derives route state from React Router and supports back/forwar
       agent: "codex",
     })
 
-    act(() => harness.nav.navigate({ tab: "settings", section: "github" }))
-    assert.equal(harness.nav.pathname, "/settings/github")
-    assert.deepEqual(harness.nav.route, { tab: "settings", section: "github" })
+    act(() => harness.nav.navigate({ tab: "settings", section: "git" }))
+    assert.equal(harness.nav.pathname, "/settings/git")
+    assert.deepEqual(harness.nav.route, { tab: "settings", section: "git" })
 
     act(() => harness.rawNavigate(-1))
     assert.equal(harness.nav.pathname, "/board")
@@ -98,7 +98,7 @@ test("useAppRoute canonicalizes /settings/profile and normalizes OAuth return pa
 
   const oauth = mountWithRouter(["/?github=connected"])
   try {
-    assert.equal(oauth.nav.pathname, "/settings/github")
+    assert.equal(oauth.nav.pathname, "/settings/git")
     assert.equal(oauth.nav.search, "")
     assert.deepEqual(oauth.nav.githubReturn, { result: "connected", error: null })
   } finally {

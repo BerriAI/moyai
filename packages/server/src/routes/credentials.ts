@@ -1,7 +1,7 @@
 import { Readable } from "node:stream"
 import { trace } from "@opentelemetry/api"
 import { OnePasswordRequest } from "@moyai/shared"
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { getRequestUser, usesDirectory } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
@@ -10,7 +10,9 @@ import { GitHubAccessError } from "../github.js"
 import { WorkspaceError } from "../workspace/messages.js"
 
 const SecretName = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
-const GitRepository = z.string().regex(/^[a-z\d-]+\/[\w.-]+\.git$/i)
+// Git hosts serve a repository with or without the .git suffix, so accept both.
+const GitRepository = z.string().max(520).regex(/^(?:[a-z\d-]+\/[\w.-]+|[a-z\d-]+(?:\.[a-z\d-]+)+(?::\d{1,5})?(?:\/[\w.-]+){2,21})$/i)
+  .transform(path => path.replace(/\.git$/i, ""))
 
 export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig, broker: CredentialBroker) {
   if (usesDirectory(config)) {
@@ -72,60 +74,82 @@ export function registerCredentialRoutes(app: FastifyInstance, config: AppConfig
     for (const service of ["git-upload-pack", "git-receive-pack"]) {
       routes.addContentTypeParser(`application/x-${service}-request`, { parseAs: "buffer" }, (_request, payload, done) => done(null, payload))
     }
+    type Service = "info/refs" | "git-upload-pack" | "git-receive-pack"
+    const uploadLimit = 4_194_304
+    const receiveLimit = 64 * 1024 * 1024
+    const recordOversizedPush = async (receive: boolean, error: { code?: string }) => {
+      if (receive && error.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
+        trace.getActiveSpan()?.setAttribute("moyai.git.relay.error_class", "request_body_limit")
+      }
+    }
+    const handle = async (request: FastifyRequest<{ Querystring: { service?: string }; Body: Buffer }>, reply: FastifyReply,
+      service: Service, path: string) => {
+      const method = service === "info/refs" ? "GET" : "POST"
+      const token = request.headers.authorization
+      if (!token?.startsWith("Bearer ")) return reply.code(401).send()
+      const repository = GitRepository.safeParse(path)
+      const receive = method === "GET" ? request.query.service === "git-receive-pack" : service === "git-receive-pack"
+      const operation = receive ? "git-receive-pack" : "git-upload-pack"
+      if (!repository.success || (method === "GET" ? request.query.service !== operation
+        : request.headers["content-type"] !== `application/x-${operation}-request` || !Buffer.isBuffer(request.body)
+          || (!receive && request.body.length > uploadLimit))) {
+        return reply.code(400).send()
+      }
+      const headers = new Headers()
+      if (method === "POST") headers.set("content-type", "application/x-git-upload-pack-request")
+      if (request.headers["git-protocol"] === "version=2") headers.set("git-protocol", "version=2")
+      const span = receive ? trace.getActiveSpan() : undefined
+      let failureClass = "relay_internal"
+      try {
+        const signal = AbortSignal.timeout(120_000)
+        const repo = repository.data
+        const response = receive ? await broker.github.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal,
+          kind => { failureClass = kind })
+          : await broker.github.gitRead(token.slice(7), repo, method === "GET" ? "info/refs" : "git-upload-pack", {
+          method, headers, body: method === "POST" ? new Uint8Array(request.body) : undefined,
+          signal,
+        })
+        if (!response) return reply.code(403).send()
+        span?.setAttribute("moyai.git.relay.upstream_status", response.status)
+        if (!response.ok || !response.body) {
+          await response.body?.cancel()
+          span?.setAttribute("moyai.git.relay.error_class", response.ok ? "upstream_missing_body" : "upstream_http")
+          return reply.code(response.status >= 400 && response.status < 500 ? response.status : 502).send()
+        }
+        reply.header("cache-control", "no-store").type(`application/x-${operation}-${method === "GET" ? "advertisement" : "result"}`)
+        const source = Readable.fromWeb(response.body)
+        if (!receive) return reply.send(source)
+        return reply.send(Readable.from((async function* () {
+          try {
+            yield* source
+          } catch {
+            span?.setAttribute("moyai.git.relay.error_class", signal.aborted ? "upstream_timeout" : "upstream_stream")
+            throw new Error("Git upstream response interrupted.")
+          }
+        })()))
+      } catch (error) {
+        span?.setAttribute("moyai.git.relay.error_class", failureClass)
+        return reply.code(error instanceof GitHubAccessError ? error.statusCode : 502).send()
+      }
+    }
     for (const [method, service] of [["GET", "info/refs"], ["POST", "git-upload-pack"], ["POST", "git-receive-pack"]] as const) {
       routes.route<{ Params: { owner: string; repo: string }; Querystring: { service?: string }; Body: Buffer }>({
-        method, url: `/api/internal/git/:owner/:repo/${service}`, bodyLimit: service === "git-receive-pack" ? 64 * 1024 * 1024 : 4_194_304,
-        async onError(_request, _reply, error) {
-          if (service === "git-receive-pack" && error.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
-            trace.getActiveSpan()?.setAttribute("moyai.git.relay.error_class", "request_body_limit")
-          }
-        },
-        async handler(request, reply) {
-          const token = request.headers.authorization
-          if (!token?.startsWith("Bearer ")) return reply.code(401).send()
-          const repository = GitRepository.safeParse(`${request.params.owner}/${request.params.repo}`)
-          const receive = method === "GET" ? request.query.service === "git-receive-pack" : service === "git-receive-pack"
-          const operation = receive ? "git-receive-pack" : "git-upload-pack"
-          if (!repository.success || (method === "GET" ? request.query.service !== operation
-            : request.headers["content-type"] !== `application/x-${operation}-request` || !Buffer.isBuffer(request.body))) {
-            return reply.code(400).send()
-          }
-          const headers = new Headers()
-          if (method === "POST") headers.set("content-type", "application/x-git-upload-pack-request")
-          if (request.headers["git-protocol"] === "version=2") headers.set("git-protocol", "version=2")
-          const span = receive ? trace.getActiveSpan() : undefined
-          let failureClass = "relay_internal"
-          try {
-            const signal = AbortSignal.timeout(120_000)
-            const repo = repository.data.slice(0, -4)
-            const response = receive ? await broker.github.gitWrite(token.slice(7), repo, method === "POST" ? request.body : undefined, signal,
-              kind => { failureClass = kind })
-              : await broker.github.gitRead(token.slice(7), repo, method === "GET" ? "info/refs" : "git-upload-pack", {
-              method, headers, body: method === "POST" ? new Uint8Array(request.body) : undefined,
-              signal,
-            })
-            if (!response) return reply.code(403).send()
-            span?.setAttribute("moyai.git.relay.upstream_status", response.status)
-            if (!response.ok || !response.body) {
-              await response.body?.cancel()
-              span?.setAttribute("moyai.git.relay.error_class", response.ok ? "upstream_missing_body" : "upstream_http")
-              return reply.code(response.status >= 400 && response.status < 500 ? response.status : 502).send()
-            }
-            reply.header("cache-control", "no-store").type(`application/x-${operation}-${method === "GET" ? "advertisement" : "result"}`)
-            const source = Readable.fromWeb(response.body)
-            if (!receive) return reply.send(source)
-            return reply.send(Readable.from((async function* () {
-              try {
-                yield* source
-              } catch {
-                span?.setAttribute("moyai.git.relay.error_class", signal.aborted ? "upstream_timeout" : "upstream_stream")
-                throw new Error("Git upstream response interrupted.")
-              }
-            })()))
-          } catch (error) {
-            span?.setAttribute("moyai.git.relay.error_class", failureClass)
-            return reply.code(error instanceof GitHubAccessError ? error.statusCode : 502).send()
-          }
+        method, url: `/api/internal/git/:owner/:repo/${service}`, bodyLimit: service === "git-receive-pack" ? receiveLimit : uploadLimit,
+        onError: (_request, _reply, error) => recordOversizedPush(service === "git-receive-pack", error),
+        handler: (request, reply) => handle(request, reply, service, `${request.params.owner}/${request.params.repo}`),
+      })
+    }
+    // Host-qualified repositories (GitLab "host/group/sub/project.git") have more path segments.
+    for (const method of ["GET", "POST"] as const) {
+      routes.route<{ Params: { "*": string }; Querystring: { service?: string }; Body: Buffer }>({
+        method, url: "/api/internal/git/*", bodyLimit: method === "GET" ? uploadLimit : receiveLimit,
+        onError: (request, _reply, error) => recordOversizedPush(request.params["*"].endsWith("/git-receive-pack"), error),
+        handler: (request, reply) => {
+          const path = request.params["*"]
+          const service = (method === "GET" ? ["info/refs"] : ["git-upload-pack", "git-receive-pack"] as const)
+            .find(name => path.endsWith(`/${name}`)) as Service | undefined
+          if (!service) return reply.code(404).send()
+          return handle(request, reply, service, path.slice(0, -service.length - 1))
         },
       })
     }
