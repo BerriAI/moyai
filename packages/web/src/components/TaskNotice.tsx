@@ -1,3 +1,4 @@
+import { ChevronRight, LoaderCircle } from "lucide-react"
 import type { SessionEvent } from "@moyai/shared"
 
 const OUTCOMES: Record<string, string> = { completed: "finished", failed: "failed", interrupted: "stopped" }
@@ -13,16 +14,18 @@ export function taskDuration(startedAt: string | undefined, endedAt: string) {
 // A child session's start or finish, as one line. Its report stays in the child session.
 export function TaskNotice({ event, startedAt, onOpen }: { event: SessionEvent; startedAt?: string; onOpen?: () => void }) {
   const { kind, payload, createdAt } = event
-  const state = kind === "task_started" ? "running" : String(payload.status ?? "completed")
-  const outcome = kind === "task_started" ? "started" : OUTCOMES[state] ?? state
-  const duration = kind === "task_result" ? taskDuration(startedAt, createdAt) : undefined
-  const title = `“${String(payload.title ?? "Untitled")}”`
-  return <p className="task-notice" data-state={state}>
-    <span className="task-notice-dot" aria-hidden />
-    <span>
-      {payload.automationId ? "Automation" : "Agent"}{" "}
-      {onOpen ? <button type="button" onClick={onOpen} title="Open session">{title}</button> : <strong>{title}</strong>}{" "}
-      {outcome}{duration && <span className="task-notice-time"> · {duration}</span>}
-    </span>
-  </p>
+  const running = kind === "task_started"
+  const state = running ? "running" : String(payload.status ?? "completed")
+  const duration = running ? undefined : taskDuration(startedAt, createdAt)
+  const label = <>
+    {running && <LoaderCircle size={14} className="spinning" aria-hidden />}
+    <span>{payload.automationId ? "Automation" : "Agent"}</span>
+    <strong>“{String(payload.title ?? "Untitled")}”</strong>
+    <span className={state === "failed" ? "tool-failure" : undefined}>{running ? "started" : OUTCOMES[state] ?? state}</span>
+    {duration && <span>· {duration}</span>}
+  </>
+  if (!onOpen) return <div className="task-notice">{label}</div>
+  return <button type="button" className="task-notice" onClick={onOpen} title="Open session">
+    {label}<ChevronRight size={14} aria-hidden />
+  </button>
 }
