@@ -7,7 +7,7 @@ import { sql } from "drizzle-orm"
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import type { UploadBucket } from "../runtime/storage.js"
 
-type Bytes = { size: number; signal: AbortSignal; read(): Promise<Readable> }
+export type Bytes = { size: number; signal: AbortSignal; read(): Promise<Readable> }
 interface Source extends Bytes {
   sessionId: string
   reference: string
@@ -15,13 +15,18 @@ interface Source extends Bytes {
 type Owner = { id: string; teamId: string | null }
 
 type File = { head: Buffer; body: Readable }
+// A staged draft is one the server prepared for a message it sends itself, such as files a parent session
+// shares with a child. It neither counts toward nor is replaced by the person's composer drafts; it still
+// expires after a day if the message never claims it.
+export type DraftOptions = { staged?: boolean }
 export interface AttachmentStore {
   open(source: Source): Promise<File>
   // A file attached in the composer is a draft of its uploader until a sent message claims it for the session.
-  draft(owner: Owner, file: Upload, bytes: Bytes): Promise<void>
+  draft(owner: Owner, file: Upload, bytes: Bytes, options?: DraftOptions): Promise<void>
   discard(owner: Owner, id: string): Promise<void>
   claim(session: Session, ids: string[]): Promise<Upload[]>
   read(sessionId: string, id: string): Promise<File | undefined>
+  readImport(sessionId: string, reference: string): Promise<File | undefined>
 }
 
 // A closed tab cannot remove its drafts. Each person keeps their newest drafts for a day: a new file is never
@@ -35,7 +40,7 @@ function unavailable(): never {
 
 // Validate the declared length before publishing any part of an attachment. The last piece waits until the
 // whole file has passed its checks: a bucket keeps a file as soon as it holds every byte.
-async function* exact(source: Bytes) {
+export async function* exact(source: Bytes) {
   let total = 0, last: Buffer | undefined
   for await (const piece of await source.read()) {
     source.signal.throwIfAborted()
@@ -98,13 +103,13 @@ export class PostgresAttachments implements AttachmentStore {
     const { rows } = await this.pool.query<{ id: string }>(`DELETE FROM web_uploads WHERE session_id IS NULL AND (
       created_at < now() - $2 * interval '1 second' OR (storage_id, chunks IS NULL) IN (SELECT storage_id, loading FROM (
         SELECT storage_id, chunks IS NULL AS loading, row_number() OVER (PARTITION BY chunks IS NULL ORDER BY created_at DESC, storage_id) AS place
-        FROM web_uploads WHERE session_id IS NULL AND owner_id = $1) placed WHERE place > $3)) RETURNING id`, [owner.id, draftLifetime / 1000, maxDrafts])
+        FROM web_uploads WHERE session_id IS NULL AND owner_id = $1 AND NOT staged) placed WHERE place > $3)) RETURNING id`, [owner.id, draftLifetime / 1000, maxDrafts])
     await this.sweep(rows)
   }
 
-  async draft(owner: Owner, { id, name, size }: Upload, bytes: Bytes) {
-    await this.pool.query("INSERT INTO web_uploads (storage_id, id, owner_id, team_id, name, size) VALUES ($1, $1, $2, $3, $4, $5)",
-      [id, owner.id, owner.teamId, name, size])
+  async draft(owner: Owner, { id, name, size }: Upload, bytes: Bytes, { staged = false }: DraftOptions = {}) {
+    await this.pool.query("INSERT INTO web_uploads (storage_id, id, owner_id, team_id, name, size, staged) VALUES ($1, $1, $2, $3, $4, $5, $6)",
+      [id, owner.id, owner.teamId, name, size, staged])
     try {
       await this.trim(owner)
       if (this.bucket) await this.bucket.put(id, size, exact(bytes), bytes.signal)
@@ -144,6 +149,13 @@ export class PostgresAttachments implements AttachmentStore {
       "SELECT storage_id, chunks FROM web_uploads WHERE session_id = $1 AND id = $2", [sessionId, id])
     if (row?.chunks) return this.file(row.storage_id, row.chunks, "SELECT data FROM web_upload_chunks WHERE storage_id = $1 AND seq = $2")
     if (row) return this.bucket?.get(id)
+  }
+
+  async readImport(sessionId: string, reference: string) {
+    const { rows: [row] } = await this.pool.query<{ id: string; chunks: number }>(
+      "SELECT id, chunks FROM session_attachments WHERE session_id = $1 AND reference = $2 AND chunks IS NOT NULL",
+      [sessionId, reference])
+    if (row) return this.file(row.id, row.chunks)
   }
 
   async open(source: Source) {
@@ -211,12 +223,18 @@ type Import = Promise<Buffer[] | undefined>
 export class MemoryAttachments implements AttachmentStore {
   private sessions = new Map<string, Map<string, Import>>()
 
-  private uploads = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[]; chats: Set<string> }>()
+  private uploads = new Map<string, { owner: Owner; file: Upload; created: number; parts?: Buffer[]; chats: Set<string>; staged?: boolean }>()
 
   // Nothing here can undo a failed send. A chat that never got a message gives back the files it took: they are unsent again.
   delete(sessionId: string, unsent: boolean) {
     this.sessions.delete(sessionId)
     for (const [id, held] of this.uploads) if (held.chats.delete(sessionId) && !unsent && !held.chats.size) this.uploads.delete(id)
+  }
+
+  // PostgreSQL claims files in the transaction that queues the turn, so a send that fails gives them back
+  // unsent. Admission here is not transactional: undo this send's claim the same way.
+  release(sessionId: string, ids: string[]) {
+    for (const id of ids) this.uploads.get(id)?.chats.delete(sessionId)
   }
 
   copyUploads(sessionId: string, targetId: string) {
@@ -228,13 +246,13 @@ export class MemoryAttachments implements AttachmentStore {
     for (const [id, held] of drafts) if (held.created < Date.now() - draftLifetime) this.uploads.delete(id)
     // The map lists files in the order they started or finished loading.
     for (const loaded of [true, false]) {
-      const mine = drafts.filter(([, held]) => held.owner.id === owner.id && !!held.parts === loaded)
+      const mine = drafts.filter(([, held]) => held.owner.id === owner.id && !held.staged && !!held.parts === loaded)
       for (const [id] of mine.slice(0, -maxDrafts)) this.uploads.delete(id)
     }
   }
 
-  async draft(owner: Owner, file: Upload, bytes: Bytes) {
-    const draft = { owner, file, created: Date.now(), chats: new Set<string>() }
+  async draft(owner: Owner, file: Upload, bytes: Bytes, { staged = false }: DraftOptions = {}) {
+    const draft = { owner, file, created: Date.now(), chats: new Set<string>(), staged }
     this.uploads.set(file.id, draft)
     this.trim(owner)
     try {
@@ -269,6 +287,11 @@ export class MemoryAttachments implements AttachmentStore {
   async read(sessionId: string, id: string) {
     const held = this.uploads.get(id)
     if (held?.parts && held.chats.has(sessionId)) return { head: held.parts[0], body: Readable.from(held.parts, { objectMode: false }) }
+  }
+
+  async readImport(sessionId: string, reference: string) {
+    const parts = await this.sessions.get(sessionId)?.get(reference)
+    if (parts) return { head: parts[0] ?? Buffer.alloc(0), body: Readable.from(parts, { objectMode: false }) }
   }
 
   async open(source: Source): Promise<File> {

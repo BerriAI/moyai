@@ -1,9 +1,12 @@
 import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
 import { mkdtemp, rm } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it, before, after, beforeEach } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
+import { promisify } from "node:util"
 import Fastify from "fastify"
 import { context, metrics, SpanStatusCode, trace } from "@opentelemetry/api"
 import { MeterProvider, MetricReader } from "@opentelemetry/sdk-metrics"
@@ -12,7 +15,88 @@ import { createRunnerApp } from "@moyai/runner"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { createServer as createMoyaiServer } from "./index.js"
 import { loadConfig } from "./config.js"
-import { observePostgresPool, registerHttpTelemetry, withSpan } from "./telemetry.js"
+import { manageGateway } from "./gateway/management.js"
+import { getMoyaiMetrics, observePostgresPool, registerHttpTelemetry, withSpan } from "./telemetry.js"
+
+it("reuses instruments for each meter provider without retaining no-op instruments after registration", async t => {
+  const noop = getMoyaiMetrics()
+  const reader = new class extends MetricReader {
+    protected async onForceFlush() {}
+    protected async onShutdown() {}
+  }()
+  const provider = new MeterProvider({ readers: [reader] })
+  assert.equal(metrics.setGlobalMeterProvider(provider), true)
+  t.after(async () => {
+    metrics.disable()
+    await provider.shutdown()
+  })
+
+  const instruments = getMoyaiMetrics()
+  assert.notEqual(instruments.runOutcomes, noop.runOutcomes)
+  assert.equal(getMoyaiMetrics().runOutcomes, instruments.runOutcomes)
+  assert.equal(getMoyaiMetrics().runFailures, instruments.runFailures)
+  instruments.runOutcomes.add(1, { outcome: "success" })
+  const { resourceMetrics } = await reader.collect()
+  const outcome = resourceMetrics.scopeMetrics.flatMap(scope => scope.metrics)
+    .find(metric => metric.descriptor.name === "moyai.run.outcomes")
+  assert.deepEqual(outcome?.dataPoints.map(point => ({ ...point.attributes, value: point.value })), [
+    { outcome: "success", value: 1 },
+  ])
+})
+
+it("exports distinct run outcome counter series for each server process", async t => {
+  type Attribute = { key: string; value: { stringValue: string } }
+  const exports: Array<{
+    resourceMetrics: Array<{
+      resource: { attributes: Attribute[] }
+      scopeMetrics: Array<{
+        metrics: Array<{ name: string; sum: { dataPoints: Array<{ attributes: Attribute[]; asDouble: number }> } }>
+      }>
+    }>
+  }> = []
+  const receiver = createServer(async (req, res) => {
+    if (req.url !== "/v1/metrics") {
+      res.writeHead(404).end()
+      return
+    }
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    exports.push(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+    res.writeHead(200, { "content-type": "application/json" }).end("{}")
+  })
+  await new Promise<void>(resolve => receiver.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise<void>(resolve => receiver.close(() => resolve())))
+  const address = receiver.address()
+  assert.ok(address && typeof address === "object")
+  const runServerProcess = (count: number) => promisify(execFile)(process.execPath, [
+    "--import", "tsx", "--input-type=module", "-e", `
+      import { loadConfig } from "./config.ts"
+      import { getMoyaiMetrics, initTelemetry, shutdownTelemetry } from "./telemetry.ts"
+      initTelemetry(loadConfig({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:${address.port}" }))
+      for (let i = 0; i < ${count}; i++) {
+        getMoyaiMetrics().runOutcomes.add(1, { harness: "codex", outcome: "success" })
+      }
+      await shutdownTelemetry()
+    `,
+  ], { cwd: new URL(".", import.meta.url), timeout: 10_000 })
+
+  await runServerProcess(2)
+  await runServerProcess(1)
+  assert.equal(exports.length, 2)
+  const instanceIds = exports.map(({ resourceMetrics }, i) => {
+    const [resource] = resourceMetrics
+    const outcome = resource.scopeMetrics.flatMap(scope => scope.metrics)
+      .find(metric => metric.name === "moyai.run.outcomes")
+    assert.deepEqual(outcome?.sum.dataPoints.map(point => point.asDouble), [2 - i])
+    assert.deepEqual(outcome?.sum.dataPoints.map(point => Object.fromEntries(
+      point.attributes.map(({ key, value }) => [key, value.stringValue]),
+    )), [{ harness: "codex", outcome: "success" }])
+    const id = resource.resource.attributes.find(({ key }) => key === "service.instance.id")?.value.stringValue
+    assert.ok(id, "run outcome metrics must carry a service.instance.id resource attribute")
+    return id
+  })
+  assert.notEqual(instanceIds[0], instanceIds[1])
+})
 
 it("observes current PostgreSQL pool utilization and acquire waiters by pool", async t => {
   const reader = new class extends MetricReader {
@@ -81,6 +165,10 @@ describe("@moyai/server end-to-end OTel traces", () => {
     const workspaceDir = await mkdtemp(join(tmpdir(), "moyai-e2e-otel-"))
     const cpDir = await mkdtemp(join(tmpdir(), "moyai-e2e-otel-cp-"))
     const gatewayRequests: Array<{ url: string; traceparent?: string; tracestate?: string }> = []
+    let onGatewayStarted!: () => void
+    let finishGateway!: () => void
+    const gatewayStarted = new Promise<void>(resolve => { onGatewayStarted = resolve })
+    const gatewayFinished = new Promise<void>(resolve => { finishGateway = resolve })
 
     const fakeGateway = createServer((req, res) => {
       gatewayRequests.push({
@@ -96,8 +184,8 @@ describe("@moyai/server end-to-end OTel traces", () => {
       if (req.url === "/v1/chat/completions") {
         res.writeHead(200, { "content-type": "text/event-stream" })
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "single trace response" } }] })}\n\n`)
-        res.write("data: [DONE]\n\n")
-        res.end()
+        onGatewayStarted()
+        void gatewayFinished.then(() => res.end("data: [DONE]\n\n"))
         return
       }
       res.writeHead(404).end()
@@ -179,6 +267,28 @@ describe("@moyai/server end-to-end OTel traces", () => {
       assert.equal(turnRes.status, 202)
       const { run } = (await turnRes.json()) as { run: { id: string } }
 
+      await Promise.race([
+        gatewayStarted,
+        delay(5_000, undefined, { ref: false }).then(() => { throw new Error("Gateway was not reached") }),
+      ])
+      const pendingSpans = await waitForSpans(["POST /api/sessions/:id/messages", "moyai.session.admission"])
+      assert.ok(!pendingSpans.some(span => span.name === "moyai.session.run"))
+      const byId = new Map(pendingSpans.map(span => [span.spanContext().spanId, span]))
+      const assertExportedParents = (initial: string | undefined) => {
+        let id = initial
+        const visited = new Set<string>()
+        while (id !== turnParentId) {
+          assert.ok(id && !visited.has(id), "span ancestry did not reach the incoming parent")
+          visited.add(id)
+          const parent = byId.get(id)
+          assert.ok(parent, "a live turn referenced a parent that had not ended")
+          id = parent.parentSpanId
+        }
+      }
+      assertExportedParents(pendingSpans.find(span => span.name === "moyai.session.admission")?.parentSpanId)
+      assertExportedParents(gatewayRequests.find(req => req.url === "/v1/chat/completions")?.traceparent?.split("-")[2])
+      finishGateway()
+
       // Wait for background run to finish
       let finishedRun = await store.getRun(run.id)
       const deadline = Date.now() + 5_000
@@ -209,6 +319,11 @@ describe("@moyai/server end-to-end OTel traces", () => {
       const runnerHttpSpan = byName("POST /turns")
       const runnerTurnSpan = byName("moyai.runner.turn")
       const runnerGatewaySpan = byName("moyai.runner.gateway_direct")
+      const runStart = byName("moyai.session.run.start")
+      const sandboxTurnStart = byName("moyai.sandbox.turn.start")
+      const runnerHttpStart = byName("POST /turns.start")
+      const runnerTurnStart = byName("moyai.runner.turn.start")
+      const runnerGatewayStart = byName("moyai.runner.gateway_direct.start")
 
       assert.ok(httpServerSpan, "missing POST /api/sessions/:id/messages span")
       assert.ok(runSpan, "missing moyai.session.run span")
@@ -218,6 +333,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
       assert.ok(runnerHttpSpan, "missing runner POST /turns span")
       assert.ok(runnerTurnSpan, "missing moyai.runner.turn span")
       assert.ok(runnerGatewaySpan, "missing moyai.runner.gateway_direct span")
+      assert.ok(runStart && sandboxTurnStart && runnerHttpStart && runnerTurnStart && runnerGatewayStart)
 
       // Every single span across server and runner shares the exact same traceId
       for (const s of [
@@ -235,26 +351,31 @@ describe("@moyai/server end-to-end OTel traces", () => {
 
       // Verify parent-child hierarchy across the network hop
       assert.equal(httpServerSpan.parentSpanId, turnParentId)
-      assert.equal(runSpan.parentSpanId, httpServerSpan.spanContext().spanId)
-      assert.equal(admissionSpan.parentSpanId, runSpan.spanContext().spanId)
+      assert.equal(runStart.parentSpanId, httpServerSpan.spanContext().spanId)
+      assert.equal(runSpan.parentSpanId, runStart.spanContext().spanId)
+      assert.equal(admissionSpan.parentSpanId, runStart.spanContext().spanId)
       assert.equal(allocSpan.parentSpanId, admissionSpan.spanContext().spanId)
-      assert.equal(sandboxTurnSpan.parentSpanId, runSpan.spanContext().spanId)
+      assert.equal(sandboxTurnStart.parentSpanId, runStart.spanContext().spanId)
+      assert.equal(sandboxTurnSpan.parentSpanId, sandboxTurnStart.spanContext().spanId)
       assert.ok(spans.indexOf(admissionSpan) < spans.indexOf(sandboxTurnSpan))
       assert.equal(admissionSpan.attributes["moyai.admission.mode"], "fresh")
       assert.equal(admissionSpan.attributes["moyai.admission.freshly_bound"], true)
       assert.equal(admissionSpan.attributes["moyai.admission.restore"], false)
       assert.equal(admissionSpan.attributes["moyai.sandbox.id"], runSpan.attributes["moyai.sandbox.id"])
       assert.equal(runSpan.attributes["moyai.run.stream_mode"], "fresh")
-      assert.equal(runnerHttpSpan.parentSpanId, sandboxTurnSpan.spanContext().spanId)
-      assert.equal(runnerTurnSpan.parentSpanId, runnerHttpSpan.spanContext().spanId)
-      assert.equal(runnerGatewaySpan.parentSpanId, runnerTurnSpan.spanContext().spanId)
+      assert.equal(runnerHttpStart.parentSpanId, sandboxTurnStart.spanContext().spanId)
+      assert.equal(runnerHttpSpan.parentSpanId, runnerHttpStart.spanContext().spanId)
+      assert.equal(runnerTurnStart.parentSpanId, runnerHttpStart.spanContext().spanId)
+      assert.equal(runnerTurnSpan.parentSpanId, runnerTurnStart.spanContext().spanId)
+      assert.equal(runnerGatewayStart.parentSpanId, runnerTurnStart.spanContext().spanId)
+      assert.equal(runnerGatewaySpan.parentSpanId, runnerGatewayStart.spanContext().spanId)
 
       // Verify LiteLLM received the traceparent with the same traceId and tracestate
       const completionReq = gatewayRequests.find((r) => r.url === "/v1/chat/completions")
       assert.ok(completionReq, "expected LiteLLM /v1/chat/completions call")
       assert.equal(
         completionReq.traceparent,
-        `00-${turnTraceId}-${runnerGatewaySpan.spanContext().spanId}-01`,
+        `00-${turnTraceId}-${runnerGatewayStart.spanContext().spanId}-01`,
       )
       assert.equal(completionReq.tracestate, "vendor=moyai")
 
@@ -285,6 +406,7 @@ describe("@moyai/server end-to-end OTel traces", () => {
         assert.equal(s.spanContext().traceId, ckptTraceId, `span ${s.name} has wrong checkpoint traceId`)
       }
     } finally {
+      finishGateway()
       await app.close()
       await runner.close()
       await new Promise<void>((resolve) => fakeGateway.close(() => resolve()))
@@ -504,6 +626,30 @@ describe("@moyai/server end-to-end OTel traces", () => {
     } finally {
       await app.close()
     }
+  })
+
+  it("records the public management error detail on the HTTP span", async t => {
+    const app = Fastify()
+    t.after(() => app.close())
+    registerHttpTelemetry(app)
+    const url = "/api/internal/gateway/v1/management"
+    let status = 503
+    app.post(url, (request, reply) => manageGateway(request.body, async path =>
+      path === "/user/info?admin_mcp=true"
+        ? Response.json({ user_info: { user_role: "proxy_admin", user_id: "alice" } })
+        : Response.json({ detail: status === 503 ? "Security scanning is not configured" : "Reload the latest revision" }, { status }),
+    reply, async () => true, { enabled: true, team: false, personalKey: false, tools: async () => [] }))
+    const scan = () => app.inject({
+      method: "POST", url,
+      payload: { group: "skills", operation: { action: "scan_submission", submission_id: "pending" } },
+    })
+    assert.equal((await scan()).statusCode, 503)
+    status = 409
+    assert.equal((await scan()).statusCode, 409)
+    const [span, clientSpan] = exporter.getFinishedSpans().filter(s => s.name === "POST " + url)
+    assert.deepEqual(span?.status, { code: SpanStatusCode.ERROR, message: "HTTP 503: Security scanning is not configured" })
+    assert.deepEqual(clientSpan?.status, { code: SpanStatusCode.OK })
+    assert.equal(clientSpan?.attributes["moyai.gateway.error_detail"], "Reload the latest revision")
   })
 
   it("preserves explicit ERROR status set inside withSpan on normal return", async () => {

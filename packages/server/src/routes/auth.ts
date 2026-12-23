@@ -1,6 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
-import type { AuthOptions } from "@moyai/shared"
+import {
+  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, SessionPreferenceSchema,
+  type AuthOptions,
+} from "@moyai/shared"
+import { sealSignIn } from "@moyai/shared/desktop-sign-in"
 import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
 import { clearSessionCookie, getRequestUser, setSessionCookie } from "../auth/auth.js"
@@ -8,7 +12,9 @@ import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accoun
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
-import { ModelPreferenceInput, preferredModel, rememberModel } from "../session-defaults.js"
+import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
+import { readResponsePreference, ResponsePreferenceText, writeResponsePreference } from "../response-preferences.js"
+import type { ProfileStore } from "../profiles.js"
 import { teamAlias } from "../team-aliases.js"
 
 export const Password = z.string().min(MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters.`).max(256)
@@ -17,6 +23,8 @@ export const DisplayName = z.string().trim().min(1).max(160)
 
 const Setup = z.object({ name: DisplayName, email: Email, password: Password })
 const SignIn = z.object({ email: z.string().max(254), password: z.string().max(256) })
+const ResponsePreferenceInput = z.object({ accountId: z.string().min(1), text: ResponsePreferenceText.nullable() }).strict()
+const SessionPreferenceInput = z.object({ accountId: z.string().min(1), choice: SessionPreferenceSchema.nullable() }).strict()
 
 export interface AuthRouteOptions {
   login?: SessionLogin
@@ -25,9 +33,10 @@ export interface AuthRouteOptions {
   skillsEnabled?: boolean
   gatewaySettings?: GatewaySettings
   store?: Store
+  profiles?: ProfileStore
 }
 
-export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store }: AuthRouteOptions = {}): void {
+export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { login, accounts, sso, skillsEnabled = false, gatewaySettings, store, profiles }: AuthRouteOptions = {}): void {
   app.get("/api/health", async () => ({
     status: "ok",
     version: "2.0.0",
@@ -49,10 +58,11 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     // A password account can also sign in through SSO; capabilities follow the session, not the stored account.
     const signIn = account ? (user.subject ? "sso" as const : account.signIn) : null
     return {
-      user,
+      user: { ...user, permissions: user.permissions ?? builtInPermissions(user.role) ?? [...BASELINE_PERMISSIONS] },
       directoryId: account?.id ?? null,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
-      preferredModelId: store && await preferredModel(store, directoryId(user)),
+      sessionPreference: store && await readSessionPreference(store, account?.id ?? directoryId(user)),
+      responsePreference: store && await readResponsePreference(store, account?.id ?? directoryId(user)),
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),
@@ -64,15 +74,30 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     }
   })
 
-  if (store) app.put("/api/me/model-preference", async (request, reply) => {
+  if (store && profiles) app.put("/api/me/session-preference", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const { accountId, modelId } = ModelPreferenceInput.parse(request.body)
+    const { accountId, choice } = SessionPreferenceInput.parse(request.body)
     const owner = (await accounts?.me(user))?.id ?? directoryId(user)
-    // Another tab may have signed this browser in as someone else since the page loaded.
-    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your model." })
-    await rememberModel(store, owner, modelId)
-    return { ok: true }
+    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your default." })
+    const harnessId = choice?.kind === "harness" ? choice.id : choice?.kind === "pair" ? choice.harnessId : undefined
+    if (harnessId !== undefined && !DEFAULT_HARNESSES.some(harness => harness.id === harnessId)) {
+      return reply.status(400).send({ error: "Choose a known harness." })
+    }
+    if (choice?.kind === "profile" && !await profiles.get(user.id, choice.id)) {
+      return reply.status(400).send({ error: "Choose one of your saved profiles." })
+    }
+    await writeSessionPreference(store, owner, choice)
+    return { sessionPreference: choice }
+  })
+
+  if (store) app.put("/api/me/response-preference", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { accountId, text } = ResponsePreferenceInput.parse(request.body)
+    const owner = (await accounts?.me(user))?.id ?? directoryId(user)
+    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your preferences." })
+    return { responsePreference: await writeResponsePreference(store, owner, text) }
   })
 
   app.post("/api/auth/login", async (request, reply) => {
@@ -165,10 +190,29 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     })
   }
 
+  // Copies this browser's sign-in to the desktop app that asked for it. The reply only ever goes to
+  // a loopback address, encrypted to the app's one-time key.
+  app.post("/api/auth/desktop", { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
+    if (!getRequestUser(request, config)) return reply.status(401).send({ error: "Not authenticated" })
+    const { key, port, state } = DesktopSignInRequest.parse(request.body)
+    const accessToken = request.headers["cf-access-jwt-assertion"]
+    const cookies = [accounts?.cookie, login?.sessionCookie, ACCESS_COOKIE].flatMap(name => {
+      const value = name && (request.cookies[name]
+        ?? (name === ACCESS_COOKIE && typeof accessToken === "string" ? accessToken : undefined))
+      return name && value ? [{ name, value }] : []
+    })
+    let session: string
+    try { session = sealSignIn(cookies, key, state) }
+    catch { return reply.status(400).send({ error: "This sign-in link isn’t valid. Start again from the Moyai app." }) }
+    const url = new URL(`http://127.0.0.1:${port}/signed-in`)
+    url.search = new URLSearchParams({ state, session }).toString()
+    return reply.header("cache-control", "no-store").send({ url: url.href })
+  })
+
   app.post("/api/auth/logout", async (request, reply) => {
     if (accounts) reply.clearCookie(accounts.cookie, { path: "/", secure: accounts.cookieOptions.secure })
     if (login) await endSsoSession(request, reply)
-    else if (!accounts) clearSessionCookie(reply)
+    else if (!accounts) clearSessionCookie(reply, config)
     return { ok: true }
   })
 }

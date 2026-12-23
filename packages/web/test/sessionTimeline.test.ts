@@ -4,12 +4,31 @@ import type { SessionEvent } from "@moyai/shared"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionActivity } from "../src/components/SessionActivity"
+import { TaskNotice, taskDuration } from "../src/components/TaskNotice"
 import { createSessionTimeline, lastUserPrompt, MAX_TOOL_CARDS, sessionTimeline, toolLabel } from "../src/components/sessionTimeline"
 import { subscribeSessionEvents, subscribeSessions, type StreamState } from "../src/v2-api"
+import { previewAddress, relativeDocumentPath, tabFromHash, tabHref } from "../src/components/artifactTabs"
 
 function event(kind: SessionEvent["kind"], payload: SessionEvent["payload"], runId: string | null = "run"): SessionEvent {
   return { id: crypto.randomUUID(), kind, payload, runId, sessionId: "sample", seq: 1, createdAt: new Date().toISOString() }
 }
+
+test("publications yield clickable tab data without raw tool results", () => {
+  const artifact = { id: crypto.randomUUID(), name: "notes.md", path: "reports/notes.md", size: 12 }
+  const preview = { id: `${"a".repeat(32)}-${"b".repeat(16)}`, name: "App", port: 3000 }
+  const events = sessionTimeline([
+    event("artifact_published", artifact),
+    event("preview_published", { ...preview, port: 8788 }),
+    event("preview_published", preview),
+  ])
+  assert.deepEqual(events.map(item => item.kind), ["artifact", "preview"])
+  const tab = { kind: "artifact" as const, id: artifact.id, name: artifact.name }
+  assert.equal(tabFromHash(new URL(tabHref("sess-test", tab), "https://moyai.test").hash)?.id, artifact.id)
+  assert.equal(relativeDocumentPath("../images/diagram%201.png", artifact.path), "images/diagram 1.png")
+  assert.equal(relativeDocumentPath("%", artifact.path), undefined)
+  assert.equal(previewAddress("/details?tab=1", "https://preview.example.test"), "https://preview.example.test/details?tab=1")
+  assert.equal(previewAddress("//outside.example.test", "https://preview.example.test"), undefined)
+})
 
 test("shows gateway pages from older replies and promotes republished pages without duplicates", () => {
   const first = crypto.randomUUID(), second = crypto.randomUUID()
@@ -24,6 +43,33 @@ test("shows gateway pages from older replies and promotes republished pages with
   assert.deepEqual(timeline.snapshot().artifacts[0], [second, publish.id])
   timeline.append(refresh)
   assert.deepEqual(timeline.snapshot().artifacts, [[first, refresh.id], [second, publish.id], [linked, reply.id]])
+  assert.deepEqual(timeline.snapshot().items.map(item => item.kind === "page" ? item.artifactId : item.kind),
+    ["message", "message", second, "message", linked, first])
+})
+
+test("a linked page follows the message that linked it, not later messages or prompts", () => {
+  const id = crypto.randomUUID()
+  const kinds = (events: SessionEvent[]) => sessionTimeline(events).map(item => item.kind === "message" ? item.text : item.kind)
+  const link = "See /artifacts/" + id
+  assert.deepEqual(kinds([event("assistant_message", { text: "Done", segments: [link, "Done"] })]), [link, "page", "Done"])
+  assert.deepEqual(kinds([
+    event("assistant_delta", { text: link }), event("user_message", { text: "Next" }, "queued"),
+    event("assistant_message", { text: link }),
+  ]), [link, "page", "Next"])
+  const start = link.slice(0, -20), end = link.slice(-20)
+  assert.deepEqual(kinds([
+    event("assistant_delta", { text: start }), event("user_message", { text: "Next" }, "queued"),
+    event("assistant_delta", { text: end }), event("assistant_message", { text: link }),
+  ]), [start, "Next", end, "page"])
+  assert.deepEqual(kinds([
+    event("assistant_delta", { text: "Saved under /artifacts/" }), event("tool_call", { callId: "a", name: "read" }),
+    event("assistant_message", { text: id + " is the run." }),
+  ]), ["Saved under /artifacts/", "activity", id + " is the run."], "separate replies never form a link")
+  for (const source of [{ sourceRunId: "first" }, {}]) assert.deepEqual(kinds([
+    event("assistant_message", { ...source, text: start }, null), event("user_message", { text: "Next" }, null),
+    event("assistant_message", { ...(source.sourceRunId && { sourceRunId: "second" }), text: end }, null),
+    event("assistant_message", { text: link }, "third"),
+  ]), [start, "Next", end, link, "page"], "copied turns stay separate")
 })
 
 test("keeps links from visible streamed text after interruption or failure", () => {
@@ -52,6 +98,20 @@ test("a generated image appears once between activity and the final response", (
   assert.ok(linked[0].kind === "image" && linked[0].sessionId === "original")
 })
 
+test("a file shown with send_file appears inline once, and malformed payloads are dropped", () => {
+  const file = { name: `${crypto.randomUUID()}.mp4`, kind: "video", mimeType: "video/mp4", size: 2048, filename: "demo.mp4", text: "5s demo" }
+  const shared = event("shared_file", file)
+  const result = sessionTimeline([
+    event("tool_call", { callId: "a", name: "mcp__publications__send_file" }),
+    shared, event("shared_file", { ...file, name: "../private.mp4" }), event("shared_file", { ...file, mimeType: "text/html" }),
+    event("shared_file", file),
+    event("tool_result", { callId: "a", output: "" }),
+    event("assistant_message", { text: "Here it is" }),
+  ])
+  assert.deepEqual(result.map(entry => entry.kind), ["activity", "media", "message"])
+  assert.deepEqual(result[1], { kind: "media", id: shared.id, sessionId: shared.sessionId, file })
+})
+
 test("shows the result and continuation without an automatic user bubble", () => {
   const prompt = event("user_message", { text: "Check the tests." }, "original")
   const result = event("task_result", { taskId: "child", text: "Tests passed." }, null)
@@ -64,6 +124,24 @@ test("shows the result and continuation without an automatic user bubble", () =>
   assert.equal(snapshot.lastUserMessageId, prompt.id)
   assert.equal(snapshot.completedTurn, response.id)
   assert.deepEqual(snapshot.items.map(item => item.kind === "message" && item.event.id), [prompt.id, result.id, response.id])
+})
+
+test("a finished child shows one line with its run time, not its report", () => {
+  const started = { ...event("task_started", { taskId: "child", title: "Docs PR" }, null), createdAt: "2026-01-01T00:00:00.000Z" }
+  const result = { ...event("task_result", { taskId: "child", title: "Docs PR", status: "completed", text: "CHILD REPORT" }, null), createdAt: "2026-01-01T00:05:42.000Z" }
+  const [item] = sessionTimeline([started, result])
+  assert.ok(item.kind === "message" && item.event.id === result.id)
+  assert.equal(item.taskStartedAt, started.createdAt)
+  const html = renderToStaticMarkup(createElement(TaskNotice, { event: result, startedAt: item.taskStartedAt, onOpen: () => {} }))
+  assert.match(html, /^<button[^>]*>.*Agent.*“Docs PR”.*finished.*· 5m 42s/)
+  assert.doesNotMatch(html, /CHILD REPORT/)
+  assert.match(html, /<strong title="Docs PR">/)
+  const failed = renderToStaticMarkup(createElement(TaskNotice, { event: { ...result, payload: { ...result.payload, status: "failed", automationId: "a" } } }))
+  assert.match(failed, /^<div[^>]*>.*Automation.*“Docs PR”.*failed/)
+  assert.doesNotMatch(failed, /·/)
+  assert.match(renderToStaticMarkup(createElement(TaskNotice, { event: started })), /Agent.*“Docs PR”.*started/)
+  assert.equal(taskDuration("2026-01-01T00:00:00Z", "2026-01-01T02:03:09Z"), "2h 3m")
+  assert.equal(taskDuration("2026-01-01T00:00:00Z", "2026-01-01T00:00:09Z"), "9s")
 })
 
 test("exposes turn completion even without a running status event", () => {
@@ -194,7 +272,8 @@ test("keeps a commandless read label when the result adds execution diagnostics"
 
 function rows(events: SessionEvent[]) {
   return sessionTimeline(events).map(item => item.kind === "activity"
-    ? item.tools.map(step => step.name) : item.kind === "message" ? item.text : item.name)
+    ? item.tools.map(step => step.name) : item.kind === "message" ? item.text
+      : item.kind === "artifact" ? item.artifact.name : item.kind === "preview" ? item.preview.name : item.kind === "page" ? item.artifactId : item.kind === "media" ? item.file.filename : item.name)
 }
 
 test("progress stays between the tools that prompted it and the answer appears once", () => {
@@ -820,4 +899,26 @@ test("recalls the newest prompt the user sent from this UI", () => {
   timeline.append(event("user_message", { text: "From Slack", slack: { channel: "C1" } }, "third"))
   timeline.append(event("user_message", { text: "Continue.", automatic: true }, "fourth"))
   assert.equal(lastUserPrompt(timeline.snapshot()), "Second prompt")
+})
+
+test("narration from a turn without deltas stays between its tool calls", () => {
+  const tool = (callId: string) => event("tool_call", { callId, name: "Run command" })
+  const done = (segments: string[]) => event("assistant_message", { text: segments.at(-1), segments })
+  const shape = (events: SessionEvent[]) => sessionTimeline(events)
+    .map(item => item.kind === "message" ? item.text : item.kind)
+  const segments = ["Checking.", "Found it.", "Done."]
+  // Before: a personal-secret turn stored no text until completion.
+  assert.deepEqual(shape([tool("a"), tool("b"), done(segments)]), ["activity", ...segments])
+  // Each complete message now arrives in order with the tool calls.
+  assert.deepEqual(shape([
+    event("assistant_segment", { text: "Checking." }), tool("a"),
+    event("assistant_segment", { text: "Found it." }), tool("b"),
+    event("assistant_segment", { text: "Done." }), done(segments),
+  ]), ["Checking.", "activity", "Found it.", "activity", "Done."])
+  // Identical narration separated by a tool call is a new message, not a duplicate.
+  assert.deepEqual(shape([
+    event("assistant_segment", { text: "Checking." }), tool("a"),
+    event("assistant_segment", { text: "Checking." }), tool("b"),
+    event("assistant_segment", { text: "Done." }), done(["Checking.", "Checking.", "Done."]),
+  ]), ["Checking.", "activity", "Checking.", "activity", "Done."])
 })

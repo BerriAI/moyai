@@ -3,6 +3,12 @@ export const WORKLOAD_SUBJECT_KEYS = ["user_id", "user_email", "team_id", "sessi
 export type WorkloadSubjectKey = (typeof WORKLOAD_SUBJECT_KEYS)[number]
 export const DEFAULT_WORKLOAD_SUBJECT_KEYS: readonly WorkloadSubjectKey[] = ["user_id"]
 
+export const WORKLOAD_IDENTITY_DENIALS = {
+  not_session_owner: "Workload identity grant withheld: the session owner must start the cloud operation, or you can start your own session.",
+  unavailable_for_turn: "No workload identity grant was issued for this turn.",
+} as const
+export type WorkloadIdentityDenial = keyof typeof WORKLOAD_IDENTITY_DENIALS
+
 export const WORKLOAD_TARGET_PROVIDERS = ["aws", "gcp", "vault", "custom"] as const
 export type WorkloadTargetProvider = (typeof WORKLOAD_TARGET_PROVIDERS)[number]
 

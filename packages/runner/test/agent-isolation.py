@@ -6,9 +6,9 @@ import tempfile
 import time
 
 
-def run_as_runner(*args, **kwargs):
+def run_as_runner(*args, timeout=10, **kwargs):
     return subprocess.run(
-        args, user=1000, group=1000, extra_groups=[], timeout=10, check=True, **kwargs
+        args, user=1000, group=1000, extra_groups=[], timeout=timeout, check=True, **kwargs
     )
 
 
@@ -49,6 +49,7 @@ print("UID teardown killed the setsid double-fork child and wiped its private ho
 run_as_runner("node", "--input-type=module", "-e", """
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
+import { once } from "node:events"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 import { Display } from "/app/packages/runner/dist/computer/display.js"
@@ -56,11 +57,23 @@ const exec = promisify(execFile)
 Display.prototype.page = async () => {}
 const desktop = await Display.start()
 try {
-  await desktop.launchAgentApp("mousepad", ["--disable-server"])
+  const mousepad = await desktop.launchAgentApp("mousepad", ["--disable-server"], "inherit")
+  const search = new AbortController()
+  const exited = (code, signal) => new Error(`Mousepad exited before opening a window (${signal ?? `exit ${code}`})`)
   let window
-  for (let i = 0; i < 50 && !window; i++) {
-    window = (await desktop.run("xdotool", "search", "--onlyvisible", "--class", "mousepad").catch(() => "")).trim().split("\\n")[0]
-    if (!window) await new Promise(resolve => setTimeout(resolve, 50))
+  try {
+    if (mousepad.exitCode !== null || mousepad.signalCode) throw exited(mousepad.exitCode, mousepad.signalCode)
+    const { stdout } = await Promise.race([
+      once(mousepad, "exit", { signal: search.signal }).then(([code, signal]) => { throw exited(code, signal) }),
+      exec("xdotool", ["search", "--sync", "--limit", "1", "--onlyvisible", "--class", "mousepad"], {
+        env: desktop.env, timeout: 30_000, signal: search.signal,
+      }).catch(error => {
+        throw new Error(error.killed ? "Mousepad did not open a window within 30 seconds" : "Could not look up the Mousepad window", { cause: error })
+      }),
+    ])
+    window = stdout.trim()
+  } finally {
+    search.abort()
   }
   assert.ok(window, "the isolated editor must open on the shared display")
   const { stdout } = await exec("xprop", ["-id", window, "_NET_WM_PID"], { env: desktop.env })
@@ -72,7 +85,7 @@ try {
 } finally {
   await desktop.close()
 }
-""")
+""", timeout=55)
 print("Agent-controlled Mousepad opens on the shared desktop and runs as UID 1001")
 
 with tempfile.TemporaryDirectory(dir="/workspace") as workspace, tempfile.TemporaryDirectory(dir="/workspace") as restored:
@@ -84,39 +97,108 @@ with tempfile.TemporaryDirectory(dir="/workspace") as workspace, tempfile.Tempor
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { access, writeFile } from "node:fs/promises"
+import { access, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { pathToFileURL } from "node:url"
 import { resetAgent } from "/app/packages/runner/dist/agent-isolation.js"
-import { createWorkspaceBundle, extractWorkspaceBundle, restoreNativeState } from "/app/packages/runner/dist/workspace.js"
+import { createWorkspaceBundle, extractWorkspaceBundle, extractWorkspaceStream, restoreNativeState, streamBundle } from "/app/packages/runner/dist/workspace.js"
 const workspace = process.argv[1]
 const exec = promisify(execFile)
 const agent = (command, ...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", command, ...args])
 const sessionFile = "/home/moyai-agent/.codex/sessions/conversation.jsonl"
+const copilotSession = "/home/moyai-agent/.copilot/session-state/conversation/state.json"
+const copilotConfig = "/home/moyai-agent/.copilot/config.json"
 const alice = randomBytes(32).toString("base64url")
 const bob = randomBytes(32).toString("base64url")
-await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions")
-await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json")
+await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions", "/home/moyai-agent/.copilot/session-state/conversation")
+await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json", copilotSession, copilotConfig)
 await writeFile(join(workspace, "shared.txt"), "shared work")
 await resetAgent({ preserveHome: true })
 await agent("/usr/bin/test", "-f", sessionFile)
-await createWorkspaceBundle(workspace, [".codex"], async bundle => {
+await createWorkspaceBundle(workspace, [".codex", ".copilot"], async bundle => {
   const { stdout } = await exec("tar", ["-tzf", bundle.path])
-  assert.doesNotMatch(stdout, /conversation.jsonl|auth.json/)
+  assert.doesNotMatch(stdout, /conversation.jsonl|auth.json|state.json|config.json/)
+  assert.equal(stdout.split("\\n")[0], ".moyai-private-native-state-v1")
   await resetAgent()
   assert.equal(await restoreNativeState(bundle, bob), false)
   await assert.rejects(agent("/usr/bin/test", "-e", sessionFile))
   assert.equal(await restoreNativeState(bundle, alice), true)
   await agent("/usr/bin/test", "-f", sessionFile)
+  await agent("/usr/bin/test", "-f", copilotSession)
   await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
+  await assert.rejects(agent("/usr/bin/test", "-e", copilotConfig))
   const restored = process.argv[2]
   await extractWorkspaceBundle(restored, bundle, true)
   await access(join(restored, "shared.txt"))
+  await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
+  await rm(join(restored, "shared.txt"))
+  await resetAgent()
+  const result = await streamBundle(pathToFileURL(bundle.path).href, new Set(), body => extractWorkspaceStream(restored, body, alice))
+  assert.equal(result.nativeRestored, true)
+  assert.equal(result.bytes, bundle.bytes)
+  await access(join(restored, "shared.txt"))
+  await agent("/usr/bin/test", "-f", sessionFile)
+  await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
   await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
 }, undefined, alice)
 await resetAgent()
 """, workspace, restored)
 print("Checkpoint restores encrypted native state only for its original principal")
+
+with tempfile.TemporaryDirectory() as bin_dir, tempfile.TemporaryDirectory(dir="/workspace") as workspace:
+    Path(bin_dir).chmod(0o755)
+    os.chown(workspace, 1000, 1000)
+    Path(workspace).chmod(0o2775)
+    tar = Path(bin_dir) / "tar"
+    tar.write_text(f'#!/bin/sh\nsleep 5 &\necho "$$ $!" > "{workspace}/archive-pids"\nwait\n')
+    tar.chmod(0o755)
+    run_as_runner("node", "--input-type=module", "-e", r"""
+import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+import { DEFAULT_HARNESSES, RUNNER_TURN_SCOPE_HEADER } from "@moyai/shared"
+import { AcpBridge } from "/app/packages/runner/dist/acp-bridge.js"
+import { createRunnerApp } from "/app/packages/runner/dist/index.js"
+const [workspaceDir, bin] = process.argv.slice(1)
+process.env.PATH = bin + ":" + process.env.PATH
+AcpBridge.prototype.runTurn = async (_request, _dir, _signal, emit) => {
+  emit({ type: "complete", text: "admitted", blankFinal: false })
+}
+const app = createRunnerApp({ workspaceDir, computer: false })
+try {
+  const { turnAdmissionScope } = (await app.inject("/activity")).json()
+  const headers = { [RUNNER_TURN_SCOPE_HEADER]: turnAdmissionScope }
+  const ownership = { sessionId: "session", writerEpoch: 1 }
+  const checkpoint = await app.inject({ method: "POST", url: "/checkpoint", headers, payload: {
+    ...ownership, archiveBudgetMs: 1_000, uploadUrl: pathToFileURL(join(workspaceDir, "bundle")).href,
+  } })
+  assert.equal(checkpoint.statusCode, 500, checkpoint.body)
+  assert.match(checkpoint.json().error, /timeout|timed out/i)
+  const pids = (await readFile(join(workspaceDir, "archive-pids"), "utf8")).trim().split(" ")
+  assert.equal(pids.length, 2)
+  for (const pid of pids) {
+    const status = await readFile(`/proc/${pid}/stat`, "utf8").catch(error => {
+      if (error.code !== "ENOENT") throw error
+    })
+    if (status) assert.match(status, /\) Z /, `isolated archive process ${pid} is still live`)
+  }
+  const runId = "after-checkpoint"
+  const turn = await app.inject({ method: "POST", url: "/turns", headers, payload: {
+    ...ownership, runId, prompt: "report workspace", modelId: "model",
+    harness: DEFAULT_HARNESSES.find(h => h.id === "custom"),
+    gatewayBaseUrl: "https://gateway.example", gatewayApiKey: "",
+    attribution: { "x-moyai-user-id": "user", "x-moyai-session-id": "session",
+      "x-moyai-run-id": runId, "x-moyai-harness-id": "custom" },
+  } })
+  assert.equal(turn.statusCode, 200, turn.body)
+  assert.match(turn.body, /"type":"complete"/)
+} finally {
+  await app.close()
+}
+""", workspace, bin_dir)
+print("Checkpoint timeout stops isolated tar and its child before admitting the next turn")
 
 with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir="/workspace") as restore:
     source = Path(tmp)
@@ -171,7 +253,7 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { openAttachment } from "/app/packages/runner/dist/attachments.js"
-import { checkoutChanges, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
+import { checkoutChanges, exportLocalHandoff, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
 import { createWorkspaceBundle } from "/app/packages/runner/dist/workspace.js"
 const root = process.argv[1]
 const exec = promisify(execFile)
@@ -184,6 +266,22 @@ assert.equal((await workspaceRepositories(root, "repo")).repositories[0]?.dirty,
 assert.ok(await checkoutChanges(root, "repo"))
 assert.match((await workspaceFilePatch(root, "repo", "tracked")).toString(), /changed-again/)
 const checkout = join(root, "repo")
+const gitInCheckout = (...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", "/usr/bin/git", ...args], { cwd: checkout })
+const base = (await gitInCheckout("rev-parse", "HEAD")).stdout.trim()
+const branch = (await gitInCheckout("branch", "--show-current")).stdout.trim()
+await gitInCheckout("add", "tracked")
+await gitInCheckout("-c", "user.name=Example", "-c", "user.email=example@example.test", "commit", "-qm", "local change")
+const commit = (await gitInCheckout("rev-parse", "HEAD")).stdout.trim()
+const objects = join(checkout, ".git", "objects")
+await agent("/usr/bin/chmod", "0700", objects)
+try {
+  await assert.rejects(readFile(join(objects, commit.slice(0, 2), commit.slice(2))), { code: "EACCES" })
+  const patch = await exportLocalHandoff(root, { path: "repo", repository: "example/repo", branch, base, commit })
+  const lines = patch.toString().split(String.fromCharCode(10))
+  assert.ok(lines.includes("-initial") && lines.includes("+changed-again"))
+} finally {
+  await agent("/usr/bin/chmod", "0755", objects)
+}
 const privateDir = join(root, "runner-only")
 await mkdir(privateDir, { mode: 0o700 })
 const privateFile = join(privateDir, "file")

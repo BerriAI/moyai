@@ -3,14 +3,16 @@ import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { describe, it } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
 import Fastify from "fastify"
-import { RunSchema, SessionSchema } from "@moyai/shared"
+import { z } from "zod"
+import { githubToolActions, matchesGitHubToolErrorClass, RunnerGitPushConflictReason, RunSchema, SessionSchema, TOOL_ERROR_CLASS_PREFIX, type GitHubToolAction } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { CredentialBroker } from "../credentials/broker.js"
 import { MemoryStore } from "../db/store.js"
-import { GitHubAccess } from "../github.js"
+import { GitHubAccess, GitHubAccessError, GitHubApiError, GitHubToolGuidanceError } from "../github.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { registerCredentialRoutes } from "./credentials.js"
 import { registerDelegation } from "./delegation.js"
+import { githubToolFailure } from "./github-tools.js"
 
 const { privateKey } = generateKeyPairSync("rsa", {
   modulusLength: 2048,
@@ -359,6 +361,68 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(requests.length, before)
   })
 
+  it("classifies workflow run, merge and close failures without changing successful tool results", async t => {
+    let override: Response | undefined
+    const { app, run, mcpToken, requests } = await createLiveFixture(path =>
+      /\/actions\/runs$|\/pulls\/10(?:\/merge)?$|^\/graphql$/.test(path) ? override : undefined)
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    const pull = { repository, prNumber: 10 }
+    const call = (action: string, args: Record<string, unknown>, error?: string, guidance = "") =>
+      callMcpTool(app, run.id, mcpToken, "github_" + action, args,
+        error && new RegExp("^Moyai tool error: github\\." + action + "_" + error + "\n" + guidance) || undefined)
+
+    override = json({ workflow_runs: [] })
+    assert.deepEqual(await call("workflow_runs", { repository }), [])
+    for (const [action, status, reason] of [
+      ["workflow_runs", 403, "access_denied"], ["workflow_runs", 429, "rate_limited"],
+      ["workflow_runs", 502, "unavailable"], ["merge_pr", 405, "not_mergeable"],
+      ["merge_pr", 409, "conflict"], ["close_pr", 404, "not_found"], ["close_pr", 422, "validation_failed"],
+    ] as const) {
+      override = json({ message: "Private upstream detail" }, status)
+      await call(action, action === "workflow_runs" ? { repository } : pull, `http_${status}_${reason}`)
+    }
+    override = new Response(null, { status: 403, headers: { "x-ratelimit-remaining": "0" } })
+    await call("workflow_runs", { repository }, "http_403_rate_limited")
+    override = json({ message: "You have exceeded a secondary rate limit." }, 403)
+    await call("workflow_runs", { repository }, "http_403_rate_limited")
+    const before = requests.length
+    await call("workflow_runs", { repository, action: "rerun" }, "invalid_arguments", ".*runId is required to rerun a workflow")
+    await call("workflow_runs", { repository, action: "dispatch" }, "invalid_arguments", ".*workflowId and ref are required to dispatch a workflow")
+    await call("close_pr", { ...pull, repository: "Example/other" }, "repo_outside_grant")
+    assert.equal(requests.length, before)
+  })
+
+  it("classifies GraphQL errors for auto-merge even when the HTTP status is 200", async t => {
+    let type = ""
+    const { app, run, mcpToken } = await createLiveFixture(path => path === "/graphql"
+      ? json({ errors: [{ type, message: "Private upstream detail" }] }) : undefined)
+    t.after(() => app.close())
+    for (const [error, reason] of [
+      ["FORBIDDEN", "access_denied"], ["NOT_FOUND", "not_found"], ["RATE_LIMITED", "rate_limited"],
+      ["UNPROCESSABLE", "validation_failed"],
+    ]) {
+      type = error!
+      await callMcpTool(app, run.id, mcpToken, "github_merge_pr",
+        { repository: "Example/repo-1", prNumber: 10, autoMerge: true },
+        new RegExp("^Moyai tool error: github\\.merge_pr_http_200_" + reason + "\n"))
+    }
+  })
+
+  it("reports safe status and reason for issue comments and reviews", async t => {
+    const privateDetail = randomBytes(24).toString("base64url")
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/issues/5/comments")) return json({ message: privateDetail }, 422)
+      if (path.endsWith("/pulls/10/reviews")) return json({ message: privateDetail }, 503)
+    })
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_issue", { repository, issueNumber: 5, body: "Tracking" },
+      /^Moyai tool error: github\.comment_on_issue_http_422_validation_failed\nGitHub HTTP 422: validation_failed\. GitHub rejected the request as invalid\. Check the arguments against the GitHub API requirements\.$/)
+    await callMcpTool(app, run.id, mcpToken, "github_submit_pr_review", { repository, prNumber: 10, event: "COMMENT", body: "Review" },
+      /^Moyai tool error: github\.submit_pr_review_http_503_unavailable\nGitHub HTTP 503: unavailable\. GitHub returned a server error\. Try again shortly\.$/)
+  })
+
   it("fails polling when either check source is unreadable, even if the other is green", async t => {
     const { app, run, mcpToken } = await createLiveFixture(path => {
       if (path.endsWith("/check-runs") && !path.includes("/missing/")) return json({ message: "Forbidden" }, 403)
@@ -366,13 +430,63 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     })
     t.after(() => app.close())
     const repository = "Example/repo-1"
-    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 10, wait: "all" }, /403.*Forbidden/)
-    await callMcpTool(app, run.id, mcpToken, "github_commit_checks", { repository, ref: "missing", wait: "all" }, /404.*Missing commit/)
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 10, wait: "all" }, /GitHub HTTP 403: access_denied\./)
+    await callMcpTool(app, run.id, mcpToken, "github_commit_checks", { repository, ref: "missing", wait: "all" }, /GitHub HTTP 404: not_found\./)
     const view = await callMcpTool(app, run.id, mcpToken, "github_view_pr", { repository, prNumber: 10 })
     assert.equal(view.number, 10)
     assert.equal(view.checks, null)
     assert.deepEqual(view.unavailable, ["checks"])
     assert.equal(view.reviewThreads[0].id, "PRRT_1")
+  })
+
+  it("returns safe classes for pull request checks failures", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/pulls/404")) return json({ message: "Not Found" }, 404)
+      if (path.includes("/check-runs")) return json({ message: "Forbidden" }, 403)
+    })
+    t.after(() => app.close())
+    const repository = "Example/repo-1"
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 10, wait: "all" },
+      /^Moyai tool error: github\.pr_checks_http_403_access_denied\nGitHub HTTP 403: access_denied\. GitHub denied access\. Check your repository permissions and the GitHub App installation\.$/)
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository: "Example/other", prNumber: 10 },
+      /^Moyai tool error: github\.pr_checks_repo_outside_grant\n.*outside the run's GitHub grant/)
+    await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository, prNumber: 404 },
+      /^Moyai tool error: github\.pr_checks_http_404_not_found\nGitHub HTTP 404: not_found\. GitHub could not find the target\. Check the repository, number, or ref\.$/)
+  })
+
+  it("classifies GitHub tool connection failures without returning exception text", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/issues/21/comments")) throw new TypeError("Private connection detail")
+      return undefined
+    })
+    t.after(() => app.close())
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_issue",
+      { repository: "Example/repo-1", issueNumber: 21, body: "Comment" },
+      /^Moyai tool error: github\.comment_on_issue_github_transport_error\nGitHub operation failed: github_transport_error\. GitHub could not be reached\. Try again shortly\.$/)
+  })
+
+  it("distinguishes GitHub primary and secondary rate limits from denied access", async t => {
+    const responses = [
+      { message: "Forbidden", headers: { "x-ratelimit-remaining": "0" } },
+      { message: "Forbidden", headers: { "retry-after": "30" } },
+      { message: "You have exceeded a secondary rate limit.", headers: {} },
+      { message: "Abuse detection triggered.", headers: {} },
+    ]
+    let failure = responses[0]!
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (!path.includes("/check-runs")) return
+      const response = json({ message: failure.message }, 403)
+      for (const [name, value] of Object.entries(failure.headers)) {
+        if (value !== undefined) response.headers.set(name, value)
+      }
+      return response
+    })
+    t.after(() => app.close())
+    for (const response of responses) {
+      failure = response
+      await callMcpTool(app, run.id, mcpToken, "github_pr_checks", { repository: "Example/repo-1", prNumber: 10 },
+        /^Moyai tool error: github\.pr_checks_http_403_rate_limited\nGitHub HTTP 403: rate_limited\. GitHub rate limit reached\. Wait before retrying\.$/)
+    }
   })
 
   it("counts the PR lookup toward the 240-second cap without rejecting longer timeouts", async t => {
@@ -406,6 +520,36 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(polls, 1)
   })
 
+  it("does not start a new commit poll when the deadline timer wakes early", async t => {
+    let markFirstPoll!: () => void
+    const firstPoll = new Promise<void>(resolve => { markFirstPoll = resolve })
+    let polls = 0
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (path.endsWith("/check-runs") && ++polls === 1) {
+        markFirstPoll()
+        return json({ check_runs: [{ status: "in_progress" }] })
+      }
+    })
+    t.after(() => app.close())
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const startedAt = Date.now()
+    const now = t.mock.method(Date, "now", () => startedAt)
+    const result = callMcpTool(app, run.id, mcpToken, "github_commit_checks", {
+      repository: "Example/repo-1", ref: "main", wait: "all", timeoutSeconds: 1,
+    })
+    await firstPoll
+    await new Promise<void>(resolve => setImmediate(resolve))
+    now.mock.mockImplementation(() => startedAt + 999)
+    t.mock.timers.tick(1000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    now.mock.mockImplementation(() => startedAt + 1000)
+    t.mock.timers.tick(1)
+    const snapshot = await result
+    assert.equal(snapshot.pending, true)
+    assert.equal(snapshot.timedOut, true)
+    assert.equal(polls, 1)
+  })
+
   it("returns the last pending PR snapshot when a subsequent poll stalls", async t => {
     let polls = 0
     const { app, run, mcpToken } = await createLiveFixture((path, _body, init) => {
@@ -435,7 +579,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     t.after(() => app.close())
     await callMcpTool(app, run.id, mcpToken, "github_pr_checks", {
       repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds: 60, pollIntervalSeconds: 2,
-    }, /^GitHub request timed out$/)
+    }, /^Moyai tool error: github\.pr_checks_github_timeout\nGitHub operation failed: github_timeout\. GitHub (?:timed out|could not be reached)\. Try again shortly\.$/)
     assert.equal(polls, 2)
   })
 
@@ -467,6 +611,55 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(lookupFinished, false)
   })
 
+  for (const { timeoutSeconds, abortAfterMs, timedOut } of [
+    { timeoutSeconds: 3, abortAfterMs: 1_000, timedOut: true },
+    { timeoutSeconds: 60, abortAfterMs: 30_000, timedOut: false },
+  ]) {
+    it(`distinguishes a later poll timer expiring early with a ${timeoutSeconds}s deadline`, async t => {
+      let markFirstPoll!: () => void
+      const firstPoll = new Promise<void>(resolve => { markFirstPoll = resolve })
+      let polls = 0
+      let stalledLookups = 0
+      const { app, run, mcpToken } = await createLiveFixture(path => {
+        if (path.endsWith("/check-runs") && ++polls === 1) {
+          markFirstPoll()
+          return json({ check_runs: [{ id: 901, status: "in_progress" }] })
+        }
+        if (path.endsWith("/installation") && polls === 1) {
+          stalledLookups++
+          return new Promise<Response>(() => {})
+        }
+      })
+      t.after(() => app.close())
+      t.mock.timers.enable({ apis: ["setTimeout"] })
+      const startedAt = Date.now()
+      const pollStart = startedAt + 2_000
+      const now = t.mock.method(Date, "now", () => startedAt)
+      const controller = new AbortController()
+      const timeout = AbortSignal.timeout
+      t.mock.method(AbortSignal, "timeout", (ms: number) =>
+        Date.now() === pollStart && ms === abortAfterMs ? controller.signal : timeout(ms))
+      const result = callMcpTool(app, run.id, mcpToken, "github_pr_checks", {
+        repository: "Example/repo-1", prNumber: 10, wait: "all", timeoutSeconds, pollIntervalSeconds: 2,
+      }, timedOut ? undefined : /^Moyai tool error: github\.pr_checks_github_timeout\nGitHub operation failed: github_timeout\. GitHub (?:timed out|could not be reached)\. Try again shortly\.$/)
+      await Promise.race([firstPoll, result])
+      await new Promise<void>(resolve => setImmediate(resolve))
+      now.mock.mockImplementation(() => pollStart)
+      t.mock.timers.tick(2_000)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      assert.equal(stalledLookups, 2)
+      now.mock.mockImplementation(() => pollStart + abortAfterMs - 1)
+      controller.abort(new DOMException("Timed out waiting for GitHub", "TimeoutError"))
+      const snapshot = await result
+      if (timedOut) {
+        assert.equal(snapshot.pending, true)
+        assert.equal(snapshot.timedOut, true)
+        assert.equal(snapshot.checkRuns[0].id, 901)
+      }
+      assert.equal(polls, 1)
+    })
+  }
+
   describe("GitHub Actions job log downloads", () => {
     const args = { repository: "Example/repo-1", jobId: 901 }
     const jobPath = "/repos/Example/repo-1/actions/jobs/901/logs"
@@ -496,7 +689,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
         return undefined
       })
       t.after(() => app.close())
-      await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args, /GitHub API request failed: TypeError: fetch failed/)
+      await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args, /github\.ci_job_logs_api_transport_error\n/)
     })
 
     it("preserves non-redirect GitHub API errors", async t => {
@@ -504,7 +697,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
         if (path === jobPath) return json({ message: "Not Found" }, 404)
       })
       t.after(() => app.close())
-      await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args, /GitHub API error \(404\): Not Found/)
+      await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args, /github\.ci_job_logs_http_404_not_found\nGitHub HTTP 404: not_found\. GitHub could not find the target\. Check the repository, number, or ref\.$/)
     })
 
     it("reports network errors on the download hop without exposing signed URLs", async t => {
@@ -513,7 +706,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       })
       t.after(() => app.close())
       await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args,
-        /^(?!.*(?:job\.log|sig=|redacted-test-token))GitHub job log download failed on logs\.example\.com: TypeError: fetch failed/)
+        /^Moyai tool error: github\.ci_job_logs_log_download_transport_error\nGitHub operation failed: log_download_transport_error\. GitHub job log download failed\. Try again shortly\.$/)
     })
 
     it("reports HTTP failures on the download hop without exposing signed URLs", async t => {
@@ -521,7 +714,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
         json({ message: downloadUrl }, 503))
       t.after(() => app.close())
       await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args,
-        /^GitHub job log download failed on logs\.example\.com: HTTP 503$/)
+        /^Moyai tool error: github\.ci_job_logs_http_503_log_download_failed\nGitHub HTTP 503: log_download_failed\. GitHub job log download failed\. Try again shortly\.$/)
     })
 
     it("distinguishes API and download body-read failures", async t => {
@@ -534,9 +727,9 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       }, async () => brokenBody())
       t.after(() => app.close())
       await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args,
-        /^GitHub API request failed: TypeError: connection closed$/)
+        /github\.ci_job_logs_api_transport_error\n/)
       await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", { ...args, jobId: 902 },
-        /^GitHub job log download failed on logs\.example\.com: TypeError: connection closed$/)
+        /github\.ci_job_logs_log_download_transport_error\n/)
     })
 
     it("rejects missing, malformed and non-HTTPS redirect locations", async t => {
@@ -548,7 +741,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       }, async () => assert.fail("Unexpected log download"))
       t.after(() => app.close())
       for (let i = 0; i < 3; i++) {
-        await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args, /GitHub API returned an invalid job log download URL/)
+        await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args, /github\.ci_job_logs_http_302_invalid_log_download_url\n/)
       }
     })
   })
@@ -584,7 +777,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(view.comments, null)
     assert.equal(view.reviews, null)
     assert.deepEqual(view.unavailable, ["comments", "reviews"])
-    await callMcpTool(app, run.id, mcpToken, "github_view_pr", { repository, prNumber: 11 }, /404.*Missing PR/)
+    await callMcpTool(app, run.id, mcpToken, "github_view_pr", { repository, prNumber: 11 }, /404.*not_found/)
   })
 
   it("requires GraphQL mutation confirmation and rejects errors alongside partial data", async t => {
@@ -597,10 +790,10 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     })
     t.after(() => app.close())
     const pr = { repository: "Example/repo-1", prNumber: 10 }
-    await callMcpTool(app, run.id, mcpToken, "github_comment_on_pr", { ...pr, resolveThreadId: "PRRT_1" }, /Resolution denied/)
-    await callMcpTool(app, run.id, mcpToken, "github_mark_pr_ready", pr, /did not confirm/)
-    await callMcpTool(app, run.id, mcpToken, "github_convert_pr_to_draft", pr, /did not confirm/)
-    await callMcpTool(app, run.id, mcpToken, "github_merge_pr", { ...pr, autoMerge: true }, /did not confirm/)
+    await callMcpTool(app, run.id, mcpToken, "github_comment_on_pr", { ...pr, resolveThreadId: "PRRT_1" }, /200.*validation_failed/)
+    await callMcpTool(app, run.id, mcpToken, "github_mark_pr_ready", pr, /github\.mark_pr_ready_unavailable\n/)
+    await callMcpTool(app, run.id, mcpToken, "github_convert_pr_to_draft", pr, /github\.convert_pr_to_draft_unavailable\n/)
+    await callMcpTool(app, run.id, mcpToken, "github_merge_pr", { ...pr, autoMerge: true }, /github\.merge_pr_unavailable\n/)
   })
 
   it("pages past resolved threads and validates the thread against the granted PR before writing", async t => {
@@ -629,14 +822,14 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
     assert.equal(resolved.resolvedThread.id, "PRRT_51")
     const before = requests.length
     await callMcpTool(app, run.id, mcpToken, "github_comment_on_pr",
-      { ...pr, body: "Example", resolveThreadId: "PRRT_other" }, /does not belong/)
+      { ...pr, body: "Example", resolveThreadId: "PRRT_other" }, /github\.comment_on_pr_access_denied\n/)
     assert.ok(!requests.slice(before).some(r => r.path.endsWith("/comments") || (r.body as GraphqlBody)?.query?.startsWith("mutation")))
   })
 
   it("enforces repository grant scope and run lifetime on /api/internal/github/api/* relay", async () => {
     const { app, broker, store, session, run, installToken, requests } = await createLiveFixture()
     try {
-      const relay = broker.github.apiRelay(session, run, ["Example/repo-1"])!
+      const relay = (await broker.github.apiRelay(session, run, ["Example/repo-1"]))!
       assert.ok(!relay.token.includes(installToken))
 
       // Authorized repo works via /api/v3 prefix (as gh CLI sends it)
@@ -724,5 +917,94 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
 
     await github.connections.disconnect(user.id)
     assert.equal(await github.isRegisteredGitHubLogin("moe-berri"), false)
+  })
+})
+
+describe("GitHub tool failure classification", () => {
+  const privateDetail = "Private upstream detail " + randomBytes(12).toString("base64url")
+  const toolNames = (action: GitHubToolAction) => {
+    const tool = action === "open_pull_request" ? action : `github_${action}`
+    return [`mcp__moyai__${tool}`, `moyai: ${tool}`]
+  }
+  const failureText = (action: GitHubToolAction, error: unknown) => {
+    const result = githubToolFailure(action, error)
+    assert.equal(result.isError, true)
+    const text = result.content[0]!.text
+    assert.ok(text.startsWith(TOOL_ERROR_CLASS_PREFIX), text)
+    assert.ok(!text.includes(privateDetail), "upstream detail must not reach the agent")
+    const newline = text.indexOf("\n")
+    return { errorClass: text.slice(TOOL_ERROR_CLASS_PREFIX.length, newline), message: text.slice(newline + 1) }
+  }
+
+  it("maps every tool action and upstream status to a telemetry-recognized class with guidance", () => {
+    for (const action of githubToolActions) {
+      for (const status of [400, 401, 403, 404, 405, 409, 422, 429, 451, 500, 503]) {
+        const { errorClass, message } = failureText(action,
+          new GitHubApiError(privateDetail, status < 500 ? status : 502, status, status))
+        for (const name of toolNames(action)) {
+          assert.ok(matchesGitHubToolErrorClass(name, errorClass), `${name} must recognize ${errorClass}`)
+        }
+        const reason = errorClass.slice(`github.${action}_http_${status}_`.length)
+        assert.equal(errorClass, `github.${action}_http_${status}_${reason}`)
+        assert.match(message, new RegExp(`^GitHub HTTP ${status}: ${reason}\\. .`),
+          `every mapped reason needs actionable guidance: ${errorClass} -> ${message}`)
+      }
+    }
+  })
+
+  it("classifies timeouts, invalid GitHub responses, and unknown errors without upstream detail", () => {
+    const cases: [unknown, string, RegExp][] = [
+      [new DOMException(privateDetail, "TimeoutError"), "github_timeout", /GitHub timed out\. Try again shortly\.$/],
+      [new z.ZodError([]), "invalid_github_response", /GitHub returned an unexpected response\. Try again shortly\.$/],
+      [new TypeError(privateDetail), "unexpected_error", /Try again\.$/],
+      ["not an error", "unexpected_error", /Try again\.$/],
+    ]
+    for (const [error, reason, guidance] of cases) {
+      const { errorClass, message } = failureText("comment_on_issue", error)
+      assert.equal(errorClass, `github.comment_on_issue_${reason}`)
+      assert.match(message, guidance)
+      assert.ok(matchesGitHubToolErrorClass("mcp__moyai__github_comment_on_issue", errorClass))
+    }
+  })
+
+  it("keeps GitHubToolGuidanceError guidance while dropping GitHubApiError and runner-derived text", () => {
+    const authored = failureText("open_pull_request",
+      new GitHubToolGuidanceError("There are no commits to open a pull request with. Commit changes on your branch first.",
+        422, "no_commits", { errorClass: "http", statusCode: 422 }))
+    assert.equal(authored.errorClass, "github.open_pull_request_http_422_no_commits")
+    assert.equal(authored.message,
+      "GitHub HTTP 422: no_commits. There are no commits to open a pull request with. Commit changes on your branch first.")
+    const upstream = failureText("submit_pr_review", new GitHubApiError(privateDetail, 422, 422, 422))
+    assert.equal(upstream.errorClass, "github.submit_pr_review_http_422_validation_failed")
+    assert.equal(upstream.message,
+      "GitHub HTTP 422: validation_failed. GitHub rejected the request as invalid. Check the arguments against the GitHub API requirements.")
+    // Runner push failures carry git output in plain GitHubAccessError messages; only the static hint may appear.
+    const runnerDerived = failureText("open_pull_request",
+      new GitHubAccessError(`Could not push the branch to GitHub. Git said:\n${privateDetail}`, 409, "non_fast_forward"))
+    assert.equal(runnerDerived.errorClass, "github.open_pull_request_non_fast_forward")
+    assert.equal(runnerDerived.message,
+      "GitHub operation failed: non_fast_forward. Update your branch before opening a pull request.")
+  })
+
+  it("keeps a recovery hint for every reason whose plain GitHubAccessError message is withheld", () => {
+    // Reasons produced by plain (non-guidance) GitHubAccessError throws on the pull request
+    // and session-git paths. Their messages are withheld, so the hint map must cover them.
+    const reasons = [
+      ...RunnerGitPushConflictReason.options,
+      "request_body_limit", "runner_unreachable", "runner_unauthorized", "invalid_rebase_response",
+      "workspace_inactive", "workspace_changed", "workspace_changed_before_push",
+      "turn_inactive", "automation_initiator", "original_requester_unverified", "handoff_invalid",
+      "app_permission_missing", "repo_outside_org", "repo_archived", "default_branch_head",
+      "github_repository_mismatch", "installation_not_authorized", "base_branch_not_found",
+      "github_installation_token_failed", "github_oauth_failed", "github_not_connected", "api_transport_error",
+    ]
+    for (const reason of reasons) {
+      const { errorClass, message } = failureText("open_pull_request",
+        new GitHubAccessError(`${privateDetail} (${reason})`, 409, reason))
+      assert.equal(errorClass, `github.open_pull_request_${reason}`)
+      assert.ok(matchesGitHubToolErrorClass("mcp__moyai__open_pull_request", errorClass))
+      assert.match(message, new RegExp(`^GitHub operation failed: ${reason}\\. .`),
+        `every withheld-message reason needs a recovery hint: ${reason} -> ${message}`)
+    }
   })
 })

@@ -1,16 +1,17 @@
 import React from "react"
 import { ChevronDown, ChevronRight, File, Folder, Link2, LoaderCircle, PanelRight, RefreshCw, X } from "lucide-react"
-import { canUseSessionGit, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry, type SessionWorkspaceFile } from "@moyai/shared"
+import { canUseSessionGit, type Session, type SessionGitChange, type SessionGitRepository, type SessionWorkspaceEntry } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
 import { EditPreview } from "./SessionActivity"
 import type { SessionTimeline } from "./sessionTimeline"
-import { decodeBase64Text, formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
+import { formatByteSize, parseUnifiedDiff, type FileDiff } from "./diff"
+import { tabKey, type ArtifactTab } from "./artifactTabs"
 import "./workspace.css"
 
-const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label: string }> = {
+export const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label: string }> = {
   added: { letter: "A", label: "Added" },
   modified: { letter: "M", label: "Modified" },
   deleted: { letter: "D", label: "Deleted" },
@@ -18,30 +19,39 @@ const STATUS_LABELS: Record<SessionGitChange["status"], { letter: string; label:
   untracked: { letter: "U", label: "Untracked" },
 }
 
-export function WorkspacePanel({ session, timeline, expanded, onExpand, onClose }: {
+export function WorkspacePanel({ session, timeline, expanded, onExpand, onClose, startInFiles, onOpenFile, openTabs, onSelectTab }: {
   session: Session
   timeline: SessionTimeline
   expanded: boolean
   onExpand: (expanded: boolean) => void
   onClose: () => void
+  startInFiles: boolean
+  onOpenFile: (file: string) => void
+  openTabs: ArtifactTab[]
+  onSelectTab: (tab: ArtifactTab) => void
 }) {
   const ready = Boolean(session.sandboxId) && canUseSessionGit(session.status)
   const running = session.status === "running" || session.status === "waiting_approval"
-  const [tab, setTab] = React.useState<"changes" | "files">("changes")
+  const [tab, setTab] = React.useState<"changes" | "files">(startInFiles ? "files" : "changes")
   return (
     <aside className="workspace-panel" aria-label="Workspace">
       <div className="workspace-toolbar">
-        {ready ? <div className="workspace-tabs" role="tablist" aria-label="Workspace view">
+        {!ready && <strong className="workspace-repo">Latest edits by file</strong>}
+        {(ready || openTabs.length > 0) && <div className="workspace-tabs" role="tablist" aria-label="Workspace view">
+          {ready && <>
           <button type="button" role="tab" aria-selected={tab === "changes"} onClick={() => setTab("changes")}>Diff</button>
           <button type="button" role="tab" aria-selected={tab === "files"} onClick={() => setTab("files")}>Files</button>
-        </div> : <strong className="workspace-repo">Latest edits by file</strong>}
+          </>}
+          {openTabs.map(open => <button key={tabKey(open)} type="button" role="tab" aria-selected={false}
+            onClick={() => onSelectTab(open)}>{open.name}</button>)}
+        </div>}
         <Button size="icon" variant="ghost" title={expanded ? "Show chat" : "Expand workspace"} className="workspace-expand"
           aria-label={expanded ? "Show chat" : "Expand workspace"} onClick={() => onExpand(!expanded)}><PanelRight /></Button>
         <Button size="icon" variant="ghost" aria-label="Close workspace" title="Close workspace" onClick={onClose}><X /></Button>
       </div>
       {!ready ? <RecordedChanges timeline={timeline} /> : tab === "changes"
         ? <WorkspaceChanges session={session} running={running} completedTurn={timeline.completedTurn} />
-        : <WorkspaceFiles session={session} completedTurn={timeline.completedTurn} />}
+        : <WorkspaceFiles session={session} completedTurn={timeline.completedTurn} onOpenFile={onOpenFile} />}
     </aside>
   )
 }
@@ -191,7 +201,7 @@ function ChangedFile({ sessionId, path, change, completedTurn, refreshedAt }: {
   )
 }
 
-function DiffView({ diff }: { diff: FileDiff }) {
+export function DiffView({ diff }: { diff: FileDiff }) {
   if (diff.binary) return <p className="workspace-note">This is a binary file.</p>
   if (!diff.hunks.length) return <p className="workspace-note">No line changes to show. The file may only be renamed or change mode.</p>
   return (
@@ -213,21 +223,19 @@ function DiffView({ diff }: { diff: FileDiff }) {
   )
 }
 
-function WorkspaceFiles({ session, completedTurn }: { session: Session; completedTurn?: string }) {
+function WorkspaceFiles({ session, completedTurn, onOpenFile }: {
+  session: Session; completedTurn?: string; onOpenFile: (file: string) => void
+}) {
   const { id } = session
   const [dir, setDir] = React.useState(".")
   // Results carry the path they were read for, so a stale response never renders under another location.
   const [listing, setListing] = React.useState<{ dir: string; entries: SessionWorkspaceEntry[]; truncated: boolean }>()
-  const [file, setFile] = React.useState<string>()
-  const [loaded, setLoaded] = React.useState<{ file: string; content: SessionWorkspaceFile }>()
   const [error, setError] = React.useState("")
   // Navigating after a failure must re-read even when the location is unchanged.
   const [reload, setReload] = React.useState(0)
   const entries = listing && listing.dir === dir ? listing : undefined
-  const content = loaded && loaded.file === file ? loaded.content : undefined
 
   React.useEffect(() => {
-    if (file) return
     const controller = new AbortController()
     const target = dir
     void api.workspaceFiles(id, target, controller.signal)
@@ -243,29 +251,10 @@ function WorkspaceFiles({ session, completedTurn }: { session: Session; complete
         setError(errorMessage(err))
       })
     return () => controller.abort()
-  }, [id, dir, file, completedTurn, reload])
-
-  React.useEffect(() => {
-    if (!file) return
-    const controller = new AbortController()
-    const target = file
-    void api.workspaceFile(id, target, controller.signal)
-      .then(result => {
-        if (controller.signal.aborted) return
-        setLoaded({ file: target, content: result })
-        setError("")
-      })
-      .catch(err => {
-        if (controller.signal.aborted) return
-        setLoaded(current => current?.file === target ? undefined : current)
-        setError(errorMessage(err))
-      })
-    return () => controller.abort()
-  }, [id, file, completedTurn, reload])
+  }, [id, dir, completedTurn, reload])
 
   const segments = dir === "." ? [] : dir.split("/")
   const navigate = (nextDir: string) => {
-    setFile(undefined)
     setError("")
     setDir(nextDir)
     setReload(value => value + 1)
@@ -275,7 +264,6 @@ function WorkspaceFiles({ session, completedTurn }: { session: Session; complete
     ...segments.map((part, index) => (
       <button type="button" key={index} onClick={() => navigate(segments.slice(0, index + 1).join("/"))}>{part}</button>
     )),
-    ...(file ? [<span key="file">{file.split("/").at(-1)}</span>] : []),
   ]
   return (
     <div className="workspace-body">
@@ -283,10 +271,7 @@ function WorkspaceFiles({ session, completedTurn }: { session: Session; complete
         {crumbs.flatMap((crumb, index) => index ? [<ChevronRight key={`sep-${index}`} size={12} aria-hidden />, crumb] : [crumb])}
       </nav>
       {error && <p className="workspace-error" role="alert">{error}</p>}
-      {/* A failed read hides the previous result: a deleted file must not keep its old preview. */}
-      {error ? null : file ? (
-        !content ? <WorkspaceLoading /> : <FileView file={file} content={content} />
-      ) : !entries ? <WorkspaceLoading /> : (
+      {error ? null : !entries ? <WorkspaceLoading /> : (
         <>
           <ul className="workspace-entries" aria-label="Folder contents">
             {entries?.entries.map(entry => (
@@ -295,11 +280,7 @@ function WorkspaceFiles({ session, completedTurn }: { session: Session; complete
                   onClick={() => {
                     const target = dir === "." ? entry.name : `${dir}/${entry.name}`
                     if (entry.kind === "dir") navigate(target)
-                    else {
-                      setError("")
-                      setFile(target)
-                      setReload(value => value + 1)
-                    }
+                    else onOpenFile(target)
                   }}>
                   {entry.kind === "dir" ? <Folder size={14} aria-label="Folder" />
                     : entry.kind === "symlink" ? <Link2 size={14} aria-label="Symbolic link" />
@@ -318,32 +299,6 @@ function WorkspaceFiles({ session, completedTurn }: { session: Session; complete
   )
 }
 
-function FileView({ file, content }: { file: string; content: SessionWorkspaceFile }) {
-  const lines = React.useMemo(() => {
-    if (content.binary) return []
-    // The trailing newline ends the last line; it is not an extra blank line.
-    const split = decodeBase64Text(content.content).split("\n")
-    if (split.at(-1) === "") split.pop()
-    return split
-  }, [content])
-  return (
-    <div className="workspace-file" aria-label={file}>
-      <p className="workspace-file-meta">{formatByteSize(content.size)}{content.truncated && " · showing the first part"}{content.binary && " · binary file"}</p>
-      {content.binary
-        ? <p className="workspace-note">This file is not a text file, so there is no preview.</p>
-        : (
-          <div className="workspace-code">
-            {lines.map((line, index) => (
-              <div key={index} className="code-line">
-                <span className="diff-gutter" aria-hidden>{index + 1}</span>
-                <span className="diff-text">{line}</span>
-              </div>
-            ))}
-          </div>
-        )}
-    </div>
-  )
-}
 
 function WorkspaceLoading() {
   return <p className="workspace-note" role="status"><LoaderCircle size={14} className="spinning" aria-hidden /> Loading…</p>

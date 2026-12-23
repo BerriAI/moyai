@@ -7,7 +7,7 @@ import { RUN_CREDENTIAL_TTL_MS } from "./turn-limits.js"
 
 const localSecret = randomBytes(32)
 
-type InternalMcpGrant = CredentialGrant & { revision?: string; botId?: string | null; repositories?: string[]; handoffOnly?: boolean }
+type InternalMcpGrant = CredentialGrant & { revision?: string; botId?: string | null; repositories?: string[]; handoffOnly?: boolean; localHandoffOnly?: boolean; githubApp?: boolean }
 
 type InternalMcpKind = "knowledge" | "delegation" | "session-lookup" | "orchestration"
 
@@ -30,6 +30,7 @@ export function internalMcpGrant(config: AppConfig, kind: InternalMcpKind, runId
   const grant = internalMcpBox(config).open<InternalMcpGrant>(kind, authorization.slice(7))
   if (grant?.repositories !== undefined && !Array.isArray(grant.repositories)) return
   if (grant?.handoffOnly && grant.repositories?.length !== 0) return
+  if (grant?.localHandoffOnly && (kind !== "delegation" || grant.handoffOnly || grant.repositories?.length !== 0)) return
   if (grant?.runId === runId && grant.userId) return grant
 }
 
@@ -47,6 +48,15 @@ export function uploadToken(config: AppConfig, runId: string) {
 
 export function validUploadAccess(config: AppConfig, runId: string, authorization?: string) {
   return validToken(uploadToken(config, runId), authorization)
+}
+
+export function publicationToken(config: AppConfig, runId: string, writerEpoch: number) {
+  const secret = checkpointSecret(config) ?? (config.sessionSecret.length >= 32 ? config.sessionSecret : localSecret)
+  return createHmac("sha256", secret).update(JSON.stringify(["moyai-publication-v1", runId, writerEpoch])).digest("base64url")
+}
+
+export function validPublicationAccess(config: AppConfig, runId: string, writerEpoch: number, authorization?: string) {
+  return validToken(publicationToken(config, runId, writerEpoch), authorization)
 }
 
 /** Peer bearer token for direct sandbox-to-sandbox ACP calls, fenced by session and writerEpoch. */

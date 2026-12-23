@@ -23,13 +23,14 @@ import {
   Trash2,
   X,
 } from "lucide-react"
-import type { HarnessEntry, ManualBoardStage, Session, SessionFolder } from "@moyai/shared"
+import type { HarnessEntry, ManualBoardStage, ReasoningEffort, Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, startBacklogTask, type ModelItem, type SessionDefaults } from "../v2-api"
-import { draftSessionOptions, selectDraftDefaults, selectDraftHarness } from "../modelSelection"
+import { draftSessionOptions, selectDraftDefaults, selectDraftHarness, type draftPreferenceCatalogStatus } from "../modelSelection"
 import { HarnessLogo } from "./HarnessLogo"
+import { EffortSelect } from "./EffortSelect"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, SearchField, errorMessage } from "./ManagementUI"
-import { SlackSyncAction, type OrganizationAction } from "./SessionHistory"
+import { SlackSyncAction, UnseenDot, type OrganizationAction } from "./SessionHistory"
 import { SlackSessions } from "./SlackThread"
 import {
   boardTasks,
@@ -138,7 +139,7 @@ export function BoardSidebarContent({
   return <div className="board-nav-section board-nav-projects" role="group" aria-label="Projects">
       <div className="board-nav-label">
         <span>Projects</span>
-        <button className="board-nav-add" aria-label="New project" title="New project" onClick={() => onAction({ kind: "New folder" })}>
+        <button className="board-nav-add" aria-label="New project" title="New project" onClick={() => onAction({ kind: "New project" })}>
           <Plus size={14} aria-hidden />
         </button>
       </div>
@@ -180,13 +181,13 @@ export function BoardSidebarContent({
                   </DropdownMenu.Trigger>
                   <DropdownMenu.Portal>
                     <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
-                      <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename folder", folder })}>
+                      <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename project", folder })}>
                         <Pencil size={15} />Rename project
                       </DropdownMenu.Item>
                       <DropdownMenu.Item disabled={changingDefault} onSelect={() => void changeDefault(folder)}>
                         <Star size={15} />{folder.isDefault ? "Unset default" : "Set as default"}
                       </DropdownMenu.Item>
-                      <DropdownMenu.Item data-danger onSelect={() => onAction({ kind: "Delete folder", folder })}>
+                      <DropdownMenu.Item data-danger onSelect={() => onAction({ kind: "Delete project", folder })}>
                         <Trash2 size={15} />Delete project
                       </DropdownMenu.Item>
                     </DropdownMenu.Content>
@@ -291,7 +292,7 @@ function KanbanCard({
 
       <div className="kanban-card-content">
         <button className="kanban-card-title" onClick={() => onOpen(session.id)} title={title}>
-          {title}
+          <span>{title}</span><UnseenDot id={session.id} />
         </button>
         {!!session.pullRequests?.length && <div className="kanban-prs">{session.pullRequests.map(pr => {
           const repositoryPath = pr.repository.split("/").map(encodeURIComponent).join("/")
@@ -332,7 +333,7 @@ function KanbanCard({
             <DropdownMenu.Portal>
               <DropdownMenu.Content className="menu" align="end" sideOffset={4} collisionPadding={8}>
                 <DropdownMenu.Item onSelect={() => onOpen(session.id)}>
-                  <MessageSquare size={15} />Open task
+                  <MessageSquare size={15} />Open session
                 </DropdownMenu.Item>
                 {stageActions.filter(({ stage }) => stage !== task.column && canMoveToStage(session, stage)).map(({ stage, label, Icon }) => (
                   <DropdownMenu.Item key={stage} disabled={pending} onSelect={() => onMoveStage(session, stage)}>
@@ -340,14 +341,14 @@ function KanbanCard({
                   </DropdownMenu.Item>
                 ))}
                 <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}>
-                  <Pencil size={15} />Rename task
+                  <Pencil size={15} />Rename session
                 </DropdownMenu.Item>
-                <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to folder", session })}>
+                <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}>
                   <FolderInput size={15} />Move to project
                 </DropdownMenu.Item>
                 <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
                 <DropdownMenu.Item data-danger onSelect={() => onDelete(session)}>
-                  <Trash2 size={15} />Delete task
+                  <Trash2 size={15} />Delete session
                 </DropdownMenu.Item>
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
@@ -367,6 +368,7 @@ function NewTaskDialog({
   models,
   defaults,
   modelsLoading,
+  personalDefaultStatus,
   modelError,
   signedIn,
   onFolderCreated,
@@ -380,6 +382,7 @@ function NewTaskDialog({
   models: ModelItem[]
   defaults?: SessionDefaults
   modelsLoading: boolean
+  personalDefaultStatus?: ReturnType<typeof draftPreferenceCatalogStatus>
   modelError: string
   signedIn: boolean
   onFolderCreated: (folder: SessionFolder) => void
@@ -404,6 +407,7 @@ function NewTaskDialog({
     setNewFolderName("")
     setPendingFolder(null)
     setDraftChoice(undefined)
+    setDraftEffort(null)
     setError("")
     setBusy(false)
     createdFolderIdRef.current = null
@@ -422,13 +426,16 @@ function NewTaskDialog({
   function selectModel(next: string) {
     setDraftChoice(current => ({ ...current, modelId: next }))
   }
+  const [draftEffort, setDraftEffort] = React.useState<ReasoningEffort | null>(null)
+  React.useEffect(() => setDraftEffort(null), [selectedModel])
 
   const folderOptions = React.useMemo(() => {
     if (!pendingFolder || folders.some(folder => folder.id === pendingFolder.id)) return folders
     return [...folders, pendingFolder]
   }, [folders, pendingFolder])
 
-  const catalogLoading = modelsLoading || (harnesses.length === 0 && !modelError)
+  const preferenceStatus = draftChoice ? undefined : personalDefaultStatus
+  const catalogLoading = modelsLoading || preferenceStatus === "loading" || (harnesses.length === 0 && !modelError)
   const needsNewFolder = folderChoice === "__new__"
   const disabled = busy || catalogLoading || !prompt.trim() || (needsNewFolder && !newFolderName.trim())
 
@@ -437,7 +444,7 @@ function NewTaskDialog({
     setBusy(true)
     setError("")
     try {
-      const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, signedIn, modelError)
+      const options = draftSessionOptions(models, selectedModel, draftChoice, defaults, signedIn, modelError, preferenceStatus)
       let folderId: string | null = folderChoice && folderChoice !== "__new__" ? folderChoice : null
       let folderCreated = Boolean(createdFolderIdRef.current && folderId === createdFolderIdRef.current)
       if (needsNewFolder) {
@@ -454,6 +461,7 @@ function NewTaskDialog({
         prompt: prompt.trim(),
         harnessId: options.harnessId,
         modelId: options.modelId,
+        ...(draftEffort ? { reasoningEffort: draftEffort } : {}),
         folderId,
         ...(backlog && { boardStage: "backlog" }),
         operationKey: `op-${crypto.randomUUID()}`,
@@ -560,6 +568,11 @@ function NewTaskDialog({
           </Field>
         )}
 
+        {selectedModel && (
+          <EffortSelect modelId={selectedModel} value={draftEffort} disabled={busy}
+            onChange={effort => setDraftEffort(effort)} />
+        )}
+
         {error && <ErrorNotice>{error}</ErrorNotice>}
       </form>
     </ManagementDialog>
@@ -573,6 +586,7 @@ export function KanbanBoard({
   models,
   defaults,
   modelsLoading,
+  personalDefaultStatus,
   modelError,
   signedIn,
   scope,
@@ -597,6 +611,7 @@ export function KanbanBoard({
   models: ModelItem[]
   defaults?: SessionDefaults
   modelsLoading: boolean
+  personalDefaultStatus?: ReturnType<typeof draftPreferenceCatalogStatus>
   modelError: string
   signedIn: boolean
   scope: BoardScope
@@ -703,7 +718,7 @@ export function KanbanBoard({
   }
 
   return (
-    <section className="kanban-panel" aria-label="Task board">
+    <section className="kanban-panel" aria-label="Sessions">
       <header className="kanban-header">
         <div className="kanban-heading">
           {resolvedScope.kind === "project" ? <Folder size={15} aria-hidden /> : <Layers size={15} aria-hidden />}
@@ -728,7 +743,7 @@ export function KanbanBoard({
             aria-label="Toggle filters"
             aria-expanded={filtersOpen}
             data-active={hasFilters || undefined}
-            title="Filter tasks"
+            title="Filter sessions"
             onClick={() => setFiltersOpen(open => !open)}
           >
             <ListFilter size={14} aria-hidden />
@@ -756,7 +771,7 @@ export function KanbanBoard({
 
       {filtersOpen && (
         <div className="kanban-toolbar">
-          <SearchField value={search} onChange={onSearchChange} placeholder="Search tasks" />
+          <SearchField value={search} onChange={onSearchChange} placeholder="Search sessions" />
 
           {filterHarnessIds.length > 0 && (
             <div className="kanban-harness-filters" role="group" aria-label="Filter by harness">
@@ -798,7 +813,7 @@ export function KanbanBoard({
         <div className="kanban-banner" role="status">
           <span>{notice.backlog ? "Added to backlog:" : "Started"} “{notice.session.title}”.</span>
           <div className="kanban-banner-actions">
-            <Button size="sm" variant="secondary" onClick={() => onOpenSession(notice.session.id)}>Open task</Button>
+            <Button size="sm" variant="secondary" onClick={() => onOpenSession(notice.session.id)}>Open session</Button>
             <Button size="sm" variant="ghost" onClick={() => setNotice(null)}>Dismiss</Button>
           </div>
         </div>
@@ -809,7 +824,7 @@ export function KanbanBoard({
           {hasFilters ? (
             <EmptyState
               icon={Layers}
-              title="No matching tasks"
+              title="No matching sessions"
               description="Try a different search term or clear your harness filter."
             >
               <Button variant="secondary" onClick={clearFilters}>
@@ -819,9 +834,9 @@ export function KanbanBoard({
           ) : (
             <EmptyState
               icon={resolvedScope.kind === "project" ? Folder : Layers}
-              title={resolvedScope.kind === "project" ? `No tasks in ${title} yet` : "No tasks yet"}
+              title={resolvedScope.kind === "project" ? `No sessions in ${title} yet` : "No sessions yet"}
               description={resolvedScope.kind === "project"
-                ? "Start a new task in this project, or drag an existing task card onto it."
+                ? "Start a new task in this project, or drag an existing session card onto it."
                 : "Start a task now or save it to the backlog for later."}
             >
               <Button onClick={() => setCreating(true)}>
@@ -891,7 +906,7 @@ export function KanbanBoard({
                 </header>
                 <div className="kanban-column-body">
                   {column.tasks.length === 0 ? (
-                    <div className="kanban-column-empty">No tasks</div>
+                    <div className="kanban-column-empty">No sessions</div>
                   ) : (
                     column.tasks.map(renderTask)
                   )}
@@ -911,6 +926,7 @@ export function KanbanBoard({
         models={models}
         defaults={defaults}
         modelsLoading={modelsLoading}
+        personalDefaultStatus={personalDefaultStatus}
         modelError={modelError}
         signedIn={signedIn}
         onFolderCreated={onFolderCreated}

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import { registerKnowledge } from "./knowledge.js"
 import { registerArtifacts } from "./artifacts.js"
@@ -10,8 +11,8 @@ import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import type { SandboxProvider } from "../runtime/opensandbox.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
 import type { Store } from "../db/store.js"
-import { resolveSessionDefaults } from "../session-defaults.js"
-import { readHarnessPolicy } from "../harness-policy.js"
+import { readSessionDefaults, resolveSessionDefaults } from "../session-defaults.js"
+import { readHarnessPolicy, readYoloAllowed } from "../harness-policy.js"
 
 export function registerCatalogRoutes(
   app: FastifyInstance,
@@ -31,6 +32,7 @@ export function registerCatalogRoutes(
       harnesses: await orchestrator.listEnabledHarnesses(disabled),
       defaults: await resolveSessionDefaults(store, config, disabled),
       queuesFollowUps: orchestrator.queuesFollowUps,
+      yoloAllowed: await readYoloAllowed(store),
     }
   })
 
@@ -43,9 +45,23 @@ export function registerCatalogRoutes(
     }
   })
 
-  app.get("/api/models", async (request) => ({
-    models: await gateway.listModels(getRequestUser(request, config)?.id),
-  }))
+  app.get("/api/models", async (request) => {
+    const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
+    return {
+      models: await gateway.listModels(getRequestUser(request, config)?.id, undefined, undefined, { fallbackDefaultModel }),
+    }
+  })
+
+  // Lazy lookup for effort pickers: levels the named model accepts, empty when
+  // it takes none (or the gateway does not say).
+  app.get("/api/models/efforts", async (request, reply) => {
+    const query = z.object({ model: z.string().min(1).max(512) }).safeParse(request.query)
+    if (!query.success) return reply.code(400).send({ error: "Name a model to look up." })
+    reply.header("cache-control", "private, no-store")
+    return {
+      efforts: await gateway.supportedEfforts(query.data.model, getRequestUser(request, config)?.id) ?? [],
+    }
+  })
 
   // Browser and agent actions use the same schemas, role checks and gateway routes.
   app.post("/api/management", { bodyLimit: GATEWAY_REQUEST_BYTES }, async (request, reply) => {
@@ -92,6 +108,71 @@ export function registerCatalogRoutes(
     const result = z.object({ server_id: z.literal(id), has_credential: z.literal(true) }).safeParse(await response.json())
     if (!result.success) return reply.code(502).send({ error: "Couldn’t confirm the saved key." })
     return { saved: true }
+  })
+
+  // The OAuth client a vendor makes an admin register. Like BYOK keys, the
+  // secret goes straight to the gateway and stays out of the agent action schema.
+  app.put("/api/integrations/mcps/:id/oauth-client", async (request, reply) => {
+    reply.header("cache-control", "private, no-store")
+    const user = getRequestUser(request, config)
+    const login = gateway.login
+    if (config.authMode !== "accounts" || !user || !login?.connectorRequest) {
+      return reply.code(403).send({ error: "Connect a personal gateway account first." })
+    }
+    const { id } = z.object({ id: resourceId }).parse(request.params)
+    const secret = z.string().trim().min(1).max(8192)
+    const body = z.object({ clientId: secret, clientSecret: secret }).strict().safeParse(request.body)
+    if (!body.success) return reply.code(400).send({ error: "Enter the client ID and client secret." })
+    const { revision } = await login.account(user.id)
+    const send = (path: string, init: RequestInit = {}) =>
+      login.connectorRequest!(user.id, path, { signal: AbortSignal.timeout(10000), ...init }, revision)
+    const allowed = await gatewayPermissions(send, { enabled: true, team: Boolean(user.teamId), personalKey: !user.subject })
+    if (!allowed?.mcp.includes("update")) return reply.code(403).send({ error: "Only a gateway admin can set up this connector." })
+
+    // The gateway has no conditional update, so only one save per connector runs at
+    // a time. An expiring claim, unlike a lock, holds no database connection meanwhile.
+    const claim = "connector-oauth-client:" + id
+    const owner = randomUUID()
+    if (!await store.claimWebhookStart(claim, owner)) {
+      return reply.code(409).send({ error: "Someone else is setting up this connector. Refresh in a moment." })
+    }
+    try {
+      const stored = await send("/v1/mcp/server/" + id)
+      if (!stored.ok) {
+        await stored.body?.cancel()
+        return reply.code(stored.status === 404 ? 404 : 502).send({ error: "Couldn’t load this connector from the gateway." })
+      }
+      const server = z.object({
+        server_id: z.literal(id), needs_oauth_client: z.string().nullish(),
+        credentials: z.object({ scopes: z.array(z.string()).nullish() }).nullish(),
+      }).safeParse(await stored.json())
+      if (!server.success) return reply.code(502).send({ error: "Couldn’t load this connector from the gateway." })
+      // Replacing a working client signs everyone out, so this only fills in a missing one.
+      const missing = server.data.needs_oauth_client
+      if (!missing) return reply.code(409).send({ error: "This connector doesn’t need a client. Refresh to see its current state." })
+      // Keep scopes an admin already chose. Servers added from Moyai have none stored.
+      let scopes: string[] | undefined
+      if (!server.data.credentials?.scopes?.length) {
+        const client = (await gateway.listMcpCatalog(user.id, revision))?.find(entry => entry.name === missing)?.oauthClient
+        if (!client) return reply.code(502).send({ error: "Couldn’t load this connector’s permissions from the gateway. Try again." })
+        scopes = client.scopes
+      }
+      const response = await send("/v1/mcp/server", {
+        method: "PUT", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ server_id: id, credentials: {
+          client_id: body.data.clientId, client_secret: body.data.clientSecret, ...(scopes?.length && { scopes }),
+        } }),
+      })
+      if (!response.ok) {
+        await response.body?.cancel()
+        return reply.code(response.status === 403 ? 403 : 502).send({ error: "Gateway rejected this OAuth client." })
+      }
+      const result = z.object({ server_id: z.literal(id), needs_oauth_client: z.null().optional() }).safeParse(await response.json())
+      if (!result.success) return reply.code(502).send({ error: "Couldn’t confirm the saved client. Refresh before trying again." })
+      return { saved: true }
+    } finally {
+      await store.releaseWebhookStart(claim, owner)
+    }
   })
 
   app.get("/api/skills", async (request, reply) => {

@@ -248,12 +248,12 @@ it("delivers a resumed watch error once and lets a later call recover", { timeou
   await mkdir(path)
   const error = await call(pending.watch_id)
   assert.equal(error.isError, true)
-  assert.match(text(error), /^Watch regular, non-hidden files inside the workspace\./)
+  assert.match(text(error), /^Moyai tool error: wait\.watch_file_rejected\nWatch regular, non-hidden files inside the workspace\./)
   assert.ok(text(error).includes(workspace))
   assert.match(text(error), /do not relaunch/i)
   const restarted = await call(pending.watch_id)
   assert.equal(restarted.isError, true)
-  assert.match(text(restarted), /^Watch not found; started a fresh watch\./)
+  assert.match(text(restarted), /^Moyai tool error: wait\.watch_file_rejected\nWatch not found; started a fresh watch\./)
   await rm(path, { recursive: true })
   await writeFile(path, "0")
   assert.equal(JSON.parse(text(await call())).outcome, "exited")
@@ -287,6 +287,9 @@ it("waits for a wrapped background command to exit or log a pattern, bounded and
   await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }))
   const tools = (await client.listTools()).tools
   assert.deepEqual(tools.map(tool => tool.name), ["wait_for_task"])
+  assert.match(tools[0].description ?? "", /turn-local, not durable across turn end or sandbox restart/)
+  assert.match(tools[0].description ?? "", /Use schedule_task or a matching watch/)
+  assert.match(tools[0].description ?? "", /For external review bots, use schedule_task/)
   // MCP clients route tool approvals by these hints; Codex's default Auto mode
   // treats a tool with no read-only hint as needing approval, which stalls the
   // wait this tool exists to make unattended. The hint must stay truthful: the
@@ -424,6 +427,7 @@ it("keeps the Codex launch recipe alive until the status file is written, generi
   const codex = backgroundWaitInstructions("codex-acp")
   assert.equal(codex, CODEX_BACKGROUND_WAIT_INSTRUCTIONS)
   assert.match(codex, /wait_for_task/)
+  assert.match(codex, /turn-local, not durable across turn end or sandbox restart/)
   assert.match(codex, /sleep/i)
   assert.ok(codex.includes(CODEX_BACKGROUND_WAIT_EXAMPLE))
   // Jobs detached with a bare '&' or under setsid were observed not to

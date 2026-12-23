@@ -21,7 +21,8 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   app.post("/api/internal/gateway/v1/skills", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-skills")
     calls.push(request.body)
-    if (offline) return reply.code(503).send("upstream detail")
+    const body = request.body as { action: string; skill?: { name: string } }
+    if (offline || (body.action === "load" && body.skill?.name === "broken")) return reply.code(503).send("upstream detail")
     if ((request.body as { action: string }).action === "search") {
       return { skills: [{ ...ref, description: "Shift notes", portable: true }, { name: "legacy", portable: false }], nextOffset: 5 }
     }
@@ -95,7 +96,23 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
   assert.equal((await probe()).statusCode, 403)
   await skills.end()
   offline = true
-  await assert.rejects(skills.begin(selected, new AbortController().signal), /Select it again/)
+  const warnings: string[] = []
+  const failed = await skills.begin(selected, new AbortController().signal, message => warnings.push(message))
+  assert.deepEqual(warnings, ["Couldn’t load /handoff. Select it again or send without it."])
+  assert.match(failed!.prompt, /skill \/handoff failed to load.*\n\nUser request:\nPrepare a handoff/s)
+  assert.doesNotMatch(failed!.prompt + warnings.join(" "), /upstream detail|example-skills/)
+  assert.ok(failed?.skillServer)
+  await skills.end()
+  // Cancellation is not downgraded to a recoverable failed load.
+  await assert.rejects(skills.begin(selected, AbortSignal.abort()), { name: "AbortError" })
+  await skills.end()
+  offline = false
+  const mixed = { ...request, skills: { ...authorized.skills, selected: [ref, { ...ref, name: "broken", id: "two" }] } }
+  const partialWarnings: string[] = []
+  const partial = await skills.begin(mixed, new AbortController().signal, message => partialWarnings.push(message))
+  assert.deepEqual(partialWarnings, ["Couldn’t load /broken. Select it again or send without it."])
+  assert.match(partial!.prompt, /Use notes\.txt[\s\S]*skill \/broken failed to load[\s\S]*User request:\nPrepare a handoff/)
+  await skills.end()
 })
 
 it("filters management schemas on discovery and refuses hidden calls after revocation", async t => {
@@ -104,12 +121,30 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   const calls: object[] = []
   let allowed = ["upload", "get"]
   let mcp = ["request", "list"]
+  let statuses: number[] = []
+  let disconnect = false
+  let discoveryUnavailable = false
   app.post("/api/internal/gateway/v1/management", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer test-management")
     const body = request.body as { group: string }
-    if (body.group === "discover") return { skills: allowed, mcp }
+    if (body.group === "discover") {
+      if (discoveryUnavailable) {
+        discoveryUnavailable = false
+        return reply.code(503).send({ error: "Unavailable" })
+      }
+      return { skills: allowed, mcp }
+    }
     calls.push(body)
-    if (allowed.includes("download")) return reply.type("application/zip").send(archive)
+    if (disconnect) {
+      disconnect = false
+      reply.hijack()
+      reply.raw.destroy()
+      return
+    }
+    const status = statuses.shift()
+    if (status) return reply.code(status).send({ error: "Unavailable" })
+    if (allowed.includes("scan_submission")) return reply.code(503).send({ detail: "Security scanning is not configured" })
+    if (allowed.some(action => /^download(?:$|_)/.test(action))) return reply.type("application/zip").send(archive)
     return reply.send({ status: "pending_review" })
   })
   const root = await app.listen({ port: 0, host: "localhost" })
@@ -128,7 +163,8 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   t.after(() => client.close())
   const headers = { authorization: "Bearer " + endpoint.token }
   await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), { requestInit: { headers } }))
-  const schema = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_skills")?.inputSchema
+  const skillTool = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_skills")
+  const schema = async () => (await skillTool())?.inputSchema
   const mcpSchema = async () => (await client.listTools()).tools.find(tool => tool.name === "manage_mcp")?.inputSchema
   const member = JSON.stringify(await mcpSchema())
   assert.match(member, /"request"/)
@@ -147,7 +183,8 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.equal(await mcpSchema(), undefined)
   const visible = JSON.stringify(await schema())
   assert.match(visible, /"upload"/)
-  assert.doesNotMatch(visible, /"approve"|"delete"|test-management/)
+  assert.doesNotMatch(visible, /"approve"|"delete"|"scan_archive"|"scan_source"|test-management/)
+  assert.match((await skillTool())!.description!, /upload.*import.*without a draft scan/i)
   const operation = { action: "upload", archive: { markdown: "Sample" } }
   const invoke = () => client.callTool({ name: "manage_skills", arguments: { operation } })
   assert.match(JSON.stringify((await invoke()).content), /pending_review/)
@@ -155,6 +192,38 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.doesNotMatch(JSON.stringify(await schema()), /"upload"/)
   assert.ok((await invoke()).isError)
   assert.deepEqual(calls, [{ group: "skills", operation }])
+  allowed = ["scan_submission"]
+  const scan = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "scan_submission", submission_id: "pending" } } })
+  assert.equal(scan.isError, true)
+  assert.deepEqual(scan.content, [{ type: "text", text: "HTTP 503: Security scanning is not configured" }])
+  await t.test("retries transient Skills reads once and preserves status without retrying writes", async () => {
+    allowed = ["list", "get", "upload"]
+    const call = (operation: object) => client.callTool({ name: "manage_skills", arguments: { operation } })
+    const before = calls.length
+    statuses = [503]
+    assert.equal((await call({ action: "list" })).isError, false)
+    assert.equal(calls.length, before + 2)
+    statuses = [502, 504, 503]
+    const unavailable = await call({ action: "get", name: ref.name })
+    assert.equal(unavailable.isError, true)
+    assert.match(JSON.stringify(unavailable.content), /HTTP 504/)
+    assert.equal(calls.length, before + 4)
+    const mutation = await call(operation)
+    assert.equal(mutation.isError, true)
+    assert.match(JSON.stringify(mutation.content), /HTTP 503/)
+    assert.equal(calls.length, before + 5)
+    statuses = [403]
+    assert.equal((await call({ action: "list" })).isError, true)
+    assert.equal(calls.length, before + 6)
+    discoveryUnavailable = true
+    assert.ok(await skillTool())
+    disconnect = true
+    assert.equal((await call({ action: "get", name: ref.name })).isError, false)
+    assert.equal(calls.length, before + 8)
+    disconnect = true
+    assert.match(JSON.stringify((await call(operation)).content), /network error/)
+    assert.equal(calls.length, before + 9)
+  })
   allowed = ["download"]
   const result = await client.callTool({ name: "manage_skills", arguments: { operation: { action: "download", name: ref.name } } })
   const text = (result.content as { text: string }[])[0].text
@@ -163,6 +232,24 @@ it("filters management schemas on discovery and refuses hidden calls after revoc
   assert.deepEqual(await readFile(path), archive)
   assert.equal((await stat(dirname(path))).mode & 0o777, agentDirectoryMode)
   assert.equal((await stat(path)).mode & 0o777, agentFileMode)
+  await t.test("retries transient Skills archive downloads before saving", async () => {
+    for (const operation of [
+      { action: "download", name: ref.name },
+      { action: "download_version", name: ref.name, version_id: ref.version },
+      { action: "download_submission", submission_id: "pending" },
+    ]) {
+      allowed = [operation.action]
+      statuses = [503]
+      const before: number = calls.length
+      const result = await client.callTool({ name: "manage_skills", arguments: { operation } })
+      assert.equal(result.isError, false, operation.action)
+      assert.deepEqual(calls.slice(before), Array(2).fill({ group: "skills", operation }))
+      const text = (result.content as { text: string }[])[0].text
+      const path = /^Downloaded to (.+) for this turn\.$/.exec(text)?.[1]
+      assert.ok(path)
+      assert.deepEqual(await readFile(path), archive)
+    }
+  })
   allowed = []
   assert.equal(await schema(), undefined)
   await skills.end()

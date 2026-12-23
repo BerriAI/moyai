@@ -1,4 +1,5 @@
-import type { Run } from "@moyai/shared"
+import type { Run, Session } from "@moyai/shared"
+import { findDirectoryUser } from "../auth/accounts.js"
 import type { Store } from "../db/store.js"
 
 export type CredentialGrant = {
@@ -10,7 +11,15 @@ export type CredentialGrant = {
   expires: number
 }
 
-export async function activeCredentialGrant(store: Store, grant: CredentialGrant) {
+/**
+ * A grant is live only while its run is. A grant on an automation run acts for
+ * the automation's creator, so the stored creator is rechecked on every use:
+ * losing the automation, the account or the team ends the grant mid-run.
+ * `creatorOptional` is for the two grants that hold nothing of the creator's:
+ * the service model credential, where the relay checks creator tokens itself,
+ * and the orchestration tools, whose child turns are checked on their own.
+ */
+export async function activeCredentialGrant(store: Store, grant: CredentialGrant, { creatorOptional = false } = {}) {
   if (!Number.isFinite(grant.expires) || grant.expires <= Date.now() || !grant.sandboxId) return
   const [run, session] = await Promise.all([store.getRun(grant.runId), store.getSession(grant.sessionId)])
   if (!run || !session || run.finishedAt || !["running", "waiting_approval"].includes(run.status)
@@ -18,11 +27,42 @@ export async function activeCredentialGrant(store: Store, grant: CredentialGrant
     || (run.initiatorUserId ?? null) !== grant.userId || run.writerEpoch !== grant.writerEpoch
     || session.writerEpoch !== grant.writerEpoch || run.sandboxId !== grant.sandboxId
     || session.sandboxId !== grant.sandboxId) return
+  if (!creatorOptional && run.initiatorSource === "automation" && !await automationCreator(store, run, session)) return
   return { run, session }
 }
 
 export function humanRunPrincipal(run: Run) {
-  return run.initiatorSource === "automation" ? null : run.initiatorUserId ?? null
+  // Connector consent binds the relay to the owner, not a new human turn, and
+  // a delegated bot task records its creator without acting as that person.
+  return run.initiatorSource === "automation" || run.initiatorSource === "connector" || run.initiatorSource === "delegation"
+    ? null : run.initiatorUserId ?? null
+}
+
+/**
+ * The stored creator of an automation, for its admitted task turn only. The
+ * creator comes from the automation record, never webhook data, and must
+ * still own the automation and be active in the run's team.
+ */
+export async function automationCreator(store: Store, run: Run, session: Session) {
+  if (run.initiatorSource !== "automation" || !run.initiatorUserId || !session.automationId ||
+      run.sessionId !== session.id || session.taskKey !== run.operationKey) return
+  const [automation, creator] = await Promise.all([
+    store.getAutomation(session.automationId), findDirectoryUser(store, run.initiatorUserId),
+  ])
+  if (!automation || automation.ownerId !== run.initiatorUserId || session.userId !== automation.ownerId ||
+      !creator || creator.disabled || creator.teamId !== session.teamId) return
+  return creator
+}
+
+/**
+ * Whose credentials a run may use. An automation's task turn acts as its
+ * creator, with the same GitHub, Slack, skills and secrets as the creator's
+ * own turn. A bot's automation stays on the bot's policy and gets none here.
+ */
+export async function runPrincipal(store: Store, run: Run) {
+  if (run.initiatorSource !== "automation") return humanRunPrincipal(run)
+  const session = await store.getSession(run.sessionId)
+  return session && !session.botId && await automationCreator(store, run, session) ? run.initiatorUserId ?? null : null
 }
 
 /**

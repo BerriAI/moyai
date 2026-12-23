@@ -6,9 +6,17 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
+    "./preview-http": {
+      "types": "./dist/preview-http.d.ts",
+      "import": "./dist/preview-http.js"
+    },
     "./mcp-http": {
       "types": "./dist/mcp-http.d.ts",
       "import": "./dist/mcp-http.js"
+    },
+    "./desktop-sign-in": {
+      "types": "./dist/desktop-sign-in.d.ts",
+      "import": "./dist/desktop-sign-in.js"
     },
     "./skill-archive": {
       "types": "./dist/skill-archive.d.ts",

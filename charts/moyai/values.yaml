@@ -21,6 +21,10 @@ podLabels: {}
 # External browser URL. Empty preserves the internal service URL for local/dev.
 publicUrl: ""
 
+previews:
+  # Dedicated DNS suffix for *.domain, routed to the preview service port.
+  domain: ""
+
 a2a:
   # Optional base URL advertised in agent cards. Empty uses publicUrl.
   advertisedBaseUrl: ""
@@ -52,6 +56,9 @@ ingress:
     healthyThresholdCount: 2
     unhealthyThresholdCount: 2
     deregistrationDelaySeconds: 30
+    # Models can think silently for minutes before the first streamed token.
+    # The AWS default of 60 seconds returns an HTML 504 on long model requests.
+    idleTimeoutSeconds: 600
 
 serviceAccount:
   create: true
@@ -70,32 +77,10 @@ opensandbox:
   apiKeyExistingSecret: ""
   # Optional sandbox image ref override; empty uses the resolved server image.
   sandboxImage: ""
-  # Seconds to wait for a new OpenSandbox workspace to become ready.
-  readyTimeoutSeconds: 180
   # Enable only after all server replicas and the rollback target send sandbox IDs.
   requireRunnerSandboxId: false
-  # Shared idle capacity for the default blueprint (defaults to 2–10).
-  # Set both to 0 to disable prewarming. The legacy warmPoolSize can set the minimum.
-  warmPoolMin: null
-  warmPoolMax: null
-  warmPoolSize: null
-  # Concurrent prewarm creates per server replica; the pool maximum is shared.
-  warmPoolMaxConcurrentCreates: 3
   # Set to at least 17 when the cluster can hold two reserves during a rollout.
   readyReserve: null
-  # Override CPU and/or memory for new OpenSandbox workspaces by blueprint ID.
-  # Omitted fields inherit the built-in defaults. Static runner Pods are sized separately.
-  blueprintResources: {}
-  blueprintPrepareCommands: {}
-  #   portable-default:
-  #     cpu: "4"
-  #     memory: 32Gi
-  #   fast-sandbox-kvm:
-  #     memory: 16Gi
-  # Override session sandbox idle seconds by blueprint ID. Use 0 to checkpoint and release after a turn.
-  blueprintIdleTimeouts: {}
-  # Checkpoint and release task sandboxes after each turn without changing chat idle timeouts.
-  releaseTaskSandboxesAfterTurn: false
   # Optional comma-separated runner endpoints for static/local dev pools when OpenSandbox is not used
   staticEndpoints: ""
 
@@ -107,6 +92,13 @@ runnerBind:
 # Cache the OpenSandbox runner image on nodes that run Kubernetes sandboxes.
 sandboxImagePrepull:
   enabled: false
+  # Allow 25% of the target nodes (rounded up) to update at a time.
+  # For RollingUpdate, exactly one of maxUnavailable and maxSurge must be non-zero.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: "25%"
+      maxSurge: 0
   # Optional pause image override. Defaults to registry.k8s.io/pause:3.10.1, with global.imageRegistry replacing the host when set.
   pauseImage: ""
   # Set a non-empty list to override the chart-wide imagePullSecrets for the DaemonSet.
@@ -131,6 +123,27 @@ sandboxImagePrepull:
   # Additional image references to keep cached alongside the runner image, e.g. the
   # outgoing release while a rollover's rollback window is open.
   extraImages: []
+  # Cache images on several sandbox node groups, each with its own placement and
+  # image list. Each entry renders its own DaemonSet. When pools is set it
+  # replaces the single-pool nodeSelector, affinity, tolerations, and extraImages
+  # fields above, which must stay empty. Entries inherit resources,
+  # priorityClassName, and startupTaintKey from this block unless overridden.
+  # imagePullSecrets defaults to this block's non-empty list or the chart-wide
+  # list; an explicit empty pool list disables both fallbacks. A pool with no
+  # nodeSelector, affinity, or tolerations defaults to
+  # the reference sandbox NodePool placement described above.
+  pools: []
+  #   - name: amd64
+  #     nodeSelector:
+  #       karpenter.sh/nodepool: sandboxes-amd64
+  #     tolerations:
+  #       - key: workload.litellm.ai/opensandbox
+  #         operator: Exists
+  #         effect: NoSchedule
+  #     # Image references cached in order; empty uses the chart sandbox image.
+  #     # With a startup taint key, the final init step runs on the last image,
+  #     # which must provide `node`.
+  #     images: []
   resources:
     requests:
       cpu: 5m
@@ -167,14 +180,7 @@ gateway:
   # Required for auth.mode=litellm, e.g. https://gateway.example.com.
   # Other modes use the in-cluster gateway when this is empty.
   apiBase: ""
-  defaultModel: "anthropic/claude-fable-5"
-  requestTagsEnabled: true
-  extraRequestTags: []
   # Existing Kubernetes Secret with key LITELLM_API_KEY
-  existingSecret: ""
-
-# Existing Kubernetes Secret with MOYAI_HINDSIGHT_MCP, keyed by user and bot ID.
-hindsight:
   existingSecret: ""
 
 # Opt-in QA test services forwarded to sandbox turns on the listed blueprint IDs.

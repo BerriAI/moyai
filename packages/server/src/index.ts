@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { resolve, dirname, sep } from "node:path"
 import type { IncomingMessage } from "node:http"
@@ -12,12 +12,15 @@ import websocket from "@fastify/websocket"
 import pg from "pg"
 import { ZodError } from "zod"
 import { loadConfig, type AppConfig } from "./config.js"
+import { readSessionDefaults } from "./session-defaults.js"
 import { initTelemetry, observePostgresPool, registerHttpTelemetry, shutdownTelemetry } from "./telemetry.js"
+import { readTelemetryEnabled, startHeartbeat } from "./telemetry/index.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
 import { assertCheckpointStorage, createCheckpointStorage, createUploadBucket, type CheckpointStorage } from "./runtime/storage.js"
 import { createCheckpointPool, PostgresCheckpointStore, registerPostgresCheckpointRelay } from "./runtime/checkpoint-postgres.js"
 import { checkpointSecret, verifyCheckpointSignature } from "./runtime/checkpoint-auth.js"
-import { createSandboxProvider, waitForReadyReserve, type SandboxProvider } from "./runtime/opensandbox.js"
+import { createSandboxProvider, waitForSandboxController, type SandboxProvider } from "./runtime/opensandbox.js"
+import { readSandboxPoolsConfig } from "./runtime/sandbox-pools.js"
 import { SandboxRegistry } from "./runtime/sandbox-registry.js"
 import { SessionOrchestrator } from "./runtime/lifecycle.js"
 import { GatewayLogin, type SessionLogin } from "./gateway/login.js"
@@ -34,15 +37,21 @@ import { GatewaySpendClient } from "./gateway/spend.js"
 import { UsageAnalyticsService } from "./analytics/usage.js"
 import { registerAnalyticsRoutes } from "./routes/analytics.js"
 import { registerAuthRoutes } from "./routes/auth.js"
-import { registerSettingsRoutes } from "./routes/settings.js"
+import { registerSessionDefaultsRoutes, registerSettingsRoutes } from "./routes/settings.js"
+import { registerRuntimeSettingsRoutes } from "./routes/runtime-settings.js"
+import { registerAppSettingsRoutes, registerPostHogSettingsRoutes } from "./routes/app-settings.js"
+import { RuntimeSettings } from "./runtime/runtime-settings.js"
+import { GatewayAppOptions } from "./gateway/app-options.js"
 import { registerCredentialRoutes } from "./routes/credentials.js"
 import { ProfileStore } from "./profiles.js"
 import { registerProfileRoutes } from "./routes/profiles.js"
-import { SecretBox } from "./workspace/messages.js"
+import { SecretBox, WorkspaceAccessRevoked } from "./workspace/messages.js"
 import { registerComputerRoutes } from "./routes/computer.js"
 import { registerUploads } from "./routes/uploads.js"
+import { registerPublications } from "./routes/publications.js"
+import { createPreviewServer, registerPreviewLink } from "./routes/preview.js"
 import { registerSessionRoutes } from "./routes/sessions.js"
-import { registerFeedbackRoutes } from "./routes/feedback.js"
+import { PostHogFeedback } from "./posthog-feedback.js"
 import { registerAuthenticatedRateLimits } from "./rate-limits.js"
 import { registerCatalogRoutes } from "./routes/catalog.js"
 import { registerSandboxRoutes } from "./routes/sandboxes.js"
@@ -50,6 +59,8 @@ import { registerDelegation } from "./routes/delegation.js"
 import { registerOrchestration } from "./routes/orchestration.js"
 import { registerSessionLookup } from "./routes/session-lookup.js"
 import { registerBotRoutes } from "./routes/bots.js"
+import { registerOutcomeRoutes } from "./routes/outcomes.js"
+import { OutcomeService } from "./runtime/outcomes.js"
 import { AutomationScheduler, registerAutomationRoutes } from "./routes/automations.js"
 import { registerA2ARoutes } from "./routes/a2a.js"
 import { AutomationService } from "./runtime/automation-service.js"
@@ -59,12 +70,23 @@ import { registerSlackRoutes } from "./routes/slack.js"
 import { SlackTools } from "./slack/access.js"
 import { registerSlackFiles } from "./slack/files.js"
 import { registerSlackTools } from "./slack/tools.js"
+import { AgentChatRegistry } from "./agentchat/registry.js"
+import { isChatSurfaceId } from "./agentchat/types.js"
+import { registerAgentChatRoutes } from "./routes/agentchat.js"
+import { TeamsChat } from "./teams/index.js"
+import { registerTeamsRoutes } from "./routes/teams.js"
 import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
+import { dispatchIssue } from "./github-issues.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
+import { dispatchGitHubAutomations } from "./github-automations.js"
+import { providerFactories } from "./git-providers/index.js"
+import type { GitProviderId } from "./git-providers/types.js"
+import { registerGitProviderHook, registerGitProviderRoutes } from "./routes/git-providers.js"
 import { createWorkloadIdentity } from "./auth/workload-identity.js"
 import { registerWorkloadIdentityRoutes } from "./routes/workload-identity.js"
 import { registerStaticWeb } from "./static-web.js"
+import { PostgresWebAssets } from "./db/web-assets.js"
 import {
   applicationOrigin, createAuthenticator, registerProxyApiAuthentication, registerProxyOriginProtection, usesDirectory, validateDeploymentAuth,
 } from "./auth/auth.js"
@@ -79,6 +101,7 @@ export interface ServerDeps {
 
 export interface MoyaiServer {
   app: FastifyInstance
+  previews?: FastifyInstance
   config: AppConfig
   store: Store
   sandboxes: SandboxProvider
@@ -101,15 +124,17 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     max: config.databasePoolMax,
   }) : undefined
   const store = deps.store ?? (mainPool ? new PostgresStore(mainPool) : new MemoryStore())
-  if (store instanceof PostgresStore) store.attachments.bucket = createUploadBucket(config)
-  const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store) : undefined
+  if (store instanceof PostgresStore) store.attachments.bucket = store.media.bucket = createUploadBucket(config)
+  const gatewayOptions = new GatewayAppOptions(config, store)
+  const postHogFeedback = new PostHogFeedback(config, store)
+  const gatewaySettings = config.authMode === "accounts" ? new GatewaySettings(config, store, gatewayOptions) : undefined
   const sso = gatewaySettings ? new SsoConfiguration(config, store, gatewaySettings) : undefined
   const accounts = usesDirectory(config) ? new Accounts(config, store, sso) : undefined
   let sessionLogin: SessionLogin | undefined
   let gatewayLogin: AccountLogin | undefined
   let slackLogin: AccountLogin | undefined
   if (config.authMode === "litellm") {
-    const login = new GatewayLogin(config, store)
+    const login = new GatewayLogin(config, store, gatewayOptions)
     sessionLogin = gatewayLogin = slackLogin = new AccountLogin(config, store, {
       startPath: login.startPath, callbackPath: login.callbackPath, current: async () => login,
     })
@@ -123,7 +148,28 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   }
   const authenticate = createAuthenticator(config, accounts, sessionLogin)
   await store.init()
+  const runtimeSettings = new RuntimeSettings(config, store)
+  await runtimeSettings.load().catch(err => {
+    console.warn("Failed to load runtime settings at startup; using defaults:", err instanceof Error ? err.message : String(err))
+  })
+  await gatewayOptions.load().catch(err => {
+    console.warn("Failed to load gateway options at startup; using defaults:", err instanceof Error ? err.message : String(err))
+  })
   await gatewaySettings?.seed()
+  let stopHeartbeat: (() => void) | undefined
+  // Only deployments with the admin Settings page get telemetry, so every install that
+  // sends it also has the off switch.
+  const telemetryAvailable = Boolean(mainPool && !deps.store && accounts)
+  if (telemetryAvailable && mainPool) {
+    let version = "unknown"
+    try {
+      version = String(JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8")).version)
+    } catch { /* telemetry must never block startup */ }
+    readTelemetryEnabled(store).then(enabled => {
+      if (enabled) console.log("Anonymous usage telemetry is on: Moyai sends one daily summary of AI gateway, MCP and skills usage to LiteLLM. Turn it off in Settings > Security & privacy > Telemetry.")
+    }, () => {})
+    stopHeartbeat = startHeartbeat(mainPool, { version, log: (message, error) => console.warn(message, error) })
+  }
   const seeded = sso && config.ssoSeed ? await sso.seed(config.ssoSeed) : undefined
   if (seeded === "unreachable") {
     console.warn("Single sign-on from MOYAI_SSO_ISSUER was not saved: the issuer's OpenID Connect discovery could not be read.")
@@ -138,30 +184,52 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const warmSlots = config.openSandboxDomain && store instanceof PostgresStore
     ? store.warmSlots(config.internalUrl)
     : undefined
-  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots)
+  const sandboxes = deps.sandboxes ?? createSandboxProvider(config, countBound, warmSlots, runtimeSettings, () => readSandboxPoolsConfig(store))
   const sandboxRegistry = new SandboxRegistry(store)
   await sandboxRegistry.load().catch(() => {})
-  const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings)
+  const gateway = new LiteLLMGateway(config, gatewayLogin, gatewaySettings, gatewayOptions)
   const github = deps.github ?? new GitHubAccess(config, fetch, Date.now, store)
   const workloadIdentity = createWorkloadIdentity(config, store)
   let tools: SlackTools | undefined
+  const chats = new AgentChatRegistry()
   const orchestrator = new SessionOrchestrator(
     config, store, sandboxes, storage, gateway, github,
-    async (...args) => tools?.forTurn(...args),
+    async (session, run, actor, source) => {
+      // Another chat surface checks its own link; only Slack turns get Slack tools.
+      const kind = source && typeof source === "object" && "kind" in source ? source.kind : undefined
+      if (isChatSurfaceId(kind) && kind !== "slack") {
+        const surface = chats.get(kind)
+        if (!surface) throw new WorkspaceAccessRevoked()
+        await surface.turnAccess(session, source)
+        return undefined
+      }
+      return tools?.forTurn(session, run, actor, source)
+    },
     workloadIdentity,
     sandboxRegistry,
+    runtimeSettings,
   )
   const slack = config.databaseUrl
     ? new SlackWorkspace(
       store, config, orchestrator, slackLogin?.senderLogin,
       undefined, undefined, undefined, undefined, undefined, undefined,
       accounts && (id => accounts.isActive(id)),
-      (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
+      async (userId, revision, options) => {
+        const fallbackDefaultModel = !gateway.login ? (await readSessionDefaults(store)).modelId ?? undefined : undefined
+        return gateway.listModels(userId, revision, "sender", { ...options, fallbackDefaultModel })
+      },
+      undefined,
+      (modelId, userId, revision) => gateway.supportedEfforts(modelId, userId, revision),
+      postHogFeedback,
     )
     : undefined
   if (slack) {
     tools = new SlackTools(store, config.sessionSecret, slack)
     orchestrator.notifyCredentialHandoff = (...args) => slack.notifyCredentialHandoff(...args)
+    // Cosmetic and best effort: never hold the GitHub webhook response on Slack.
+    orchestrator.onPullRequestMerged = async pr => {
+      void slack.reactToMerge(pr.sessionId).catch(() => console.warn("Could not react to a merged PR in Slack."))
+    }
   }
   const connectorFlow = gatewayLogin
     ? new ConnectorOAuth(store, gateway, gatewayLogin, stripTrailingSlashes(config.publicUrl))
@@ -180,7 +248,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const scheduler = new AutomationScheduler(store, orchestrator, config.temporalEnabled)
   const checkpointPool = checkpointBackend === "postgres" ? createCheckpointPool(config.databaseUrl!) : undefined
   const checkpoints = checkpointPool
-    ? new PostgresCheckpointStore(checkpointPool, { maxBytes: config.checkpointMaxBytes })
+    ? new PostgresCheckpointStore(checkpointPool, { maxBytes: () => runtimeSettings.snapshot().checkpointMaxBytes })
     : undefined
   let abandonedTimer: ReturnType<typeof setInterval> | undefined
   if (!config.temporalEnabled && store instanceof PostgresStore) {
@@ -189,7 +257,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     abandonedTimer.unref()
   }
   sandboxes.warmup?.(orchestrator.getBlueprint())
-  const isReady = async () => await sandboxes.ready?.().catch(() => false) ?? true
+  const isReady = async () => await sandboxes.controllerReady?.().catch(() => false) ?? true
   const workerStartup = new AbortController()
   let stopWorker: (() => Promise<void>) | undefined
   const deferWorkerStart = config.temporalEnabled && store instanceof PostgresStore && Boolean(config.openSandboxReadyReserve)
@@ -198,7 +266,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     const start = () => startSessionWorker(config, store, orchestrator, scheduler, sandboxes, workerStartup.signal)
     if (deferWorkerStart) {
       void (async () => {
-        if (!await waitForReadyReserve(sandboxes, workerStartup.signal, 200)) return
+        if (!await waitForSandboxController(sandboxes, workerStartup.signal, 200)) return
         const stop = await start()
         if (workerStartup.signal.aborted) await stop?.()
         else stopWorker = stop
@@ -277,19 +345,26 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     return reply.status(status).send({ error: message })
   })
 
-  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store })
-  if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin)
+  const profiles = new ProfileStore(store, new SecretBox(config.sessionSecret))
+  registerAuthRoutes(app, config, { login: sessionLogin, accounts, sso, skillsEnabled: Boolean(gatewayLogin), gatewaySettings, store, profiles })
+  registerSessionDefaultsRoutes(app, config, store)
+  if (accounts) registerSettingsRoutes(app, config, accounts, store, sso, gatewaySettings, gatewayLogin, telemetryAvailable)
+  registerRuntimeSettingsRoutes(app, config, runtimeSettings)
+  registerAppSettingsRoutes(app, config, gatewayOptions)
+  registerPostHogSettingsRoutes(app, config, postHogFeedback)
   if (gatewayLogin) registerGatewayRelay(app, gatewayLogin, store, gateway)
-  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, slack)
+  registerSessionRoutes(app, config, store, orchestrator, gateway.skills, authenticate, chats, slack, postHogFeedback)
   registerCredentialRoutes(app, config, orchestrator.credentials)
   registerUploads(app, config, store)
-  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin))
+  registerPublications(app, config, store, orchestrator)
+  registerPreviewLink(app, config, store)
+  const previews = await createPreviewServer(config, store, orchestrator)
+  const analytics = new UsageAnalyticsService(store, new GatewaySpendClient(config, gatewaySettings, gatewayLogin, gatewayOptions))
   registerAnalyticsRoutes(app, config, analytics)
-  registerFeedbackRoutes(app, config, store)
   registerComputerRoutes(app, config, store, orchestrator, authenticate)
   registerCatalogRoutes(app, orchestrator, sandboxes, gateway, config, store)
-  registerSandboxRoutes(app, config, sandboxRegistry, sandboxes)
-  registerProfileRoutes(app, config, new ProfileStore(store, new SecretBox(config.sessionSecret)), () => orchestrator.listHarnesses())
+  registerSandboxRoutes(app, config, sandboxRegistry, sandboxes, store)
+  registerProfileRoutes(app, config, profiles, () => orchestrator.listHarnesses())
   if (gatewayLogin && (gatewaySettings || config.authMode === "litellm" && config.litellmApiKey)) {
     gateway.botKnowledge = new BotKnowledge(store, gatewaySettings ?? new GatewaySettings(config, store), gatewayLogin)
   }
@@ -307,10 +382,12 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   registerBotRoutes(app, config, store, orchestrator, gateway.skills, syncBots)
   const automationService = new AutomationService(config, store, scheduler)
   registerDelegation(app, config, store, orchestrator, github)
-  registerOrchestration(app, config, store, orchestrator, github.connections, automationService)
+  const outcomeService = new OutcomeService(store, automationService)
+  registerOrchestration(app, config, store, orchestrator, automationService, outcomeService)
+  registerOutcomeRoutes(app, config, outcomeService)
   registerSessionLookup(app, config, store)
   registerAutomationRoutes(app, config, store, scheduler, automationService)
-  registerPlatformToolCatalogRoutes(app, config, github.connections)
+  registerPlatformToolCatalogRoutes(app, config, orchestrator.git)
   registerA2ARoutes(app, config, store, orchestrator, authenticate)
   registerIntegrationRoutes(app, config, store, scheduler, gateway, connectorFlow)
   registerSlackRoutes(app, config, slack, store)
@@ -319,11 +396,39 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
       registerSlackTools(app, tools, connectorFlow)
       registerSlackFiles(app, tools)
     }
-    app.addHook("onReady", async () => slack.start())
-    app.addHook("onClose", async () => slack.close())
   }
+  // Every chat surface starts and stops through the AgentChat registry.
+  // Webhook surfaces also get the shared /hooks/<id>/messages and linking routes.
+  if (slack) chats.register(slack)
+  // Microsoft Teams needs encrypted storage. An admin connects the bot in Settings; TEAMS_* values are the fallback.
+  const teams = config.databaseUrl
+    ? new TeamsChat(config.teams, store, config, orchestrator, {
+      login: slackLogin?.senderLogin,
+      isActive: accounts && (id => accounts.isActive(id)),
+      listModels: (userId, revision, options) => gateway.listModels(userId, revision, "sender", options),
+    })
+    : undefined
+  if (teams) chats.register(teams)
+  registerTeamsRoutes(app, config, teams)
+  registerAgentChatRoutes(app, config, chats)
+  app.addHook("onReady", async () => chats.start())
+  app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)
-  registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections)
+  registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections,
+    (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId),
+    (event, body) => dispatchGitHubAutomations({
+      store,
+      trigger: (auto, context) => scheduler.trigger(auto, context, undefined, false, true),
+      repositories: async ownerId => (await github.repositoryCatalog(ownerId)).repositories
+        .filter(repository => !repository.archived).map(repository => repository.fullName),
+      appLogin: async () => { const slug = await github.appSlug(); return slug ? `${slug}[bot]` : null },
+      log: (error, automationId) => app.log.error({ err: error, automationId }, "GitHub event automation trigger failed"),
+    }, event, body))
+  for (const id of Object.keys(providerFactories) as GitProviderId[]) {
+    const provider = orchestrator.git.registry.get(id)
+    registerGitProviderRoutes(app, config, id, provider)
+    if (provider) registerGitProviderHook(app, store, orchestrator.pullRequestEvents, provider)
+  }
   registerWorkloadIdentityRoutes(app, config, workloadIdentity)
   app.addHook("onReady", async () => {
     orchestrator.wakes.start()
@@ -380,7 +485,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const staticDir = config.staticDir ?? resolve(__dirname, "../../web/dist")
   if (existsSync(staticDir)) {
-    await registerStaticWeb(app, staticDir)
+    await registerStaticWeb(app, staticDir, config.previewDomain, mainPool && new PostgresWebAssets(mainPool))
   }
 
   let closing: Promise<void> | undefined
@@ -388,6 +493,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     drainingHttp = true
     workerStartup.abort()
     clearInterval(abandonedTimer)
+    stopHeartbeat?.()
     orchestrator.stopIdleReaper()
     scheduler.stopAll()
     await orchestrator.wakes.stop()
@@ -398,7 +504,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
     }, config.httpDrainSeconds * 1000)
     timeout.unref()
     try {
-      await app.close()
+      await Promise.all([app.close(), previews?.close()])
     } finally {
       clearTimeout(timeout)
     }
@@ -410,6 +516,7 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
 
   return {
     app,
+    previews,
     config,
     store,
     sandboxes,
@@ -426,6 +533,7 @@ if (isMain) {
   createServer().then(async (server) => {
     server.orchestrator.startIdleReaper()
     await server.scheduler.syncAll()
+    await server.previews?.listen({ port: 8789, host: server.config.host })
     await server.app.listen({ port: server.config.port, host: server.config.host })
     console.log(
       `[moyai-server] v2 listening on http://${server.config.host}:${server.config.port} (profile=${server.config.runtimeProfile})`,

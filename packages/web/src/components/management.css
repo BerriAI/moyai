@@ -25,6 +25,9 @@
 .management-search input { flex: 1; min-width: 0; height: var(--ui-control-height); outline: 0; background: none; padding: 0; color: var(--ui-foreground); }
 .management-search:focus-within { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
 .management-count, .management-muted { color: var(--ui-muted); font-size: 13px; }
+/* Loads that finish fast shouldn't flash a loading message. */
+.loading-hint { animation: loading-hint-reveal 0.15s ease 0.4s backwards; }
+@keyframes loading-hint-reveal { from { opacity: 0; } }
 .management-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .management-filters { display: flex; flex-wrap: wrap; gap: 4px; }
 .management-filters button {
@@ -60,6 +63,9 @@
 .management-dialog-header h2 { font-size: 22px; font-weight: 580; letter-spacing: -.032em; }
 .management-dialog-header p { margin-top: 6px; color: var(--ui-muted); }
 .management-dialog-header > button { margin: -4px -6px 0 0; color: var(--ui-muted); }
+.management-dialog-heading { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.management-dialog-heading > button { color: var(--ui-muted); }
+.management-dialog-heading > button:hover { color: var(--ui-foreground); }
 .management-dialog-body { padding: 4px var(--inset) var(--inset); min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .management-dialog-footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 8px var(--inset) var(--inset); }
 .management-dialog-header, .management-dialog-footer { flex: none; }
@@ -73,6 +79,14 @@
   color: var(--ui-foreground); font-size: 14px; line-height: 1.5; font-weight: 420;
 }
 .management-field textarea { resize: vertical; }
+.management-select { position: relative; display: block; min-width: 0; }
+.management-select select { appearance: none; padding-right: 38px; cursor: pointer; transition: background-color 140ms; }
+.management-select select:enabled:hover { background: var(--ui-hover); }
+.management-select select:disabled { color: var(--ui-muted); cursor: default; }
+.management-select > svg {
+  position: absolute; top: 50%; right: 12px; transform: translateY(-50%);
+  color: var(--ui-muted); pointer-events: none;
+}
 .management-field :is(input, textarea):disabled { color: var(--ui-muted); }
 .management-details summary { color: var(--ui-muted); font-weight: 480; }
 .management-details summary:hover { color: var(--ui-foreground); }
@@ -81,7 +95,7 @@
 .management-check input { width: 16px; height: 16px; margin: 0; flex: none; }
 
 .menu, .prompt-menu { z-index: 1010; border-radius: 12px; padding: 5px; color: var(--ui-foreground); background: var(--ui-background); box-shadow: var(--ui-shadow); }
-.menu :is([role=menuitem], [role=option]), .prompt-menu button {
+.menu :is([role=menuitem], [role=menuitemradio], [role=option]), .prompt-menu button {
   display: flex; align-items: center; gap: 10px; cursor: pointer; min-height: var(--ui-control-height);
   padding: 7px 10px; text-align: left; border-radius: var(--ui-radius); font-size: 14px;
 }

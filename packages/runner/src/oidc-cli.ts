@@ -10,6 +10,7 @@
  */
 import { readFileSync, realpathSync } from "node:fs"
 import { pathToFileURL } from "node:url"
+import { WORKLOAD_IDENTITY_DENIALS } from "@moyai/shared"
 
 export const GRANT_FILE_ENV = "MOYAI_OIDC_GRANT_FILE"
 export const DEFAULT_AWS_AUDIENCE = "sts.amazonaws.com"
@@ -55,11 +56,26 @@ export function parseSubjectKeys(raw: string | undefined): string[] | undefined 
 export function readGrant(env: Record<string, string | undefined> = process.env): WorkloadIdentityGrant {
   const file = env[GRANT_FILE_ENV]
   if (!file) throw new CliError("Workload identity is not enabled for this sandbox (set MOYAI_WORKLOAD_IDENTITY=true on the Moyai server).")
+  let contents: string
+  try {
+    contents = readFileSync(file, "utf8")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new CliError("Workload identity is not available right now: no turn is active in this session.")
+    }
+    throw new CliError("The workload identity grant file could not be read.")
+  }
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(file, "utf8"))
+    parsed = JSON.parse(contents)
   } catch {
-    throw new CliError("Workload identity is not available right now: no turn is active in this session.")
+    throw new CliError("The workload identity grant file is invalid.")
+  }
+  if (parsed && typeof parsed === "object" && "denial" in parsed) {
+    const { denial } = parsed
+    if (denial === "not_session_owner" || denial === "unavailable_for_turn") {
+      throw new CliError(WORKLOAD_IDENTITY_DENIALS[denial])
+    }
   }
   const grant = parsed as WorkloadIdentityGrant
   if (typeof grant?.url !== "string" || typeof grant?.capability !== "string") {

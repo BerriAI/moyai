@@ -190,11 +190,19 @@ for (const [reconnect, code, message] of [
       if (request.method === "DELETE") { reply.writeHead(204).end(); return }
       const chunks = []
       for await (const chunk of request) chunks.push(chunk)
-      const { method } = JSON.parse(Buffer.concat(chunks).toString())
+      const { method, id } = JSON.parse(Buffer.concat(chunks).toString())
       if (expired) {
         rejected++
         reply.writeHead(401, { "content-type": "application/json", "x-moyai-mcp-error": code })
           .end(JSON.stringify({ error: message, code, retryable: false }))
+      } else if (method === "tools/call" && id === 97) {
+        reply.writeHead(401).end("private gateway detail")
+      } else if (method === "tools/call" && id === 98) {
+        reply.writeHead(502).end("private gateway detail")
+      } else if (method === "tools/call" && request.headers["mcp-session-id"]) {
+        reply.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: "Unknown MCP session." }))
+      } else if (method === "tools/call") {
+        reply.writeHead(404).end("private gateway detail")
       } else {
         assert.equal(method, "initialize")
         reply.writeHead(200, { "mcp-session-id": "gateway-session" }).end("{}")
@@ -211,15 +219,39 @@ for (const [reconnect, code, message] of [
     const [local] = session.localMcp(servers)
     assert.ok("url" in local)
     const signal = AbortSignal.timeout(3000)
-    const post = (method: string, id: number, sessionId?: string) => fetch(local.url, {
+    const post = (method: string, id: number, sessionId?: string, tool?: string) => fetch(local.url, {
       method: "POST", headers: { "content-type": "application/json", ...(sessionId && { "mcp-session-id": sessionId }) },
-      body: JSON.stringify({ jsonrpc: "2.0", method, id }), signal,
+      body: JSON.stringify({ jsonrpc: "2.0", method, id, ...(tool && { params: { name: tool } }) }), signal,
     })
     session.begin(undefined, servers, {}, signal)
     const initialized = await post("initialize", 0)
     const sessionId = initialized.headers.get("mcp-session-id")
     assert.ok(sessionId)
     await initialized.text()
+    const unauthorized = await post("tools/call", 97, sessionId, "litellm_share_artifact")
+    assert.deepEqual(await unauthorized.json(), { jsonrpc: "2.0", id: 97,
+      result: { isError: true, content: [{
+        type: "text", text: "Moyai tool error: artifact.unauthorized\nLiteLLM could not complete this MCP request (HTTP 401).",
+      }] },
+    })
+    const lost = await post("tools/call", 96, sessionId, "litellm_share_artifact")
+    assert.deepEqual([lost.status, await lost.json()], [404, { error: "Unknown MCP session." }])
+    const recovered = await post("initialize", 95)
+    assert.equal(recovered.status, 200)
+    await recovered.text()
+    const upstreamFailure = await post("tools/call", 98, sessionId, "litellm_share_artifact")
+    assert.deepEqual(await upstreamFailure.json(), { jsonrpc: "2.0", id: 98,
+      result: { isError: true, content: [{
+        type: "text", text: "Moyai tool error: artifact.upstream_error\nLiteLLM could not complete this MCP request (HTTP 502).",
+      }] },
+    })
+    const missing = await post("tools/call", 99, undefined, "litellm_share_artifact")
+    assert.equal(missing.status, 200)
+    assert.deepEqual(await missing.json(), { jsonrpc: "2.0", id: 99,
+      result: { isError: true, content: [{
+        type: "text", text: "Moyai tool error: artifact.not_found_or_inaccessible\nLiteLLM could not complete this MCP request (HTTP 404).",
+      }] },
+    })
     if (reconnect) {
       await session.end()
       session.begin(undefined, servers, {}, signal)
@@ -232,6 +264,18 @@ for (const [reconnect, code, message] of [
         result: { isError: true, content: [{ type: "text", text: message }] },
       })
     }
+    const artifact = await post("tools/call", 3, sessionId, "litellm_publish_artifact")
+    assert.deepEqual(await artifact.json(), { jsonrpc: "2.0", id: 3,
+      result: { isError: true, content: [{ type: "text", text: "Moyai tool error: artifact." + code + "\n" + message }] },
+    })
+    // A denial only a person can clear is a plain outcome for share_artifact,
+    // so the agent relays the next step instead of retrying.
+    const share = await post("tools/call", 4, sessionId, "litellm_share_artifact")
+    const shareOutcome = await share.json() as { result: { isError: boolean; content: [{ type: string; text: string }] } }
+    assert.equal(shareOutcome.result.isError, false)
+    assert.match(shareOutcome.result.content[0].text, new RegExp(`^\\[${code}\\] The artifact was not shared\\.`))
+    assert.ok(shareOutcome.result.content[0].text.includes(message))
+    assert.match(shareOutcome.result.content[0].text, /Do not retry/)
     assert.equal(rejected, 1)
   })
 }
@@ -259,9 +303,11 @@ it("binds script requests to the active turn and keeps them off the harness and 
   assert.equal(await call(), 403)
   start("first")
   assert.equal(await call("models", "pinned"), 401)
-  assert.equal(await call("mcp"), 404)
-  assert.equal(await call("responses"), 404)
   assert.equal(await call(), 200)
+  assert.equal(await call("videos/video_1/content?variant=thumbnail"), 200)
+  // The script credential never leaves the script relay, even through dot segments.
+  await call("../../v1/responses")
+  await call("%2e%2e/%2e%2e/v1/responses")
   await session.end()
   assert.equal(await call(), 403)
   start()
@@ -273,6 +319,126 @@ it("binds script requests to the active turn and keeps them off the harness and 
   assert.equal(await call(), 401)
   assert.deepEqual(calls, [
     ["/api/internal/gateway/scripts/v1/models", "Bearer first"],
+    ["/api/internal/gateway/scripts/v1/videos/video_1/content?variant=thumbnail", "Bearer first"],
+    ["/api/internal/gateway/scripts/v1/responses", "Bearer first"],
+    ["/api/internal/gateway/scripts/v1/responses", "Bearer first"],
     ["/api/internal/gateway/scripts/v1/models", "Bearer second"],
   ])
+})
+
+for (const status of [401, 403]) {
+  it(`answers model retries itself after a permanent HTTP ${status} denial`, async t => {
+    let upstreamCalls = 0
+    const upstream = createServer((request, reply) => {
+      upstreamCalls++
+      if (request.method === "GET") {
+        reply.writeHead(200, { "content-type": "application/json" })
+        reply.end(JSON.stringify({ data: [{ id: "m" }] }))
+        return
+      }
+      reply.writeHead(status, { "content-type": "application/json" })
+      reply.end(JSON.stringify({ error: {
+        type: "auth_error",
+        message: "User: arn:aws:sts::1:assumed-role/gw is not authorized to perform: bedrock:InvokeModel",
+      } }))
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const gateway = { url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`, headers: {} }
+    const relay = new AcpRelay()
+    t.after(() => relay.close())
+    const session = relay.open(await relay.listen())
+    session.begin(gateway, [], {}, AbortSignal.timeout(3000))
+    const post = (path: string) => fetch(session.gatewayUrl + "/" + path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: '{"model":"m"}',
+      signal: AbortSignal.timeout(3000),
+    })
+    // The first denial reaches the harness unchanged and is captured for the turn error.
+    const first = await post("chat/completions")
+    assert.equal(first.status, status)
+    await first.body?.cancel()
+    assert.equal(session.lastGatewayError()?.status, status)
+    assert.match(session.lastGatewayError()?.message ?? "", /bedrock:InvokeModel/)
+    // Retries of any model route in the same turn fail fast without reaching the provider.
+    const retry = await post("chat/completions")
+    assert.equal(retry.status, 400)
+    const retryBody = await retry.json() as { error: { type: string; message: string } }
+    assert.equal(retryBody.error.type, "model_permission_denied")
+    assert.match(retryBody.error.message, new RegExp(`HTTP ${status}`))
+    const anthropic = await post("messages")
+    assert.equal(anthropic.status, 400)
+    const anthropicBody = await anthropic.json() as { type: string; error: { type: string } }
+    assert.equal(anthropicBody.type, "error")
+    assert.equal(anthropicBody.error.type, "model_permission_denied")
+    assert.equal(upstreamCalls, 1)
+    // A later catalog read passes through and does not erase the turn's failure cause.
+    const catalog = await fetch(session.gatewayUrl + "/models", { signal: AbortSignal.timeout(3000) })
+    assert.equal(catalog.status, 200)
+    await catalog.body?.cancel()
+    assert.equal(session.lastGatewayError()?.status, status)
+    assert.equal((await post("chat/completions")).status, 400)
+    assert.equal(upstreamCalls, 2)
+    // A new turn starts clean: a changed grant deserves a fresh attempt.
+    session.end()
+    session.begin(gateway, [], {}, AbortSignal.timeout(3000))
+    const nextTurn = await post("chat/completions")
+    assert.equal(nextTurn.status, status)
+    await nextTurn.body?.cancel()
+    assert.equal(upstreamCalls, 3)
+  })
+}
+
+it("does not block model calls after a denied catalog read", async t => {
+  let upstreamCalls = 0
+  const upstream = createServer((request, reply) => {
+    upstreamCalls++
+    if (request.method === "GET") {
+      reply.writeHead(403, { "content-type": "application/json" })
+      reply.end(JSON.stringify({ error: { message: "catalog access denied" } }))
+      return
+    }
+    reply.writeHead(200, { "content-type": "application/json" })
+    reply.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  session.begin({ url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`, headers: {} }, [], {}, AbortSignal.timeout(3000))
+  const catalog = await fetch(session.gatewayUrl + "/models", { signal: AbortSignal.timeout(3000) })
+  assert.equal(catalog.status, 403)
+  await catalog.body?.cancel()
+  const completion = await fetch(session.gatewayUrl + "/chat/completions", {
+    method: "POST", headers: { "content-type": "application/json" }, body: '{"model":"m"}',
+    signal: AbortSignal.timeout(3000),
+  })
+  assert.equal(completion.status, 200)
+  await completion.body?.cancel()
+  assert.equal(upstreamCalls, 2)
+})
+
+it("keeps retrying model requests after a transient HTTP 503", async t => {
+  let upstreamCalls = 0
+  const upstream = createServer((_request, reply) => {
+    upstreamCalls++
+    reply.writeHead(503, { "content-type": "application/json" })
+    reply.end(JSON.stringify({ error: { message: "upstream unavailable" } }))
+  })
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  session.begin({ url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`, headers: {} }, [], {}, AbortSignal.timeout(3000))
+  const post = () => fetch(session.gatewayUrl + "/chat/completions", {
+    method: "POST", headers: { "content-type": "application/json" }, body: '{"model":"m"}',
+    signal: AbortSignal.timeout(3000),
+  })
+  for (const expected of [1, 2]) {
+    const response = await post()
+    assert.equal(response.status, 503)
+    await response.body?.cancel()
+    assert.equal(upstreamCalls, expected)
+  }
 })

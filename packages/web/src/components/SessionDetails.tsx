@@ -1,6 +1,6 @@
 import React from "react"
 import { ChevronRight, Circle, FileDiff, FolderGit2, Monitor, PanelRight, PauseCircle, SquareMenu } from "lucide-react"
-import { canUseSessionGit, type Session } from "@moyai/shared"
+import { canUseSessionGit, type PullRequestRef, type Session } from "@moyai/shared"
 import { HarnessLogo } from "./HarnessLogo"
 import { SessionGit } from "./SessionGit"
 import { sessionStatus } from "./SessionStatus"
@@ -26,12 +26,13 @@ export function sessionDetailRows(session: Session, sessions: Session[], compute
 type DetailRows = NonNullable<ReturnType<typeof sessionDetailRows>>
 
 /** Icon toggles at the right of the session top bar. */
-export function SessionToggles({ rows, details, onDetails, filesOpen, onWorkspace, computer, onComputer }: {
+export function SessionToggles({ rows, details, onDetails, filesOpen, workspaceButton, onWorkspace, computer, onComputer }: {
   rows: DetailRows
   details: boolean; onDetails: () => void
-  filesOpen: boolean; onWorkspace: () => void
+  filesOpen: boolean; onWorkspace: React.MouseEventHandler<HTMLButtonElement>
   computer: Computer
   onComputer: () => void
+  workspaceButton: React.Ref<HTMLButtonElement>
 }) {
   const recorded = !rows.workspaceReady && rows.changes
   const filesDisabled = !rows.workspaceReady && !rows.changes
@@ -44,7 +45,7 @@ export function SessionToggles({ rows, details, onDetails, filesOpen, onWorkspac
     <button type="button" aria-label="Session details" title="Session details" aria-pressed={details} onClick={onDetails}>
       <SquareMenu size={16} />
     </button>
-    {(rows.workspace || rows.changes) && <button type="button" aria-label={filesLabel} title={filesDisabled ? "The workspace is not ready" : filesLabel}
+    {(rows.workspace || rows.changes) && <button ref={workspaceButton} type="button" aria-label={filesLabel} title={filesDisabled ? "The workspace is not ready" : filesLabel}
       disabled={filesDisabled} aria-pressed={filesOpen} onClick={onWorkspace}>
       {recorded ? <FileDiff size={16} /> : <PanelRight size={16} />}
     </button>}
@@ -59,7 +60,7 @@ export function SessionToggles({ rows, details, onDetails, filesOpen, onWorkspac
 }
 
 export function SessionDetails({ session, rows, computer, files, filesTruncated, completedTurn, busy, desktopBusy,
-  onComputer, onWorkspace, onCheckpoint, onSelectSession }: {
+  onComputer, onWorkspace, onCheckpoint, onSelectSession, onOpenPullRequest }: {
   session: Session
   rows: DetailRows
   computer: Computer
@@ -69,9 +70,10 @@ export function SessionDetails({ session, rows, computer, files, filesTruncated,
   busy: boolean
   desktopBusy: boolean
   onComputer: () => void
-  onWorkspace: () => void
+  onWorkspace: React.MouseEventHandler<HTMLButtonElement>
   onCheckpoint: () => void
   onSelectSession: (id: string) => void
+  onOpenPullRequest?: (pr: PullRequestRef) => void
 }) {
   const { children, desktop, workspace, workspaceReady, pause, changes } = rows
   const running = children.filter(child => child.status === "running" || child.status === "waiting_approval").length
@@ -93,7 +95,8 @@ export function SessionDetails({ session, rows, computer, files, filesTruncated,
       </button>}
     </section>}
     {(workspace || changes) && <section>
-      <SessionGit session={session} completedTurn={completedTurn} busy={busy || desktopBusy} />
+      <SessionGit session={session} completedTurn={completedTurn} busy={busy || desktopBusy}
+        onOpenPullRequest={onOpenPullRequest} />
       {changes && <button type="button" className="details-row" onClick={onWorkspace}>
         <FileDiff size={16} aria-hidden /><span>Changes</span>
         <span className="details-value">{files.length}{filesTruncated && "+"} {files.length === 1 && !filesTruncated ? "file" : "files"}</span>

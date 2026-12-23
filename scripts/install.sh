@@ -97,7 +97,7 @@ Production (your own PostgreSQL, see "Secrets" below):
   TEMPORAL_DB_PASSWORD=... \\
   $SCRIPT_NAME --public-url https://moyai.example.com \\
     --temporal-db-addr db.example.com:5432 --temporal-db-user temporal \\
-    --gateway-url https://gateway.example.com --default-model my-model
+    --gateway-url https://gateway.example.com
 
 What to install:
   --components LIST          Comma-separated: postgres, temporal, opensandbox, moyai.
@@ -132,8 +132,6 @@ Moyai:
   --ingress-host HOST        Create an AWS ALB Ingress for this host. For other
                              ingress controllers, route to the Service yourself.
   --ingress-class NAME       Ingress class. Default: alb
-  --warm-pool-min N          Idle sandboxes kept ready. Default: 2
-  --warm-pool-max N          Default: 10. Set both to 0 to disable prewarming.
   --prepull                  Cache the sandbox image on nodes with a DaemonSet. Set
                              sandboxImagePrepull.nodeSelector in a values file to
                              match your sandbox nodes.
@@ -143,7 +141,6 @@ Moyai:
 
 Gateway and single sign-on (both can also be set later in Moyai's settings):
   --gateway-url URL          LiteLLM gateway URL.
-  --default-model NAME       Model used when the user has not chosen one.
   --sso-issuer URL           OIDC issuer, e.g. https://example.okta.com/oauth2/default
   --sso-client-id ID         OIDC client ID. Needs MOYAI_SSO_CLIENT_SECRET.
 
@@ -292,13 +289,10 @@ while [ $# -gt 0 ]; do
     --s3-endpoint) MOYAI_S3_ENDPOINT="$val" ;;
     --ingress-host) MOYAI_INGRESS_HOST="$val" ;;
     --ingress-class) MOYAI_INGRESS_CLASS="$val" ;;
-    --warm-pool-min) MOYAI_WARM_POOL_MIN="$val" ;;
-    --warm-pool-max) MOYAI_WARM_POOL_MAX="$val" ;;
     --otel-endpoint) MOYAI_OTEL_ENDPOINT="$val" ;;
     -f | --values) MOYAI_VALUES_FILES+=("$val") ;;
     --set) MOYAI_SETS+=("$val") ;;
     --gateway-url) GATEWAY_URL="$val" ;;
-    --default-model) GATEWAY_DEFAULT_MODEL="$val" ;;
     --sso-issuer) SSO_ISSUER="$val" ;;
     --sso-client-id) SSO_CLIENT_ID="$val" ;;
     --postgres-namespace) POSTGRES_NAMESPACE="$val" ;;
@@ -741,8 +735,6 @@ opensandbox:
   protocol: $OPENSANDBOX_PROTOCOL
   apiKeyExistingSecret: $MOYAI_OSB_SECRET
 EOF
-    if [ -n "$MOYAI_WARM_POOL_MIN" ]; then printf '  warmPoolMin: %s\n' "$MOYAI_WARM_POOL_MIN"; fi
-    if [ -n "$MOYAI_WARM_POOL_MAX" ]; then printf '  warmPoolMax: %s\n' "$MOYAI_WARM_POOL_MAX"; fi
     cat <<EOF
 temporal:
   address: "$TEMPORAL_ADDRESS"
@@ -754,10 +746,9 @@ EOF
     if [ -n "$SSO_ISSUER" ]; then
       printf '  sso:\n    issuer: "%s"\n    clientId: "%s"\n    clientSecretExistingSecret: %s\n' "$SSO_ISSUER" "$SSO_CLIENT_ID" "$SSO_SECRET"
     fi
-    if [ -n "$GATEWAY_URL$GATEWAY_DEFAULT_MODEL$gateway_secret" ]; then
+    if [ -n "$GATEWAY_URL$gateway_secret" ]; then
       printf 'gateway:\n'
       if [ -n "$GATEWAY_URL" ]; then printf '  apiBase: "%s"\n' "$GATEWAY_URL"; fi
-      if [ -n "$GATEWAY_DEFAULT_MODEL" ]; then printf '  defaultModel: "%s"\n' "$GATEWAY_DEFAULT_MODEL"; fi
       if [ -n "$gateway_secret" ]; then printf '  existingSecret: %s\n' "$gateway_secret"; fi
     fi
     printf 'otel:\n  endpoint: "%s"\n' "$MOYAI_OTEL_ENDPOINT"
