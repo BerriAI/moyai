@@ -11,7 +11,7 @@ import { LiteLLMGateway } from "../gateway/litellm.js"
 import type { DelegatedGatewayLogin } from "../gateway/login.js"
 import { GatewaySettings } from "../gateway/settings.js"
 import { SecretBox } from "../workspace/messages.js"
-import { knowledgeAccess, registerKnowledge } from "./knowledge.js"
+import { KNOWLEDGE_DIR, knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, registerKnowledge } from "./knowledge.js"
 
 const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
 const bot = BotSchema.parse({
@@ -206,4 +206,68 @@ it("binds the four MCP tools to the current bot, principal and active turn", asy
   await store.upsertBot(bot)
   await store.updateSession(session.id, { writerEpoch: 1 })
   assert.equal((await call("tools/list")).statusCode, 403)
+})
+
+it("saves to the person's team by default and personal when the gateway lists no such team", async () => {
+  const saved: { scope: string }[] = []
+  const gateway = (spaces: typeof personal[]) => async (_path: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      saved.push(JSON.parse(String(init.body)))
+      return Response.json(fact)
+    }
+    return page(spaces)
+  }
+  await new Knowledge(gateway([personal, team]), undefined, team.scope_id).save("Run the bot loop on PRs")
+  await new Knowledge(gateway([personal]), undefined, team.scope_id).save("Run the bot loop on PRs")
+  await new Knowledge(gateway([personal, team])).save("Run the bot loop on PRs")
+  await new Knowledge(gateway([personal, team]), undefined, team.scope_id).save("Mine", "personal")
+  assert.deepEqual(saved[0], { content: "Run the bot loop on PRs", scope: "team", scope_id: team.scope_id })
+  assert.deepEqual(saved.map(s => s.scope), ["team", "personal", "personal", "personal"])
+})
+
+it("writes the sender's readable memories as files that rotate with every turn", async () => {
+  const store = new MemoryStore()
+  const org = { ...team, scope: "org", scope_id: "org" }
+  const readable: Record<string, object[]> = {
+    owner: [
+      { ...fact, ...team, value: "Run the bot loop (concernloop-mini) on every PR." },
+      { ...fact, ...org, value: "Ship on\nFridays only." },
+      { ...fact, ...personal, value: "Owner prefers short replies." },
+    ],
+    peer: [{ ...fact, ...personal, value: "Peer's private note." }, { ...fact, ...team, value: "Peer team fact." }],
+  }
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: team.scope_id }, revision: "one" }),
+    connectorRequest: async (id: string, path: string) => {
+      const memories = readable[id] ?? []
+      const number = Number(new URL(path, "https://example.test").searchParams.get("page"))
+      return Response.json({ spaces: [personal, team, org], memories: number === 1 ? memories : [], total: memories.length })
+    },
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  const session = SessionSchema.parse({
+    id: "session", title: "", userId: "owner", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  })
+  const owner = await knowledgeFiles(store, gateway, session, "owner")
+  assert.deepEqual(Object.keys(owner.files).sort(), ["agent", "org", "personal", "team"].map(s => `${KNOWLEDGE_DIR}/${s}.md`))
+  assert.match(owner.files[`${KNOWLEDGE_DIR}/team.md`], /^- Run the bot loop \(concernloop-mini\) on every PR\. \(memory_id /)
+  assert.match(owner.files[`${KNOWLEDGE_DIR}/org.md`], /^- Ship on Fridays only\./)
+  assert.match(owner.files[`${KNOWLEDGE_DIR}/personal.md`], /Owner prefers short replies/)
+  assert.equal(owner.count, 3)
+  assert.match(knowledgeFilesPrompt(owner) ?? "", /\.moyai\/memories\/ at the Moyai workspace root/)
+
+  // A teammate's turn in the owner's thread replaces the files with what that teammate
+  // can read, minus their personal notes, which would otherwise land in the owner's sandbox.
+  const peer = await knowledgeFiles(store, gateway, session, "peer")
+  assert.equal(peer.files[`${KNOWLEDGE_DIR}/personal.md`], "")
+  assert.match(peer.files[`${KNOWLEDGE_DIR}/team.md`], /Peer team fact/)
+  assert.doesNotMatch(Object.values(peer.files).join(""), /bot loop|Owner prefers/)
+
+  // No sender, or a gateway failure, still blanks every file.
+  const none = await knowledgeFiles(store, gateway, session, null)
+  assert.ok(Object.values(none.files).every(text => text === ""))
+  assert.equal(knowledgeFilesPrompt(none), undefined)
+  login.connectorRequest = async () => { throw new Error("down") }
+  assert.ok(Object.values((await knowledgeFiles(store, gateway, session, "owner")).files).every(text => text === ""))
 })
