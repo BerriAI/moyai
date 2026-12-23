@@ -183,7 +183,7 @@ export interface LinearInstallation {
 export interface JiraStatus {
   canManage: boolean
   installUrl: string | null
-  sites: { cloudId: string; botId: string | null; botName: string | null; botAvailable: boolean; installedAt: string }[]
+  sites: { cloudId: string; siteUrl: string | null; botId: string | null; botName: string | null; botAvailable: boolean; installedAt: string }[]
 }
 
 export interface LinearStatus {

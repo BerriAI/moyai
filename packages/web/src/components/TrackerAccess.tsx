@@ -26,7 +26,8 @@ const trackers = {
     name: "Jira", place: "site", mcpUrl: "https://mcp.atlassian.com/v2/mcp",
     async status(): Promise<Status> {
       const { canManage, installUrl, sites } = await api.jiraStatus()
-      return { canManage, installUrl, places: sites.map((item, index) => ({ ...item, id: item.cloudId, name: sites.length > 1 ? `Jira site ${index + 1}` : "Your Jira site" })) }
+      return { canManage, installUrl, places: sites.map((item, index) => ({ ...item, id: item.cloudId,
+        name: hostOf(item.siteUrl ?? undefined) ?? (sites.length > 1 ? `Jira site ${index + 1}` : "Your Jira site") })) }
     },
     setBot: (id: string, botId: string) => api.setJiraBot(id, botId),
     remove: (id: string) => api.removeJira(id),
@@ -66,13 +67,17 @@ export function TrackerAccess({ id, servers, onToolsChanged }: {
   const [botId, setBotId] = React.useState("")
   const [busy, setBusy] = React.useState(false)
   const [asked, setAsked] = React.useState(false)
+  const [changing, setChanging] = React.useState("")
   const [error, setError] = React.useState(result && result !== "connected" ? failures[result] ?? failures.failed! : "")
+  const [loadError, setLoadError] = React.useState("")
 
   const refresh = React.useCallback(async () => {
-    try { setStatus(await trackers[id].status()) }
-    catch (err) {
+    try {
+      setStatus(await trackers[id].status())
+      setLoadError("")
+    } catch (err) {
       if (err instanceof ApiError && err.status === 404) setStatus(null)
-      else setError(errorMessage(err))
+      else setLoadError(errorMessage(err))
     }
   }, [id])
   React.useEffect(() => { void refresh() }, [refresh])
@@ -93,7 +98,9 @@ export function TrackerAccess({ id, servers, onToolsChanged }: {
   const waiting = places.find(place => !place.botId)
   const mentions = places.some(place => place.botId && place.botAvailable)
   const server = servers.find(item => hostOf(item.url) === hostOf(tracker.mcpUrl))
+  // "Connected" needs every signal the gateway gives: a missing authStatus alone does not mean signed in.
   const tools = !!server && (server.authStatus ?? "connected") === "connected"
+    && server.userConnection !== "needed" && !server.needsOAuthClient
   const chosen = botId || bots?.[0]?.id || ""
 
   async function run(task: () => Promise<void>) {
@@ -126,35 +133,54 @@ export function TrackerAccess({ id, servers, onToolsChanged }: {
       <ConnectorIcon name={tracker.name} />
       <div className="management-row-copy">
         <h2>{tracker.name}</h2>
-        <p role="status">{!status ? `Checking ${tracker.name}…` : mentions
+        <p role="status">{!status ? loadError || `Checking ${tracker.name}…` : mentions
           ? tools ? `Mentions and ${tracker.name} tools are on.` : `Mentions are on. ${tracker.name} tools are off.`
           : tools ? `${tracker.name} tools are on. People can't mention Moyai yet.` : `Mention or assign Moyai on ${tracker.name} issues.`}</p>
       </div>
-      {status && <Button variant="outline" onClick={() => setOpen(true)}>{mentions || tools ? "Manage" : "Connect"}</Button>}
+      {status ? <Button variant="outline" onClick={() => setOpen(true)}>{mentions || tools ? "Manage" : "Connect"}</Button>
+        : loadError && <Button variant="outline" onClick={() => void refresh()}>Retry</Button>}
     </section>
     <ManagementDialog open={open} onOpenChange={next => { if (!busy) { setOpen(next); setError("") } }} title={tracker.name}
       description={mentions && tools ? "Both parts are on." : "Two quick approvals. There's nothing to create or paste."}>
       <ol className="tracker-steps">
         <Step number={1} done={mentions} title="Mention Moyai" text="People @mention or assign it on issues, and it replies there.">
-          {!mentions && (status?.canManage ? <>
-            {bots && bots.length > 1 && <Field label="Bot that does the work">
-              <select className="management-input" value={chosen} onChange={event => setBotId(event.target.value)}>
+          {!status?.canManage ? !mentions && <p className="management-muted">Ask a Moyai admin to turn this on.</p>
+            // One connected place must not hide the way to finish or add another one.
+            : (!mentions || waiting || id === "linear" || !!status.installUrl) && <>
+              {bots && bots.length > 1 && <Field label="Bot that does the work">
+                <select className="management-input" value={chosen} onChange={event => setBotId(event.target.value)}>
+                  {bots.map(bot => <option key={bot.id} value={bot.id}>{bot.name}</option>)}
+                </select>
+              </Field>}
+              {bots?.length === 0 ? <p className="management-muted">Create a bot first. It does the work on these issues.</p>
+                : <Button variant={mentions ? "outline" : "default"} disabled={busy || !chosen || (id === "jira" && !waiting && !status.installUrl)} onClick={() => void connectMentions()}>
+                  {waiting ? `Finish connecting your ${tracker.place}` : mentions ? `Add another ${tracker.place}` : `Connect ${tracker.name}`}</Button>}
+            </>}
+          {places.filter(place => place.botId).map(place => <React.Fragment key={place.id}>
+            <p className="tracker-place">
+              <span>{place.name}: {place.botAvailable ? place.botName : "bot unavailable"}</span>
+              {status?.canManage && <span className="tracker-place-actions">
+                <Button variant="ghost" disabled={busy} onClick={() => setChanging(current => current === place.id ? "" : place.id)}>Change bot</Button>
+                <Button variant="ghost" disabled={busy} onClick={() => {
+                  if (window.confirm(`Stop Moyai from answering in ${place.name}?`)) void run(async () => { await tracker.remove(place.id); await refresh() })
+                }}>Disconnect</Button>
+              </span>}
+            </p>
+            {changing === place.id && status?.canManage && (bots?.length ? <p className="tracker-place">
+              <select className="management-input" aria-label={`Bot for ${place.name}`} value={chosen} onChange={event => setBotId(event.target.value)}>
                 {bots.map(bot => <option key={bot.id} value={bot.id}>{bot.name}</option>)}
               </select>
-            </Field>}
-            {bots?.length === 0 ? <p className="management-muted">Create a bot first. It does the work on these issues.</p>
-              : <Button disabled={busy || !chosen || (id === "jira" && !waiting && !status.installUrl)} onClick={() => void connectMentions()}>
-                {waiting ? `Finish connecting your ${tracker.place}` : `Connect ${tracker.name}`}</Button>}
-          </> : <p className="management-muted">Ask a Moyai admin to turn this on.</p>)}
-          {places.filter(place => place.botId).map(place => <p key={place.id} className="tracker-place">
-            <span>{place.name}: {place.botAvailable ? place.botName : "bot unavailable"}</span>
-            {status?.canManage && <Button variant="ghost" disabled={busy} onClick={() => {
-              if (window.confirm(`Stop Moyai from answering in ${place.name}?`)) void run(async () => { await tracker.remove(place.id); await refresh() })
-            }}>Disconnect</Button>}
-          </p>)}
+              <Button disabled={busy || !chosen} onClick={() => void run(async () => {
+                await tracker.setBot(place.id, chosen)
+                setChanging("")
+                await refresh()
+              })}>Save</Button>
+            </p> : <p className="management-muted">Create a bot first. It does the work on these issues.</p>)}
+          </React.Fragment>)}
         </Step>
         <Step number={2} done={tools} title={`${tracker.name} tools`} text="Moyai can search and update issues from any session, through your AI gateway.">
           {!tools && (asked ? <p className="management-muted" role="status">Sent to your gateway admin for approval.</p>
+            : server?.needsOAuthClient ? <p className="management-muted">Set up {tracker.name}'s OAuth client in Connectors first, so people can sign in.</p>
             : server || actions?.includes("create") || actions?.includes("request")
               ? <Button variant={mentions ? "default" : "outline"} disabled={busy} onClick={() => void connectTools()}>
                 {server ? `Sign in to ${tracker.name}` : canAdd ? `Add ${tracker.name} tools` : `Request ${tracker.name} tools`}</Button>
