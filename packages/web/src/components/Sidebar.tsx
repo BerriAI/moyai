@@ -309,7 +309,7 @@ export function Sidebar({
       {!term && filter?.menu}</div>
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        {!term && filter?.label && !filterable.some(filter.matches) && <p role="status">No sessions match this filter.{" "}
+        {!term && filter?.label && !filterable.some(filter.matches) && <p role="status">Nothing in Active or Recent matches this filter.{" "}
           <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
         <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)} matches={filter?.matches}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
