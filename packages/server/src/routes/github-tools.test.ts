@@ -465,12 +465,64 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       /^Moyai tool error: github\.comment_on_issue_github_transport_error\nGitHub operation failed: github_transport_error\. GitHub could not be reached\. Try again shortly\.$/)
   })
 
+  for (const { action, path, args, accepted, permission } of [
+    { action: "workflow_runs", path: "/actions/runs", args: { action: "list" }, accepted: "actions=read", permission: "Actions: read" },
+    { action: "workflow_runs", path: "/actions/runs", args: { action: "list" }, permission: "Actions: read" },
+    { action: "workflow_runs", path: "/actions/runs/301/rerun", args: { action: "rerun", runId: 301 }, accepted: "actions=write", permission: "Actions: write" },
+    { action: "workflow_runs", path: "/actions/runs/301/rerun", args: { action: "rerun", runId: 301 }, permission: "Actions: write" },
+    { action: "workflow_runs", path: "/actions/runs", args: { action: "list" }, accepted: "unknown=read,actions=invalid", permission: "Actions: read" },
+    { action: "pr_checks", path: "/pulls/10", args: { prNumber: 10 }, permission: "Pull requests: read" },
+    { action: "pr_checks", path: "/check-runs", args: { prNumber: 10 }, permission: "Checks: read" },
+    { action: "pr_checks", path: "/status", args: { prNumber: 10 }, permission: "Commit statuses: read" },
+    { action: "ci_job_logs", path: "/actions/jobs/301/logs", args: { jobId: 301 }, permission: "Actions: read" },
+    { action: "workflow_runs", path: "/actions/runs", args: { action: "list" }, accepted: "actions=read,metadata=read;actions=write", permission: "Actions: read and Metadata: read or Actions: write" },
+  ]) {
+    it(`names the missing GitHub App permission for ${path} (${accepted === undefined ? "fallback" : permission})`, async t => {
+      const { app, run, mcpToken } = await createLiveFixture(requestPath => {
+        if (!requestPath.endsWith(path)) return
+        const response = json({ message: "Resource not accessible by integration" }, 403)
+        if (accepted) response.headers.set("x-accepted-github-permissions", accepted)
+        return response
+      })
+      t.after(() => app.close())
+      await callMcpTool(app, run.id, mcpToken, `github_${action}`, { repository: "Example/repo-1", ...args },
+        new RegExp(`^Moyai tool error: github\\.${action}_http_403_app_permission_missing\\n[^\\n]*${permission}[^\\n]*Ask a GitHub organization owner to grant or approve[^\\n]*Moyai GitHub App\\.$`))
+    })
+  }
+
+  it("names the missing GitHub App permission before minting a workflow write token", async t => {
+    const { app, run, mcpToken, requests } = await createLiveFixture(path => {
+      if (!path.endsWith("/repo-1/installation")) return
+      return json({
+        id: 17, app_id: 42, account: { login: "Example", type: "Organization" }, repository_selection: "all",
+        permissions: { contents: "write", actions: "read" },
+      })
+    })
+    t.after(() => app.close())
+    await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: "Example/repo-1", action: "rerun", runId: 301 },
+      /^Moyai tool error: github\.workflow_runs_app_permission_missing\n[^\n]*Actions: write[^\n]*Ask a GitHub organization owner to grant or approve[^\n]*Moyai GitHub App\.$/)
+    assert.ok(!requests.some(request => request.path.endsWith("/actions/runs/301/rerun")))
+  })
+
+  it("does not infer a missing GitHub App permission from other 403 denials", async t => {
+    const { app, run, mcpToken } = await createLiveFixture(path => {
+      if (!path.endsWith("/actions/runs/301/rerun")) return
+      const response = json({ message: "Must have push access" }, 403)
+      response.headers.set("x-accepted-github-permissions", "actions=write")
+      return response
+    })
+    t.after(() => app.close())
+    await callMcpTool(app, run.id, mcpToken, "github_workflow_runs", { repository: "Example/repo-1", action: "rerun", runId: 301 },
+      /^Moyai tool error: github\.workflow_runs_http_403_access_denied\n/)
+  })
+
   it("distinguishes GitHub primary and secondary rate limits from denied access", async t => {
     const responses = [
       { message: "Forbidden", headers: { "x-ratelimit-remaining": "0" } },
       { message: "Forbidden", headers: { "retry-after": "30" } },
       { message: "You have exceeded a secondary rate limit.", headers: {} },
       { message: "Abuse detection triggered.", headers: {} },
+      { message: "Resource not accessible by integration", headers: { "retry-after": "30", "x-accepted-github-permissions": "checks=read" } },
     ]
     let failure = responses[0]!
     const { app, run, mcpToken } = await createLiveFixture(path => {
