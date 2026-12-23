@@ -1315,6 +1315,7 @@ test("the setup picker changes harness, model and effort in place and saves the 
   await click("button", "Save as profile")
   await type("mine")
   await click("button", "Save")
+  assert.equal(container.querySelector('[role="alert"]'), null)
   assert.deepEqual(choices.profiles!.mine, { harnessId: "codex", modelId: "openai/gpt-sol-latest" })
   assert.equal(menu().querySelector('[aria-label="Profiles"] [aria-pressed=true]')?.textContent, "mine")
 })

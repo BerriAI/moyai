@@ -420,7 +420,8 @@ export function SessionView({
             note={desktopBusy ? "Close Computer to switch profile or harness."
               : running ? "You can switch profile or harness when this task finishes." : undefined}
             onApplyProfile={name => perform(async () => { if (profiles) await onApplyProfile?.(name, profiles[name]) })}
-            onSaveProfile={onSaveProfile} onSaveFailed={setSubmissionError}
+            onSaveProfile={onSaveProfile && ((name, profile) => { setSubmissionError(""); return onSaveProfile(name, profile) })}
+            onSaveFailed={setSubmissionError}
             onChangeHarness={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)}
             onChangeModel={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }}
             onChangeEffort={onChangeEffort && (effort => perform(async () => onChangeEffort(effort)))} />
