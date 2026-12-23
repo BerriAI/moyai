@@ -164,6 +164,25 @@ function browserFailureReason(error: unknown, signal: AbortSignal, started: bool
   return started ? "Browser operation failed." : "Could not prepare the desktop."
 }
 
+// Only identifier-like tokens (Chromium net error codes, Node error codes, error class
+// names), never raw messages: Playwright messages and stacks can include browser inputs.
+function browserFailureCause(error: unknown) {
+  if (error instanceof NetworkHttpError) return `HTTP ${error.status}`
+  let name: string | undefined
+  for (let depth = 0; depth < 4 && error instanceof Error; depth++, error = error.cause) {
+    const net = /\bnet::(ERR_[A-Z0-9_]{1,64})\b/.exec(error.message)?.[1]
+    if (net) return "net::" + net
+    const code = field(error, "code")
+    if (typeof code === "string" && /^(?:ERR_)?[A-Z][A-Z0-9_]{1,63}$/.test(code)) return code
+    if (!name && error.name !== "Error" && /^[A-Za-z0-9_$.]{1,64}$/.test(error.name)) name = error.name
+  }
+  return name
+}
+
+function field(value: unknown, key: string): unknown {
+  if (value && typeof value === "object" && key in value) return (value as Record<string, unknown>)[key]
+}
+
 function browserNavigationFailure(error: unknown, operation: string) {
   if (operation !== "page.goto") return
   if (error instanceof errors.TimeoutError || error instanceof BrowserDeadlineError) return "computer.browser_navigation_timeout"
@@ -282,6 +301,7 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
   let started = false
   let actionCompleted = false
   let operation = "input.validate"
+  let target: URL | undefined
   let listener: ReturnType<typeof addAbortListener> | undefined
   const step: BrowserStep = async (name, work) => {
     active.throwIfAborted()
@@ -292,7 +312,7 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
   }
   try {
     active.throwIfAborted()
-    const target = validateBrowserInput(input)
+    target = validateBrowserInput(input)
     const aborted = new Promise<never>((_, reject) => {
       listener = addAbortListener(active, () => reject(active.reason))
     })
@@ -322,13 +342,19 @@ async function callBrowser(computer: Computer, signal: AbortSignal, input: Brows
       : snapshotFailure
       ? isBrowserTimeout(error) ? "computer.browser_snapshot_timeout" : "computer.browser_snapshot_failed"
       : locator?.errorClass ?? (cancelled ? undefined : browserNavigationFailure(error, operation))
-    const reason = snapshotFailure ? SNAPSHOT_RECOVERY
+    const cause = cancelled ? undefined : browserFailureCause(error)
+    let reason = snapshotFailure ? SNAPSHOT_RECOVERY
       : error instanceof NetworkHttpError ? `Browser network error (HTTP ${error.status}).`
       : network && operation !== "page.goto" ? "Browser operation failed due to a network error."
       : locator?.reason ?? browserFailureReason(error, signal, started, operation)
+    if (cause && (reason === "Browser operation failed." || reason === "Could not prepare the desktop.")) {
+      reason = `${reason.slice(0, -1)} (${cause}).`
+    }
     span.setAttributes({
       "moyai.tool.error.type": computerFailureType(error, signal, classified),
       "moyai.tool.error.operation": operation,
+      ...(cause && { "moyai.tool.error.reason": cause }),
+      ...(target && target.href !== "about:blank" && { "moyai.tool.route": target.host }),
     })
     if (error instanceof NetworkHttpError) span.setAttribute("http.response.status_code", error.status)
     span.setStatus({ code: SpanStatusCode.ERROR, message: reason })
