@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER, type SandboxPoolsConfig } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, DEFAULT_SANDBOX_PLUGINS, RUNNER_SANDBOX_ID_HEADER, sandboxPluginToBlueprint, type SandboxPoolsConfig } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
 import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
@@ -188,6 +188,12 @@ describe("OpenSandbox ready timeout configuration", () => {
     settings.blueprintOverrides[plugin.id] = { imageRef: "registry.example.test/runner:plugin-override" }
     await provider.allocate("plugin-override", plugin)
     assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:plugin-override")
+
+    const builtin = sandboxPluginToBlueprint(DEFAULT_SANDBOX_PLUGINS.find(({ id }) => id === "ubuntu-dev")!)
+    const cold = await provider.allocate("builtin-default", builtin)
+    assert.equal(cold.fromWarmPool, false)
+    assert.ok(create.mock.calls.at(-1)?.arguments[0].image === config.sandboxImage,
+      "cold allocation of ubuntu-dev should create with the configured sandbox image")
   })
 
   it("covers cold readiness with the initial lease before applying a zero idle timeout", async t => {
