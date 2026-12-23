@@ -3057,6 +3057,21 @@ export class SessionOrchestrator {
         if (handoff) throw handoff.error
       } catch (error) {
         if (error instanceof SandboxAllocationFailed && !workerShuttingDown()) {
+          // A cancelled allocation (aborted recovery signal) must still finish
+          // terminally below so the interrupt is recorded and a new prompt is
+          // allowed.
+          if (recovery && !recovery.signal.aborted) {
+            // Allocation failures before submission are usually transient
+            // control-plane timeouts; no prompt has reached a model, so retry
+            // the allocation under the durable admission budget instead of
+            // terminally failing the run on the first attempt.
+            const failures = await this.durable!.withSession(sessionId, async tx => {
+              if (!await tx.ownsTurn(run.id, recovery.workerId)) return
+              return tx.recordAdmissionFailure(run.id)
+            })
+            if (failures === undefined) return
+            if (failures < maxAdmissionAttempts) throw error
+          }
           await finish("failed", redactTokens(error.message, ...secrets), undefined, undefined, true).catch(cause => {
             if (!(cause instanceof LostOwnership)) throw cause
           })
