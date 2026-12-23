@@ -5,6 +5,7 @@ import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { PullRequestEvents } from "../runtime/pr-review-loop.js"
 import { applicationOrigin, getRequestUser } from "../auth/auth.js"
+import { can } from "../auth/roles.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
 import type { GitHubConnections } from "../github-connections.js"
 import { hookVerificationRequired } from "./integrations.js"
@@ -31,8 +32,8 @@ const querySchema = z.object({
   error: z.string().optional(),
 })
 
-const errorLocation = (error: unknown) => `/?github_error=${encodeURIComponent(error instanceof GitHubAccessError
-  ? error.message : "GitHub connection failed. Please try again.")}`
+const errorLocation = (error: unknown, workspace = false) => `/?github_error=${encodeURIComponent(error instanceof GitHubAccessError
+  ? error.message : "GitHub connection failed. Please try again.")}${workspace ? "&view=workspace" : ""}`
 
 export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, github: GitHubAccess): void {
   const service = github.connections
@@ -52,7 +53,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.get("/api/github/status", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    return github.status(user.id, user.role === "admin")
+    return github.status(user.id, can(user, "github.manage"))
   })
 
   app.get("/api/github/repositories", async (request, reply) => {
@@ -64,7 +65,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.put("/api/admin/integrations/github", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    if (!can(user, "github.manage")) return reply.status(403).send({ error: "Your role does not include configuring GitHub." })
     const body = z.object({
       clientId: z.string().trim().min(1).max(128),
       clientSecret: z.string().trim().min(1).max(256),
@@ -80,14 +81,14 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.get(webhookSettingsPath, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    if (!can(user, "github.manage")) return reply.status(403).send({ error: "Your role does not include configuring GitHub." })
     return { configured: await service.webhookConfigured(), url: `${requestOrigin(request, config)}${webhookPath}` }
   })
 
   app.put(webhookSettingsPath, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    if (!can(user, "github.manage")) return reply.status(403).send({ error: "Your role does not include configuring GitHub." })
     const body = webhookSettingsSchema.safeParse(request.body)
     if (!body.success) return reply.status(400).send({ error: "Enter a GitHub webhook signing secret or explicitly clear it." })
     await service.saveWebhookSecret(body.data.secret)
@@ -97,7 +98,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.post(webhookSettingsPath, async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    if (user.role !== "admin") return reply.status(403).send({ error: "Only a Moyai administrator can configure GitHub." })
+    if (!can(user, "github.manage")) return reply.status(403).send({ error: "Your role does not include configuring GitHub." })
     const secret = randomBytes(32).toString("hex")
     await service.saveWebhookSecret(secret)
     return reply.header("Cache-Control", "no-store").send({ configured: true, url: `${requestOrigin(request, config)}${webhookPath}`, secret })
@@ -109,7 +110,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
     try {
       return reply.redirect(await service.installUrl(user, requestOrigin(request, config)))
     } catch (error) {
-      return reply.redirect(errorLocation(error))
+      return reply.redirect(errorLocation(error, true))
     }
   })
 
@@ -126,7 +127,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
       if (!query.installation_id) throw new GitHubAccessError("GitHub did not return an app installation.", 400)
       return reply.redirect(await service.authorizeUrl(user, origin, query.installation_id))
     } catch (error) {
-      return reply.redirect(errorLocation(error))
+      return reply.redirect(errorLocation(error, true))
     }
   })
 
@@ -143,13 +144,25 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
   app.get("/api/github/oauth/callback", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const origin = requestOrigin(request, config)
+    let state: string | undefined
     try {
       const query = querySchema.parse(request.query)
+      state = query.state
       if (query.error || !query.code) throw new GitHubAccessError("GitHub authorization was not completed.", 400)
-      const installation = await github.completeOAuth(query.code, query.state, user, requestOrigin(request, config))
+      const installation = await github.completeOAuth(query.code, state, user, origin)
       return reply.redirect(installation ? "/?github=installed" : "/?github=connected")
     } catch (error) {
-      return reply.redirect(errorLocation(error))
+      let workspace = false
+      if (state) {
+        try {
+          service.state(state, user, origin, ["verify-install"])
+          workspace = true
+        } catch {
+          // Invalid or personal OAuth state does not identify a workspace install.
+        }
+      }
+      return reply.redirect(errorLocation(error, workspace))
     }
   })
 
@@ -165,6 +178,7 @@ export function registerGitHubRoutes(app: FastifyInstance, config: AppConfig, gi
 export function registerGitHubHook(
   app: FastifyInstance, config: AppConfig, store: Store, events: PullRequestEvents, connections: GitHubConnections,
   onIssue?: (body: unknown, deliveryId: string) => Promise<boolean>,
+  onAutomationEvent?: (event: string, body: Record<string, unknown>) => Promise<string[]>,
 ): void {
   // Keep raw-body parsing local to this hook; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
@@ -197,7 +211,16 @@ export function registerGitHubHook(
       try {
         const result = event === "issues" && onIssue ? { handled: await onIssue(body, deliveryId) }
           : await events.handleWebhook(event, body as Record<string, unknown>, deliveryId)
-        return { ok: true, deduplicated: false, deliveryId, ...result }
+        // GitHub event automations start only from signed deliveries. A failure here
+        // must not release the claim: redelivery would repeat the handling above.
+        const automationSessions = secret && onAutomationEvent
+          ? await onAutomationEvent(event, body as Record<string, unknown>).catch((error: unknown) => {
+            request.log.error({ err: error }, "GitHub event automations failed")
+            return []
+          })
+          : []
+        return { ok: true, deduplicated: false, deliveryId, ...result,
+          ...(automationSessions.length ? { triggeredSessions: automationSessions } : {}) }
       } catch {
         // Release the claim so a redelivery can be processed.
         await store.deleteWebhookDelivery(deliveryKey).catch(() => {})

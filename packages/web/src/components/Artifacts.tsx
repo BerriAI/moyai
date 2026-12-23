@@ -34,9 +34,10 @@ function HtmlCover({ page, width }: { page: Page; width: number }) {
     srcDoc={policy + page.source.content} style={{ transform: `scale(${width / 960})` }} />
 }
 
-type CoverProps = { item: Item; cache: Map<string, Page> }
+export type ArtifactCache = Map<string, Page>
+type CoverProps = { item: Pick<Item, "artifact_id" | "updated_at">; cache: ArtifactCache; onLoad?: (title: string | null) => void }
 
-function ArtifactCover({ item, cache }: CoverProps) {
+function ArtifactCover({ item, cache, onLoad }: CoverProps) {
   const cover = React.useRef<HTMLDivElement>(null)
   const [visible, setVisible] = React.useState(false)
   const [width, setWidth] = React.useState(0)
@@ -50,12 +51,12 @@ function ArtifactCover({ item, cache }: CoverProps) {
     return () => { size.disconnect(); viewport.disconnect() }
   }, [])
   return <div className="artifact-cover" ref={cover} aria-hidden="true" inert>
-    {visible && <VisiblePreview key={item.updated_at} item={item} cache={cache} width={width} />}
+    {visible && <VisiblePreview key={item.updated_at} item={item} cache={cache} width={width} onLoad={onLoad} />}
   </div>
 }
 
 // Visible cards own their pages. Only offscreen pages count toward the cache limit.
-function VisiblePreview({ item, cache, width }: CoverProps & { width: number }) {
+function VisiblePreview({ item, cache, width, onLoad }: CoverProps & { width: number }) {
   const key = item.artifact_id + "@" + item.updated_at
   const [page, setPage] = React.useState<Page | null | undefined>(() => cache.get(key))
   React.useEffect(() => {
@@ -73,12 +74,29 @@ function VisiblePreview({ item, cache, width }: CoverProps & { width: number }) 
     }, () => { if (!ctl.signal.aborted) setPage(null) })
     return () => ctl.abort()
   }, [cache, key, item.artifact_id, page])
+  React.useEffect(() => { if (page !== undefined) onLoad?.(page && page.title) }, [page, onLoad])
   if (page === null) return <div className="artifact-cover-placeholder"><FileText size={24} /></div>
   if (!page) return null
   if (page.source.format === "html") return <HtmlCover page={page} width={width} />
   return <div className="artifact-cover-paper"><article className="artifact-cover-sheet">
     <Markdown text={page.source.content.slice(0, 2400)} urlTransform={artifactUrl} />
   </article></div>
+}
+
+/** A page shown in the conversation. Selecting it opens the full viewer. */
+export function InlineArtifact({ id, version, cache, selected, open }: {
+  id: string; version: string; cache: ArtifactCache; selected: boolean; open: () => void
+}) {
+  // Undefined while loading, null when the page is unavailable.
+  const [loaded, setLoaded] = React.useState<string | null>()
+  const title = loaded || "Artifact"
+  return <div className="inline-artifact" data-selected={selected || undefined}>
+    {loaded !== null && <ArtifactCover item={{ artifact_id: id, updated_at: version }} cache={cache} onLoad={setLoaded} />}
+    <button type="button" aria-label={`Open artifact: ${title}`} aria-expanded={selected} onClick={open}>
+      <FileText size={15} aria-hidden /><strong>{title}</strong>
+      <small>{loaded === null ? "Preview unavailable" : loaded === undefined ? "Loading…" : "Open"}</small>
+    </button>
+  </div>
 }
 
 function LibraryResults({ query, open }: { query: string; open: (id: string) => void }) {

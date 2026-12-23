@@ -12,6 +12,7 @@ import { createAuthenticator, registerProxyApiAuthentication, registerProxyOrigi
 import { Accounts } from "./auth/accounts.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, workspacePreparationPayload, type RunnerTurnRequest } from "@moyai/shared"
+import { writeOrganizationInstructions, writeResponsePreference, writeTeamInstructions } from "./response-preferences.js"
 
 const now = Date.parse("2026-12-14T12:00:00Z")
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
@@ -138,7 +139,7 @@ describe("self-service GitHub access", () => {
     assert.equal((await github.status()).canManage, false)
     assert.equal((await github.status(member.id)).canManage, false)
     const stateFrom = (url: string) => new URL(url).searchParams.get("state") ?? undefined
-    await assert.rejects(github.configureApp(member, credentials), /administrator/)
+    await assert.rejects(github.configureApp(member, credentials), /Your role does not include configuring GitHub\./)
     assert.equal(verifications, 0)
     await github.configureApp(admin, credentials)
     assert.equal(verifications, 1)
@@ -320,11 +321,15 @@ describe("self-service GitHub access", () => {
     assert.equal(await store.getGatewayGrant("workspace:github:app"), encrypted)
     const setup = `/api/github/install/callback?installation_id=17&setup_action=install&state=${install.searchParams.get("state")}`
     assert.match((await app.inject({ url: setup, headers: member })).headers.location!, /^\/\?github_error=/)
+    const approval = await app.inject({ url: setup.replace("setup_action=install", "setup_action=request"), headers: admin })
+    const approvalReturn = new URL(approval.headers.location!, origin)
+    assert.match(approvalReturn.searchParams.get("github_error")!, /owner needs to approve/)
+    assert.equal(approvalReturn.searchParams.get("view"), "workspace")
     const authorize = new URL((await app.inject({ url: setup, headers: admin })).headers.location!)
     assert.equal(authorize.pathname, "/login/oauth/authorize")
     assert.equal(authorize.searchParams.get("redirect_uri"), `${origin}/api/github/oauth/callback`)
     const verifyInstall = `/api/github/oauth/callback?code=install-code&state=${authorize.searchParams.get("state")}`
-    assert.match((await app.inject({ url: verifyInstall, headers: admin })).headers.location!, /^\/\?github_error=/)
+    assert.match((await app.inject({ url: verifyInstall, headers: admin })).headers.location!, /^\/\?github_error=.+&view=workspace$/)
     accessibleInstall = true
     assert.equal((await app.inject({ url: verifyInstall, headers: admin })).headers.location, "/?github=installed")
     const restarted = server()
@@ -352,6 +357,10 @@ describe("self-service GitHub access", () => {
 
     const link = new URL((await restarted.app.inject({ url: "/api/github/oauth/start", headers: member })).headers.location!)
     const callback = `/api/github/oauth/callback?code=link-code&state=${link.searchParams.get("state")}`
+    const denied = await restarted.app.inject({ url: callback.replace("code=link-code", "error=access_denied"), headers: member })
+    const deniedReturn = new URL(denied.headers.location!, origin)
+    assert.ok(deniedReturn.searchParams.get("github_error"))
+    assert.equal(deniedReturn.searchParams.get("view"), null)
     assert.match((await restarted.app.inject({ url: callback, headers: admin })).headers.location!, /^\/\?github_error=/)
     assert.equal((await restarted.app.inject({ url: callback, headers: member })).headers.location, "/?github=connected")
     assert.equal((await app.inject({ url: "/api/github/status", headers: member })).json().linkedAccount, "octocat")
@@ -816,6 +825,8 @@ describe("organization GitHub App access", () => {
     assert.match(promptPrefix, /bring any remote commits into your local branch without force-pushing/)
     assert.match(promptPrefix, /Never push without GitHub authorization or to the base or default branch/)
     assert.match(promptPrefix, /local-only changes local.*no PR, push only if explicitly requested/)
+    assert.match(promptPrefix, /local-only code changes, do not push or open a PR\..*export_local_handoff.*exact base commit and full HEAD SHA/)
+    assert.match(promptPrefix, /If the export fails or is empty, say that no patch was delivered/)
     assert.match(promptPrefix, /structured github_\* MCP tools.*authenticated gh CLI/)
     assert.match(promptPrefix, /Link the PR and any verified preview/)
   })
@@ -1323,10 +1334,15 @@ describe("organization GitHub App access", () => {
       async checkActivity() { return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 1, sessionId: null } },
       status() { return { provider: "warm-endpoints", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
     }, { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }, new LiteLLMGateway(config), github)
+    await writeOrganizationInstructions(store, "Link the ticket in every pull request.")
+    await writeResponsePreference(store, "user-test", "Reply to me in under 25 words.")
+    await writeResponsePreference(store, "user-other", "Reply to me in French.")
+    await writeTeamInstructions(store, "team-alpha", "Tag the on-call in incident summaries.")
+    await writeTeamInstructions(store, "team-beta", "Write summaries in German.")
     const session = await orchestrator.createSession({ userId: "user-test", title: "Review checkout behavior" })
     for (let index = 0; index < 3; index++) {
       if (index > 0) options.clock += 3_600_000
-      const { run } = await orchestrator.startTurn({ sessionId: session.id, userId: "user-test", prompt: "Review checkout behavior", operationKey: `turn-${index}`,
+      const { run } = await orchestrator.startTurn({ sessionId: session.id, userId: "user-test", teamId: "team-alpha", prompt: "Review checkout behavior", operationKey: `turn-${index}`,
         initiator: { source: "web", userId: "user-test" } })
       for (let retry = 0; retry < 100; retry++) {
         if (["completed", "failed"].includes((await store.listRuns(session.id)).find(item => item.id === run.id)?.status ?? "")) break
@@ -1344,6 +1360,13 @@ describe("organization GitHub App access", () => {
       assert.equal(request.env.GITHUB_TOKEN, undefined)
       assert.match(request.prompt, /\.moyai\/repositories\.json/)
       assert.match(request.prompt, /open or update a PR by default/)
+      assert.match(request.prompt, /organization's admins[^\n]*\nLink the ticket in every pull request\./)
+      assert.match(request.prompt, /person who sent this message[^\n]*\nReply to me in under 25 words\./)
+      assert.match(request.prompt, /admins for this person's team[^\n]*\nTag the on-call in incident summaries\./)
+      assert.ok(request.prompt.indexOf("Link the ticket") < request.prompt.indexOf("Tag the on-call"))
+      assert.ok(request.prompt.indexOf("Tag the on-call") < request.prompt.indexOf("under 25 words"))
+      assert.ok(!request.prompt.includes("German"))
+      assert.ok(!request.prompt.includes("French"))
       assert.ok(!request.prompt.includes(relayTokens[index]))
       assert.match(request.workspaceInstructions ?? "", /AGENTS\.md, CLAUDE\.md/)
       assert.match(request.workspaceInstructions ?? "", /use them to do the work rather than giving the user commands to run/)
@@ -1351,6 +1374,10 @@ describe("organization GitHub App access", () => {
       assert.match(request.workspaceInstructions ?? "", /smallest reproduction that proves it before heavy environment setup/)
       assert.match(request.workspaceInstructions ?? "", /Do not repeat a timed-out install unless the approach changes/)
       assert.match(request.workspaceInstructions ?? "", /Answer like a teammate/)
+      assert.match(request.workspaceInstructions ?? "", /Start every reply with the TLDR: the verdict in 15 to 25 words/)
+      assert.match(request.workspaceInstructions ?? "", /one-page Markdown file in the workspace and attach it/)
+      assert.match(request.workspaceInstructions ?? "", /Most replies are the TLDR alone, with no attachment/)
+      assert.match(request.workspaceInstructions ?? "", /Attach a file only when the user needs evidence that does not fit in a few short lines/)
       assert.match(request.workspaceInstructions ?? "", /Before your first tool call on a turn, write one short sentence/)
       assert.match(request.workspaceInstructions ?? "", /Put detailed verification in the PR description or attached artifacts/)
       assert.match(request.workspaceInstructions ?? "", /attach visual proof/)

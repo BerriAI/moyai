@@ -116,12 +116,36 @@ describe("accounts, roles and settings", () => {
       assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, choice)
       assert.equal((await call("GET", "/api/me", admin)).json().sessionPreference, null)
     }
-    assert.equal((await call("PUT", "/api/me/model-preference", member, { accountId, modelId: "another-model" })).statusCode, 200)
-    assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, profile)
     assert.equal((await save(null)).statusCode, 200)
     const me = (await call("GET", "/api/me", member)).json()
     assert.equal(me.sessionPreference, null)
-    assert.equal(me.preferredModelId, "another-model")
+  })
+
+  it("saves personal preferences per account and lets only admins set organization instructions", async t => {
+    const { call, cookieFrom } = await moyai(t)
+    const cookie = "__Host-moyai_account"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), cookie)
+    const created = await call("POST", "/api/admin/users", admin,
+      { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), cookie)
+    const adminId = (await call("GET", "/api/me", admin)).json().user.id
+    const accountId = created.json().user.id
+    const save = (text: string | null, id = accountId) => call("PUT", "/api/me/response-preference", member, { accountId: id, text })
+    assert.equal((await save("Short replies", adminId)).statusCode, 409)
+    assert.equal((await save("x".repeat(4001))).statusCode, 400)
+    assert.deepEqual((await save("  Short replies  ")).json(), { responsePreference: "Short replies" })
+    assert.equal((await call("GET", "/api/me", member)).json().responsePreference, "Short replies")
+    assert.equal((await call("GET", "/api/me", admin)).json().responsePreference, null)
+    assert.deepEqual((await save("  ")).json(), { responsePreference: null })
+    assert.equal((await call("GET", "/api/me", member)).json().responsePreference, null)
+
+    const path = "/api/admin/settings/organization-instructions"
+    assert.equal((await call("GET", path)).statusCode, 401)
+    assert.equal((await call("PUT", path, member, { text: "Cite sources" })).statusCode, 403)
+    assert.deepEqual((await call("GET", path, admin)).json(), { text: null })
+    assert.deepEqual((await call("PUT", path, admin, { text: "Cite sources" })).json(), { text: "Cite sources" })
+    assert.deepEqual((await call("GET", path, admin)).json(), { text: "Cite sources" })
+    assert.deepEqual((await call("PUT", path, admin, { text: null })).json(), { text: null })
   })
 
   it("hands a signed-in browser's session to the desktop app and nobody else", async t => {
@@ -191,10 +215,6 @@ describe("accounts, roles and settings", () => {
     const { call, cookieFrom, store } = await moyai(t)
     const ada = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), "__Host-moyai_account")
     const adaId = (await call("GET", "/api/me", ada)).json().user.id
-    await call("PUT", "/api/me/model-preference", ada, { accountId: adaId, modelId: "openai/gpt-5" })
-    // A page loaded for someone else must not save its pick on this account.
-    assert.equal((await call("PUT", "/api/me/model-preference", ada, { accountId: "other", modelId: "x/y" })).statusCode, 409)
-    assert.equal((await call("GET", "/api/me", ada)).json().preferredModelId, "openai/gpt-5")
     await call("PUT", "/api/admin/sso", ada, { issuer: idpIssuer, clientId: "moyai-web" })
     const start = await call("POST", "/api/auth/oidc/start")
     const authorize = new URL(start.json().url)
@@ -389,16 +409,17 @@ describe("accounts, roles and settings", () => {
         { id: "antigravity", name: "Antigravity", description: "Google Antigravity CLI (agy) via native ACP v1 stdio mode", disabled: false, settings: null, settingsFile: null },
         { id: "opencode", name: "OpenCode", description: "OpenCode coding agent via native ACP v1 stdio mode", disabled: false, settings: null, settingsFile: null },
         { id: "pi", name: "Pi", description: "Pi coding agent via the pi-acp ACP v1 stdio adapter", disabled: false, settings: null, settingsFile: null },
+        { id: "copilot", name: "GitHub Copilot", description: "GitHub Copilot CLI via native ACP v1 stdio mode", disabled: false, settings: null, settingsFile: null },
         { id: "custom", name: "Custom ACP Harness", description: "Bring your own ACP v1 compliant coding harness", disabled: false, settings: null, settingsFile: null },
       ],
     })
 
     assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["warp"] })).statusCode, 400)
-    const everything = await call("PUT", path, admin, { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "custom"] })
+    const everything = await call("PUT", path, admin, { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "copilot", "custom"] })
     assert.equal(everything.statusCode, 400)
     assert.match(everything.json().error, /At least one harness must stay enabled\./)
     const duplicated = await call("PUT", path, admin,
-      { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "custom", "claude-code"] })
+      { disabledHarnessIds: ["claude-code", "codex", "hermes", "antigravity", "opencode", "pi", "copilot", "custom", "claude-code"] })
     assert.equal(duplicated.statusCode, 400)
     assert.equal(await store.getSetting("disabled_harnesses"), null)
 
@@ -408,11 +429,11 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual((await store.getSetting("disabled_harnesses"))?.value, { disabledHarnessIds: ["hermes", "codex"] })
     assert.deepEqual((await call("GET", path, admin)).json().disabledHarnessIds, ["codex", "hermes"])
     const catalog = await call("GET", "/api/harnesses", member)
-    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["claude-code", "antigravity", "opencode", "pi", "custom"])
+    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["claude-code", "antigravity", "opencode", "pi", "copilot", "custom"])
 
     assert.equal((await call("PUT", path, admin, { disabledHarnessIds: [] })).statusCode, 200)
     assert.equal(await store.getSetting("disabled_harnesses"), null)
-    assert.equal((await call("GET", "/api/harnesses", member)).json().harnesses.length, 7)
+    assert.equal((await call("GET", "/api/harnesses", member)).json().harnesses.length, 8)
   })
 
   it("applies harness restrictions only to the selected team's role and keeps global restrictions inherited", async t => {
@@ -442,12 +463,12 @@ describe("accounts, roles and settings", () => {
     assert.deepEqual(saved.json().disabledHarnessIds, ["claude-code"])
     assert.equal(saved.json().harnesses.find((harness: { id: string }) => harness.id === "codex").inherited, true)
     assert.deepEqual((await call("GET", scope, admin)).json(), saved.json())
-    assert.equal((await call("PUT", scope, admin, { disabledHarnessIds: ["claude-code", "hermes", "antigravity", "opencode", "pi", "custom"] })).statusCode, 400)
-    assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["codex", "hermes", "antigravity", "opencode", "pi", "custom"] })).statusCode, 400)
+    assert.equal((await call("PUT", scope, admin, { disabledHarnessIds: ["claude-code", "hermes", "antigravity", "opencode", "pi", "copilot", "custom"] })).statusCode, 400)
+    assert.equal((await call("PUT", path, admin, { disabledHarnessIds: ["codex", "hermes", "antigravity", "opencode", "pi", "copilot", "custom"] })).statusCode, 400)
     assert.deepEqual((await call("GET", scope, admin)).json(), saved.json())
 
     const catalog = await call("GET", "/api/harnesses", member.cookies)
-    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["hermes", "antigravity", "opencode", "pi", "custom"])
+    assert.deepEqual(catalog.json().harnesses.map((harness: { id: string }) => harness.id), ["hermes", "antigravity", "opencode", "pi", "copilot", "custom"])
     assert.equal(catalog.json().defaults.harnessId, "hermes")
     const defaults = await call("POST", "/api/sessions", member.cookies, {})
     assert.equal(defaults.statusCode, 201)
@@ -623,8 +644,10 @@ describe("accounts, roles and settings", () => {
     let restricted = false
     let beforeValidation: (() => Promise<void>) | undefined
     let last = ""
+    let lastSignal: RequestInit["signal"]
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       last = new Headers(init.headers).get("authorization") ?? ""
+      lastSignal = init.signal
       if (beforeValidation) await beforeValidation()
       if (last !== "Bearer " + first && last !== "Bearer " + second) return new Response(null, { status: 401 })
       if (String(url).endsWith("/key/info")) return Response.json({ info: { user_id: "owner", team_id: team ? "team" : null, allowed_routes: restricted ? ["llm_api_routes"] : [] } })
@@ -670,6 +693,17 @@ describe("accounts, roles and settings", () => {
     await login.request(user.id, "/v1/models", {}, turn.revision)
     assert.ok(last === "Bearer " + first)
     current.mock.restore()
+    const signal = new AbortController().signal
+    const events: string[] = []
+    const onUpstreamRequest = () => {
+      events.push("start")
+      return { signal, finish: () => { events.push("finish") } }
+    }
+    await assert.rejects(login.request(user.id, "//invalid path", {}, turn.revision, onUpstreamRequest), { statusCode: 503 })
+    assert.deepEqual(events, [])
+    assert.equal((await login.request(user.id, "/v1/models", {}, turn.revision, onUpstreamRequest)).status, 200)
+    assert.equal(lastSignal, signal)
+    assert.deepEqual(events, ["start", "finish"])
     const access = await new LiteLLMGateway(config, login, gateway).runnerAccess(user.id, "turn", "", true)
     assert.ok(access.skills?.management)
     assert.ok(!JSON.stringify(access).includes(first))
@@ -1097,6 +1131,37 @@ describe("accounts, roles and settings", () => {
       assert.throws(() => settings.request(http, path, {}), { statusCode: 503 })
     }
     assert.equal(urls.length, 2)
+  })
+
+  it("starts the upstream hook only after validating the configured gateway request", async t => {
+    const store = new MemoryStore()
+    const { id } = await new Accounts(config, store).setup({
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    })
+    const settings = new GatewaySettings(config, store)
+    const login = new AccountLogin(config, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+    const signal = new AbortController().signal
+    const events: string[] = []
+    const onUpstreamRequest = () => {
+      events.push("start")
+      return { signal, finish: () => { events.push("finish") } }
+    }
+    const networkError = new Error("network failure")
+    let fail = false
+    t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
+      assert.equal(init.signal, signal)
+      events.push("fetch")
+      if (fail) throw networkError
+      return Response.json({})
+    })
+    await settings.save({ url: gatewayUrl, method: "service-account", token: randomUUID() })
+    await assert.rejects(login.request(id, "//invalid path", {}, undefined, onUpstreamRequest), { statusCode: 503 })
+    assert.deepEqual(events, [])
+    assert.equal((await login.request(id, "/v1/models", {}, undefined, onUpstreamRequest)).status, 200)
+    assert.deepEqual(events.splice(0), ["start", "fetch", "finish"])
+    fail = true
+    await assert.rejects(login.request(id, "/v1/models", {}, undefined, onUpstreamRequest), networkError)
+    assert.deepEqual(events, ["start", "fetch", "finish"])
   })
 
   it("configures SSO in Settings and adds identity provider users as members of their LiteLLM team", async (t) => {

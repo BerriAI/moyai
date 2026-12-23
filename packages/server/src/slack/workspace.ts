@@ -18,6 +18,7 @@ import { SlackInteractions } from "./interactions.js"
 import { changesSettings, parseSlackCommand, SlackSessionCommands, type SlackEffortCatalog, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
 import { ProfileStore } from "../profiles.js"
+import { PostHogFeedback } from "../posthog-feedback.js"
 import { SlackSteering } from "./steering.js"
 import { slackApprovalPostResult, slackDecision, slackPostDelivered, slackRouting, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
 import { checkMembership, replyPage, slackFiles, slackShares, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
@@ -371,6 +372,7 @@ export class SlackWorkspace extends AgentChatSurface {
     listModels?: SlackModelCatalog,
     private readonly respondInteraction = respondToInteraction,
     listEfforts?: SlackEffortCatalog,
+    postHog = new PostHogFeedback(config, store),
   ) {
     super(slackDefinition, store, config, sessions, { login, isActive, listModels })
     this.sessionSecret = config.sessionSecret
@@ -383,7 +385,7 @@ export class SlackWorkspace extends AgentChatSurface {
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this), sessions)
     this.profiles = new ProfileStore(store, this.box)
     const commands = new SlackSessionCommands(
-      store, this.messages, this.threads, sessions, id => this.sessionLink(id),
+      store, this.messages, this.threads, sessions, id => this.sessionLink(id), postHog,
       listModels, this.profiles, config, listEfforts)
     this.commands = commands
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
@@ -1429,6 +1431,8 @@ export class SlackWorkspace extends AgentChatSurface {
     if (!userId || !channel || !ts) return filter("invalid_event")
     if (isChannelReply && (rawText.includes(`<@${botUserId}>`) || rawText.includes(`<@${botUserId}|`))) return filter("mention_copy")
     if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return filter("aside")
+    // A reply that opens by tagging someone else is for them. Tagging this bot anywhere arrives as its own mention.
+    if (isChannelReply && /^\s*<@[UW][A-Z0-9]+(?:\|[^>]*)?>/.test(rawText)) return filter("addressed_to_other")
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
     const threadTs = eventThreadTs ?? ts

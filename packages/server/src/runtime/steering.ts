@@ -59,7 +59,10 @@ export async function steer(
   const active = turn?.run
   if (previous && previous.runId !== active?.id) return "uncertain"
   if (!active) return session.status === "allocating" ? "pending" : "promptRequired"
-  if (!input.initiatorUserId || active.initiatorUserId !== input.initiatorUserId) return previous ? "uncertain" : "promptRequired"
+  // A delegated bot task records its creator for owner-checked grants only;
+  // that creator is not a live human principal who may steer the run.
+  if (!input.initiatorUserId || active.initiatorUserId !== input.initiatorUserId
+    || active.initiatorSource === "delegation") return previous ? "uncertain" : "promptRequired"
   if (active.status !== "running" || (input.expectedRunId && active.id !== input.expectedRunId)) {
     return previous ? "uncertain" : "pending"
   }

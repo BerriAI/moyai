@@ -1,4 +1,4 @@
-export type UserRole = "admin" | "member"
+import type { UserRole } from "./roles.js"
 
 export interface MoyaiUser {
   id: string
@@ -23,6 +23,8 @@ export interface TeamSummary {
   id: string
   alias: string | null
   memberCount: number
+  /** Admin-set instructions Moyai follows on every turn a member of this team sends. */
+  instructions: string | null
 }
 
 export interface SsoSettingsView {

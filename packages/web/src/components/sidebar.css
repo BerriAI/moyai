@@ -9,8 +9,8 @@
 .sidebar-rail nav { min-height: 0; overflow-y: auto; scrollbar-width: none; }
 .sidebar-rail nav > * { flex-shrink: 0; }
 .sidebar-rail footer { margin-top: auto; }
-.sidebar-brand-row { display: flex; align-items: center; justify-content: space-between; color: var(--ui-foreground); }
-.rail-button, .account-menu, .sidebar-rail nav .sidebar-toggle, .sidebar-rail .moyai-brand {
+.sidebar-brand-row { display: flex; align-items: center; color: var(--ui-foreground); }
+.rail-button, .account-menu, .sidebar-rail .moyai-brand {
   display: inline-flex; justify-content: center; align-items: center; gap: 10px;
   width: 36px; height: 36px; border-radius: 10px;
 }
@@ -41,7 +41,6 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .recent-sessions { width: clamp(252px, 21vw, 296px); padding: 10px; gap: 2px; }
 .recent-sessions header { padding-left: 0; margin-bottom: 0; min-height: 34px; }
 .recent-sessions .sidebar-link { font-size: 13px; min-height: 34px; gap: 9px; }
-.recent-sessions .sidebar-toggle svg { width: 14px; height: 14px; }
 .recent-sessions-toolbar { display: flex; flex: 1; min-width: 0; }
 .recent-sessions-toolbar .sidebar-link { flex: 1; }
 .recent-sessions .session-list { margin-top: 2px; }
@@ -105,8 +104,14 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-state[data-tone="finished"] { color: var(--ui-success); }
 .sidebar-session[data-tone="working"] .session-title, .sidebar-session[data-tone="attention"] .session-title { font-weight: 560; }
 .sidebar-session[data-tone="quiet"] .session-title { color: color-mix(in srgb, var(--ui-foreground) 82%, transparent); font-weight: 450; }
-.session-prs { display: inline-flex; align-items: center; gap: 3px; color: var(--ui-pr, #8250df); font-variant-numeric: tabular-nums; }
-html[data-theme="dark"] .session-prs { color: #b392f0; }
+/* GitHub's PR state colours: open green, merged purple, closed red. */
+.session-prs { display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
+.session-prs[data-state="open"] { color: #1a7f37; }
+.session-prs[data-state="merged"] { color: #8250df; }
+.session-prs[data-state="closed"] { color: #cf222e; }
+html[data-theme="dark"] .session-prs[data-state="open"] { color: #3fb950; }
+html[data-theme="dark"] .session-prs[data-state="merged"] { color: #a371f7; }
+html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 .session-spinner { color: var(--ui-accent) !important; animation: session-spin 1s linear infinite; }
 @keyframes session-spin { to { rotate: 360deg; } }
 @media (prefers-reduced-motion: reduce) { .session-spinner { animation: none; } }
@@ -126,12 +131,11 @@ html[data-theme="dark"] .session-prs { color: #b392f0; }
   .sidebar-scrim { position: fixed; z-index: 50; inset: 0; background: var(--ui-overlay); }
   .mobile-sidebar {
     display: block; overflow: auto; position: fixed; z-index: 51; inset: 0 auto 0 0; width: min(328px, calc(100vw - 32px));
-    padding: 12px; background: var(--ui-background); height: 100dvh;
+    padding: 8px 12px 12px; background: var(--ui-background); height: 100dvh;
   }
   .mobile-sidebar :is(.sidebar-rail, .recent-sessions, .board-sidebar) { width: 100%; align-items: stretch; padding: 0; overflow: visible; background: none; }
   .mobile-sidebar .sidebar-rail { gap: 8px; }
-  .mobile-sidebar .sidebar-brand-row { padding-left: 10px; }
-  .mobile-sidebar .sidebar-brand-row .moyai-brand { width: auto; }
+  .mobile-sidebar .sidebar-brand-row .moyai-brand { width: auto; gap: 9px; }
   .mobile-sidebar .sidebar-rail nav { gap: 0; overflow: visible; }
   .mobile-sidebar .sidebar-rail footer { display: grid; grid-template-columns: 1fr auto; gap: 0; margin-bottom: 8px; }
   .mobile-sidebar .sidebar-rail footer .rail-button { grid-column: 1; }
@@ -140,9 +144,8 @@ html[data-theme="dark"] .session-prs { color: #b392f0; }
   .mobile-sidebar .rail-button span { display: block; }
   .mobile-sidebar .account-menu { flex-shrink: 0; width: 44px; height: 44px; }
   .mobile-sidebar .session-list { overflow: visible; }
-  .mobile-menu { display: flex; flex: none; align-items: center; gap: 8px; padding: 8px 12px; }
-  .mobile-menu .moyai-brand { font-size: 18px; }
-  .mobile-menu .moyai-brand img { width: 20px; height: 20px; }
+  .mobile-menu { display: flex; flex: none; align-items: center; padding: 8px 12px; }
+  .mobile-menu .moyai-brand { height: 36px; }
 }
 @media (pointer: coarse), (max-width: 720px) {
   .recent-sessions .sidebar-link, .session-day summary, .sidebar-session-link, .session-children-toggle { min-height: 44px; }

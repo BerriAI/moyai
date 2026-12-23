@@ -1,18 +1,21 @@
 import React from "react"
-import { ArrowDown, ArrowUpRight, Check, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
+import { ArrowDown, Check, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
 import type { Approval, ComputerMedia, HarnessEntry, Session } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
+import { ImagePreview } from "./ImagePreview"
 import { Markdown } from "./Markdown"
 import { MessageText } from "./Mention"
 import { ApprovalRequest } from "./ApprovalRequest"
 import { SessionActivity } from "./SessionActivity"
+import { TaskNotice } from "./TaskNotice"
 import { SlackMessage } from "./SlackThread"
 import type { SlackMessageView } from "./slackTimeline"
 import { selectLiveActivity, type SessionTimeline } from "./sessionTimeline"
 import { ErrorNotice } from "./ManagementUI"
 import { Button } from "@/components/ui/button"
 import { tabHref, type ArtifactTab } from "./artifactTabs"
+import { InlineArtifact, type ArtifactCache } from "./Artifacts"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -64,9 +67,9 @@ function SharedMedia({ url, kind, filename, text, label = filename }: {
   return <figure className="generated-image">
     {kind === "video"
       ? <video src={url} controls preload="metadata" playsInline aria-label={label} onError={() => setFailed(true)} />
-      : <a href={url} target="_blank" rel="noreferrer" aria-label="Open full-size image">
+      : <ImagePreview src={url} name={filename}>
         <img src={url} alt={label} loading="lazy" onError={() => setFailed(true)} />
-      </a>}
+      </ImagePreview>}
     {text && <figcaption>{text}</figcaption>}
     <a href={url} download={filename} className="copy-response"><Download size={15} />Download</a>
   </figure>
@@ -89,9 +92,11 @@ interface TranscriptProps {
   yoloAllowed?: boolean
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
   onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => void
+  openArtifact?: string
+  onOpenArtifact: (id: string) => void
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, yoloAllowed = true }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, yoloAllowed = true }: TranscriptProps) {
   const { items, lastUserMessageId } = timeline
   const harnessNames = React.useMemo(() => new Map(harnesses.map(h => [h.id, h.name])), [harnesses])
   const viewport = React.useRef<HTMLDivElement>(null)
@@ -99,7 +104,9 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const previousUserMessageId = React.useRef<string | undefined>(undefined)
   const [showJump, setShowJump] = React.useState(false)
   const pending = approvals.filter(a => a.status === "pending")
-  const last = items.at(-1)
+  const [artifactCache] = React.useState<ArtifactCache>(() => new Map())
+  // A published page can land while its tool is still running. Keep that activity live.
+  const last = items.filter(item => item.kind !== "page").at(-1)
   const live = running && !pending.length
   const active = selectLiveActivity(last, live, queued, compactionStartedAt)
   const streaming = last?.kind === "message" && last.event.kind === "assistant_delta"
@@ -127,7 +134,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
       <div className="transcript-body" onLoadCapture={event => {
         if (follow.current && event.target instanceof HTMLImageElement) jump()
       }}>
-        {items.map(item => {
+        {items.map((item, index) => {
           if (item.kind === "activity") return <SessionActivity key={`activity-${item.id}`}
             active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
             reasoningTokens={item.reasoningTokens} running={running && !item.finished} />
@@ -139,6 +146,16 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             className="publication-chip" title={item.artifact.name} onClick={event => onOpenTab({ kind: "artifact", ...item.artifact }, event.currentTarget)}>
             <FileText size={15} /><span>{item.artifact.name}</span>
           </Button>
+          if (item.kind === "page") {
+            // Pages next to each other share one grid, drawn by the first.
+            if (items[index - 1]?.kind === "page") return null
+            const end = items.findIndex((next, at) => at > index && next.kind !== "page")
+            const pages = items.slice(index, end < 0 ? undefined : end).filter(next => next.kind === "page")
+            return <div key={`pages-${item.artifactId}`} className="inline-artifacts">
+              {pages.map(page => <InlineArtifact key={page.artifactId + page.id} id={page.artifactId} version={page.id} cache={artifactCache}
+                selected={page.artifactId === openArtifact} open={() => onOpenArtifact(page.artifactId)} />)}
+            </div>
+          }
           if (item.kind === "preview") {
             // A preview opens the live sandbox, which stays with the session owner.
             if (session.sharedBy) return <p key={item.id} className="management-muted">Preview · {item.preview.name}</p>
@@ -154,13 +171,8 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
           const { event, event: { id, kind, payload }, text } = item
           if (kind === "task_started" || kind === "task_result") {
             const taskId = String(payload.taskId)
-            return <article key={id} className="message task-message">
-              <small>{payload.automationId ? "Automation" : "Background task"} · {String(payload.status ?? "Started")}</small>
-              {sessions.some(s => s.id === taskId)
-                ? <button onClick={() => onSelectSession(taskId)}>{String(payload.title)} <ArrowUpRight size={14} /></button>
-                : <strong>{String(payload.title)}</strong>}
-              {text && <ResponseText text={text} sessionId={session.id} media={media} />}
-            </article>
+            return <TaskNotice key={id} event={event} startedAt={item.taskStartedAt}
+              onOpen={sessions.some(s => s.id === taskId) ? () => onSelectSession(taskId) : undefined} />
           }
           if (kind === "user_message" && payload.slack) return <SlackMessage key={id} sessionId={session.id} message={payload.slack as SlackMessageView} />
           if (kind === "user_message") {

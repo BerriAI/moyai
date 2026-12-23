@@ -1,6 +1,9 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
-import { ACCESS_COOKIE, DEFAULT_HARNESSES, DesktopSignInRequest, SessionPreferenceSchema, type AuthOptions } from "@moyai/shared"
+import {
+  ACCESS_COOKIE, BASELINE_PERMISSIONS, builtInPermissions, DEFAULT_HARNESSES, DesktopSignInRequest, SessionPreferenceSchema,
+  type AuthOptions,
+} from "@moyai/shared"
 import { sealSignIn } from "@moyai/shared/desktop-sign-in"
 import type { AppConfig } from "../config.js"
 import { SESSION_SECONDS, type SessionLogin } from "../gateway/login.js"
@@ -9,7 +12,8 @@ import { AccountError, directoryId, MIN_PASSWORD_LENGTH, publicUser, type Accoun
 import type { SsoConfiguration } from "../auth/sso.js"
 import type { Store } from "../db/store.js"
 import { supportsPasswordSkills, type GatewaySettings } from "../gateway/settings.js"
-import { ModelPreferenceInput, preferredModel, readSessionPreference, rememberModel, writeSessionPreference } from "../session-defaults.js"
+import { readSessionPreference, writeSessionPreference } from "../session-defaults.js"
+import { readResponsePreference, ResponsePreferenceText, writeResponsePreference } from "../response-preferences.js"
 import type { ProfileStore } from "../profiles.js"
 import { teamAlias } from "../team-aliases.js"
 
@@ -19,6 +23,7 @@ export const DisplayName = z.string().trim().min(1).max(160)
 
 const Setup = z.object({ name: DisplayName, email: Email, password: Password })
 const SignIn = z.object({ email: z.string().max(254), password: z.string().max(256) })
+const ResponsePreferenceInput = z.object({ accountId: z.string().min(1), text: ResponsePreferenceText.nullable() }).strict()
 const SessionPreferenceInput = z.object({ accountId: z.string().min(1), choice: SessionPreferenceSchema.nullable() }).strict()
 
 export interface AuthRouteOptions {
@@ -53,11 +58,11 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     // A password account can also sign in through SSO; capabilities follow the session, not the stored account.
     const signIn = account ? (user.subject ? "sso" as const : account.signIn) : null
     return {
-      user,
+      user: { ...user, permissions: user.permissions ?? builtInPermissions(user.role) ?? [...BASELINE_PERMISSIONS] },
       directoryId: account?.id ?? null,
       teamAlias: store ? await teamAlias(store, user.teamId) : null,
-      preferredModelId: store && await preferredModel(store, directoryId(user)),
       sessionPreference: store && await readSessionPreference(store, account?.id ?? directoryId(user)),
+      responsePreference: store && await readResponsePreference(store, account?.id ?? directoryId(user)),
       signIn,
       // A service account can supply models and skills without delegating the user's own tools.
       gatewaySignIn: Boolean(user.subject && (config.authMode === "litellm" || gateway?.method === "token-exchange")),
@@ -67,17 +72,6 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
         : skillsEnabled,
       skillsHubUrl: gatewaySettings ? (gateway ? gateway.url + "/ui/skills" : undefined) : login?.skillsHubUrl,
     }
-  })
-
-  if (store) app.put("/api/me/model-preference", async (request, reply) => {
-    const user = getRequestUser(request, config)
-    if (!user) return reply.status(401).send({ error: "Not authenticated" })
-    const { accountId, modelId } = ModelPreferenceInput.parse(request.body)
-    const owner = (await accounts?.me(user))?.id ?? directoryId(user)
-    // Another tab may have signed this browser in as someone else since the page loaded.
-    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your model." })
-    await rememberModel(store, owner, modelId)
-    return { ok: true }
   })
 
   if (store && profiles) app.put("/api/me/session-preference", async (request, reply) => {
@@ -94,6 +88,15 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     }
     await writeSessionPreference(store, owner, choice)
     return { sessionPreference: choice }
+  })
+
+  if (store) app.put("/api/me/response-preference", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    const { accountId, text } = ResponsePreferenceInput.parse(request.body)
+    const owner = (await accounts?.me(user))?.id ?? directoryId(user)
+    if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your preferences." })
+    return { responsePreference: await writeResponsePreference(store, owner, text) }
   })
 
   app.post("/api/auth/login", async (request, reply) => {

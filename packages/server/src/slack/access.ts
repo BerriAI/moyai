@@ -1,16 +1,19 @@
 import { definitelyRejected, deliverOnce, digestOf, type Receipt } from "./delivery.js"
-import type { ConversationsInfoResponse, WebClient } from "@slack/web-api"
-import type { Session } from "@moyai/shared"
+import { SlackAccessDenied, SlackUploadBadRequest } from "./denial.js"
+import { WebAPIPlatformError, type ConversationsInfoResponse, type WebClient } from "@slack/web-api"
+import type { Run, Session } from "@moyai/shared"
 import { z } from "zod"
 import { wakePrefix } from "../runtime/tasks.js"
 import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
 import { steeringPending } from "../runtime/steering.js"
-import { activeCredentialGrant } from "../credentials/grants.js"
+import { activeCredentialGrant, automationCreator } from "../credentials/grants.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
+import type { SlackAuthorship } from "./avatar.js"
+import { slackClient } from "./client.js"
 import { checkMembership, localTeammate } from "./thread.js"
 import type { SlackWorkspace } from "./workspace.js"
 
@@ -27,6 +30,13 @@ export interface SlackBinding {
 }
 
 type Target = { channel: string; threadTs?: string }
+/** The app a post goes out through. Reads and permission checks stay on the workspace app. */
+interface Publisher {
+  client: WebClient
+  author?: SlackAuthorship
+  managed: boolean
+  check: () => Promise<void>
+}
 interface Grant {
   expires: number
   runId: string
@@ -37,6 +47,8 @@ interface Grant {
   conversationLinkId?: string
   sessionTeamId?: string | null
   origin?: Target
+  // Set when posts belong to this bot rather than to a conversation the workspace app owns.
+  botId?: string
   fromSlack: boolean
   nativeReply?: boolean
   wake?: true
@@ -48,7 +60,8 @@ const sourceSchema = z.object({
   kind: z.literal("slack"), senderId: z.string(), channel: z.string(), linkId: z.string(),
 }).catchall(z.string())
 const denied = () => new WorkspaceError("Slack access is no longer available for this turn.", 403)
-const originOnly = () => new WorkspaceError("Reply in the originating Slack conversation.", 403)
+const originOnly = () => new SlackAccessDenied("destination_mismatch", "Reply in the originating Slack conversation.")
+const roomDenied = () => new SlackAccessDenied("channel_access_denied", "Slack access is no longer available for this turn.")
 
 type Room = NonNullable<ConversationsInfoResponse["channel"]>
 
@@ -62,12 +75,12 @@ export function localRoom(room: Room, workspace: string) {
 }
 
 export async function memberRoom(bot: WebClient, channel: string, senders: [string, ...string[]], publicWorkspace?: string) {
-  if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new WorkspaceError("Choose a shared Slack channel.")
+  if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new SlackUploadBadRequest("invalid_destination", "Choose a shared Slack channel.")
   const info = await bot.conversations.info({ channel })
   const room = info.channel
   if (!info.ok || !room?.is_member || room.id !== channel || room.is_im || room.is_mpim || room.is_archived
-    || !(room.is_channel || room.is_group)) throw denied()
-  if (publicWorkspace && (!localRoom(room, publicWorkspace) || !room.is_channel || room.is_group || room.is_private)) throw denied()
+    || !(room.is_channel || room.is_group)) throw roomDenied()
+  if (publicWorkspace && (!localRoom(room, publicWorkspace) || !room.is_channel || room.is_group || room.is_private)) throw roomDenied()
   await checkMembership(bot, channel, ...senders)
   return room
 }
@@ -82,9 +95,11 @@ function namedIn(text: string, room: Room) {
 }
 
 // Slack tools act as the person, so only their own conversation qualifies.
-async function slackToolsAllowed(store: Store, session: Session, principal: string | null | undefined) {
-  if (session.botId) return (await BotPolicy.load(store, session))?.canUseSlackTools(principal) === true
-  return !session.isBotChat && !session.taskKey && !session.automationId && !session.parentSessionId
+// An automation's task turn acts for its creator and counts as their own.
+async function slackToolsAllowed(store: Store, session: Session, run: Run) {
+  if (session.botId) return (await BotPolicy.load(store, session))?.canUseSlackTools(run.initiatorUserId) === true
+  if (session.automationId) return !session.parentSessionId && !!await automationCreator(store, run, session)
+  return !session.isBotChat && !session.taskKey && !session.parentSessionId
 }
 
 export class SlackTools {
@@ -97,15 +112,16 @@ export class SlackTools {
   // An authenticated web request or a verified workspace event is required.
   // The prompt, user-chosen session title and operation key are never authority.
   private async authorize(...[session, run, actor, source]: Parameters<WorkspaceTools>): Promise<Grant | undefined> {
-    if (!run.initiatorUserId || !await slackToolsAllowed(this.store, session, run.initiatorUserId) || !session.sandboxId
+    if (!run.initiatorUserId || !await slackToolsAllowed(this.store, session, run) || !session.sandboxId
       || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id) return
     const sender = sourceSchema.safeParse(source)
-    if (source !== undefined ? !sender.success : !actor.interactive) return
+    if (source !== undefined ? !sender.success : !actor.interactive && run.initiatorSource !== "automation") return
     const settings = await this.workspace.current()
     if (!settings?.botToken || !settings.workspaceId || !settings.botUserId) return
     const { installation, workspaceId, botUserId } = settings
     // A managed bot's own Slack thread first, then a chat synced to Slack.
-    const origin = (session.botId ? await this.workspace.managedThreadFor(session) : null) ?? await this.workspace.threadFor(session)
+    const managedOrigin = session.botId ? await this.workspace.managedThreadFor(session) : null
+    const origin = managedOrigin ?? await this.workspace.threadFor(session)
     if (origin && origin.installation !== installation) return
     const owner = await this.workspace.messages.linkedSender(installation, session, origin?.senderId)
     if (!owner) return
@@ -132,6 +148,7 @@ export class SlackTools {
       expires: Date.now() + RUN_CREDENTIAL_TTL_MS,
       binding, conversationLinkId: owner.linkId, sessionTeamId: session.teamId, sessionId: session.id, runId: run.id, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       origin: origin ? { channel: origin.channel, threadTs: origin.threadTs } : undefined,
+      botId: managedOrigin || !origin ? session.botId ?? undefined : undefined,
       fromSlack: sender.success, participant, nativeReply: workspaceReply(source)?.streamMessages,
     }
   }
@@ -226,8 +243,9 @@ export class SlackToolAccess {
       activeCredentialGrant(this.store, { runId: this.runId, sessionId, userId, writerEpoch, sandboxId, expires: this.grant.expires }),
       this.workspace.current(),
     ])
-    const session = live?.session
-    if (!session || !await slackToolsAllowed(this.store, session, userId)
+    if (!live) throw new SlackAccessDenied("turn_inactive", "Slack access is no longer available for this turn.")
+    const { session, run } = live
+    if (!await slackToolsAllowed(this.store, session, run)
       || session.teamId !== (this.grant.sessionTeamId === undefined ? teamId : this.grant.sessionTeamId)
       || !current?.botToken || current.installation !== installation
       || current.workspaceId !== workspaceId || current.botUserId !== botUserId) throw denied()
@@ -251,9 +269,51 @@ export class SlackToolAccess {
   // A single HTTP request can validate its grant several times across Slack I/O.
   private readonly checked = new Set<string>()
 
+  // Slack says this bot's app lacks a file scope our flags thought it had.
+  // Record that and try an automatic repair with the owner's authorization.
+  async repairFilePublisher(failedToken?: string) {
+    const botId = this.grant.botId
+    if (!botId) return false
+    const { installation } = this.binding
+    await this.workspace.managed.fileScopesMissing(installation, botId, failedToken)
+    return this.workspace.managed.repairFiles(installation, botId)
+  }
+
   async clients() {
     await this.validate({ refreshAudience: true })
     return { bot: await this.workspace.botClient(this.binding.installation) }
+  }
+
+  // A bot with its own Slack app posts through it, never as Moyai. That app may
+  // not be in every channel the workspace app can read, so check before sending.
+  async publisher(channel: string, forFiles = false): Promise<Publisher> {
+    const { installation } = this.binding
+    const botId = this.grant.botId
+    let app = botId ? await this.workspace.managed.delivery(installation, botId) : undefined
+    if (!app) return { client: await this.workspace.botClient(installation), managed: false, check: async () => {} }
+    // File scopes gate only file sharing; text posts never need the repair.
+    // Moyai manages this bot's Slack app: an app known to lack the file scopes
+    // is repaired with the owner's stored authorization before giving up.
+    if (forFiles && !app.filesEnabled) {
+      if (botId && await this.workspace.managed.repairFiles(installation, botId)) {
+        app = await this.workspace.managed.delivery(installation, botId)
+      }
+      if (!app?.filesEnabled) {
+        throw new SlackAccessDenied("bot_update_required", "Update this bot in Slack before sharing files.")
+      }
+    }
+    const client = slackClient(app.token)
+    return { client, author: app.author, managed: true, check: async () => {
+      if (!/^[CG]/.test(channel)) return
+      const joined = await client.conversations.info({ channel }).then(({ channel: room }) => room?.is_member === true, error => {
+        if (!(error instanceof WebAPIPlatformError)) throw error
+        // Older installs cannot look up channels. Slack still refuses the post itself.
+        if (error.data.error === "missing_scope") return true
+        if (error.data.error === "channel_not_found") return false
+        throw error
+      })
+      if (!joined) throw new SlackAccessDenied("bot_not_in_channel", "This bot isn’t in that Slack channel. Ask its owner to add it, then try again.")
+    } }
   }
 
   private memberRoom(bot: WebClient, channel: string, publicOnly = false) {
@@ -300,7 +360,7 @@ export class SlackToolAccess {
   async channel(channel: string) {
     const { bot } = await this.clients()
     const source = await this.sourceRoom(bot, channel)
-    if (source && !localRoom(source, this.binding.workspaceId)) throw denied()
+    if (source && !localRoom(source, this.binding.workspaceId)) throw roomDenied()
     await this.memberRoom(bot, channel, Boolean(source))
     await this.validate()
     return bot
@@ -415,7 +475,7 @@ export class SlackToolAccess {
   // Files and explicit replies on older turns stay in the original Slack conversation.
   async resolve(target: Partial<Target> = {}, action: "send" | "read" = "send") {
     const channel = target.channel ?? this.origin?.channel
-    if (!channel) throw new WorkspaceError("Choose a Slack channel with list_channels.")
+    if (!channel) throw new SlackUploadBadRequest("invalid_destination", "Choose a Slack channel with list_channels.")
     const threadTs = target.threadTs ?? (channel === this.origin?.channel ? this.origin.threadTs : undefined)
     const same = channel === this.origin?.channel && threadTs === this.origin.threadTs
     if (!same && (this.wake || channel.startsWith("D") || (this.fromSlack && action === "send"))) throw originOnly()
@@ -427,20 +487,28 @@ export class SlackToolAccess {
   // A file goes to the channel root only when asked. A Slack turn can do that in
   // its own channel, under the same destination checks as send_message.
   async fileTarget({ topLevel, requestTs, ...target }: Partial<Target> & { topLevel?: boolean; requestTs?: string }) {
-    if (!topLevel) return { ...await this.resolve(target), check: undefined }
+    if (!topLevel) {
+      const dest = await this.resolve(target)
+      const publisher = await this.publisher(dest.channel, true)
+      return { ...dest, publisher, check: publisher.check }
+    }
     const channel = target.channel ?? this.origin?.channel
     if (!channel || target.threadTs || channel.startsWith("D") || this.wake
       || (this.fromSlack && (!this.nativeReply || channel !== this.origin?.channel))) throw originOnly()
     const bot = await this.channel(channel)
+    const publisher = await this.publisher(channel, true)
     return {
-      bot, channel, threadTs: undefined, sessionLink: undefined,
-      check: () => this.checkPost(bot, channel, requestTs),
+      publisher, channel, threadTs: undefined, sessionLink: undefined,
+      check: async () => {
+        await this.checkPost(bot, channel, requestTs)
+        await publisher.check()
+      },
     }
   }
 
   async checkThread({ channel, threadTs }: Target) {
     if (threadTs && await this.workspace.steering.asleep(this.binding.installation, channel, threadTs)) {
-      throw new WorkspaceError("Replies are paused in this Slack thread.", 403)
+      throw new SlackAccessDenied("thread_paused", "Replies are paused in this Slack thread.")
     }
   }
 

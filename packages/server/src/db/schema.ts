@@ -66,6 +66,7 @@ export const runsTable = pgTable(
     error: text("error"),
     startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
     finishedAt: timestamp("finished_at", { withTimezone: true }),
+    ttfrObservations: jsonb("ttfr_observations").$type<string[]>().notNull().default([]),
   },
   (t) => [uniqueIndex("runs_session_op_idx").on(t.sessionId, t.operationKey)],
 )
@@ -83,20 +84,6 @@ export const sessionEventsTable = pgTable(
   },
   (t) => [uniqueIndex("session_events_seq_idx").on(t.sessionId, t.seq)],
 )
-
-// No FK to sessions: a feedback record must outlive the session it reports on.
-export const sessionFeedbackTable = pgTable("session_feedback", {
-  id: text("id").primaryKey(),
-  sessionId: text("session_id").notNull(),
-  sessionTitle: text("session_title").notNull(),
-  reporter: text("reporter").notNull(),
-  surface: text("surface").notNull(),
-  expectations: text("expectations").notNull(),
-  snapshotSeq: integer("snapshot_seq").notNull(),
-  trajectory: jsonb("trajectory").notNull().$type<Record<string, unknown>>(),
-  status: text("status").notNull().default("new"),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-})
 
 export const approvalsTable = pgTable("approvals", {
   id: text("id").primaryKey(),
@@ -129,6 +116,7 @@ export const botsTable = pgTable("bots", {
   modelId: text("model_id").notNull().default("anthropic/claude-fable-5"),
   systemPrompt: text("system_prompt").notNull().default(""),
   maxChildSessions: integer("max_child_sessions").notNull().default(5),
+  githubIdentity: text("github_identity").$type<NonNullable<Bot["githubIdentity"]>>().notNull().default("owner"),
   enabled: boolean("enabled").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -401,6 +389,16 @@ $$`,
   bytes BYTEA NOT NULL,
   PRIMARY KEY (session_id, name)
 )`,
+`CREATE TABLE IF NOT EXISTS session_local_handoffs (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL,
+  repository TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  head_commit TEXT NOT NULL,
+  bytes BYTEA NOT NULL,
+  PRIMARY KEY (session_id, run_id)
+)`,
 `CREATE TABLE IF NOT EXISTS session_media (
   storage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   blob_id UUID NOT NULL,
@@ -445,6 +443,7 @@ $$`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_user_id TEXT`,
 `CREATE INDEX IF NOT EXISTS runs_started_at ON runs (started_at)`,
 `ALTER TABLE runs ADD COLUMN IF NOT EXISTS initiator_source TEXT NOT NULL DEFAULT 'system'`,
+`ALTER TABLE runs ADD COLUMN IF NOT EXISTS ttfr_observations JSONB NOT NULL DEFAULT '[]'::jsonb`,
 `-- Rows are committed with the user action. Only the IDs cross the Temporal boundary.
 CREATE TABLE IF NOT EXISTS session_commands (
   id TEXT PRIMARY KEY,
@@ -540,19 +539,7 @@ WHERE run.id = legacy.id AND run.initiator_user_id IS NULL AND run.initiator_sou
 `CREATE INDEX IF NOT EXISTS consumed_preview_tickets_expiry ON consumed_preview_tickets (expires_at)`,
 `CREATE INDEX IF NOT EXISTS session_events_preview_id ON session_events ((payload->>'id'))
 WHERE kind = 'preview_published'`,
-`CREATE TABLE IF NOT EXISTS session_feedback (
-  id TEXT PRIMARY KEY,
-  session_id TEXT NOT NULL,
-  session_title TEXT NOT NULL,
-  reporter TEXT NOT NULL,
-  surface TEXT NOT NULL,
-  expectations TEXT NOT NULL,
-  snapshot_seq INTEGER NOT NULL,
-  trajectory JSONB NOT NULL DEFAULT '{}'::jsonb,
-  status TEXT NOT NULL DEFAULT 'new',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-)`,
-`CREATE INDEX IF NOT EXISTS session_feedback_created ON session_feedback (created_at DESC)`,
+`DROP TABLE IF EXISTS session_feedback`,
 `CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -590,6 +577,7 @@ WHERE kind = 'preview_published'`,
 `ALTER TABLE bots ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN avatar_icon SET DEFAULT 'moyai', ALTER COLUMN avatar_color SET DEFAULT 'original'`,
 `ALTER TABLE bots ALTER COLUMN model_id SET DEFAULT 'anthropic/claude-fable-5'`,
+`ALTER TABLE bots ADD COLUMN IF NOT EXISTS github_identity TEXT NOT NULL DEFAULT 'owner'`,
 `CREATE TABLE IF NOT EXISTS automations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -728,4 +716,5 @@ ON CONFLICT (automation_id) DO UPDATE SET changed_at = now()`,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`,
 `CREATE INDEX IF NOT EXISTS outcome_posts_outcome ON outcome_posts (outcome_id, created_at DESC, id DESC)`,
+`DELETE FROM app_settings WHERE key = 'hindsight_memory'`,
 ]

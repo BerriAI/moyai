@@ -7,6 +7,7 @@ import { DeliveryError, deliverOnce } from "./delivery.js"
 import { canSyncTo, postWebMessage, slackConversationId } from "./sync.js"
 import { checkMembership } from "./thread.js"
 import type { SlackTarget, SlackWorkspace } from "./workspace.js"
+import { recordRunTiming } from "../telemetry.js"
 
 export type ReplyRefusal =
   | "thread_changed"
@@ -193,6 +194,7 @@ export async function replyInPlace(
         // Consume muted output so recovery cannot replay it after a later mention.
         if (asleep) return { channel: target.channel }
         const ts = await post(target, text)
+        if (ts) recordRunTiming(store, run, "slack", status ? "progress" : "assistant", Date.now())
         return { channel: target.channel, ts: ts || undefined }
       }, async () => {
         if (!watch.managedBotId) asleep = await workspace.steering.asleep(installation, target.channel, target.threadTs)
