@@ -58,6 +58,7 @@ interface SessionViewProps {
   selectedModel: string
   profiles?: SessionProfiles
   appliedProfileName?: string
+  defaultProfileName?: string
   onApplyProfile?: (name: string, profile: SessionProfile) => Promise<void>
   onSaveProfile?: (name: string, profile: SessionProfile) => Promise<void>
   homeFolders?: SessionFolder[]
@@ -112,7 +113,8 @@ export function SessionView({
   selectedHarness,
   selectedModel,
   profiles,
-  appliedProfileName = "",
+  appliedProfileName,
+  defaultProfileName,
   onApplyProfile,
   onSaveProfile,
   homeFolders = [],
@@ -409,7 +411,7 @@ export function SessionView({
               { value: "", label: "No project" },
               ...homeFolders.map(folder => ({ value: folder.id, label: folder.name })),
             ]} onChange={id => onChangeHomeFolder?.(id || null)} />}
-          <SetupPicker harnesses={harnesses} models={models} profiles={onApplyProfile && profiles} profileName={appliedProfileName}
+          <SetupPicker harnesses={harnesses} models={models} profiles={onApplyProfile && profiles} preferredProfiles={[appliedProfileName, defaultProfileName]}
             harnessId={session?.harnessId ?? selectedHarness} modelId={selectedModel}
             effort={selectedEffort} disabled={blocked} busy={busy}
             profilesDisabled={running || desktopBusy || modelsLoading || models.length === 0}
@@ -418,7 +420,7 @@ export function SessionView({
             note={desktopBusy ? "Close Computer to switch profile or harness."
               : running ? "You can switch profile or harness when this task finishes." : undefined}
             onApplyProfile={name => perform(async () => { if (profiles) await onApplyProfile?.(name, profiles[name]) })}
-            onSaveProfile={onSaveProfile}
+            onSaveProfile={onSaveProfile} onSaveFailed={setSubmissionError}
             onChangeHarness={id => session ? void perform(() => onSwitchHarness(id)) : onChangeHarness(id)}
             onChangeModel={id => { if (session?.isBotChat) void perform(async () => onChangeModel(id)); else void onChangeModel(id) }}
             onChangeEffort={onChangeEffort && (effort => perform(async () => onChangeEffort(effort)))} />

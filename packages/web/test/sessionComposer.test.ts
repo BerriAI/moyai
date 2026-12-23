@@ -1235,6 +1235,8 @@ test("the setup picker names what will run and marks the matching profile, inclu
   await show({ appliedProfileName: "quick-review" })
   assert.deepEqual(pressed(), ["quick-review"])
   assert.match(trigger().title, /^Profile: quick-review/)
+  await show({ appliedProfileName: "astra", defaultProfileName: "quick-review" })
+  assert.deepEqual(pressed(), ["quick-review"])
   await show({ appliedProfileName: "quick-review", selectedModel: "openai/gpt-astra-latest" })
   assert.deepEqual(pressed(), [])
   await show()
@@ -1243,47 +1245,78 @@ test("the setup picker names what will run and marks the matching profile, inclu
   assert.equal(document.querySelector(".setup-menu"), null)
 })
 
-test("the setup picker changes harness, model and effort in place and saves a new profile", async t => {
+test("the setup picker changes harness, model and effort in place and saves the updated setup", async t => {
   t.mock.method(globalThis, "fetch", async (path: string) =>
     Response.json(path.includes("/models/efforts") ? { efforts: ["low", "high"] } : { bots: [], installed: false, available: false }))
-  const { window, render, form } = await sessionView(t)
-  const calls: unknown[][] = []
-  const record = (kind: string) => (...args: unknown[]) => { calls.push([kind, ...args]) }
-  const onSaveProfile = t.mock.fn(async (_name: string, _profile: unknown) => {})
-  await render(false, null, [computerHarness("claude-code"), computerHarness("codex")], undefined, [], {
+  const { window, render, form, container } = await sessionView(t)
+  let choices: Partial<React.ComponentProps<typeof import("../src/components/SessionView").SessionView>> = {
     models: [{ id: "openai/gpt-sol-latest", provider: "openai" }, { id: "anthropic/claude-opus-latest", provider: "anthropic" }],
-    profiles: { taken: { harnessId: "codex", modelId: "openai/gpt-sol-latest" } },
-    selectedHarness: "claude-code", selectedModel: "anthropic/claude-opus-latest",
-    onApplyProfile: async () => {}, onSaveProfile,
-    onChangeHarness: record("harness"), onChangeModel: record("model"), onChangeEffort: record("effort"),
-  })
-  await act(() => form().querySelector<HTMLButtonElement>(".setup-trigger")!.click())
+    profiles: { taken: { harnessId: "claude-code", modelId: "anthropic/claude-opus-latest" } },
+    selectedHarness: "claude-code", selectedModel: "anthropic/claude-opus-latest", selectedEffort: "max",
+  }
+  let saves = 0
+  let failSave!: (error: Error) => void
+  const update = (next: typeof choices) => {
+    choices = { ...choices, ...next }
+    return render(false, null, [computerHarness("claude-code"), computerHarness("codex")], undefined, [], {
+      onApplyProfile: async () => {},
+      onSaveProfile: async (name, profile) => {
+        if (++saves === 1) return new Promise((_resolve, reject) => { failSave = reject })
+        choices.profiles = { ...choices.profiles, [name]: profile }
+      },
+      onChangeHarness: selectedHarness => { choices.selectedHarness = selectedHarness },
+      onChangeModel: selectedModel => { choices.selectedModel = selectedModel },
+      onChangeEffort: selectedEffort => { choices.selectedEffort = selectedEffort },
+      ...choices,
+    })
+  }
+  await update({})
+  const trigger = () => form().querySelector<HTMLButtonElement>(".setup-trigger")!
   const menu = () => document.querySelector(".setup-menu")!
-  const button = (selector: string, text: string) =>
-    [...menu().querySelectorAll<HTMLButtonElement>(selector)].find(item => item.textContent!.includes(text))!
+  const click = async (selector: string, text: string) => {
+    await act(async () => [...menu().querySelectorAll<HTMLButtonElement>(selector)].find(item => item.textContent!.includes(text))!.click())
+    await update({})
+  }
+  await act(async () => { trigger().dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })) })
   // The harness's own family leads, but no model is hidden.
   assert.deepEqual([...menu().querySelectorAll("[role=option]")].map(option => option.getAttribute("title")),
     ["anthropic/claude-opus-latest", "openai/gpt-sol-latest"])
-  await act(async () => button(".setup-harnesses button", "codex").click())
-  await act(async () => button("[role=option]", "GPT Sol").click())
-  await act(async () => button("[role=radio]", "High").click())
-  assert.deepEqual(calls, [["harness", "codex"], ["model", "openai/gpt-sol-latest"], ["effort", "high"]])
-  assert.ok(menu())
+  // An effort the model does not accept is not shown as the default, which can clear it.
+  assert.equal(menu().querySelector("[role=radio][aria-checked=true]"), null)
+  await click("[role=radio]", "Default")
+  assert.equal(choices.selectedEffort, null)
 
-  await act(async () => button("button", "Save as profile").click())
-  const input = menu().querySelector<HTMLInputElement>('[aria-label="Profile name"]')!
-  assert.equal(input.value, "claude-code-opus")
+  await click(".setup-harnesses button", "codex")
+  await click("[role=option]", "GPT Sol")
+  await click("[role=radio]", "High")
+  assert.equal(trigger().getAttribute("aria-label"), "Session setup, codex + GPT Sol, High effort")
+
+  await click("button", "Save as profile")
+  const input = () => menu().querySelector<HTMLInputElement>('[aria-label="Profile name"]')!
+  assert.equal(input().value, "codex-gpt-sol")
   const type = (value: string) => act(() => {
-    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input, value)
-    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input(), value)
+    input().dispatchEvent(new window.Event("input", { bubbles: true }))
   })
   await type("taken")
-  await act(async () => button("button", "Save").click())
+  await click("button", "Save")
   assert.match(menu().querySelector("[role=alert]")!.textContent!, /taken/)
-  assert.equal(onSaveProfile.mock.callCount(), 0)
+  assert.equal(saves, 0)
+
+  // A save that fails after the panel closes is reported in the composer.
   await type("mine")
-  await act(async () => button("button", "Save").click())
-  assert.deepEqual(onSaveProfile.mock.calls[0].arguments, ["mine", { harnessId: "claude-code", modelId: "anthropic/claude-opus-latest" }])
+  await click("button", "Save")
+  await act(async () => trigger().click())
+  assert.equal(menu(), null)
+  await act(async () => failSave(new Error("Couldn’t save the profile.")))
+  assert.match(container.querySelector('[role="alert"]')!.textContent!, /Couldn’t save the profile/)
+
+  await act(async () => trigger().click())
+  await click("button", "Save as profile")
+  await type("mine")
+  await click("button", "Save")
+  assert.deepEqual(choices.profiles!.mine, { harnessId: "codex", modelId: "openai/gpt-sol-latest" })
+  assert.equal(menu().querySelector('[aria-label="Profiles"] [aria-pressed=true]')?.textContent, "mine")
 })
 
 test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {

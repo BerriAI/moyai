@@ -179,13 +179,13 @@ export function modelsForHarness<T extends { id: string }>(models: readonly T[],
   return [...models.filter(suits), ...models.filter(model => !suits(model))]
 }
 
-/** The profile these choices match, preferring the one picked by name when several are identical. */
+/** The profile these choices match. When several are identical, the first matching preferred name wins. */
 export function matchingProfile(
-  profiles: SessionProfiles | undefined, choice: SessionDefaults, preferred?: string,
+  profiles: SessionProfiles | undefined, choice: SessionDefaults, preferred: readonly (string | undefined)[] = [],
 ): string | undefined {
   const names = Object.keys(profiles ?? {}).sort((a, b) => a.localeCompare(b, "en"))
     .filter(name => profiles![name].harnessId === choice.harnessId && profiles![name].modelId === choice.modelId)
-  return names.find(name => name === preferred) ?? names[0]
+  return preferred.find(name => name !== undefined && names.includes(name)) ?? names[0]
 }
 
 /** An unused, valid profile name for these choices. */

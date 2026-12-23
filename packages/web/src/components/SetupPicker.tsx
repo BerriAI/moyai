@@ -14,8 +14,8 @@ interface SetupPickerProps {
   harnesses: HarnessEntry[]
   models: ModelItem[]
   profiles?: SessionProfiles
-  // Breaks the tie when several profiles hold the same harness and model.
-  profileName?: string
+  // Break the tie, in order, when several profiles hold the same harness and model.
+  preferredProfiles: (string | undefined)[]
   harnessId: string
   modelId: string
   effort: ReasoningEffort | null
@@ -28,6 +28,8 @@ interface SetupPickerProps {
   note?: string
   onApplyProfile: (name: string) => Promise<void>
   onSaveProfile?: (name: string, profile: SessionProfile) => Promise<void>
+  // Reports a failed save once its form is gone.
+  onSaveFailed: (message: string) => void
   onChangeHarness: (id: string) => void
   onChangeModel: (id: string) => void
   onChangeEffort?: (effort: ReasoningEffort | null) => Promise<void>
@@ -35,16 +37,16 @@ interface SetupPickerProps {
 
 /** One composer button that names what will run and opens profile, harness, model and effort together. */
 export function SetupPicker({
-  harnesses, models, profiles, profileName, harnessId, modelId, effort, disabled, busy,
+  harnesses, models, profiles, preferredProfiles, harnessId, modelId, effort, disabled, busy,
   profilesDisabled, harnessDisabled, modelDisabled, note,
-  onApplyProfile, onSaveProfile, onChangeHarness, onChangeModel, onChangeEffort,
+  onApplyProfile, onSaveProfile, onSaveFailed, onChangeHarness, onChangeModel, onChangeEffort,
 }: SetupPickerProps) {
   const [open, setOpen] = React.useState(false)
   const levels = useEffort(modelId, effort, onChangeEffort)
   const harnessName = harnesses.find(harness => harness.id === harnessId)?.name ?? harnessId
   const isAutoRouter = models.find(model => model.id === modelId)?.isAutoRouter
   const setup = [harnessName, modelId && modelDisplay(modelId).name].filter(Boolean).join(" + ")
-  const profile = matchingProfile(profiles, { harnessId, modelId }, profileName)
+  const profile = matchingProfile(profiles, { harnessId, modelId }, preferredProfiles)
   const summary = [setup || "Choose a model", isAutoRouter && "Auto router", levels.label && `${levels.label} effort`].filter(Boolean).join(", ")
   const names = Object.keys(profiles ?? {}).sort((a, b) => a.localeCompare(b, "en"))
   const canSave = Boolean(profiles && onSaveProfile && !profile && harnesses.some(harness => harness.id === harnessId)
@@ -59,7 +61,13 @@ export function SetupPicker({
 
   return <Popover.Root open={open} onOpenChange={setOpen}>
     <Popover.Trigger type="button" className="search-select compact setup-trigger" disabled={disabled}
-      aria-label={`Session setup, ${summary}`} title={[profile && `Profile: ${profile}`, modelId].filter(Boolean).join("\n") || undefined}>
+      aria-label={`Session setup, ${summary}`} title={[profile && `Profile: ${profile}`, modelId].filter(Boolean).join("\n") || undefined}
+      onKeyDown={event => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault()
+          event.currentTarget.click()
+        }
+      }}>
       {harnessName && <span className="select-icon" aria-hidden><HarnessLogo harnessId={harnessId} size={15} /></span>}
       <span className="select-value">{setup || "Choose a model"}</span>
       {isAutoRouter && <ChoiceBadge label="Auto router" icon={<Route size={12} aria-hidden />} />}
@@ -75,7 +83,7 @@ export function SetupPicker({
             onClick={() => { setOpen(false); if (name !== profile) void onApplyProfile(name) }}>
             <HarnessLogo harnessId={profiles![name].harnessId} size={14} />{name}
           </button>)}
-          {canSave && <SaveProfile key={`${harnessId} ${modelId}`} profiles={profiles!} profile={{ harnessId, modelId }} onSave={onSaveProfile!} />}
+          {canSave && <SaveProfile key={`${harnessId} ${modelId}`} profiles={profiles!} profile={{ harnessId, modelId }} onSave={onSaveProfile!} onLateFailure={onSaveFailed} />}
         </div>}
         {note && <p className="setup-note">{note}</p>}
         <div className="setup-panes">
@@ -102,7 +110,8 @@ function EffortLevels({ levels, disabled }: { levels: ReturnType<typeof useEffor
   const id = React.useId()
   const buttons = React.useRef<Array<HTMLButtonElement | null>>([])
   const choices = [null, ...levels.efforts]
-  const selected = levels.selectedIndex + 1
+  // A level this model does not accept selects nothing, so Default can still clear it.
+  const selected = levels.shown === null ? 0 : levels.selectedIndex < 0 ? -1 : levels.selectedIndex + 1
 
   function choose(index: number) {
     if (disabled) return
@@ -125,22 +134,28 @@ function EffortLevels({ levels, disabled }: { levels: ReturnType<typeof useEffor
       {/* Not `disabled` while saving: that would drop keyboard focus between arrow presses. */}
       {choices.map((effort, index) => <button key={effort ?? "default"} type="button" role="radio"
         ref={element => { buttons.current[index] = element }} aria-checked={index === selected} aria-disabled={disabled}
-        tabIndex={index === selected ? 0 : -1} onClick={() => choose(index)}>
+        tabIndex={index === Math.max(0, selected) ? 0 : -1} onClick={() => choose(index)}>
         {effort ? effortLabel(effort) : "Default"}
       </button>)}
     </div>
   </div>
 }
 
-function SaveProfile({ profiles, profile, onSave }: {
+function SaveProfile({ profiles, profile, onSave, onLateFailure }: {
   profiles: SessionProfiles
   profile: SessionProfile
   onSave: (name: string, profile: SessionProfile) => Promise<void>
+  onLateFailure: (message: string) => void
 }) {
   const [name, setName] = React.useState<string>()
   const [error, setError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
   const errorId = React.useId()
+  const mounted = React.useRef(false)
+  React.useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   async function save() {
     if (saving || name === undefined) return
@@ -151,7 +166,7 @@ function SaveProfile({ profiles, profile, onSave }: {
     setSaving(true)
     setError("")
     try { await onSave(name, profile) }
-    catch (err) { setError(errorMessage(err)) }
+    catch (err) { (mounted.current ? setError : onLateFailure)(errorMessage(err)) }
     finally { setSaving(false) }
   }
 

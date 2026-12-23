@@ -302,8 +302,9 @@ test("a matching profile needs no explicit pick, and suggested names are valid a
   const opus = { harnessId: "claude-code", modelId: "anthropic/claude-opus-latest" }
   const profiles = { zed: opus, opus }
   assert.equal(matchingProfile(profiles, opus), "opus")
-  assert.equal(matchingProfile(profiles, opus, "zed"), "zed")
-  assert.equal(matchingProfile(profiles, { ...opus, harnessId: "codex" }, "zed"), undefined)
+  assert.equal(matchingProfile(profiles, opus, ["zed"]), "zed")
+  assert.equal(matchingProfile(profiles, opus, ["unrelated", "zed"]), "zed")
+  assert.equal(matchingProfile(profiles, { ...opus, harnessId: "codex" }, ["zed"]), undefined)
   assert.equal(matchingProfile(undefined, opus), undefined)
   assert.equal(suggestProfileName({}, opus), "claude-code-opus")
   assert.equal(suggestProfileName({ "claude-code-opus": opus }, opus), "claude-code-opus-2")
