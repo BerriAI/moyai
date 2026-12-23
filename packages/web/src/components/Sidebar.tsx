@@ -1,7 +1,7 @@
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  PanelsTopLeft, Bot, Columns3, FolderPlus, LogOut, MessagesSquare, Moon, PanelLeft, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -20,7 +20,7 @@ import type { NavTab } from "../appRoute"
 import "./sidebar.css"
 
 const destinations = [
-  ["sessions", "Sessions", House],
+  ["sessions", "Sessions", MessagesSquare],
   ["board", "Board", Columns3],
   ["bots", "All Bots", Bot],
   ["artifacts", "Artifacts", PanelsTopLeft],
@@ -34,6 +34,7 @@ interface SidebarProps {
   onCloseMobile: () => void
   activeTab: NavTab
   onSelectTab: (tab: NavTab) => void
+  onShowSessions: () => void
   onOpenSlackConnection: (workspace: boolean) => void
   folders: SessionFolder[]
   onOrganized(): Promise<void>
@@ -98,6 +99,18 @@ function RailButton({ label, active, onClick, children }: {
     </Tooltip.Trigger>
     <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>{label}</Tooltip.Content></Tooltip.Portal>
   </Tooltip.Root>
+}
+
+export function SidebarToggle({ expanded, onToggle }: { expanded: boolean; onToggle: () => void }) {
+  const label = expanded ? "Collapse sidebar" : "Expand sidebar"
+  return <button type="button" className="sidebar-toggle" title={label} aria-label={label} aria-expanded={expanded}
+    onClick={() => {
+      onToggle()
+      // The button moves between the pane and the page, so keep focus on whichever one is showing.
+      requestAnimationFrame(() => document.querySelector<HTMLElement>(".sidebar-toggle")?.focus())
+    }}>
+    <PanelLeft size={16} />
+  </button>
 }
 
 const paneWidthKey = "moyai.sidebar-pane-width"
@@ -185,7 +198,7 @@ export function showsBotPane(session: Session): boolean {
 }
 
 export function Sidebar({
-  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
+  account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onShowSessions, onOpenSlackConnection,
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
   boardScope, onSelectBoardScope, onMoveSessionToFolder,
   externalAction, onExternalActionHandled, externalDeleting, onExternalDeletingHandled,
@@ -236,20 +249,24 @@ export function Sidebar({
   const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
+  const collapseToggle = !mobileOpen && <SidebarToggle expanded onToggle={onToggle} />
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
       <div className="sidebar-rail">
         <div className="sidebar-brand-row">
           {mobileOpen ? <SidebarLogo expanded onToggle={onCloseMobile} />
-            : canTogglePane ? <SidebarLogo compact expanded={!collapsed} onToggle={onToggle} />
-            : <MoyaiBrand compact onClick={() => open(null)} />}
+            : <Tooltip.Root>
+              <Tooltip.Trigger asChild><MoyaiBrand compact aria-label="New session" onClick={() => open(null)} /></Tooltip.Trigger>
+              <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>New session</Tooltip.Content></Tooltip.Portal>
+            </Tooltip.Root>}
         </div>
         <nav aria-label="Main navigation">
           {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
               onClick={() => {
-                if (id === "sessions") return open(null)
-                onSelectTab(id)
+                if (id !== "sessions") return onSelectTab(id)
+                onShowSessions()
+                if (mobileOpen) onCloseMobile()
               }}>
               <Icon size={18} />
             </RailButton>)}
@@ -266,7 +283,7 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen && <h2>Board</h2>}>
+    {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen && <><h2>Board</h2>{collapseToggle}</>}>
       <BoardSidebarContent
         folders={folders}
         summary={boardSummary}
@@ -278,7 +295,7 @@ export function Sidebar({
       />
     </SidebarPane>}
     {showList && botChat && <SidebarPane title="All Bots" className="bot-sidebar" style={paneStyle}>
-      <BotSidebar current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")} />
+      <BotSidebar toggle={collapseToggle} current={botChat} sessions={sessions} accountId={account?.id} toolsEnabled={account?.skillsEnabled} onOpenSession={open} onManage={() => onSelectTab("bots")} />
     </SidebarPane>}
     {showList && !botChat && <SidebarPane title="Sessions" className="recent-sessions" style={paneStyle}
       header={<div className="recent-sessions-toolbar"><button className="sidebar-link" onClick={() => open(null)}
@@ -287,7 +304,8 @@ export function Sidebar({
       </button>
       <button className="new-folder" title="New project" aria-label="New project" onClick={() => setAction({ kind: "New project" })}>
         <FolderPlus size={16} />
-      </button></div>}>
+      </button>
+      {collapseToggle}</div>}>
       <label className="sidebar-link sidebar-search">
         <Search size={14} />
         <input type="search" aria-label="Search sessions" placeholder="Search sessions" value={search}
@@ -305,6 +323,7 @@ export function Sidebar({
       </div>
     </SidebarPane>}
     {(showList || showBoardPane) && !mobileOpen && <PaneResizer width={paneWidth} onResize={resizePane} />}
+    {canTogglePane && collapsed && !mobileOpen && <SidebarToggle expanded={false} onToggle={onToggle} />}
     {activeAction?.kind === "Sync with Slack"
       ? <SlackSyncDialog key={activeAction.session.id} sessionId={activeAction.session.id} onClose={clearAction}
         onSetup={workspace => { clearAction(); onOpenSlackConnection(workspace) }} />

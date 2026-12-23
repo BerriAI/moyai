@@ -15,8 +15,8 @@ html[data-desktop="darwin"] {
     }
     .sidebar-resizer { position: relative; z-index: 1; -webkit-app-region: no-drag; }
   }
-  /* With the pane collapsed, the window buttons overhang the rail into the topbar. */
-  .sidebar:not(:has(.sidebar-pane)) ~ .main .topbar { padding-left: 32px; }
+  /* With the pane collapsed, the window buttons overhang the rail, so the expand button starts after them. */
+  .app { --sidebar-toggle-inset: 28px; }
   .sidebar-rail, .sidebar-pane header, .topbar { -webkit-app-region: drag; }
   :is(button, a, input, textarea, select, [role="menu"], [role="dialog"]) { -webkit-app-region: no-drag; }
 }

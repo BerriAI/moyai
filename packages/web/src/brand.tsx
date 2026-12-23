@@ -1,5 +1,4 @@
 import type { ComponentProps } from "react"
-import { Tooltip } from "radix-ui"
 import mark from "./assets/moyai-mark.png"
 import "./brand.css"
 
@@ -18,12 +17,7 @@ export function Initials({ name }: { name: string }) {
   return <span className="initials" aria-hidden="true">{initials || "?"}</span>
 }
 
-export function SidebarLogo({ expanded, onToggle, compact }: { expanded: boolean; onToggle: () => void; compact?: boolean }) {
-  const label = expanded ? "Collapse sidebar" : "Expand sidebar"
-  const logo = <MoyaiBrand compact={compact} aria-label={compact ? label : `Moyai: ${label}`} aria-expanded={expanded} onClick={onToggle} />
-  if (!compact) return logo
-  return <Tooltip.Root>
-    <Tooltip.Trigger asChild>{logo}</Tooltip.Trigger>
-    <Tooltip.Portal><Tooltip.Content className="rail-tooltip" side="right" sideOffset={8}>{label}</Tooltip.Content></Tooltip.Portal>
-  </Tooltip.Root>
+// Phone width only, where the logo is the menu button for the navigation drawer.
+export function SidebarLogo({ expanded, onToggle }: { expanded: boolean; onToggle: () => void }) {
+  return <MoyaiBrand aria-label={`Moyai: ${expanded ? "Collapse" : "Expand"} sidebar`} aria-expanded={expanded} onClick={onToggle} />
 }

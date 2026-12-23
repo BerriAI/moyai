@@ -125,10 +125,10 @@ async function sessionView(t: TestContext, initialPath = "/") {
       React.createElement(Customizations, { section: "knowledge", hasAccount, children }))))
   }
   const renderSidebar = async (props: Pick<React.ComponentProps<typeof Sidebar>, "account" | "activeTab" | "onSelectTab">
-    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onSelectSession" | "mobileOpen">>) => {
+    & Partial<Pick<React.ComponentProps<typeof Sidebar>, "collapsed" | "onToggle" | "onShowSessions" | "onSelectSession" | "mobileOpen">>) => {
     const { Sidebar } = await server.ssrLoadModule("/components/Sidebar.tsx") as typeof import("../src/components/Sidebar")
     await act(() => root.render(React.createElement(MemoryRouter, null, React.createElement(Sidebar, {
-      collapsed: true, onToggle: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
+      collapsed: true, onToggle: noop, onShowSessions: noop, mobileOpen: false, onCloseMobile: noop, onOpenSlackConnection: noop,
       folders: [], onOrganized: async () => {}, sessions: [], activeSessionId: null, onSelectSession: noop,
       onDeleteSession: async () => {}, onTogglePinSession: async () => {}, boardScope: { kind: "all" },
       onSelectBoardScope: noop, onMoveSessionToFolder: async () => {}, ...props,
@@ -139,7 +139,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
     await act(() => root.render(React.createElement(Settings, {
       onAccountChange: noop, onGatewayChange: noop, harnesses: [], models: [], modelsError: "", profileError: "",
       onProfilesChange: noop, onRetryProfiles: noop, onCatalogChange: async () => {}, onOpenSession: noop,
-      collapsed: false, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
+      collapsed: false, onToggle: noop, onReplaceSection: noop, defaultLoading: false, defaultError: false, modelLoadFailed: false, ...props,
     })))
   }
   const renderBoard = async (props: Partial<React.ComponentProps<typeof KanbanBoard>>) => {
@@ -202,26 +202,43 @@ test("the avatar menu opens Settings through the sidebar navigation", async t =>
   assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["settings"]])
 })
 
-test("the same rail logo collapses and expands the session pane without navigating", async t => {
+test("the rail logo opens a new session from every page and never collapses the sidebar", async t => {
+  const { container, renderSidebar } = await sessionView(t)
+  const onToggle = t.mock.fn()
+  const onSelectSession = t.mock.fn()
+  const tabs = ["sessions", "board", "bots", "artifacts", "customizations", "settings"] as const
+  for (const activeTab of tabs) {
+    await renderSidebar({ activeTab, onSelectTab() {}, onToggle, onSelectSession, collapsed: false })
+    const logo = container.querySelector<HTMLButtonElement>(".sidebar-brand-row button")!
+    assert.equal(logo.getAttribute("aria-label"), "New session")
+    await act(async () => logo.click())
+  }
+  assert.deepEqual(onSelectSession.mock.calls.map(call => call.arguments), tabs.map(() => [null]))
+  assert.equal(onToggle.mock.callCount(), 0)
+})
+
+test("the collapse button sits in the session pane and stays reachable once collapsed", async t => {
   const { container, renderSidebar } = await sessionView(t)
   const onToggle = t.mock.fn()
   const onSelectSession = t.mock.fn()
   const props = { activeTab: "sessions", onSelectTab() {}, onToggle, onSelectSession } as const
   const pane = () => container.querySelector('nav[aria-label="Sessions"]')
   await renderSidebar({ ...props, collapsed: false })
-  const logo = container.querySelector<HTMLButtonElement>('.sidebar-rail button[aria-label="Collapse sidebar"]')
-  assert.ok(logo)
-  assert.ok(logo.querySelector("img"))
-  assert.equal(logo.getAttribute("aria-expanded"), "true")
-  assert.ok(pane())
-  await act(async () => logo.click())
-
+  await act(async () => pane()!.querySelector<HTMLButtonElement>('button[aria-label="Collapse sidebar"]')!.click())
   await renderSidebar({ ...props, collapsed: true })
-  assert.equal(container.querySelector('.sidebar-rail button[aria-label="Expand sidebar"]'), logo)
-  assert.equal(logo.getAttribute("aria-expanded"), "false")
   assert.equal(pane(), null)
-  await act(async () => logo.click())
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Expand sidebar"]')!.click())
   assert.equal(onToggle.mock.callCount(), 2)
+  assert.equal(onSelectSession.mock.callCount(), 0)
+})
+
+test("the Sessions icon shows the session list instead of starting a new session", async t => {
+  const { container, renderSidebar } = await sessionView(t)
+  const onShowSessions = t.mock.fn()
+  const onSelectSession = t.mock.fn()
+  await renderSidebar({ activeTab: "board", onSelectTab() {}, onShowSessions, onSelectSession })
+  await act(async () => container.querySelector<HTMLButtonElement>('.rail-button[aria-label="Sessions"]')!.click())
+  assert.equal(onShowSessions.mock.callCount(), 1)
   assert.equal(onSelectSession.mock.callCount(), 0)
 })
 

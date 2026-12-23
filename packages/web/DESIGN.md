@@ -4,7 +4,7 @@ Start with the task someone came to do. On Home, that is writing a prompt. In a 
 
 ## Layout
 
-Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css), and follow the [visual direction](ui/DESIGN.md). A 56px rail holds destinations, with appearance directly above Settings. The adjacent `SidebarPane` holds sessions or settings. Reuse its header, collapse button and `sidebar-link` rows. Each list can collapse independently. Use a book for Skills and a gear for Settings.
+Use the [shared navigation](src/components/Sidebar.tsx) and [theme](ui/theme.css), and follow the [visual direction](ui/DESIGN.md). A 56px rail holds destinations, with appearance directly above Settings. The adjacent `SidebarPane` holds sessions or settings. Reuse its header, collapse button and `sidebar-link` rows. Each list can collapse independently: its header holds the collapse button, which moves to the page’s top left while collapsed. The logo always opens a new session and never collapses anything; the Sessions icon returns to the open session and its list. Use a book for Skills and a gear for Settings.
 
 | Surface | Width and alignment | Main action |
 | --- | --- | --- |

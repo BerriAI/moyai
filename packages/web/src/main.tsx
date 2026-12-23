@@ -840,15 +840,17 @@ function App({ account, onAccountChange }: {
       item.id === sessionId ? { ...item, goal: goal && goal.state in goalStateLabel ? goal : undefined } : item,
     ))
   }, [])
+  function showSessions() {
+    setSessionsCollapsed(false)
+    // A bot chat replaces the sessions pane with its bot's.
+    const current = sessions.find(session => session.id === activeSessionId)
+    if (current && showsBotPane(current)) navigateSession(null)
+    else if (activeTab !== "sessions") navigateSession(activeSessionId)
+  }
+  const toggleSettings = () => setSettingsCollapsed(value => !value)
   const unseen = useDesktopApp(sessions, activeTab === "sessions" ? activeSessionId : null, {
     newSession: () => navigateSession(null),
-    showSessions: () => {
-      setSessionsCollapsed(false)
-      // A bot chat replaces the sessions pane with its bot's.
-      const current = sessions.find(session => session.id === activeSessionId)
-      if (current && showsBotPane(current)) navigateSession(null)
-      else if (activeTab !== "sessions") navigateSession(activeSessionId)
-    },
+    showSessions,
   })
   const sessionAlert = sessionAlertMessage(sessionError, recentSessionsError)
 
@@ -857,11 +859,12 @@ function App({ account, onAccountChange }: {
       <Sidebar
         account={account}
         collapsed={activeTab === "settings" ? settingsCollapsed : activeTab === "board" ? boardCollapsed : sessionsCollapsed}
-        onToggle={() => (activeTab === "settings" ? setSettingsCollapsed : activeTab === "board" ? setBoardCollapsed : setSessionsCollapsed)(value => !value)}
+        onToggle={activeTab === "settings" ? toggleSettings : () => (activeTab === "board" ? setBoardCollapsed : setSessionsCollapsed)(value => !value)}
         mobileOpen={mobileOpen}
         onCloseMobile={closeMobileSidebar}
         activeTab={activeTab}
         onSelectTab={selectTab}
+        onShowSessions={showSessions}
         onOpenSlackConnection={workspace => openConnection("slack", workspace && canManageWorkspaceApp(workspaceApps, "slack") ? true : undefined)}
         folders={folders}
         onOrganized={() => refreshSessions().catch(() => {})}
@@ -1147,7 +1150,7 @@ function App({ account, onAccountChange }: {
                   skillsHubUrl: settings.url + "/ui/skills",
                 })
               }}
-              collapsed={settingsCollapsed} />
+              collapsed={settingsCollapsed} onToggle={toggleSettings} />
           </React.Suspense>
         )}
       </main>

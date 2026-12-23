@@ -294,7 +294,8 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
   </section>
 }
 
-export function BotSidebar({ current, sessions, accountId, onOpenSession, onManage, toolsEnabled }: {
+export function BotSidebar({ current, sessions, accountId, onOpenSession, onManage, toolsEnabled, toggle }: {
+  toggle?: React.ReactNode
   toolsEnabled?: boolean
   accountId?: string
   current: Session; sessions: Session[]; onOpenSession: (id: string) => void; onManage: () => void
@@ -324,6 +325,7 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
     <header>
       <h2>All Bots</h2>
       <Button variant="ghost" size="icon" aria-label="New bot" title="New bot" onClick={() => setCreating(true)}><Plus size={17} /></Button>
+      {toggle}
     </header>
     {(error || chat.error) && <ErrorNotice>{error || chat.error}</ErrorNotice>}
     <div className="bot-sidebar-list">

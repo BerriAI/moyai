@@ -7,7 +7,7 @@ import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } f
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
-import { SidebarPane } from "./Sidebar"
+import { SidebarPane, SidebarToggle } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
 import { HarnessSettings } from "./HarnessSettings"
 import { ProfilesSettings } from "./ProfilesSettings"
@@ -55,7 +55,7 @@ function canAuthorizeRole(roleId: string, roles: RoleView[] | undefined, held: r
 }
 type SettingsNavItem = [SettingsSection, string, LucideIcon]
 
-export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
+export default function Settings({ account, onAccountChange, section, peopleTab, onSelectSection, onReplaceSection, connections, collapsed, onToggle, onGatewayChange, harnesses, defaults, defaultLoading, defaultError, models, modelsError, modelLoadFailed, profiles, profileError, onProfilesChange, onRetryProfiles, onCatalogChange, onOpenSession }: {
   account?: GatewayAccount
   onAccountChange: AccountUpdate
   onGatewayChange: (settings: GatewaySettingsView) => void
@@ -73,6 +73,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   onCatalogChange: () => Promise<void>
   onOpenSession: (sessionId: string) => void
   collapsed: boolean
+  onToggle: () => void
   section: SettingsSection
   peopleTab?: PeopleAccessTab
   onSelectSection: (section: SettingsSection, peopleTab?: PeopleAccessTab) => void
@@ -134,7 +135,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
       (active === "people-and-access" && peopleTab && selectedPeopleTab !== peopleTab)) onReplaceSection(active)
   }, [active, onReplaceSection, peopleTab, section, selectedPeopleTab])
   return <div className="settings-layout">
-    <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} header={<h2>Settings</h2>}>
+    <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} header={<><h2>Settings</h2><SidebarToggle expanded onToggle={onToggle} /></>}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
         <h3>{group.label}</h3>
         {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => {

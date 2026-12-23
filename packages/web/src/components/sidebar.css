@@ -1,4 +1,4 @@
-.sidebar { display: flex; min-height: 0; }
+.sidebar { position: relative; display: flex; min-height: 0; }
 .sidebar-rail, .sidebar-rail :is(nav, footer), .sidebar-pane { display: flex; flex-direction: column; }
 .sidebar-rail {
   width: 56px; flex-shrink: 0; gap: 17px; padding: 12px 0; align-items: center;
@@ -124,6 +124,17 @@ html[data-theme="dark"] .session-prs[data-state="closed"] { color: #f85149; }
 .sidebar-session-pin:hover { color: var(--ui-accent); }
 .sidebar-session-pin[aria-pressed="true"] { width: 30px; color: var(--ui-accent); }
 .new-folder { display: grid; place-items: center; flex: none; width: 32px; border-radius: var(--ui-radius); color: var(--ui-muted); }
+.sidebar-toggle { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: var(--ui-radius); color: var(--ui-muted); }
+.sidebar-toggle:hover { background: var(--ui-hover); color: var(--ui-foreground); }
+/* With the pane collapsed, the button sits at the page's top left and the page header makes room for it. */
+.sidebar > .sidebar-toggle { position: absolute; z-index: 2; left: calc(100% + var(--sidebar-toggle-inset, 8px)); top: calc((var(--ui-topbar-height) - 32px) / 2); }
+@media (width > 720px) {
+  .sidebar:has(> .sidebar-toggle) ~ .main {
+    /* A margin, not padding: on macOS the topbar drags the window, so it must not cover the button. */
+    .topbar { margin-left: calc(var(--sidebar-toggle-inset, 8px) + 36px); padding-left: 0; }
+    .kanban-header { padding-left: calc(var(--sidebar-toggle-inset, 8px) + 40px); }
+  }
+}
 .folder-link { flex: 1; min-width: 0; }
 .folder-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder-link small { margin-left: auto; color: var(--ui-muted); }

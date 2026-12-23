@@ -83,7 +83,7 @@ At 1180px and wider, the reading column reserves room for the details card so it
 
 ### Rail
 
-`--ui-subtle` background. Moyai mark at the top in a rounded tile (brand blue tile with white mark in light mode, white tile with dark mark in dark). Destination icons are muted; the current one gets `--ui-selection` and accent color. Appearance, Settings and the account avatar sit at the bottom. Tooltips use `--ui-primary` fill, 12px medium text.
+`--ui-subtle` background. Moyai mark at the top in a rounded tile (brand blue tile with white mark in light mode, white tile with dark mark in dark). The mark opens a new session. Destination icons are muted; the current one gets `--ui-selection` and accent color. Appearance, Settings and the account avatar sit at the bottom. Tooltips use `--ui-primary` fill, 12px medium text.
 
 ### Sessions pane
 
