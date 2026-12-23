@@ -4,13 +4,9 @@ html[data-desktop="darwin"] {
   --desktop-titlebar-height: var(--ui-topbar-height);
   body::before { content: ""; position: fixed; inset: 0 0 auto; height: 12px; -webkit-app-region: drag; }
   .sidebar-rail { padding-top: var(--desktop-titlebar-height); }
-  /* The pane's strip is a transparent border, so a scrolling pane like the settings nav clips below it instead of sliding under the window buttons. */
-  .app > .sidebar .sidebar-pane { padding-top: 0; border-top: var(--desktop-titlebar-height) solid transparent; }
-  /* The window buttons are wider than the rail, so the strip across the whole sidebar drags the window. */
-  /* Scoped to the docked sidebar so the zoomed-in drawer (.mobile-sidebar) stays fixed. The resize handle sits above the strip. */
-  .app > .sidebar { position: relative; }
-  .app > .sidebar::before { content: ""; position: absolute; inset: 0 0 auto; height: var(--desktop-titlebar-height); -webkit-app-region: drag; }
-  .sidebar-resizer { position: relative; z-index: 1; -webkit-app-region: no-drag; }
+  /* The pane's strip is a transparent border, so a scrolling pane like the settings nav clips below it instead of sliding under the window buttons.
+     The zoomed-in drawer (.mobile-sidebar) stacks its panes under the rail, so they skip it. */
+  .sidebar-pane:not(.mobile-sidebar *) { padding-top: 0; border-top: var(--desktop-titlebar-height) solid transparent; }
   /* With the pane collapsed, the window buttons overhang the rail into the topbar. */
   .sidebar:not(:has(.sidebar-pane)) ~ .main .topbar { padding-left: 32px; }
   .sidebar-rail, .sidebar-pane header, .topbar { -webkit-app-region: drag; }
