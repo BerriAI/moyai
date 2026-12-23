@@ -6,6 +6,11 @@ import type { SessionPullRequest, Store } from "../db/store.js"
 import type { PullRequestGateway } from "./pr-review-loop.js"
 import { wakePrefix } from "./tasks.js"
 
+// A recheck pass runs at most this often and takes one store batch, which bounds provider calls.
+const RECONCILE_INTERVAL_MS = 5 * 60_000
+// An open pull request is rechecked once it has gone this long without a write.
+const RECONCILE_AFTER_MS = 6 * 60 * 60_000
+
 type Schedule = { at?: string; delaySeconds?: number; cron?: string; timezone?: string }
 export class SessionWakeError extends Error {
   constructor(readonly errorClass: OrchestrationToolErrorClass, message: string) { super(message) }
@@ -80,11 +85,14 @@ export class SessionWakes {
   private polling?: Promise<void>
   private stopping = false
   private checks?: Promise<void>
+  private reconciledAt = 0
 
   constructor(
     private store: Store,
     private github: Pick<PullRequestGateway, "sessionPullRequestDetails">,
     private enqueue: Enqueue,
+    /** Runs when a recheck, not a webhook, is first to record a merge. */
+    private onMerged?: (pr: SessionPullRequest) => Promise<void>,
   ) {}
 
   start() {
@@ -275,6 +283,15 @@ export class SessionWakes {
         console.warn("Could not load pending pull request checks.")
         return []
       })
+      // Webhooks are the fast path, but GitHub never retries a failed delivery.
+      // Recheck a small batch of open pull requests so a missed merge still lands.
+      const sweep = now.getTime() - this.reconciledAt >= RECONCILE_INTERVAL_MS
+      if (sweep) this.reconciledAt = now.getTime()
+      const stale = !sweep ? [] : this.store.stalePullRequests(new Date(now.getTime() - RECONCILE_AFTER_MS).toISOString())
+        .then(rows => rows.values()).catch(() => {
+          console.warn("Could not load pull requests to recheck.")
+          return []
+        })
       const worker = async () => {
         for (const row of queue) {
           if (this.stopping) return
@@ -283,6 +300,10 @@ export class SessionWakes {
         for (const pr of await closes) {
           if (this.stopping) return
           await this.checkClose(pr, now)
+        }
+        for (const pr of await stale) {
+          if (this.stopping) return
+          await this.reconcile(pr, now)
         }
       }
       this.checks = Promise.all(Array.from({ length: 4 }, worker)).then(() => { this.checks = undefined })
@@ -309,6 +330,7 @@ export class SessionWakes {
         }, row)
         return
       }
+      if (live?.merged) return await this.recordMerge(row, live.headSha)
       // A reopen can precede its webhook. Persist a fresh check for each watch
       // before clearing this retry, even when the tracking owner has lost access.
       await this.notify({
@@ -321,6 +343,31 @@ export class SessionWakes {
       await this.store.updateSessionPullRequest(repository, prNumber, {
         closeCheckAt: new Date(now.getTime() + 60_000).toISOString(),
       }, row).catch(() => console.warn("Could not reschedule a pull request check."))
+    }
+  }
+
+  /** Record a merge the webhook did not deliver, with the same side effects as the webhook path. */
+  private async recordMerge(row: SessionPullRequest, headSha: string) {
+    const { repository, prNumber } = row
+    const merged = await this.store.updateSessionPullRequest(repository, prNumber, { status: "merged", headSha, closeCheckAt: null }, row)
+    if (!merged) return
+    await this.onMerged?.(merged).catch(() => {})
+    await this.notify({ repository, prNumber, event: "closed", detail: "", deliveryId: `recheck-merge:${repository}#${prNumber}` })
+  }
+
+  private async reconcile(row: SessionPullRequest, now: Date) {
+    const { repository, prNumber } = row
+    try {
+      const owner = await this.store.getSession(row.sessionId)
+      const live = owner && await this.github.sessionPullRequestDetails(owner.userId, repository, prNumber)
+      if (live?.merged) return await this.recordMerge(row, live.headSha)
+      // An unmerged close goes through the usual close verification. Any other
+      // answer only refreshes updatedAt, which spaces out the next recheck.
+      await this.store.updateSessionPullRequest(repository, prNumber,
+        live?.state === "closed" ? { closeCheckAt: now.toISOString() } : {}, row)
+    } catch {
+      await this.store.updateSessionPullRequest(repository, prNumber, {}, row)
+        .catch(() => console.warn("Could not reschedule a pull request recheck."))
     }
   }
 

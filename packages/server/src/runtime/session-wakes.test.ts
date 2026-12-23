@@ -406,3 +406,62 @@ it("a slow batch of PR checks leaves timers free and stops claiming work on shut
   assert.equal(calls, 12)
   assert.equal((await store.sessionWakes({ due: new Date().toISOString() })).length, 8)
 })
+
+it("records a merge whose webhook never arrived, once per pull request", async () => {
+  const store = new MemoryStore()
+  const { session, run } = await setup(store)
+  const headSha = "c".repeat(40)
+  const merged = { repository: "example/project", prNumber: 31 }
+  const open = { repository: "example/project", prNumber: 32 }
+  const closed = { repository: "example/project", prNumber: 33 }
+  let settled = false
+  const calls: number[] = []
+  const announced: number[] = []
+  const wakes = new SessionWakes(store, {
+    async sessionPullRequestDetails(_userId, _repository, prNumber) {
+      if (settled) calls.push(prNumber)
+      const state = !settled || prNumber === open.prNumber ? "open" as const : "closed" as const
+      return { state, merged: settled && prNumber === merged.prNumber, headSha, mergeable: null, mergeableState: "unknown" }
+    },
+  }, async () => () => assert.fail("A recheck must not start a turn"), async pr => { announced.push(pr.prNumber) })
+  await wakes.watch(session, run, "Check the PR", { ...merged, event: "pr_comment" })
+  for (const pr of [merged, open, closed]) {
+    await store.upsertSessionPullRequest({ ...pr, sessionId: session.id, branch: `feature-${pr.prNumber}`, headSha: "d".repeat(40), status: "open" })
+  }
+  settled = true
+  // A pull request written within the last six hours is left to its webhook.
+  await wakes.tick(new Date())
+  assert.deepEqual(calls, [])
+  const later = new Date(Date.now() + 7 * 60 * 60_000)
+  await wakes.tick(later)
+  assert.deepEqual(calls.sort(), [31, 32, 33])
+  const row = (pr: typeof merged) => store.getSessionPullRequest(pr.repository, pr.prNumber)
+  assert.equal((await row(merged))?.status, "merged")
+  assert.equal((await row(merged))?.headSha, headSha)
+  assert.equal((await row(open))?.status, "open")
+  assert.equal((await row(closed))?.closeCheckAt, later.toISOString())
+  assert.deepEqual(announced, [31])
+  assert.deepEqual(await store.sessionWakes({ sessionId: session.id }), [])
+  // The unmerged close goes through close verification. The merge is final and announced once.
+  await wakes.tick(new Date(later.getTime() + 60_000))
+  assert.equal((await row(closed))?.status, "closed")
+  assert.deepEqual(announced, [31])
+  assert.equal(calls.filter(n => n === 31).length, 1)
+})
+
+it("marks a verified close as merged when the provider says so", async () => {
+  const store = new MemoryStore()
+  const { session } = await setup(store)
+  const pr = { repository: "example/project", prNumber: 41 }
+  const headSha = "e".repeat(40)
+  const wakes = new SessionWakes(store, {
+    async sessionPullRequestDetails() { return { state: "closed", merged: true, headSha, mergeable: null, mergeableState: "unknown" } },
+  }, async () => () => assert.fail("Unexpected wake"))
+  await store.upsertSessionPullRequest({
+    ...pr, sessionId: session.id, branch: "feature", headSha, status: "open", closeCheckAt: new Date().toISOString(),
+  })
+  await wakes.tick()
+  const row = await store.getSessionPullRequest(pr.repository, pr.prNumber)
+  assert.equal(row?.status, "merged")
+  assert.equal(row?.closeCheckAt, null)
+})

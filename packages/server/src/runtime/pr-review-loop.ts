@@ -15,6 +15,8 @@ export interface PullRequestDetails {
   mergeable: boolean | null
   mergeableState: string
   headSha: string
+  /** Set when the provider reports a closed change as merged. */
+  merged?: boolean
 }
 
 /** GitHub operations used by PR tracking and explicit watches. */
