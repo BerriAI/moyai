@@ -3828,8 +3828,8 @@ test("only a current owner, linked sender and channel member can page through a 
   assert.equal(first.messages[1].edited, true)
   assert.deepEqual(first.users, { U3: "Sam", U9: "Riley" })
   assert.equal(first.webMessages, true)
-  // The room check adds conversations.info and both members pages.
-  assert.equal(calls.mock.callCount(), 9)
+  // The room check adds conversations.info and both members pages. The channel name adds another info.
+  assert.equal(calls.mock.callCount(), 10)
   shared = true
   assert.equal((await workspace.sessionThread(user, id)).webMessages, undefined)
   assert.ok(await workspace.webMessage((await store.getSession(id))!))
@@ -3976,6 +3976,7 @@ async function sharedThread(t: import("node:test").TestContext, listModels?: Sla
       reactions.push(args)
       return { ok: true }
     }
+    if (method === "conversations.info") return { ok: true, channel: { id: "C1", is_channel: true, is_member: true, name: "release" } }
     assert.equal(method, "conversations.members")
     return { ok: true, members: controls.member ? ["U1", "U2", "U3"] : ["U1", "U2"] }
   })
@@ -5599,10 +5600,11 @@ async function sharedWeb(t: import("node:test").TestContext) {
   const ctx = await sharedThread(t)
   const { store, sessions, workspace, login, starts, teammate, root } = ctx
   const posts: Record<string, unknown>[] = []
-  const slack = { down: false }
+  const slack = { down: false, label: Promise.resolve() }
   const base = WebClient.prototype.apiCall as (this: WebClient, method: string, args: Record<string, unknown>) => Promise<unknown>
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown>) {
     if (slack.down) throw new Error("Slack is unavailable")
+    if (method === "conversations.info") await slack.label
     if (method === "conversations.replies") return { ok: true, messages: [
       { ts: root, user: "U2", text: "start" }, { ts: "1700.150", user: "U3", text: "from Slack" },
     ] }
@@ -5644,6 +5646,9 @@ test("a channel member opens a teammate's session but cannot change it", async t
   const page = await workspace.sessionThread(teammate, id)
   assert.equal(page.senderId, "U2")
   assert.equal(page.viewerId, "U3")
+  assert.equal(page.channelName, "release")
+  assert.equal((await workspace.sessionThread(teammate, id, "next")).channelName, undefined)
+  assert.equal((await workspace.sessionThread(teammate, id, undefined, "1700.150")).channelName, undefined)
   assert.equal(page.webMessages, true)
   assert.equal(page.webAnswers, true)
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
@@ -5916,6 +5921,22 @@ test("a refusal names the session the thread moved to while the catalog loaded",
   }
   assert.match((await send(reply("1700.101", "!model missing-model", "U2")))!,
     /couldn’t find model `missing-model`.*Your session stays on Codex with model `openai\/gpt-5`\./)
+})
+
+test("a slow or failed channel name leaves the thread readable", { timeout: 10_000 }, async t => {
+  const { workspace, id, slack } = await sharedWeb(t)
+  // The room check for syncing uses the same Slack method. Leave only the name lookup.
+  t.mock.method(workspace as unknown as { webSync(): Promise<undefined> }, "webSync", async () => undefined)
+  assert.equal((await workspace.sessionThread(user, id)).channelName, "release")
+  slack.label = new Promise(() => {})
+  const slow = await workspace.sessionThread(user, id)
+  assert.equal(slow.channelName, undefined)
+  assert.equal(slow.messages.length, 2)
+  slack.label = Promise.reject(new Error("Slack is unavailable"))
+  slack.label.catch(() => {})
+  const failed = await workspace.sessionThread(user, id)
+  assert.equal(failed.channelName, undefined)
+  assert.equal(failed.messages.length, 2)
 })
 
 test("the session list includes a teammate's session once this person has messaged it, while they can still open it", async t => {

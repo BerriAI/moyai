@@ -711,6 +711,9 @@ export class SlackWorkspace extends AgentChatSurface {
     const client = slackClient(token)
     await checkMembership(client, channel, senderId)
     if (!cursor) await this.threads.watch(installation, channel, threadTs, session.id, senderId)
+    // Only a full read needs the header's channel name. Membership is already checked, and a failure just omits it.
+    const channelName = cursor || oldest ? undefined
+      : client.conversations.info({ channel }).then(({ channel: room }) => room?.is_mpim ? undefined : room?.name, () => undefined)
     const page = await replyPage(client, channel, threadTs, botUserId, cursor, undefined, oldest)
     const names = new Map<string, Promise<string | undefined>>()
     const resolve = (id: string) => {
@@ -733,12 +736,14 @@ export class SlackWorkspace extends AgentChatSurface {
       const id = message.senderId
       if (id && !message.bot && id !== readerId && users[id]) message.author = users[id]
     }
+    // The thread is ready, so a slow name may hold it up only briefly.
+    const name = channelName && await Promise.race([channelName, delay(750)])
     // A reconnect, unlink or team change during Slack I/O invalidates the result.
     if ((await this.current())?.installation !== installation ||
         !await this.messages.ownsConversation(installation, senderId, `${channel}:${threadTs}`, session)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    return { ...base, threadTs, messages: page.messages, nextCursor: page.nextCursor,
+    return { ...base, ...(name && { channelName: name }), threadTs, messages: page.messages, nextCursor: page.nextCursor,
       ...(Object.keys(users).length ? { users } : {}) }
   }
 

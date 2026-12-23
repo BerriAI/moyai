@@ -88,7 +88,7 @@ export function useSlackThread(sessionId: string | null, connected: boolean) {
   [current?.page])
   const destination = current?.page?.webMessages && current.page.channel.startsWith("D")
     ? "your Slack DM" : undefined
-  return { project, changed, failed: current?.failed, retry, destination, repliesShared: !!current?.page?.webAnswers }
+  return { project, changed, channelName: current?.page?.channelName, failed: current?.failed, retry, destination, repliesShared: !!current?.page?.webAnswers }
 }
 
 export function SlackMessage({ message, sessionId }: { message: SlackMessageView; sessionId: string }) {

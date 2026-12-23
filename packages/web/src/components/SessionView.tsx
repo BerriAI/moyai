@@ -45,6 +45,7 @@ const PromptInput = React.lazy(() => import("./PromptInput"))
 
 interface SessionViewProps {
   session: Session | null
+  slackChannelName?: string
   slackDestination?: string
   /** Moyai's replies are posted there too. */
   slackReplies?: boolean
@@ -102,7 +103,7 @@ interface SessionViewProps {
 
 export function SessionView({
   session,
-  slackDestination,
+  slackChannelName, slackDestination,
   slackReplies = false,
   sessions,
   timeline,
@@ -499,7 +500,8 @@ export function SessionView({
           <h1 title={session.title}>
             {isSlack && <Slack size={15} aria-label="Slack" />}
             {botChat.bot?.name ?? (isSlack && !session.titleEdited ? session.title.replace(/^Slack · /, "") : session.title)}
-        </h1>
+          </h1>
+          {slackChannelName && <span className="session-channel" title={`#${slackChannelName}`}>#{slackChannelName}</span>}
           {botChat.bot && <span className="bot-owner">Owner: {botChat.bot.ownerId === session.userId ? "You" : "Another Moyai member"}</span>}
           {session.sharedBy && <span className="bot-owner">Started by {session.sharedBy}</span>}
           {(!running || session.status === "waiting_approval" || (computer.expanded && computer.open)) &&

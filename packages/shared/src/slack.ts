@@ -229,6 +229,7 @@ export interface SlackThreadMessage {
 }
 
 export interface SlackThreadPage {
+  channelName?: string
   /** The session owner's new web messages are posted in this thread. */
   webMessages?: boolean
   /** The answers to them are posted there too. */
