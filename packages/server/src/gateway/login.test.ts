@@ -849,6 +849,9 @@ describe("delegated LiteLLM sign-in", () => {
     assert.match(resumed.prompt, /untrusted evidence/)
     assert.deepEqual(resumed.personalSecrets, { TEST: "test value" })
     assert.ok(resumed.gatewayMcpToken && resumed.skills && resumed.delegation && resumed.sessionLookup)
+    // The child's result is untrusted, so the continuation cannot start or steer more sessions.
+    assert.equal(resumed.orchestration, undefined)
+    assert.equal(resumed.acpPeerToken, undefined)
     await finish(resumed)
 
     // The creator is rechecked for the continuation: once disabled, it holds nothing.

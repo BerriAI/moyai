@@ -2300,12 +2300,16 @@ export class SessionOrchestrator {
     // (verified at admission) and the grant check matches run.initiatorUserId.
     const orchestrationUserId = userId
       ?? (automation && session.automationId && session.taskKey === run.operationKey ? run.initiatorUserId : null)
-    const orchestration = session.sandboxId && orchestrationUserId && orchestrationUserId === session.userId
+    // An automation's continuation writes up a child's result. It holds no
+    // orchestration tools or peer token, so that untrusted result cannot start or steer
+    // further sessions while the turn acts as the creator.
+    const continuation = automation && run.operationKey.startsWith(taskFollowupPrefix)
+    const orchestration = !continuation && session.sandboxId && orchestrationUserId && orchestrationUserId === session.userId
       ? internalMcpAccess(this.config, "orchestration", {
         sessionId, runId: run.id, userId: orchestrationUserId, sandboxId: session.sandboxId, writerEpoch: session.writerEpoch,
       }) : undefined
     if (orchestration) secrets.push(orchestration.token)
-    const peerAcp = userId ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
+    const peerAcp = userId && !continuation ? acpPeerToken(this.config, sessionId, session.writerEpoch, run.id, userId) : undefined
     if (peerAcp) secrets.push(peerAcp)
     const testServices = userId === session.userId ? this.testServiceEnv(blueprint.id, policy?.allowsTestServices ? policy.bot : null, userId) : undefined
     if (testServices?.MOYAI_TEST_DATABASE_URL) secrets.push(testServices.MOYAI_TEST_DATABASE_URL)
