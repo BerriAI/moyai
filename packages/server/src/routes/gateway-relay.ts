@@ -23,8 +23,7 @@ import { RenewalUnavailable, SignInRequired, type DelegatedGatewayLogin, type Lo
 import { earlyParentContext, extractTraceContext, getActiveRecordingSpan, getTracer, injectTraceHeaders, recordRunTiming, startEarlyParent, withSpan } from "../telemetry.js"
 import { observeAnthropicSse, observeFirstChunk } from "./sse-timing.js"
 import { withUpstreamRequest } from "../gateway/upstream.js"
-import { automationMcpCreator } from "../credentials/gateway.js"
-import { activeCredentialGrant } from "../credentials/grants.js"
+import { activeCredentialGrant, automationCreator } from "../credentials/grants.js"
 import { recordGatewayUse } from "../telemetry/usage.js"
 
 interface RunAccess extends LoginRef {
@@ -271,12 +270,15 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
         if ((access.service && (script || mcp || path === managementPath || path === skillsPath || path === imagesPath)) ||
           !await activeCredentialGrant(store, {
             runId: run.id, sessionId: session.id, userId: grantPrincipal, writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires,
-          })) return refuseInactive("grant_inactive")
+          }, { creatorOptional: true })) return refuseInactive("grant_inactive")
         const inlineMcp = modelRelay && hasInlineMcp(request.body)
         if ((access.service || run.initiatorSource === "connector") && inlineMcp) return refuseInactive("service_inline_mcp")
-        if (automation && !access.service &&
-          (!mcp || !access.task || (await automationMcpCreator(store, run, session))?.teamId !== access.teamId || access.teamId === undefined)) {
-          return refuseInactive("automation_access")
+        // Every creator credential an automation holds is rechecked against the
+        // stored automation, creator and team on each request.
+        if (automation && !access.service) {
+          const creator = await automationCreator(store, run, session)
+          if (!creator || (mcp ? !access.task || access.teamId === undefined || creator.teamId !== access.teamId
+            : access.teamId !== undefined && creator.teamId !== access.teamId)) return refuseInactive("automation_access")
         }
         if (gemini && run.harnessId !== "antigravity") {
           return reply.code(403).send({ error: "This run cannot use the Gemini relay." })

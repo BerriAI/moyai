@@ -6,7 +6,7 @@ import { context, SpanKind, SpanStatusCode, trace, type Span } from "@openteleme
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { CredentialBroker } from "../credentials/broker.js"
-import { activeCredentialGrant, humanRunPrincipal } from "../credentials/grants.js"
+import { activeCredentialGrant, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
@@ -1815,8 +1815,9 @@ export class SessionOrchestrator {
     if (!session?.sandboxId || !session.sandboxEndpoint || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
       throw new GitHubAccessError("The session workspace changed. Confirm the current checkout and try again.", 409)
     }
-    const ownerAuthorized = humanRunPrincipal(run) === session.userId && (
-      run.operationKey.startsWith(wakePrefix)
+    // An automation's task turn acts for its creator, who owns the session.
+    const ownerAuthorized = await runPrincipal(this.store, run) === session.userId && (
+      run.initiatorSource === "automation" ? true : run.operationKey.startsWith(wakePrefix)
         ? (await this.store.turnStart(session.id, run.id))?.interactive === true
         : await this.store.getRunAuthor(session.id, run.id) === session.userId
     )
@@ -1912,7 +1913,7 @@ export class SessionOrchestrator {
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
       throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409, "workspace_changed")
     }
-    if (!run.initiatorUserId || run.initiatorSource === "automation" || run.initiatorSource === "delegation") throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
+    if (!run.initiatorUserId || run.initiatorSource === "delegation" || (run.initiatorSource === "automation" && !await runPrincipal(this.store, run))) throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
     const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
       writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS }
     const assertActive = async () => {
@@ -2122,7 +2123,7 @@ export class SessionOrchestrator {
   ) {
     const { sessionId } = run
     const automation = run.initiatorSource === "automation"
-    const userId = humanRunPrincipal(run)
+    const userId = await runPrincipal(this.store, run)
     const { teamId, interactive } = actor
     const { history, mentions, before, source, uploads, delegateMcp, agentStarted } = await withSpan("moyai.sandbox.turn_context",
       { "moyai.session_id": sessionId, "moyai.run_id": run.id },
@@ -2130,7 +2131,9 @@ export class SessionOrchestrator {
     const policy = await BotPolicy.load(this.store, session)
     const bot = policy?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
-    const allowTools = !!userId && interactive && (!session.botId || policy?.canUseTools(userId) === true)
+    // An automation's task turn has a principal only when it acts as its
+    // creator, and then holds the tools of the creator's own turn.
+    const allowTools = !!userId && (interactive || automation) && (!session.botId || policy?.canUseTools(userId) === true)
     // Only the admitted task turn gets this grant. A result notification or
     // later session wake must not inherit the automation's authority.
     const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
@@ -2539,7 +2542,7 @@ export class SessionOrchestrator {
       if (followupStore && !await followupStore.claimQueuedTaskFollowup(run, span.spanContext().traceId)) return
       const startedAt = Date.now()
       let firstTokenRecorded = false
-      const recoveredPrincipal = recovery?.submitted ? humanRunPrincipal(run) : null
+      const recoveredPrincipal = recovery?.submitted ? await runPrincipal(this.store, run) : null
       const secrets: string[] = recoveredPrincipal ? Object.values(await this.credentials.personalSecrets.read(recoveredPrincipal)) : []
       // The runner suppresses secret-bearing deltas before journaling them for replay.
       let hasPersonalSecrets = false

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createPublicKey, verify, type JsonWebKey } from "node:crypto"
 import { describe, it } from "node:test"
-import type { Session } from "@moyai/shared"
+import { AutomationSchema, type Session } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { MemoryStore, type Store } from "../db/store.js"
 import { createServer } from "../index.js"
@@ -334,6 +334,38 @@ describe("workload identity issuer", () => {
     assert.equal(second.claims.team_id, "team-b")
     assert.equal(second.claims.sub, "team_id:team-b")
     await store.updateUser("alex", { disabled: true })
+    await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
+  })
+
+  it("issues an automation's tokens only while its stored creator is still valid", async () => {
+    const store = new MemoryStore()
+    const identity = new WorkloadIdentity(testConfig(), store)
+    const now = new Date().toISOString()
+    await activeTurnFixture(store)
+    await store.updateSession("sess-1", { teamId: "team-a", taskKey: "op-auto", automationId: "auto-1" })
+    await store.createRun({
+      id: "run-auto", sessionId: "sess-1", operationKey: "op-auto", status: "running", prompt: "p", harnessId: "claude-code",
+      modelId: "m", sandboxId: "sb-1", writerEpoch: 2, traceId: null, error: null, startedAt: now, finishedAt: null,
+      initiatorUserId: "alex", initiatorSource: "automation",
+    })
+    const { capability } = identity.turnGrant({ ...binding, runId: "run-auto" })
+    // No stored automation or creator: nobody to act for.
+    await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
+    await store.createUser({
+      id: "alex", email: "alex@example.test", name: "Alex", role: "member", teamId: "team-a", passwordHash: null,
+      disabled: false, sessionEpoch: 0, grantIds: [], createdAt: now, lastSignInAt: null,
+    })
+    await store.upsertAutomation(AutomationSchema.parse({
+      id: "auto-1", name: "Nightly", ownerId: "alex", triggerType: "cron", cronExpression: "0 9 * * *",
+      prompt: "p", createdAt: now, updatedAt: now,
+    }))
+    await identity.issueTurnToken(capability, "aud")
+    // Moving the creator to another team ends the run's cloud access on the next token.
+    await store.updateUser("alex", { teamId: "team-b" })
+    await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
+    await store.updateUser("alex", { teamId: "team-a" })
+    await identity.issueTurnToken(capability, "aud")
+    await store.deleteAutomation("auto-1")
     await assert.rejects(identity.issueTurnToken(capability, "aud"), WorkloadTokenDenied)
   })
 

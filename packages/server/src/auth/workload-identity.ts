@@ -13,6 +13,7 @@ import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import { SecretBox } from "../workspace/messages.js"
 import { usesDirectory } from "./auth.js"
+import { automationCreator } from "../credentials/grants.js"
 import { findDirectoryUser } from "./accounts.js"
 
 export { DEFAULT_WORKLOAD_SUBJECT_KEYS, WORKLOAD_SUBJECT_KEYS, type WorkloadSubjectKey }
@@ -290,6 +291,10 @@ export class WorkloadIdentity {
       session?.writerEpoch === grant.writerEpoch && session.sandboxId === grant.sandboxId &&
       session.userId === grant.userId
     if (!active) throw new WorkloadTokenDenied("Workload identity token request denied")
+    // An automation's turn acts for its creator, rechecked on every token.
+    if (run.initiatorSource === "automation" && !await automationCreator(this.store, run, session)) {
+      throw new WorkloadTokenDenied("Workload identity token request denied")
+    }
     let binding: WorkloadTurnBinding = grant
     if (usesDirectory(this.config)) {
       // Claims follow the directory's current state, so removing someone's team

@@ -204,7 +204,7 @@ export function registerOrchestration(
     const { runId } = request.params
     const grant = internalMcpGrant(config, "orchestration", runId, request.headers.authorization)
     if (!grant) return reply.code(401).send()
-    const live = await activeCredentialGrant(store, grant)
+    const live = await activeCredentialGrant(store, grant, { creatorOptional: true })
     if (!live) return reply.code(403).send()
     const { run, session: caller } = live
     const principal = run.initiatorUserId

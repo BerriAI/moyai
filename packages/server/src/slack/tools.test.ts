@@ -9,7 +9,7 @@ import sharp from "sharp"
 import { WebAPIPlatformError, WebAPIRateLimitedError, WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
+import { AutomationSchema, BotSchema, ApprovalSchema, type RunnerStreamEvent, type RunnerTurnRequest } from "@moyai/shared"
 import { registerProxyApiAuthentication, signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -3988,4 +3988,45 @@ test("managed DMs and thread follow-ups belong to the shared sender and honor re
   for (let i = 0; i < 100 && notices.length < 7; i++) await delay(5)
   assert.notEqual(turns[6].sessionId, dm.id)
   assert.equal(turns[7].sessionId, turns[6].sessionId)
+})
+
+test("an automation's task turn posts to Slack as its creator, only where the creator belongs", async t => {
+  const { store, sessions, turns, rpc, sends, workspace, notices } = await fixture(t)
+  // Automation sessions take the deployment's team, so link the creator there.
+  const teamId = "team-default"
+  await store.createUser({
+    id: actor.userId, email: "owner@example.test", name: "Owner", role: "member", teamId, passwordHash: null, disabled: false,
+    sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+  })
+  const { installation } = (await workspace.current())!
+  await workspace.handleEvent({
+    type: "event_callback", team_id: "T1",
+    event: { type: "message", channel_type: "im", channel: "D1", user: "U2", ts: "1700.9001", text: "link" },
+  })
+  await workspace.messages.link(installation, notices.pop()!.split("`")[1], { id: actor.userId, teamId }, false, false)
+  const now = new Date().toISOString()
+  const automation = AutomationSchema.parse({
+    id: "auto-slack", name: "Nightly", ownerId: actor.userId, triggerType: "cron", cronExpression: "0 9 * * *",
+    prompt: "Post the summary in dev", createdAt: now, updatedAt: now,
+  })
+  await store.upsertAutomation(automation)
+  assert.ok(await sessions.startTask({ automation, userId: actor.userId, prompt: automation.prompt }))
+  for (let i = 0; i < 200 && !turns.length; i++) await delay(5)
+  const [turn] = turns
+  assert.equal((await store.getRun(turn.runId))?.initiatorSource, "automation")
+  assert.ok(turn.slackToken)
+  assert.match(turn.prompt, /private Moyai chat/)
+  const refused = async (id: number, channel: string) => {
+    const response = await rpc(id, "send_message", { channel, text: "summary" }, turn.slackToken)
+    return response.statusCode !== 200 || response.json().result.isError === true
+  }
+  assert.equal(await refused(1, "C1"), false)
+  assert.deepEqual(sends.map(send => [send.channel, send.thread_ts]), [["C1", undefined]])
+  // Not a channel the creator shares with the bot, and not a direct message.
+  assert.equal(await refused(2, "C2"), true)
+  assert.equal(await refused(3, "D1"), true)
+  // Every call rechecks the stored creator.
+  await store.updateUser(actor.userId, { disabled: true })
+  assert.equal(await refused(4, "C1"), true)
+  assert.equal(sends.length, 1)
 })
