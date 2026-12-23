@@ -228,9 +228,21 @@ test("pull requests show as a count and history is one recent list", () => {
   const markup = renderToStaticMarkup(createElement(SessionHistory, {
     rows: historyRows([withPrs, older], new Set()), selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
   }))
-  assert.match(markup, /aria-label="2 pull requests"/)
+  assert.match(markup, /data-state="open" aria-label="2 pull requests, open"/)
   assert.equal(markup.match(/<summary>/g)?.length, 1)
   assert.match(markup, /<summary>Recent<small>2<\/small>/)
+})
+
+test("the pull request badge takes GitHub's state: open, then merged, then closed", () => {
+  const badge = (statuses: string[]) => renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, pullRequests: statuses.map((status, index) =>
+      ({ repository: "o/r", prNumber: index + 1, branch: `b${index}`, status })) }], new Set()),
+    selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  })).match(/class="session-prs" data-state="(\w+)"/)?.[1]
+  assert.equal(badge(["closed", "open"]), "open")
+  assert.equal(badge(["closed", "merged"]), "merged")
+  assert.equal(badge(["closed"]), "closed")
+  assert.equal(badge([]), undefined)
 })
 
 test("a teammate's session names who started it and offers no owner actions", () => {

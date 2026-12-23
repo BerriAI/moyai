@@ -1,5 +1,5 @@
 @container conversation (width >= 780px) {
-  .workspace:not(.computer-expanded):has(.computer-panel) { grid-template-columns: minmax(360px, 1fr) clamp(420px, 50%, 760px); }
+  .workspace:not(.computer-expanded):has(.computer-panel) { grid-template-columns: minmax(360px, 1fr) minmax(0, var(--side-width, clamp(420px, 50%, 760px))); }
 }
 
 .computer-panel {
