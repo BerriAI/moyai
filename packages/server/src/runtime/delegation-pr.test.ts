@@ -518,7 +518,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
 
   const conflict = await call()
   assert.equal(conflict.isError, true)
-  assert.match(conflict.content[0].text, /^Moyai tool error: github\.open_pull_request_non_fast_forward\n.*The remote branch has newer commits\. Update your branch before opening a pull request\. \(non_fast_forward\)$/)
+  assert.match(conflict.content[0].text, /^Moyai tool error: github\.open_pull_request_non_fast_forward\n.*Update your branch before opening a pull request\.$/)
   assert.ok(!githubCalls.includes("pr-create"))
 
   const success = await call({ ...prInput, commit: "b".repeat(40) })
@@ -610,6 +610,10 @@ it("records safe failure reasons for invalid arguments, handoff-required, and pr
     payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: { ...prInput, commit: secretValue } } },
   })
   assert.equal(invalid.statusCode, 200)
+  assert.deepEqual(invalid.json().result, {
+    isError: true,
+    content: [{ type: "text", text: "Moyai tool error: github.open_pull_request_invalid_arguments\nGitHub operation failed: invalid_arguments. Check the pull request arguments: commit." }],
+  })
   const validateSpan = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request" && s.attributes["moyai.pull_request.stage"] === "validate")
   assert.ok(validateSpan, "must emit a validate span on invalid MCP arguments")
   assert.equal(validateSpan.status.code, SpanStatusCode.ERROR)

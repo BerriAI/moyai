@@ -8,7 +8,7 @@ import { githubToolActions, matchesGitHubToolErrorClass, RunSchema, SessionSchem
 import { loadConfig } from "../config.js"
 import { CredentialBroker } from "../credentials/broker.js"
 import { MemoryStore } from "../db/store.js"
-import { GitHubAccess, GitHubAccessError, GitHubApiError } from "../github.js"
+import { GitHubAccess, GitHubAccessError, GitHubApiError, GitHubToolGuidanceError } from "../github.js"
 import { internalMcpAccess } from "../runtime/delegation-access.js"
 import { registerCredentialRoutes } from "./credentials.js"
 import { registerDelegation } from "./delegation.js"
@@ -706,7 +706,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
       })
       t.after(() => app.close())
       await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args,
-        /^Moyai tool error: github\.ci_job_logs_log_download_transport_error\nGitHub operation failed: log_download_transport_error\. GitHub job log download failed\.$/)
+        /^Moyai tool error: github\.ci_job_logs_log_download_transport_error\nGitHub operation failed: log_download_transport_error\. GitHub job log download failed\. Try again shortly\.$/)
     })
 
     it("reports HTTP failures on the download hop without exposing signed URLs", async t => {
@@ -714,7 +714,7 @@ describe("GitHub parity MCP toolset, API relay, and login registration", () => {
         json({ message: downloadUrl }, 503))
       t.after(() => app.close())
       await callMcpTool(app, run.id, mcpToken, "github_ci_job_logs", args,
-        /^Moyai tool error: github\.ci_job_logs_http_503_log_download_failed\nGitHub HTTP 503: log_download_failed\. GitHub job log download failed\.$/)
+        /^Moyai tool error: github\.ci_job_logs_http_503_log_download_failed\nGitHub HTTP 503: log_download_failed\. GitHub job log download failed\. Try again shortly\.$/)
     })
 
     it("distinguishes API and download body-read failures", async t => {
@@ -967,9 +967,9 @@ describe("GitHub tool failure classification", () => {
     }
   })
 
-  it("keeps server-authored GitHubAccessError guidance while dropping GitHubApiError text", () => {
+  it("keeps GitHubToolGuidanceError guidance while dropping GitHubApiError and runner-derived text", () => {
     const authored = failureText("open_pull_request",
-      new GitHubAccessError("There are no commits to open a pull request with. Commit changes on your branch first.",
+      new GitHubToolGuidanceError("There are no commits to open a pull request with. Commit changes on your branch first.",
         422, "no_commits", { errorClass: "http", statusCode: 422 }))
     assert.equal(authored.errorClass, "github.open_pull_request_http_422_no_commits")
     assert.equal(authored.message,
@@ -978,5 +978,11 @@ describe("GitHub tool failure classification", () => {
     assert.equal(upstream.errorClass, "github.submit_pr_review_http_422_validation_failed")
     assert.equal(upstream.message,
       "GitHub HTTP 422: validation_failed. GitHub rejected the request as invalid. Check the arguments against the GitHub API requirements.")
+    // Runner push failures carry git output in plain GitHubAccessError messages; only the static hint may appear.
+    const runnerDerived = failureText("open_pull_request",
+      new GitHubAccessError(`Could not push the branch to GitHub. Git said:\n${privateDetail}`, 409, "non_fast_forward"))
+    assert.equal(runnerDerived.errorClass, "github.open_pull_request_non_fast_forward")
+    assert.equal(runnerDerived.message,
+      "GitHub operation failed: non_fast_forward. Update your branch before opening a pull request.")
   })
 })

@@ -673,14 +673,14 @@ export class GitHubAccess {
 
   private async linkedPullRequestDenial(repoPath: string, owner: string, app: AppKey | null): Promise<GitHubAccessError> {
     const guidance = "GitHub did not confirm push access to this repository for your linked account. Ask a repository maintainer to check your write access or open the pull request from your patch. Do not retry until access changes."
-    const denial = new GitHubAccessError(guidance, 403, "repo_write_denied")
+    const denial = new GitHubToolGuidanceError(guidance, 403, "repo_write_denied")
     if (!app) return denial
 
     try {
       const response = await this.request(`${repoPath}/installation`, this.appJwt(app))
       if (response.status === 404) {
         const url = new URL("/api/github/install/start", this.config.publicUrl)
-        return new GitHubAccessError(`The Moyai GitHub App is not installed on this repository. Ask a Moyai administrator or the Moyai GitHub connection owner to start setup at ${url.href} and coordinate with a GitHub organization owner to add this repository to the installation.`, 403, "app_not_installed")
+        return new GitHubToolGuidanceError(`The Moyai GitHub App is not installed on this repository. Ask a Moyai administrator or the Moyai GitHub connection owner to start setup at ${url.href} and coordinate with a GitHub organization owner to add this repository to the installation.`, 403, "app_not_installed")
       }
       if (!response.ok) return denial
       const { data: installation } = InstallationSchema.safeParse(await this.readJson(response))
@@ -688,9 +688,9 @@ export class GitHubAccess {
           installation.account.login.toLowerCase() !== owner.toLowerCase()) return denial
       if (installation.permissions.contents !== "write") {
         const url = this.manageUrl(installation.account.login, installation.id)
-        return new GitHubAccessError(`The Moyai GitHub App needs Contents: write on this repository. Ask an organization owner to grant or approve this permission: ${url}`, 403, "app_missing_contents_write")
+        return new GitHubToolGuidanceError(`The Moyai GitHub App needs Contents: write on this repository. Ask an organization owner to grant or approve this permission: ${url}`, 403, "app_missing_contents_write")
       }
-      return new GitHubAccessError(guidance, 403, "user_lacks_push")
+      return new GitHubToolGuidanceError(guidance, 403, "user_lacks_push")
     } catch {
       return denial
     }
@@ -1459,20 +1459,20 @@ async function pullRequestError(response: Response, validation = "") {
   let status = githubHttpFailureStatus(response, "")
   if (status === 403) status = githubHttpFailureStatus(response, await response.text().catch(() => ""))
   switch (status) {
-    case 401: return new GitHubAccessError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403, "github_auth_expired", upstream)
-    case 403: return new GitHubAccessError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "github_access_denied", upstream)
-    case 404: return new GitHubAccessError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404, "repo_not_found", upstream)
-    case 429: return new GitHubAccessError("GitHub rate limit reached. Try again shortly.", 429, "github_rate_limited", upstream)
+    case 401: return new GitHubToolGuidanceError("GitHub authorization expired or was revoked. Reconnect your GitHub account in Settings.", 403, "github_auth_expired", upstream)
+    case 403: return new GitHubToolGuidanceError("GitHub denied access. Check your repository write access and the GitHub App permissions.", 403, "github_access_denied", upstream)
+    case 404: return new GitHubToolGuidanceError("GitHub could not find this repository. Check your access and that the GitHub App is installed on it.", 404, "repo_not_found", upstream)
+    case 429: return new GitHubToolGuidanceError("GitHub rate limit reached. Try again shortly.", 429, "github_rate_limited", upstream)
     case 422: {
       if (/no commits between/i.test(validation)) {
-        return new GitHubAccessError("There are no commits to open a pull request with. Commit changes on your branch first.", 422, "no_commits", upstream)
+        return new GitHubToolGuidanceError("There are no commits to open a pull request with. Commit changes on your branch first.", 422, "no_commits", upstream)
       }
       if (/pull request already exists/i.test(validation)) {
-        return new GitHubAccessError("A pull request is already open for this branch on GitHub.", 422, "pr_already_exists", upstream)
+        return new GitHubToolGuidanceError("A pull request is already open for this branch on GitHub.", 422, "pr_already_exists", upstream)
       }
-      return new GitHubAccessError("GitHub could not open the pull request. Check the branch, its commits, and the pull request title.", 422, "github_validation_failed", upstream)
+      return new GitHubToolGuidanceError("GitHub could not open the pull request. Check the branch, its commits, and the pull request title.", 422, "github_validation_failed", upstream)
     }
-    default: return new GitHubAccessError("GitHub could not complete the pull request request. Try again shortly.", 502, "github_api_error", upstream)
+    default: return new GitHubToolGuidanceError("GitHub could not complete the pull request request. Try again shortly.", 502, "github_api_error", upstream)
   }
 }
 

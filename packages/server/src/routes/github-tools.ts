@@ -58,6 +58,10 @@ const recoveryHints = new Map([
   ["failed", "GitHub did not complete the request. Try again shortly."],
   ["github_timeout", "GitHub timed out. Try again shortly."],
   ["invalid_github_response", "GitHub returned an unexpected response. Try again shortly."],
+  ["api_transport_error", "GitHub could not be reached. Try again shortly."],
+  ["log_download_transport_error", "GitHub job log download failed. Try again shortly."],
+  ["log_download_failed", "GitHub job log download failed. Try again shortly."],
+  ["invalid_log_download_url", "GitHub returned an invalid job log download URL. Try again shortly."],
   ["repo_outside_grant", "This repository is outside the run's GitHub grant."],
   ["repo_write_denied", pushDenialHint],
   ["user_lacks_push", pushDenialHint],
@@ -85,9 +89,10 @@ export function githubToolFailure(action: GitHubToolAction, error: unknown) {
     : error instanceof DOMException && error.name === "TimeoutError" ? "github_timeout"
     : error instanceof z.ZodError ? "invalid_github_response"
     : "unexpected_error"
-  // GitHubApiError messages embed upstream GitHub response text, which must stay out of
-  // the agent-visible result; every other GitHubAccessError message is server-authored guidance.
-  const hint = access && !(error instanceof GitHubApiError) ? access.message || recoveryHints.get(reason) : recoveryHints.get(reason)
+  // Only GitHubToolGuidanceError messages are agent-safe by construction. Other error
+  // messages can embed upstream GitHub response text (GitHubApiError) or runner git
+  // output (push failures), so those fall back to the static per-reason guidance.
+  const hint = error instanceof GitHubToolGuidanceError ? error.message || recoveryHints.get(reason) : recoveryHints.get(reason)
   return githubToolErrorResult(action, reason, status, hint)
 }
 
