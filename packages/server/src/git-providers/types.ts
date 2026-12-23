@@ -21,6 +21,8 @@ export interface ChangeRef { repo: RepoRef; number: number }
 
 export interface ChangeDetails {
   state: "open" | "closed"
+  /** Set when the provider reports a closed change as merged. */
+  merged?: boolean
   mergeable: boolean | null
   mergeableState: string
   headSha: string

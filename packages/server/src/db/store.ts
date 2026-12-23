@@ -4,7 +4,7 @@ import pg from "pg"
 import { MemoryAttachments, PostgresAttachments, type AttachmentStore } from "./attachments.js"
 import { MemoryMedia, PostgresMedia, type MediaStore } from "./media.js"
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lt, lte, ne, notInArray, sql, type SQL } from "drizzle-orm"
 import { PostgresWarmSlots } from "../runtime/warm-slots.js"
 import type { SessionWake, WakeQuery } from "../runtime/session-wakes.js"
 import type { Goal, GoalState } from "../runtime/goals.js"
@@ -336,6 +336,8 @@ export interface Store {
   getSessionPullRequest(repository: string, prNumber: number): Promise<SessionPullRequest | null>
   updateSessionPullRequest(repository: string, prNumber: number, patch: SessionPullRequestPatch, expected?: PullRequestSnapshot): Promise<SessionPullRequest | null>
   duePullRequestCloses(now: string): Promise<SessionPullRequest[]>
+  /** Open pull requests last written before `before`, oldest first, for rechecking against the provider. */
+  stalePullRequests(before: string): Promise<SessionPullRequest[]>
   /** List tracked pull requests, optionally filtered to a set of session IDs. */
   listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]>
 
@@ -2223,6 +2225,15 @@ export class PostgresStore implements Store {
     return rows.map(mapSessionPullRequest)
   }
 
+  async stalePullRequests(before: string): Promise<SessionPullRequest[]> {
+    const pr = sessionPullRequestsTable
+    const rows = await this.db.select().from(pr)
+      .where(and(inArray(pr.status, ["open", "clean"]), isNull(pr.closeCheckAt), lt(pr.updatedAt, new Date(before))))
+      .orderBy(asc(pr.updatedAt), asc(pr.repository), asc(pr.prNumber))
+      .limit(CLOSE_CHECK_BATCH_SIZE)
+    return rows.map(mapSessionPullRequest)
+  }
+
   async listSessionPullRequests(sessionIds?: string[]): Promise<SessionPullRequest[]> {
     if (sessionIds && sessionIds.length === 0) return []
     const query = this.db.select().from(sessionPullRequestsTable)
@@ -3262,6 +3273,14 @@ export class MemoryStore implements Store {
     return [...this.pullRequests.values()]
       .filter(pr => pr.status !== "merged" && pr.closeCheckAt && pr.closeCheckAt <= cutoff)
       .sort((a, b) => a.closeCheckAt!.localeCompare(b.closeCheckAt!) || a.repository.localeCompare(b.repository) || a.prNumber - b.prNumber)
+      .slice(0, CLOSE_CHECK_BATCH_SIZE)
+      .map(pr => ({ ...pr }))
+  }
+  async stalePullRequests(before: string): Promise<SessionPullRequest[]> {
+    const cutoff = new Date(before).toISOString()
+    return [...this.pullRequests.values()]
+      .filter(pr => (pr.status === "open" || pr.status === "clean") && !pr.closeCheckAt && pr.updatedAt < cutoff)
+      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.repository.localeCompare(b.repository) || a.prNumber - b.prNumber)
       .slice(0, CLOSE_CHECK_BATCH_SIZE)
       .map(pr => ({ ...pr }))
   }

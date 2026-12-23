@@ -34,6 +34,37 @@ for (const backend of ["memory", "postgres"]) {
     assert.deepEqual((await store.getSetting(key))?.value, { owner: claims[0] ? "first" : "second" })
   })
 
+  it(`lists only open, unqueued pull requests that have gone without a write (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const repository = `example/stale-${randomUUID()}`
+    t.after(async () => {
+      try {
+        await pool?.query("DELETE FROM session_pull_requests WHERE repository = $1", [repository])
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const pr = { repository, sessionId: "sess-stale", branch: "feature", headSha: "a".repeat(40) }
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 1, status: "open" })
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 2, status: "clean" })
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 3, status: "merged" })
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 4, status: "closed" })
+    await store.upsertSessionPullRequest({ ...pr, prNumber: 5, status: "open", closeCheckAt: new Date().toISOString() })
+    const stale = async (before: Date) => (await store.stalePullRequests(before.toISOString()))
+      .filter(row => row.repository === repository).map(row => row.prNumber)
+    assert.deepEqual(await stale(new Date(Date.now() - 60_000)), [])
+    assert.deepEqual(await stale(new Date(Date.now() + 60_000)), [1, 2])
+    // A write, even one that changes nothing, moves a row out of the window.
+    const cutoff = new Date(Date.now() + 60_000)
+    const first = await store.getSessionPullRequest(repository, 1)
+    await store.updateSessionPullRequest(repository, 1, {}, first!)
+    assert.deepEqual((await store.stalePullRequests(cutoff.toISOString())).filter(row => row.repository === repository)
+      .map(row => row.prNumber), [2, 1])
+    assert.equal((await store.getSessionPullRequest(repository, 1))?.status, "open")
+  })
+
   it(`persists pending PR close checks and rejects stale results (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()

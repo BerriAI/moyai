@@ -447,7 +447,8 @@ export class SessionOrchestrator {
     this.box = new SecretBox(config.sessionSecret)
     this.git = new GitRouter(github, configuredProviders(config, store))
     this.credentials = new CredentialBroker(config, store, github, gateway, workspaceTools, this.git.registry)
-    this.wakes = new SessionWakes(store, this.git, (tx, session, wake) => this.enqueueWake(tx, session, wake))
+    this.wakes = new SessionWakes(store, this.git, (tx, session, wake) => this.enqueueWake(tx, session, wake),
+      async pr => this.onPullRequestMerged?.(pr))
     this.goals = new GoalManager(store, { onChange: userId => this.sessionWatches.get(userId)?.wake() })
     this.pullRequestEvents = new PullRequestEvents(store, this.github, {
       notify: event => this.wakes.notify(event),

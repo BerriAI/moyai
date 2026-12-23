@@ -385,7 +385,7 @@ describe("GitLab provider", () => {
     const { gitlab, link, state, mr } = await gitlabFixture()
     await link()
     const ref = { repo: gitlab.parseRepo(PROJECT, HOST)!, number: 12 }
-    assert.deepEqual(await gitlab.changes.details("alice", ref), { state: "open", mergeable: true, mergeableState: "mergeable", headSha: NEXT })
+    assert.deepEqual(await gitlab.changes.details("alice", ref), { state: "open", merged: false, mergeable: true, mergeableState: "mergeable", headSha: NEXT })
     state.mergeRequests.push({ ...mr(12), source_branch: "feature/x" })
     assert.deepEqual(await gitlab.changes.forBranch("alice", ref.repo, "feature/x"), {
       defaultBranch: "main", openPullRequest: { url: `https://${HOST}/${PROJECT}/-/merge_requests/12`, baseBranch: "main", commit: SHA },
