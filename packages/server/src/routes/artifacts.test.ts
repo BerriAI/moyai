@@ -57,6 +57,7 @@ it("lists each library view from the gateway scope that holds it", async () => {
   assert.deepEqual(await titles(""), ["draft", "invited", "published"], "an admin opens on their own pages")
   assert.deepEqual(await titles("view=manage"), ["draft", "invited", "published", "direct", "team", "open", "someone else's draft"])
   assert.deepEqual(await titles("view=manage&owner=bo"), ["team", "someone else's draft"])
+  assert.deepEqual(await titles("view=manage&owner=BO"), ["team", "someone else's draft"], "owner also matches the email shown in the list")
   assert.equal((await get("")).json().can_manage, true)
   admin = false
   assert.equal((await get("")).json().can_manage, false)

@@ -1,9 +1,6 @@
 .artifact-library { display: flex; flex: 1; min-width: 0; min-height: 0; }
 .artifact-nav { overflow-y: auto; scrollbar-width: thin; }
-.artifact-nav h3 { padding: 18px 10px 6px; color: var(--ui-muted); font-size: 11px; font-weight: 500; }
 .artifact-nav .sidebar-link > svg { flex: none; }
-.artifact-nav .sidebar-link > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.artifact-nav .initials { width: 18px; height: 18px; margin-inline: -1px; font-size: 9px; background: var(--ui-selection); }
 
 .artifact-list { display: flex; flex-direction: column; flex: none; width: clamp(290px, 28vw, 400px); min-height: 0; }
 .artifact-list > .management-search { width: auto; margin: 10px 10px 6px; }
@@ -50,7 +47,7 @@
     flex-direction: row; width: 100%; padding: 8px; overflow-x: auto; scrollbar-width: none;
     border-right: 0; border-bottom: 1px solid var(--ui-border);
   }
-  .artifact-nav :is(header, h3) { display: none; }
+  .artifact-nav header { display: none; }
   .artifact-nav .sidebar-link { width: auto; min-height: 44px; white-space: nowrap; }
   /* The list is one tap back, so the title keeps the room. */
   .artifact-library > .artifact-viewer > header > :is(span, a, [aria-label="Previous artifact"], [aria-label="Next artifact"]) { display: none; }

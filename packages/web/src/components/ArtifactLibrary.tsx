@@ -4,7 +4,6 @@ import { Building2, Globe, Inbox, LockKeyhole, Search, Send, ShieldCheck, User, 
 import { Link } from "react-router"
 import { Button } from "@/components/ui/button"
 import { appRouteUrl, type ArtifactRoute, type ArtifactView } from "../appRoute"
-import { Initials } from "../brand"
 import { api } from "../v2-api"
 import { ArtifactCover, ArtifactViewer, type ArtifactCache, type ArtifactItem } from "./Artifacts"
 import { ErrorNotice, errorMessage } from "./ManagementUI"
@@ -22,6 +21,12 @@ const sections: readonly (readonly [ArtifactView, string, LucideIcon, string])[]
 ]
 
 const personName = (id?: string | null, email?: string | null) => email?.split("@")[0] || id || "Unknown"
+
+/** A `from:person` token in the search narrows the list to one creator; the rest searches titles. */
+function parseQuery(q: string): { search: string; owner: string | null } {
+  const owner = /(?:^|\s)from:(\S+)/i.exec(q)?.[1] ?? null
+  return { search: q.replace(/(?:^|\s)from:\S*/gi, " ").trim(), owner }
+}
 
 /** Who can open a page, or how it reached this person. */
 function access(item: ArtifactItem): [LucideIcon, string] {
@@ -87,15 +92,11 @@ export function ArtifactLibrary({ route, navigate }: {
   route: ArtifactRoute; navigate: (route: ArtifactRoute, options?: { replace?: boolean }) => void
 }) {
   const queries = useQueryClient()
-  const search = useSettled(route.q)
-  const library = useLibrary(route.view, route.owner, search)
+  const { search, owner } = parseQuery(useSettled(route.q) || "")
+  const library = useLibrary(route.view, owner, search)
   const rows = library.data?.rows ?? []
-  const everyone = route.view === "manage"
-  // People are those who shared a page with this person, or every owner once an admin asks for every page.
-  const peopleView = everyone ? "manage" : "shared-with-me"
-  const people = usePeople(peopleView, route.owner)
   // Asking for every page is an admin's choice, so the link to it shows only to them.
-  const canManage = useLibrary("mine", null, "").data?.canManage || everyone
+  const canManage = useLibrary("mine", null, "").data?.canManage || route.view === "manage"
   const wide = useWide()
   const [covers] = React.useState<ArtifactCache>(() => new Map())
   const [expanded, setExpanded] = React.useState(false)
@@ -128,21 +129,17 @@ export function ArtifactLibrary({ route, navigate }: {
   }
 
   const section = sections.find(([view]) => view === route.view)!
-  const owner = people.find(person => person.id === route.owner)
-  const scope = (view: ArtifactView, person: string | null) => appRouteUrl({ tab: "artifacts", artifactId: null, q: "", view, owner: person })
-  const label = owner ? `Search from ${owner.name}` : `Search ${section[1].toLowerCase()}`
+  const scope = (view: ArtifactView) => appRouteUrl({ tab: "artifacts", artifactId: null, q: "", view })
+  const label = `Search ${section[1].toLowerCase()}`
   let day = ""
   return <div className="artifact-library" data-open={route.artifactId ? true : undefined} data-expanded={(expanded && !!selected) || undefined}>
     <SidebarPane title="Artifacts" className="artifact-nav" header={<h2>Artifacts</h2>}>
-      {sections.filter(([view]) => view !== "manage" || canManage).map(([view, name, Icon]) => <Link key={view} className="sidebar-link" to={scope(view, null)}
-        aria-current={!route.owner && route.view === view ? "page" : undefined}><Icon size={16} aria-hidden />{name}</Link>)}
-      {people.length > 0 && <h3>People</h3>}
-      {people.map(person => <Link key={person.id} className="sidebar-link" to={scope(peopleView, person.id)} title={person.email ?? person.id}
-        aria-current={route.owner === person.id ? "page" : undefined}><Initials name={person.name} /><span>{person.name}</span></Link>)}
+      {sections.filter(([view]) => view !== "manage" || canManage).map(([view, name, Icon]) => <Link key={view} className="sidebar-link" to={scope(view)}
+        aria-current={route.view === view ? "page" : undefined}><Icon size={16} aria-hidden />{name}</Link>)}
     </SidebarPane>
-    <section className="artifact-list" aria-label={owner ? `Artifacts from ${owner.name}` : section[1]} onKeyDown={step}>
+    <section className="artifact-list" aria-label={section[1]} onKeyDown={step}>
       <label className="management-search"><Search size={16} aria-hidden="true" />
-        <input ref={input} type="search" autoComplete="off" aria-label={label} placeholder={label} value={route.q}
+        <input ref={input} type="search" autoComplete="off" aria-label={label} placeholder={label} title="from:person narrows to one creator" value={route.q}
           onChange={event => navigate({ ...route, artifactId: null, q: event.target.value }, { replace: true })} /></label>
       <div className="artifact-rows" ref={list}>
         {rows.map(item => {
@@ -158,7 +155,7 @@ export function ArtifactLibrary({ route, navigate }: {
           onClick={() => void (library.isFetchNextPageError ? library.fetchNextPage() : library.refetch())}>Retry</Button></ErrorNotice>
           : library.isFetchingNextPage || (!rows.length && (library.isFetching || search !== route.q)) ? <p role="status">Loading artifacts…</p>
           : library.hasNextPage && !library.isPlaceholderData ? <LoadMore key={search + ":" + library.data?.pages} load={() => void library.fetchNextPage()} />
-          : !rows.length && <p>{route.q ? "No matching artifacts." : route.owner ? "No artifacts from this person." : section[3]}</p>}
+          : !rows.length && <p>{route.q ? "No matching artifacts." : section[3]}</p>}
       </div>
     </section>
     {selected ? <ArtifactViewer key={selected} id={selected} items={rows.map(item => item.artifact_id)}
@@ -168,17 +165,6 @@ export function ArtifactLibrary({ route, navigate }: {
         onShared: () => void queries.invalidateQueries({ queryKey: ["artifacts"] }) }} />
       : <div className="artifact-viewer" />}
   </div>
-}
-
-/** People who own the newest pages in this list, plus the one being filtered on. */
-function usePeople(view: "shared-with-me" | "manage", owner: string | null) {
-  const { data } = useLibrary(view, null, "")
-  const people = new Map<string, { id: string; name: string; email?: string | null }>()
-  for (const { owner_user_id: id, owner_user_email: email } of data?.rows ?? []) {
-    if (id && !people.has(id)) people.set(id, { id, name: personName(id, email), email })
-  }
-  if (owner && !people.has(owner)) people.set(owner, { id: owner, name: owner })
-  return [...people.values()].sort((a, b) => a.name.localeCompare(b.name))
 }
 
 function Row({ item, covers, time, selected, byline, to }: {

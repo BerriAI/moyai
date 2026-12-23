@@ -20,10 +20,8 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/customizations/knowledge?q=helm", { tab: "customizations", section: "knowledge", q: "helm" }],
     ["/settings/connections?provider=microsoft-teams&view=workspace", { tab: "settings", section: "connections", provider: "microsoft-teams", workspace: true }],
     ["/settings/connections?provider=onepassword&view=workspace", { tab: "settings", section: "connections", provider: "onepassword", workspace: true }],
-    ["/artifacts", { tab: "artifacts", artifactId: null, q: "", view: "mine", owner: null }],
-    ["/artifacts/page%201?view=shared-by-me&q=plan", { tab: "artifacts", artifactId: "page 1", q: "plan", view: "shared-by-me", owner: null }],
-    ["/artifacts?view=shared-with-me&owner=ana%40example.com", { tab: "artifacts", artifactId: null, q: "", view: "shared-with-me", owner: "ana@example.com" }],
-    ["/artifacts?view=manage&owner=ana", { tab: "artifacts", artifactId: null, q: "", view: "manage", owner: "ana" }],
+    ["/artifacts", { tab: "artifacts", artifactId: null, q: "", view: "mine" }],
+    ["/artifacts/page%201?view=shared-by-me&q=plan", { tab: "artifacts", artifactId: "page 1", q: "plan", view: "shared-by-me" }],
     ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
     ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
     ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
@@ -42,6 +40,11 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     assert.deepEqual(parseAppRoute(pathname, search), state, path)
     assert.equal(appRouteUrl(state), path)
   }
+  // Old person links become the search box's from: filter.
+  assert.deepEqual(parseAppRoute("/artifacts", "?view=shared-with-me&owner=ana%40example.com&q=plan"),
+    { tab: "artifacts", artifactId: null, q: "from:ana@example.com plan", view: "shared-with-me" })
+  assert.deepEqual(parseAppRoute("/artifacts", "?view=manage&owner=ana"),
+    { tab: "artifacts", artifactId: null, q: "from:ana", view: "manage" })
   assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
   assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [

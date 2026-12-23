@@ -108,17 +108,16 @@ test("the library previews a page beside the list and narrows it by section, per
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
   assert.equal(window.location.search, "?q=pa", "going back drops the unfinished search")
 
-  await act(async () => link("bo").click())
-  await settle(() => rows().length === 1 && rows()[0].dataset.artifact === "c")
-  assert.equal(search().value, "")
-  assert.equal(window.location.search, "?view=shared-with-me&owner=bo", "a person narrows what was shared with you")
-  assert.match(rows()[0].textContent!, /bo·Core/)
-  assert.equal(link("bo").getAttribute("aria-current"), "page")
-  assert.ok(link("ana"), "other people stay in reach")
-
   await act(async () => link("Shared with me").click())
   await settle(() => rows().length === 2)
+  assert.equal(search().value, "")
   assert.match(rows()[0].textContent!, /ana·Sent to you/)
+  assert.equal(link("bo"), undefined, "people are a search filter, not sidebar links")
+
+  await type("from:bo")
+  await settle(() => rows().length === 1 && rows()[0].dataset.artifact === "c")
+  assert.equal(window.location.search, "?view=shared-with-me&q=from%3Abo", "a person narrows what was shared with you")
+  assert.match(rows()[0].textContent!, /bo·Core/)
 
   await act(async () => link("Created by me").click())
   await settle(() => rows()[0]?.dataset.artifact === "b")
@@ -149,8 +148,8 @@ test("a page without matches moves on to the next one, and a narrow screen opens
   await settle(() => rows()[0]?.dataset.artifact === "y")
 })
 
-test("only a gateway admin is offered everyone's artifacts, and people then come from that list", async t => {
-  const { window, settle, rows, link } = await mountLibrary(t, { list: params => ({
+test("only a gateway admin is offered everyone's artifacts, and from: narrows that list", async t => {
+  const { window, settle, rows, link, type } = await mountLibrary(t, { list: params => ({
     artifacts: params.get("view") !== "manage" ? [item("a", "me")]
       : [item("a", "me"), item("b", "bo")].filter(row => !params.get("owner") || row.owner_user_id === params.get("owner")),
     next_offset: null, can_manage: true,
@@ -161,7 +160,8 @@ test("only a gateway admin is offered everyone's artifacts, and people then come
   await act(async () => link("Everyone’s artifacts").click())
   await settle(() => rows().length === 2)
   assert.equal(window.location.search, "?view=manage")
-  await act(async () => link("bo").click())
+  assert.equal(link("bo"), undefined, "owners never become sidebar links")
+  await type("from:bo")
   await settle(() => rows().length === 1 && rows()[0].dataset.artifact === "b")
-  assert.equal(window.location.search, "?view=manage&owner=bo")
+  assert.equal(window.location.search, "?view=manage&q=from%3Abo")
 })

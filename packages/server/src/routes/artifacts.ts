@@ -77,7 +77,11 @@ export function registerArtifacts(app: FastifyInstance, config: AppConfig, gatew
         if (item) return (method === "PATCH" ? summary : opened).parse(await response.json())
         // A filtered page can be short or empty while next_offset still points at more.
         const { viewer_policy, ...page } = list.parse(await response.json())
-        return { ...page, can_manage: viewer_policy != null, artifacts: page.artifacts.filter(row => keep(row) && (!params.owner || row.owner_user_id === params.owner)) }
+        // The owner filter takes the creator's id or the email (or its start) shown in the list.
+        const owner = params.owner?.toLowerCase()
+        const byOwner = (row: z.infer<typeof summary>) =>
+          !owner || row.owner_user_id === params.owner || row.owner_user_email?.toLowerCase().startsWith(owner)
+        return { ...page, can_manage: viewer_policy != null, artifacts: page.artifacts.filter(row => keep(row) && byOwner(row)) }
       } catch (error) {
         if (error instanceof AccountError) return reply.code(error.statusCode).send({ error: error.message })
         return reply.code(502).send({ error: "Couldn’t reach gateway artifacts. Check your connection and retry." })
