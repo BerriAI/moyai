@@ -1,6 +1,16 @@
 import type { GatewayMcpServer } from "./integrations.js"
 import { mcpOperation } from "./mcp-management.js"
 
+/** The OAuth client an admin registers with the vendor, because the vendor doesn't let the gateway register itself. */
+export interface CatalogOAuthClient {
+  vendor: string
+  /** The vendor's page for creating the client. */
+  setupUrl?: string
+  /** The gateway's callback, to allow on the client. Shared with admins only. */
+  redirectUri?: string
+  scopes: string[]
+}
+
 /**
  * One well-known connector from the gateway's catalog
  * (GET /v1/mcp/discover?deployment_mode=remote).
@@ -22,6 +32,8 @@ export interface CatalogEntry {
   needsCredentials?: boolean
   transport?: string
   authType?: string
+  /** Set when an admin must register an OAuth client before anyone can sign in. */
+  oauthClient?: CatalogOAuthClient
   /** Tool names the connector is known to expose. */
   tools?: string[]
   /** The gateway already has this connector installed. */
@@ -61,6 +73,20 @@ function authOf(raw: Record<string, unknown>): string | undefined {
   return undefined
 }
 
+function oauthClientOf(value: unknown, callback: unknown): CatalogOAuthClient | undefined {
+  const client = record(value)
+  if (!client) return undefined
+  const setupUrl = publicEndpoint(client.setup_url)
+  const redirect = text(callback)
+  const protocol = redirect && URL.parse(redirect)?.protocol
+  return {
+    vendor: text(client.vendor_name) ?? text(client.vendor) ?? "the vendor",
+    ...(setupUrl && { setupUrl }),
+    ...((protocol === "https:" || protocol === "http:") && { redirectUri: redirect }),
+    scopes: Array.isArray(client.scopes) ? client.scopes.filter((scope): scope is string => Boolean(text(scope))) : [],
+  }
+}
+
 /**
  * Parses the discover response without trusting its shape: a bare array or an
  * object holding `servers`, `data` or `items`. Returns undefined when the
@@ -82,6 +108,7 @@ export function parseCatalogEntries(raw: unknown): CatalogEntry[] | undefined {
       ? item.tools.map(tool => typeof tool === "string" ? tool : text(record(tool)?.name)).filter((tool): tool is string => Boolean(tool))
       : undefined
     const url = publicEndpoint(item.url)
+    const oauthClient = oauthClientOf(item.oauth_client, record(raw)?.oauth_callback_url)
     entries.push({
       name,
       ...(text(item.title) && { title: text(item.title) }),
@@ -93,6 +120,7 @@ export function parseCatalogEntries(raw: unknown): CatalogEntry[] | undefined {
       ...(url && { url }),
       ...(text(item.transport) && { transport: text(item.transport) }),
       ...(authOf(item) && { authType: authOf(item) }),
+      ...(oauthClient && { oauthClient }),
       ...(tools?.length && { tools }),
       ...(item.installed === true && { installed: true }),
     })

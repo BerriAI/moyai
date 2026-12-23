@@ -27,6 +27,12 @@ export const GatewayMcpServerSchema = z.object({
   // connected this server on the gateway, so its tools are left out of
   // sessions. Absent for servers without per-user auth or when unknown.
   userConnection: z.enum(["connected", "needed"]).optional(),
+  /**
+   * Catalog name of a server nobody can sign in to until an admin adds its
+   * OAuth client. The gateway reports it to admins only, so absent can also
+   * mean "not allowed to know".
+   */
+  needsOAuthClient: z.string().optional(),
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
 
