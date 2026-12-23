@@ -83,6 +83,7 @@ import { admitTask, botChildKey, chatSettings, firstTaskMessageKey, reportTask, 
 import { canUseBot } from "./bot-access.js"
 import { knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt } from "../routes/knowledge.js"
 import { responsePreferencePrompt } from "../response-preferences.js"
+import { learnsFromTurn, voicePrompt } from "./voice.js"
 import { BotPolicy } from "./bot-policy.js"
 import { acpPeerToken, internalMcpAccess, publicationToken, uploadToken } from "./delegation-access.js"
 import { steer, steeringOperationId, type Direction } from "./steering.js"
@@ -2344,6 +2345,8 @@ export class SessionOrchestrator {
         knowledgeFilesPrompt(memories),
         knowledge ? "When asked to remember something, save or update it with save_knowledge, not in harness memory files such as ~/.claude/projects/*/memory, which no other session sees. " +
           (bot ? "By default, saved knowledge is shared with everyone who can use this bot." : "Saves go to the person's team by default, or stay personal when they have none. Save personal or organization-wide only when asked.") : undefined,
+        // Learn style and feedback only from messages a person typed.
+        knowledge ? voicePrompt(Boolean(bot), learnsFromTurn(userId, session.taskKey, run.operationKey, agentStarted)) : undefined,
         // Only on owner-authored turns: follow-up and wake turns don't get the tool.
         session.isBotChat && policy?.isPrivateChat && userId === session.userId
           && !run.operationKey.startsWith(taskFollowupPrefix) && !run.operationKey.startsWith(wakePrefix)
