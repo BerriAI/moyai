@@ -130,6 +130,9 @@ export class Client {
   send(id: string, input: { content: string; modelId?: string }) {
     return this.post<{ run?: Run }>(`/api/sessions/${encodeURIComponent(id)}/messages`, input)
   }
+  async rename(id: string, title: string) {
+    await this.request(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ title }) })
+  }
   interrupt(id: string) { return this.post<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/interrupt`) }
   decide(approvalId: string, approved: boolean, always = false) {
     return this.post<unknown>(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, { approved, always })

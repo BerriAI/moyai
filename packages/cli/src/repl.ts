@@ -1,12 +1,13 @@
 import { Client, openInBrowser, type Session } from "./client"
 import { Screen } from "./screen"
 import { truncate, width, type Theme } from "./theme"
-import { BULLET, Transcript, type Line } from "./transcript"
+import { BULLET, endsRun, Transcript, type Line } from "./transcript"
 
 const COMMANDS = [
   { name: "/help", description: "Show commands and shortcuts" },
   { name: "/new", description: "Start a new session" },
   { name: "/resume", description: "Pick up one of your sessions" },
+  { name: "/rename", description: "Give this session a title" },
   { name: "/model", description: "Choose the model for your next messages" },
   { name: "/open", description: "Open this session in the browser" },
   { name: "/status", description: "Show the server, account and session" },
@@ -99,6 +100,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   function refresh() {
     screen.pending = transcript.pending
     screen.status = [session?.harnessId, modelId ?? session?.modelId].filter(Boolean).join(" · ")
+    screen.label = session?.title ?? "New session"
     screen.title(session ? `✳ ${session.title}` : "Moyai")
     screen.setBusy(transcript.busy ? transcript.activity : null)
     screen.render()
@@ -122,8 +124,17 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
       for await (const event of client.events(id, following.lastSeq, current.signal)) {
         show(following.push(event))
         refresh()
+        // The agent names its own session during the first turn, and the title can change from another surface.
+        if (event.kind === "tool_result" || endsRun(event)) void retitle(id)
       }
     })().catch(error => { if (!current.signal.aborted) { fail(error); finish() } })
+  }
+
+  async function retitle(id: string) {
+    const latest = (await client.sessions().catch(() => [])).find(item => item.id === id)
+    if (!latest || session?.id !== id || session.title === latest.title) return
+    session = { ...session, title: latest.title }
+    refresh()
   }
 
   function reset() {
@@ -167,6 +178,14 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     if (resolved === "/exit" || name === "/quit") return finish()
     if (resolved === "/new" || name === "/clear") { reset(); return say("Started a new session.") }
     if (resolved === "/resume" || name === "/sessions") return argument ? resume(argument) : pickSession()
+    if (resolved === "/rename") {
+      if (!session) return say("Send a message first.")
+      if (!argument) return say("Give the title after the command: /rename Fix the retry test")
+      await client.rename(session.id, argument)
+      session = { ...session, title: argument }
+      refresh()
+      return say(`Renamed to “${argument}”.`)
+    }
     if (resolved === "/open") return session ? (openInBrowser(client.sessionUrl(session.id)), say(client.sessionUrl(session.id))) : say("Send a message first.")
     if (resolved === "/status") {
       return say(`Server: ${client.host}`, `Account: ${options.email}`, `Session: ${session ? client.sessionUrl(session.id) : "none yet"}`,

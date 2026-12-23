@@ -65,7 +65,7 @@ test("prints one reply, then continues the same session", async t => {
   assert.equal(server.calls.find(call => call.method === "POST")?.body.modelId, "openai/gpt-6.3-astra")
 
   const listed = await run(["sessions"])
-  assert.match(listed.stdout, /^sess-1 +idle +fix the retry test\n$/)
+  assert.match(listed.stdout, /^sess-1 +idle +Fix retry count\n$/)
 
   const second = await run(["--continue", "--verbose"], undefined, "and add a test")
   assert.equal(second.code, 0)

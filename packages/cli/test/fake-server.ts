@@ -11,6 +11,8 @@ export const TURN: Script = [
   { kind: "thought_delta", payload: { text: "Look at the tests first." }, wait: 600 },
   { kind: "assistant_delta", payload: { text: "I'll check the **failing test** " }, wait: 500 },
   { kind: "assistant_delta", payload: { text: "before changing `retry.ts`.\n" }, wait: 200 },
+  { kind: "tool_call", payload: { callId: "c0", name: "mcp__orchestration__set_session_title" }, wait: 300 },
+  { kind: "tool_result", payload: { callId: "c0", output: "", isError: false, title: "Fix retry count" }, wait: 200 },
   { kind: "tool_call", payload: { callId: "c1", name: "Bash", details: { kind: "execute", command: "npm test -- retry" } }, wait: 400 },
   { kind: "tool_result", payload: { callId: "c1", output: "", isError: false, details: { output: "✖ retries three times\n  expected 3, got 2\n1 failing", exitCode: 1 } }, wait: 900 },
   { kind: "plan", payload: { entries: [{ content: "Reproduce the failure", status: "completed" }, { content: "Fix the retry count", status: "in_progress" }, { content: "Run the tests", status: "pending" }] }, wait: 300 },
@@ -50,6 +52,8 @@ export async function fakeServer(options: { script?: Script; speed?: number; por
       at += (step.wait ?? 0) * speed
       session.timers.push(setTimeout(() => {
         emit(session, runId, step.kind, step.payload)
+        // The agent titles its own session with a tool call.
+        if (step.kind === "tool_result" && typeof step.payload.title === "string") session.title = step.payload.title
         if (step.kind === "assistant_message" || step.kind === "error") session.status = "idle"
       }, at))
     }
@@ -82,6 +86,10 @@ export async function fakeServer(options: { script?: Script; speed?: number; por
     const match = /^\/api\/sessions\/([\w-]+)(\/\w+)?$/.exec(path)
     const session = match && sessions.get(match[1])
     if (!match || !session) return json(404, { error: "Session not found" })
+    if (!match[2] && request.method === "PATCH") {
+      session.title = String(body.title)
+      return json(200, { ok: true })
+    }
     if (!match[2]) return json(200, { session: summary(session), events: session.events, runs: [], approvals: [] })
     if (match[2] === "/messages") return json(202, { run: turn(session, String(body.content)) })
     if (match[2] === "/interrupt") {

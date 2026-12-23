@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Session, SessionEvent } from "../src/client"
+import { PassThrough } from "node:stream"
 import { welcome } from "../src/repl"
+import { Screen } from "../src/screen"
 import { createTheme, stripAnsi, truncate, width, wrap } from "../src/theme"
 import { BULLET, Transcript } from "../src/transcript"
 import { TURN } from "./fake-server"
@@ -17,6 +19,9 @@ test("renders a turn the way a coding agent's terminal does", () => {
   transcript.liveRuns.add("run-1")
   assert.deepEqual(render(transcript, TURN), [
     `${BULLET} I'll check the failing test before changing retry.ts.`,
+    "",
+    `${BULLET} orchestration__set_session_title`,
+    "  ⎿  Done",
     "",
     `${BULLET} Bash(npm test -- retry)`,
     "  ⎿  ✖ retries three times",
@@ -90,4 +95,25 @@ test("draws the startup panel to fit the terminal", () => {
   const narrow = welcome(plain, { ...info, columns: 40 }).slice(0, -1)
   assert.deepEqual([...new Set(narrow.map(width))], [39])
   assert.ok(!narrow.some(row => row.includes("Recent sessions")))
+})
+
+test("shows the session title under the input, sharing the row with the model", t => {
+  const stdin = Object.assign(new PassThrough(), { setRawMode: () => stdin }) as unknown as NodeJS.ReadStream
+  let drawn = ""
+  const stdout = { columns: 61, write: (text: string) => { drawn += text; return true }, on() {}, off() {} } as unknown as NodeJS.WriteStream
+  const screen = new Screen(stdin, stdout, plain, { submit() {}, interrupt() {}, exit() {}, commands: () => [] })
+  screen.start()
+  t.after(() => screen.close())
+  const footer = () => {
+    drawn = ""
+    screen.render()
+    return drawn.replace(/\x1b\[[\d;?]*[A-Za-z]/g, "").split("\r\n").at(-1)
+  }
+
+  screen.label = "New session"
+  screen.status = "claude-code · anthropic/claude-fable-5"
+  assert.equal(footer(), `  New session${" ".repeat(9)}claude-code · anthropic/claude-fable-5`)
+
+  screen.label = "Fix the retry count in the billing worker's backoff loop"
+  assert.equal(footer(), "  Fix the retry count in the… claude-code · anthropic/claud…")
 })

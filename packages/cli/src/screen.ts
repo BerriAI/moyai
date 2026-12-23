@@ -34,6 +34,8 @@ export class Screen {
   /** Shown beside the spinner. Null hides it. */
   activity: string | null = null
   status = ""
+  /** The session's title, shown under the input. */
+  label = ""
   /** The highlighted row of the slash command menu. */
   private menu = 0
   private titled = ""
@@ -172,8 +174,10 @@ export class Screen {
           return index === this.menu ? theme.accent(row) : theme.muted(row)
         }))
       } else {
-        const left = this.notice || "? for shortcuts"
-        const right = truncate(this.status, Math.max(0, columns - width(left) - 6))
+        // The harness and model take the room the title leaves, and never less than half the row.
+        const label = this.notice || this.label
+        const right = truncate(this.status, Math.max(columns >> 1, columns - 3 - width(label)))
+        const left = truncate(label, Math.max(0, columns - 3 - width(right)))
         rows.push(`  ${theme.muted(left)}${" ".repeat(Math.max(1, columns - 2 - width(left) - width(right)))}${theme.muted(right)}`)
       }
     }

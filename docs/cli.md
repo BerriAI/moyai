@@ -39,7 +39,7 @@ The first run asks for your Moyai address and opens your browser to sign in. Set
 
 `--model <id>` picks the model for the messages you send and `--harness <id>` the harness for a new session. With `-p`, the reply goes to stdout and `--verbose` adds tool activity on stderr. The exit code is 1 when the turn fails.
 
-It opens on a panel with your account, the server and your most recent sessions, and names the terminal tab after the session so several panes are easy to tell apart.
+It opens on a panel with your account, the server and your most recent sessions, and shows the session's title under the input and on the terminal tab, so several panes are easy to tell apart. The title follows the session as the agent or another surface renames it.
 
 Inside the terminal:
 
@@ -52,6 +52,7 @@ Inside the terminal:
 | `/` | List the commands. Up and Down choose one, Tab completes it, Enter runs it |
 | `/new` | Start a new session |
 | `/resume` | Pick one of your recent sessions |
+| `/rename` | Give this session a title |
 | `/model` | Choose the model for your next messages |
 | `/open` | Open the session in the browser |
 | `/status` | Show the server, account and session |
