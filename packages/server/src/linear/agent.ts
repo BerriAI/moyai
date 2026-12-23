@@ -292,19 +292,12 @@ export class LinearAgent {
       : [event.issue && (await this.mapped<IssueSession>(this.issueKey(installation, event.issue.id)))?.sessionId].filter((id): id is string => !!id)
     let stopped = false
     for (const sessionId of sessionIds) stopped = (await this.sessions.interruptSession(sessionId)) || stopped
-    const content: LinearActivityContent = {
+    // The watchers may also post a final "Stopped." for the interrupted runs. The
+    // duplicate is accepted: sharing a watcher's final-answer claim here could
+    // claim a stale run's key and permanently replace a finished answer.
+    await this.activity(event.organizationId, event.agentSessionId, {
       type: "response", body: stopped ? "Stopped. The Moyai session keeps what was done so far." : "Nothing was running.",
-    }
-    if (stopped) {
-      // The watcher also posts a final "Stopped." when it sees the interrupted status.
-      // Share its once-per-run claim so a stop during a watched turn leaves one
-      // completion message, not two.
-      const watch = (await this.store.listGatewayGrants(WATCH))
-        .map(row => this.box.open<PendingWatch>(row.key, row.encrypted))
-        .find(row => !!row && sessionIds.includes(row.sessionId) && row.agentSessionId === event.agentSessionId)
-      if (watch) return this.activityOnce(`${watch.runId}:final`, event.organizationId, event.agentSessionId, content)
-    }
-    await this.activity(event.organizationId, event.agentSessionId, content)
+    })
   }
 
   /** Starts the issue's session, or continues it when the issue already has one. */
@@ -380,6 +373,13 @@ export class LinearAgent {
     const deadline = Date.now() + BUSY_WAIT_MS
     let told = false
     for (;;) {
+      // The workspace uninstalled while this waited: nobody is listening, so drop
+      // the queued follow-up rather than run it as the bot owner for no one.
+      // Checked before every attempt, not only after a busy round.
+      if (!(await this.getInstallation(organizationId))) {
+        await this.forget(pendingKey)
+        return undefined
+      }
       try {
         const { run } = await this.sessions.startTurn({
           sessionId, prompt, operationKey, userAuthored: true, ...as,
@@ -396,12 +396,6 @@ export class LinearAgent {
         }
         // A shutdown keeps the saved prompt, so recovery retries it; running out the clock gives up for good.
         if (this.abort.signal.aborted) return undefined
-        // The workspace uninstalled while this waited: nobody is listening, so
-        // drop the queued follow-up rather than run it as the bot owner for no one.
-        if (!(await this.getInstallation(organizationId))) {
-          await this.forget(pendingKey)
-          return undefined
-        }
         if (Date.now() >= deadline) {
           await this.forget(pendingKey)
           await this.activity(organizationId, agentSessionId, {

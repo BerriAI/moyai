@@ -519,7 +519,7 @@ describe("LinearAgent", () => {
     agent2.close()
   })
 
-  it("posts a single completion message when a watched turn is stopped from Linear", async () => {
+  it("a stop never claims the watcher's final-answer slot, so a finished answer is safe", async () => {
     const { store, linear, sessions, agent } = await setup()
     await agent.handle(parseLinearAgentEvent(createdBody())!)
     await agent.handle(parseLinearAgentEvent({
@@ -527,12 +527,15 @@ describe("LinearAgent", () => {
       agentSession: { id: "as-1" }, agentActivity: { id: "act-3", signal: "stop" },
     })!)
     assert.deepEqual(sessions.interrupted, ["sess-1"])
-    // The orchestrator then reports the interruption; the watcher must not post a second response.
+    const stopNotice = linear.activities().filter(item => item.content.type === "response")
+    assert.equal(stopNotice.length, 1)
+    assert.match(String(stopNotice[0].content.body), /^Stopped\./)
+    // The watcher still delivers the run's own outcome: the stop notice must not
+    // have consumed the final-answer claim of a run it did not watch.
     sessions.emit("sess-1", "run-1", "status", { status: "interrupted" })
     await until(() => !sessions.listeners.has("sess-1"), "watch to stop")
     const responses = linear.activities().filter(item => item.content.type === "response")
-    assert.equal(responses.length, 1)
-    assert.match(String(responses[0].content.body), /^Stopped\./)
+    assert.equal(responses.length, 2)
     await untilGone(() => store.getGatewayGrant("linear:watch:run-1"), "watch row removed after the stop")
   })
 

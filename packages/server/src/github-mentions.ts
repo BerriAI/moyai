@@ -54,7 +54,8 @@ export function mentionsApp(text: string, slug: string) {
   const spoken: string[] = []
   let fence: { char: string; length: number } | undefined
   // An HTML comment is invisible when rendered, so a mention inside one was never spoken.
-  for (const line of text.replace(/<!--[\s\S]*?-->/g, " ").split("\n")) {
+  // An unclosed comment hides everything after it when rendered, so strip to the end.
+  for (const line of text.replace(/<!--[\s\S]*?(?:-->|$)/g, " ").split("\n")) {
     const [, marker, rest] = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line) ?? []
     if (fence) {
       // A closing fence is bare (CommonMark): a line with an info string, such
@@ -218,10 +219,15 @@ export class GitHubMentions {
   private watch(pending: Pending) {
     let closed = this.abort.signal.aborted
     let unsubscribe = () => {}
-    const finish = (text: string) => {
-      if (closed) return
+    /** Also the abort listener, so a finished watch leaves nothing on the long-lived signal. */
+    const close = () => {
       closed = true
       unsubscribe()
+      this.abort.signal.removeEventListener("abort", close)
+    }
+    const finish = (text: string) => {
+      if (closed) return
+      close()
       void this.deliver(pending, text)
     }
     const link = `[Open the session in Moyai](${this.sessionUrl(pending.sessionId)})`
@@ -244,7 +250,7 @@ export class GitHubMentions {
     unsubscribe = this.sessions.watchEvents(pending.sessionId, 0, receive,
       error => console.warn("GitHub watch failed", { runId: pending.runId, error: errorText(error) }))
     if (closed) unsubscribe()
-    this.abort.signal.addEventListener("abort", () => { closed = true; unsubscribe() }, { once: true })
+    else this.abort.signal.addEventListener("abort", close, { once: true })
   }
 
   /**

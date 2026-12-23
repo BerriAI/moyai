@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events"
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { SessionSchema, type SessionEvent } from "@moyai/shared"
@@ -256,4 +257,17 @@ test("an uncertain send keeps its claim so recovery cannot post the answer twice
   await next.answer("sess-1", "run-1", "Done.")
   assert.equal(next.comments.length, 0)
   assert.equal((await t.store.listGatewayGrants("github:mention:pending:")).length, 1)
+})
+
+test("an unclosed HTML comment hides the rest of the text", () => {
+  assert.equal(mentionsApp("before <!-- hidden @moyai-app forever", "moyai-app"), false)
+  assert.equal(mentionsApp("@moyai-app yes <!-- trailing", "moyai-app"), true)
+})
+
+test("a finished watch leaves no listener on the abort signal", async () => {
+  const t = await setup()
+  await t.comment(1, "@moyai-app do the thing")
+  await t.answer("sess-1", "run-1", "Done it.")
+  const { signal } = (t.mentions as unknown as { abort: AbortController }).abort
+  assert.equal(getEventListeners(signal, "abort").length, 0)
 })
