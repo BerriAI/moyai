@@ -8,7 +8,7 @@ import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
 import type { WorkspaceTools } from "../credentials/slack.js"
 import { steeringPending } from "../runtime/steering.js"
-import { activeCredentialGrant, automationCreator } from "../credentials/grants.js"
+import { activeCredentialGrant, automationCreator, delegatedAutomationCreator } from "../credentials/grants.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
 import { SecretBox, WorkspaceAccessRevoked, WorkspaceError } from "../workspace/messages.js"
 import { workspaceReply } from "../workspace/reply.js"
@@ -103,11 +103,13 @@ function namedIn(text: string, room: Room) {
 }
 
 // Slack tools act as the person, so only their own conversation qualifies.
-// An automation's task turn acts for its creator and counts as their own.
+// An automation's task turn acts for its creator and counts as their own, as
+// does a child turn whose grant was delegated from that admitted task turn.
 async function slackToolsAllowed(store: Store, session: Session, run: Run) {
   if (session.botId) return (await BotPolicy.load(store, session))?.canUseSlackTools(run.initiatorUserId) === true
   if (session.automationId) return !session.parentSessionId && !!await automationCreator(store, run, session)
-  return !session.isBotChat && !session.taskKey && !session.parentSessionId
+  if (session.parentSessionId) return !!await delegatedAutomationCreator(store, run, session)
+  return !session.isBotChat && !session.taskKey
 }
 
 export class SlackTools {
@@ -123,7 +125,9 @@ export class SlackTools {
     if (!run.initiatorUserId || !await slackToolsAllowed(this.store, session, run) || !session.sandboxId
       || session.userId !== actor.userId || session.teamId !== actor.teamId || run.sessionId !== session.id) return
     const sender = sourceSchema.safeParse(source)
-    if (source !== undefined ? !sender.success : !actor.interactive && run.initiatorSource !== "automation") return
+    if (source !== undefined
+      ? !sender.success
+      : !actor.interactive && run.initiatorSource !== "automation" && !await delegatedAutomationCreator(this.store, run, session)) return
     const settings = await this.workspace.current()
     if (!settings?.botToken || !settings.workspaceId || !settings.botUserId) return
     const { installation, workspaceId, botUserId } = settings

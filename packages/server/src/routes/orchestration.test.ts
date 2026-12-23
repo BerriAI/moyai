@@ -929,7 +929,7 @@ describe("control plane orchestration MCP", () => {
 
     // The admitted automation task turn passes its grant on the same way.
     const auto = await orchestrator.createSession({ userId: "alex", title: "Automation Task" })
-    await store.updateSession(auto.id, { taskKey: "op-run-auto", sandboxId: `sbx-${auto.id}`, writerEpoch: 1 })
+    await store.updateSession(auto.id, { taskKey: "op-run-auto", automationId: "auto-grant", sandboxId: `sbx-${auto.id}`, writerEpoch: 1 })
     await store.createRun({
       id: "run-auto", sessionId: auto.id, operationKey: "op-run-auto", status: "running",
       prompt: "orchestrate", harnessId: "claude-code", modelId: "example",
@@ -945,8 +945,11 @@ describe("control plane orchestration MCP", () => {
     assert.equal(autoChildRun.initiatorUserId, "alex")
     const autoStart = await store.turnStart(autoChild.session.id, autoChildRun.id)
     assert.equal((autoStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
-    // An automation task turn holds only the task-scoped grant, so its worker
-    // stays background.
+    // The admitted automation task turn records its automation on the grant,
+    // so the child's turns keep acting for the creator (GitHub, Slack),
+    // rechecked against the automation on every use.
+    assert.equal((autoStart?.taskOrigin as { automationId?: string })?.automationId, "auto-grant")
+    // The worker still runs in the background.
     assert.equal(autoStart?.background, true)
 
     // The inherited mark is what lets a grandchild spawn keep the grant too.
@@ -963,6 +966,8 @@ describe("control plane orchestration MCP", () => {
     assert.equal(grandchildRun.initiatorUserId, "alex")
     const grandchildStart = await store.turnStart(grandchild.session.id, grandchildRun.id)
     assert.equal((grandchildStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
+    // The automation mark chains with the grant.
+    assert.equal((grandchildStart?.taskOrigin as { automationId?: string })?.automationId, "auto-grant")
   })
 
   it("returns a terminal read_session result for missing and inaccessible targets", async t => {

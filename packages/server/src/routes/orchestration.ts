@@ -231,7 +231,7 @@ export function registerOrchestration(
     // children. Shared or participant-steered turns and turns that never held
     // the grant delegate nothing, and bot turns delegate only for the bot's
     // owner.
-    const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean } | undefined
+    const callerOrigin = turn?.taskOrigin as { delegateMcp?: boolean; automationId?: string } | undefined
     // A live turn from another chat surface doesn't record whether the owner
     // allowed personal tools there, so it passes no grant to its children.
     const unrecordedTools = !background && !!source && isChatSurfaceId(source.kind) && source.kind !== "slack"
@@ -245,9 +245,17 @@ export function registerOrchestration(
     // owner-authorized wake) passes that same level down; an automation task
     // turn or an already task-scoped child passes down the task-scoped grant.
     const inheritInteractive = inheritMcp && (!background || turn?.interactive === true)
+    // A grant delegated from the admitted automation task turn records the
+    // automation id, so the child's turns keep acting for the creator — GitHub
+    // relays, repositories and Slack included — the way the automation turn
+    // itself does. Every use rechecks the automation and creator
+    // (delegatedAutomationCreator), and the id chains to grandchildren.
+    const automationGrantId = run.initiatorSource === "automation" && caller.taskKey === run.operationKey
+      ? caller.automationId
+      : callerOrigin?.delegateMcp === true ? callerOrigin.automationId : undefined
     const childGrant = (targetIsBot: boolean) => inheritMcp && !targetIsBot
       ? {
-          taskOrigin: { parentRunId: run.id, delegateMcp: true, agentStarted: true },
+          taskOrigin: { parentRunId: run.id, delegateMcp: true, agentStarted: true, ...(automationGrantId && { automationId: automationGrantId }) },
           initiator: { source: "web" as const, userId: principal },
           ...(inheritInteractive ? { interactive: true, background: false } : {}),
         }

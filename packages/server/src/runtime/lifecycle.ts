@@ -6,7 +6,7 @@ import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Span } fro
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { CredentialBroker } from "../credentials/broker.js"
-import { activeCredentialGrant, runPrincipal } from "../credentials/grants.js"
+import { activeCredentialGrant, delegatedAutomationCreator, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
@@ -129,7 +129,7 @@ interface TurnInput {
   userAuthored?: boolean
   /** The authored message can differ from the execution prompt on a workspace turn. */
   message?: AuthoredMessage
-  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean; agentStarted?: boolean }
+  taskOrigin?: { parentRunId: string | null; firstMessageKey?: string; delegateMcp?: boolean; agentStarted?: boolean; automationId?: string }
   /** A turn a parent session started in its plain child reports its result back to that parent. */
   reportToParent?: { parentRunId: string | null }
   followup?: boolean
@@ -2156,9 +2156,16 @@ export class SessionOrchestrator {
     const policy = await BotPolicy.load(this.store, session)
     const bot = policy?.bot
     if (session.botId && (session.isBotChat || session.taskKey) && !bot) throw new Error("Bot is unavailable")
+    // A child turn whose grant was delegated from the admitted automation task
+    // turn keeps acting for the creator with the tools of the creator's own
+    // turn, like the automation turn that spawned it. The automation and
+    // creator are rechecked on every use (delegatedAutomationCreator).
+    const delegatedAutomation = !interactive && !automation && delegateMcp === true && !!userId
+      && !!session.parentSessionId && !session.botId && !session.taskKey
+      && !!await delegatedAutomationCreator(this.store, run, session)
     // An automation's task turn has a principal only when it acts as its
     // creator, and then holds the tools of the creator's own turn.
-    const allowTools = !!userId && (interactive || automation) && (!session.botId || policy?.canUseTools(userId) === true)
+    const allowTools = !!userId && (interactive || automation || delegatedAutomation) && (!session.botId || policy?.canUseTools(userId) === true)
     // Only the admitted task turn gets this grant. A result notification or
     // later session wake must not inherit the automation's authority.
     const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
@@ -2186,7 +2193,9 @@ export class SessionOrchestrator {
         withSpan("moyai.gateway.runner_access", { "moyai.session_id": sessionId, "moyai.user_id": userId ?? undefined }, () => this.credentials.gateway.forTurn(
           run, session, traceparent, allowTools, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined,
           allowTools && mentions ? selectedSkills(mentions) : undefined,
-          connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : inheritedMcp ? "inherited" : undefined,
+          // A delegated-automation child keeps the task-scoped gateway token its
+          // parent held rather than a personal interactive one.
+          connectorId ? { connectorId } : taskMcp ? policy?.taskMcpMode(userId) ?? "task" : inheritedMcp || delegatedAutomation ? "inherited" : undefined,
         ))),
       withSpan("moyai.sandbox.handoff", { "moyai.session_id": sessionId, "moyai.run_id": run.id }, () =>
         this.buildHarnessHandoff(session, run, before)),
