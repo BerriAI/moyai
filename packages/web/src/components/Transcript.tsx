@@ -199,10 +199,10 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
             return <article key={id} className="message assistant-message" aria-label={name}>
               {agentId !== session.harnessId && <small>{name}</small>}
               <ResponseText sessionId={session.id} media={media} text={text} />
-              {kind === "assistant_message" && text && <div className="response-actions">
-                <CopyResponse text={text} />
-                {item.reasoningTokens && <span>{item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}</span>}
-              </div>}
+              {text && <CopyResponse text={text} />}
+              {kind === "assistant_message" && text && item.reasoningTokens && <span className="response-reasoning">
+                {item.reasoningTokens.toLocaleString()} reasoning token{item.reasoningTokens === 1 ? "" : "s"}
+              </span>}
             </article>
           }
           if (kind === "error") return <ErrorNotice key={id}>{text || "This turn failed. Try again."}</ErrorNotice>
