@@ -146,6 +146,10 @@ export const RunSchema = z.object({
   traceId: z.string().nullable().default(null),
   error: z.string().nullable().default(null),
   startedAt: z.string(),
+  // When the first attempt left the queue and began executing. startedAt is
+  // submission time, so startedAt→executingAt is queue wait behind the
+  // session's previous turn.
+  executingAt: z.string().nullable().optional(),
   finishedAt: z.string().nullable().default(null),
 })
 export type Run = z.infer<typeof RunSchema>

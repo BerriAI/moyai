@@ -43,7 +43,7 @@ import {
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { registerStaticWeb } from "./static-web.js"
-import { getMoyaiMetrics } from "./telemetry.js"
+import { getMoyaiMetrics, recordRunTiming } from "./telemetry.js"
 
 it("serves readiness without connecting the Temporal worker until the pool controller is ready", async t => {
   const config = loadConfig({
@@ -605,6 +605,68 @@ describe("built web delivery", () => {
     } finally {
       await Promise.all(readers.map(reader => reader.cancel()))
     }
+  })
+
+  it("records one visible reply per run across surfaces with queue wait split out", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const at = Date.now()
+    const run = await server.store.createRun({
+      id: "ttfr-queued", sessionId: session.id, operationKey: "ttfr-queued", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      initiatorSource: "slack", startedAt: new Date(at - 30_000).toISOString(),
+      executingAt: new Date(at - 10_000).toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    // Let the web surface win the claim before the mirrored Slack confirmation
+    // arrives, so the surviving span's surface is deterministic.
+    recordRunTiming(server.store, run, "web", "assistant", at)
+    let spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    for (let i = 0; spans.length === 0 && i < 100; i++) {
+      await delay(5)
+      spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    }
+    recordRunTiming(server.store, run, "slack", "assistant", at + 5)
+    await delay(50)
+    spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    assert.equal(spans.length, 1)
+    assert.equal(spans[0].attributes["moyai.reply.surface"], "web")
+    assert.equal(spans[0].attributes["moyai.run.initiator_source"], "slack")
+    assert.equal(spans[0].attributes["moyai.run.first_visible_reply_ms"], 30_000)
+    assert.equal(spans[0].attributes["moyai.run.queue_wait_ms"], 20_000)
+    assert.equal(spans[0].attributes["moyai.run.first_visible_reply_executing_ms"], 10_000)
+  })
+
+  it("treats a legacy per-surface claim as an existing visible reply", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const run = await server.store.createRun({
+      id: "ttfr-legacy", sessionId: session.id, operationKey: "ttfr-legacy", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      startedAt: new Date().toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    // Rows claimed before this deploy hold the surface name, not "visible".
+    assert.equal(await server.store.claimRunTiming(run.id, "web" as unknown as "visible"), true)
+    recordRunTiming(server.store, run, "slack", "assistant", Date.now())
+    await delay(50)
+    assert.equal(exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply").length, 0)
+    // The legacy surface key blocks only the visible-reply sample.
+    assert.equal(await server.store.claimRunTiming(run.id, "model"), true)
   })
 })
 

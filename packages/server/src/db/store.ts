@@ -249,7 +249,7 @@ export interface Store {
   // Runs (with operationKey deduplication)
   createRun(run: Run): Promise<Run>
   getRun(id: string): Promise<Run | null>
-  claimRunTiming(id: string, phase: "model" | "web" | "slack"): Promise<boolean>
+  claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean>
   findRunByOperationKey(sessionId: string, operationKey: string): Promise<Run | null>
   openTurn(sessionId: string): Promise<{ run: Run; source: unknown } | undefined>
   getRunAuthor(sessionId: string, runId: string): Promise<unknown>
@@ -1471,6 +1471,7 @@ export class PostgresStore implements Store {
     await this.db.insert(runsTable).values({
       ...r,
       startedAt: new Date(r.startedAt),
+      executingAt: r.executingAt ? new Date(r.executingAt) : null,
       finishedAt: r.finishedAt ? new Date(r.finishedAt) : null,
     })
     // A first message adds the session to its sender's sidebar.
@@ -1483,10 +1484,15 @@ export class PostgresStore implements Store {
     return row ? mapRun(row) : null
   }
 
-  async claimRunTiming(id: string, phase: "model" | "web" | "slack"): Promise<boolean> {
+  async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
+    // Rows written before the per-run visible claim hold per-surface "web" /
+    // "slack" keys; either one means the run's visible reply was already sampled.
+    const alreadyClaimed = phase === "visible"
+      ? sql`${runsTable.ttfrObservations} ?| array['visible', 'web', 'slack']`
+      : sql`${runsTable.ttfrObservations} ? ${phase}`
     const result = await this.db.update(runsTable)
       .set({ ttfrObservations: sql`${runsTable.ttfrObservations} || jsonb_build_array(${phase}::text)` })
-      .where(and(eq(runsTable.id, id), sql`NOT (${runsTable.ttfrObservations} ? ${phase})`))
+      .where(and(eq(runsTable.id, id), sql`NOT (${alreadyClaimed})`))
     return Boolean(result.rowCount)
   }
 
@@ -1583,6 +1589,8 @@ export class PostgresStore implements Store {
     delete values.initiatorUserId
     delete values.initiatorSource
     if (patch.finishedAt) values.finishedAt = new Date(patch.finishedAt)
+    // The first attempt to execute wins; requeued attempts keep the original.
+    if (patch.executingAt) values.executingAt = sql`COALESCE(${runsTable.executingAt}, ${new Date(patch.executingAt)})`
     if (patch.startedAt) delete values.startedAt
     const [row] = await this.db
       .update(runsTable)
@@ -2808,11 +2816,13 @@ export class MemoryStore implements Store {
     const r = this.runs.get(id)
     return r ? { ...r } : null
   }
-  async claimRunTiming(id: string, phase: "model" | "web" | "slack"): Promise<boolean> {
+  async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
     if (!this.runs.has(id)) return false
     let timings = this.runTimings.get(id)
     if (!timings) this.runTimings.set(id, timings = new Set())
-    if (timings.has(phase)) return false
+    // Legacy per-surface "web" / "slack" keys also count as a visible claim.
+    const alreadyClaimed = phase === "visible" ? ["visible", "web", "slack"] : [phase]
+    if (alreadyClaimed.some(key => timings.has(key))) return false
     timings.add(phase)
     return true
   }
@@ -2882,7 +2892,10 @@ export class MemoryStore implements Store {
   async updateRun(id: string, patch: Partial<Run>): Promise<Run | null> {
     const existing = this.runs.get(id)
     if (!existing) return null
-    const next: Run = { ...existing, ...patch, initiatorUserId: existing.initiatorUserId, initiatorSource: existing.initiatorSource }
+    const next: Run = {
+      ...existing, ...patch, initiatorUserId: existing.initiatorUserId, initiatorSource: existing.initiatorSource,
+      executingAt: existing.executingAt ?? patch.executingAt ?? null,
+    }
     this.runs.set(id, next)
     return { ...next }
   }
@@ -3453,6 +3466,7 @@ function mapRun(r: typeof runsTable.$inferSelect): Run {
     ...run,
     status: r.status as Run["status"],
     startedAt: toIso(r.startedAt),
+    executingAt: r.executingAt ? toIso(r.executingAt) : null,
     finishedAt: r.finishedAt ? toIso(r.finishedAt) : null,
   }
 }

@@ -1435,7 +1435,11 @@ export class SessionOrchestrator {
           await finish(run, "interrupted", "Run interrupted by user")
           return
         }
-        await tx.updateRun(run.id, { status: "running" })
+        // Only a first pickup marks the execution start: recovering a run that
+        // was already running must not shift queue wait into recovery time.
+        // A running run with no trace was claimed pre-execution and never
+        // started, so its pickup is still the execution start.
+        await tx.updateRun(run.id, { status: "running", ...((run.status === "queued" || !run.traceId) && { executingAt: new Date().toISOString() }) })
         await tx.updateSession(session.id, {
           status: session.sandboxId ? "running" : "allocating",
           ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
@@ -2015,7 +2019,10 @@ export class SessionOrchestrator {
       }
       target = await this.runner(session)
     } else {
-      await this.writeRun(run, recovery, store => store.updateRun(run.id, { traceId, status: "running" }))
+      // A run without a trace never began executing (a pre-execution claim can
+      // leave it running with no trace), so binding is its execution start;
+      // updateRun's COALESCE keeps the first attempt's value on requeues.
+      await this.writeRun(run, recovery, store => store.updateRun(run.id, { traceId, status: "running", ...((run.status === "queued" || !run.traceId) && { executingAt: new Date().toISOString() }) }))
       if (!session.sandboxId || !session.sandboxEndpoint) {
         await this.writeRun(run, recovery, store => store.updateSession(sessionId, { status: "allocating" }))
         let allocated: Awaited<ReturnType<SandboxProvider["allocate"]>>
