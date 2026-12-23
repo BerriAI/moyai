@@ -409,10 +409,15 @@ it("a resumed silent tool-first turn still gets the server fallback notice", { s
   const session = await sessions.createSession({ userId: "resumed-tool-first-test" })
   t.after(async () => { await store.deleteSession(session.id); await store.close() })
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined
+  // Journaled events the runner replays in one burst when the stream attaches.
+  let backlog: object[] = []
   t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
     if ((options?.method ?? "GET") === "GET") {
       assert.match(url, /\/events\?/)
-      return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller } }))
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        stream = controller
+        if (backlog.length) controller.enqueue(Buffer.from(backlog.map(event => JSON.stringify(event) + "\n").join("")))
+      } }))
     }
     assert.equal(url, endpoint + "/turns")
     return new Response([{ type: "delta", text: "Bound." }, { type: "complete", text: "Bound." }]
@@ -458,6 +463,40 @@ it("a resumed silent tool-first turn still gets the server fallback notice", { s
   stream!.close()
   await resuming
   assert.equal((await store.getRun(spoke.id))?.status, "completed")
+
+  // The previous worker committed the tool call before the handoff, so the
+  // replay after the cursor never repeats it. The notice is restored from the
+  // committed event while the tool keeps running silently.
+  stream = undefined
+  const { run: committed } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Committed", initiator: principal })
+  await store.appendEvent(session.id, committed.id, "tool_call", { callId: "edit", name: "Edit", input: {} })
+  await store.markSubmitted(committed.id, "test-scope", false)
+  const restoring = execute(committed.id)
+  for (let i = 0; !(await waits(committed.id)).length && i < 200; i++) await delay(5)
+  assert.deepEqual((await waits(committed.id)).map(event => event.payload.message), ["I’m editing files."])
+  emit({ type: "complete", text: "Done." })
+  stream!.close()
+  await restoring
+  assert.equal((await store.getRun(committed.id))?.status, "completed")
+
+  // A replay backlog that takes longer to commit than the grace ends in
+  // visible text the runner already produced: the notice must wait for it.
+  stream = undefined
+  backlog = [
+    ...Array.from({ length: 150 }, (_, index) => ({ type: "thought_delta", text: `step ${index}` })),
+    { type: "delta", text: "Done." },
+  ]
+  const { run: replayed } = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Replayed", initiator: principal })
+  await store.appendEvent(session.id, replayed.id, "tool_call", { callId: "run", name: "Bash", input: {} })
+  await store.markSubmitted(replayed.id, "test-scope", false)
+  const replaying = execute(replayed.id)
+  for (let i = 0; !(await store.listEvents(session.id)).some(event => event.runId === replayed.id && event.kind === "assistant_delta") && i < 400; i++) await delay(5)
+  await delay(200)
+  assert.deepEqual(await waits(replayed.id), [], "replayed visible text must suppress the fallback notice")
+  emit({ type: "complete", text: "Done." })
+  stream!.close()
+  await replaying
+  assert.equal((await store.getRun(replayed.id))?.status, "completed")
 })
 
 // Regression: a warm sandbox with an orphaned active run must be rejected at attach
