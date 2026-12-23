@@ -53,7 +53,7 @@ it("lists each library view from the gateway scope that holds it", async () => {
   const get = (query: string) => injectAsUser({ id: "reader" } as never, headers => app.inject({ url: "/api/artifacts?" + query, headers }))
   const titles = async (query: string) => (await get(query)).json().artifacts.map((item: { title: string }) => item.title)
 
-  assert.deepEqual(await titles(""), ["draft", "invited", "published", "direct", "team"], "an admin's own list leaves out other people's pages")
+  assert.deepEqual(await titles(""), ["draft", "invited", "published"], "an admin opens on their own pages")
   assert.deepEqual(await titles("view=manage"), ["draft", "invited", "published", "direct", "team", "open", "someone else's draft"])
   assert.deepEqual(await titles("view=manage&owner=bo"), ["team", "someone else's draft"])
   assert.equal((await get("")).json().can_manage, true)
@@ -65,10 +65,11 @@ it("lists each library view from the gateway scope that holds it", async () => {
   assert.deepEqual(await titles("view=shared-by-me"), ["invited", "published"])
   assert.deepEqual(await titles("view=shared-with-me"), ["direct", "team"])
   assert.deepEqual(await titles("view=everyone"), ["published", "open"])
-  assert.deepEqual(await titles("owner=ana"), ["direct"])
+  assert.deepEqual(await titles("view=shared-with-me&owner=ana"), ["direct"])
+  assert.notEqual((await get("view=all")).statusCode, 200, "there is no list of everything in reach")
 
   // A page without matches still says where the next one starts.
-  const none = await get("owner=nobody&offset=200&search=plan")
+  const none = await get("view=shared-with-me&owner=nobody&offset=200&search=plan")
   assert.deepEqual(none.json(), { artifacts: [], next_offset: 100, can_manage: false })
   assert.deepEqual([requests.at(-1)!.get("offset"), requests.at(-1)!.get("search")], ["200", "plan"])
   const sent = requests.length

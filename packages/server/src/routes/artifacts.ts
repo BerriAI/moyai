@@ -31,17 +31,16 @@ const list = z.object({ artifacts: summary.array(), next_offset: z.number().null
 // The gateway's "library" holds the person's own pages and those shared with them.
 const isOwn = (item: z.infer<typeof summary>) => !item.shared_via
 const views = {
-  // "accessible" hands a proxy admin every page on the gateway, so only "manage" asks for that.
-  all: { scope: "library", keep: () => true },
-  manage: { scope: "manage", keep: () => true },
   mine: { scope: "library", keep: isOwn },
+  // "accessible" hands a proxy admin every page on the gateway, so only "manage" asks for that.
+  manage: { scope: "manage", keep: () => true },
   "shared-by-me": { scope: "library", keep: item => isOwn(item) && (item.visibility !== "private" || item.shared_with.length > 0) },
   "shared-with-me": { scope: "shared", keep: () => true },
   everyone: { scope: "accessible", keep: item => item.in_explore },
 } satisfies Record<string, { scope: string; keep: (item: z.infer<typeof summary>) => boolean }>
 const listing = z.object({
   search: z.string().max(256).default(""), offset: z.coerce.number().int().nonnegative().default(0),
-  view: z.enum(["all", "manage", "mine", "shared-by-me", "shared-with-me", "everyone"]).default("all"),
+  view: z.enum(["mine", "manage", "shared-by-me", "shared-with-me", "everyone"]).default("mine"),
   owner: z.string().max(256).optional(),
 })
 

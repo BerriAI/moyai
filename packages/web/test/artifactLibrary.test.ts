@@ -75,29 +75,30 @@ async function mountLibrary(t: TestContext, { wide = true, list }: { wide?: bool
 
 test("the library previews a page beside the list and narrows it by section, person and arrow keys", async t => {
   const all = [item("a", "ana", { shared_via: { kind: "direct" } }), item("b", "me", { shared_with: [{ user_id: "bo" }, { user_id: "cy" }] }),
-    item("c", "bo", { visibility: "team", shared_via: { kind: "team", team_alias: "Core" } })]
+    item("c", "bo", { visibility: "team", shared_via: { kind: "team", team_alias: "Core" } }), item("d", "me")]
   const { window, container, settle, rows, link, search, type } = await mountLibrary(t, { list: params => ({
-    artifacts: params.get("owner") ? all.filter(row => row.owner_user_id === params.get("owner")) : params.get("view") === "mine" ? [all[1]] : all,
+    artifacts: all.filter(row => (params.get("view") === "mine") === (row.owner_user_id === "me") && (!params.get("owner") || row.owner_user_id === params.get("owner"))),
     next_offset: null,
   }) })
-  await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body a")
+  await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body b")
   assert.equal(window.location.pathname, "/artifacts", "previewing the newest page keeps the library URL")
   assert.equal(link("Everyone’s artifacts"), undefined, "only a gateway admin is offered every page")
-  assert.match(rows()[0].textContent!, /ana·Sent to you/)
-  assert.match(rows()[1].textContent!, /me·bo \+1/)
-  assert.match(rows()[2].textContent!, /bo·Core/)
+  assert.equal(link("All"), undefined, "the library opens on this person's own pages")
+  assert.deepEqual(rows().map(row => row.dataset.artifact), ["b", "d"])
+  assert.match(rows()[0].textContent!, /bo \+1/)
+  assert.doesNotMatch(rows()[0].textContent!, /me·/)
 
   await act(async () => { rows()[0].dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })) })
-  assert.equal(window.location.pathname, "/artifacts/b")
+  assert.equal(window.location.pathname, "/artifacts/d")
   assert.equal(window.document.activeElement, rows()[1])
-  await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body b")
+  await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body d")
 
   await type("p")
   await type("pa")
   assert.equal(search().value, "pa")
-  await act(async () => rows()[2].click())
+  await act(async () => rows()[0].click())
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
-  assert.equal(window.location.pathname + window.location.search, "/artifacts/c?q=pa", "a page opened right after typing stays open")
+  assert.equal(window.location.pathname + window.location.search, "/artifacts/b?q=pa", "a page opened right after typing stays open")
   await type("pag")
   await type("pa")
   assert.equal(search().value + window.location.search, "pa?q=pa", "undoing a letter at once sticks")
@@ -110,13 +111,18 @@ test("the library previews a page beside the list and narrows it by section, per
   await act(async () => link("bo").click())
   await settle(() => rows().length === 1 && rows()[0].dataset.artifact === "c")
   assert.equal(search().value, "")
-  assert.equal(window.location.search, "?owner=bo")
+  assert.equal(window.location.search, "?view=shared-with-me&owner=bo", "a person narrows what was shared with you")
+  assert.match(rows()[0].textContent!, /bo·Core/)
   assert.equal(link("bo").getAttribute("aria-current"), "page")
   assert.ok(link("ana"), "other people stay in reach")
 
+  await act(async () => link("Shared with me").click())
+  await settle(() => rows().length === 2)
+  assert.match(rows()[0].textContent!, /ana·Sent to you/)
+
   await act(async () => link("Created by me").click())
   await settle(() => rows()[0]?.dataset.artifact === "b")
-  assert.equal(window.location.pathname + window.location.search, "/artifacts?view=mine")
+  assert.equal(window.location.pathname + window.location.search, "/artifacts", "your own pages are the library's front page")
 })
 
 test("a page without matches moves on to the next one, and a narrow screen opens on the list", async t => {
@@ -128,7 +134,7 @@ test("a page without matches moves on to the next one, and a narrow screen opens
     if (params.get("search")) return params.get("offset") === "0" ? { artifacts: [], next_offset: 100 } : { artifacts: [item("y", "ana")], next_offset: null }
     return offsets.length < 3 ? { artifacts: [], next_offset: offsets.length * 100 } : { artifacts: [item("z", "ana")], next_offset: null }
   } })
-  await settle(() => /Pages you publish or that are shared with you/.test(container.textContent!))
+  await settle(() => /Pages you publish will appear here/.test(container.textContent!))
   await act(async () => link("Open to everyone").click())
   await settle(() => rows().length === 1)
   assert.deepEqual(offsets, ["0", "100", "200"])
