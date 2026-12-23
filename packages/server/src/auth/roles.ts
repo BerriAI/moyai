@@ -184,7 +184,8 @@ export function roleViews(custom: Map<string, CustomRole>, countFor: (roleId: st
 const ADMIN_ROUTE_PERMISSIONS: Array<[string, Permission[]]> = [
   ["/api/admin/users", ["users.manage", "roles.manage"]],
   ["/api/admin/roles", ["roles.manage"]],
-  ["/api/admin/teams", ["teams.manage"]],
+  // Harness managers read the team list to scope restrictions; team edits check `teams.manage` in the handler.
+  ["/api/admin/teams", ["teams.manage", "harnesses.manage"]],
   ["/api/admin/sso", ["sso.manage"]],
   ["/api/admin/settings/harnesses", ["harnesses.manage"]],
   ["/api/admin/settings/harness-permissions", ["harnesses.manage"]],

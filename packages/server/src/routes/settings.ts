@@ -273,12 +273,14 @@ export function registerSettingsRoutes(
       }))) }
     })
 
-    routes.put("/api/admin/teams/instructions", async request => {
+    routes.put("/api/admin/teams/instructions", async (request, reply) => {
+      if (!can(caller(request), "teams.manage")) return reply.code(403).send({ error: "Your role does not include managing teams." })
       const { teamId, text } = TeamInstructionsInput.parse(request.body)
       return { team: { id: teamId, instructions: await writeTeamInstructions(store, teamId, text) } }
     })
 
-    routes.put("/api/admin/teams/alias", async request => {
+    routes.put("/api/admin/teams/alias", async (request, reply) => {
+      if (!can(caller(request), "teams.manage")) return reply.code(403).send({ error: "Your role does not include managing teams." })
       const { teamId, alias } = TeamAliasInput.parse(request.body)
       await writeTeamAlias(store, teamId, alias)
       return { team: { id: teamId, alias } }

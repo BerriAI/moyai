@@ -86,6 +86,27 @@ describe("roles and permissions", () => {
     }
   })
 
+  it("opens gateway options, GitHub webhooks, and the team list to their delegated managers", async (t) => {
+    const { call, signIn, admin, addUser } = await moyai(t)
+    assert.equal((await call("POST", "/api/admin/roles", admin,
+      { name: "Operator", description: "", permissions: ["gateway.manage", "github.manage", "harnesses.manage"] })).statusCode, 201)
+    await addUser("Grace", "role-operator")
+    const operator = await signIn("grace@example.test", memberPassword)
+
+    assert.equal((await call("GET", "/api/admin/settings/gateway-options", operator)).statusCode, 200)
+    assert.equal((await call("GET", "/api/admin/integrations/github/webhook", operator)).statusCode, 200)
+    // Harness managers read teams to scope restrictions, but cannot edit them.
+    assert.equal((await call("GET", "/api/admin/teams", operator)).statusCode, 200)
+    assert.equal((await call("PUT", "/api/admin/teams/alias", operator, { teamId: "team-alpha", alias: "Alpha" })).statusCode, 403)
+    assert.equal((await call("PUT", "/api/admin/teams/instructions", operator, { teamId: "team-alpha", text: "hi" })).statusCode, 403)
+
+    await addUser("Hal")
+    const member = await signIn("hal@example.test", memberPassword)
+    for (const url of ["/api/admin/settings/gateway-options", "/api/admin/integrations/github/webhook", "/api/admin/teams"]) {
+      assert.equal((await call("GET", url, member)).statusCode, 403, url)
+    }
+  })
+
   it("keeps user management from touching admins, roles, or anyone more privileged", async (t) => {
     const { call, signIn, admin, addUser } = await moyai(t)
     assert.equal((await call("POST", "/api/admin/roles", admin,
