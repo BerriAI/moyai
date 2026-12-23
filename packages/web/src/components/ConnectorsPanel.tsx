@@ -1,5 +1,5 @@
 import React from "react"
-import { ConnectorControls, ConnectorEditor, ConnectorReviews } from "./ConnectorManagement"
+import { ConnectorControls, ConnectorEditor, ConnectorReviews, ConnectorSetup } from "./ConnectorManagement"
 import { useGatewayActions } from "./gatewayActions"
 import { ExternalLink, Plus, RefreshCw } from "lucide-react"
 import type { CatalogConnector, GatewayMcpServer } from "@moyai/shared"
@@ -33,7 +33,7 @@ export function ConnectorsPanel({
   query, onQueryChange,
 }: ConnectorsPanelProps) {
   const actions = useGatewayActions()?.mcp
-  const [dialog, show] = React.useState<"add" | "edit" | "requests">()
+  const [dialog, show] = React.useState<"add" | "edit" | "requests" | "setup">()
   const [notice, setNotice] = React.useState("")
   const done = (message: string) => {
     setNotice(message)
@@ -70,7 +70,7 @@ export function ConnectorsPanel({
   const [selectedId, setSelectedId] = React.useState<string | null>(null)
   const selectedServer = mcps.find(server => server.id === selectedId)
   React.useEffect(() => {
-    if (dialog === "edit" && !toolsLoading && !selectedServer) {
+    if ((dialog === "edit" || dialog === "setup") && !toolsLoading && !selectedServer) {
       show(undefined)
       setSelectedId(null)
     }
@@ -79,6 +79,8 @@ export function ConnectorsPanel({
   const connectionLink = (server: GatewayMcpServer) => server.authStatus && server.authStatus !== "connected"
     ? `/api/integrations/connectors/${encodeURIComponent(server.id)}/oauth/start`
     : connectUrl
+  const canSetUp = actions?.includes("update")
+  const setUp = (server: GatewayMcpServer) => { setSelectedId(server.id); show("setup") }
   const [gatewayGuideOpen, setGatewayGuideOpen] = React.useState(false)
   const toolsRequest = React.useRef(0)
 
@@ -128,6 +130,9 @@ export function ConnectorsPanel({
       {actions && dialog === "requests" && <ConnectorReviews done={done} close={() => show(undefined)} canReview={actions.includes("approve")} />}
       {actions && (dialog === "add" || (dialog === "edit" && selectedServer)) && <ConnectorEditor
         server={dialog === "edit" ? selectedServer : undefined} request={!actions.includes("create")} done={done} close={() => show(undefined)} />}
+      {dialog === "setup" && selectedServer && <ConnectorSetup key={selectedServer.id} server={selectedServer}
+        client={catalog?.find(entry => entry.name === selectedServer.needsOAuthClient)?.oauthClient} done={done}
+        close={() => { show(undefined); setSelectedId(null) }} />}
       {toolsError && <ErrorNotice>{toolsError}<Button variant="ghost" onClick={() => void refreshTools()}>Retry</Button></ErrorNotice>}
       <div className="management-toolbar">
         <SearchField value={query} onChange={onQueryChange} placeholder="Search MCP servers" />
@@ -141,7 +146,10 @@ export function ConnectorsPanel({
             <strong>{server.name}</strong>
             {server.description && <small>{server.description}</small>}
           </button>
-          {server.byok && canSaveKey ? <button className="integration-connect" onClick={() => setSelectedId(server.id)}>{server.userConnection === "connected" ? "Connected" : "Connect"}</button> : server.userConnection && (connectionLink(server)
+          {server.needsOAuthClient ? canSetUp
+            ? <button className="integration-connect" data-state="needed" onClick={() => setUp(server)}>Set up</button>
+            : <span className="integration-connect" data-state="needed">Waiting on admin</span>
+            : server.byok && canSaveKey ? <button className="integration-connect" onClick={() => setSelectedId(server.id)}>{server.userConnection === "connected" ? "Connected" : "Connect"}</button> : server.userConnection && (connectionLink(server)
             ? <a className="integration-connect" data-state={server.userConnection} href={connectionLink(server)} target="_blank" rel="noreferrer">
               {server.userConnection === "needed" ? "Connect" : "Connected"}<ExternalLink size={13} /></a>
             : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
@@ -173,12 +181,15 @@ export function ConnectorsPanel({
         footer={<>
           {!actions && <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
             {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>}
-          {selectedServer?.userConnection && !(canSaveKey && selectedServer.byok) && connectionLink(selectedServer) && <Button asChild>
+          {selectedServer?.needsOAuthClient ? canSetUp && <Button onClick={() => setUp(selectedServer)}>Set up</Button>
+            : selectedServer?.userConnection && !(canSaveKey && selectedServer.byok) && connectionLink(selectedServer) && <Button asChild>
             <a href={connectionLink(selectedServer)} target="_blank" rel="noreferrer">
               {selectedServer.userConnection === "needed" ? "Connect account" : "Manage connection"}<ExternalLink /></a></Button>}
         </>}>
         {selectedServer && <div className="integration-details">
-          {selectedServer.userConnection === "needed" && !(canSaveKey && selectedServer.byok) && <ErrorNotice>
+          {selectedServer.needsOAuthClient ? <ErrorNotice>
+            {canSetUp ? "Nobody can connect yet. Choose Set up to add its OAuth client." : "Nobody can connect yet. A gateway admin needs to add its OAuth client."}
+          </ErrorNotice> : selectedServer.userConnection === "needed" && !(canSaveKey && selectedServer.byok) && <ErrorNotice>
             Your gateway account isn't connected to this server, so its tools are left out of sessions.
             {selectedServer.authStatus === "expired" ? " Your sign-in expired. Connect again to continue."
               : selectedServer.authStatus ? " Choose Connect account to sign in."
