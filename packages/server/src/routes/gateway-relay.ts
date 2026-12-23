@@ -518,7 +518,11 @@ export function registerGatewayRelay(app: FastifyInstance, login: AccountLogin, 
           endSpan()
           return reply.code(200).header("cache-control", "no-store").send({
             jsonrpc: "2.0", id: mcpToolCallId, result: { isError: true, content: [{
-              type: "text", text: JSON.stringify({ error: { code, status } }),
+              type: "text", text: JSON.stringify({ error: {
+                code, status, ...(code === "upstream_auth" && {
+                  message: "This connector requires authorization. Ask the user to reconnect it on the MCPs page (/connectors).",
+                }),
+              } }),
             }] },
           })
         }
