@@ -7,8 +7,8 @@ export {
   resolveSettingsSection,
   savePendingRoute,
   type AppRoute,
-  type IntegrationCategory,
   type NavTab,
+  type SettingsRoute,
   type SettingsSection,
 } from "../appRoute"
 export {

@@ -97,29 +97,48 @@ test("a turn bundle uses the run principal, not the session owner", async () => 
   }
 })
 
-test("the Git upload-pack relay only reaches GitHub for repositories in its run grant", async t => {
-  const { broker, session, turn } = await fixture({
+test("the Git upload-pack relay only sends credentials for repositories in its run grant", async t => {
+  const { broker, session, turn, finish } = await fixture({
     async gitReadAccess(principal, repository) {
       assert.deepEqual([principal, repository], ["bob", "org/repo"])
       return randomBytes(32).toString("base64url")
     },
   })
   const run = await turn("bob-read", "bob")
-  const { token } = broker.github.gitRelay(session, run, ["org/repo"])!
-  const fetch = t.mock.method(globalThis, "fetch", async (url: URL) => {
-    assert.equal(url.href, "https://github.com/org/repo.git/info/refs?service=git-upload-pack")
-    return new Response("refs")
+  const { token } = (await broker.github.gitRelay(session, run, ["org/repo"]))!
+  const fetch = t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    const authorization = new Headers(init.headers).get("authorization")
+    if (url.pathname.startsWith("/org/repo.git/")) {
+      assert.ok(authorization?.startsWith("Basic "))
+      return new Response("refs")
+    }
+    assert.equal(authorization, null)
+    return url.pathname.startsWith("/public/repo.git/") ? new Response("refs") : new Response("", { status: 401 })
   })
-  for (const repository of ["org/other", "org/repo\n", "org/..", "org/re.po..", "org/repo?x", "org/repo/path"]) {
+  for (const repository of ["org/repo\n", "org/..", "org/re.po..", "org/repo?x", "org/repo/path"]) {
     assert.equal(await broker.github.gitRead(token, repository, "info/refs", {}), undefined)
   }
+  assert.equal(await broker.github.gitRead("forged", "public/repo", "info/refs", {}), undefined)
   assert.equal(fetch.mock.callCount(), 0)
   assert.equal((await broker.github.gitRead(token, "org/repo", "info/refs", {}))?.ok, true)
-  assert.equal(fetch.mock.callCount(), 1)
-  const runRelay = broker.github.gitReadRelay(session, "org/repo", run)
-  assert.equal(await broker.github.gitRead(runRelay.capability, "org/other", "info/refs", {}), undefined)
+  // Public repositories outside the grant are fetched anonymously; private ones look missing.
+  const sandboxAuth = { authorization: "Bearer sandbox" }
+  const outside = await broker.github.gitRead(token, "public/repo", "info/refs", { headers: sandboxAuth })
+  assert.equal(outside?.ok, true)
+  assert.equal((fetch.mock.calls[1]!.arguments[0] as URL).href, "https://github.com/public/repo.git/info/refs?service=git-upload-pack")
+  assert.equal((await broker.github.gitRead(token, "org/private", "git-upload-pack", { method: "POST" }))?.status, 404)
+  assert.equal(fetch.mock.callCount(), 3)
+  const runRelay = await broker.github.gitReadRelay(session, "org/repo", run)
   assert.equal((await broker.github.gitRead(runRelay.capability, "org/repo", "info/refs", {}))?.ok, true)
-  assert.equal(fetch.mock.callCount(), 2)
+  assert.equal(fetch.mock.callCount(), 4)
+  // A runless session capability stays scoped to its repository, even for public ones.
+  const sessionRelay = await broker.github.gitReadRelay(session, "org/repo")
+  assert.equal(await broker.github.gitRead(sessionRelay.capability, "public/repo", "info/refs", {}), undefined)
+  assert.equal(fetch.mock.callCount(), 4)
+  // An ended turn loses anonymous reads too, so the relay is never an open proxy.
+  await finish(run.id)
+  assert.equal(await broker.github.gitRead(token, "public/repo", "info/refs", {}), undefined)
+  assert.equal(fetch.mock.callCount(), 4)
 })
 
 test("the Git receive-pack relay uses the principal token server-side and consumes the write once", async t => {
@@ -132,7 +151,7 @@ test("the Git receive-pack relay uses the principal token server-side and consum
   })
   const run = await turn("bob-pr", "bob")
   const input = { repository: "org/repo", path: "repo", branch: "feature", commit: "b".repeat(40), title: "Change", body: "" }
-  const { url, capability } = broker.github.gitPushRelay(session, input, run)
+  const { url, capability } = await broker.github.gitPushRelay(session, input, run)
   assert.ok(!url.includes(upstreamToken) && !capability.includes(upstreamToken))
   const command = `${"0".repeat(40)} ${input.commit} refs/heads/${input.branch}\0report-status`
   const pack = Buffer.from((Buffer.byteLength(command) + 4).toString(16).padStart(4, "0") + command + "0000PACK")
@@ -182,15 +201,17 @@ test("stock Git pushes small packs from stale checkouts but rejects oversized ar
   git("-C", "source", "push", `file://${root}/repo.git`, "main")
 
   const token = randomBytes(32).toString("base64url")
+  let gitlab!: GitLabProvider
   const { broker, config, session, turn } = await fixture({
     async gitReadAccess() { return token },
     async gitWriteAccess() { return token },
   }, (config, store, access) => {
-    const gitlab = new GitLabProvider(config, store)
+    gitlab = new GitLabProvider(config, store)
     t.mock.method(gitlab.credentials, "readToken", async () => token)
     t.mock.method(gitlab.credentials, "writeToken", async () => token)
     return new GitProviderRegistry([new GitHubProvider(access), gitlab])
   })
+  await gitlab.admin.saveSettings({ url: "https://gitlab.com", botToken: token })
   const run = await turn("relay-prefetch", "alice")
   let receiveBytes = 0
   t.mock.method(globalThis, "fetch", async (url: URL, options: RequestInit) => {
@@ -218,14 +239,14 @@ test("stock Git pushes small packs from stale checkouts but rejects oversized ar
   })
   registerCredentialRoutes(app, config, broker)
   const address = await app.listen({ port: 0, host: "127.0.0.1" })
-  const push = (branch: string, repository = "org/repo") => {
+  const push = async (branch: string, repository = "org/repo") => {
     const input = { repository, path: branch, branch, commit: git("-C", branch, "rev-parse", "HEAD"),
       title: "Change", body: "" }
     const url = address + `/api/internal/git/${repository}.git`
     const request = {
       ...input, sessionId: session.id, writerEpoch: session.writerEpoch,
-      relay: { url, capability: broker.github.gitPushRelay(session, input, run).capability },
-      readCapability: broker.github.gitReadRelay(session, input.repository, run).capability,
+      relay: { url, capability: (await broker.github.gitPushRelay(session, input, run)).capability },
+      readCapability: (await broker.github.gitReadRelay(session, input.repository, run)).capability,
     }
     return pushWorkspaceBranch(root, request)
   }
@@ -323,7 +344,7 @@ test("the Git push relay records upstream status and safe failure classes", asyn
   registerCredentialRoutes(app, config, broker)
   const run = await turn("relay-trace", "bob")
   const input = { repository: "org/repo", path: "repo", branch: "feature", commit: "b".repeat(40), title: "Change", body: "" }
-  const { capability } = broker.github.gitPushRelay(session, input, run)
+  const { capability } = await broker.github.gitPushRelay(session, input, run)
   const inject = () => app.inject({
     url: "/api/internal/git/org/repo.git/info/refs?service=git-receive-pack",
     headers: { authorization: `Bearer ${capability}` },
@@ -379,7 +400,7 @@ test("the Git relay forwards only gzip encoding on fetches and refuses compresse
   t.after(() => app.close())
   registerCredentialRoutes(app, config, broker)
   const run = await turn("gzip", "bob")
-  const { token } = broker.github.gitRelay(session, run, ["org/repo"])!
+  const { token } = (await broker.github.gitRelay(session, run, ["org/repo"]))!
   const upstream: { encoding: string | null; body: Buffer; other: string | null }[] = []
   t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
     const headers = new Headers(init.headers)
@@ -399,7 +420,7 @@ test("the Git relay forwards only gzip encoding on fetches and refuses compresse
 
   // Git never compresses pushes, and the ref check cannot read one.
   const input = { repository: "org/repo", path: "repo", branch: "feature", commit: "b".repeat(40), title: "Change", body: "" }
-  const { capability } = broker.github.gitPushRelay(session, input, run)
+  const { capability } = await broker.github.gitPushRelay(session, input, run)
   const command = `${"0".repeat(40)} ${input.commit} refs/heads/${input.branch}\0report-status`
   const pack = Buffer.from((Buffer.byteLength(command) + 4).toString(16).padStart(4, "0") + command + "0000PACK")
   assert.equal((await post("git-receive-pack", capability, gzipSync(pack), "gzip")).statusCode, 403)
@@ -417,9 +438,10 @@ test("a Git push capability can read only its own repository, for its own princi
   })
   const run = await turn("negotiate", "bob")
   const input = { repository: "org/repo", path: "repo", branch: "feature", commit: "b".repeat(40), title: "Change", body: "" }
-  const { capability } = broker.github.gitPushRelay(session, input, run)
+  const { capability } = await broker.github.gitPushRelay(session, input, run)
   const fetch = t.mock.method(globalThis, "fetch", async () => new Response("refs"))
   assert.equal((await broker.github.gitRead(capability, "org/repo", "info/refs", {}))?.ok, true)
+  // A push capability never reads beyond its repository, not even public ones.
   assert.equal(await broker.github.gitRead(capability, "org/other", "info/refs", {}), undefined)
   // Reads leave the single-use write intact, and the used write still cannot be replayed.
   const command = `${"0".repeat(40)} ${input.commit} refs/heads/${input.branch}\0report-status`
@@ -428,7 +450,7 @@ test("a Git push capability can read only its own repository, for its own princi
   assert.equal((await write())?.ok, true)
   assert.equal(await write(), undefined)
   // The reverse stays closed: a read capability cannot push.
-  const read = broker.github.gitReadRelay(session, "org/repo", run)
+  const read = await broker.github.gitReadRelay(session, "org/repo", run)
   assert.equal(await broker.github.gitWrite(read.capability, "org/repo", undefined, AbortSignal.timeout(2_000)), undefined)
   await finish(run.id)
   assert.equal(await broker.github.gitRead(capability, "org/repo", "info/refs", {}), undefined)
@@ -440,7 +462,7 @@ test("a smart HTTP push probe does not consume the Git write grant", async t => 
   const { broker, session, turn, finish } = await fixture({ async gitWriteAccess() { return upstreamToken } })
   const run = await turn("bob-pr", "bob")
   const input = { repository: "org/repo", path: "repo", branch: "feature", commit: "b".repeat(40), title: "Change", body: "" }
-  const { capability } = broker.github.gitPushRelay(session, input, run)
+  const { capability } = await broker.github.gitPushRelay(session, input, run)
   const probe = Buffer.from("0000")
   const command = `${"0".repeat(40)} ${input.commit} refs/heads/${input.branch}\0report-status`
   const pack = Buffer.from((Buffer.byteLength(command) + 4).toString(16).padStart(4, "0") + command + "0000PACK")

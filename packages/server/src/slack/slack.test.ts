@@ -17,6 +17,7 @@ import { registerSlackRoutes } from "../routes/slack.js"
 import { SessionBusy, SessionOrchestrator } from "../runtime/lifecycle.js"
 import { writeSessionPreference } from "../session-defaults.js"
 import { ProfileStore } from "../profiles.js"
+import { PostHogFeedback } from "../posthog-feedback.js"
 import { createSandboxProvider } from "../runtime/opensandbox.js"
 import { createCheckpointStorage } from "../runtime/storage.js"
 import { SecretBox, WorkspaceError, type WorkspaceSessions } from "../workspace/messages.js"
@@ -4036,16 +4037,23 @@ test("a top-level feedback mention still reaches the linked sender's agent", asy
   assert.match(starts[1].prompt, /keep the description short/)
 })
 
+function trackFeedback(t: import("node:test").TestContext) {
+  return t.mock.method(PostHogFeedback.prototype, "capture",
+    async (..._args: Parameters<PostHogFeedback["capture"]>) => "sent" as const).mock
+}
+
 test("feedback and allow still work when both people have signed out of the browser", async t => {
-  const { starts, store, send, reply, teammate, login, workspace, installation } = await sharedThread(t)
+  const reports = trackFeedback(t)
+  const { starts, send, reply, teammate, login, workspace, installation } = await sharedThread(t)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   await login.logout(login.seal("session", { userId: user.id, revision: "first" }))
   await login.logout(login.seal("session", { userId: teammate.id, revision: "second" }))
-  await send(reply("1701.100", "!flag keep the description short", "U3"))
+  assert.match((await send(reply("1701.100", "!flag keep the description short", "U3")))!, /Thanks for your feedback/)
   assert.equal(starts.length, 1)
-  const [report] = await store.listSessionFeedback()
-  assert.equal(report?.reporter, "U3")
-  assert.equal(report.sessionId, starts[0].sessionId)
+  assert.equal(reports.callCount(), 1)
+  const [[session, input]] = reports.calls.map(call => call.arguments)
+  assert.equal(session.id, starts[0].sessionId)
+  assert.deepEqual(input, { userId: teammate.id, expectations: "keep the description short", surface: "slack" })
   assert.match((await send(reply("1701.101", "allow <@U3>", "U2")))!, /can now steer/)
   await send(reply("1701.102", "continue", "U3", "message"))
   assert.equal(starts.at(-1)?.userId, user.id)
@@ -4053,6 +4061,7 @@ test("feedback and allow still work when both people have signed out of the brow
 })
 
 test("a stale link blocks feedback and steering until the teammate reconnects", async t => {
+  const reports = trackFeedback(t)
   const { starts, store, send, reply, controls, teammate, turns, login, workspace, installation, root } = await sharedThread(t)
   await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
   // A sign-in on the old server replaced the linked revision without retaining it.
@@ -4071,7 +4080,7 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
     return { ...event, event: { ...event.event, files: [{ id: "F12345", name: "image.png" }] } }
   }
   await signedEvent(app, feedback("1701.100"))
-  assert.deepEqual(await store.listSessionFeedback(), [])
+  assert.equal(reports.callCount(), 0)
   assert.equal(notices.length, 1)
   assert.equal(notices[0].target.senderId, "U3")
   const link = notices[0].text.match(/<([^>]+)>/)?.[1]
@@ -4094,11 +4103,10 @@ test("a stale link blocks feedback and steering until the teammate reconnects", 
   const runCount = starts.length
   await signedEvent(app, feedback("1702.100"))
   assert.equal(starts.length, runCount)
-  const reports = await store.listSessionFeedback()
-  assert.equal(reports.length, 1)
-  assert.equal(reports[0].sessionId, starts[0].sessionId)
-  assert.equal(reports[0].reporter, "U3")
-  assert.equal(reports[0].expectations, "change the description")
+  assert.equal(reports.callCount(), 1)
+  const [session, input] = reports.calls[0].arguments
+  assert.equal(session.id, starts[0].sessionId)
+  assert.deepEqual(input, { userId: teammate.id, expectations: "change the description", surface: "slack" })
 })
 
 test("a teammate’s failed sign-in renewal does not prompt the owner to link", async t => {
@@ -5529,27 +5537,56 @@ test("a restart after binding but before the first run recovers the thread once"
 })
 
 test("feedback reports identify a thread owner's expired sign-in to a linked teammate", async t => {
-  const { login, send, reply, store } = await sharedThread(t)
+  const reports = trackFeedback(t)
+  const { login, send, reply } = await sharedThread(t)
   const account = login.account.bind(login)
   t.mock.method(login, "account", async (...args: Parameters<typeof account>) => {
     if (args[0] === user.id) throw new SignInRequired()
     return account(...args)
   })
   assert.match((await send(reply("1701.101", "!feedback expected a fix", "U3")))!, /owner needs to reconnect/)
-  assert.deepEqual(await store.listSessionFeedback(), [])
+  assert.equal(reports.callCount(), 0)
 })
 
-test("retrying a Slack feedback delivery preserves the original snapshot and status", async t => {
-  const { send, reply, store } = await sharedThread(t)
+test("a retried Slack feedback delivery does not capture a second event", async t => {
+  const reports = trackFeedback(t)
+  const { send, reply } = await sharedThread(t)
   const report = reply("1701.101", "!feedback expected a fix", "U3")
   await send(report)
-  const [first] = await store.listSessionFeedback()
-  await store.updateSessionFeedback(first.id, { status: "triaged" })
-  await store.appendEvent(first.sessionId, null, "user_message", { text: "later" })
+  assert.equal(reports.callCount(), 1)
   await send(report)
-  assert.deepEqual(await store.listSessionFeedback(), [{ ...first, status: "triaged" }])
+  assert.equal(reports.callCount(), 1)
   await send(reply("1701.102", "!feedback expected a fix", "U3"))
-  assert.equal((await store.listSessionFeedback()).length, 2)
+  assert.equal(reports.callCount(), 2)
+})
+
+test("Slack records feedback delivery only after PostHog accepts it", async t => {
+  const { installation, store, send, reply } = await sharedThread(t)
+  const receipt = `slack:feedback:${installation}:C1:1701.101`
+  const report = reply("1701.101", "!feedback expected a fix", "U3")
+  const capture = t.mock.method(PostHogFeedback.prototype, "capture", async () => {
+    assert.equal(await store.hasWebhookDelivery(receipt), false)
+    return "sent"
+  })
+  capture.mock.mockImplementationOnce(async () => "failed")
+  assert.equal(await send(report), "Couldn’t send feedback to PostHog. Try again.")
+  assert.equal(await store.hasWebhookDelivery(receipt), false)
+  assert.equal(await send(report), "Thanks for your feedback.")
+  assert.equal(await store.hasWebhookDelivery(receipt), true)
+  assert.equal(capture.mock.callCount(), 2)
+})
+
+test("Slack acknowledges sent feedback even if saving the delivery receipt fails", async t => {
+  const reports = trackFeedback(t)
+  const { store, send, reply } = await sharedThread(t)
+  const record = store.recordWebhookDelivery.bind(store)
+  const receipts = t.mock.method(store, "recordWebhookDelivery", async (key: string) => {
+    if (key.startsWith("slack:feedback:")) throw new Error("Database unavailable")
+    return record(key)
+  })
+  assert.equal(await send(reply("1701.101", "!feedback expected a fix", "U3")), "Thanks for your feedback.")
+  assert.equal(reports.callCount(), 1)
+  assert.ok(receipts.mock.calls.some(call => call.arguments[0].startsWith("slack:feedback:")))
 })
 
 // The web app as each Slack identity sees it, over the shared thread the owner started.
@@ -5605,6 +5642,34 @@ test("a channel member opens a teammate's session but cannot change it", async t
   assert.equal(page.webMessages, true)
   assert.equal(page.webAnswers, true)
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
+})
+
+test("a channel participant can read the transcript but not the owner's local handoff", async t => {
+  const { owner, guest, store, sessions, id } = await sharedWeb(t)
+  const [run] = await store.listRuns(id)
+  const handoff = { runId: run.id, repository: "example/project", branch: "feature/local", base: "a".repeat(40), commit: "b".repeat(40) }
+  const patch = Buffer.from("saved patch")
+  await store.saveLocalHandoff(id, handoff, patch)
+  const url = sessions.localHandoffUrl(id, run.id)
+  const text = `[Download patch](${url})`
+  await store.appendEvent(id, run.id, "assistant_message", { text })
+
+  const ownerView = await owner("GET")
+  assert.equal(ownerView.statusCode, 200)
+  assert.deepEqual(ownerView.json().localHandoffs, [{ ...handoff, url }])
+  const downloadPath = `/git/handoffs/${run.id}`
+  const ownerDownload = await owner("GET", downloadPath)
+  assert.equal(ownerDownload.statusCode, 200)
+  assert.deepEqual(ownerDownload.rawPayload, patch)
+
+  for (const path of ["", "?metadataOnly=true"]) {
+    const response = await guest("GET", path)
+    assert.equal(response.statusCode, 200)
+    const view = response.json()
+    if (!path) assert.ok(view.events.some((event: { payload: { text?: string } }) => event.payload.text === text))
+    assert.equal(Object.hasOwn(view, "localHandoffs"), false)
+  }
+  assert.equal((await guest("GET", downloadPath)).statusCode, 404)
 })
 
 for (const [reason, change] of [

@@ -6,14 +6,16 @@ import { GitRepoName, RunSchema, SessionSchema, type OpenSessionPullRequest } fr
 import type { AuthUser } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { CredentialBroker } from "../credentials/broker.js"
+import { SecretBox } from "../workspace/messages.js"
 import { MemoryStore } from "../db/store.js"
 import type { GitHubAccess } from "../github.js"
 import { registerCredentialRoutes } from "../routes/credentials.js"
-import { registerGitProviderHook } from "../routes/git-providers.js"
+import { registerGitProviderHook, registerGitProviderRoutes } from "../routes/git-providers.js"
+import { signSessionToken } from "../auth/auth.js"
 import { PullRequestEvents } from "../runtime/pr-review-loop.js"
 import type { WatchEvent } from "../runtime/session-wakes.js"
 import { GitHubProvider, githubWebhooks } from "./github.js"
-import { GitLabProvider, gitlabWebhooks } from "./gitlab.js"
+import { GitLabProvider, gitlabWebhooks, normalizeGitLabUrl } from "./gitlab.js"
 import { GitProviderRegistry, repoKey } from "./registry.js"
 import { GitRouter } from "./router.js"
 
@@ -28,15 +30,8 @@ const webhookSecret = randomBytes(24).toString("hex")
 
 type Call = { method: string; path: string; auth: string | null; body: unknown }
 
-function gitlabFixture(options: { bot?: boolean; oauth?: boolean; now?: () => number } = {}) {
-  const config = {
-    ...loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: randomBytes(32).toString("hex") }),
-    gitlabUrl: `https://${HOST}`,
-    gitlabClientId: options.oauth === false ? undefined : "client-id",
-    gitlabClientSecret: options.oauth === false ? undefined : "client-secret",
-    gitlabBotToken: options.bot ? "bot-token" : undefined,
-    gitlabWebhookSecret: webhookSecret,
-  }
+async function gitlabFixture(options: { bot?: boolean; oauth?: boolean; configured?: boolean; now?: () => number } = {}) {
+  const config = loadConfig({ MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: randomBytes(32).toString("hex") })
   const store = new MemoryStore()
   const calls: Call[] = []
   const state = {
@@ -74,7 +69,7 @@ function gitlabFixture(options: { bot?: boolean; oauth?: boolean; now?: () => nu
       const page = Number(url.searchParams.get("page"))
       if (page === state.failingPage) return new Response("busy", { status: 503 })
       return Response.json([page === 1 ? state.project : { ...state.project, id: 7 + page, path_with_namespace: `${PROJECT}-${page}` }],
-        { headers: { "x-next-page": page < state.projectPages ? String(page + 1) : "" } })
+        { headers: { "x-next-page": page < state.failingPage ? String(page + 1) : (page < state.projectPages ? String(page + 1) : "") } })
     }
     if (url.pathname === project && method === "GET") return Response.json(state.project)
     if (url.pathname === `${project}/merge_requests` && method === "GET") {
@@ -97,6 +92,15 @@ function gitlabFixture(options: { bot?: boolean; oauth?: boolean; now?: () => nu
     assert.fail(`Unexpected GitLab request ${method} ${url.pathname}`)
   }) as typeof fetch
   const gitlab = new GitLabProvider(config, store, fetcher, options.now ?? Date.now)
+  if (options.configured !== false) {
+    await gitlab.admin.saveSettings({
+      url: `https://${HOST}`,
+      clientId: options.oauth === false ? null : "client-id",
+      clientSecret: options.oauth === false ? null : "client-secret",
+      botToken: options.bot ? "bot-token" : null,
+    })
+    await gitlab.admin.saveWebhookSecret(webhookSecret)
+  }
   const link = async () => {
     if (!await store.getUser("alice")) {
       await store.createUser({
@@ -104,7 +108,7 @@ function gitlabFixture(options: { bot?: boolean; oauth?: boolean; now?: () => nu
         disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
       })
     }
-    const authorize = new URL(gitlab.authorizeUrl(user, origin))
+    const authorize = new URL(await gitlab.authorizeUrl(user, origin))
     await gitlab.completeOAuth("code", authorize.searchParams.get("state")!, user, origin)
   }
   return { config, store, gitlab, calls, state, link, mr }
@@ -117,8 +121,8 @@ const input: OpenSessionPullRequest = {
 
 describe("GitLab provider", () => {
   it("links a user through OAuth and indexes their login", async () => {
-    const { gitlab, link, calls, store } = gitlabFixture()
-    const authorize = new URL(gitlab.authorizeUrl(user, origin))
+    const { gitlab, link, calls, store } = await gitlabFixture()
+    const authorize = new URL(await gitlab.authorizeUrl(user, origin))
     assert.equal(authorize.origin, `https://${HOST}`)
     assert.equal(authorize.searchParams.get("redirect_uri"), `${origin}/api/gitlab/oauth/callback`)
     await assert.rejects(gitlab.completeOAuth("code", "forged", user, origin), /expired/)
@@ -141,7 +145,7 @@ describe("GitLab provider", () => {
 
   it("refreshes an expiring user token once and falls back to the bot token only for user-or-app", async () => {
     let now = Date.now()
-    const { gitlab, link, state } = gitlabFixture({ bot: true, now: () => now })
+    const { gitlab, link, state } = await gitlabFixture({ bot: true, now: () => now })
     await assert.rejects(gitlab.token("alice", "linked-user"), /Connect your GitLab account/)
     assert.equal(await gitlab.token("alice", "user-or-app"), "bot-token")
     await link()
@@ -154,7 +158,7 @@ describe("GitLab provider", () => {
   })
 
   it("commits as the linked account, or the bot for unlinked users", async () => {
-    const { gitlab, link } = gitlabFixture({ bot: true })
+    const { gitlab, link } = await gitlabFixture({ bot: true })
     const bot = { name: "moyai-bot", email: `99-moyai-bot@users.noreply.${HOST}` }
     assert.deepEqual(await gitlab.credentials.commitIdentity!("alice"), bot)
     await link()
@@ -162,16 +166,161 @@ describe("GitLab provider", () => {
     assert.deepEqual(await gitlab.credentials.commitIdentity!(), bot)
   })
 
-  it("accepts only the https root of an instance as GITLAB_URL", () => {
-    const env = { MOYAI_AUTH_MODE: "accounts", MOYAI_SESSION_SECRET: randomBytes(32).toString("hex"), GITLAB_BOT_TOKEN: "bot-token" }
-    assert.equal(loadConfig(env).gitlabUrl, "https://gitlab.com")
-    assert.equal(loadConfig({ ...env, GITLAB_URL: `https://${HOST}/` }).gitlabUrl, `https://${HOST}/`)
+  it("accepts only the https root of an instance as the GitLab URL", () => {
+    assert.equal(normalizeGitLabUrl("https://gitlab.com"), "https://gitlab.com")
+    assert.equal(normalizeGitLabUrl(`https://${HOST}/`), `https://${HOST}`)
     // The sandbox only routes https://<host>/ through the relay, and repository keys have no room for a path prefix.
-    for (const bad of [`http://${HOST}`, `https://${HOST}/gitlab`]) assert.throws(() => loadConfig({ ...env, GITLAB_URL: bad }), /GITLAB_URL/, bad)
+    for (const bad of [`http://${HOST}`, `https://${HOST}/gitlab`, "not-a-url", `https://${HOST}/?a=1`]) {
+      assert.throws(() => normalizeGitLabUrl(bad), /https:\/\//, bad)
+    }
+  })
+
+  it("configures GitLab from the admin API without env vars and keeps secrets write-only", async () => {
+    const { store, gitlab } = await gitlabFixture({ configured: false })
+    assert.deepEqual(await gitlab.status("alice"), { configured: false })
+    assert.equal(await gitlab.host(), null)
+    assert.equal(await gitlab.webhookSecret(), null)
+
+    const apiConfig = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_SESSION_SECRET: randomBytes(32).toString("hex") })
+    const apiGitlab = new GitLabProvider(apiConfig, store)
+    const app = Fastify()
+    registerGitProviderRoutes(app, apiConfig, "gitlab", apiGitlab)
+    const adminUser = { id: "admin-1", name: "Admin", email: "admin@example.test", role: "admin" as const, teamId: "team-default" }
+    const memberUser = { id: "member-1", name: "Member", email: "member@example.test", role: "member" as const, teamId: "team-default" }
+    const adminAuth = { authorization: `Bearer ${signSessionToken(adminUser, apiConfig.sessionSecret)}` }
+    const memberAuth = { authorization: `Bearer ${signSessionToken(memberUser, apiConfig.sessionSecret)}` }
+
+    // Non-admins cannot read or modify GitLab admin settings.
+    assert.equal((await app.inject({ method: "GET", url: "/api/admin/integrations/gitlab", headers: memberAuth })).statusCode, 403)
+    assert.equal((await app.inject({
+      method: "PUT", url: "/api/admin/integrations/gitlab", headers: memberAuth,
+      payload: { url: `https://${HOST}`, botToken: "bot-token" },
+    })).statusCode, 403)
+
+    // Admin saves OAuth + bot token; response never echoes secrets.
+    const saved = await app.inject({
+      method: "PUT", url: "/api/admin/integrations/gitlab", headers: adminAuth,
+      payload: { url: `https://${HOST}/`, clientId: "client-id", clientSecret: "client-secret", botToken: "bot-token" },
+    })
+    assert.equal(saved.statusCode, 200)
+    assert.deepEqual(saved.json(), {
+      configured: true, url: `https://${HOST}`, clientId: "client-id",
+      hasClientSecret: true, hasBotToken: true, oauthCallbackUrl: "http://localhost:80/api/gitlab/oauth/callback",
+    })
+    assert.ok(!saved.body.includes("client-secret") && !saved.body.includes("bot-token"))
+    const rawStored = await store.getGatewayGrant("workspace:gitlab:settings")
+    assert.ok(rawStored && !rawStored.includes("client-secret") && !rawStored.includes("bot-token"))
+    assert.equal(await apiGitlab.host(), HOST)
+
+    // Partial update keeps saved secrets and can clear botToken explicitly.
+    const updated = await app.inject({
+      method: "PUT", url: "/api/admin/integrations/gitlab", headers: adminAuth,
+      payload: { url: `https://${HOST}`, clientId: "client-id", botToken: null },
+    })
+    assert.equal(updated.statusCode, 200)
+    assert.equal(updated.json().hasClientSecret, true)
+    assert.equal(updated.json().hasBotToken, false)
+
+    // Webhook secret generation, read, instance-change invalidation, and clear.
+    const generated = await app.inject({ method: "POST", url: "/api/admin/integrations/gitlab/webhook", headers: adminAuth })
+    assert.equal(generated.statusCode, 200)
+    assert.equal(generated.json().configured, true)
+    assert.equal(typeof generated.json().secret, "string")
+    assert.equal(await apiGitlab.webhookSecret(), generated.json().secret)
+
+    // Changing the GitLab instance URL requires fresh credentials (old secrets are never reused across hosts)
+    // and invalidates/clears the previous instance's webhook secret.
+    const rejectedSwitch = await app.inject({
+      method: "PUT", url: "/api/admin/integrations/gitlab", headers: adminAuth,
+      payload: { url: "https://gitlab-next.example.com", clientId: "client-id" },
+    })
+    assert.equal(rejectedSwitch.statusCode, 400)
+    assert.equal(await apiGitlab.host(), HOST)
+
+    const switched = await app.inject({
+      method: "PUT", url: "/api/admin/integrations/gitlab", headers: adminAuth,
+      payload: { url: "https://gitlab-next.example.com", clientId: "next-client-id", clientSecret: "next-client-secret" },
+    })
+    assert.equal(switched.statusCode, 200)
+    assert.equal(await apiGitlab.host(), "gitlab-next.example.com")
+    assert.equal(await apiGitlab.webhookSecret(), null)
+    const webhookAfterSwitch = await app.inject({ method: "GET", url: "/api/admin/integrations/gitlab/webhook", headers: adminAuth })
+    assert.equal(webhookAfterSwitch.statusCode, 200)
+    assert.equal(webhookAfterSwitch.json().configured, false)
+
+    // Legacy user links without a bound origin/clientId are ignored rather than sent to a new GitLab host or app.
+    const legacyBox = new SecretBox(apiConfig.sessionSecret, "moyai-gitlab-v1")
+    const aliceLinkKey = "workspace:gitlab:link:alice"
+    await store.updateGatewayGrant(aliceLinkKey, async () => legacyBox.seal(aliceLinkKey, {
+      token: "legacy-token", refreshToken: "legacy-refresh", expires: Date.now() + 3_600_000,
+      gitlabUserId: 1, username: "alice-gl",
+    }))
+    assert.equal((await apiGitlab.status("alice") as { connected: boolean }).connected, false)
+    assert.equal(await apiGitlab.userToken("alice"), undefined)
+
+    // A link bound to the current origin and clientId is active, and becomes disconnected if the OAuth app changes.
+    await store.updateGatewayGrant(aliceLinkKey, async () => legacyBox.seal(aliceLinkKey, {
+      token: "next-token", refreshToken: "next-refresh", expires: Date.now() + 3_600_000,
+      gitlabUserId: 1, username: "alice-gl", origin: "https://gitlab-next.example.com", clientId: "next-client-id",
+    }))
+    assert.equal((await apiGitlab.status("alice") as { connected: boolean }).connected, true)
+    assert.equal(await apiGitlab.userToken("alice"), "next-token")
+    // Host mismatch rejects credential and change lookups so tokens/requests for the new host never hit a previous host.
+    const oldRepo = { provider: "gitlab" as const, host: HOST, path: PROJECT }
+    await assert.rejects(apiGitlab.credentials.readToken("alice", oldRepo), /changed/)
+    assert.equal(await apiGitlab.credentials.writeToken("alice", oldRepo, "feature/x"), undefined)
+    await assert.rejects(apiGitlab.changes.details("alice", { repo: oldRepo, number: 1 }), /changed/)
+    await assert.rejects(apiGitlab.changes.forBranch("alice", oldRepo, "feature/x"), /changed/)
+    // Replacing the OAuth application ID on the same host requires a new client secret (does not reuse the old app's secret).
+    const rejectedAppRotate = await app.inject({
+      method: "PUT", url: "/api/admin/integrations/gitlab", headers: adminAuth,
+      payload: { url: "https://gitlab-next.example.com", clientId: "rotated-client-id" },
+    })
+    assert.equal(rejectedAppRotate.statusCode, 400)
+    // Providing the new app's secret succeeds and disconnects links created under the old app.
+    const rotatedApp = await app.inject({
+      method: "PUT", url: "/api/admin/integrations/gitlab", headers: adminAuth,
+      payload: { url: "https://gitlab-next.example.com", clientId: "rotated-client-id", clientSecret: "rotated-secret" },
+    })
+    assert.equal(rotatedApp.statusCode, 200)
+    assert.equal((await apiGitlab.status("alice") as { connected: boolean }).connected, false)
+    assert.equal(await apiGitlab.userToken("alice"), undefined)
+
+    // Undecryptable settings (e.g. rotated deployment session secret) degrade to unconfigured so admins can recover.
+    await store.updateGatewayGrant("workspace:gitlab:settings", async () => "corrupted-ciphertext")
+    assert.deepEqual(await apiGitlab.status("alice"), { configured: false })
+    const adminCorrupted = await app.inject({ method: "GET", url: "/api/admin/integrations/gitlab", headers: adminAuth })
+    assert.equal(adminCorrupted.statusCode, 200)
+    assert.equal(adminCorrupted.json().configured, false)
+    const recovered = await app.inject({
+      method: "PUT", url: "/api/admin/integrations/gitlab", headers: adminAuth,
+      payload: { url: "https://gitlab-next.example.com", clientId: "rotated-client-id", clientSecret: "rotated-secret" },
+    })
+    assert.equal(recovered.statusCode, 200)
+    assert.equal(recovered.json().configured, true)
+
+    // Regenerate on the new instance and clear explicitly.
+    const regenerated = await app.inject({ method: "POST", url: "/api/admin/integrations/gitlab/webhook", headers: adminAuth })
+    assert.equal(regenerated.statusCode, 200)
+    assert.equal(await apiGitlab.webhookSecret(), regenerated.json().secret)
+
+    const clearedWebhook = await app.inject({
+      method: "PUT", url: "/api/admin/integrations/gitlab/webhook", headers: adminAuth,
+      payload: { secret: null },
+    })
+    assert.equal(clearedWebhook.statusCode, 200)
+    assert.equal(clearedWebhook.json().configured, false)
+    assert.equal(await apiGitlab.webhookSecret(), null)
+
+    // Removing GitLab configuration resets status and routing immediately.
+    const removed = await app.inject({ method: "DELETE", url: "/api/admin/integrations/gitlab", headers: adminAuth })
+    assert.equal(removed.statusCode, 200)
+    assert.deepEqual(await apiGitlab.status("alice"), { configured: false })
+    assert.equal(await apiGitlab.host(), null)
   })
 
   it("lists projects as host-qualified repository keys that the shared schema accepts", async () => {
-    const { gitlab, link } = gitlabFixture()
+    const { gitlab, link } = await gitlabFixture()
     assert.deepEqual((await gitlab.repositories.catalog("alice")).repositories, [])
     await link()
     const { repositories } = await gitlab.repositories.catalog("alice")
@@ -182,7 +331,7 @@ describe("GitLab provider", () => {
   })
 
   it("opens a merge request after pushing, with attribution, and reuses an existing one", async () => {
-    const { gitlab, link, calls, state } = gitlabFixture()
+    const { gitlab, link, calls, state } = await gitlabFixture()
     await link()
     const pushed: string[] = []
     const opened = await gitlab.changes.open("alice", { ...input, draft: true }, async token => { pushed.push(token) })
@@ -207,11 +356,11 @@ describe("GitLab provider", () => {
     await assert.rejects(gitlab.changes.open("alice", { ...input, branch: "other", baseBranch: "missing" }, async () => assert.fail("pushed")), /base branch does not exist/)
     state.project = { ...state.project, permissions: { project_access: { access_level: 20 }, group_access: null } }
     await assert.rejects(gitlab.changes.open("alice", { ...input, branch: "other" }, async () => assert.fail("pushed")), /Developer access/)
-    assert.equal(await gitlab.credentials.writeToken("alice", gitlab.parseRepo(PROJECT)!, "feature/x"), undefined)
+    assert.equal(await gitlab.credentials.writeToken("alice", gitlab.parseRepo(PROJECT, HOST)!, "feature/x"), undefined)
   })
 
   it("lists every page of projects and keeps earlier pages when a later one fails", async () => {
-    const { gitlab, link, state } = gitlabFixture()
+    const { gitlab, link, state } = await gitlabFixture()
     await link()
     state.projectPages = 3
     const names = async () => (await gitlab.repositories.catalog("alice")).repositories.map(repository => repository.fullName)
@@ -223,31 +372,31 @@ describe("GitLab provider", () => {
   })
 
   it("ignores a fork's merge request that uses the same branch name", async () => {
-    const { gitlab, link, state, mr, calls } = gitlabFixture()
+    const { gitlab, link, state, mr, calls } = await gitlabFixture()
     await link()
     state.mergeRequests.push(mr(5, { source_branch: "feature/x", source_project_id: 99 }))
-    assert.equal((await gitlab.changes.forBranch("alice", gitlab.parseRepo(PROJECT)!, "feature/x")).openPullRequest, undefined)
+    assert.equal((await gitlab.changes.forBranch("alice", gitlab.parseRepo(PROJECT, HOST)!, "feature/x")).openPullRequest, undefined)
     const opened = await gitlab.changes.open("alice", { ...input, updateExisting: true, updateDescription: true }, async () => {})
     assert.equal(opened.url, `https://${HOST}/${PROJECT}/-/merge_requests/12`)
     assert.ok(!calls.some(call => call.method === "PUT"))
   })
 
   it("maps merge request details and branch status", async () => {
-    const { gitlab, link, state, mr } = gitlabFixture()
+    const { gitlab, link, state, mr } = await gitlabFixture()
     await link()
-    const ref = { repo: gitlab.parseRepo(PROJECT)!, number: 12 }
+    const ref = { repo: gitlab.parseRepo(PROJECT, HOST)!, number: 12 }
     assert.deepEqual(await gitlab.changes.details("alice", ref), { state: "open", mergeable: true, mergeableState: "mergeable", headSha: NEXT })
     state.mergeRequests.push({ ...mr(12), source_branch: "feature/x" })
     assert.deepEqual(await gitlab.changes.forBranch("alice", ref.repo, "feature/x"), {
       defaultBranch: "main", openPullRequest: { url: `https://${HOST}/${PROJECT}/-/merge_requests/12`, baseBranch: "main", commit: SHA },
     })
-    assert.deepEqual(gitlab.changes.urlToRef(`https://${HOST}/${PROJECT}/-/merge_requests/12`), ref)
-    assert.equal(gitlab.changes.urlToRef(`https://evil.example/${PROJECT}/-/merge_requests/12`), undefined)
+    assert.deepEqual(await gitlab.changes.urlToRef(`https://${HOST}/${PROJECT}/-/merge_requests/12`), ref)
+    assert.equal(await gitlab.changes.urlToRef(`https://evil.example/${PROJECT}/-/merge_requests/12`), undefined)
   })
 })
 
 describe("GitLab webhooks", () => {
-  const hooks = gitlabWebhooks(HOST)
+  const hooks = gitlabWebhooks(async () => HOST)
   const project = { path_with_namespace: PROJECT }
   const ref = { repo: { provider: "gitlab" as const, host: HOST, path: PROJECT }, number: 12 }
 
@@ -259,37 +408,37 @@ describe("GitLab webhooks", () => {
     assert.equal(hooks.eventName({ "x-gitlab-event": "Note Hook" }), "Note Hook")
   })
 
-  it("normalizes merge request, note, pipeline and job events", () => {
+  it("normalizes merge request, note, pipeline and job events", async () => {
     const mrHook = (attrs: Record<string, unknown>) => hooks.normalize("Merge Request Hook", {
       object_kind: "merge_request", project, object_attributes: { iid: 12, last_commit: { id: SHA }, ...attrs },
     })
-    assert.deepEqual(mrHook({ action: "merge" }), [{ type: "change.closed", ref, headSha: SHA, merged: true }])
-    assert.deepEqual(mrHook({ action: "close" }), [{ type: "change.closed", ref, headSha: SHA, merged: false }])
-    assert.deepEqual(mrHook({ action: "update", oldrev: NEXT }), [{ type: "change.updated", ref, headSha: SHA, action: "synchronize" }])
-    assert.deepEqual(mrHook({ action: "update" }), [])
-    assert.deepEqual(mrHook({ action: "open" }), [])
+    assert.deepEqual(await mrHook({ action: "merge" }), [{ type: "change.closed", ref, headSha: SHA, merged: true }])
+    assert.deepEqual(await mrHook({ action: "close" }), [{ type: "change.closed", ref, headSha: SHA, merged: false }])
+    assert.deepEqual(await mrHook({ action: "update", oldrev: NEXT }), [{ type: "change.updated", ref, headSha: SHA, action: "synchronize" }])
+    assert.deepEqual(await mrHook({ action: "update" }), [])
+    assert.deepEqual(await mrHook({ action: "open" }), [])
 
     const note = (attrs: Record<string, unknown>, extra: Record<string, unknown> = {}) => hooks.normalize("Note Hook", {
       object_kind: "note", project, user: { username: "alice.dev" }, merge_request: { iid: 12 },
       object_attributes: { note: "please fix", noteable_type: "MergeRequest", ...attrs }, ...extra,
     })
-    assert.deepEqual(note({}), [{ type: "change.comment", ref, author: "alice.dev", body: "please fix", commitSha: undefined, trusted: true }])
-    assert.deepEqual(note({ system: true }), [])
-    assert.deepEqual(note({ noteable_type: "Issue" }), [])
-    assert.deepEqual(note({ note: "  " }), [])
+    assert.deepEqual(await note({}), [{ type: "change.comment", ref, author: "alice.dev", body: "please fix", commitSha: undefined, trusted: true }])
+    assert.deepEqual(await note({ system: true }), [])
+    assert.deepEqual(await note({ noteable_type: "Issue" }), [])
+    assert.deepEqual(await note({ note: "  " }), [])
 
     const pipeline = (status: string, mr: unknown = { iid: 12 }) => hooks.normalize("Pipeline Hook", {
       object_kind: "pipeline", project, merge_request: mr, object_attributes: { status, sha: SHA },
     })
-    assert.deepEqual(pipeline("failed"), [{
+    assert.deepEqual(await pipeline("failed"), [{
       type: "checks.completed", repo: ref.repo, headSha: SHA, conclusion: "failure", name: "GitLab pipeline", changes: [12],
     }])
-    assert.equal(pipeline("success", null)[0]?.type, "checks.completed")
-    assert.deepEqual(pipeline("running"), [])
-    assert.deepEqual(hooks.normalize("Job Hook", {
+    assert.equal((await pipeline("success", null))[0]?.type, "checks.completed")
+    assert.deepEqual(await pipeline("running"), [])
+    assert.deepEqual(await hooks.normalize("Job Hook", {
       object_kind: "build", sha: SHA, build_name: "lint", build_status: "success", project,
     }), [{ type: "checks.completed", repo: ref.repo, headSha: SHA, conclusion: "success", name: "lint", checkName: "lint", changes: [] }])
-    assert.deepEqual(hooks.normalize("Push Hook", { object_kind: "push" }), [])
+    assert.deepEqual(await hooks.normalize("Push Hook", { object_kind: "push" }), [])
   })
 
   it("leaves GitHub payload translation unchanged", () => {
@@ -301,7 +450,7 @@ describe("GitLab webhooks", () => {
 
 describe("GitLab through the shared engine", () => {
   async function hookFixture() {
-    const fixture = gitlabFixture({ bot: true })
+    const fixture = await gitlabFixture({ bot: true })
     await fixture.link()
     const notifications: WatchEvent[] = []
     const github = {
@@ -361,20 +510,20 @@ describe("GitLab through the shared engine", () => {
       object_attributes: { iid: 12, action: "merge", last_commit: { id: NEXT } },
     }, "m-2")
     assert.equal((await store.getSessionPullRequest(KEY, 12))?.status, "merged")
-    assert.equal(repoKey(gitlab.parseRepo(PROJECT)!), KEY)
+    assert.equal(repoKey(gitlab.parseRepo(PROJECT, HOST)!), KEY)
   })
 
   it("routes repository keys to the right provider", async () => {
-    const { gitlab } = gitlabFixture()
+    const { gitlab } = await gitlabFixture()
     const githubCalls: string[] = []
     const github = {
       sessionPullRequestDetails: async (_user: string, repository: string) => { githubCalls.push(repository); return {} },
     } as unknown as GitHubAccess
     const router = new GitRouter(github, [gitlab])
-    assert.equal(router.registry.resolve("Org/Repo")?.provider.id, "github")
-    assert.equal(router.registry.resolve(KEY)?.provider.id, "gitlab")
-    assert.equal(router.registry.resolve(KEY)?.repo.path, PROJECT)
-    assert.equal(router.registry.resolve("other.example.com/a/b"), undefined)
+    assert.equal((await router.registry.resolve("Org/Repo"))?.provider.id, "github")
+    assert.equal((await router.registry.resolve(KEY))?.provider.id, "gitlab")
+    assert.equal((await router.registry.resolve(KEY))?.repo.path, PROJECT)
+    assert.equal(await router.registry.resolve("other.example.com/a/b"), undefined)
     await router.sessionPullRequestDetails("alice", "Org/Repo", 1)
     assert.deepEqual(githubCalls, ["Org/Repo"])
   })
@@ -382,7 +531,7 @@ describe("GitLab through the shared engine", () => {
 
 describe("GitLab through the git relay", () => {
   async function relayFixture() {
-    const { config, store, gitlab, link } = gitlabFixture()
+    const { config, store, gitlab, link } = await gitlabFixture()
     await link()
     const broker = new CredentialBroker(config, store, {} as GitHubAccess, {} as never, undefined,
       new GitProviderRegistry([new GitHubProvider({} as GitHubAccess), gitlab]))
@@ -401,7 +550,7 @@ describe("GitLab through the git relay", () => {
 
   it("rewrites the GitLab host to the relay and proxies reads with the user's OAuth token", async t => {
     const { broker, session, run } = await relayFixture()
-    const relay = broker.github.gitRelay(session, run, [KEY, "org/repo", "other.example.com/a/b"])!
+    const relay = (await broker.github.gitRelay(session, run, [KEY, "org/repo", "other.example.com/a/b"]))!
     assert.deepEqual(relay.hosts, [HOST])
     const fetch = t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       assert.equal(url.href, `https://${HOST}/${PROJECT}.git/info/refs?service=git-upload-pack`)
@@ -417,7 +566,7 @@ describe("GitLab through the git relay", () => {
 
   it("pushes only the granted ref through the relay", async t => {
     const { broker, session, run } = await relayFixture()
-    const { url, capability } = broker.github.gitPushRelay(session, input, run)
+    const { url, capability } = await broker.github.gitPushRelay(session, input, run)
     assert.equal(new URL(url).pathname, `/api/internal/git/${KEY}.git`)
     const command = `${"0".repeat(40)} ${input.commit} refs/heads/${input.branch}\0report-status`
     const pack = Buffer.from((Buffer.byteLength(command) + 4).toString(16).padStart(4, "0") + command + "0000PACK")

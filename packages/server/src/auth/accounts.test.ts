@@ -121,6 +121,33 @@ describe("accounts, roles and settings", () => {
     assert.equal(me.sessionPreference, null)
   })
 
+  it("saves personal preferences per account and lets only admins set organization instructions", async t => {
+    const { call, cookieFrom } = await moyai(t)
+    const cookie = "__Host-moyai_account"
+    const admin = cookieFrom(await call("POST", "/api/auth/setup", {}, { name: "Ada", email: "ada@example.test", password: adminPassword }), cookie)
+    const created = await call("POST", "/api/admin/users", admin,
+      { name: "Grace", email: "grace@example.test", role: "member", password: memberPassword })
+    const member = cookieFrom(await call("POST", "/api/auth/password", {}, { email: "grace@example.test", password: memberPassword }), cookie)
+    const adminId = (await call("GET", "/api/me", admin)).json().user.id
+    const accountId = created.json().user.id
+    const save = (text: string | null, id = accountId) => call("PUT", "/api/me/response-preference", member, { accountId: id, text })
+    assert.equal((await save("Short replies", adminId)).statusCode, 409)
+    assert.equal((await save("x".repeat(4001))).statusCode, 400)
+    assert.deepEqual((await save("  Short replies  ")).json(), { responsePreference: "Short replies" })
+    assert.equal((await call("GET", "/api/me", member)).json().responsePreference, "Short replies")
+    assert.equal((await call("GET", "/api/me", admin)).json().responsePreference, null)
+    assert.deepEqual((await save("  ")).json(), { responsePreference: null })
+    assert.equal((await call("GET", "/api/me", member)).json().responsePreference, null)
+
+    const path = "/api/admin/settings/organization-instructions"
+    assert.equal((await call("GET", path)).statusCode, 401)
+    assert.equal((await call("PUT", path, member, { text: "Cite sources" })).statusCode, 403)
+    assert.deepEqual((await call("GET", path, admin)).json(), { text: null })
+    assert.deepEqual((await call("PUT", path, admin, { text: "Cite sources" })).json(), { text: "Cite sources" })
+    assert.deepEqual((await call("GET", path, admin)).json(), { text: "Cite sources" })
+    assert.deepEqual((await call("PUT", path, admin, { text: null })).json(), { text: null })
+  })
+
   it("hands a signed-in browser's session to the desktop app and nobody else", async t => {
     const { app, call, cookieFrom } = await moyai(t)
     const cookie = "__Host-moyai_account"
@@ -616,8 +643,10 @@ describe("accounts, roles and settings", () => {
     let restricted = false
     let beforeValidation: (() => Promise<void>) | undefined
     let last = ""
+    let lastSignal: RequestInit["signal"]
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       last = new Headers(init.headers).get("authorization") ?? ""
+      lastSignal = init.signal
       if (beforeValidation) await beforeValidation()
       if (last !== "Bearer " + first && last !== "Bearer " + second) return new Response(null, { status: 401 })
       if (String(url).endsWith("/key/info")) return Response.json({ info: { user_id: "owner", team_id: team ? "team" : null, allowed_routes: restricted ? ["llm_api_routes"] : [] } })
@@ -663,6 +692,17 @@ describe("accounts, roles and settings", () => {
     await login.request(user.id, "/v1/models", {}, turn.revision)
     assert.ok(last === "Bearer " + first)
     current.mock.restore()
+    const signal = new AbortController().signal
+    const events: string[] = []
+    const onUpstreamRequest = () => {
+      events.push("start")
+      return { signal, finish: () => { events.push("finish") } }
+    }
+    await assert.rejects(login.request(user.id, "//invalid path", {}, turn.revision, onUpstreamRequest), { statusCode: 503 })
+    assert.deepEqual(events, [])
+    assert.equal((await login.request(user.id, "/v1/models", {}, turn.revision, onUpstreamRequest)).status, 200)
+    assert.equal(lastSignal, signal)
+    assert.deepEqual(events, ["start", "finish"])
     const access = await new LiteLLMGateway(config, login, gateway).runnerAccess(user.id, "turn", "", true)
     assert.ok(access.skills?.management)
     assert.ok(!JSON.stringify(access).includes(first))
@@ -1090,6 +1130,37 @@ describe("accounts, roles and settings", () => {
       assert.throws(() => settings.request(http, path, {}), { statusCode: 503 })
     }
     assert.equal(urls.length, 2)
+  })
+
+  it("starts the upstream hook only after validating the configured gateway request", async t => {
+    const store = new MemoryStore()
+    const { id } = await new Accounts(config, store).setup({
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    })
+    const settings = new GatewaySettings(config, store)
+    const login = new AccountLogin(config, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+    const signal = new AbortController().signal
+    const events: string[] = []
+    const onUpstreamRequest = () => {
+      events.push("start")
+      return { signal, finish: () => { events.push("finish") } }
+    }
+    const networkError = new Error("network failure")
+    let fail = false
+    t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
+      assert.equal(init.signal, signal)
+      events.push("fetch")
+      if (fail) throw networkError
+      return Response.json({})
+    })
+    await settings.save({ url: gatewayUrl, method: "service-account", token: randomUUID() })
+    await assert.rejects(login.request(id, "//invalid path", {}, undefined, onUpstreamRequest), { statusCode: 503 })
+    assert.deepEqual(events, [])
+    assert.equal((await login.request(id, "/v1/models", {}, undefined, onUpstreamRequest)).status, 200)
+    assert.deepEqual(events.splice(0), ["start", "fetch", "finish"])
+    fail = true
+    await assert.rejects(login.request(id, "/v1/models", {}, undefined, onUpstreamRequest), networkError)
+    assert.deepEqual(events, ["start", "fetch", "finish"])
   })
 
   it("configures SSO in Settings and adds identity provider users as members of their LiteLLM team", async (t) => {

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import { getRequestUser } from "../auth/auth.js"
@@ -16,7 +16,18 @@ const callbackQuery = z.object({
   error: z.string().optional(),
 })
 
-/** Account linking for a non-GitHub provider. Registered whether or not it is configured so the UI can show its status. */
+const adminSettingsSchema = z.object({
+  url: z.string().trim().min(1).max(512),
+  clientId: z.string().trim().max(256).nullable().optional(),
+  clientSecret: z.string().trim().max(512).nullable().optional(),
+  botToken: z.string().trim().max(512).nullable().optional(),
+})
+
+const webhookSettingsSchema = z.object({
+  secret: z.string().trim().min(1).max(1024).nullable(),
+})
+
+/** Account linking and admin configuration for a non-GitHub provider. */
 export function registerGitProviderRoutes(app: FastifyInstance, config: AppConfig, id: GitProviderId, provider: GitProvider | undefined): void {
   const account = provider?.account
   app.get(`/api/${id}/status`, async (request, reply) => {
@@ -39,7 +50,7 @@ export function registerGitProviderRoutes(app: FastifyInstance, config: AppConfi
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     try {
-      return reply.redirect(account.authorizeUrl(user, requestOrigin(request, config)))
+      return reply.redirect(await account.authorizeUrl(user, requestOrigin(request, config)))
     } catch (error) {
       return reply.redirect(failed(error))
     }
@@ -64,6 +75,100 @@ export function registerGitProviderRoutes(app: FastifyInstance, config: AppConfi
     await account.disconnect(user.id)
     return { ok: true }
   })
+
+  const admin = provider.admin
+  if (!admin) return
+  const settingsPath = `/api/admin/integrations/${id}`
+  const webhookSettingsPath = `${settingsPath}/webhook`
+
+  app.get(settingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: `Only a Moyai administrator can configure ${provider.label}.` })
+    return {
+      ...await admin.settings(),
+      oauthCallbackUrl: `${requestOrigin(request, config)}/api/${id}/oauth/callback`,
+    }
+  })
+
+  app.put(settingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: `Only a Moyai administrator can configure ${provider.label}.` })
+    const body = adminSettingsSchema.safeParse(request.body)
+    if (!body.success) {
+      return reply.status(400).send({ error: `Enter the ${provider.label} instance URL and either an OAuth application or a bot token.` })
+    }
+    try {
+      const saved = await admin.saveSettings(body.data)
+      return {
+        ...saved,
+        oauthCallbackUrl: `${requestOrigin(request, config)}/api/${id}/oauth/callback`,
+      }
+    } catch (error) {
+      if (error instanceof GitHubAccessError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
+
+  app.delete(settingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: `Only a Moyai administrator can configure ${provider.label}.` })
+    try {
+      await admin.clearSettings()
+      return { ok: true }
+    } catch (error) {
+      if (error instanceof GitHubAccessError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
+
+  app.get(webhookSettingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: `Only a Moyai administrator can configure ${provider.label}.` })
+    return {
+      configured: Boolean(await provider.webhookSecret()),
+      url: `${requestOrigin(request, config)}${provider.webhooks.path}`,
+    }
+  })
+
+  app.put(webhookSettingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: `Only a Moyai administrator can configure ${provider.label}.` })
+    const body = webhookSettingsSchema.safeParse(request.body)
+    if (!body.success) return reply.status(400).send({ error: `Enter a ${provider.label} webhook secret or explicitly clear it.` })
+    try {
+      await admin.saveWebhookSecret(body.data.secret)
+      return {
+        configured: body.data.secret !== null,
+        url: `${requestOrigin(request, config)}${provider.webhooks.path}`,
+      }
+    } catch (error) {
+      if (error instanceof GitHubAccessError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
+
+  app.post(webhookSettingsPath, async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.status(401).send({ error: "Not authenticated" })
+    if (user.role !== "admin") return reply.status(403).send({ error: `Only a Moyai administrator can configure ${provider.label}.` })
+    const secret = randomBytes(32).toString("hex")
+    try {
+      await admin.saveWebhookSecret(secret)
+      return reply.header("Cache-Control", "no-store").send({
+        configured: true,
+        url: `${requestOrigin(request, config)}${provider.webhooks.path}`,
+        secret,
+      })
+    } catch (error) {
+      if (error instanceof GitHubAccessError) return reply.status(error.statusCode).send({ error: error.message })
+      throw error
+    }
+  })
 }
 
 /** Webhook for change tracking and session watches on a non-GitHub provider, e.g. POST /hooks/gitlab. */
@@ -72,7 +177,8 @@ export function registerGitProviderHook(app: FastifyInstance, store: Store, even
   void app.register(async hooks => {
     const rawBodies = captureWebhookBodies(hooks)
     hooks.post(webhooks.path, async (request, reply) => {
-      const secret = await provider.webhookSecret()
+      const binding = provider.webhookBinding ? await provider.webhookBinding() : null
+      const secret = binding?.secret ?? (provider.webhookBinding ? null : await provider.webhookSecret())
       if (!secret) return reply.status(503).send({ error: "This trigger's request verification is not configured." })
       if (!webhooks.verify(request.headers, rawBodies.get(request), secret)) {
         return reply.status(401).send({ error: "Invalid trigger credentials or signature." })
@@ -88,7 +194,7 @@ export function registerGitProviderHook(app: FastifyInstance, store: Store, even
         return reply.status(200).send({ ok: true, deduplicated: true, deliveryId })
       }
       try {
-        const result = await events.handleEvents(webhooks.normalize(event, body as Record<string, unknown>), deliveryId)
+        const result = await events.handleEvents(await webhooks.normalize(event, body as Record<string, unknown>, binding?.host), deliveryId)
         return { ok: true, deduplicated: false, deliveryId, ...result }
       } catch {
         // Release the claim so a redelivery is processed, not deduplicated.

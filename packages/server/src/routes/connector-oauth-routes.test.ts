@@ -182,6 +182,7 @@ describe("connector OAuth routes", () => {
       `/api/integrations/connectors/oauth/callback?code=code-1&state=${encodeURIComponent(sealedState)}`, admin)
     assert.equal(callback.statusCode, 200)
     assert.match(callback.body, /Linear connected/)
+    assert.match(callback.body, /href="https:\/\/moyai\.example\.test\/connectors">Back to Connectors/)
     assert.equal(state.exchanges[0]?.get("code"), "code-1")
     assert.equal(state.exchanges[0]?.get("grant_type"), "authorization_code")
     assert.ok(state.exchanges[0]?.get("code_verifier"))

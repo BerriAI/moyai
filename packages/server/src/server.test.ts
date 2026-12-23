@@ -1,4 +1,5 @@
 import { workspaceOutput } from "./workspace/output.js"
+import { writeOrganizationInstructions, writeResponsePreference, writeTeamInstructions } from "./response-preferences.js"
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
@@ -32,7 +33,8 @@ import {
   formatInlineHandoffTranscript,
   formatSwitchedSessionTitle,
 } from "./runtime/lifecycle.js"
-import { createSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { createSandboxProvider, OpenSandboxProvider, type SandboxProvider } from "./runtime/opensandbox.js"
+import { LocalWarmSlots } from "./runtime/warm-slots.js"
 import { CHECKPOINT_TRANSFER_TIMEOUT_MS } from "./runtime/checkpoint-postgres.js"
 import {
   CHECKPOINT_LEASE_RENEWAL_WINDOW_MS, CHECKPOINT_RECOVERY_MARGIN_MS, checkpointAbandonedAfterMs, checkpointRunnerBudgetMs,
@@ -41,7 +43,7 @@ import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { registerStaticWeb } from "./static-web.js"
 
-it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
+it("serves readiness without connecting the Temporal worker until the pool controller is ready", async t => {
   const config = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_AUTH_MODE: "dev",
@@ -50,7 +52,7 @@ it("serves readiness without connecting the Temporal worker until the reserve is
   })
   const store = new PostgresStore("postgresql://localhost/postgres")
   t.mock.method(store, "init", async () => {})
-  const connect = t.mock.method(NativeConnection, "connect", async () => assert.fail("worker started before the reserve"))
+  const connect = t.mock.method(NativeConnection, "connect", async () => assert.fail("worker started before the controller"))
   const sandboxes: SandboxProvider = {
     connect: async () => assert.fail("unexpected sandbox connection"),
     allocate: async () => assert.fail("unexpected allocation"),
@@ -58,7 +60,7 @@ it("serves readiness without connecting the Temporal worker until the reserve is
     release: async () => assert.fail("unexpected release"),
     status: () => assert.fail("unexpected pool status"),
     close: async () => {},
-    ready: async () => false,
+    controllerReady: async () => false,
   }
   const server = await createServer({ config, store, sandboxes })
   try {
@@ -71,7 +73,7 @@ it("serves readiness without connecting the Temporal worker until the reserve is
   assert.equal(connect.mock.callCount(), 0)
 })
 
-it("does not report readiness until the Temporal worker starts after the reserve is ready", { timeout: 5000 }, async t => {
+it("does not report readiness until the Temporal worker starts after the pool controller is ready", { timeout: 5000 }, async t => {
   const config = loadConfig({
     MOYAI_CHECKPOINT_STORAGE: "local",
     MOYAI_AUTH_MODE: "dev",
@@ -102,7 +104,7 @@ it("does not report readiness until the Temporal worker starts after the reserve
     release: async () => assert.fail("unexpected release"),
     status: () => assert.fail("unexpected pool status"),
     close: async () => {},
-    ready: async () => ready,
+    controllerReady: async () => ready,
   }
   const server = await createServer({ config, store, sandboxes })
   try {
@@ -126,6 +128,56 @@ it("does not report readiness until the Temporal worker starts after the reserve
     workerCreated()
     await server.close()
   }
+})
+
+it("starts polling and serves readiness before the replacement reserve has any warm runners", { timeout: 5000 }, async t => {
+  const config = loadConfig({
+    MOYAI_CHECKPOINT_STORAGE: "local",
+    MOYAI_AUTH_MODE: "dev",
+    OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+    MOYAI_OPENSANDBOX_READY_RESERVE: "20",
+  })
+  const store = new PostgresStore("postgresql://localhost/postgres")
+  t.mock.method(store, "init", async () => {})
+  t.mock.method(store, "pendingCommands", async () => [])
+  t.mock.method(store, "turnRecoveryCandidates", async () => [])
+  t.mock.method(store, "leaseDeliveredTurns", async () => [])
+  t.mock.method(store, "pendingSchedules", async () => [])
+  t.mock.method(NativeConnection, "connect", async () => ({ close: async () => {} }) as NativeConnection)
+  const run = t.mock.fn(async () => {})
+  t.mock.method(Worker, "create", async () => ({ run, getState: () => "STOPPED" }) as unknown as Worker)
+
+  const slots = new LocalWarmSlots()
+  let finishReconciliation!: (slots: []) => void
+  const reconciliation = new Promise<[]>(resolve => { finishReconciliation = resolve })
+  let failRefill = false
+  t.mock.method(slots, "trim", async () => {
+    if (failRefill) throw new Error("slot store unavailable")
+    return reconciliation
+  })
+  const reserve = t.mock.method(slots, "reserve", async (_size: number) => undefined)
+  const sandboxes = new OpenSandboxProvider(config, undefined, slots)
+  const server = await createServer({ config, store, sandboxes })
+  try {
+    assert.equal((await server.app.inject("/readyz")).statusCode, 503)
+    assert.equal(run.mock.callCount(), 0)
+    finishReconciliation([])
+    const deadline = Date.now() + 2000
+    while (!run.mock.callCount() && Date.now() < deadline) await delay(10)
+    assert.equal((await sandboxes.status()).warmAvailable, 0)
+    assert.equal(reserve.mock.calls[0]?.arguments[0], 20)
+    assert.equal((await server.app.inject("/readyz")).statusCode, 200)
+    assert.equal(run.mock.callCount(), 1)
+    failRefill = true
+    const failureDeadline = Date.now() + 2000
+    while (!(await sandboxes.status()).warmRefillError && Date.now() < failureDeadline) await delay(10)
+    assert.equal((await sandboxes.status()).warmRefillError, "prepare_failed")
+    assert.equal((await server.app.inject("/readyz")).statusCode, 200)
+  } finally {
+    finishReconciliation([])
+    await server.close()
+  }
+  assert.equal(await sandboxes.controllerReady(), false)
 })
 
 for (const phase of ["reserve readiness", "Temporal connection", "Temporal worker creation", "worker readiness"] as const) {
@@ -181,7 +233,7 @@ for (const phase of ["reserve readiness", "Temporal connection", "Temporal worke
       release: async () => assert.fail("unexpected release"),
       status: () => assert.fail("unexpected pool status"),
       close: async () => { cleanup.push("sandboxes") },
-      ready: async () => {
+      controllerReady: async () => {
         readinessChecks++
         if (phase === "reserve readiness" || (phase === "worker readiness" && readinessChecks === 2)) {
           entered()
@@ -410,6 +462,7 @@ describe("built web delivery", () => {
     const { server, html } = await fixture(t)
     for (const url of [
       "/board?view=attention", "/bots", "/automations?filter=paused", "/skills", "/integrations?tab=triggers",
+      "/connectors?q=tickets", "/settings/automation-triggers", "/connections", "/settings/connections?provider=github&view=account",
       "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz",
     ]) {
       const response = await server.app.inject({ url })
@@ -1838,7 +1891,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const metadata = (
         await server.app.inject({ method: "GET", url: `/api/sessions/${session.id}?metadataOnly=true` })
       ).json()
-      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [] })
+      assert.deepEqual(metadata, { session: detail.session, approvals: detail.approvals, events: [], runs: [], localHandoffs: [] })
 
       const box = new SecretBox(config.sessionSecret)
       const bindings: Record<string, object> = {
@@ -2540,10 +2593,28 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.deepEqual(call?.payload.details, { output: "[REDACTED]" })
   })
 
+  it("includes local handoff instructions for an owner with only a non-GitHub catalog", async t => {
+    const { server, runnerRequests, createSource } = await harnessSwitchFixture(t)
+    const catalogPrompt = "[GitLab repositories]"
+    t.mock.method(server.orchestrator.credentials.github, "context", async () => ({
+      promptPrefix: catalogPrompt,
+      repositories: ["gitlab.com/example/project"],
+      workspaceFiles: {},
+      env: {},
+    }))
+    const prompt = "Make local-only changes"
+    await createSource(prompt)
+    const submitted = runnerRequests.get(`${catalogPrompt}\n\n${prompt}`)
+    assert.ok(submitted?.delegation)
+    assert.match(submitted.workspaceInstructions ?? "", /export_local_handoff.*exact base commit and full HEAD SHA/)
+  })
+
   it("offers PR handoff to a linked participant without a repository catalog", async t => {
     const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
     const sessionId = await createSource("Start on the requester's account")
-    assert.equal(runnerRequests.get("Start on the requester's account")?.delegation, undefined)
+    const ownerTurn = runnerRequests.get("Start on the requester's account")
+    assert.ok(ownerTurn?.delegation)
+    assert.match(ownerTurn.workspaceInstructions ?? "", /export_local_handoff/)
     const owner = (await server.store.getSession(sessionId))!.userId
     const participant = crypto.randomUUID()
     const prompt = "Request approval from the original requester"
@@ -2555,7 +2626,43 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.ok(submitted)
     assert.equal(submitted.initiatorUserId, participant)
     assert.ok(submitted.delegation)
+    assert.doesNotMatch(submitted.workspaceInstructions ?? "", /export_local_handoff/)
     assert.equal(submitted.orchestration, undefined)
+  })
+
+  it("applies the sender's saved preferences, not the session owner's", async t => {
+    const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start on the owner's account")
+    const owner = (await server.store.getSession(sessionId))!.userId
+    const participant = crypto.randomUUID()
+    await writeOrganizationInstructions(server.store, "Link the ticket in every pull request.")
+    await writeResponsePreference(server.store, owner, "Reply to me in under 25 words.")
+    await writeResponsePreference(server.store, participant, "Reply to me in French.")
+    await server.store.createUser({
+      id: participant, email: "participant@example.test", name: "Participant", role: "member", teamId: "team-beta",
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    await writeTeamInstructions(server.store, "team-alpha", "Tag the on-call in incident summaries.")
+    await writeTeamInstructions(server.store, "team-beta", "Write summaries in German.")
+    const sent = async (prompt: string, initiator?: { userId: string; source: "web" | "slack" }) => {
+      const { run } = await server.orchestrator.startTurn({ sessionId, userId: owner, teamId: "team-alpha", prompt, initiator })
+      await waitForTurn(sessionId, run.id, "completed")
+      const request = [...runnerRequests.values()].find(turn => turn.prompt.endsWith(prompt))
+      assert.ok(request)
+      assert.match(request.prompt, /organization's admins[^\n]*\nLink the ticket in every pull request\./)
+      return request.prompt
+    }
+    const fromOwner = await sent("Owner asks", { userId: owner, source: "web" })
+    assert.match(fromOwner, /person who sent this message[^\n]*\nReply to me in under 25 words\./)
+    assert.ok(!fromOwner.includes("French"))
+    assert.ok(fromOwner.includes("Tag the on-call") && !fromOwner.includes("German"))
+    const fromParticipant = await sent("Participant asks", { userId: participant, source: "slack" })
+    assert.match(fromParticipant, /person who sent this message[^\n]*\nReply to me in French\./)
+    assert.ok(!fromParticipant.includes("25 words"))
+    assert.ok(fromParticipant.includes("German") && !fromParticipant.includes("Tag the on-call"))
+    const unattended = await sent("Nobody asks")
+    assert.ok(!unattended.includes("person who sent this message"))
+    assert.ok(!unattended.includes("Tag the on-call") && !unattended.includes("German"))
   })
 
   it("retries a failed handoff notice without duplicating the requested action", async t => {

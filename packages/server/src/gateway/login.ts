@@ -9,6 +9,7 @@ import type { Store } from "../db/store.js"
 import type { GatewayAppOptions } from "./app-options.js"
 import { gatewayRoot, loopback, signInEndpoint } from "./url.js"
 import { SubjectIndex } from "./subject-index.js"
+import { withUpstreamRequest, type UpstreamRequestHook } from "./upstream.js"
 
 const FLOW_SECONDS = 600
 export const SESSION_SECONDS = 7 * 86400
@@ -173,7 +174,7 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   grantStatus?(userId: string): Promise<GrantStatus | undefined>
   /** The person's most recent usable sign-in, which may live under a different team-scoped account. */
   accountForSubject?(subject: string): Promise<{ user: AuthUser; revision: string; senderRevision?: string } | undefined>
-  request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response>
+  request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: UpstreamRequestHook): Promise<Response>
   /** Whether the gateway itself keeps this login off its key, team and user management routes. */
   routeLimited?(userId: string, revision?: string): Promise<boolean>
 }
@@ -531,14 +532,13 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     }
   }
 
-  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
+  async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: UpstreamRequestHook) {
     const grant = await this.grant(userId, revision)
     const headers = new Headers(init.headers)
     const token = grant.accessToken
     headers.set("authorization", `${grant.bound ? "DPoP" : "Bearer"} ${token}`)
     if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token))
-    const signal = onUpstreamRequest?.() ?? init.signal
-    return fetch(this.root + path, { ...init, headers, signal, redirect: "error" })
+    return withUpstreamRequest(signal => fetch(this.root + path, { ...init, headers, signal, redirect: "error" }), init.signal, onUpstreamRequest)
   }
 
   // LiteLLM limits a DPoP-bound login to inference and skill routes. The bearer

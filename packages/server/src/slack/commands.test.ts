@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { SLACK_COMMAND_KEYWORDS } from "@moyai/shared"
-import { parseSlackCommand } from "./commands.js"
+import { parseSlackCommand, slackCommandHelp } from "./commands.js"
 
 const bot = "U1"
 
@@ -49,6 +49,16 @@ test("an explicit command can touch the bot mention", () => {
   assert.deepEqual(parseSlackCommand("<@U1>!harness", bot), { action: "agent", harnessId: undefined, modelId: undefined })
   assert.equal(parseSlackCommand("<@U3>!harness", bot), undefined)
   assert.equal(parseSlackCommand("<@U1>harness", bot), undefined)
+})
+
+test("Slack advertises !harness and still accepts !agent with the same arguments", () => {
+  assert.match(slackCommandHelp, /`!harness <harness> \[model-id\]`/)
+  assert.doesNotMatch(slackCommandHelp, /`!agent/)
+  for (const command of ["!harness", "!agent"]) {
+    assert.deepEqual(parseSlackCommand(`${command} codex test/model`, bot), {
+      action: "agent", harnessId: "codex", modelId: "test/model",
+    })
+  }
 })
 
 test("!flag keeps the raw expectation text, minus one layer of quotes", () => {
