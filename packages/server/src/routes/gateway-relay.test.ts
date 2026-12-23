@@ -1,12 +1,17 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { once } from "node:events"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createServer as createHttpServer } from "node:http"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
 import { Readable } from "node:stream"
 import { after, before, describe, it, type TestContext } from "node:test"
 import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
-import { GATEWAY_REQUEST_BYTES } from "@moyai/shared"
+import { DEFAULT_HARNESSES, GATEWAY_REQUEST_BYTES, RunnerTurnRequestSchema } from "@moyai/shared"
 import Fastify from "fastify"
+import { AcpBridge } from "../../../runner/src/acp-bridge.js"
 import { AcpRelay } from "../../../runner/src/acp-relay.js"
 import { loadConfig } from "../config.js"
 import { GatewayCredentials } from "../credentials/gateway.js"
@@ -97,8 +102,10 @@ for (const serviceAccount of [true, false]) {
     const call = (id: number) => fetch(local.url, { method: "POST", signal, headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "example" } }) })
     const connector = await call(1)
-    assert.equal(connector.status, 401)
-    assert.deepEqual(await connector.json(), { error: "LiteLLM could not complete this MCP request." })
+    assert.equal(connector.status, 200)
+    assert.deepEqual(await connector.json(), { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{
+      type: "text", text: '{"error":{"code":"upstream_auth","status":401}}',
+    }] } })
     for (const id of [2, 3]) {
       const response = await call(id)
       assert.equal(response.status, 200)
@@ -625,7 +632,7 @@ async function mcpRelay(t: TestContext) {
   const begun = await login.begin()
   const cookie = await login.finish(begun.flow, new URL(begun.url).searchParams.get("state"), "code")
   const user = await login.identify(cookie)
-  const caller = async (runId: string, connectorId?: string) => {
+  const authorize = async (runId: string, connectorId?: string) => {
     const session = await server.orchestrator.createSession({ userId: user.id })
     await store.updateSession(session.id, { sandboxId: "mcp-shared-sandbox" })
     const run = await store.createRun({
@@ -634,16 +641,114 @@ async function mcpRelay(t: TestContext) {
       harnessId: session.harnessId, modelId: session.modelId, sandboxId: "mcp-shared-sandbox", writerEpoch: session.writerEpoch,
       traceId: null, error: null, startedAt: new Date().toISOString(), finishedAt: null,
     })
-    const access = await new GatewayCredentials(store, gateway).forTurn(run, session, "mcp-shared-trace",
+    return new GatewayCredentials(store, gateway).forTurn(run, session, "mcp-shared-trace",
       !connectorId, undefined, undefined, connectorId ? { connectorId } : undefined)
+  }
+  const caller = async (runId: string, connectorId?: string) => {
+    const access = await authorize(runId, connectorId)
     return (payload: object, headers: Record<string, string> = {}) => app.inject({
       method: "POST", url: "/api/internal/gateway/mcp",
       headers: { authorization: `Bearer ${access.gatewayMcpToken}`, ...headers }, payload,
     })
   }
   const runId = "mcp-shared-run"
-  return { send: await caller(runId), runId, caller, login, relayLogin, store, user }
+  return { send: await caller(runId), runId, caller, login, relayLogin, store, user, app, authorize }
 }
+
+it("classifies relayed Notion MCP failures with the upstream status on runner tool spans", { timeout: 10_000 }, async t => {
+  const sentinel = "private upstream detail " + randomUUID()
+  const tool = "notion-search"
+  const failures = [
+    ["upstream_timeout", 504],
+    ["upstream_error", 502],
+    ["upstream_auth", 403],
+    ["upstream_connection_error", undefined],
+  ] as const
+  const fetchActual = globalThis.fetch
+  let calls = 0
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (String(input) === issuer + "/token") return Response.json(token)
+    if (String(input) === issuer + "/model/info") return Response.json({ data: [] })
+    if (String(input) !== issuer + "/mcp") return fetchActual(input, init)
+    assert.equal(JSON.parse(String(init?.body)).method, "tools/call")
+    assert.equal(JSON.parse(String(init?.body)).params.name, tool)
+    const [, status] = failures[calls++]
+    if (status === 502) return new Response(null, { status })
+    if (status) return Response.json({ detail: sentinel }, { status })
+    throw new TypeError(sentinel, { cause: Object.assign(new Error(sentinel), { code: "ECONNREFUSED" }) })
+  })
+  const { app, authorize } = await mcpRelay(t)
+  const access = await authorize("notion-run")
+  assert.ok(access.gatewayMcpToken)
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 })
+  const root = await mkdtemp(join(tmpdir(), "moyai-notion-acp-"))
+  const path = process.env.PATH
+  const harness = DEFAULT_HARNESSES.find(item => item.id === "claude-code")!
+  const bridge = new AcpBridge()
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => {
+    await bridge.close()
+    await provider.shutdown()
+    trace.disable()
+    if (path === undefined) delete process.env.PATH
+    else process.env.PATH = path
+    await rm(root, { recursive: true, force: true })
+  })
+  await writeFile(join(root, harness.command), `#!${process.execPath}
+const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }))
+let gateway
+require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === "initialize") return send({ id, result: {
+    protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } },
+  } })
+  if (method === "session/new") {
+    gateway = params.mcpServers.find(server => server.name === "litellm")
+    return send({ id, result: { sessionId: "native" } })
+  }
+  if (method === "session/prompt") {
+    const name = ${JSON.stringify(tool)}
+    const update = (i, value) => send({ method: "session/update", params: { sessionId: "native", update: {
+      toolCallId: String(i), ...value,
+    } } })
+    const headers = new Headers(gateway.headers.map(({ name, value }) => [name, value]))
+    headers.set("content-type", "application/json")
+    for (let i = 0; i < ${failures.length}; i++) {
+      update(i, { sessionUpdate: "tool_call", title: "mcp__litellm__" + name, status: "in_progress" })
+      const response = await fetch(gateway.url, { method: "POST", headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name } }),
+      })
+      const rawOutput = await response.json()
+      update(i, { sessionUpdate: "tool_call_update",
+        status: response.ok && !rawOutput.result?.isError ? "completed" : "failed", rawOutput })
+    }
+    return send({ id, result: { stopReason: "end_turn" } })
+  }
+  send({ id, result: {} })
+})
+`, { mode: 0o700 })
+  process.env.PATH = [root, path].filter(Boolean).join(delimiter)
+  const req = RunnerTurnRequestSchema.parse({
+    sessionId: "notion-session", runId: "notion-run", writerEpoch: 1, prompt: "Search Notion", harness,
+    modelId: "model", gatewayBaseUrl: origin + "/api/internal/gateway/v1",
+    gatewayApiKey: "<API_KEY>", gatewayMcpToken: access.gatewayMcpToken,
+    attribution: { "x-moyai-user-id": "owner", "x-moyai-session-id": "notion-session",
+      "x-moyai-run-id": "notion-run", "x-moyai-harness-id": harness.id },
+  })
+  await bridge.runTurn(req, root, AbortSignal.timeout(5000), () => {})
+  assert.equal(calls, failures.length)
+  const spans = exporter.getFinishedSpans()
+  for (const [i, [code, status]] of failures.entries()) {
+    const span = spans.find(span => span.name === "moyai.runner.tool_call" && span.attributes["moyai.tool.call_id"] === String(i))
+    assert.ok(span)
+    assert.equal(span.attributes["moyai.tool.error.type"], "mcp." + code)
+    assert.equal(span.attributes["http.response.status_code"], status)
+    assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: status ? `HTTP ${status}: ${code}` : code })
+  }
+  assert.ok(!JSON.stringify(spans.map(({ attributes, status, events }) => ({ attributes, status, events }))).includes(sentinel))
+})
 
 it("discovers and calls the authorized connector without replaying the pre-consent catalog", async t => {
   const scopes: Array<string | null> = []

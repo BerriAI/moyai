@@ -1,6 +1,6 @@
-import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
+import { githubActionFailures, githubChecksErrorClasses, imageFailureReasons, isArtifactTool, matchesGitHubToolErrorClass, moyaiApiErrorClassPattern, orchestrationToolErrorClasses, PLATFORM_TOOLS_CATALOG,
   slackToolErrorClasses, slackToolNames, TOOL_ERROR_CLASS_PREFIX as prefix, toolErrorContent } from "@moyai/shared"
-import { artifactClasses, artifactResultErrorClass, isArtifactTool, type ArtifactErrorClass } from "./artifact-tool-errors.js"
+import { artifactClasses, artifactResultErrorClass, type ArtifactErrorClass } from "./artifact-tool-errors.js"
 
 const imageLocalReasons = [
   "invalid_reference_input", "reference_unreadable", "relay_failed", "invalid_relay_response",
