@@ -10,7 +10,7 @@ import { api } from "../v2-api"
 import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
-import { filterableRows, filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { filterableRows, filterHistoryRows, historyRows, SessionHistory, useMinuteClock, type OrganizationAction } from "./SessionHistory"
 import { useSessionFilter } from "./SessionFilter"
 import { UnopenedSessions } from "../desktop"
 import { BoardSidebarContent } from "./KanbanBoard"
@@ -206,7 +206,9 @@ export function Sidebar({
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
   const unopened = React.useContext(UnopenedSessions)
-  const filterable = React.useMemo(() => filterableRows(rows, folders, unopened), [rows, folders, unopened])
+  // The minute is a dependency because a result ages out of Active, and out of the filter, as time passes.
+  const minute = useMinuteClock()
+  const filterable = React.useMemo(() => filterableRows(rows, folders, unopened), [rows, folders, unopened, minute])
   const filter = useSessionFilter(filterable, { id: account?.teamId ?? null, name: account?.teamAlias })
   const boardSummary = React.useMemo(
     () => summarizeBoard(boardTasks(sessions, folders, slack), folders),

@@ -653,8 +653,12 @@ export class SessionOrchestrator {
         const goals = (await this.store.listGoals(LIVE_GOAL_STATES))
           .filter(goal => goal.userId === state.userId || joinedIds.has(goal.sessionId))
           .map(goal => [goal.sessionId, goal.updatedAt])
+        // A timer or watch that is set, moved or cancelled changes what the list says about a quiet session.
+        // The list keeps streaming if they cannot be read.
+        const wakes = (await Promise.resolve().then(() => this.store.sessionWakes({ userId: state.userId })).catch(() => []))
+          .map(wake => [wake.id, wake.dueAt, wake.watch?.event])
         const json = JSON.stringify([sessions, await this.store.listFolders(state.userId), goals,
-          joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt])])
+          joined.map(({ id, title, status, pinned, updatedAt }) => [id, title, status, pinned, updatedAt]), wakes])
         for (const watcher of [...state.viewers]) {
           if (watcher.closed || watcher.lastSentJson === json) continue
           this.deliverSessionsToWatcher(state, watcher, sessions, json)

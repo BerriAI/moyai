@@ -76,7 +76,8 @@ html[data-theme="light"] .sidebar-session:has([aria-current]) { background: var(
 .session-filter[data-active] { color: var(--ui-accent); }
 .session-filter-clear { color: var(--ui-accent); }
 .session-filter-clear:hover { text-decoration: underline; }
-.filter-menu { min-width: 200px; max-width: min(280px, calc(100vw - 16px)); }
+/* A long team scrolls inside the menu instead of running off a short screen. */
+.filter-menu { min-width: 200px; max-width: min(280px, calc(100vw - 16px)); max-height: var(--radix-dropdown-menu-content-available-height); overflow-y: auto; }
 .filter-menu [role=menuitemradio], .filter-menu-sub { min-height: 34px; padding-block: 6px; }
 .filter-menu [role=menuitemradio] > span:not([class]) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .filter-menu-label { padding: 7px 10px 3px; color: var(--ui-muted); font-size: 11px; font-weight: 500; letter-spacing: .01em; }

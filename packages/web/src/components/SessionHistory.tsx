@@ -34,7 +34,8 @@ function subscribeClock(listener: () => void) {
     if (!clockListeners.size && clockTimer) { clearInterval(clockTimer); clockTimer = undefined }
   }
 }
-function useMinuteClock() {
+/** Re-renders each minute. Grouping uses it too, since a result ages out of Active without any new data. */
+export function useMinuteClock() {
   return React.useSyncExternalStore(subscribeClock, () => clockNow, () => clockNow)
 }
 
@@ -119,10 +120,11 @@ const SETTLED = ACTIVE_ORDER.length
  */
 function activeRank({ session, sent }: Row, unopened: ReadonlySet<string>, now = Date.now()) {
   const { tone } = rowState(session, sent, now)
-  const stays = tone === "attention" || tone === "working" || (tone === "waiting" && !session.checkIn?.recurring)
-    || ((tone === "finished" || tone === "failed") && unopened.has(session.id) && !session.sharedBy
-      && now - Date.parse(session.lastActiveAt) < FINISHED_WINDOW_MS)
-  return stays ? ACTIVE_ORDER.indexOf(tone) : SETTLED
+  if (tone === "attention" || tone === "working") return ACTIVE_ORDER.indexOf(tone)
+  if (tone === "waiting" && !session.checkIn?.recurring) return ACTIVE_ORDER.indexOf(tone)
+  // The unopened set already holds only sessions that stopped, including one whose sandbox has since paused.
+  const stopped = unopened.has(session.id) && !session.sharedBy && now - Date.parse(session.lastActiveAt) < FINISHED_WINDOW_MS
+  return stopped ? ACTIVE_ORDER.indexOf(tone === "failed" ? "failed" : "finished") : SETTLED
 }
 
 export function filterHistoryRows(rows: Row[], term: string) {
@@ -341,6 +343,7 @@ export function SessionHistory({ rows, folders = [], flat, matches, ...actions }
   matches?(row: Row): boolean
 }) {
   const unopened = React.useContext(UnopenedSessions)
+  useMinuteClock()
   if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} matches={flat ? undefined : matches} {...actions} />
   const { leading, groups, recent } = byFolder(rows, folders, unopened)
   return <>

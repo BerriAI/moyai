@@ -115,8 +115,9 @@ export function registerSessionRoutes(
     })
   }
   // A quiet session with a timer or a pull request watch says when it will pick its work back up.
+  // A list without check-ins is still worth sending.
   async function attachCheckIns(user: Pick<AuthUser, "id">, sessions: Session[]): Promise<Session[]> {
-    const wakes = await store.sessionWakes({ userId: user.id })
+    const wakes = await Promise.resolve().then(() => store.sessionWakes({ userId: user.id })).catch(() => [])
     if (!wakes.length) return sessions
     return sessions.map(session => {
       const checkIn = session.userId === user.id && sessionCheckIn(wakes.filter(wake => wake.sessionId === session.id))
@@ -324,7 +325,7 @@ export function registerSessionRoutes(
           }
           if (closed || reply.raw.writableEnded) return
           // A snapshot without goals or check-ins is still worth sending.
-          sendSse({ sessions: await attachGoals(next).then(sessions => attachCheckIns(user, sessions)).catch(() => next) })
+          sendSse({ sessions: await attachCheckIns(user, await attachGoals(next).catch(() => next)) })
         }
       } finally {
         flushing = false

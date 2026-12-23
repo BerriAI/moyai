@@ -320,6 +320,10 @@ test("work that stopped stays in Active until its owner opens it", () => {
   assert.match(recentGroup, /Their report.*Last week|Last week.*Their report/s)
   // Once opened they are ordinary recent sessions.
   assert.deepEqual(groupsOf(history({ rows })), ["Recent 4"])
+  // A result whose sandbox has since paused is still an unopened result.
+  const paused = historyRows([{ ...done, id: "paused", title: "Paused after finishing", status: "paused" as const }], new Set())
+  assert.deepEqual(groupsOf(history({ rows: paused }, ["paused"])), ["Active 1"])
+  assert.deepEqual(groupsOf(history({ rows: paused })), ["Recent 1"])
 })
 
 test("a quiet session that will resume by itself says when, and is not called finished", () => {
