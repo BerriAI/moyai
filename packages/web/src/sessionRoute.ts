@@ -1,5 +1,4 @@
-const SESSION_PATH_RE = /^\/sessions\/([^/]+)\/?$/
-const PENDING_SESSION_KEY = "moyai:sign-in-session"
+import { appRouteUrl, parseAppRoute } from "./appRoute"
 
 type RouteStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
 
@@ -9,18 +8,12 @@ function defaultStorage(): RouteStorage | null {
 }
 
 export function sessionPath(sessionId: string | null): string {
-  return sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : "/"
+  return appRouteUrl({ tab: "sessions", sessionId })
 }
 
 export function parseSessionId(pathname: string): string | null {
-  const match = SESSION_PATH_RE.exec(pathname)
-  if (!match) return null
-  try {
-    const id = decodeURIComponent(match[1]).trim()
-    return id || null
-  } catch {
-    return null
-  }
+  const route = parseAppRoute(pathname)
+  return route.tab === "sessions" ? route.sessionId : null
 }
 
 export function buildSessionUrl(currentHref: string, sessionId: string | null): string | null {
@@ -31,22 +24,33 @@ export function buildSessionUrl(currentHref: string, sessionId: string | null): 
   return `${url.pathname}${url.search}${url.hash}`
 }
 
-export function savePendingSessionId(pathname: string, storage: RouteStorage | null = defaultStorage()): void {
-  if (!storage) return
-  const id = parseSessionId(pathname)
-  try {
-    if (id) storage.setItem(PENDING_SESSION_KEY, id)
-    else storage.removeItem(PENDING_SESSION_KEY)
-  } catch { /* Storage is optional. */ }
+const SLACK_RETURN_KEY = "moyai:slack-return"
+
+/** Chat apps whose "sign in to Moyai again" prompts open `#<surface>_sign_in=<token>`. */
+export const CHAT_SIGN_IN_SURFACES = ["slack", "teams"] as const
+export type ChatSignInSurface = typeof CHAT_SIGN_IN_SURFACES[number]
+
+export function parseSlackReturn(fragment: string): { signIn: boolean; token: string; surface: ChatSignInSurface } | null {
+  const params = new URLSearchParams(fragment)
+  for (const surface of CHAT_SIGN_IN_SURFACES) {
+    const token = params.get(`${surface}_sign_in`)
+    if (token) return { signIn: true, token, surface }
+  }
+  const token = params.get("slack_profile_link")
+  return token ? { signIn: false, token, surface: "slack" } : null
 }
 
-export function consumePendingSessionId(pathname: string, storage: RouteStorage | null = defaultStorage()): string | null {
-  if (!storage) return null
+// A private Slack link stays in this tab through the sign-in redirect, a reload
+// or a failed attempt, until its page clears it.
+export function readSlackReturn(fragment: string, storage: RouteStorage | null = defaultStorage()) {
+  const opened = parseSlackReturn(fragment)
   try {
-    const saved = storage.getItem(PENDING_SESSION_KEY)?.trim() || null
-    storage.removeItem(PENDING_SESSION_KEY)
-    return pathname === "/" ? saved : null
-  } catch {
-    return null
-  }
+    if (!opened) return parseSlackReturn(storage?.getItem(SLACK_RETURN_KEY) ?? "")
+    storage?.setItem(SLACK_RETURN_KEY, fragment)
+  } catch { /* Storage is optional. */ }
+  return opened
+}
+
+export function clearSlackReturn(storage: RouteStorage | null = defaultStorage()): void {
+  try { storage?.removeItem(SLACK_RETURN_KEY) } catch { /* Storage is optional. */ }
 }

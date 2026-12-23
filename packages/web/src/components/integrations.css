@@ -6,6 +6,33 @@
 .integration-link:is(:hover, :focus-visible) { background: var(--ui-secondary); }
 .integration-link > svg:first-child { width: 19px; height: 19px; }
 .integration-link small { margin-top: 3px; font-size: 13.5px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.connector-logo { width: 16px; height: 16px; object-fit: contain; border-radius: 3px; }
+.integration-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 14px; }
+.integration-grid > p { grid-column: 1 / -1; }
+.integration-card {
+  position: relative; display: flex; flex-direction: column; align-items: flex-start;
+  padding: 14px 16px; border: 1px solid var(--ui-border); border-radius: 12px;
+}
+.integration-card:has(.integration-card-main:is(:hover, :focus-visible)) { background: var(--ui-secondary); }
+.integration-card-main {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 7px;
+  flex: 1; width: 100%; text-align: left;
+}
+.integration-card-main > svg, .integration-card-main .connector-logo { width: 22px; height: 22px; }
+.integration-card-main strong { font-size: 15px; font-weight: 550; letter-spacing: -.015em; overflow-wrap: anywhere; }
+.integration-card-main small {
+  color: var(--ui-muted); font-size: 13px; line-height: 1.35; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+/* Top-right corner of the card, beside the logo row, to keep the card compact. */
+.integration-connect {
+  position: absolute; top: 16px; right: 16px;
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 12.5px; font-weight: 500;
+}
+.integration-connect[data-state="needed"] { color: var(--ui-warning); }
+.integration-connect[data-state="connected"] { color: var(--ui-muted); }
+a.integration-connect:hover { text-decoration: underline; text-underline-offset: 3px; color: var(--ui-accent); }
 .integration-details { display: grid; gap: 18px; overflow-wrap: anywhere; }
 .integration-details :is(dl, dd) { margin: 0; }
 .integration-details dl > div { display: grid; grid-template-columns: minmax(80px, 25%) 1fr; padding: 4px 0; }
@@ -20,3 +47,25 @@
   .integration-link .management-row-copy { flex-basis: 0; }
   .integration-link small { white-space: normal; overflow-wrap: anywhere; }
 }
+.teams-setup-code { display: grid; justify-items: start; gap: 10px; }
+.teams-setup-code strong { font-family: var(--font-mono, ui-monospace, monospace); font-size: 28px; letter-spacing: 0.12em; }
+.teams-setup-code p { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
+.teams-connect-steps { display: grid; gap: 12px; list-style: decimal; padding-inline-start: 22px; }
+.teams-connect-steps li { padding-inline-start: 4px; }
+.teams-connect-steps li::marker { color: var(--ui-muted); font-weight: 600; }
+.teams-connect-steps li > p { margin-block: 4px; }
+.teams-connect-steps .integration-copy-field { margin-top: 8px; }
+.teams-bot-details {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: 16px 24px; padding: 16px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius);
+}
+.teams-bot-details dt { color: var(--ui-muted); font-size: 13px; }
+.teams-bot-details dd { margin: 4px 0 0; font-size: 13px; }
+.connector-brand { flex-shrink: 0; }
+.integration-card-main > .connector-brand { width: 22px; height: 22px; }
+.connector-heading { font-size: 14px; font-weight: 560; margin: 22px 0 8px; display: flex; gap: 8px; align-items: baseline; }
+.connector-heading .management-muted { font-size: 12.5px; font-weight: 400; }
+.connector-catalog .management-filters { margin-bottom: 4px; }
+.integration-connect[data-state="add"], .integration-connect[data-state="request"] { color: var(--ui-accent); }
+.integration-connect:disabled { opacity: .6; }
+.connector-tools { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 4px; }

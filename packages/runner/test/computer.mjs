@@ -5,8 +5,9 @@ import { randomUUID } from "node:crypto"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { once } from "node:events"
-import { readFile, readdir, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
@@ -51,6 +52,38 @@ it("reaps a detached sign-in browser before deleting the terminal home", async t
   }
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
   await assert.rejects(readdir(display.dir), { code: "ENOENT" })
+})
+
+it("clears stale display files before launching Xvfb and closes it cleanly", async t => {
+  const lock = "/tmp/.X99-lock"
+  const socket = "/tmp/.X11-unix/X99"
+  const missing = { code: "ENOENT" }
+  const deadPid = 0x7fffffff
+  assert.throws(() => process.kill(deadPid, 0), { code: "ESRCH" })
+  const bin = await mkdtemp(join(tmpdir(), "xvfb-start-"))
+  const path = process.env.PATH
+  t.after(async () => {
+    process.env.PATH = path
+    await rm(bin, { recursive: true, force: true })
+  })
+  await writeFile(lock, `${deadPid}\n`, { flag: "wx" })
+  t.after(() => rm(lock, { force: true }))
+  await mkdir("/tmp/.X11-unix", { recursive: true, mode: 0o1777 })
+  await writeFile(socket, "stale", { flag: "wx" })
+  t.after(() => rm(socket, { force: true }))
+  await writeFile(join(bin, "Xvfb"),
+    `#!/bin/sh\nset -eu\ntest ! -e ${lock}\ntest ! -e ${socket}\nexec /usr/bin/Xvfb "$@"\n`, { mode: 0o700 })
+  process.env.PATH = bin + ":" + path
+  const display = await Display.start()
+  try {
+    assert.match(await display.run("xdpyinfo"), /name of display:\s+:99/)
+    assert.notEqual((await readFile(lock, "utf8")).trim(), String(deadPid))
+    assert.ok((await stat(socket)).isSocket())
+  } finally {
+    await display.close()
+  }
+  await assert.rejects(stat(lock), missing)
+  await assert.rejects(stat(socket), missing)
 })
 
 it("publishes footage if the recorder exits before reporting readiness", async t => {
@@ -292,6 +325,22 @@ it("operates a shared browser and editor, pauses for handoff and discards a recy
     const answer = await command({ action: "confirm", requestId: request.id, clientId })
     assert.equal(answer.statusCode, 200)
     assert.match((await handoff).content[0].text, /explicitly confirmed.*Done, continue/)
+    await browser("snapshot")
+  })
+
+  await t.test("an unanswered handoff expires and the agent can inspect the desktop", async t => {
+    const previous = process.env.MOYAI_HANDOFF_TIMEOUT_MS
+    process.env.MOYAI_HANDOFF_TIMEOUT_MS = "1000"
+    t.after(() => {
+      if (previous === undefined) delete process.env.MOYAI_HANDOFF_TIMEOUT_MS
+      else process.env.MOYAI_HANDOFF_TIMEOUT_MS = previous
+    })
+    const handoff = call("request_handoff", { reason: "Check the screen" })
+    await eventually(state, s => s.request)
+    const result = await handoff
+    assert.equal(result.isError, undefined)
+    assert.match(result.content[0].text, /timed out.*Desktop control returned.*Inspect the screen/)
+    assert.equal((await state()).request, null)
     await browser("snapshot")
   })
 

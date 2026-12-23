@@ -1,16 +1,18 @@
+.automation-live-hint { font-size: 13px; }
+.automation-error-note { color: var(--danger, #dc2626); font-size: 12px; margin-top: 2px; }
+.automation-status-ok { color: var(--success, #16a34a); }
+.automation-status-warn { color: var(--warning, #d97706); }
+.automation-status-error { color: var(--danger, #dc2626); }
+.automation-status-running { color: var(--accent, #2563eb); }
+.automation-name { font-weight: 600; font-size: 14px; color: var(--ui-foreground); }
 .automation-row .management-status { margin-left: 10px; }
 .automation-row details { font-size: 13px; color: var(--ui-muted); margin-top: 5px; }
 .automation-row summary { width: fit-content; }
 .automation-row summary:hover { color: var(--ui-foreground); }
 .automation-row details p { white-space: pre-wrap; }
 .automation-row .management-actions [data-size=icon] { color: var(--ui-muted); }
-.automation-starters { display: grid; justify-items: start; }
-.automation-schedule > div { display: flex; gap: 12px; flex-wrap: wrap; }
-.automation-schedule .management-field { flex: 1 1 126px; }
-.automation-schedule .management-field :is(input, button) { height: 42px; }
-.automation-schedule small { margin-top: 8px; }
-.automation-trigger-help { font-size: 13px; color: var(--ui-muted); }
-.automation-trigger-help button { color: var(--ui-accent); margin-left: 6px; }
+.automation-wakes-section { margin-top: 24px; }
+.automation-section-heading { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ui-muted); margin: 0 0 8px; }
 @container management-panel (max-width: 620px) {
   .automation-row .management-actions { width: 100%; padding-inline-start: 22px; }
 }

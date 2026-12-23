@@ -1,12 +1,14 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
+import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
 import type { Session } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
-import { botContext } from "../runtime/tasks.js"
+import { BotPolicy } from "../runtime/bot-policy.js"
 import type { Store } from "../db/store.js"
-import { validSessionLookup } from "../runtime/delegation-access.js"
+import { activeCredentialGrant } from "../credentials/grants.js"
+import { internalMcpGrant } from "../runtime/delegation-access.js"
+import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 
 const SNIPPET_CHARS = 200
 const MESSAGE_CHARS = 2000
@@ -41,16 +43,18 @@ function listedSession(session: Session, callerSessionId: string) {
 export function registerSessionLookup(app: FastifyInstance, config: AppConfig, store: Store) {
   app.post<{ Params: { runId: string } }>("/api/internal/session-lookup/:runId", async (request, reply) => {
     const { runId } = request.params
-    if (!validSessionLookup(config, runId, request.headers.authorization)) return reply.code(401).send()
-    const run = await store.getRun(runId)
-    if (!run || run.finishedAt || !["running", "waiting_approval"].includes(run.status)) return reply.code(403).send()
-    const caller = await store.getSession(run.sessionId)
-    // A shared bot definition or a Slack thread cannot grant personal session access.
-    if (!caller || (caller.botId && !(await botContext(store, caller))?.personal)) return reply.code(403).send()
+    const grant = internalMcpGrant(config, "session-lookup", runId, request.headers.authorization)
+    if (!grant) return reply.code(401).send()
+    const live = await activeCredentialGrant(store, grant)
+    if (!live) return reply.code(403).send()
+    const { run, session: caller } = live
+    const principal = run.initiatorUserId
+    if (!caller || !principal
+      || (caller.botId && !(await BotPolicy.load(store, caller))?.canSearchSessions)) return reply.code(403).send()
 
     const server = new McpServer({ name: "sessions", version: "1.0.0" })
     server.registerTool("search_sessions", {
-      description: "Search the session owner's Moyai sessions by title and conversation text, most recently active first. Omit query to list recent sessions. Results stay within what the owner can already see.",
+      description: "Search the current requester's Moyai sessions by title and conversation text, most recently active first. Omit query to list recent sessions.",
       inputSchema: {
         query: z.string().trim().min(1).max(200).optional(),
         limit: z.number().int().min(1).max(50).optional(),
@@ -58,8 +62,8 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     }, async ({ query, limit = 20 }) => {
       try {
         const matches = query
-          ? await store.searchSessions(caller.userId, query, limit)
-          : (await store.listSessions(caller.userId)).slice(0, limit).map(session => ({ session, match: null }))
+          ? await store.searchSessions(principal, query, limit)
+          : (await store.listSessions(principal)).slice(0, limit).map(session => ({ session, match: null }))
         const sessions = matches.map(({ session, match }) => ({
           ...listedSession(session, caller.id),
           ...(match && query ? { match: snippet(match, query) } : {}),
@@ -71,7 +75,7 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     })
 
     server.registerTool("read_session", {
-      description: "Read the conversation of one of the session owner's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq (the smallest seq already seen) to page back through older messages.",
+      description: "Read one of the current requester's sessions, oldest of the returned page first. Each message carries its seq; when hasMore is true, pass beforeSeq to page back through older messages. " + terminalSessionLookupInstruction,
       inputSchema: {
         sessionId: z.string().trim().min(1),
         limit: z.number().int().min(1).max(200).optional(),
@@ -80,8 +84,8 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
     }, async ({ sessionId, limit = 40, beforeSeq }) => {
       try {
         const target = await store.getSession(sessionId)
-        if (!target || target.userId !== caller.userId) {
-          return { isError: true, content: [{ type: "text", text: "Session not found." }] }
+        if (!target || target.userId !== principal) {
+          return terminalSessionLookup()
         }
         // One extra row and character tell us if there is another page or a truncated message.
         const page = await store.conversationPage(target.id, beforeSeq, limit + 1, MESSAGE_CHARS + 1)
@@ -104,13 +108,6 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       }
     })
 
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-    await server.connect(transport)
-    reply.hijack()
-    try {
-      await transport.handleRequest(request.raw, reply.raw, request.body)
-    } finally {
-      await server.close()
-    }
+    return serveMcp(server, request, reply)
   })
 }

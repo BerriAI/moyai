@@ -12,18 +12,23 @@ function isCurrentRecentSessionsRequest(
   return accept() && generation === recentSessionsGeneration.current
 }
 
-export async function refreshRecentSessions<T>(
-  listSessions: () => Promise<{ sessions: T }>,
+/** Slack had not answered about the pending sessions when this list was sent. Keep their rows until it does. */
+export function keepPendingSessions<T extends { id: string }>(previous: T[], next: T[], pending: string[]) {
+  return pending.length ? [...next, ...previous.filter(session => pending.includes(session.id))] : next
+}
+
+export async function refreshRecentSessions<T, F = never>(
+  listSessions: () => Promise<{ sessions: T; folders?: F[]; sharedPending?: string[] }>,
   recentSessionsGeneration: { current: number },
   accept: () => boolean,
-  setSessions: (sessions: T) => void,
+  setSessions: (sessions: T, folders: F[], sharedPending: string[]) => void,
   setRecentSessionsError: (message: string) => void,
 ) {
   const generation = ++recentSessionsGeneration.current
   try {
-    const { sessions } = await listSessions()
+    const { sessions, folders, sharedPending } = await listSessions()
     if (!isCurrentRecentSessionsRequest(generation, recentSessionsGeneration, accept)) return
-    setSessions(sessions)
+    setSessions(sessions, folders ?? [], sharedPending ?? [])
     setRecentSessionsError("")
   } catch (error) {
     if (isCurrentRecentSessionsRequest(generation, recentSessionsGeneration, accept)) {

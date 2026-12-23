@@ -1,6 +1,6 @@
 import React from "react"
 import { Popover } from "radix-ui"
-import { BookOpen, CornerDownLeft } from "lucide-react"
+import { BookOpen, CornerDownLeft, Target } from "lucide-react"
 import {
   $createTextNode, $getRoot, $getSelection, $isRangeSelection, $isTextNode,
   CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_HIGH, HISTORY_PUSH_TAG, KEY_DOWN_COMMAND,
@@ -11,10 +11,12 @@ import { ContentEditable } from "@lexical/react/LexicalContentEditable"
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin"
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin"
 import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary"
-import { SkillRefSchema, type GatewayMcpServer, type MentionRef, type SkillRef } from "@moyai/shared"
+import { SkillRefSchema, type MentionRef, type SkillRef } from "@moyai/shared"
 import { api } from "../v2-api"
+import { matchSlashCommands } from "./composerState"
 import { ConnectorIcon, type MessageDraft } from "./Mention"
 import { $readDraft, MentionNode } from "./MentionNode"
+import { useMcpCatalog } from "./useMcpCatalog"
 import { useSkillCatalog } from "./useSkillCatalog"
 
 function $trigger() {
@@ -28,6 +30,13 @@ function $trigger() {
   if (match) return { symbol: match[1], query: match[2], start: end - match[2].length - 1, end, node }
 }
 
+function $insertCommand(text: string, trigger?: ReturnType<typeof $trigger>) {
+  if (trigger) trigger.node.select(trigger.start, trigger.end)
+  const selection = $getSelection()
+  const range = $isRangeSelection(selection) ? selection : $getRoot().selectEnd()
+  range.insertText(text)
+}
+
 function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
   if (trigger) trigger.node.select(trigger.start, trigger.end)
   const selection = $getSelection()
@@ -38,28 +47,13 @@ function $insert(item: MentionRef, trigger?: ReturnType<typeof $trigger>) {
   range.insertNodes([...(prefix ? [$createTextNode(" ")] : []), new MentionNode(item), ...suffix])
 }
 
-function useConnectors(open: boolean) {
-  const [servers, setServers] = React.useState<GatewayMcpServer[]>()
-  const [error, setError] = React.useState(false)
-  React.useEffect(() => {
-    if (!open) return
-    const controller = new AbortController()
-    const { signal } = controller
-    setServers(undefined)
-    setError(false)
-    void api.listGatewayMcps(signal)
-      .then(({ mcps }) => { if (!signal.aborted) setServers(mcps) })
-      .catch(() => { if (!signal.aborted) setError(true) })
-    return () => controller.abort()
-  }, [open])
-  return { servers, error }
-}
-
 export interface PromptEditor {
+  focus: () => void
   insertTrigger: (symbol: "/" | "@") => void
 }
 
 interface PromptInputProps {
+  botId?: string
   ref?: React.Ref<PromptEditor>
   placement: "top" | "bottom"
   value: string
@@ -82,10 +76,11 @@ export default function PromptInput(props: PromptInputProps) {
   </LexicalComposer>
 }
 
-function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent }: PromptInputProps) {
+function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInserted, label, placeholder, lastSent, botId }: PromptInputProps) {
   const [editor] = useLexicalComposerContext()
   const [shortcut, setShortcut] = React.useState<"/" | "@">()
   React.useImperativeHandle(ref, () => ({
+    focus: () => editor.focus(),
     insertTrigger(symbol) {
       editor.focus(() => {
         setActive(0)
@@ -101,14 +96,15 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   const open = Boolean(focused && (shortcut || match))
   const slash = (shortcut ?? match?.symbol) === "/"
   const { page } = useSkillCatalog(open && slash ? match?.query ?? "" : undefined)
-  const connectors = useConnectors(open && !slash)
+  const connectors = useMcpCatalog(api.listGatewayMcps, botId, open && !slash)
   const query = match?.query.toLowerCase() ?? ""
+  const commands = open && slash ? matchSlashCommands(query) : []
   const items = slash ? page?.skills.filter(s => s.portable && s.name.toLowerCase().includes(query))
-    : connectors.servers?.filter(s => s.name.toLowerCase().includes(query))
+    : connectors.data?.mcps.filter(s => s.name.toLowerCase().includes(query))
   const error = slash ? page?.error : connectors.error
   const title = slash ? "Skills" : "Connectors"
   const more = slash ? page?.more : undefined
-  const count = (items?.length ?? 0) + Number(Boolean(more))
+  const count = commands.length + (items?.length ?? 0) + Number(Boolean(more))
   const index = Math.min(active, count - 1)
 
   React.useLayoutEffect(() => editor.registerUpdateListener(({ editorState, dirtyLeaves, dirtyElements }) => {
@@ -142,7 +138,14 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
   }, [open, id, index])
 
   function choose(position: number) {
-    const item = items?.[position]
+    const command = commands[position]
+    if (command) {
+      editor.update(() => $insertCommand(command.insert, match), { tag: HISTORY_PUSH_TAG })
+      closeMenu()
+      editor.focus()
+      return
+    }
+    const item = items?.[position - commands.length]
     if (!item) return more?.()
     const ref: MentionRef = "portable" in item
       ? { kind: "skill", skill: SkillRefSchema.parse(item) }
@@ -209,14 +212,23 @@ function Editor({ ref, placement, value, onChange, onSend, pendingSkill, onInser
         onOpenAutoFocus={e => e.preventDefault()} onCloseAutoFocus={e => e.preventDefault()}
         onMouseDown={e => e.preventDefault()}>
         <div role="listbox" aria-label={title} id={id}>
-          {items?.map((item, i) => (
+          {commands.map((command, i) => (
             <button type="button" role="option" tabIndex={-1} aria-selected={i === index} id={`${id}-${i}`}
+              key={command.name} onMouseMove={() => setActive(i)} onClick={() => choose(i)}>
+              <Target size={16} aria-hidden />
+              <span><strong>/{command.name}</strong><small>{command.description}</small></span>
+              {i === index && <CornerDownLeft size={14} aria-hidden />}
+            </button>
+          ))}
+          {items?.map((item, position) => {
+            const i = position + commands.length
+            return <button type="button" role="option" tabIndex={-1} aria-selected={i === index} id={`${id}-${i}`}
               key={item.id} onMouseMove={() => setActive(i)} onClick={() => choose(i)}>
               {slash ? <BookOpen size={16} aria-hidden /> : <ConnectorIcon name={item.name} />}
               <span><strong>{item.name}</strong>{item.description && <small>{item.description}</small>}</span>
               {i === index && <CornerDownLeft size={14} aria-hidden />}
             </button>
-          ))}
+          })}
           {more && <button type="button" role="option" tabIndex={-1} aria-selected={index === count - 1}
             id={`${id}-${count - 1}`} onMouseMove={() => setActive(count - 1)} onClick={more}>Load more</button>}
         </div>

@@ -1,10 +1,15 @@
 import { GATEWAY_REQUEST_BYTES, INPUT_TRANSFER_TIMEOUT_MS, type InputFiles } from "@moyai/shared"
+import { execFile } from "node:child_process"
 import { createHash, randomUUID, type Hash } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, open, realpath, rm, type FileHandle } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { Readable } from "node:stream"
-import { pipeline } from "node:stream/promises"
+import { buffer } from "node:stream/consumers"
+import { finished, pipeline } from "node:stream/promises"
+import { promisify } from "node:util"
+import { configuredServer } from "./relay.js"
+import { agentFileMode } from "./agent-isolation.js"
 
 // Checkpoint rules can preserve tracked source files with sensitive names.
 // Sharing a file outside the workspace is a separate decision.
@@ -13,35 +18,68 @@ const privateName = /^(?:\.|node_modules$)|credentials|secret|\.(?:pem|key|p12)$
 type Attachment = { handle: FileHandle; size: number }
 export type ReadCapture = (path: string) => Promise<Attachment | undefined> | undefined
 
+export class AttachmentError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message)
+  }
+}
+
+const defaultAttachmentError = "Choose a regular, non-secret workspace file or a saved desktop capture."
+
+export function attachmentErrorMessage(error: unknown) {
+  return error instanceof AttachmentError ? error.message : defaultAttachmentError
+}
+
 // The workspace doubles as the harness home directory. Keep hidden state,
 // credentials, links and non-regular files out of explicit attachments.
 export async function openAttachment(workspace: string, path: string, capture?: ReadCapture): Promise<Attachment> {
-  const denied = () => new Error("Choose a regular workspace file or a saved desktop capture.")
-  if (path.split(sep).includes("..") || /[\\\p{Cc}]/u.test(path)) throw denied()
+  const denied = (message = defaultAttachmentError, code?: string) => new AttachmentError(message, code)
+  if (path.split(sep).includes("..") || /[\\\p{Cc}]/u.test(path)) {
+    throw denied("path cannot contain '..', backslashes, or control characters.")
+  }
   const local = relative(workspace, resolve(workspace, path))
   if (isAbsolute(local) || local.split(sep)[0] === "..") {
     const file = await capture?.(path)
-    if (!file) throw denied()
+    if (!file) {
+      throw denied("path is outside the workspace and not a saved desktop capture. Copy the file into the workspace or pass a saved capture path.")
+    }
     return file
   }
   const parts = local.split(sep)
-  if (parts.some(name => !name || privateName.test(name))) throw denied()
+  if (parts.some(name => !name || privateName.test(name))) {
+    throw denied("Hidden files, node_modules, and secret/credential filenames (.pem, .key, .p12, credentials, secret) cannot be shared. Copy or rename the file if it is safe to share.")
+  }
 
   const root = await realpath(workspace)
   const target = join(root, local)
-  if (await realpath(target) !== target) throw denied()
-  const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  const mapFsError = (error: unknown): never => {
+    const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : undefined
+    if (code === "ENOENT") throw denied("File not found at that path. Verify the file exists and is saved before calling send_file.", code)
+    if (code === "EACCES" || code === "EPERM") throw denied("File is not readable due to permissions. Check file permissions before trying again.", code)
+    if (code === "EISDIR") throw denied("Path must be a regular file, not a directory or special file.", code)
+    if (code === "ELOOP") throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.", code)
+    throw denied(defaultAttachmentError, code)
+  }
+  const resolved = await realpath(target).catch(mapFsError)
+  if (resolved !== target) {
+    throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.")
+  }
+  const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(mapFsError)
   try {
     const info = await handle.stat()
     // Recheck the opened file, including an ancestor replaced during open.
     const check = await lstat(target)
-    if (!info.isFile() || info.nlink !== 1 || info.dev !== check.dev || info.ino !== check.ino ||
+    if (!info.isFile()) throw denied("Path must be a regular file, not a directory or special file.")
+    if (info.nlink !== 1 || info.dev !== check.dev || info.ino !== check.ino ||
         await realpath(target) !== target ||
-        (process.platform === "linux" && await realpath(`/proc/self/fd/${handle.fd}`) !== target)) throw denied()
+        (process.platform === "linux" && await realpath(`/proc/self/fd/${handle.fd}`) !== target)) {
+      throw denied("Symlinks and hardlinked files cannot be shared. Copy the file to a regular workspace file and try again.")
+    }
     return { handle, size: info.size }
   } catch (error) {
     await handle.close()
-    throw error
+    if (error instanceof AttachmentError) throw error
+    throw mapFsError(error)
   }
 }
 
@@ -51,7 +89,7 @@ export async function saveAttachment(
   if (!response.body) throw new Error("No attachment received.")
   const suffix = response.headers.get("x-moyai-extension") ?? ""
   const path = join(workspace, prefix + "-" + randomUUID() + (/^\.[a-z0-9]+$/i.test(suffix) ? suffix : ""))
-  const file = await open(path, "wx", 0o600).catch(async error => {
+  const file = await open(path, "wx", agentFileMode).catch(async error => {
     await response.body?.cancel()
     throw error
   })
@@ -73,11 +111,41 @@ export async function saveAttachment(
 }
 
 export type ReadInput = (messageId: string, fileId: string, signal: AbortSignal) => Promise<Response>
+
+// The deployment fixes the destination of the runner's credential.
+export function uploadReader(token: string): ReadInput | undefined {
+  const server = configuredServer()
+  if (!server) return
+  return (runId, id, signal) => fetch(server + "/api/internal/uploads", {
+    method: "POST", redirect: "error", signal,
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ runId, id }),
+  })
+}
+
 export type InputImage = { type: "image"; data: string; mimeType: string }
 type Prepared = { prompt: string; inputImages: InputImage[] }
 export type PrepareInputs = (text: string, inputs: InputFiles, closing?: AbortSignal) => Promise<Prepared>
 
 type Preview = { path: string; mimeType: string; digest: Buffer }
+
+// Feed the encoder through a pipe so it never opens a workspace path.
+const run = promisify(execFile)
+async function imagePreview(bytes: Readable, mimeType: string, allowance: number, signal: AbortSignal) {
+  const codec = mimeType === "image/jpeg" ? "mjpeg" : mimeType.slice("image/".length)
+  const edge = Math.min(2048, Math.floor(Math.sqrt(allowance)))
+  const resize = `scale='min(iw,${edge})':'min(ih,${edge})':force_original_aspect_ratio=decrease`
+  const encoding = run("ffmpeg", [
+    "-v", "error", "-nostdin", "-protocol_whitelist", "pipe", "-f", "image2pipe", "-c:v", codec,
+    "-max_pixels", "50000000", "-i", "pipe:0", "-frames:v", "1", "-vf", resize, "-q:v", "4", "-f", "mjpeg", "pipe:1",
+  ], { encoding: "buffer", maxBuffer: allowance, timeout: 5000, signal })
+  // FFmpeg can close its pipe after the first frame. Finish hashing the whole file.
+  const input = encoding.child.stdin!
+  input.on("error", () => {}).on("close", () => bytes.resume())
+  bytes.pipe(input)
+  const [result] = await Promise.all([encoding, finished(bytes)])
+  return result.stdout
+}
 
 // Choose previews in message order, after all parallel transfers settle.
 // Reserve room for tools and history in each relay request. The full files
@@ -85,20 +153,26 @@ type Preview = { path: string; mimeType: string; digest: Buffer }
 async function inlineImages(workspace: string, candidates: Preview[], signal: AbortSignal) {
   const images: InputImage[] = []
   let remaining = GATEWAY_REQUEST_BYTES / 2
+  let count = candidates.filter(Boolean).length
   for (const candidate of candidates) {
     if (signal.aborted) break
     if (!candidate) continue
+    const allowance = Math.floor(remaining / count--)
     try {
       const { handle, size } = await openAttachment(workspace, candidate.path)
       try {
-        const encoded = 4 * Math.ceil(size / 3)
-        if (!size || encoded > remaining) continue
-        const bytes = Buffer.alloc(size)
-        const { bytesRead } = await handle.read(bytes)
+        if (!size) continue
+        const bytes = handle.createReadStream({ end: size - 1, autoClose: false, signal })
+        const hash = createHash("sha256")
+        bytes.on("data", chunk => hash.update(chunk))
+        const resize = 4 * Math.ceil(size / 3) > allowance
+        const preview = resize ? await imagePreview(bytes, candidate.mimeType, allowance, signal) : await buffer(bytes)
         // A running agent can change a workspace path between staging and delivery.
-        if (bytesRead !== size || !createHash("sha256").update(bytes).digest().equals(candidate.digest)) continue
-        images.push({ type: "image", mimeType: candidate.mimeType, data: bytes.toString("base64") })
-        remaining -= encoded
+        if (!hash.digest().equals(candidate.digest)) continue
+        const data = preview.toString("base64")
+        if (!data || data.length > remaining) continue
+        images.push({ type: "image", mimeType: resize ? "image/jpeg" : candidate.mimeType, data })
+        remaining -= data.length
       } finally { await handle.close() }
     } catch {
       // Missing or replaced previews never invalidate the rest of the prompt.

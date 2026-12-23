@@ -1,48 +1,40 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import type { ChatSurfaceId } from "../agentchat/types.js"
+import { BotPolicy } from "./bot-policy.js"
 
 export interface TaskRequest {
+  uploads?: string[]
   userId: string
   teamId?: string | null
   parentSessionId?: string
   parentRunId?: string
   bot?: Bot
   automation?: Automation
+  webhookDelivery?: { key: string; result?: "duplicate" | "skipped" | "started" }
+  automationAttempt?: number
   prompt: string
   userAuthored?: boolean
+  initiator?: { source: "web" | ChatSurfaceId; userId: string }
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
   prepared?: Session
+  reasoningEffort?: Session["reasoningEffort"]
   modelId?: string
   background?: boolean
+  /** The owner delegated from a private web session. */
+  delegateMcp?: boolean
+  /**
+   * The bot's owner delegated this task from a turn they started themselves
+   * (delegate_to_bot). Records the owner as a "delegation" initiator so
+   * owner-checked grants such as the Moyai GitHub App identity can attach.
+   * Issue, A2A and other background tasks must never set this.
+   */
+  ownerDelegated?: boolean
   mentions?: Mention[]
   loginRevision?: string
-}
-
-// A public session request can supply botId and parentSessionId. Only a
-// server-created chat or task chain establishes private bot context.
-export async function botContext(store: Store, session: Session) {
-  const id = session.botId
-  if (!id || (!session.isBotChat && !session.taskKey)) return
-  const bot = await store.getBot(id)
-  if (!bot?.enabled) return
-  let root = session
-  const seen = new Set<string>()
-  while (!root.isBotChat && root.taskKey && root.parentSessionId && !root.automationId) {
-    if (seen.has(root.id)) return
-    seen.add(root.id)
-    const parent = await store.getSession(root.parentSessionId)
-    if (!parent || !parent.botId || parent.userId !== session.userId || parent.teamId !== session.teamId) break
-    if (parent.botId !== id) {
-      const author = await store.getBot(parent.botId)
-      if (!author?.enabled || author.ownerId !== session.userId) break
-    }
-    root = parent
-  }
-  const privateChat = root.isBotChat && !root.automationId
-  return { bot, personal: privateChat && bot.ownerId === session.userId, memory: privateChat || !!root.automationId }
 }
 
 // Prepared tasks run under their server-generated task key. The first
@@ -80,7 +72,9 @@ export function taskKey(input: TaskRequest) {
   return createHash("sha256").update(JSON.stringify(scope)).digest("hex")
 }
 
-export async function admitTask(store: Store, input: TaskRequest) {
+export type TaskAdmission = "admitted" | "concurrency" | "rejected"
+
+export async function admitTask(store: Store, input: TaskRequest): Promise<TaskAdmission> {
   const { bot, automation, parentSessionId, parentRunId } = input
   if (parentSessionId) {
     const parent = await store.getSession(parentSessionId, "update")
@@ -92,8 +86,8 @@ export async function admitTask(store: Store, input: TaskRequest) {
     if (parent.botId && parent.botId !== bot?.id) {
       // Explicit delegation to a specialist is allowed from an owner's
       // active chat. A shared bot or an automation cannot route private work.
-      const context = await botContext(store, parent)
-      if (!parentRunId || !context?.personal || !context.bot.maxChildSessions) {
+      const policy = await BotPolicy.load(store, parent)
+      if (!parentRunId || !policy?.isPrivateChat || !policy.bot.maxChildSessions) {
         throw taskError(409, "Choose the bot for this chat.")
       }
     }
@@ -107,25 +101,30 @@ export async function admitTask(store: Store, input: TaskRequest) {
   }
   if (automation) {
     const current = await store.getAutomation(automation.id)
-    if (!current || current.ownerId !== input.userId || current.updatedAt !== automation.updatedAt) return false
-    if (input.scheduled && (!current.enabled || current.triggerType !== "cron")) return false
-    if (await store.countTasks({ automationId: current.id }) >= current.maxConcurrency) return false
+    if (!current || current.ownerId !== input.userId || current.updatedAt !== automation.updatedAt) return "rejected"
+    if (input.scheduled && (!current.enabled || current.triggerType !== "cron")) return "rejected"
+    if (await store.countTasks({ automationId: current.id }) >= current.maxConcurrency) return "concurrency"
   }
   if (bot) {
     const current = await store.getBot(bot.id)
+    if (current?.ownerId !== input.userId) throw taskError(404, "Bot not found")
     if (!current?.enabled || current.updatedAt !== bot.updatedAt) throw taskError(409, "Bot settings changed. Reopen the bot and try again.")
-    if (await store.countTasks({ botId: bot.id }) >= current.maxChildSessions) return false
+    if (await store.countTasks({ botId: bot.id }) >= current.maxChildSessions) return "concurrency"
   }
-  return true
+  return "admitted"
 }
 
 export async function reportTask(store: Store, task: Session, parent: Session, run: Run, status: Run["status"], text: string) {
-  const origin = (await store.turnStart(task.id, run.id))?.taskOrigin as { parentRunId: string | null } | undefined
+  const start = await store.turnStart(task.id, run.id)
+  const origin = (start?.taskOrigin ?? start?.reportToParent) as { parentRunId: string | null } | undefined
   if (origin?.parentRunId && (await store.getRun(origin.parentRunId))?.status === "interrupted") return
-  const followup = origin && (status === "completed" || status === "failed")
+  // A parent waiting on a plain child also wakes when the child's turn is interrupted.
+  const wakes = status === "completed" || status === "failed" || (status === "interrupted" && !!start?.reportToParent)
+  const followup = origin && wakes
     ? { sessionId: parent.id, parentRunId: origin.parentRunId, operationKey: taskFollowupPrefix + run.id }
     : undefined
   return store.appendEvent(parent.id, null, "task_result", {
     taskId: task.id, title: task.title, status, text, ...(followup && { followup }),
+    ...(task.automationId && { automationId: task.automationId }),
   })
 }

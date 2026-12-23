@@ -1,6 +1,8 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import { z } from "zod"
-import type { AuthUser } from "./auth/auth.js"
+import { isActiveDirectoryUser } from "./auth/accounts.js"
+import { usesDirectory, type AuthUser } from "./auth/auth.js"
+import { can } from "./auth/roles.js"
 import { DEFAULT_SESSION_SECRET, type AppConfig } from "./config.js"
 import { MemoryStore, type Store } from "./db/store.js"
 import { SecretBox } from "./workspace/messages.js"
@@ -30,6 +32,7 @@ type AppSettings = { app: GitHubApp; installations: Install[]; ownerId?: string 
 type Link = { clientId: string; login: string; linkId?: string; token: string; expires?: number; refreshToken?: string; refreshExpires?: number }
 
 const appKey = "workspace:github:app"
+const webhookKey = "workspace:github:webhook"
 const developmentSecret = randomBytes(32).toString("base64url")
 
 export function githubDeploymentSecret(config: AppConfig, store: Store): string {
@@ -39,6 +42,8 @@ export function githubDeploymentSecret(config: AppConfig, store: Store): string 
     : config.authMode === "dev" && store instanceof MemoryStore ? developmentSecret : ""
 }
 const linkKey = (userId: string) => `workspace:github:link:${userId}`
+const loginKey = (login: string) => `workspace:github:login:${login.toLowerCase()}`
+const loginIndexVersion = "workspace:github:login-index:v1"
 const api = "https://api.github.com"
 const oauth = "https://github.com/login/oauth"
 const callbackPath = "/api/github/oauth/callback"
@@ -48,7 +53,8 @@ export function needsTokenRefresh(expires: number | undefined, now: number): boo
 }
 
 export class GitHubAccessError extends Error {
-  constructor(message: string, readonly statusCode = 502) {
+  constructor(message: string, readonly statusCode = 502, readonly reason?: string,
+    readonly upstream?: { errorClass: "http" | "timeout" | "transport" | "invalid_response" | "identity_mismatch"; statusCode?: number }) {
     super(message)
   }
 }
@@ -56,6 +62,7 @@ export class GitHubAccessError extends Error {
 export class GitHubConnections {
   private readonly secret: string
   private readonly box: SecretBox
+  private loginIndexReady?: Promise<void>
 
   constructor(
     private readonly config: AppConfig,
@@ -92,7 +99,7 @@ export class GitHubConnections {
   }
 
   private assertCanManage(user: AuthUser, settings: AppSettings | null): void {
-    if (!this.canManage(user.id, user.role === "admin", settings)) {
+    if (!this.canManage(user.id, can(user, "github.manage"), settings)) {
       throw new GitHubAccessError("Only the connection owner or a Moyai administrator can manage GitHub.", 403)
     }
   }
@@ -107,6 +114,24 @@ export class GitHubConnections {
 
   async settings(): Promise<AppSettings | null> {
     return this.decode<AppSettings>(appKey, await this.store.getGatewayGrant(appKey))
+  }
+
+  async webhookSecret(): Promise<string | null> {
+    const settings = this.decode<{ secret: string }>(webhookKey, await this.store.getGatewayGrant(webhookKey))
+    return settings?.secret ?? null
+  }
+
+  async webhookConfigured(): Promise<boolean> {
+    try { return Boolean(await this.webhookSecret()) }
+    catch (error) {
+      if (!(error instanceof GitHubAccessError)) throw error
+      return false
+    }
+  }
+
+  async saveWebhookSecret(secret: string | null): Promise<void> {
+    this.requireSecret()
+    await this.store.updateGatewayGrant(webhookKey, async () => secret === null ? null : this.box.seal(webhookKey, { secret }))
   }
 
   async syncInstallations(previous: AppSettings, installations: Install[]): Promise<void> {
@@ -175,7 +200,7 @@ export class GitHubConnections {
   }
 
   async saveApp(user: AuthUser, loadApp: () => Promise<Pick<AppSettings, "app" | "installations">>): Promise<void> {
-    if (user.role !== "admin") throw new GitHubAccessError("Only a Moyai administrator can configure GitHub.", 403)
+    if (!can(user, "github.manage")) throw new GitHubAccessError("Your role does not include configuring GitHub.", 403)
     if (this.legacyApp || this.legacyClient) {
       throw new GitHubAccessError("GitHub credentials are already configured by this deployment.", 409)
     }
@@ -232,10 +257,9 @@ export class GitHubConnections {
       return true
     }
     const profile = await this.request(`${api}/user`, OAuthUserSchema, { headers: { authorization: `Bearer ${response.access_token}` } })
-    const key = linkKey(user.id)
-    await this.store.updateGatewayGrant(key, async () => this.box.seal(key, this.linkFrom({
+    await this.saveLink(user.id, this.linkFrom({
       clientId: client.id, login: profile.login, linkId: randomUUID(),
-    }, response)))
+    }, response))
     return false
   }
 
@@ -252,6 +276,7 @@ export class GitHubConnections {
     const key = linkKey(userId)
     let result: Link | null = null
     let expired = false
+    let expiredUpstream: GitHubAccessError["upstream"]
     await this.store.updateGatewayGrant(key, async raw => {
       const current = this.decode<Link>(key, raw)
       if (!current || current.clientId !== client.id) return raw
@@ -271,17 +296,83 @@ export class GitHubConnections {
       } catch (error) {
         if (error instanceof GitHubAccessError && error.statusCode === 401) {
           expired = true
+          expiredUpstream = error.upstream
           return this.box.seal(key, { ...current, refreshToken: undefined, refreshExpires: undefined })
         }
         throw error
       }
     })
-    if (expired) throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 403)
+    if (expired) throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 403, "github_auth_expired", expiredUpstream)
     return result
   }
 
   async disconnect(userId: string): Promise<void> {
-    await this.store.updateGatewayGrant(linkKey(userId), async () => null)
+    await this.saveLink(userId, null)
+  }
+
+  // Older deployments only stored links by user ID. The grant lock serializes
+  // the first scan across replicas and commits its marker with the index.
+  private ensureLoginIndex(): Promise<void> {
+    return this.loginIndexReady ??= this.store.updateGatewayGrant(loginIndexVersion, async (raw, store) => {
+      if (this.box.open(loginIndexVersion, raw)) return raw
+      const prefix = linkKey("")
+      for (const { key, encrypted } of await store.listGatewayGrants(prefix)) {
+        const link = this.box.open<Link>(key, encrypted)
+        if (link?.login) await this.updateLoginIndex(store, link.login, key.slice(prefix.length), true)
+      }
+      return this.box.seal(loginIndexVersion, { ready: true })
+    }).catch(error => {
+      this.loginIndexReady = undefined
+      throw error
+    })
+  }
+
+  private async saveLink(userId: string, next: Link | null): Promise<void> {
+    this.requireSecret()
+    await this.ensureLoginIndex()
+    const key = linkKey(userId)
+    await this.store.updateGatewayGrant(key, async (raw, store) => {
+      const previous = this.box.open<Link>(key, raw)?.login.toLowerCase()
+      const current = next?.login.toLowerCase()
+      // Lock both logins in the same order even when two users swap accounts.
+      for (const login of [...new Set([previous, current])].sort()) {
+        if (login) await this.updateLoginIndex(store, login, userId, login === current)
+      }
+      return next && this.box.seal(key, next)
+    })
+  }
+
+  private async updateLoginIndex(store: Store, login: string, userId: string, add: boolean): Promise<void> {
+    const key = loginKey(login)
+    await store.updateGatewayGrant(key, async raw => {
+      const existing = this.decode<{ userIds: string[] }>(key, raw)?.userIds ?? []
+      if (existing.includes(userId) === add) return raw
+      const next = add ? [...existing, userId] : existing.filter(id => id !== userId)
+      return next.length ? this.box.seal(key, { userIds: next }) : null
+    })
+  }
+
+  async isRegisteredGitHubLogin(login: string): Promise<boolean> {
+    const normalized = login.trim().toLowerCase()
+    if (!normalized || !this.secret) return false
+    await this.ensureLoginIndex()
+    const key = loginKey(normalized)
+    let indexed: { userIds: string[] } | null
+    try {
+      indexed = this.decode<{ userIds: string[] }>(key, await this.store.getGatewayGrant(key))
+    } catch {
+      return false
+    }
+    if (!indexed?.userIds?.length) return false
+    const client = this.client(await this.settings())
+    if (!client) return false
+    for (const userId of indexed.userIds) {
+      const activeLink = await this.link(userId, client).catch(() => null)
+      if (!activeLink || activeLink.login.toLowerCase() !== normalized) continue
+      if (usesDirectory(this.config) && !await isActiveDirectoryUser(this.store, userId)) continue
+      return true
+    }
+    return false
   }
 
   private linkFrom({ clientId, login, linkId }: Pick<Link, "clientId" | "login" | "linkId">, response: z.infer<typeof OAuthTokenSchema>): Link {
@@ -299,7 +390,7 @@ export class GitHubConnections {
   }
 
   private async request<T>(url: string, schema: z.ZodType<T>, init: RequestInit, refresh = false): Promise<T> {
-    let response: Response
+    let response: Response | undefined
     let raw: unknown
     try {
       response = await this.fetcher(url, {
@@ -307,14 +398,19 @@ export class GitHubConnections {
         headers: { accept: "application/json", "content-type": "application/json", "user-agent": "Moyai", ...init.headers },
       })
       raw = await response.json()
-    } catch {
-      throw new GitHubAccessError("GitHub could not be reached or returned an unreadable response. Try again shortly.")
+    } catch (error) {
+      const timeout = error instanceof DOMException && error.name === "TimeoutError"
+      throw new GitHubAccessError("GitHub could not be reached or returned an unreadable response. Try again shortly.", 502,
+        timeout ? "github_timeout" : response ? "invalid_github_response" : "github_transport_error",
+        { errorClass: timeout ? "timeout" : response ? "invalid_response" : "transport", statusCode: response?.status })
     }
     if (refresh && z.object({ error: z.enum(["bad_refresh_token", "expired_token", "invalid_grant"]) }).safeParse(raw).success) {
-      throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 401)
+      throw new GitHubAccessError("Your GitHub account authorization expired. Connect it again.", 401, "github_auth_expired",
+        { errorClass: "http", statusCode: response.status })
     }
     const parsed = schema.safeParse(raw)
-    if (!response.ok || !parsed.success) throw new GitHubAccessError("GitHub could not complete authorization. Please try connecting again.")
+    if (!response.ok || !parsed.success) throw new GitHubAccessError("GitHub could not complete authorization. Please try connecting again.",
+      502, "github_oauth_failed", { errorClass: response.ok ? "invalid_response" : "http", statusCode: response.status })
     return parsed.data
   }
 }

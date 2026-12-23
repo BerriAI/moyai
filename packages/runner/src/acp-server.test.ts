@@ -124,7 +124,7 @@ describe("sandbox peer ACP adapter", () => {
     assert.equal(unknown.statusCode, 200)
     assert.equal(JSON.parse(unknown.body).error.code, -32601)
 
-    // After run finishes, steer returns -32002
+    // After the run finishes, the peer capability is revoked.
     peer.finishRun("run-1")
     activity.finishRun("run-1")
     const idleSteer = await app.inject({
@@ -133,7 +133,7 @@ describe("sandbox peer ACP adapter", () => {
       headers: { authorization: `Bearer ${token}` },
       payload: { jsonrpc: "2.0", id: 6, method: "session/steer", params: { text: "Too late" } },
     })
-    assert.equal(JSON.parse(idleSteer.body).error.code, -32002)
+    assert.equal(idleSteer.statusCode, 403)
 
     // After clear, 403
     peer.clear()
@@ -277,5 +277,8 @@ describe("built-in orchestration skill", () => {
     const loadPayload = await loadRes.json() as { result: { content: Array<{ text: string }> } }
     assert.ok(loadPayload.result.content[0].text.includes("create_session"))
     assert.ok(loadPayload.result.content[0].text.includes("send_message"))
+    assert.match(loadPayload.result.content[0].text, /External review bots such as Greptile and Bugbot do not trigger/)
+    assert.match(loadPayload.result.content[0].text, /delegated timers and GitHub event wakes do not inherit the owner's GitHub credentials/)
+    assert.match(loadPayload.result.content[0].text, /Report registration or access blockers/)
   })
 })

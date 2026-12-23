@@ -1,0 +1,334 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { it } from "node:test"
+import Fastify from "fastify"
+import { BotSchema, RunSchema, SessionSchema } from "@moyai/shared"
+import { loadConfig } from "../config.js"
+import { MemoryStore } from "../db/store.js"
+import { BotKnowledge } from "../gateway/bot-knowledge.js"
+import { Knowledge } from "../gateway/knowledge.js"
+import { LiteLLMGateway } from "../gateway/litellm.js"
+import type { DelegatedGatewayLogin } from "../gateway/login.js"
+import { GatewaySettings } from "../gateway/settings.js"
+import { SecretBox } from "../workspace/messages.js"
+import { KNOWLEDGE_DIR, knowledgeAccess, knowledgeFiles, knowledgeFilesPrompt, registerKnowledge } from "./knowledge.js"
+
+const config = loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_TEMPORAL_ENABLED: "false" })
+const bot = BotSchema.parse({
+  id: "bot-one", name: "Support", ownerId: "owner", visibility: "organization", createdAt: "", updatedAt: "",
+})
+const personal = { scope: "personal", scope_id: "person", name: "Personal" }
+const agent = { scope: "agent", scope_id: randomUUID(), name: "Agent" }
+const team = { scope: "team", scope_id: "team", name: "Engineering" }
+const fact = { memory_id: randomUUID(), value: "Bot Loop", can_edit: true, updated_at: new Date().toISOString() }
+const page = (spaces: typeof personal[], memories: object[] = []) => Response.json({ spaces, memories, total: memories.length })
+
+it("detects legacy and disabled memory without returning legacy contents", async () => {
+  const legacy = new Knowledge(async () => Response.json({ memories: [{ key: "hidden" }], total: 1 }))
+  assert.deepEqual(await legacy.search({}), { setup: "upgrade" })
+  const disabled = new Knowledge(async () => Response.json({
+    detail: "Content search requires a gateway user or an authenticated agent.",
+  }, { status: 403 }))
+  assert.deepEqual(await disabled.search({}), { setup: "enable" })
+  const mixed = new Knowledge(async path => {
+    const scope = new URL(path, "https://example.test").searchParams.get("scope")
+    if (scope) return page([personal, agent], scope === "personal" ? [{ ...fact, ...personal }] : [])
+    return Response.json({ spaces: [personal, agent], total: 51, memories: Array(50).fill({ ...fact, ...agent }) })
+  })
+  const all = await mixed.search({})
+  assert.ok("spaces" in all)
+  assert.equal(all.total, 1)
+  assert.deepEqual(all.spaces, [personal])
+  assert.deepEqual(all.memories.map(m => m.scope), ["personal"])
+  await assert.rejects(() => legacy.save("test", "agent", agent.scope_id))
+  await assert.rejects(() => mixed.search({ scope_id: team.scope_id }), { statusCode: 400 })
+  await assert.rejects(() => mixed.save("test", undefined, team.scope_id), { statusCode: 400 })
+})
+
+it("keeps user notes separate from a bot even when a caller supplies a known fact ID", async () => {
+  const user = async (path: string) => {
+    if (path.includes("/fact/")) return Response.json({ ...fact, ...personal })
+    return page([personal, team], path.includes("scope=team") ? [{ ...fact, ...team }] : [])
+  }
+  const other = { ...agent, scope_id: randomUUID() }
+  const knowledge = new Knowledge(user, {
+    id: agent.scope_id, name: bot.name, request: async (path, init) => {
+      assert.equal(init.method, "GET")
+      if (path.includes("/fact/")) return Response.json({ ...fact, ...other })
+      assert.ok(path.includes("scope_id=" + agent.scope_id))
+      return page([personal, agent, other], [{ ...fact, ...agent }])
+    },
+  })
+  const data = await knowledge.search({ query: "Bot Loop" })
+  assert.ok("spaces" in data)
+  assert.deepEqual(data.spaces.map(s => s.name), [bot.name, team.name])
+  assert.deepEqual(data.memories.map(m => m.scope), ["agent", "team"])
+  await assert.rejects(() => knowledge.change(fact.memory_id, "new"))
+  await assert.rejects(() => knowledge.change(fact.memory_id))
+  await assert.rejects(() => knowledge.search({ scope_id: team.scope_id }), { statusCode: 400 })
+  await assert.rejects(() => knowledge.save("test", "personal"))
+  await assert.rejects(() => knowledge.search({ scope: "agent", scope_id: other.scope_id }))
+  await assert.rejects(() => new Knowledge(async () => Response.json({ ...fact, ...agent })).change(fact.memory_id))
+})
+
+it("paginates unequal inherited sources as one ranked list", async () => {
+  const org = { ...team, scope: "org", scope_id: "org" }
+  const slices = [[agent, 2], [team, 7], [org, 1]] as const
+  const request = async (path: string) => {
+    const params = new URL(path, "https://example.test").searchParams
+    const [space, total] = slices.find(([s]) => s.scope === params.get("scope"))!
+    const start = (Number(params.get("page")) - 1) * 3
+    const all = Array.from({ length: total }, (_, i) => ({ ...fact, ...space, value: space.scope + i }))
+    return Response.json({ total, spaces: [space], memories: all.slice(start, start + 3) })
+  }
+  const knowledge = new Knowledge(request, { request, id: agent.scope_id, name: bot.name })
+  const values = []
+  for (let page = 1; page <= 4; page++) {
+    const data = await knowledge.search({ page, page_size: 3 })
+    assert.ok("memories" in data)
+    assert.equal(data.total, 10)
+    assert.equal(data.memories.length, page === 4 ? 1 : 3)
+    values.push(...data.memories.map(m => m.value))
+  }
+  assert.deepEqual(values, ["agent0", "team0", "org0", "agent1", "team1", "team2", "team3", "team4", "team5", "team6"])
+})
+
+it("backfills once, preserves the agent through renames, and updates only the dedicated identity", async () => {
+  const store = new MemoryStore()
+  const settings = new GatewaySettings(config, store)
+  settings.current = async () => ({ url: "https://gateway.example.test", method: "service-account", token: randomUUID() })
+  let issued = ""
+  let registrations = 0
+  let registered: object[] = []
+  let identity = ""
+  let deleted = false
+  settings.request = async (connection, path, init) => {
+    const body = init.body && JSON.parse(String(init.body))
+    if (path === "/memory/settings") return Response.json({ enabled: true })
+    if (path === "/v1/agents" && !body) return Response.json(registered)
+    if (path === "/v1/agents") {
+      registrations++
+      registered = [{ agent_id: agent.scope_id, agent_name: body.agent_name }]
+    }
+    if (path === "/key/generate") {
+      assert.equal(body.user_id, identity)
+      assert.deepEqual(body.allowed_routes, ["/v1/memory", "/v1/memory/*"])
+      if (!issued) {
+        issued = body.key
+        throw new Error("Interrupted")
+      }
+      assert.equal(body.key, issued)
+      return Response.json({ key: issued })
+    }
+    if (path === "/user/update") {
+      if (!identity) identity = body.user_id
+      assert.equal(body.user_id, identity)
+      assert.deepEqual(body.object_permission.agents, deleted ? [] : [agent.scope_id])
+      return Response.json({})
+    }
+    if (path.includes("/v1/memory?")) return Response.json({}, { status: 401 })
+    if (path === "/v1/memory") {
+      assert.equal(connection.token, issued)
+      return page([agent])
+    }
+    if (init.method === "DELETE") { deleted = true; return Response.json({}) }
+    return Response.json({ agent_id: agent.scope_id, agent_name: body.agent_name })
+  }
+  const box = new SecretBox(randomUUID())
+  const registry = new BotKnowledge(store, settings, box)
+  await store.upsertBot(bot)
+  await assert.rejects(registry.sync())
+  await Promise.all([registry.sync(), registry.forBot(bot.id)])
+  await store.upsertBot({ ...bot, name: "Renamed" })
+  await registry.sync()
+  const grant = await registry.forBot(bot.id)
+  assert.equal(grant.id, agent.scope_id)
+  await grant.request("/v1/memory", {})
+  assert.equal(registrations, 1)
+  assert.ok(!(await store.listGatewayGrants("bot-memory:"))[0].encrypted.includes(issued))
+  await store.deleteBot(bot.id)
+  await registry.sync()
+  assert.ok(deleted)
+  await assert.rejects(() => registry.forBot(bot.id))
+})
+
+it("uses the deployment connection for native LiteLLM sign-in", async () => {
+  const url = "https://gateway.example.test"
+  const settings = new GatewaySettings({ ...config, authMode: "litellm", litellmApiUrl: url, litellmApiKey: randomUUID() }, new MemoryStore())
+  assert.equal((await settings.botConnection())?.url, url)
+})
+
+it("withholds the knowledge connector from delegated bot task runs", async () => {
+  const store = new MemoryStore()
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: null }, revision: "one" }),
+    connectorRequest: async () => page([personal, team]),
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  gateway.botKnowledge = { forBot: async () => ({
+    id: agent.scope_id, request: async () => page([agent]),
+  }) } as unknown as BotKnowledge
+  await store.upsertBot(bot)
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session-delegated", title: "", userId: "owner", botId: bot.id, taskKey: "task", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  }))
+  // A delegated bot task records its creator for owner-checked grants only;
+  // the same run with a human source would receive the connector below.
+  const run = await store.createRun(RunSchema.parse({
+    id: "run-delegated", initiatorUserId: "owner", initiatorSource: "delegation", sessionId: session.id, sandboxId: "box",
+    writerEpoch: 0, prompt: "", operationKey: "task", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+  }))
+  assert.equal(await knowledgeAccess(config, store, gateway, session, run), undefined)
+  const human = await store.createRun(RunSchema.parse({
+    id: "run-human", initiatorUserId: "owner", initiatorSource: "web", sessionId: session.id, sandboxId: "box",
+    writerEpoch: 0, prompt: "", operationKey: "task-2", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+  }))
+  assert.ok(await knowledgeAccess(config, store, gateway, session, human))
+})
+
+it("binds the four MCP tools to the current bot, principal and active turn", async t => {
+  const app = Fastify()
+  t.after(() => app.close())
+  const store = new MemoryStore()
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: null }, revision: "one" }),
+    connectorRequest: async () => page([personal, team]),
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  let saved
+  gateway.botKnowledge = { forBot: async () => ({
+    id: agent.scope_id, request: async (_path: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        saved = JSON.parse(String(init.body))
+        return Response.json(fact)
+      }
+      return page([agent])
+    },
+  }) } as unknown as BotKnowledge
+  registerKnowledge(app, config, gateway, store)
+  await store.upsertBot(bot)
+  const session = await store.createSession(SessionSchema.parse({
+    id: "session", title: "", userId: "peer", botId: bot.id, isBotChat: true, sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  }))
+  const run = await store.createRun(RunSchema.parse({
+    id: "run", initiatorUserId: "peer", initiatorSource: "web", sessionId: session.id, sandboxId: "box",
+    writerEpoch: 0, prompt: "", operationKey: "test", status: "running", startedAt: "", harnessId: "claude-code", modelId: "example",
+  }))
+  const access = await knowledgeAccess(config, store, gateway, session, run)
+  assert.ok(access)
+  const call = (method: string, params = {}, token = access.token) => app.inject({
+    method: "POST", url: new URL(access.url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { jsonrpc: "2.0", id: 1, method, params },
+  })
+  assert.equal((await call("tools/list", {}, "invalid")).statusCode, 401)
+  const listed = (await call("tools/list")).json().result.tools
+  assert.deepEqual(listed.map((t: { name: string }) => t.name).sort(),
+    ["delete_knowledge", "save_knowledge", "search_knowledge", "update_knowledge"])
+  const save = { name: "save_knowledge", arguments: { content: fact.value } }
+  assert.equal((await call("tools/call", save)).statusCode, 200)
+  assert.deepEqual(saved, { content: fact.value, scope: "agent", scope_id: agent.scope_id })
+  await store.upsertBot({ ...bot, visibility: "private" })
+  assert.equal((await call("tools/call", save)).statusCode, 403)
+  await store.upsertBot(bot)
+  await store.updateSession(session.id, { writerEpoch: 1 })
+  assert.equal((await call("tools/list")).statusCode, 403)
+})
+
+it("saves to the person's team by default and personal when the gateway lists no such team", async () => {
+  const saved: { scope: string }[] = []
+  const gateway = (spaces: typeof personal[]) => async (_path: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      saved.push(JSON.parse(String(init.body)))
+      return Response.json(fact)
+    }
+    return page(spaces)
+  }
+  await new Knowledge(gateway([personal, team]), undefined, team.scope_id).save("Run the bot loop on PRs")
+  await new Knowledge(gateway([personal]), undefined, team.scope_id).save("Run the bot loop on PRs")
+  await new Knowledge(gateway([personal, team])).save("Run the bot loop on PRs")
+  await new Knowledge(gateway([personal, team]), undefined, team.scope_id).save("Mine", "personal")
+  assert.deepEqual(saved[0], { content: "Run the bot loop on PRs", scope: "team", scope_id: team.scope_id })
+  assert.deepEqual(saved.map(s => s.scope), ["team", "personal", "personal", "personal"])
+})
+
+it("writes the sender's readable memories as files that rotate with every turn", async () => {
+  const store = new MemoryStore()
+  const org = { ...team, scope: "org", scope_id: "org" }
+  const readable: Record<string, object[]> = {
+    owner: [
+      { ...fact, ...team, value: "Run the bot loop (concernloop-mini) on every PR." },
+      { ...fact, ...org, value: "Ship on\nFridays only." },
+      { ...fact, ...personal, value: "Owner prefers short replies." },
+    ],
+    peer: [{ ...fact, ...personal, value: "Peer's private note." }, { ...fact, ...team, value: "Peer team fact." }],
+  }
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: team.scope_id }, revision: "one" }),
+    connectorRequest: async (id: string, path: string) => {
+      const memories = readable[id] ?? []
+      const number = Number(new URL(path, "https://example.test").searchParams.get("page"))
+      return Response.json({ spaces: [personal, team, org], memories: number === 1 ? memories : [], total: memories.length })
+    },
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  const session = SessionSchema.parse({
+    id: "session", title: "", userId: "owner", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  })
+  const owner = await knowledgeFiles(store, gateway, session, "owner")
+  assert.deepEqual(Object.keys(owner.files).sort(), ["agent", "org", "personal", "team"].map(s => `${KNOWLEDGE_DIR}/${s}.md`))
+  assert.match(owner.files[`${KNOWLEDGE_DIR}/team.md`], /^- Run the bot loop \(concernloop-mini\) on every PR\. \(memory_id /)
+  assert.match(owner.files[`${KNOWLEDGE_DIR}/org.md`], /^- Ship on Fridays only\./)
+  assert.match(owner.files[`${KNOWLEDGE_DIR}/personal.md`], /Owner prefers short replies/)
+  assert.equal(owner.count, 3)
+  assert.match(knowledgeFilesPrompt(owner) ?? "", /\.moyai\/memories\/ at the Moyai workspace root/)
+
+  // A teammate's turn in the owner's thread replaces the files with what that teammate
+  // can read, minus their personal notes, which would otherwise land in the owner's sandbox.
+  const peer = await knowledgeFiles(store, gateway, session, "peer")
+  assert.equal(peer.files[`${KNOWLEDGE_DIR}/personal.md`], "")
+  assert.match(peer.files[`${KNOWLEDGE_DIR}/team.md`], /Peer team fact/)
+  assert.doesNotMatch(Object.values(peer.files).join(""), /bot loop|Owner prefers/)
+
+  // No sender, or a gateway failure, still blanks every file.
+  const none = await knowledgeFiles(store, gateway, session, null)
+  assert.ok(Object.values(none.files).every(text => text === ""))
+  assert.equal(knowledgeFilesPrompt(none), undefined)
+  login.connectorRequest = async () => { throw new Error("down") }
+  assert.ok(Object.values((await knowledgeFiles(store, gateway, session, "owner")).files).every(text => text === ""))
+})
+
+it("blanks memory files when a later page fails and caps them below the turn body limit", async () => {
+  const store = new MemoryStore()
+  let pages: (n: number) => Response | Promise<Response>
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: team.scope_id }, revision: "one" }),
+    connectorRequest: async (_id: string, path: string) => pages(Number(new URL(path, "https://example.test").searchParams.get("page"))),
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  const session = SessionSchema.parse({
+    id: "session", title: "", userId: "owner", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  })
+  const facts = (n: number, value: string) => Array.from({ length: n }, () => ({ ...fact, ...team, value }))
+
+  pages = n => {
+    if (n === 2) throw new Error("timeout")
+    return Response.json({ spaces: [personal, team], memories: facts(50, "First page fact."), total: 100 })
+  }
+  const failed = await knowledgeFiles(store, gateway, session, "owner")
+  assert.ok(Object.values(failed.files).every(text => text === ""))
+  assert.equal(failed.count, 0)
+
+  pages = n => Response.json({ spaces: [personal, team], memories: n <= 20 ? facts(50, '"\\'.repeat(500)) : [], total: 1000 })
+  const big = await knowledgeFiles(store, gateway, session, "owner")
+  // Quotes and backslashes double once the files are JSON-encoded into the /turns body.
+  const bytes = Object.values(big.files).reduce((sum, text) => sum + Buffer.byteLength(JSON.stringify(text)) - 2, 0)
+  assert.ok(bytes <= 256 * 1024, `${bytes} bytes`)
+  assert.ok(big.count > 0)
+  assert.equal(big.count + big.omitted, 1000)
+  assert.match(knowledgeFilesPrompt(big) ?? "", new RegExp(`${big.omitted} facts did not fit\\.$`))
+})

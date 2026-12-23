@@ -7,11 +7,12 @@ import { SearchSelect } from "./SearchSelect"
 
 interface SlackAccessProps {
   onSetup?: () => void
+  onLinked?: () => void
   allowToolChoice?: boolean
   compact?: boolean
 }
 
-export function SlackAccess({ onSetup, allowToolChoice, compact }: SlackAccessProps) {
+export function SlackAccess({ onSetup, onLinked, allowToolChoice, compact }: SlackAccessProps) {
   const [slack, setSlack] = React.useState<Awaited<ReturnType<typeof api.slackBot>>>()
   const [failed, setFailed] = React.useState(false)
   const [retry, refresh] = React.useReducer(n => n + 1, 0)
@@ -26,7 +27,7 @@ export function SlackAccess({ onSetup, allowToolChoice, compact }: SlackAccessPr
   if (slack?.bot && slack.workspace) return <SlackAccount key={`${slack.workspace}:${slack.bot}`}
     bot={slack.bot} workspace={slack.workspace} initiallyLinked={slack.linked}
     initialChannelTools={slack.allowChannelTools} initialOrganization={slack.allowOrganization}
-    allowToolChoice={allowToolChoice} compact={compact} />
+    allowToolChoice={allowToolChoice} compact={compact} onLinked={onLinked} />
   if (slack?.available === false) return null
   if (compact) return slack && onSetup ? <button onClick={onSetup}><Slack size={16} />Connect Slack</button> : null
 
@@ -42,7 +43,7 @@ export function SlackAccess({ onSetup, allowToolChoice, compact }: SlackAccessPr
   </section>
 }
 
-function SlackAccount({ bot, workspace, initiallyLinked, initialChannelTools, initialOrganization, allowToolChoice, compact }: SlackAccessProps & {
+function SlackAccount({ bot, workspace, initiallyLinked, initialChannelTools, initialOrganization, allowToolChoice, compact, onLinked }: SlackAccessProps & {
   bot: string; workspace: string; initiallyLinked: boolean; initialChannelTools?: boolean; initialOrganization?: boolean
 }) {
   const [open, setOpen] = React.useState(false)
@@ -66,6 +67,7 @@ function SlackAccount({ bot, workspace, initiallyLinked, initialChannelTools, in
       setOrganization(allowOrganization)
       setOpen(false)
       setLinked(true)
+      onLinked?.()
     } catch (err) { setError(errorMessage(err)) }
     finally { setBusy(false) }
   }
@@ -86,30 +88,32 @@ function SlackAccount({ bot, workspace, initiallyLinked, initialChannelTools, in
   return <>
     {compact
       ? <button onClick={start}><Slack size={16} />{linked ? "Slack linked" : "Link Slack"}</button>
-      : <section className="management-row integration-access" aria-label="Slack">
-          <Slack size={21} />
-          <div className="management-row-copy">
-            <h2>Slack · {workspace}</h2>
-            <p role="status">{linked ? "Account linked. " : ""}Message @{bot} to start a session.</p>
-            {allowToolChoice && linked && channelTools !== undefined && <label className="management-check">
-              <input type="checkbox" checked={channelTools} disabled={busy}
-                onChange={e => void update({ allowChannelTools: e.target.checked })} />
-              Use my tools and skills in channel sessions
-            </label>}
-            {error && !open && <ErrorNotice>{error}</ErrorNotice>}
+      : <section aria-label="Slack">
+          <div className="management-row integration-access">
+            <Slack size={21} />
+            <div className="management-row-copy">
+              <h2>Slack · {workspace}</h2>
+              <p role="status">{linked ? "Account linked. " : ""}Message @{bot} to start a session.</p>
+              {allowToolChoice && linked && channelTools !== undefined && <label className="management-check">
+                <input type="checkbox" checked={channelTools} disabled={busy}
+                  onChange={e => void update({ allowChannelTools: e.target.checked })} />
+                Use my tools and skills in channel sessions
+              </label>}
+              {error && !open && <ErrorNotice>{error}</ErrorNotice>}
+            </div>
+            <Button variant="outline" onClick={start}>{linked ? "Link another account" : "Link Slack"}</Button>
           </div>
-          <Button variant="outline" onClick={start}>{linked ? "Link another account" : "Link Slack"}</Button>
+          {linked && organization !== undefined && <div className="management-row integration-access">
+            <div className="management-row-copy">
+              <h2>Who can steer my Slack threads</h2>
+              <p>{organization ? "Linked teammates in the channel can open your session in Moyai and direct it using your tools."
+                : <>To add someone in one thread, reply <code>@{bot} allow @teammate</code>.</>}</p>
+            </div>
+            <SearchSelect compact label="Slack steering" disabled={busy}
+              options={[{ value: "owner", label: "Only me" }, { value: "org", label: "Anyone in my organization" }]}
+              value={organization ? "org" : "owner"} onChange={value => void update({ allowOrganization: value === "org" })} />
+          </div>}
         </section>}
-    {!compact && linked && organization !== undefined && <div className="management-row">
-      <div className="management-row-copy">
-        <h2>Who can steer my Slack threads</h2>
-        <p>{organization ? "Linked teammates in the channel can direct your session using your tools."
-          : <>To add someone in one thread, reply <code>@{bot} allow @teammate</code>.</>}</p>
-      </div>
-      <SearchSelect compact label="Slack steering" disabled={busy}
-        options={[{ value: "owner", label: "Only me" }, { value: "org", label: "Anyone in my organization" }]}
-        value={organization ? "org" : "owner"} onChange={value => void update({ allowOrganization: value === "org" })} />
-    </div>}
     <ManagementDialog open={open} onOpenChange={value => { if (!busy) setOpen(value) }} title="Link Slack"
       description={`Send “link” in a direct message to @${bot} in ${workspace}. Enter the code from your own DM to start sessions as you.`}
       footer={<Button form={formId} type="submit" disabled={busy}>{busy ? "Linking…" : "Link account"}</Button>}>

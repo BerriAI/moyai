@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Run, SessionEvent } from "@moyai/shared"
-import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, SessionTranscriptCache } from "../src/sessionTranscript"
+import { applySessionRevision, applySubmittedRun, coalesceSessionRefresh, initializeSessionChoice, openCreatedSession, openSessionTranscript, refreshSessionSnapshot, SessionTranscriptCache } from "../src/sessionTranscript"
 import { slackTimeline } from "../src/components/slackTimeline"
 import { selectCompactionStartedAt, type SessionTimeline } from "../src/components/sessionTimeline"
 import { computeFollowUpRuns } from "../src/sessionQueue"
+import { profileAfterDraftCreation, type AppliedProfile } from "../src/modelSelection"
 
 interface Detail { session: { id: string }; events: SessionEvent[]; runs: Run[]; approvals: never[] }
 interface Subscription {
@@ -237,7 +238,7 @@ test("the session choice initializes once per session and survives same-session 
   const initialized: { current: string | null } = { current: null }
   const choices: { harnessId: string; modelId: string }[] = []
   const snapshot = (id: string, modelId: string, isBotChat = false) =>
-    ({ id, isBotChat, harnessId: "claude-code", modelId })
+    ({ id, isBotChat, harnessId: isBotChat ? "codex" : "claude-code", modelId })
   const apply = (session: ReturnType<typeof snapshot>) => initializeSessionChoice(initialized, session, c => choices.push(c))
 
   // The first valid snapshot initializes the choice, even when an earlier load attempt failed.
@@ -260,11 +261,52 @@ test("the session choice initializes once per session and survives same-session 
   apply(snapshot("A", "model-a"))
   assert.equal(choices.length, 3)
 
-  // A bot chat is marked initialized without touching the choice.
   initialized.current = null
   apply(snapshot("C", "model-c", true))
-  assert.equal(choices.length, 3)
+  assert.deepEqual(choices.at(-1), { harnessId: "codex", modelId: "model-c" })
+  assert.equal(choices.length, 4)
   assert.equal(initialized.current, "C")
+
+  apply({ ...snapshot("C", "model-d", true), harnessId: "claude-code" })
+  assert.deepEqual(choices.at(-1), { harnessId: "claude-code", modelId: "model-d" })
+  assert.equal(choices.length, 5)
+})
+
+test("a completed bot chat switch supersedes an in-flight snapshot", () => {
+  const initialized = { current: "chat" }
+  const applied = { current: 0 }
+  const before = { id: "chat", isBotChat: true, harnessId: "codex", modelId: "model-a" }
+  const after = { ...before, modelId: "model-b" }
+  let choice = { harnessId: before.harnessId, modelId: before.modelId }
+  const accept = (revision: number, session: typeof before) => applySessionRevision(revision, applied, () =>
+    initializeSessionChoice(initialized, session, next => { choice = next }))
+  accept(2, after)
+  accept(1, before)
+  assert.equal(choice.modelId, "model-b")
+  accept(3, { ...after, modelId: "model-c" })
+  assert.equal(choice.modelId, "model-c")
+})
+
+test("session changes refresh full details without superseding a newer snapshot", async () => {
+  const issued = { current: 0 }
+  const applied = { current: 0 }
+  let current = true
+  const snapshots: { modelId: string; approvals: string[] }[] = []
+  const before: (typeof snapshots)[number] = { modelId: "model-a", approvals: [] }
+  const after = { modelId: "model-b", approvals: ["pending"] }
+  const refresh = (load: () => Promise<typeof before>) =>
+    refreshSessionSnapshot(load, issued, applied, () => current, detail => snapshots.push(detail))
+  let resolveBefore!: (detail: typeof before) => void
+  const earlier = refresh(() => new Promise(resolve => { resolveBefore = resolve }))
+  await assert.rejects(refresh(() => Promise.reject(new Error("load failed"))), /load failed/)
+  await refresh(async () => after)
+  resolveBefore(before)
+  await earlier
+  assert.deepEqual(snapshots, [after])
+  assert.equal(applied.current, 3)
+  current = false
+  await refresh(() => assert.fail("should not request a session after navigation"))
+  assert.equal(issued.current, 3)
 })
 
 test("a pre-commit refresh cannot hide an active run or bring back a finished one", async () => {
@@ -456,6 +498,33 @@ test("opens from the creation response without a GET and subscribes after the fi
   h.flushFrames()
   assert.deepEqual(texts(h.timelines.at(-1)!), ["A-1", "A-2"])
   opened.close()
+})
+
+test("sending a draft moves its applied profile to the created session only if it still matches", async () => {
+  const profile = { harnessId: "codex", modelId: "test-model" }
+  const profiles = { fast: profile, "quick-review": profile }
+  const draftProfile: AppliedProfile = { accountId: "alex", sessionId: null, name: "quick-review" }
+  for (const modelId of [profile.modelId, "other-model"]) {
+    let applied: AppliedProfile | undefined = draftProfile
+    const session = { id: "created", ...profile, modelId }
+    await openCreatedSession(async () => ({ session, event: message(session.id, 1) }), () => null, detail => {
+      applied = profileAfterDraftCreation(applied, "alex", profiles, detail.session)
+    }, { current: 0 })
+    assert.deepEqual(applied, modelId === profile.modelId ? { ...draftProfile, sessionId: session.id } : undefined)
+  }
+})
+
+test("a failed first send keeps the draft’s applied profile", async () => {
+  const draftProfile: AppliedProfile = { accountId: "alex", sessionId: null, name: "quick-review" }
+  const profile = { harnessId: "codex", modelId: "test-model" }
+  let applied: AppliedProfile | undefined = draftProfile
+  await assert.rejects(openCreatedSession(
+    async (): Promise<{ session: typeof profile & { id: string } }> => { throw new Error("Creation failed") },
+    () => null,
+    detail => { applied = profileAfterDraftCreation(applied, "alex", { "quick-review": profile }, detail.session) },
+    { current: 0 },
+  ), /Creation failed/)
+  assert.equal(applied, draftProfile)
 })
 
 for (const selected of ["A", "B"]) {

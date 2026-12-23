@@ -1,59 +1,226 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
+import { createHmac, randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
-import { ConnectionSchema, IntegrationProviderSchema } from "@moyai/shared"
+import { ConnectionSchema, IntegrationProviderSchema, McpServerId, annotateInstalled, mergeConnectorCatalog, type Automation, type IntegrationProvider } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
+import { ConnectorOAuthError, type ConnectorOAuth } from "../gateway/connector-oauth.js"
 import type { LiteLLMGateway } from "../gateway/litellm.js"
+import { AccountError } from "../auth/accounts.js"
 import { SignInRequired } from "../gateway/login.js"
+import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
+import { equalSecret } from "../git-providers/secret.js"
+
+const MAX_WEBHOOK_PROMPT = 20_000
 
 export function hookVerificationRequired(config: AppConfig): boolean {
   return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey].some(Boolean)
 }
 
-export function equalSecret(actual: string, expected: string): boolean {
-  const actualBytes = Buffer.from(actual)
-  const expectedBytes = Buffer.from(expected)
-  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
+export { equalSecret }
+
+export function captureWebhookBodies(hooks: FastifyInstance) {
+  const rawBodies = new WeakMap<FastifyRequest, Buffer>()
+  const parseJson = hooks.getDefaultJsonParser("error", "error")
+  hooks.removeContentTypeParser("application/json")
+  hooks.addContentTypeParser<Buffer>("application/json", { parseAs: "buffer" }, (request, body, done) => {
+    rawBodies.set(request, body)
+    parseJson(request, body.toString("utf8"), done)
+  })
+  return rawBodies
 }
 
-function verifySlackRequest(request: FastifyRequest, rawBody: Buffer | undefined, secret: string): boolean {
+// Reject malformed or stale requests before looking up a workspace signing secret.
+export function slackSignatureVerifier(request: FastifyRequest, rawBody: Buffer | undefined) {
   const timestamp = request.headers["x-slack-request-timestamp"]
   const signature = request.headers["x-slack-signature"]
-  if (!rawBody || typeof timestamp !== "string" || !/^\d+$/.test(timestamp) || typeof signature !== "string" || !/^v0=[a-f0-9]{64}$/.test(signature)) return false
+  if (!rawBody || typeof timestamp !== "string" || !/^\d+$/.test(timestamp) || typeof signature !== "string" || !/^v0=[a-f0-9]{64}$/.test(signature)) return
   const seconds = Number(timestamp)
-  if (!Number.isSafeInteger(seconds) || Math.abs(Date.now() / 1000 - seconds) > 300) return false
-  const expected = `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
-  return equalSecret(signature, expected)
+  if (!Number.isSafeInteger(seconds) || Math.abs(Date.now() / 1000 - seconds) > 300) return
+  return (secret: string) => {
+    const expected = `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}`
+    return equalSecret(signature, expected)
+  }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
+// The page a connector OAuth hand-off lands on. Plain HTML with no external
+// resources: from Slack the person just closes the tab, from the web app the
+// link leads back.
+function connectorResultPage(heading: string, detail: string, ok: boolean, backUrl: string): string {
+  const esc = (value: string) => value.replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!)
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(heading)}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><style>
+body{font-family:system-ui,sans-serif;background:#101114;color:#e8e9eb;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+main{text-align:center;max-width:26rem;padding:2rem}
+.badge{width:56px;height:56px;border-radius:50%;margin:0 auto 1rem;display:flex;align-items:center;justify-content:center;font-size:26px;background:${ok ? "#173527;color:#3fcf8e" : "#3a1d1d;color:#f08080"}}
+p{color:#9a9ba1;font-size:.92rem;line-height:1.5}
+a{display:inline-block;margin-top:1.1rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:.92rem;padding:.6rem 1.2rem;border-radius:.5rem}</style></head>
+<body><main><div class="badge">${ok ? "✓" : "✕"}</div><h1>${esc(heading)}</h1><p>${esc(detail)}</p>
+<a href="${esc(backUrl)}">Back to Connectors</a></main></body></html>`
+}
+
+function collectStringValues(value: unknown, out: string[] = []): string[] {
+  if (typeof value === "string") {
+    out.push(value)
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectStringValues(item, out)
+  } else if (isRecord(value)) {
+    for (const entry of Object.values(value)) collectStringValues(entry, out)
+  }
+  return out
+}
+
+export function matchesAutomationTrigger(
+  auto: Automation,
+  provider: IntegrationProvider,
+  body: Record<string, unknown>,
+): boolean {
+  if (!auto.enabled || auto.triggerType !== "webhook" || auto.webhookProvider !== provider) return false
+  const filter = auto.triggerFilter
+  if (!filter) return true
+  const eventObj = isRecord(body.event) ? body.event : null
+  if (filter.channelId) {
+    const channel = typeof eventObj?.channel === "string"
+      ? eventObj.channel
+      : typeof body.channelId === "string"
+        ? body.channelId
+        : null
+    if (channel !== filter.channelId) return false
+  }
+  if (filter.eventType) {
+    const eventType = typeof eventObj?.type === "string"
+      ? eventObj.type
+      : typeof body.event === "string"
+        ? body.event
+        : typeof body.type === "string"
+          ? body.type
+          : null
+    if (eventType !== filter.eventType) return false
+  }
+  if (filter.textContains) {
+    const haystack = typeof eventObj?.text === "string"
+      ? eventObj.text
+      : collectStringValues(body).join("\n")
+    if (!haystack.toLowerCase().includes(filter.textContains.toLowerCase())) return false
+  }
+  return true
+}
 export function registerIntegrationRoutes(
   app: FastifyInstance,
   config: AppConfig,
   store: Store,
   scheduler: AutomationScheduler,
   gateway: LiteLLMGateway,
+  connectorFlow?: ConnectorOAuth,
 ): void {
   // 1. Agent tools: MCP servers registered on the LiteLLM / AI Gateway
-  app.get("/api/integrations/mcps", async (request, reply) => {
+  app.get<{ Querystring: { botId?: string } }>("/api/integrations/mcps", async (request, reply) => {
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     try {
-      const mcps = await gateway.listMcpServers(user.id)
-      return { mcps, ...await gateway.endpoints() }
+      const { botId } = request.query
+      const bot = botId ? await store.getBot(botId) : undefined
+      if (botId && bot?.ownerId !== user.id) return reply.status(404).send({ error: "Bot not found." })
+      const selection = bot?.mcpAccess
+      const [servers, entries] = await Promise.all([
+        gateway.listMcpServers(user.id),
+        // A bot's tool picker only needs installed servers.
+        botId ? undefined : gateway.listMcpCatalog(user.id),
+      ])
+      const installed = Array.isArray(selection)
+        ? servers.filter(server => selection.some(entry => entry.serverId === server.id)) : servers
+      if (connectorFlow) await connectorFlow.decorateAuthStatus(user.id, installed)
+      // `catalog` is absent (not empty) when the gateway has no catalog, so the page shows installed servers only.
+      const mcps = entries ? annotateInstalled(installed, entries) : installed
+      return {
+        mcps, ...(entries && { catalog: mergeConnectorCatalog(entries, installed) }),
+        ...await gateway.endpoints(),
+      }
     } catch (error) {
-      if (error instanceof SignInRequired) throw error
+      if (error instanceof SignInRequired || error instanceof AccountError) throw error
       return reply.status(502).send({
         error: "Could not load MCP servers from the AI gateway. Check its URL, availability, and MCP access permissions, then retry.",
       })
     }
   })
+
+  if (connectorFlow) {
+    app.get<{ Params: { serverId: string } }>("/api/integrations/mcps/:serverId/tools", async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) return reply.status(401).send({ error: "Not authenticated" })
+      const serverId = McpServerId.parse(request.params.serverId)
+      try {
+        const server = await connectorFlow.visibleServer(user.id, serverId)
+        if (!server) return reply.status(404).send({ error: "Connector unavailable." })
+        await connectorFlow.decorateAuthStatus(user.id, [server])
+        if (server.userConnection === "needed") {
+          return reply.status(403).send({ error: "Connect this account in Connectors first." })
+        }
+        return { tools: await gateway.listMcpTools(user.id, serverId) }
+      } catch (error) {
+        if (error instanceof SignInRequired || error instanceof AccountError) throw error
+        return reply.status(502).send({ error: "Couldn’t load this connector’s tools. Check your connection and retry." })
+      }
+    })
+
+    const page = (heading: string, detail: string, ok: boolean) =>
+      connectorResultPage(heading, detail, ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`)
+    // Browser routes for a connector's per-user OAuth. The person must already
+    // be signed in to Moyai; the sealed state binds the flow to their account.
+    app.get("/api/integrations/connectors/:serverId/oauth/start", async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) {
+        return reply.status(401).type("text/html").send(page(
+          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
+      }
+      const { serverId } = request.params as { serverId: string }
+      try {
+        return await reply.redirect(await connectorFlow.begin(user.id, serverId))
+      } catch (error) {
+        if (error instanceof SignInRequired) throw error
+        const known = error instanceof ConnectorOAuthError || error instanceof AccountError
+        return reply.status(known ? error.statusCode : 502).type("text/html").send(page(
+          "Could not start the connector sign-in",
+          known ? error.message : "The AI gateway could not begin authorization. Try again or contact your gateway admin.",
+          false))
+      }
+    })
+
+    app.get(connectorFlow.callbackPath, async (request, reply) => {
+      const user = getRequestUser(request, config)
+      if (!user) {
+        return reply.status(401).type("text/html").send(page(
+          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
+      }
+      const query = request.query as Record<string, unknown>
+      const sendError = (status: number, detail: string) =>
+        reply.status(status).type("text/html").send(page("Connector not connected", detail, false))
+      if (typeof query.error === "string" && query.error) {
+        return sendError(400, "The provider declined authorization. You can retry from the Connect button.")
+      }
+      if (typeof query.code !== "string" || !query.code || query.code.length > 4096
+        || typeof query.state !== "string" || !query.state) {
+        return sendError(400, "The sign-in response was incomplete. Start again from the Connect button.")
+      }
+      try {
+        const { server } = await connectorFlow.complete(user.id, query.code, query.state)
+        return reply.type("text/html").send(page(
+          `${server.name} connected`, "You can close this tab and head back to your conversation.", true))
+      } catch (error) {
+        if (error instanceof SignInRequired) throw error
+        const known = error instanceof ConnectorOAuthError || error instanceof AccountError
+        return sendError(known ? error.statusCode : 502,
+          known ? error.message : "The AI gateway could not finish authorization. Try again from the Connect button.")
+      }
+    })
+  }
 
   app.get("/api/integrations/triggers/status", async (request, reply) => {
     if (!getRequestUser(request, config)) return reply.status(401).send({ error: "Not authenticated" })
@@ -118,13 +285,7 @@ export function registerIntegrationRoutes(
    */
   // Keep raw-body parsing local to hooks; all other API routes retain Fastify's parser.
   app.register(async (hooks) => {
-    const rawBodies = new WeakMap<FastifyRequest, Buffer>()
-    const parseJson = hooks.getDefaultJsonParser("error", "error")
-    hooks.removeContentTypeParser("application/json")
-    hooks.addContentTypeParser<Buffer>("application/json", { parseAs: "buffer" }, (request, body, done) => {
-      rawBodies.set(request, body)
-      parseJson(request, body.toString("utf8"), done)
-    })
+    const rawBodies = captureWebhookBodies(hooks)
 
     hooks.post("/hooks/:provider", async (request, reply) => {
       const { provider } = request.params as { provider: string }
@@ -141,7 +302,7 @@ export function registerIntegrationRoutes(
       }
       if (secret) {
         const authorized = parsedProvider.data === "slack"
-          ? verifySlackRequest(request, rawBodies.get(request), secret)
+          ? slackSignatureVerifier(request, rawBodies.get(request))?.(secret)
           : typeof request.headers.authorization === "string" && equalSecret(request.headers.authorization, `Bearer ${secret}`)
         if (!authorized) return reply.status(401).send({ error: "Invalid trigger credentials or signature." })
       }
@@ -184,17 +345,80 @@ export function registerIntegrationRoutes(
       const automations = await store.listAutomations()
       const triggered: string[] = []
       for (const auto of automations) {
-        if (
-          auto.enabled &&
-          auto.triggerType === "webhook" &&
-          auto.webhookProvider === parsedProvider.data
-        ) {
-          const sessionId = await scheduler.trigger(auto, JSON.stringify(body))
-          if (sessionId) triggered.push(sessionId)
+        // Automations with a dedicated per-automation webhook token are triggered via POST /hooks/automations/:id.
+        if (parsedProvider.data === "webhook" && auto.webhookToken) continue
+        if (matchesAutomationTrigger(auto, parsedProvider.data, body)) {
+          try {
+            const sessionId = await scheduler.trigger(auto, JSON.stringify(body), undefined, false, true)
+            if (sessionId) triggered.push(sessionId)
+          } catch (error) {
+            app.log.error({ err: error, automationId: auto.id }, "Webhook automation trigger failed")
+          }
         }
       }
       activeSpan?.setAttribute("moyai.hook.triggered_count", triggered.length)
       return { ok: true, deduplicated: false, deliveryId, triggeredSessions: triggered }
+    })
+
+    // Per-automation scoped webhook endpoint: authenticates with the automation's own bearer token
+    // and triggers only that automation (eliminating cross-user webhook fan-out).
+    hooks.post("/hooks/automations/:id", async (request, reply) => {
+      const { id } = request.params as { id: string }
+      const auto = await store.getAutomation(id)
+      if (!auto || !auto.enabled || auto.triggerType !== "webhook" || auto.webhookProvider !== "webhook" || !auto.webhookToken) {
+        return reply.status(404).send({ error: "Automation webhook not found." })
+      }
+      const auth = request.headers.authorization
+      if (typeof auth !== "string" || !equalSecret(auth, `Bearer ${auto.webhookToken}`)) {
+        return reply.status(401).send({ error: "Invalid automation webhook token." })
+      }
+      if (!isRecord(request.body)) return reply.status(400).send({ error: "Expected a JSON object." })
+      const { prompt: rawPrompt, ...event } = request.body
+      if (rawPrompt !== undefined && rawPrompt !== null && typeof rawPrompt !== "string") {
+        return reply.status(400).send({ error: "prompt must be a string." })
+      }
+      const requestPrompt = typeof rawPrompt === "string" ? rawPrompt.trim() : ""
+      if (requestPrompt.length > MAX_WEBHOOK_PROMPT) {
+        return reply.status(400).send({ error: `prompt must be at most ${MAX_WEBHOOK_PROMPT} characters.` })
+      }
+      const body = request.body
+      const rawDelivery = String(request.headers["x-webhook-id"] ?? request.headers["x-delivery-id"] ?? randomUUID())
+      // A newline cannot appear in an HTTP delivery header, so a shared
+      // webhook ID can never occupy a scoped delivery's receipt.
+      const deliveryKey = `hook:automation:${auto.id}\n${rawDelivery}`
+      const claim = `pending:\n${deliveryKey}`
+      const owner = randomUUID()
+      if (!await store.claimWebhookStart(claim, owner)) {
+        if (await store.hasWebhookDelivery(deliveryKey)) {
+          return { ok: true, deduplicated: true, deliveryId: rawDelivery }
+        }
+        return reply.status(503).send({ ok: false, deliveryId: rawDelivery, pending: true })
+      }
+      try {
+        if (await store.hasWebhookDelivery(deliveryKey)) {
+          return { ok: true, deduplicated: true, deliveryId: rawDelivery }
+        }
+        if (!matchesAutomationTrigger(auto, "webhook", body)) {
+          await store.recordWebhookDelivery(deliveryKey, "automation_webhook")
+          return { ok: true, deduplicated: false, deliveryId: rawDelivery, ignored: true, triggeredSessions: [] }
+        }
+        // Admission serializes identical operation keys across replicas. Only
+        // acknowledge a duplicate after the original task has committed.
+        const receipt: NonNullable<Parameters<AutomationScheduler["trigger"]>[6]> = { key: deliveryKey }
+        const sessionId = await scheduler.trigger(
+          auto, Object.keys(event).length ? JSON.stringify(event) : undefined, deliveryKey, false, true, undefined, receipt,
+          requestPrompt || undefined,
+        )
+        if (!sessionId && !receipt.result) {
+          return reply.status(503).send({ ok: false, deduplicated: false, deliveryId: rawDelivery, triggeredSessions: [] })
+        }
+        return {
+          ok: true, deduplicated: receipt.result === "duplicate", deliveryId: rawDelivery,
+          triggeredSessions: sessionId ? [sessionId] : [],
+        }
+      } finally {
+        await store.releaseWebhookStart(claim, owner)
+      }
     })
   })
 }

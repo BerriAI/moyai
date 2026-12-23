@@ -1,0 +1,211 @@
+import React from "react"
+import { ConnectorControls, ConnectorEditor, ConnectorReviews, ConnectorSetup } from "./ConnectorManagement"
+import { useGatewayActions } from "./gatewayActions"
+import { ExternalLink, Plus, RefreshCw } from "lucide-react"
+import type { CatalogConnector, GatewayMcpServer } from "@moyai/shared"
+import { Button } from "@/components/ui/button"
+import { api } from "../v2-api"
+import { ConnectorIcon } from "./Mention"
+import { CopyValue, ErrorNotice, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import "./integrations.css"
+
+import { CatalogDetail, CatalogSection, authLabel, useCatalogInstall } from "./ConnectorCatalog"
+import { connectorKey } from "@moyai/shared"
+import { filterInstalled } from "../connectorCatalog"
+
+const MCP_DOCS = "https://docs.litellm.ai/docs/mcp"
+// Registry URLs can contain credentials. Show their host without echoing secrets.
+function endpointHost(value?: string): string {
+  if (!value) return "Managed by your gateway"
+  try {
+    return new URL(value).host || "Managed by your gateway"
+  } catch {
+    return "Managed by your gateway"
+  }
+}
+
+interface ConnectorsPanelProps {
+  query: string
+  onQueryChange: (query: string) => void
+}
+
+export function ConnectorsPanel({
+  query, onQueryChange,
+}: ConnectorsPanelProps) {
+  const actions = useGatewayActions()?.mcp
+  const [dialog, show] = React.useState<"add" | "edit" | "requests" | "setup">()
+  const [notice, setNotice] = React.useState("")
+  const done = (message: string) => {
+    setNotice(message)
+    show(undefined)
+    setSelectedId(null)
+    setCatalogName(undefined)
+    if (mounted.current) latestQueryChange.current("")
+    void refreshTools()
+  }
+  // A card install can finish after the user opened another dialog; report it without closing that one.
+  // Clear the search too: the new server is listed by slug, which the typed title may not match.
+  // Go through a ref: the install outlives the click, so a captured callback would restore a stale route,
+  // and after the user leaves this page the search is not ours to clear.
+  const latestQueryChange = React.useRef(onQueryChange)
+  latestQueryChange.current = onQueryChange
+  const mounted = React.useRef(true)
+  // Layout effect: its cleanup runs in the commit that removes the panel, not later like a passive effect.
+  React.useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  const installed = (message: string) => {
+    setNotice(message)
+    if (mounted.current) latestQueryChange.current("")
+    void refreshTools()
+  }
+  // One install at a time across the catalog cards and the detail dialog.
+  const installer = useCatalogInstall(actions)
+  const [mcps, setMcps] = React.useState<GatewayMcpServer[]>([])
+  // Undefined when the gateway has no catalog: the page then shows installed servers only.
+  const [catalog, setCatalog] = React.useState<CatalogConnector[]>()
+  const [catalogName, setCatalogName] = React.useState<string>()
+  const [dashboardUrl, setDashboardUrl] = React.useState<string>()
+  const [connectUrl, setConnectUrl] = React.useState<string>()
+  const [toolsLoading, setToolsLoading] = React.useState(true)
+  const [toolsError, setToolsError] = React.useState("")
+  const [selectedId, setSelectedId] = React.useState<string | null>(null)
+  const selectedServer = mcps.find(server => server.id === selectedId)
+  React.useEffect(() => {
+    if ((dialog === "edit" || dialog === "setup") && !toolsLoading && !selectedServer) {
+      show(undefined)
+      setSelectedId(null)
+    }
+  }, [dialog, toolsLoading, selectedServer])
+  const canSaveKey = actions?.includes("disconnect")
+  const connectionLink = (server: GatewayMcpServer) => server.authStatus && server.authStatus !== "connected"
+    ? `/api/integrations/connectors/${encodeURIComponent(server.id)}/oauth/start`
+    : connectUrl
+  const canSetUp = actions?.includes("update")
+  const setUp = (server: GatewayMcpServer) => { setSelectedId(server.id); show("setup") }
+  const [gatewayGuideOpen, setGatewayGuideOpen] = React.useState(false)
+  const toolsRequest = React.useRef(0)
+
+  const refreshTools = React.useCallback(async () => {
+    const request = ++toolsRequest.current
+    setToolsLoading(true)
+    setToolsError("")
+    try {
+      const gateway = await api.listGatewayMcps()
+      if (request !== toolsRequest.current) return
+      setMcps(gateway.mcps)
+      setCatalog(gateway.catalog)
+      setDashboardUrl(gateway.dashboardUrl)
+      setConnectUrl(gateway.connectUrl)
+    } catch (error) {
+      if (request === toolsRequest.current) setToolsError(errorMessage(error))
+    } finally {
+      if (request === toolsRequest.current) setToolsLoading(false)
+    }
+  }, [])
+
+  React.useEffect(() => {
+    void refreshTools()
+    return () => { toolsRequest.current++ }
+  }, [refreshTools])
+
+  React.useEffect(() => {
+    const onFocus = () => { if (mcps.some(server => server.userConnection === "needed")) void refreshTools() }
+    window.addEventListener("focus", onFocus)
+    return () => window.removeEventListener("focus", onFocus)
+  }, [mcps, refreshTools])
+
+  const search = query.trim().toLowerCase()
+  const visibleServers = filterInstalled(mcps, search, endpointHost)
+  const catalogEntry = catalogName ? catalog?.find(entry => connectorKey(entry.name) === connectorKey(catalogName)) : undefined
+  return <div className="management-panel">
+    <div className="panel-content">
+      <PanelHeader title="MCPs">
+        <Button variant="ghost" size="icon" title="Refresh" aria-label="Refresh MCP servers"
+          onClick={() => void refreshTools()} disabled={toolsLoading}><RefreshCw className={toolsLoading ? "spinning" : undefined} /></Button>
+        {actions?.includes("submissions") && <Button variant="outline" onClick={() => show("requests")}>Requests</Button>}
+        {actions ? (actions.includes("create") || actions.includes("request")) && <Button onClick={() => show("add")}>
+          <Plus />{actions.includes("create") ? "Add MCP server" : "Request MCP server"}</Button>
+          : <Button onClick={() => setGatewayGuideOpen(true)}><Plus />Add MCP server</Button>}
+      </PanelHeader>
+      {notice && <p className="management-muted" role="status">{notice}</p>}
+      {actions && dialog === "requests" && <ConnectorReviews done={done} close={() => show(undefined)} canReview={actions.includes("approve")} />}
+      {actions && (dialog === "add" || (dialog === "edit" && selectedServer)) && <ConnectorEditor
+        server={dialog === "edit" ? selectedServer : undefined} request={!actions.includes("create")} done={done} close={() => show(undefined)} />}
+      {dialog === "setup" && selectedServer && <ConnectorSetup key={selectedServer.id} server={selectedServer}
+        client={catalog?.find(entry => entry.name === selectedServer.needsOAuthClient)?.oauthClient} done={done}
+        close={() => { show(undefined); setSelectedId(null) }} />}
+      {toolsError && <ErrorNotice>{toolsError}<Button variant="ghost" onClick={() => void refreshTools()}>Retry</Button></ErrorNotice>}
+      <div className="management-toolbar">
+        <SearchField value={query} onChange={onQueryChange} placeholder="Search MCP servers" />
+        <span className="management-muted">Type @ in chat</span>
+      </div>
+      {catalog && <h2 className="connector-heading">Your MCP servers <span className="management-muted">{visibleServers.length}</span></h2>}
+      <section aria-label="MCP servers" className="integration-grid" style={catalog ? { marginTop: 0 } : undefined}>
+        {visibleServers.map(server => <div key={server.id} className="integration-card">
+          <button type="button" className="integration-card-main" onClick={() => setSelectedId(server.id)}>
+            <ConnectorIcon name={server.name} logoUrl={server.logoUrl} icon={server.icon} size={22} />
+            <strong>{server.name}</strong>
+            {server.description && <small>{server.description}</small>}
+          </button>
+          {server.needsOAuthClient ? canSetUp
+            ? <button className="integration-connect" data-state="needed" onClick={() => setUp(server)}>Set up</button>
+            : <span className="integration-connect" data-state="needed">Waiting on admin</span>
+            : server.byok && canSaveKey ? <button className="integration-connect" onClick={() => setSelectedId(server.id)}>{server.userConnection === "connected" ? "Connected" : "Connect"}</button> : server.userConnection && (connectionLink(server)
+            ? <a className="integration-connect" data-state={server.userConnection} href={connectionLink(server)} target="_blank" rel="noreferrer">
+              {server.userConnection === "needed" ? "Connect" : "Connected"}<ExternalLink size={13} /></a>
+            : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
+        </div>)}
+        {!visibleServers.length && !toolsError && <p className="management-muted" role="status">
+          {toolsLoading ? "Loading MCP servers…" : search ? "No matching MCP servers." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
+        </p>}
+      </section>
+      {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} installer={installer} done={installed} />}
+
+      <ManagementDialog open={gatewayGuideOpen} onOpenChange={setGatewayGuideOpen} title="Add MCP server"
+        description="Register an MCP server in LiteLLM and give your account or team access."
+        footer={<>
+          <Button variant="ghost" onClick={() => { setGatewayGuideOpen(false); void refreshTools(); onQueryChange("") }}>
+            <RefreshCw />Refresh
+          </Button>
+          <Button asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
+            {dashboardUrl ? "Open MCP servers" : "LiteLLM setup guide"}<ExternalLink />
+          </a></Button>
+        </>}>
+        <p className="management-muted">Return here and refresh after connecting.</p>
+      </ManagementDialog>
+
+      {catalogEntry && !catalogEntry.installed && <CatalogDetail connector={catalogEntry} actions={actions} installer={installer}
+        close={() => setCatalogName(undefined)} done={done} />}
+
+      <ManagementDialog open={Boolean(selectedServer) && !dialog} onOpenChange={open => { if (!open) setSelectedId(null) }}
+        title={selectedServer?.name || "Connector"} description={selectedServer?.description || undefined}
+        footer={<>
+          {!actions && <Button variant="outline" asChild><a href={dashboardUrl || MCP_DOCS} target="_blank" rel="noreferrer">
+            {dashboardUrl ? "Manage in LiteLLM" : "LiteLLM setup guide"}<ExternalLink /></a></Button>}
+          {selectedServer?.needsOAuthClient ? canSetUp && <Button onClick={() => setUp(selectedServer)}>Set up</Button>
+            : selectedServer?.userConnection && !(canSaveKey && selectedServer.byok) && connectionLink(selectedServer) && <Button asChild>
+            <a href={connectionLink(selectedServer)} target="_blank" rel="noreferrer">
+              {selectedServer.userConnection === "needed" ? "Connect account" : "Manage connection"}<ExternalLink /></a></Button>}
+        </>}>
+        {selectedServer && <div className="integration-details">
+          {selectedServer.needsOAuthClient ? <ErrorNotice>
+            {canSetUp ? "Nobody can connect yet. Choose Set up to add its OAuth client." : "Nobody can connect yet. A gateway admin needs to add its OAuth client."}
+          </ErrorNotice> : selectedServer.userConnection === "needed" && !(canSaveKey && selectedServer.byok) && <ErrorNotice>
+            Your gateway account isn't connected to this server, so its tools are left out of sessions.
+            {selectedServer.authStatus === "expired" ? " Your sign-in expired. Connect again to continue."
+              : selectedServer.authStatus ? " Choose Connect account to sign in."
+              : connectUrl ? " Connect it on the gateway, then refresh." : " Connect it on the gateway's connect page, then refresh."}
+          </ErrorNotice>}
+          <dl>
+            {selectedServer.category && <div><dt>Category</dt><dd>{selectedServer.category}</dd></div>}
+            <div><dt>Transport</dt><dd>{selectedServer.transport?.toUpperCase() || "MCP"}</dd></div>
+            {selectedServer.authType && <div><dt>Auth</dt><dd>{authLabel(selectedServer.authType)}</dd></div>}
+            <div><dt>Host</dt><dd>{endpointHost(selectedServer.url)}</dd></div>
+          </dl>
+          <CopyValue value={selectedServer.id} label="Server ID" />
+          {actions ? <ConnectorControls key={selectedServer.id} actions={actions} server={selectedServer} done={done} refresh={refreshTools} edit={() => show("edit")} />
+            : <small>Available tools depend on your harness and LiteLLM permissions.</small>}
+        </div>}
+      </ManagementDialog>
+    </div>
+  </div>
+}

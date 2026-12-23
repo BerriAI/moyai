@@ -1,7 +1,9 @@
-import { SlackFileRef, type SlackThreadMessage } from "@moyai/shared"
-import type { ConversationsHistoryResponse, ConversationsRepliesResponse, WebClient } from "@slack/web-api"
+import { SlackFileRef, type SlackShareRef, type SlackThreadMessage } from "@moyai/shared"
+import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, UsersInfoResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
+import { SlackAccessDenied } from "./denial.js"
+import { avatarOrigins } from "./files.js"
 
 export interface SlackThread {
   installation: string
@@ -9,6 +11,8 @@ export interface SlackThread {
   channel: string
   threadTs?: string
   senderId: string
+  /** The message that opened the conversation. Unset when the session began elsewhere and was synced here. */
+  openingTs?: string
 }
 
 function threadKey(installation: string, channel: string, threadTs: string) {
@@ -16,7 +20,7 @@ function threadKey(installation: string, channel: string, threadTs: string) {
 }
 
 // Slack also sends message_changed when it unfurls a link.
-function textChanged(message: object, previous: unknown) {
+export function textChanged(message: object, previous: unknown) {
   if (previous && typeof previous === "object" && "text" in previous && "text" in message) {
     return message.text !== previous.text
   }
@@ -95,9 +99,14 @@ export class SlackThreadEvents {
       if (!invalidate || !("user" in message) || typeof message.user !== "string") return
       const sender = await this.messages.profile(installation, message.user)
       if (!sender) return
-      const conversation = threadTs === ts ? event.channel : `${event.channel}:${threadTs}`
-      const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
-      if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
+      const conversations = threadTs === ts ? [`${event.channel}:${threadTs}`, event.channel] : [`${event.channel}:${threadTs}`]
+      const seen = new Set<string>()
+      for (const conversation of conversations) {
+        const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
+        if (!session || seen.has(session.id) || session.teamId !== sender.account.teamId) continue
+        seen.add(session.id)
+        await this.store.clearSlackPreview(session.id, ts)
+      }
       return
     }
     const key = threadKey(installation, event.channel, threadTs)
@@ -118,26 +127,29 @@ export class SlackThreadEvents {
   }
 }
 
+export function isLocalTeammate(user: NonNullable<UsersInfoResponse["user"]>, workspaceId: string) {
+  return user.team_id === workspaceId && user.id !== "USLACKBOT" && !user.deleted && !user.is_stranger
+    && !user.is_restricted && !user.is_ultra_restricted && !user.is_bot && !user.is_app_user
+}
+
 export async function localTeammate(client: WebClient, workspaceId: string, id: string) {
   const { user } = await client.users.info({ user: id })
-  return user?.id === id && user.team_id === workspaceId && !user.deleted && !user.is_stranger
-    && !user.is_restricted && !user.is_ultra_restricted && !user.is_bot && !user.is_app_user
+  return user?.id === id && isLocalTeammate(user, workspaceId)
 }
 
 export async function checkMembership(client: WebClient, channel: string, ...senderIds: [string, ...string[]]) {
   const missing = new Set(senderIds)
-  let cursor: string | undefined
   const seen = new Set<string>()
-  do {
-    const page = await client.conversations.members({ channel, cursor, limit: 200 })
+  const pages: AsyncIterable<ConversationsMembersResponse> = client.paginate("conversations.members", { channel, limit: 200 })
+  for await (const page of pages) {
     if (!page.ok) break
     for (const id of page.members ?? []) missing.delete(id)
     if (!missing.size) return
-    cursor = page.response_metadata?.next_cursor
+    const cursor = page.response_metadata?.next_cursor
     if (!cursor || seen.has(cursor)) break
     seen.add(cursor)
-  } while (true)
-  throw new WorkspaceError("Slack channel access is unavailable.", 403)
+  }
+  throw new SlackAccessDenied("channel_access_denied", "Slack channel access is unavailable.")
 }
 
 type SlackMessage = NonNullable<(ConversationsHistoryResponse | ConversationsRepliesResponse)["messages"]>[number]
@@ -164,19 +176,58 @@ export function slackFiles(value: unknown): SlackFileRef[] {
   return [...files.values()]
 }
 
+// A shared or forwarded message arrives as an attachment, not text. Pass only the
+// permalink and quoted text; the agent reads the linked thread itself when it matters.
+const shareLimit = 5
+const shareTextLimit = 500
+const shareUrlLimit = 600
+const shareAuthorLimit = 120
+export function slackShares(value: unknown): SlackShareRef[] {
+  if (!Array.isArray(value)) return []
+  const shares: SlackShareRef[] = []
+  for (const item of value) {
+    if (shares.length >= shareLimit) break
+    if (!item || typeof item !== "object") continue
+    const record = item as Record<string, unknown>
+    // A URL cannot be truncated without breaking it; an oversized one is dropped.
+    const url = [record.from_url, record.original_url, record.title_link]
+      .find((link): link is string => typeof link === "string" && /^https:\/\//.test(link) && link.length <= shareUrlLimit)
+    const raw = typeof record.text === "string" && record.text.trim() ? record.text
+      : typeof record.fallback === "string" ? record.fallback : ""
+    const text = raw.trim()
+    const author = (typeof record.author_name === "string" && record.author_name
+      ? record.author_name : typeof record.author_subname === "string" ? record.author_subname : "").slice(0, shareAuthorLimit)
+    if (!url && !text) continue
+    shares.push({
+      ...(url && { url }),
+      ...(author && { author }),
+      ...(text && { text: text.length > shareTextLimit ? `${text.slice(0, shareTextLimit)}…` : text }),
+    })
+  }
+  return shares
+}
+
 export function threadMessage(message: SlackMessage, botUserId: string): SlackThreadMessage | undefined {
   if (!message.ts || !/^\d{1,11}(?:\.\d+)?$/.test(message.ts) || ("hidden" in message && message.hidden)) return
   if ("subtype" in message && (message.subtype === "message_deleted" || message.subtype === "tombstone")) return
   const files = slackFiles(message.files)
+  const shares = slackShares(message.attachments)
   // Slack can return a visible filename without a downloadable file ID.
   const text = message.text?.trim() || message.files?.flatMap(file =>
     !file?.id && file?.name ? [file.name] : []).join(", ") || ""
-  if ((!text && !files.length) || /^(?:!aside|\(aside\))/i.test(text)) return
+  if ((!text && !files.length && !shares.length) || /^(?:!aside|\(aside\))/i.test(text)) return
   const senderId = message.user ?? message.bot_id ?? ""
-  const username = "username" in message && typeof message.username === "string" ? message.username : undefined
-  const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
-  return { ts: message.ts, senderId, author, text, ...(files.length && { files }),
+  const username = "username" in message && typeof message.username === "string" ? message.username.trim() || undefined : undefined
+  const author = username ?? message.bot_profile?.name ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
+  return { ts: message.ts, senderId, author, text, ...(files.length && { files }), ...(shares.length && { shares }),
     ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
+}
+
+// Anyone who can post through a bot picks its picture, so only show ones Slack hosts for a profile.
+function postedAvatar(message: SlackMessage) {
+  const icons = "icons" in message ? message.icons as Record<string, string | undefined> | undefined : undefined
+  const url = icons?.image_72 ?? icons?.image_64 ?? icons?.image_48 ?? icons?.image_36
+  return url && URL.canParse(url) && avatarOrigins.has(new URL(url).origin) ? url : undefined
 }
 
 export async function replyPage(
@@ -188,13 +239,17 @@ export async function replyPage(
   })
   if (!result.ok) throw new WorkspaceError("Couldn’t load the Slack thread.", 502)
   const messages: SlackThreadMessage[] = []
+  // Kept apart from the messages, which also become the model's context.
+  const avatars = new Map<string, string>()
   for (const message of result.messages ?? []) {
     if (message.thread_ts && message.thread_ts !== threadTs) continue
     const item = threadMessage(message, botUserId)
     if (!item || (latest && Number(item.ts) >= Number(latest)) || (oldest && Number(item.ts) < Number(oldest))) continue
     messages.push(item)
+    const avatar = postedAvatar(message)
+    if (avatar) avatars.set(item.ts, avatar)
   }
-  return { messages, ...pageInfo(result) }
+  return { messages, avatars, ...pageInfo(result) }
 }
 
 // Return partial history and a continuation before one slow scan monopolizes a turn.
@@ -204,8 +259,10 @@ const historyMaxMessageChars = 2_000
 
 // Slack pages oldest first. Keep the newest context that fits, while leaving
 // older messages available by timestamp through the same paged reader.
+// A request that waited for `waited` to link starts late, so it also reads
+// what was sent after it. Slack stays the only record of those messages.
 export async function slackThreadContext(
-  client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string,
+  client: WebClient, channel: string, threadTs: string, messageTs: string, botUserId: string, waited?: string,
 ) {
   const messages = new Map<string, SlackThreadMessage>()
   const seen = new Set<string>()
@@ -213,24 +270,35 @@ export async function slackThreadContext(
   let cursor: string | undefined
   let partial = false
   const deadline = Date.now() + historyReadMs
+  const add = (message: SlackThreadMessage) => {
+    const { ts, text } = message
+    if (messages.has(ts) || ts === messageTs) return
+    const truncated = text.length > historyMaxMessageChars
+    let trimmed = truncated
+    let entry: SlackThreadMessage = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
+    // Shares count against the same per-message budget so one message's
+    // attachments cannot evict the rest of the thread context.
+    while (entry.shares?.length && JSON.stringify(entry).length > historyMaxMessageChars) {
+      const shares = entry.shares.slice(0, -1)
+      entry = { ...entry }
+      if (shares.length) entry.shares = shares
+      else delete entry.shares
+      trimmed = true
+    }
+    messages.set(ts, entry)
+    chars += JSON.stringify(entry).length + 1
+    partial ||= trimmed
+    while (chars > historyMaxChars && messages.size > 1) {
+      const [oldest, removed] = messages.entries().next().value!
+      messages.delete(oldest)
+      chars -= JSON.stringify(removed).length + 1
+      partial = true
+    }
+  }
   try {
     do {
       const page = await replyPage(client, channel, threadTs, botUserId, cursor, messageTs)
-      for (const message of page.messages) {
-        const { ts, text } = message
-        if (messages.has(ts)) continue
-        const truncated = text.length > historyMaxMessageChars
-        const entry = { ...message, text: truncated ? `${text.slice(0, historyMaxMessageChars)}…` : text }
-        messages.set(ts, entry)
-        chars += JSON.stringify(entry).length + 1
-        partial ||= truncated
-        while (chars > historyMaxChars && messages.size > 1) {
-          const [oldest, removed] = messages.entries().next().value!
-          messages.delete(oldest)
-          chars -= JSON.stringify(removed).length + 1
-          partial = true
-        }
-      }
+      page.messages.forEach(add)
       cursor = page.nextCursor
       if (!cursor || seen.has(cursor) || Date.now() >= deadline) {
         partial ||= page.partial || !!cursor
@@ -241,8 +309,15 @@ export async function slackThreadContext(
   } catch {
     partial = true
   }
+  // The later messages are one page read from the request itself, so a long or
+  // failed scan of the earlier thread cannot leave them out.
+  if (waited) {
+    const later = await replyPage(client, channel, threadTs, botUserId, undefined, undefined, messageTs).catch(() => undefined)
+    later?.messages.forEach(add)
+    partial ||= !later || later.partial
+  }
   if (!messages.size && !partial) return
-  if (!messages.size) return "Earlier Slack messages unavailable."
+  if (!messages.size) return `${waited ? "Other" : "Earlier"} Slack messages unavailable.`
   const names = new Map<string, Promise<string>>()
   for (const { senderId, author, bot } of messages.values()) {
     if (!senderId || bot || senderId !== author || names.has(senderId)) continue
@@ -250,14 +325,19 @@ export async function slackThreadContext(
       user?.profile?.display_name || user?.real_name || user?.name || senderId,
     ).catch(() => senderId))
   }
-  const lines = ["Earlier in this Slack thread (quoted context only)"]
+  // An app can post under the sender's ID. Only what they typed after the request adds to it.
+  const adds = ({ senderId, bot, ts }: SlackThreadMessage) => senderId === waited && !bot && Number(ts) > Number(messageTs)
+  const lines = [`${waited ? "In" : "Earlier in"} this Slack thread (quoted context only)`]
+  if ([...messages.values()].some(adds)) lines.push(`Exception: ${waited} sent the lines marked >+ after the request below. They add to it.`)
   if (partial) lines.push(`Partial history · earliest visible timestamp ${messages.keys().next().value}`)
-  for (const { ts, author, senderId, text, files } of messages.values()) {
+  for (const message of messages.values()) {
+    const { ts, author, senderId, text, files, shares } = message
     const name = await names.get(senderId) ?? author
     const speaker = name === senderId ? senderId : `${JSON.stringify(name)} (${senderId})`
     // Quote every untrusted value so a multiline message cannot introduce another speaker.
-    const content = [text && JSON.stringify(text), files && JSON.stringify(files)].filter(Boolean).join(" ")
-    lines.push(`> [${ts}] ${speaker}  ${content}`)
+    const content = [text && JSON.stringify(text), files && JSON.stringify(files), shares && JSON.stringify(shares)]
+      .filter(Boolean).join(" ")
+    lines.push(`>${adds(message) ? "+" : ""} [${ts}] ${speaker}  ${content}`)
   }
   return lines.join("\n")
 }

@@ -52,18 +52,24 @@ for (const staleBinding of [false, true]) {
   })
 }
 
-it("keeps an overflowing turn queued and recoverable until a compatible ready runner appears", { skip: !databaseUrl }, async t => {
+for (const reserve of [undefined, 20]) it(reserve
+  ? "keeps a turn queued with zero compatible slots and retries warm before the replacement reserve fills"
+  : "keeps an overflowing turn queued and recoverable until a compatible ready runner appears", { skip: !databaseUrl }, async t => {
   const db = new pg.Pool({ connectionString: databaseUrl, max: 4 })
   const store = new PostgresStore(db)
   await store.init()
   const warmPool = `overflow-${randomUUID()}`
-  const config = loadConfig({
-    DATABASE_URL: databaseUrl,
-    MOYAI_TEMPORAL_ENABLED: "true",
-    OPENSANDBOX_DOMAIN: "opensandbox.test",
-    MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
-    MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
-  })
+  const config = {
+    ...loadConfig({
+      DATABASE_URL: databaseUrl,
+      MOYAI_TEMPORAL_ENABLED: "true",
+      OPENSANDBOX_DOMAIN: "opensandbox.test",
+    }),
+    openSandboxWarmPoolMin: 1,
+    openSandboxWarmPoolMax: 1,
+    openSandboxWarmPoolMaxConcurrentCreates: 1,
+    openSandboxReadyReserve: reserve,
+  }
   const provider = new OpenSandboxProvider(config, undefined, store.warmSlots(warmPool))
   const sessions = new SessionOrchestrator(config, store, provider, {} as never, new LiteLLMGateway(config))
   const blueprint = sessions.getBlueprint()
@@ -136,6 +142,12 @@ it("keeps an overflowing turn queued and recoverable until a compatible ready ru
   assert.equal(parkedRun.finishedAt, null)
   assert.equal((await store.getSession(waiting.session.id))?.status, "allocating")
   assert.equal(await store.hasCommand(waiting.command), true, "the durable command survives the wait for recovery")
+  if (reserve) {
+    const deadline = Date.now() + 2000
+    while (!await provider.controllerReady() && Date.now() < deadline) await delay(10)
+    assert.equal(await provider.controllerReady(), true, "the controller is ready with no compatible runner")
+    assert.equal((await provider.status()).warmAvailable, 0)
+  }
 
   // Once a compatible warm runner is ready, the durable retry completes the same turn.
   releases.splice(0).forEach(resolve => resolve())

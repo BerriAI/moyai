@@ -39,7 +39,7 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv) {
   const sessions = new SessionOrchestrator(config, store, sandboxes, createCheckpointStorage(config), new LiteLLMGateway(config))
   async function addBot(id: string, ownerId = "owner") {
     const now = new Date().toISOString()
-    await store.upsertBot(BotSchema.parse({ id, name: id, ownerId, createdAt: now, updatedAt: now }))
+    await store.upsertBot(BotSchema.parse({ id, name: id, ownerId, visibility: "organization", createdAt: now, updatedAt: now }))
   }
   // A bot turn follows the server-resolved bot path: the session is a persisted
   // bot chat and the orchestrator loads the enabled bot from the store itself.
@@ -50,7 +50,7 @@ async function fixture(t: TestContext, env: NodeJS.ProcessEnv) {
       userId, harnessId: "codex", blueprintId,
       ...(botId ? { botId, isBotChat: true, title: botId } : {}),
     })
-    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "run tests" })
+    const { run } = await sessions.startTurn({ sessionId: session.id, userId, prompt: "run tests", initiator: { source: "web", userId } })
     for (let i = 0; i < 400 && !(await store.getRun(run.id))?.finishedAt; i++) await delay(5)
     assert.equal((await store.getRun(run.id))?.status, "completed")
     return turns.at(-1)!.env

@@ -8,27 +8,48 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { Sandbox, SandboxApiException, SandboxManager, type SandboxInfo } from "@alibaba-group/opensandbox"
-import { DEFAULT_BLUEPRINTS, RUNNER_SANDBOX_ID_HEADER } from "@moyai/shared"
+import { DEFAULT_BLUEPRINTS, DEFAULT_SANDBOX_PLUGINS, RUNNER_SANDBOX_ID_HEADER, sandboxPluginToBlueprint, type SandboxPoolsConfig } from "@moyai/shared"
 import { createRunnerApp } from "@moyai/runner"
+import { context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import pg from "pg"
-import { loadConfig } from "../config.js"
-import { PostgresStore } from "../db/store.js"
+import { loadConfig, type AppConfig } from "../config.js"
+import { MemoryStore, PostgresStore } from "../db/store.js"
 import {
-  createSandboxProvider, OpenSandboxProvider, waitForReadyReserve, WarmPoolExhausted, type SandboxProvider,
+  createSandboxProvider, OpenSandboxProvider, waitForSandboxController, WarmPoolExhausted, type SandboxProvider,
 } from "./opensandbox.js"
 import { runnerBindKeys } from "./runner-bind.fixture.js"
+import { RuntimeSettings } from "./runtime-settings.js"
 import { LocalWarmSlots } from "./warm-slots.js"
 
 const idleActivity = { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 0, sessionId: null }
 
+function testConfig(env: NodeJS.ProcessEnv): AppConfig {
+  const base = loadConfig(env)
+  const warmSize = env.MOYAI_OPENSANDBOX_WARM_POOL_SIZE !== undefined ? Number(env.MOYAI_OPENSANDBOX_WARM_POOL_SIZE) : undefined
+  const warmMin = env.MOYAI_OPENSANDBOX_WARM_POOL_MIN !== undefined ? Number(env.MOYAI_OPENSANDBOX_WARM_POOL_MIN) : warmSize
+  const warmMax = env.MOYAI_OPENSANDBOX_WARM_POOL_MAX !== undefined
+    ? Number(env.MOYAI_OPENSANDBOX_WARM_POOL_MAX)
+    : (env.MOYAI_OPENSANDBOX_WARM_POOL_MIN === undefined && warmSize !== undefined && (warmSize === 0 || warmSize > 10) ? warmSize : undefined)
+  return {
+    ...base,
+    ...(env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS !== undefined ? { openSandboxReadyTimeoutSeconds: Number(env.MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS) } : {}),
+    ...(warmMin !== undefined ? { openSandboxWarmPoolMin: warmMin } : {}),
+    ...(warmMax !== undefined ? { openSandboxWarmPoolMax: warmMax } : {}),
+    ...(env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES !== undefined ? { openSandboxWarmPoolMaxConcurrentCreates: Number(env.MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES) } : {}),
+    ...(env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW !== undefined ? { openSandboxWarmPoolOverflow: env.MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW as AppConfig["openSandboxWarmPoolOverflow"] } : {}),
+    ...(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS !== undefined ? { blueprintIdleTimeouts: JSON.parse(env.MOYAI_BLUEPRINT_IDLE_TIMEOUTS) } : {}),
+  }
+}
+
 describe("OpenSandbox ready timeout configuration", () => {
-  it("defaults openSandboxReadyTimeoutSeconds to 180 and validates overrides", () => {
+  it("defaults openSandboxReadyTimeoutSeconds to 180 and validates overrides via RuntimeSettings", async () => {
     assert.equal(loadConfig({}).openSandboxReadyTimeoutSeconds, 180)
-    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "" }).openSandboxReadyTimeoutSeconds, 180)
-    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "240" }).openSandboxReadyTimeoutSeconds, 240)
-    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "0" }))
-    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "-5" }))
-    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "abc" }))
+    const settings = new RuntimeSettings(loadConfig({}), new MemoryStore())
+    assert.equal((await settings.save({ openSandboxReadyTimeoutSeconds: 240 })).openSandboxReadyTimeoutSeconds, 240)
+    await assert.rejects(() => settings.save({ openSandboxReadyTimeoutSeconds: 0 }))
+    await assert.rejects(() => settings.save({ openSandboxReadyTimeoutSeconds: -5 }))
+    await assert.rejects(() => settings.save({ openSandboxReadyTimeoutSeconds: Number.NaN }))
   })
 
   it("propagates openSandboxReadyTimeoutSeconds to ConnectionConfig and Sandbox.create", async (t) => {
@@ -48,7 +69,7 @@ describe("OpenSandbox ready timeout configuration", () => {
     t.mock.method(globalThis, "fetch", async () => new Response("ok", { status: 200 }))
 
     const { privateKey, publicKey } = runnerBindKeys()
-    const config = loadConfig({
+    const config = testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "210",
       MOYAI_INTERNAL_URL: "https://callbacks.example.test",
@@ -88,7 +109,7 @@ describe("OpenSandbox ready timeout configuration", () => {
     t.mock.method(globalThis, "fetch", async () => new Response("ok"))
 
     for (const setting of [undefined, "true"]) {
-      const provider = new OpenSandboxProvider(loadConfig({
+      const provider = new OpenSandboxProvider(testConfig({
         OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
         MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID: setting,
       }))
@@ -97,6 +118,82 @@ describe("OpenSandbox ready timeout configuration", () => {
       assert.equal(runner.headers?.[RUNNER_SANDBOX_ID_HEADER], "cold-sandbox")
       assert.equal(create.mock.calls.at(-1)?.arguments[0].env?.MOYAI_RUNNER_REQUIRE_SANDBOX_ID, setting ?? "false")
     }
+  })
+
+  it("applies live blueprint images and placement without claiming a warm runner from the previous configuration", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] })
+    let settings: SandboxPoolsConfig = { pools: [], blueprintOverrides: {} }
+    const config = loadConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_SANDBOX_IMAGE: "registry.example.test/runner:default",
+    })
+    const runtimeSettings = new RuntimeSettings(config, new MemoryStore())
+    await runtimeSettings.save({ openSandboxWarmPoolMin: 1, openSandboxWarmPoolMax: 1 })
+    const provider = new OpenSandboxProvider(config, undefined, undefined, runtimeSettings, async () => settings)
+    t.after(() => provider.close())
+    const create = t.mock.method(Sandbox, "create", async (_options: Parameters<typeof Sandbox.create>[0]) => ({
+      id: `runner-${create.mock.callCount() + 1}`,
+      close: async () => {},
+      getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox)
+    const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async (_sandboxId: string) => {})
+    const connect = t.mock.method(provider, "connect", async () => ({ endpoint: "http://runner.test" }))
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }))
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+    const blueprint = {
+      ...DEFAULT_BLUEPRINTS[0],
+      placement: { nodeSelector: { retained: "yes", replaced: "old" }, tolerations: [] },
+    }
+    provider.warmup(blueprint)
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 1)
+    assert.equal(create.mock.calls[0].arguments[0].image, "registry.example.test/runner:default")
+
+    settings = {
+      pools: [{
+        id: "fast", name: "Fast", nodePool: "fast-workers", runtimeClassName: "gvisor",
+        nodeSelector: { replaced: "new" }, tolerations: [{ key: "fast", operator: "Exists" }],
+      }],
+      blueprintOverrides: { [blueprint.id]: { poolId: "fast", imageRef: "registry.example.test/runner:fast" } },
+    }
+    await assert.rejects(
+      provider.allocate("durable-session", blueprint, undefined, { queueOnOverflow: true }),
+      (error: unknown) => error instanceof WarmPoolExhausted && error.reason === "configuration_changed",
+    )
+    assert.ok(create.mock.calls.every(({ arguments: [options] }) => options.timeoutSeconds === blueprint.idleTimeoutSeconds))
+    const fresh = await provider.allocate("session", blueprint)
+    assert.equal(fresh.fromWarmPool, false)
+    assert.equal(connect.mock.callCount(), 0)
+    const current = create.mock.calls.at(-1)!.arguments[0]
+    assert.equal(current.image, "registry.example.test/runner:fast")
+    assert.equal(current.extensions?.["moyai.nodePool"], "fast-workers")
+    assert.equal(current.extensions?.["moyai.runtimeClassName"], "gvisor")
+    assert.deepEqual(JSON.parse(current.extensions!["moyai.nodeSelector"]), { retained: "yes", replaced: "new" })
+    assert.deepEqual(JSON.parse(current.extensions!["moyai.tolerations"]), [{ key: "fast", operator: "Exists" }])
+
+    t.mock.timers.tick(1_000)
+    await flush()
+    assert.equal((await provider.status()).warmAvailable, 1)
+    assert.equal(kill.mock.calls[0]?.arguments[0], "runner-1")
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:fast")
+
+    settings.pools[0] = { ...settings.pools[0], nodePool: "new-workers" }
+    assert.equal((await provider.allocate("placement-only-change", blueprint)).fromWarmPool, false)
+    assert.equal(connect.mock.callCount(), 0)
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].extensions?.["moyai.nodePool"], "new-workers")
+
+    const plugin = { ...DEFAULT_BLUEPRINTS[1], pluginSource: "custom" as const, imageRef: "registry.example.test/runner:plugin" }
+    await provider.allocate("plugin-default", plugin)
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, plugin.imageRef)
+    settings.blueprintOverrides[plugin.id] = { imageRef: "registry.example.test/runner:plugin-override" }
+    await provider.allocate("plugin-override", plugin)
+    assert.equal(create.mock.calls.at(-1)?.arguments[0].image, "registry.example.test/runner:plugin-override")
+
+    const builtin = sandboxPluginToBlueprint(DEFAULT_SANDBOX_PLUGINS.find(({ id }) => id === "ubuntu-dev")!)
+    const cold = await provider.allocate("builtin-default", builtin)
+    assert.equal(cold.fromWarmPool, false)
+    assert.ok(create.mock.calls.at(-1)?.arguments[0].image === config.sandboxImage,
+      "cold allocation of ubuntu-dev should create with the configured sandbox image")
   })
 
   it("covers cold readiness with the initial lease before applying a zero idle timeout", async t => {
@@ -116,7 +213,7 @@ describe("OpenSandbox ready timeout configuration", () => {
     const renew = t.mock.method(SandboxManager.prototype, "renewSandbox", async (_id: string, _seconds: number) => {
       calls.push("renew")
     })
-    const provider = new OpenSandboxProvider(loadConfig({
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "300",
       MOYAI_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ "portable-default": 0 }),
@@ -142,7 +239,7 @@ describe("OpenSandbox ready timeout configuration", () => {
     })
     const kill = t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
     const warn = t.mock.method(console, "warn", () => {})
-    const provider = new OpenSandboxProvider(loadConfig({
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_BLUEPRINT_IDLE_TIMEOUTS: JSON.stringify({ "portable-default": 0 }),
     }))
@@ -173,7 +270,7 @@ it("cancels the OpenSandbox checkpoint lease renewal request", { timeout: 5000 }
   t.after(() => { api.close(); api.closeAllConnections() })
   const address = api.address()
   assert.ok(address && typeof address !== "string")
-  const provider = new OpenSandboxProvider(loadConfig({ OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}` }))
+  const provider = new OpenSandboxProvider(testConfig({ OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}` }))
   t.after(() => provider.close())
 
   const abort = new AbortController()
@@ -204,7 +301,7 @@ it("provisions relay and S3 origins when binding a static runner", async t => {
     await rm(workspaceDir, { recursive: true, force: true })
   })
   const url = await runner.listen({ host: "127.0.0.1", port: 0 })
-  const provider = createSandboxProvider(loadConfig({
+  const provider = createSandboxProvider(testConfig({
     MOYAI_SANDBOX_ENDPOINTS: url, MOYAI_RUNNER_BIND_PRIVATE_KEY: privateKey,
     MOYAI_INTERNAL_URL: "https://relay.example.test", MOYAI_S3_BUCKET: "moyai-checkpoints",
     MOYAI_S3_ENDPOINT: storageOrigin + "/checkpoints",
@@ -237,15 +334,26 @@ describe("OpenSandbox rollout recovery", () => {
     await once(controlPlane, "listening")
     t.after(() => new Promise<void>(resolve => controlPlane.close(() => resolve())))
     const address = controlPlane.address() as { port: number }
-    const provider = new OpenSandboxProvider(loadConfig({ OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}` }))
+    const provider = new OpenSandboxProvider(testConfig({ OPENSANDBOX_DOMAIN: `127.0.0.1:${address.port}` }))
     t.after(() => provider.close())
 
     await assert.rejects(provider.connect("failed-sandbox"), /failed/i)
     assert.deepEqual(requests, ["/v1/sandboxes/failed-sandbox"])
   })
 
-  for (const failure of ["refused", "reset", "unavailable", "unavailable-without-match", "invalid"] as const) {
+  for (const failure of ["refused", "reset", "reset-without-match", "unavailable", "unavailable-without-match", "invalid"] as const) {
     it(`handles ${failure} on create without posting twice`, { timeout: 8000 }, async t => {
+      const withoutMatch = failure === "unavailable-without-match" || failure === "reset-without-match"
+      const exporter = new InMemorySpanExporter()
+      if (failure === "reset" || failure === "reset-without-match") {
+        const tracer = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+        tracer.register()
+        t.after(async () => {
+          trace.disable()
+          context.disable()
+          await tracer.shutdown()
+        })
+      }
       let sandbox: Record<string, unknown> | undefined
       let creates = 0
       let lists = 0
@@ -266,7 +374,7 @@ describe("OpenSandbox rollout recovery", () => {
             id: "sandbox-created", metadata: body.metadata, entrypoint: body.entrypoint,
             createdAt: new Date().toISOString(), expiresAt: null, status: { state: "Running" },
           }
-          if (failure === "reset") return req.socket.destroy()
+          if (failure === "reset" || failure === "reset-without-match") return req.socket.destroy()
           if (failure === "unavailable" || failure === "unavailable-without-match") {
             return json(503, { code: "UNAVAILABLE" })
           }
@@ -276,7 +384,7 @@ describe("OpenSandbox rollout recovery", () => {
           lists++
           assert.equal(new URLSearchParams(url.searchParams.get("metadata")!).get("moyai.create-id"),
             (sandbox?.metadata as Record<string, string>)["moyai.create-id"])
-          return json(200, { items: failure === "unavailable-without-match" ? [] : [sandbox] })
+          return json(200, { items: withoutMatch ? [] : [sandbox] })
         }
         if (url.pathname.startsWith("/v1/sandboxes/sandbox-created/endpoints/")) {
           if (!endpointFailures++) return json(502, { code: "BAD_GATEWAY" })
@@ -309,18 +417,18 @@ describe("OpenSandbox rollout recovery", () => {
           }
         })
       }
-      const provider = new OpenSandboxProvider(loadConfig({
+      const provider = new OpenSandboxProvider(testConfig({
         OPENSANDBOX_DOMAIN: host,
         OPENSANDBOX_PROTOCOL: "http",
         MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
-        MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: failure === "unavailable-without-match" ? "1" : "5",
+        MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: withoutMatch ? "1" : "5",
       }))
       t.after(() => provider.close())
       const started = performance.now()
       const allocation = provider.allocate("session", DEFAULT_BLUEPRINTS[0])
       if (failure === "invalid") {
         await assert.rejects(allocation, /invalid sandbox/)
-      } else if (failure === "unavailable-without-match") {
+      } else if (withoutMatch) {
         await assert.rejects(allocation, { name: "TimeoutError" })
         const elapsed = performance.now() - started
         assert.ok(elapsed < 2500, `1s deadline took ${elapsed}ms`)
@@ -330,10 +438,16 @@ describe("OpenSandbox rollout recovery", () => {
         assert.ok(endpointFailures > 1)
       }
       assert.equal(creates, 1)
-      if (failure !== "unavailable-without-match") {
+      if (!withoutMatch) {
         assert.equal(lists, Number(failure === "reset" || failure === "unavailable"))
       }
       assert.equal(refused, Number(failure === "refused"))
+      if (failure === "reset" || failure === "reset-without-match") {
+        const span = exporter.getFinishedSpans().find(span => span.name === "moyai.sandbox.control_plane_create")
+        assert.ok(span)
+        assert.equal(span.attributes["moyai.sandbox.transport_error_code"],
+          withoutMatch ? "UND_ERR_SOCKET" : undefined)
+      }
     })
   }
 })
@@ -341,7 +455,7 @@ describe("OpenSandbox rollout recovery", () => {
 describe("OpenSandbox warm capacity", () => {
   it("does not publish or hand out a runner until ACP prewarm reports a prepared session", async t => {
     const slots = new LocalWarmSlots()
-    const provider = new OpenSandboxProvider(loadConfig({
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_RESERVE: "17",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
@@ -369,20 +483,18 @@ describe("OpenSandbox warm capacity", () => {
     const claimSignal = new AbortController()
     const claim = provider.allocate("waiting-for-prewarm", DEFAULT_BLUEPRINTS[0], claimSignal.signal)
     const aborted = assert.rejects(claim, { name: "AbortError" })
-    assert.equal(await provider.ready(), false)
     assert.equal((await provider.status()).warmAvailable, 0)
     releasePrewarm()
     const deadline = Date.now() + 500
     while (!(await provider.status()).warmRefillError && !(await provider.status()).warmAvailable && Date.now() < deadline) await delay(5)
     claimSignal.abort()
     await aborted
-    assert.equal(await provider.ready(), false)
     assert.equal((await provider.status()).warmAvailable, 0)
     assert.equal(connect.mock.callCount(), 0)
   })
 
-  it("waits for a 17-runner ready reserve, and waits for refill rather than cold-creating on overflow", async t => {
-    const provider = new OpenSandboxProvider(loadConfig({
+  it("fills a 17-runner reserve and waits for refill rather than cold-creating on overflow", async t => {
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_RESERVE: "17",
     }))
@@ -408,14 +520,14 @@ describe("OpenSandbox warm capacity", () => {
       ? Response.json({ canStartTurn: true })
       : new Response(null, { status: 200 }))
     provider.warmup(blueprint)
-    assert.equal(await provider.ready(), false)
+    assert.equal((await provider.status()).warmAvailable, 0)
     const stop = Date.now() + 1000
-    while (!await provider.ready() && Date.now() < stop) await delay(5)
-    assert.equal(await provider.ready(), true)
+    while ((await provider.status()).warmAvailable < 17 && Date.now() < stop) await delay(5)
+    assert.equal((await provider.status()).warmAvailable, 17)
     const results = await Promise.all(Array.from({ length: 17 }, (_, i) => provider.allocate(`session-${i}`, blueprint)))
     assert.equal(new Set(results.map(result => result.sandboxId)).size, 17)
     assert.ok(results.every(result => result.fromWarmPool))
-    assert.equal(await provider.ready(), true)
+    assert.equal((await provider.status()).warmAvailable, 0)
     const cancellation = new AbortController()
     const cancelled = provider.allocate("cancelled", blueprint, cancellation.signal)
     cancellation.abort(new Error("cancelled overflow"))
@@ -427,16 +539,114 @@ describe("OpenSandbox warm capacity", () => {
   })
 
   it("handles a failed warmup spec without an unhandled generation rejection", async t => {
-    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_READY_RESERVE: "17" })
+    const config = testConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_READY_RESERVE: "17" })
     const provider = new OpenSandboxProvider({ ...config, internalUrl: "invalid URL" })
     t.after(() => provider.close())
     provider.warmup(DEFAULT_BLUEPRINTS[0])
     await delay(0)
-    await assert.rejects(provider.ready(), { code: "ERR_INVALID_URL" })
+    assert.equal((await provider.status()).warmRefillError, "prepare_failed")
+    assert.equal(await provider.controllerReady(), false)
+  })
+
+  it("waits for the current reserve generation after a failed first refill and after a settings change", async t => {
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    let imageRef = "registry.example.test/runner:first"
+    let reads = 0
+    const provider = new OpenSandboxProvider(testConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "5",
+    }), undefined, undefined, undefined, async () => {
+      if (++reads === 1) throw new Error("settings unavailable")
+      return { pools: [], blueprintOverrides: { [blueprint.id]: { imageRef } } }
+    })
+    t.after(() => provider.close())
+    const sandbox = (id: string) => ({
+      id, close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    }) as unknown as Sandbox
+    const create = t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) =>
+      sandbox(`${options.image}-${create.mock.callCount()}`))
+    t.mock.method(Sandbox, "connect", async ({ sandboxId }: { sandboxId: string }) => sandbox(sandboxId))
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
+      ? Response.json({ canStartTurn: true })
+      : new Response(null, { status: 200 }))
+    provider.warmup(blueprint)
+    await assert.rejects(
+      provider.allocate("queued", blueprint, undefined, { queueOnOverflow: true }),
+      (error: unknown) => error instanceof WarmPoolExhausted && error.reason === "configuration_changed",
+    )
+    assert.equal(create.mock.callCount(), 0)
+    const recovered = await provider.allocate("recovered", blueprint)
+    assert.equal(recovered.fromWarmPool, true)
+    assert.ok(recovered.sandboxId.startsWith(imageRef))
+
+    imageRef = "registry.example.test/runner:second"
+    const changed = await provider.allocate("changed", blueprint)
+    assert.equal(changed.fromWarmPool, true)
+    assert.ok(changed.sandboxId.startsWith(imageRef))
+    assert.ok(create.mock.calls.every(({ arguments: [options] }) => options.timeoutSeconds === blueprint.idleTimeoutSeconds))
+  })
+
+  it("bounds a reserve allocation when a compatible generation cannot be refilled", async t => {
+    const provider = new OpenSandboxProvider(testConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
+    }))
+    t.after(() => provider.close())
+    const create = t.mock.method(Sandbox, "create", async (_options: Parameters<typeof Sandbox.create>[0]) => {
+      throw new SandboxApiException({ statusCode: 403, message: "exceeded quota" })
+    })
+    provider.warmup(DEFAULT_BLUEPRINTS[0])
+    await assert.rejects(provider.allocate("reserve-timeout", DEFAULT_BLUEPRINTS[0]), { name: "AbortError" })
+    assert.ok(create.mock.callCount() > 0)
+    assert.ok(create.mock.calls.every(({ arguments: [options] }) => options.timeoutSeconds === DEFAULT_BLUEPRINTS[0].idleTimeoutSeconds))
+  })
+
+  it("claims a compatible warm runner before the reserve fills without durable queueing", async t => {
+    const blueprint = DEFAULT_BLUEPRINTS[0]
+    const provider = new OpenSandboxProvider(testConfig({
+      OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
+      MOYAI_OPENSANDBOX_READY_RESERVE: "17",
+      MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
+      MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
+    }))
+    let resumeRefill!: () => void
+    const refillBlocked = new Promise<void>(resolve => { resumeRefill = resolve })
+    t.after(async () => { resumeRefill(); await provider.close() })
+    const sandbox = {
+      id: "first-warm", close: async () => {}, getEndpoint: async () => ({ endpoint: "http://runner.test" }),
+    } as unknown as Sandbox
+    let created = 0
+    t.mock.method(Sandbox, "create", async (options: Parameters<typeof Sandbox.create>[0]) => {
+      assert.equal(options.timeoutSeconds, blueprint.idleTimeoutSeconds)
+      if (++created > 1) await refillBlocked
+      return sandbox
+    })
+    t.mock.method(Sandbox, "connect", async () => sandbox)
+    t.mock.method(SandboxManager.prototype, "getSandboxInfo",
+      async (id: string) => ({ id, status: { state: "Running" } }) as unknown as SandboxInfo)
+    t.mock.method(SandboxManager.prototype, "renewSandbox", async () => {})
+    t.mock.method(SandboxManager.prototype, "killSandbox", async () => {})
+    t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/activity")
+      ? Response.json({ canStartTurn: true })
+      : new Response(null, { status: 200 }))
+
+    provider.warmup(blueprint)
+    const stop = Date.now() + 1000
+    while ((await provider.status()).warmAvailable < 1 && Date.now() < stop) await delay(5)
+    assert.equal((await provider.status()).warmAvailable, 1)
+    const allocated = await provider.allocate("session-before-full-reserve", blueprint, undefined, { queueOnOverflow: false })
+    assert.equal(allocated.sandboxId, sandbox.id)
+    assert.equal(allocated.fromWarmPool, true)
   })
 
   it("reports quota rejection while keeping the new generation unready", async t => {
-    const provider = new OpenSandboxProvider(loadConfig({
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_RESERVE: "17",
     }))
@@ -448,11 +658,11 @@ describe("OpenSandbox warm capacity", () => {
     const stop = Date.now() + 1000
     while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(5)
     assert.equal((await provider.status()).warmRefillError, "quota_rejected")
-    assert.equal(await provider.ready(), false)
+    assert.equal((await provider.status()).warmAvailable, 0)
   })
 
   it("reports the runner health deadline as a readiness timeout", async t => {
-    const provider = new OpenSandboxProvider(loadConfig({
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_RESERVE: "17",
       MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
@@ -476,7 +686,7 @@ describe("OpenSandbox warm capacity", () => {
       override forGeneration() { return slots }
     }()
     const reserve = 17
-    const provider = new OpenSandboxProvider(loadConfig({
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_RESERVE: String(reserve),
       MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "1",
@@ -501,29 +711,33 @@ describe("OpenSandbox warm capacity", () => {
     while (!(await provider.status()).warmRefillError && Date.now() < stop) await delay(10)
     assert.equal((await provider.status()).warmRefillError, "prepare_failed")
     await publish()
-    assert.equal(await provider.ready(), true)
+    assert.equal((await provider.status()).warmAvailable, reserve)
     assert.equal(await unscopedSlots.count(reserve), 0)
     while ((await provider.status()).warmRefillError && Date.now() < stop) await delay(10)
     assert.equal((await provider.status()).warmRefillError, undefined)
     assert.equal(create.mock.callCount(), 0)
   })
 
-  it("defaults to two, permits disabling, and rejects unbounded capacity", () => {
+  it("defaults to two, permits disabling, and allows larger capacities via RuntimeSettings", async () => {
     assert.equal(loadConfig({}).openSandboxWarmPoolMin, 2)
     assert.equal(loadConfig({}).openSandboxWarmPoolMax, 10)
-    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolMin, 0)
-    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0" }).openSandboxWarmPoolMax, 0)
-    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "11" }))
-    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3" }).openSandboxWarmPoolMin, 3)
-    assert.equal(loadConfig({
-      MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3", MOYAI_OPENSANDBOX_WARM_POOL_MIN: "0",
-    }).openSandboxWarmPoolMin, 0)
-    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_MIN: "4", MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3" }))
-    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "0" }))
+    const settings = new RuntimeSettings(loadConfig({}), new MemoryStore())
+    const disabled = await settings.save({ openSandboxWarmPoolMin: 0, openSandboxWarmPoolMax: 0 })
+    assert.equal(disabled.openSandboxWarmPoolMin, 0)
+    assert.equal(disabled.openSandboxWarmPoolMax, 0)
+    const large = await settings.save({
+      openSandboxWarmPoolMin: 20, openSandboxWarmPoolMax: 20, openSandboxWarmPoolMaxConcurrentCreates: 16,
+    })
+    assert.equal(large.openSandboxWarmPoolMin, 20)
+    assert.equal(large.openSandboxWarmPoolMax, 20)
+    assert.equal(large.openSandboxWarmPoolMaxConcurrentCreates, 16)
+    await assert.rejects(() => settings.save({ openSandboxWarmPoolMin: -1 }))
+    await assert.rejects(() => settings.save({ openSandboxWarmPoolMin: 4, openSandboxWarmPoolMax: 3 }))
+    await assert.rejects(() => settings.save({ openSandboxWarmPoolMaxConcurrentCreates: 0 }))
   })
 
   it("refills after taking an idle sandbox and releases only idle sandboxes on close", async t => {
-    const config = loadConfig({
+    const config = testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
@@ -574,7 +788,7 @@ describe("OpenSandbox warm capacity", () => {
 
   it("fills for concurrent misses without waiting for the first preparation, then returns to minimum", async t => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
-    const config = loadConfig({
+    const config = testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3",
@@ -626,7 +840,7 @@ describe("OpenSandbox warm capacity", () => {
 
   it("keeps escalating refill backoff when a preparation predates a failure", async t => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
-    const config = loadConfig({
+    const config = testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "2",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "2",
@@ -673,7 +887,7 @@ describe("OpenSandbox warm capacity", () => {
 
   it("retains a higher-numbered ready sandbox while the minimum slot is still preparing", async t => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
-    const config = loadConfig({
+    const config = testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "2",
@@ -721,7 +935,7 @@ describe("OpenSandbox warm capacity", () => {
     await slots.publish(surplus, 1000)
     await slots.free(minimum)
 
-    const provider = new OpenSandboxProvider(loadConfig({
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
     }), undefined, slots)
@@ -763,7 +977,7 @@ describe("OpenSandbox warm capacity", () => {
     await slots.free(freeSlot)
     t.mock.timers.tick(1000)
 
-    const provider = new OpenSandboxProvider(loadConfig({
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "2",
     }), undefined, slots)
@@ -796,7 +1010,7 @@ describe("OpenSandbox warm capacity", () => {
 
   for (const failure of ["connect", "probe", "renew", "all"] as const) {
     it(`retries warm attachments after ${failure} failure within the claim limit`, async t => {
-      const provider = new OpenSandboxProvider(loadConfig({
+      const provider = new OpenSandboxProvider(testConfig({
         OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
         MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "4",
       }))
@@ -840,7 +1054,7 @@ describe("OpenSandbox warm capacity", () => {
 
   for (const hang of ["connect", "health", "activity", "renew"] as const) {
     it(`falls back to a cold create when a warm ${hang} stalls past the shared attach deadline`, async t => {
-      const provider = new OpenSandboxProvider(loadConfig({
+      const provider = new OpenSandboxProvider(testConfig({
         OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
         MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "3",
         MOYAI_OPENSANDBOX_READY_TIMEOUT_SECONDS: "1",
@@ -896,7 +1110,7 @@ describe("OpenSandbox warm capacity", () => {
   it("serves a warm hit without awaiting demand bookkeeping and refills once it lands", async t => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
     const slots = new LocalWarmSlots()
-    const provider = new OpenSandboxProvider(loadConfig({
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_MIN: "1",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "3",
@@ -945,7 +1159,7 @@ describe("OpenSandbox warm capacity", () => {
 
   it("preserves refill backoff while an ambiguous create holds the last reservation", async t => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
-    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
+    const config = testConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(config, undefined, slots)
     t.after(() => provider.close())
@@ -982,7 +1196,7 @@ describe("OpenSandbox warm capacity", () => {
 
   it("backs off failed refills and recovers without an allocation request", async t => {
     t.mock.timers.enable({ apis: ["Date", "setInterval"] })
-    const config = loadConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
+    const config = testConfig({ OPENSANDBOX_DOMAIN: "opensandbox.example.internal", MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1" })
     const slots = new LocalWarmSlots()
     const provider = new OpenSandboxProvider(config, undefined, slots)
     t.after(() => provider.close())
@@ -1013,15 +1227,16 @@ describe("OpenSandbox durable overflow queue", () => {
     getEndpoint: async () => ({ endpoint: `http://${id}.test` }),
   }) as unknown as Sandbox
 
-  it("validates the overflow setting and defaults to queueing durable turns", () => {
+  it("validates the overflow setting and defaults to queueing durable turns via RuntimeSettings", async () => {
     assert.equal(loadConfig({}).openSandboxWarmPoolOverflow, "queue")
-    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW: "create" }).openSandboxWarmPoolOverflow, "create")
-    assert.equal(loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW: "" }).openSandboxWarmPoolOverflow, "queue")
-    assert.throws(() => loadConfig({ MOYAI_OPENSANDBOX_WARM_POOL_OVERFLOW: "sometimes" }))
+    const settings = new RuntimeSettings(loadConfig({}), new MemoryStore())
+    assert.equal((await settings.save({ openSandboxWarmPoolOverflow: "create" })).openSandboxWarmPoolOverflow, "create")
+    assert.equal((await settings.save({ openSandboxWarmPoolOverflow: null })).openSandboxWarmPoolOverflow, "queue")
+    await assert.rejects(() => settings.save({ openSandboxWarmPoolOverflow: "sometimes" as "queue" }))
   })
 
   it("parks a durable turn on overflow instead of waiting in process or creating, then retries onto a warm runner", async t => {
-    const provider = new OpenSandboxProvider(loadConfig({
+    const provider = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_READY_RESERVE: "17",
     }))
@@ -1047,8 +1262,8 @@ describe("OpenSandbox durable overflow queue", () => {
 
     provider.warmup(blueprint)
     const stop = Date.now() + 2000
-    while (!await provider.ready() && Date.now() < stop) await delay(5)
-    assert.equal(await provider.ready(), true)
+    while ((await provider.status()).warmAvailable < 17 && Date.now() < stop) await delay(5)
+    assert.equal((await provider.status()).warmAvailable, 17)
 
     // A 17-session burst drains the whole reserve warm; refill is gated.
     const burst = await Promise.all(Array.from({ length: 17 }, (_, i) => provider.allocate(`session-${i}`, blueprint)))
@@ -1061,7 +1276,7 @@ describe("OpenSandbox durable overflow queue", () => {
       provider.allocate("session-overflow", blueprint, undefined, { queueOnOverflow: true }),
       (error: unknown) => error instanceof WarmPoolExhausted && error.reason === "empty")
     assert.equal(coldCreates, 0)
-    assert.equal(await provider.ready(), true, "the verified reserve stays latched through the overflow")
+    assert.equal((await provider.status()).warmAvailable, 0)
 
     // Once the claimed slots refill, the durable retry lands on a warm runner.
     yieldCreate()
@@ -1084,7 +1299,7 @@ describe("OpenSandbox durable overflow queue", () => {
     })
 
     // An explicitly disabled pool always creates per turn, even for durable callers.
-    const disabled = new OpenSandboxProvider(loadConfig({
+    const disabled = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "0",
     }))
@@ -1095,7 +1310,7 @@ describe("OpenSandbox durable overflow queue", () => {
 
     // The explicit create setting restores the previous overflow fallback for
     // a legacy pool whose refill has not produced a ready sandbox yet.
-    const createFallback = new OpenSandboxProvider(loadConfig({
+    const createFallback = new OpenSandboxProvider(testConfig({
       OPENSANDBOX_DOMAIN: "opensandbox.example.internal",
       MOYAI_OPENSANDBOX_WARM_POOL_SIZE: "1",
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
@@ -1108,12 +1323,12 @@ describe("OpenSandbox durable overflow queue", () => {
     assert.ok(coldCreates >= 2)
   })
 
-  it("opens the worker gate when the reserve verifies and stops waiting on shutdown", async () => {
+  it("opens the worker gate when the pool controller is ready and stops waiting on shutdown", async () => {
     let verify!: (ready: boolean) => void
     const verified = new Promise<boolean>(resolve => { verify = resolve })
-    const provider = { ready: () => verified } as unknown as SandboxProvider
+    const provider = { controllerReady: () => verified } as unknown as SandboxProvider
     const gate = new AbortController()
-    const waited = waitForReadyReserve(provider, gate.signal)
+    const waited = waitForSandboxController(provider, gate.signal)
     verify(true)
     assert.equal(await waited, true)
 
@@ -1123,18 +1338,18 @@ describe("OpenSandbox durable overflow queue", () => {
     let finishProbe!: (ready: boolean) => void
     const pending = new Promise<boolean>(resolve => { finishProbe = resolve })
     const blocked = {
-      ready: () => {
+      controllerReady: () => {
         enter()
         return pending
       },
     } as unknown as SandboxProvider
-    const held = waitForReadyReserve(blocked, aborting.signal)
+    const held = waitForSandboxController(blocked, aborting.signal)
     await entered
     aborting.abort()
     assert.equal(await held, false, "shutdown closes the gate even while the readiness probe is pending")
     finishProbe(true)
 
-    assert.equal(await waitForReadyReserve({} as SandboxProvider, new AbortController().signal), true,
+    assert.equal(await waitForSandboxController({} as SandboxProvider, new AbortController().signal), true,
       "providers without a ready gate are immediately ready")
   })
 })
@@ -1158,7 +1373,7 @@ function rolloutCleanup(t: TestContext, db: pg.Pool, store: PostgresStore, pool:
   return providers
 }
 
-it("overlaps both ready generations until the new reserve meets capacity, queueing turns that arrive early",
+it("overlaps warm generations while the new reserve fills, queueing turns that arrive early",
   { skip: !rolloutDatabaseUrl, timeout: 30000 }, async t => {
     const db = new pg.Pool({ connectionString: rolloutDatabaseUrl, max: 4 })
     const store = new PostgresStore(db)
@@ -1201,9 +1416,9 @@ it("overlaps both ready generations until the new reserve meets capacity, queuei
       MOYAI_OPENSANDBOX_WARM_POOL_MAX_CONCURRENT_CREATES: "10",
     }
     const previous = new OpenSandboxProvider(
-      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
+      testConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
     const next = new OpenSandboxProvider(
-      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
+      testConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
     providers.push(previous, next)
     const settle = async (provider: OpenSandboxProvider, expected: number) => {
       const until = Date.now() + 15_000
@@ -1211,31 +1426,29 @@ it("overlaps both ready generations until the new reserve meets capacity, queuei
       assert.equal((await provider.status()).warmAvailable, expected)
     }
 
-    // The previous generation fills its whole 17-slot reserve and verifies.
+    // The previous generation fills its whole 17-slot reserve.
     previous.warmup(blueprint)
     await settle(previous, 17)
-    assert.equal(await previous.ready(), true)
 
-    // The new generation prewarms independently and stays gated meanwhile.
+    // The new generation prewarms independently.
     next.warmup(blueprint)
     await nextStarted
-    assert.equal(await next.ready(), false)
+    assert.equal((await next.status()).warmAvailable, 0)
     assert.equal((await previous.status()).warmAvailable, 17, "the serving generation keeps its ready reserve")
 
-    // A durable turn reaching the gated generation queues with an empty-pool
+    // A durable turn reaching the new generation queues with an empty-pool
     // miss instead of claiming the previous generation's slots or creating.
     await assert.rejects(next.allocate("session-early", blueprint, undefined, { queueOnOverflow: true }),
       (error: unknown) => error instanceof WarmPoolExhausted && error.reason === "empty")
     assert.equal(coldCreates, 0)
 
-    // Old leases stay undisturbed while the new generation is still gated.
+    // Old leases stay undisturbed while the new generation fills.
     const served = await previous.allocate("session-serving", blueprint, undefined, { queueOnOverflow: true })
     assert.equal(served.fromWarmPool, true)
     assert.match(served.sandboxId, /^previous-/)
 
     releaseNext()
     await settle(next, 17)
-    assert.equal(await next.ready(), true)
     await settle(previous, 17)
     assert.equal(coldCreates, 0, "the overlapping rollout never created a sandbox on an allocation path")
     assert.ok(kill.mock.calls.every(call => !String(call.arguments[0]).startsWith("previous-")),
@@ -1277,9 +1490,9 @@ it("isolates a legacy pool's holds per generation so a rollout prewarms without 
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "1",
     }
     const previous = new OpenSandboxProvider(
-      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
+      testConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
     const next = new OpenSandboxProvider(
-      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
+      testConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
     providers.push(previous, next)
     const settle = async (provider: OpenSandboxProvider, expected: number) => {
       const until = Date.now() + 10_000
@@ -1332,9 +1545,9 @@ it("warms the next immutable generation's full minimum while the previous one se
       MOYAI_OPENSANDBOX_WARM_POOL_MAX: "2",
     }
     const previous = new OpenSandboxProvider(
-      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
+      testConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:previous" }), undefined, store.warmSlots(pool))
     const next = new OpenSandboxProvider(
-      loadConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
+      testConfig({ ...environment, MOYAI_SANDBOX_IMAGE: "registry.example.test/moyai:next" }), undefined, store.warmSlots(pool))
     providers.push(previous, next)
     const settle = async (provider: OpenSandboxProvider, expected: number) => {
       const until = Date.now() + 10_000

@@ -39,14 +39,14 @@ describe("team aliases", () => {
     const { call, admin, member } = await moyai(t)
 
     assert.deepEqual((await call("GET", "/api/admin/teams", admin)).json(),
-      { teams: [{ id: "team-alpha", alias: null, memberCount: 1 }] })
+      { teams: [{ id: "team-alpha", alias: null, memberCount: 1, instructions: null }] })
 
     const saved = await call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-alpha", alias: "  Platform Engineering  " })
     assert.equal(saved.statusCode, 200)
     assert.deepEqual(saved.json(), { team: { id: "team-alpha", alias: "Platform Engineering" } })
 
     assert.deepEqual((await call("GET", "/api/admin/teams", admin)).json(),
-      { teams: [{ id: "team-alpha", alias: "Platform Engineering", memberCount: 1 }] })
+      { teams: [{ id: "team-alpha", alias: "Platform Engineering", memberCount: 1, instructions: null }] })
     assert.deepEqual((await call("GET", "/api/admin/users", admin)).json().teamAliases,
       { "team-alpha": "Platform Engineering" })
 
@@ -60,7 +60,24 @@ describe("team aliases", () => {
     assert.equal((await call("GET", "/api/settings/team", member)).json().alias, null)
     assert.equal((await call("GET", "/api/me", member)).json().teamAlias, null)
     assert.deepEqual((await call("GET", "/api/admin/teams", admin)).json(),
-      { teams: [{ id: "team-alpha", alias: null, memberCount: 1 }] })
+      { teams: [{ id: "team-alpha", alias: null, memberCount: 1, instructions: null }] })
+  })
+
+  it("lets only an admin save, trim, and clear a team's instructions", async (t) => {
+    const { call, admin, member } = await moyai(t)
+    const path = "/api/admin/teams/instructions"
+    const instructions = async () => (await call("GET", "/api/admin/teams", admin)).json().teams[0].instructions
+
+    assert.equal((await call("PUT", path, member, { teamId: "team-alpha", text: "Mine now" })).statusCode, 403)
+    assert.deepEqual((await call("PUT", path, admin, { teamId: "team-alpha", text: "  Tag the on-call  " })).json(),
+      { team: { id: "team-alpha", instructions: "Tag the on-call" } })
+    assert.equal(await instructions(), "Tag the on-call")
+    assert.equal((await call("PUT", path, admin, { teamId: "team-alpha", text: "x".repeat(4001) })).statusCode, 400)
+    assert.equal((await call("PUT", path, admin, { teamId: "", text: "Fine" })).statusCode, 400)
+    assert.equal(await instructions(), "Tag the on-call")
+    assert.deepEqual((await call("PUT", path, admin, { teamId: "team-alpha", text: "  " })).json(),
+      { team: { id: "team-alpha", instructions: null } })
+    assert.equal(await instructions(), null)
   })
 
   it("rejects alias changes from members and aliases that are empty, blank, or too long", async (t) => {
@@ -82,8 +99,8 @@ describe("team aliases", () => {
     const { call, admin } = await moyai(t)
     assert.equal((await call("PUT", "/api/admin/teams/alias", admin, { teamId: "team-beta", alias: "Beta Crew" })).statusCode, 200)
     assert.deepEqual((await call("GET", "/api/admin/teams", admin)).json(), { teams: [
-      { id: "team-alpha", alias: null, memberCount: 1 },
-      { id: "team-beta", alias: "Beta Crew", memberCount: 0 },
+      { id: "team-alpha", alias: null, memberCount: 1, instructions: null },
+      { id: "team-beta", alias: "Beta Crew", memberCount: 0, instructions: null },
     ] })
   })
 

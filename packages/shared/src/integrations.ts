@@ -1,7 +1,11 @@
 import { z } from "zod"
+import type { Approval, RunStatus, Session } from "./sessions.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
+/** What starts a webhook automation: a Slack mention, its own webhook URL, or a Moyai GitHub App event. */
+export const AutomationWebhookProviderSchema = z.enum(["slack", "webhook", "github"])
+export type AutomationWebhookProvider = z.infer<typeof AutomationWebhookProviderSchema>
 
 export const GatewayMcpServerSchema = z.object({
   id: z.string(),
@@ -9,8 +13,33 @@ export const GatewayMcpServerSchema = z.object({
   url: z.string().optional(),
   transport: z.string().optional(),
   description: z.string().optional(),
+  /** The gateway's auth scheme for this server, e.g. "oauth2", when it reports one. */
+  authType: z.string().optional(),
+  byok: z.boolean().optional(),
+  /** This account's authorization state, for servers whose authType needs a per-user sign-in. */
+  authStatus: z.enum(["connected", "needs_auth", "expired"]).optional(),
+  logoUrl: z.string().optional(),
+  /** From the gateway catalog, when the server matches an entry. */
+  category: z.string().optional(),
+  /** simple-icons slug from the gateway catalog. */
+  icon: z.string().optional(),
+  // Per-user gateway connection state. "needed" means the user has not
+  // connected this server on the gateway, so its tools are left out of
+  // sessions. Absent for servers without per-user auth or when unknown.
+  userConnection: z.enum(["connected", "needed"]).optional(),
+  /**
+   * Catalog name of a server nobody can sign in to until an admin adds its
+   * OAuth client. The gateway reports it to admins only, so absent can also
+   * mean "not allowed to know".
+   */
+  needsOAuthClient: z.string().optional(),
 })
 export type GatewayMcpServer = z.infer<typeof GatewayMcpServerSchema>
+
+/** Gateway auth schemes that need a per-user OAuth sign-in before the server's tools work. */
+export function mcpAuthTypeNeedsUserOAuth(authType?: string): boolean {
+  return authType === "oauth2" || authType === "oauth"
+}
 
 export const GitHubRepositorySchema = z.object({
   id: z.string(),
@@ -67,24 +96,114 @@ export const botAvatarPresets = [
 
 export type BotAvatarPreset = typeof botAvatarPresets[number]
 export const botAvatarColors = ["original", "violet", "blue", "teal", "amber", "rose", "slate"] as const
+// Team and organization shares are chat-only. Public also lets members edit general settings.
+export const BotVisibility = z.enum(["private", "team", "organization", "public"])
+export type BotChatAccessChange = { addEmail: string } | { removeUserId: string }
 
-export const BotSchema = z.object({
-  id: z.string(),
+// Each ID must be one value in the gateway's comma-separated x-mcp-servers header.
+export function isMcpHeaderId(id: string) {
+  return id.length > 0 && id.trim() === id && !id.includes(",") && !/[^ -~]/.test(id)
+}
+export const McpServerId = z.string().max(256).refine(isMcpHeaderId)
+export const MAX_MCP_TOOLS_PER_SERVER = 5000
+// Gateway dispatchers accept another tool name as input, so selecting one
+// would bypass an individual tool selection.
+const dispatchers = new Set(["mcp_tool_call", "call_tool"])
+export const BotMcpToolName = z.string().min(1).max(512).refine(name => name === name.trim() && !dispatchers.has(name))
+// Manual access is a snapshot of exact gateway tool names. An empty selection grants nothing.
+export const BotMcpAccessSchema = z.union([
+  z.literal("all"),
+  z.array(z.object({
+    serverId: McpServerId,
+    tools: z.array(BotMcpToolName).min(1).max(MAX_MCP_TOOLS_PER_SERVER),
+  }).strict()).max(500).refine(entries => {
+    const names = entries.flatMap(entry => entry.tools)
+    return new Set(entries.map(entry => entry.serverId)).size === entries.length && new Set(names).size === names.length
+  }, "Select each MCP server and tool only once."),
+])
+export type BotMcpAccess = z.infer<typeof BotMcpAccessSchema>
+
+// What members of a public bot may edit.
+const generalSettings = {
   name: z.string().trim().min(1, "Enter a bot name."),
   description: z.string().default(""),
   avatarIcon: z.enum([...botAvatarPresets, "code", "terminal", "shield", "sparkles", "workflow"]).default("moyai"),
   avatarColor: z.enum(botAvatarColors).default("original"),
+  systemPrompt: z.string().default(""),
+}
+
+export const BotGitHubIdentity = z.enum(["owner", "app"])
+export type BotGitHubIdentity = z.infer<typeof BotGitHubIdentity>
+
+export const BotSchema = z.object({
+  id: z.string(),
+  ...generalSettings,
   ownerId: z.string(),
+  visibility: BotVisibility.optional(),
+  chatGuests: z.array(z.object({ userId: z.string(), email: z.string() })).optional(),
+  // The general settings as members of a public bot last saved them, with their
+  // own version. A member's save never changes the bot's own fields, so nothing
+  // that runs as the owner reads a member's text or loses to a member's save.
+  workspaceEdit: z.object({ ...generalSettings, updatedAt: z.string() }).nullish(),
+  mcpAccess: BotMcpAccessSchema.optional(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),
-  systemPrompt: z.string().default(""),
   maxChildSessions: z.number().int().min(0).default(5),
+  // Who GitHub sees when this bot's automation runs call GitHub tools: the
+  // bot owner's linked account, or the Moyai GitHub App.
+  githubIdentity: BotGitHubIdentity.optional(),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),
 })
 export type Bot = z.infer<typeof BotSchema>
+
+export function canEditBot(bot: Bot, userId: string) {
+  return bot.ownerId === userId || (bot.enabled && bot.visibility === "public")
+}
+
+/** The bot as everyone except its owner sees and runs it. */
+export function sharedBot(bot: Bot): Bot {
+  return bot.visibility === "public" && bot.workspaceEdit ? { ...bot, ...bot.workspaceEdit } : bot
+}
+
+export function botAvatarPreset(icon: Bot["avatarIcon"]): BotAvatarPreset {
+  switch (icon) {
+    case "code": return "fox"
+    case "shield": return "owl"
+    case "terminal": return "frog"
+    case "sparkles": return "rabbit"
+    case "workflow": return "penguin"
+    default: return icon
+  }
+}
+
+export const AutomationRunStatusSchema = z.enum([
+  "running",
+  "succeeded",
+  "failed",
+  "auth_required",
+  "skipped_concurrency",
+])
+export type AutomationRunStatus = z.infer<typeof AutomationRunStatusSchema>
+
+export const AutomationTriggerFilterSchema = z.object({
+  channelId: z.string().trim().min(1).optional(),
+  eventType: z.string().trim().min(1).optional(),
+  textContains: z.string().trim().min(1).optional(),
+  /** GitHub triggers: the owner/name repository whose events start a run. */
+  repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional(),
+})
+export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
+
+export interface BotActivity {
+  work: Array<Pick<Session, "id" | "title" | "automationId" | "updatedAt"> & {
+    status: RunStatus | "not_started"
+  }>
+  workCount: number
+  pendingApprovals: Array<Pick<Approval, "id" | "sessionId" | "summary" | "createdAt"> & { sessionTitle: string }>
+}
 
 export const AutomationSchema = z.object({
   id: z.string(),
@@ -93,14 +212,73 @@ export const AutomationSchema = z.object({
   botId: z.string().nullable().default(null),
   triggerType: z.enum(["cron", "webhook"]),
   cronExpression: z.string().nullable().default(null),
-  webhookProvider: IntegrationProviderSchema.nullable().default(null),
+  timezone: z.string().trim().min(1).default("UTC"),
+  webhookProvider: AutomationWebhookProviderSchema.nullable().default(null),
+  triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
+  webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
   harnessId: z.string().default("claude-code"),
   blueprintId: z.string().default("portable-default"),
   maxConcurrency: z.number().int().min(1).default(1),
   enabled: z.boolean().default(true),
   lastRunAt: z.string().nullable().default(null),
+  lastRunSessionId: z.string().nullable().default(null),
+  lastRunStatus: AutomationRunStatusSchema.nullable().default(null),
+  lastRunError: z.string().nullable().default(null),
+  lastStartError: z.string().nullable().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
 })
 export type Automation = z.infer<typeof AutomationSchema>
+
+export const LiveSessionWakeSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  sessionTitle: z.string(),
+  prompt: z.string(),
+  dueAt: z.string().nullable(),
+  cron: z.string().optional(),
+  timezone: z.string().optional(),
+  watch: z.object({
+    repository: z.string(),
+    prNumber: z.number().int().positive(),
+    event: z.enum(["pr_comment", "ci_completed"]),
+    checkName: z.string().optional(),
+    once: z.boolean().optional(),
+  }).optional(),
+  destination: z.enum(["slack", "session"]),
+})
+export type LiveSessionWake = z.infer<typeof LiveSessionWakeSchema>
+
+/** The Microsoft Teams bot an admin connected in Settings. Never includes the client secret. */
+export interface TeamsStatus {
+  /** The saved credentials' revision; null while nothing is saved in Moyai. */
+  revision: string | null
+  clientId?: string
+  tenantId?: string
+  /** Nothing is saved, and the server's TEAMS_* values run the bot. */
+  deployment: boolean
+  /** The Azure Bot's messaging endpoint. */
+  endpoint: string
+  /** "Add to Microsoft Teams" can set the bot up from a Microsoft sign-in. False when this server can't offer it. */
+  oneClick?: boolean
+}
+
+/** An Azure subscription the signed-in admin can create the Azure Bot in. */
+export interface TeamsSubscription {
+  id: string
+  name: string
+}
+
+/**
+ * One "Add to Microsoft Teams" run. The admin signs in with a device code, Moyai
+ * creates the bot and publishes the app, then the admin opens it in Teams.
+ */
+export type TeamsSetupView = { id: string } & (
+  | { state: "sign_in"; userCode: string; verificationUri: string; expiresAt: string }
+  | { state: "choose_subscription"; subscriptions: TeamsSubscription[] }
+  | { state: "working"; step: string }
+  /** `teamsUrl` opens the app in Teams. Null when the admin couldn't publish to the org catalog: download the package instead. */
+  | { state: "done"; status: TeamsStatus; teamsUrl: string | null }
+  | { state: "failed"; error: string }
+)

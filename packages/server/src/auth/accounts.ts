@@ -6,10 +6,12 @@ import type { DirectoryUser, Store, UserPatch } from "../db/store.js"
 import { SESSION_SECONDS } from "../gateway/login.js"
 import { teamAlias } from "../team-aliases.js"
 import { isUserScopedAuth, type AuthUser } from "./auth.js"
+import { resolveRolePermissions } from "./roles.js"
 
 const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen: number, options: object) => Promise<Buffer>
 const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
 const KEY_LENGTH = 64
+export const personalKey = (id: string) => "personal-gateway:" + id
 export const MIN_PASSWORD_LENGTH = 12
 export const SSO_SETTING_KEY = "sso"
 
@@ -133,14 +135,17 @@ export class Accounts {
     if (!session) return null
     const user = await this.store.getUser(session.userId)
     if (!user?.passwordHash || user.disabled || user.sessionEpoch !== session.epoch) return null
-    return { id: user.id, email: user.email, name: user.name, role: user.role, teamId: user.teamId }
+    return {
+      id: user.id, email: user.email, name: user.name, role: user.role, teamId: user.teamId,
+      permissions: await resolveRolePermissions(this.store, user.role),
+    }
   }
 
   /** Applies the directory role to an identity from SSO, LiteLLM or a proxy, adding new people as members. */
   async resolve(identity: AuthUser): Promise<AuthUser> {
     const user = (await findDirectoryUser(this.store, directoryId(identity))) ?? await this.store.ensureUser(this.member(identity))
     if (user.disabled) throw new AccountError("Your Moyai account is disabled. Ask an admin to restore access.", 403)
-    return { ...identity, role: user.role }
+    return { ...identity, role: user.role, permissions: await resolveRolePermissions(this.store, user.role) }
   }
 
   async recordSignIn(identity: AuthUser): Promise<void> {
@@ -155,9 +160,17 @@ export class Accounts {
       // A linked password account is found by the stable SSO subject, not only by team-scoped sign-ins.
       await this.store.updateUser(user.id, { addGrantId: subject })
     }
+    const email = user.passwordHash ? user.email : await this.adoptableEmail(user, identity)
     await this.store.updateUser(user.id, {
       // A password account keeps its own email and name.
-      ...(user.passwordHash ? {} : { email: await this.adoptableEmail(user, identity), name: identity.name }),
+      ...(user.passwordHash ? {} : {
+        email, name: identity.name,
+        // The provider's email_verified claim describes identity.email; it says
+        // nothing about an email this row kept instead of adopting.
+        emailVerified: email.trim().toLowerCase() === identity.email.trim().toLowerCase()
+          ? identity.emailVerified ?? false
+          : user.emailVerified ?? false,
+      }),
       // The identity provider assigns the team, but a missing team claim must not clear a password account's team.
       ...(!user.passwordHash || identity.teamId !== null ? { teamId: identity.teamId } : {}),
       lastSignInAt: new Date().toISOString(),
@@ -228,20 +241,36 @@ export class Accounts {
     }
   }
 
-  async createUser(input: NewUser): Promise<MoyaiUser> {
-    return publicUser(await this.store.createUser(await this.newUser(input)))
+  async createUser(
+    input: NewUser,
+    /** Runs under the directory lock so caller authority and duplicate-email checks cannot race. */
+    authorize?: (store: Store) => Promise<void> | void,
+  ): Promise<MoyaiUser> {
+    const user = await this.newUser(input)
+    return publicUser(await this.store.withDirectoryLock(async store => {
+      await authorize?.(store)
+      return store.createUser(user)
+    }))
   }
 
-  async updateUser(id: string, change: UserChange): Promise<MoyaiUser> {
-    const updated = await this.store.withDirectoryLock(store => this.applyChange(store, id, change))
+  async updateUser(
+    id: string, change: UserChange,
+    /** Runs under the directory lock with the stored user, so authority checks cannot race a role change. */
+    authorize?: (current: DirectoryUser, store: Store) => Promise<void> | void,
+  ): Promise<MoyaiUser> {
+    const updated = await this.store.withDirectoryLock(store => this.applyChange(store, id, change, authorize))
     if (change.disabled) await this.revokeGrants(updated)
     return publicUser(updated)
   }
 
-  private async applyChange(store: Store, id: string, change: UserChange): Promise<DirectoryUser> {
+  private async applyChange(
+    store: Store, id: string, change: UserChange, authorize?: (current: DirectoryUser, store: Store) => Promise<void> | void,
+  ): Promise<DirectoryUser> {
     const current = await store.getUser(id)
     if (!current) throw new AccountError("User not found.", 404)
-    if (isActiveAdmin(current) && (change.role === "member" || change.disabled === true)) await this.keepReachableAdmin(store, id)
+    await authorize?.(current, store)
+    const removesAdmin = change.role !== undefined && change.role !== "admin"
+    if (isActiveAdmin(current) && (removesAdmin || change.disabled === true)) await this.keepReachableAdmin(store, id)
     if (!current.passwordHash && (change.password !== undefined || change.teamId !== undefined)) {
       throw new AccountError("Your identity provider manages this person's team and sign-in.", 400)
     }
@@ -258,10 +287,11 @@ export class Accounts {
     return updated
   }
 
-  async deleteUser(id: string): Promise<void> {
+  async deleteUser(id: string, authorize?: (current: DirectoryUser, store: Store) => Promise<void> | void): Promise<void> {
     const removed = await this.store.withDirectoryLock(async store => {
       const current = await store.getUser(id)
       if (!current) throw new AccountError("User not found.", 404)
+      await authorize?.(current, store)
       if (isActiveAdmin(current)) await this.keepReachableAdmin(store, id)
       if (!(await store.deleteUser(id))) throw new AccountError("User not found.", 404)
       return current
@@ -285,7 +315,7 @@ export class Accounts {
   }
 
   private async revokeGrants(user: DirectoryUser) {
-    for (const grantId of new Set([user.id, ...user.grantIds])) {
+    for (const grantId of new Set([user.id, personalKey(user.id), ...user.grantIds])) {
       await this.store.updateGatewayGrant(grantId, async () => null)
     }
   }
@@ -328,6 +358,7 @@ export class Accounts {
       grantIds: [],
       createdAt: new Date().toISOString(),
       lastSignInAt: null,
+      emailVerified: true,
     }
   }
 
@@ -351,6 +382,7 @@ export class Accounts {
       id: directoryId(identity),
       email: identity.email,
       name: identity.name,
+      emailVerified: identity.emailVerified ?? false,
       role: "member",
       teamId: identity.teamId,
       passwordHash: null,
