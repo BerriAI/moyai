@@ -556,7 +556,7 @@ export function SessionView({
         {split && <SidePanelSplitter width={sideWidth} onResize={setSideWidth} />}
         <div className="chat" {...(shared ? {} : uploads.dropZone)}>
           {isDotSession(session) && <details className="dot-guide" key={session.id} open={!timeline.items.length}>
-            <summary>Dot asks the gateway to skip logging messages and replies. Spend tracking stays on.</summary>
+            <summary>Dot disables gateway logging for messages and replies. Usage and spend are still tracked.</summary>
             <p>Dot always reopens this conversation. Other sessions can’t find it with session search.</p>
             <p>Use <strong>New session</strong> for a fresh start or <strong>All Bots</strong> for a bot with its own instructions.</p>
           </details>}
