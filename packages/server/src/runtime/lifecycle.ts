@@ -2112,7 +2112,8 @@ export class SessionOrchestrator {
       (async () => responsePreferencePrompt(this.store, agentStarted ? null : userId, !userId ? null
         : userId === actor.userId ? teamId ?? null : (await findDirectoryUser(this.store, userId))?.teamId ?? null))(),
       // Rotated every turn to what this turn's sender can read through the gateway.
-      knowledgeFiles(this.store, this.gateway, session, userId, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined),
+      // Agent-started turns have no human sender, so they get empty files.
+      knowledgeFiles(this.store, this.gateway, session, agentStarted ? null : userId, actor.queuedLoginRevision ?? actor.loginRevision ?? undefined),
     ])
     const access = policy ? policy.withholdUnusable(granted) : granted
     if ((workspace?.slackToken || access.gatewayMcpToken) && !history.length && !restoreUrl && !session.nativeSessionId &&
@@ -2272,7 +2273,7 @@ export class SessionOrchestrator {
       workspaceInstructions,
       prompt: [
         repositories.promptPrefix, bot?.systemPrompt, preferences,
-        knowledgeFilesPrompt(memories),
+        knowledgeFilesPrompt(memories, !!knowledge),
         knowledge ? "When asked to remember something, save or update it with save_knowledge, not in harness memory files such as ~/.claude/projects/*/memory, which no other session sees. " +
           (bot ? "By default, saved knowledge is shared with everyone who can use this bot." : "Saves go to the person's team by default, or stay personal when they have none. Save personal or organization-wide only when asked.") : undefined,
         // Only on owner-authored turns: follow-up and wake turns don't get the tool.

@@ -271,3 +271,35 @@ it("writes the sender's readable memories as files that rotate with every turn",
   login.connectorRequest = async () => { throw new Error("down") }
   assert.ok(Object.values((await knowledgeFiles(store, gateway, session, "owner")).files).every(text => text === ""))
 })
+
+it("blanks memory files when a later page fails and caps them below the turn body limit", async () => {
+  const store = new MemoryStore()
+  let pages: (n: number) => Response | Promise<Response>
+  const login = {
+    account: async (id: string) => ({ user: { id, teamId: team.scope_id }, revision: "one" }),
+    connectorRequest: async (_id: string, path: string) => pages(Number(new URL(path, "https://example.test").searchParams.get("page"))),
+  } as unknown as DelegatedGatewayLogin
+  const gateway = new LiteLLMGateway(config, login)
+  const session = SessionSchema.parse({
+    id: "session", title: "", userId: "owner", sandboxId: "box",
+    harnessId: "claude-code", blueprintId: "example", modelId: "example", createdAt: "", updatedAt: "", lastActiveAt: "",
+  })
+  const facts = (n: number, value: string) => Array.from({ length: n }, () => ({ ...fact, ...team, value }))
+
+  pages = n => {
+    if (n === 2) throw new Error("timeout")
+    return Response.json({ spaces: [personal, team], memories: facts(50, "First page fact."), total: 100 })
+  }
+  const failed = await knowledgeFiles(store, gateway, session, "owner")
+  assert.ok(Object.values(failed.files).every(text => text === ""))
+  assert.equal(failed.count, 0)
+
+  pages = n => Response.json({ spaces: [personal, team], memories: n <= 20 ? facts(50, "x".repeat(2000)) : [], total: 1000 })
+  const big = await knowledgeFiles(store, gateway, session, "owner")
+  const bytes = Object.values(big.files).reduce((sum, text) => sum + Buffer.byteLength(text), 0)
+  assert.ok(bytes <= 256 * 1024, `${bytes} bytes`)
+  assert.ok(big.count > 0)
+  assert.equal(big.count + big.omitted, 1000)
+  assert.match(knowledgeFilesPrompt(big, true) ?? "", /use search_knowledge/)
+  assert.doesNotMatch(knowledgeFilesPrompt(big, false) ?? "", /search_knowledge/)
+})
