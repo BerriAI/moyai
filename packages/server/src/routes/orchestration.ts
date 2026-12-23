@@ -275,7 +275,8 @@ export function registerOrchestration(
       return { delegateMcp: true, initiator: { source, userId: principal } }
     }
     const callerRole = resolveCallerRole(background, Boolean(caller.botId))
-    const registry = new PlatformToolRegistry(callerRole, undefined, await platformToolCatalog(orchestrator.git))
+    const catalog = await platformToolCatalog(orchestrator.git)
+    const registry = new PlatformToolRegistry(callerRole, undefined, catalog)
     const server = new McpServer(
       { name: "orchestration", version: "1.0.0" },
       { instructions: [
@@ -300,6 +301,14 @@ export function registerOrchestration(
       }
     }
 
+    // The owner's scheduled wake of their own personal session is told it keeps
+    // the access of the conversation that scheduled it (enqueueWake), and that
+    // conversation could manage automations. Bot, child, task, automation and
+    // shared sessions, GitHub watch wakes and other background turns stay
+    // read-only. The owner is still read from the wake's own run and turn, not
+    // from the saved prompt.
+    const ownerAutomationWake = ownerWake && !caller.botId && !delegated && !caller.isBotChat
+      && !caller.taskKey && !caller.automationId
     if (automations && turn) {
       registerTool("list_automations", {
         title: "List automations",
@@ -309,7 +318,8 @@ export function registerOrchestration(
         const result = await automations.listForUser(caller.userId)
         return {
           automations: result.automations.map((auto) => ({
-            ...(restricted ? {
+            // A turn that can edit automations may read what it edits.
+            ...(restricted && !ownerAutomationWake ? {
               id: auto.id, name: auto.name, enabled: auto.enabled, triggerType: auto.triggerType,
               timezone: auto.timezone, cronExpression: auto.cronExpression, lastRunAt: auto.lastRunAt,
             } : auto),
@@ -322,7 +332,10 @@ export function registerOrchestration(
       }))
     }
 
-    if (automations && turn && !restricted) {
+    if (automations && turn && (!restricted || ownerAutomationWake)) {
+      const registerTool = ownerAutomationWake
+        ? new PlatformToolRegistry("interactive_user", new Set(["automations"]), catalog).registrar(server)
+        : registry.registrar(server)
       registerTool("create_automation", {
         title: "Create automation",
         description: "Create a standalone scheduled (five-field cronExpression + IANA timezone), webhook, Slack or GitHub event automation that spawns a fresh session on each run.",

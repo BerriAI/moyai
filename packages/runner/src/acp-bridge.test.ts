@@ -3460,6 +3460,13 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32602: Input validation error: Invalid arguments for tool record_metric: Required at points") }] } } } },
       { name: "Computer", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
         terminal: { content: content(output("MCP error -32602: Invalid arguments for tool desktop: action: Required")) } },
+      // A tool the turn's server never registered is not a schema rejection.
+      { name: "mcp__orchestration__update_automation", reason: "tool unavailable in this turn", errorClass: "mcp.tool_unavailable",
+        terminal: { content: content(output("MCP error -32602: MCP error -32602: Tool update_automation not found")) } },
+      { name: "orchestration: delete_automation", reason: "tool unavailable in this turn", errorClass: "mcp.tool_unavailable",
+        terminal: { rawOutput: { result: { isError: true, content: [{ type: "text", text: output("Moyai tool error: mcp.tool_unavailable\ndelete_automation is unavailable in this turn. A turn can call only the tools in its own tool list.") }] } } } },
+      { name: "mcp__orchestration__moyai_api_routes", reason: "tool unavailable in this turn", errorClass: "mcp.tool_unavailable",
+        terminal: { content: content(output("Error: No such tool available: mcp__orchestration__moyai_api_routes")) } },
       { name: "mcp__skills__load_skill", reason: "skills.not_found", errorClass: "skills.not_found",
         terminal: { content: content(output("Moyai tool error: skills.not_found\nThis skill is no longer available.")) } },
       { name: "skills: search_skills", reason: "skills.hub_unavailable", errorClass: "skills.hub_unavailable",
