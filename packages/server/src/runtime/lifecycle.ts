@@ -2953,9 +2953,15 @@ export class SessionOrchestrator {
                     if (!current || current.finishedAt) return
                     if ((await store.listEvents(sessionId)).some(prior => prior.runId === run.id &&
                       prior.kind === "status" && prior.payload.code === "long_wait")) return
+                    // The stream may have delivered visible text or a runner notice
+                    // while the reads above were in flight.
+                    if (visibleReply || waitReported) return
                     await this.record(store, sessionId, run.id, "status", { code: "long_wait", message })
                   }).catch(() => {})
-                }, Math.max(0, progressDeadline + toolFirstProgress.serverGraceMs - Date.now()))
+                  // Queue or admission time can eat the whole deadline. Always leave the
+                  // full grace from the tool call itself, so an up-to-date runner's own
+                  // immediately following notice arrives first and stands this one down.
+                }, Math.max(toolFirstProgress.serverGraceMs, progressDeadline + toolFirstProgress.serverGraceMs - Date.now()))
                 toolFirstProgressTimer.unref()
               }
               if (!resumedStream && !firstRunnerOutput && (
@@ -3077,6 +3083,12 @@ export class SessionOrchestrator {
                       source: { transport: "acp_peer", operationKey: event.operationKey },
                     })
                   }
+                } else if (event.type === "status" && event.code === "long_wait" &&
+                    (await store.listEvents(sessionId)).some(prior => prior.runId === run.id &&
+                      prior.kind === "status" && prior.payload.code === "long_wait" && prior.payload.message === event.message)) {
+                  // The server fallback already posted this exact notice while the
+                  // runner looked silent. Distinct notices (a background wait, a
+                  // compaction) still flow; only the word-for-word repeat is dropped.
                 } else if (!hasPersonalSecrets || (type !== "delta" && type !== "thought_delta")) {
                   if (event.type === "approval_request") {
                     await store.createApproval({

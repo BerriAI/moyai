@@ -757,6 +757,34 @@ test("a runner that reports its own tool-first progress keeps the only notice", 
   await complete()
 })
 
+test("a late runner notice identical to the server fallback is dropped, distinct ones still flow", async t => {
+  shrinkToolFirstProgress(t)
+  const { store, controls, start, complete } = await fixture(t)
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  controls.body = new ReadableStream({ start(controller) { stream = controller } })
+  const emit = (event: RunnerStreamEvent) => stream.enqueue(Buffer.from(JSON.stringify(event) + "\n"))
+  const { runId, sessionId } = await start()
+  emit({ type: "tool_call", callId: "run", name: "Bash", input: {} })
+  const waits = async () => (await store.listEvents(sessionId)).filter(event =>
+    event.runId === runId && event.kind === "status" && event.payload.code === "long_wait")
+  for (let i = 0; !(await waits()).length && i < 200; i++) await delay(5)
+  assert.deepEqual((await waits()).map(event => event.payload.message), ["I’m running a command."])
+  // A slow runner that still honors progressDeadline repeats the fallback word for word.
+  emit({ type: "status", code: "long_wait", message: "I’m running a command." })
+  await delay(150)
+  assert.equal((await waits()).length, 1, "the word-for-word runner repeat of the fallback must be dropped")
+  // Distinct runner notices (a background wait, a compaction) still flow.
+  emit({ type: "status", code: "long_wait", message: "I’m waiting on a background task." })
+  for (let i = 0; (await waits()).length < 2 && i < 200; i++) await delay(5)
+  assert.deepEqual((await waits()).map(event => event.payload.message),
+    ["I’m running a command.", "I’m waiting on a background task."])
+  emit({ type: "delta", text: "Done." })
+  emit({ type: "message", text: "Done." })
+  emit({ type: "complete", text: "Done." })
+  stream.close()
+  await complete()
+})
+
 test("a failed wait status can retry after the reply cursor advances without a visible reply", async t => {
   const { store, start, workspace, sessions, complete, controls } = await fixture(t)
   controls.stream = [{ type: "complete", text: "Done." }]
