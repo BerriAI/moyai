@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { generateKeyPairSync, sign } from "node:crypto"
+import { getEventListeners } from "node:events"
 import { test } from "node:test"
-import { BotSchema, SessionSchema, type SessionEvent } from "@moyai/shared"
+import { BotSchema, RunSchema, SessionSchema, type SessionEvent } from "@moyai/shared"
 import { MemoryStore } from "../db/store.js"
 import { JiraAgent, type JiraOrchestrator } from "./agent.js"
 import { ForgeTokenVerifier } from "./token.js"
@@ -54,6 +55,8 @@ async function setup() {
     watchEvents(_id: string, _after: number, listener: typeof receive, onError: typeof failWatch) { watches++; receive = listener; failWatch = onError; return () => {} },
     async interruptSession(id: string) { stopped.push(id); return true },
   } as unknown as JiraOrchestrator
+  /** Holds the next comment posts, so a test can act while a send is in flight. */
+  const gates: (() => Promise<unknown>)[] = []
   const fetcher = (async (url: string, init?: RequestInit) => {
     if (url.endsWith("/serverInfo")) return Response.json({ baseUrl: "https://acme.atlassian.net" })
     const accountId = URL.parse(url)?.searchParams.get("accountId")
@@ -62,6 +65,7 @@ async function setup() {
       if (status) return new Response(null, { status })
       return Response.json({ accountId, active: true, accountType: "atlassian", ...(accountId === "acc-dana" && { emailAddress: "dana@acme.test" }) })
     }
+    await gates.shift()?.()
     const status = rejections.shift()
     if (status) return new Response(null, { status })
     comments.push({ url, auth: (init!.headers as Record<string, string>).authorization!, body: String(init!.body) })
@@ -74,7 +78,7 @@ async function setup() {
     ...(userAccountId && { userAccountId }), invocationType: "ISSUE_COMMENT_MENTION", issue: { id: "10042", fields: { key: "PAY-42", summary: "Refund fails", description: "500 on refund" } }, comment: { id: "1", body: "@Moyai fix this" } } }] } })
   const emit = (runId: string, kind: string, payload: object) => receive({ id: "e", sessionId: "sess-1", runId, seq: 1, kind, payload, createdAt: now } as SessionEvent)
   const until = async (done: () => Promise<boolean>) => { for (let i = 0; i < 100 && !await done(); i++) await new Promise(r => setTimeout(r, 5)) }
-  return { people, runs, agent, rpc, mention, emit, until, prompts, turns, stopped, comments, rejections, userLookups, watchCount: () => watches, failWatch: (error: Error) => failWatch(error) }
+  return { people, runs, agent, store, rpc, mention, emit, until, prompts, turns, stopped, comments, rejections, gates, userLookups, watchCount: () => watches, failWatch: (error: Error) => failWatch(error) }
 }
 
 test("a mention starts one session, and the answer reaches Jira's panel and the work item", async () => {
@@ -197,6 +201,108 @@ test("installing records the site's own address when Atlassian sends a token", a
   // A later call without a token keeps what we know.
   await t.agent.installed(caller)
   assert.equal((await t.agent.sites())[0]!.siteUrl, "https://acme.atlassian.net")
+})
+
+test("single line breaks become hardBreak nodes, never raw newlines in ADF text", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  await t.mention()
+  t.emit("run-1", "assistant_message", { text: "Step one.\nStep two.\n\nAll done." })
+  await t.until(async () => t.comments.length === 1)
+  const { body } = JSON.parse(t.comments[0]!.body) as { body: { content: { content: { type: string; text?: string }[] }[] } }
+  assert.equal(body.content.length, 3) // two paragraphs and the session link
+  const nodes = body.content.flatMap(paragraph => paragraph.content)
+  assert.equal(nodes.filter(node => node.type === "hardBreak").length, 1)
+  for (const node of nodes) assert.ok(!node.text?.includes("\n"), "text nodes must not hold newlines")
+})
+
+test("a blank final reply does not post an earlier progress note as the answer", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  t.emit("run-1", "assistant_message", { text: "Working on step 2…", blankFinal: true })
+  await t.until(async () => (await t.rpc("GetTask", { id: task.id })).result.status.state === "TASK_STATE_COMPLETED")
+  assert.equal(t.comments.length, 1)
+  assert.doesNotMatch(t.comments[0]!.body, /Working on step 2/)
+  assert.match(t.comments[0]!.body, /Done\./)
+})
+
+test("a permanently rejected comment still ends the task so the panel shows the answer", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  t.rejections.push(404)
+  t.emit("run-1", "assistant_message", { text: "Fixed in #318." })
+  await t.until(async () => (await t.rpc("GetTask", { id: task.id })).result.status.state === "TASK_STATE_COMPLETED")
+  assert.equal(t.comments.length, 0)
+  assert.match((await t.rpc("GetTask", { id: task.id })).result.status.message.parts[0].text, /Fixed in #318/)
+})
+
+test("a task is never saved without its conversation mapping", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const write = t.store.updateGatewayGrant.bind(t.store)
+  let failures = 1
+  t.store.updateGatewayGrant = async (key, update) => {
+    if (key.startsWith("jira:conversation:") && failures-- > 0) throw new Error("database hiccup")
+    return write(key, update)
+  }
+  const failed = await t.mention()
+  assert.equal(failed.error.code, -32603)
+  // The failed attempt saved no task either, so Jira's retry starts clean...
+  assert.equal((await t.rpc("GetTask", { id: "inst-1:m1" })).error.code, -32001)
+  assert.equal((await t.mention()).result.task.status.state, "TASK_STATE_WORKING")
+  // ...and recorded the mapping, so the next message joins the session instead of starting another.
+  await t.mention("m2")
+  assert.equal(t.turns.length, 1)
+})
+
+test("cancel does not interrupt the session once the task's own run has finished", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  // An expired token keeps the task WORKING for redelivery even though the run is over.
+  t.rejections.push(401)
+  t.emit("run-1", "assistant_message", { text: "Fixed." })
+  await t.until(async () => t.rejections.length === 0)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  await t.store.createRun(RunSchema.parse({ id: "run-1", sessionId: "sess-1", operationKey: `jira:${task.id}`, status: "completed",
+    prompt: "p", harnessId: "claude-code", modelId: "model", writerEpoch: 0, startedAt: now, finishedAt: now }))
+  assert.equal((await t.rpc("CancelTask", { id: task.id })).result.status.state, "TASK_STATE_CANCELED")
+  assert.deepEqual(t.stopped, [])
+})
+
+test("a cancel that lands while the answer posts is not overwritten by completion", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  let entered = false
+  let release = () => {}
+  t.gates.push(() => { entered = true; return new Promise<void>(resolve => { release = resolve }) })
+  t.emit("run-1", "assistant_message", { text: "Fixed." })
+  await t.until(async () => entered)
+  assert.equal((await t.rpc("CancelTask", { id: task.id })).result.status.state, "TASK_STATE_CANCELED")
+  release()
+  await t.until(async () => t.comments.length === 1)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal((await t.rpc("GetTask", { id: task.id })).result.status.state, "TASK_STATE_CANCELED")
+})
+
+test("a finished watch leaves no listener on the agent's abort signal", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  t.emit("run-1", "assistant_message", { text: "Fixed." })
+  await t.until(async () => (await t.rpc("GetTask", { id: task.id })).result.status.state === "TASK_STATE_COMPLETED")
+  const { signal } = (t.agent as unknown as { abort: AbortController }).abort
+  assert.equal(getEventListeners(signal, "abort").length, 0)
 })
 
 test("cancelling stops the session, and a reinstall has to be linked again", async () => {

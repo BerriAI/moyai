@@ -55,9 +55,11 @@ export function mentionsApp(text: string, slug: string) {
   let fence: { char: string; length: number } | undefined
   // An HTML comment is invisible when rendered, so a mention inside one was never spoken.
   for (const line of text.replace(/<!--[\s\S]*?-->/g, " ").split("\n")) {
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1]
+    const [, marker, rest] = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line) ?? []
     if (fence) {
-      if (marker && marker[0] === fence.char && marker.length >= fence.length) fence = undefined
+      // A closing fence is bare (CommonMark): a line with an info string, such
+      // as a nested example's ```js, stays inside the block.
+      if (marker && marker[0] === fence.char && marker.length >= fence.length && !rest!.trim()) fence = undefined
       continue
     }
     if (marker) { fence = { char: marker[0]!, length: marker.length }; continue }
@@ -150,14 +152,11 @@ export class GitHubMentions {
       const kind = issue.pull_request ? "pull request" : "issue"
       const operationKey = `github-mention:${comment.id}`
       const initiator = { source: "github" as const, userId }
-      // The conversation mapping and the reply's pending record commit with the
-      // run itself, so a restart still posts the answer and a redelivery finds
-      // the session instead of starting the same request again.
-      const onQueued = async (tx: Store, sessionId: string, runId: string) => {
-        // Another replica's racing first mention keeps the first-written session.
-        await tx.updateGatewayGrant(key, async raw => raw ?? this.box.seal(key, { sessionId }))
-        await this.write(PENDING + runId, { repository, number: issue.number, sessionId, runId } satisfies Pending, tx)
-      }
+      // The reply's pending record commits with the run itself, so a restart
+      // still posts the answer and a redelivery finds the session instead of
+      // starting the same request again.
+      const pendingWrite = (tx: Store, sessionId: string, runId: string) =>
+        this.write(PENDING + runId, { repository, number: issue.number, sessionId, runId } satisfies Pending, tx)
       // On a pull request this person's session opened, carry on in that session.
       const mapped = (await this.read<{ sessionId: string }>(key))?.sessionId
       const known = mapped ?? (issue.pull_request && (await this.store.getSessionPullRequest(repository, issue.number))?.sessionId)
@@ -167,11 +166,24 @@ export class GitHubMentions {
         // Only a session this flow created is a plain person session; one found through
         // its pull request may belong to a bot or automation, whose turns must keep
         // deriving tool access from policy instead of the commenter's own authority.
+        // So only a mapped session continues interactively, and a pull-request find
+        // is never written into the mapping, or a later mention would escalate it.
         const { run } = await this.sessions.startTurn({
           sessionId: session.id, prompt, operationKey, userId, userAuthored: true, initiator, ...(mapped && { interactive: true }),
-          onQueued: (tx, runId) => onQueued(tx, session.id, runId),
+          onQueued: (tx, runId) => pendingWrite(tx, session.id, runId),
         })
         return { sessionId: session.id, runId: run.id, first: false }
+      }
+      // The conversation mapping commits with the run too. A racing first
+      // mention from another replica keeps the first-written session, but a
+      // mapping to the session we just saw dead (archived, missing, or not this
+      // person's) is replaced so later mentions continue the replacement.
+      const onQueued = async (tx: Store, sessionId: string, runId: string) => {
+        await tx.updateGatewayGrant(key, async raw => {
+          const current = raw ? this.box.open<{ sessionId: string }>(key, raw) : null
+          return current && current.sessionId !== mapped ? raw : this.box.seal(key, { sessionId })
+        })
+        await pendingWrite(tx, sessionId, runId)
       }
       const prompt = [
         `${comment.user.login} mentioned you on GitHub ${kind} ${repository}#${issue.number}:`, "", comment.body.slice(0, MAX_TEXT), "",
@@ -215,7 +227,16 @@ export class GitHubMentions {
     const link = `[Open the session in Moyai](${this.sessionUrl(pending.sessionId)})`
     const receive = ({ runId, kind, payload }: SessionEvent) => {
       if (runId !== pending.runId) return
-      if (kind === "assistant_message") finish(typeof payload.text === "string" && payload.text.trim() ? payload.text.slice(0, MAX_TEXT) : `Done. ${link}.`)
+      if (kind === "assistant_message") {
+        // The completion's text joins every message, progress notes included,
+        // and blankFinal marks a turn whose closing reply was invisible. Post
+        // only the final answer.
+        const segments = Array.isArray(payload.segments)
+          ? payload.segments.filter((segment): segment is string => typeof segment === "string") : []
+        const answer = payload.blankFinal === true ? undefined
+          : segments.findLast(segment => segment.trim()) ?? (typeof payload.text === "string" ? payload.text : undefined)
+        finish(answer?.trim() ? answer.slice(0, MAX_TEXT) : `Done. ${link}.`)
+      }
       // The error can carry internal details, and this thread may be public.
       else if (kind === "error") finish(`I hit an error and stopped. ${link}.`)
       else if (kind === "status" && payload.status === "interrupted") finish("Stopped.")

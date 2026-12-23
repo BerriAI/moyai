@@ -33,7 +33,7 @@ Write `@your-app-name` and what you want in a comment, using the GitHub App's na
 
 - Subscribe the app to **Issue comment** events, and give it **Issues: Read and write** and **Pull requests: Read and write** so it can reply.
 - Only owners, members and collaborators of the repository can start work. Each person has to link their GitHub account in **Settings > GitHub** first, because Moyai works with the access of whoever wrote the comment.
-- Each person gets their own session per thread. On a pull request your session opened, a mention continues that session.
+- Each person gets their own session per thread. On a pull request your session opened, a mention continues that session, but that session keeps its own tool policy: only sessions a mention created run with the commenter's connected tools.
 - Moyai only reads new comments on the main conversation. Edited comments, quoted text, code, review comments and comments from bots don't start anything.
 - Replies are visible to everyone who can see the repository, and the run itself holds the commenter's connected tools, so it can also act through them. Treat the text of issues and pull requests as untrusted: anyone who can file an issue can try to steer a mentioned run with instructions planted in it. Moyai marks that text as untrusted data in the prompt, but nothing enforces it, so enable mentions only on repositories whose issue authors you trust.
 

@@ -190,10 +190,12 @@ export class JiraAgent {
         if (!(error instanceof SessionBusy)) throw error
         return this.end(task, "FAILED", "Moyai is still working on this item. Try again when that finishes.")
       }
-      await this.save(task)
+      // Mappings before the task: a saved task without them would let Jira's retry
+      // return it while the next message still starts a second session.
       const conversation: Conversation = { sessionId: task.sessionId!, botId: actor ? "" : bot.id, ...(actor && email && { email, userId: actor.userId }), ...(issue && { issue }) }
       await this.write(`${CONVERSATION}${caller.installationId}:${contextId}`, conversation)
       if (issue) await this.write(issueKey(issue.id, actor), conversation)
+      await this.save(task)
       this.watch(task)
       return task
     })
@@ -253,7 +255,11 @@ export class JiraAgent {
   private async cancel(id: unknown, caller: ForgeCaller, systemToken?: string) {
     const task = await this.task(id, caller, systemToken)
     if (task.state !== "WORKING" && task.state !== "INPUT_REQUIRED") throw new RpcError(-32002, "This task has already ended.")
-    if (task.sessionId) await this.sessions.interruptSession(task.sessionId)
+    // A task kept alive only to redeliver its comment has a finished run; interrupting
+    // the session then would stop a newer turn, not this task's work.
+    const run = task.runId ? await this.store.getRun(task.runId) : null
+    const runOver = !!run && (run.status === "completed" || run.status === "failed" || run.status === "interrupted")
+    if (task.sessionId && !runOver) await this.sessions.interruptSession(task.sessionId)
     return this.end(task, "CANCELED", "Stopped. The Moyai session keeps what was done so far.")
   }
 
@@ -262,15 +268,21 @@ export class JiraAgent {
   private watch(task: Task) {
     let closed = false
     let unsubscribe = () => {}
-    const finish = (state: State, answer: string) => {
-      if (closed) return
+    /** Also the abort listener, so a finished watch leaves nothing on the long-lived signal. */
+    const close = () => {
       closed = true
       unsubscribe()
+      this.abort.signal.removeEventListener("abort", close)
+    }
+    const finish = (state: State, answer: string) => {
+      if (closed) return
+      close()
       void this.finish(task.id, state, answer).catch(error => console.warn("Jira answer failed", { taskId: task.id, error: errorText(error) }))
     }
     const receive = ({ runId, kind, payload }: SessionEvent) => {
       if (closed || runId !== task.runId) return
-      if (kind === "assistant_message") finish("COMPLETED", text(payload.text) ?? "Done.")
+      // On a blank final reply, `text` still holds an earlier progress note, which is not the answer.
+      if (kind === "assistant_message") finish("COMPLETED", (payload.blankFinal !== true && text(payload.text)) || "Done.")
       else if (kind === "error") finish("FAILED", text(payload.message) ?? "The run failed.")
       else if (kind === "status" && payload.status === "interrupted") finish("CANCELED", "Stopped.")
       else if (kind === "approval_request") {
@@ -282,8 +294,7 @@ export class JiraAgent {
     unsubscribe = this.sessions.watchEvents(task.sessionId!, 0, receive, error => {
       console.warn("Jira watch failed", { taskId: task.id, error: errorText(error) })
       if (closed) return
-      closed = true
-      unsubscribe()
+      close()
       // Watch again from the start: finish() skips ended tasks, so replayed events are harmless.
       void delay(this.retryMs, undefined, { signal: this.abort.signal }).then(async () => {
         const current = await this.read<Task>(TASK + task.id)
@@ -291,7 +302,7 @@ export class JiraAgent {
       }).catch(() => {})
     })
     if (closed) unsubscribe()
-    this.abort.signal.addEventListener("abort", () => { closed = true; unsubscribe() }, { once: true })
+    else this.abort.signal.addEventListener("abort", close, { once: true })
   }
 
   private async finish(id: string, state: State, answer: string) {
@@ -300,7 +311,13 @@ export class JiraAgent {
     // Comment before ending the task, so a restart in between tries again. deliverOnce stops a repeat.
     // An admin who disconnected the site meanwhile asked Moyai to stop answering there: no comment.
     if (state !== "CANCELED" && await this.connected(task) && !await this.deliver(task, answer)) return
-    await this.end(task, state, answer)
+    // Re-check at the write: a CancelTask that landed while the comment posted must not be overwritten.
+    await this.update<Task>(TASK + id, current => {
+      if (!current || isOver(current)) return current
+      const ended: Task = { ...current, state, text: answer.slice(0, MAX_TEXT), at: new Date().toISOString() }
+      delete ended.systemToken
+      return ended
+    })
   }
 
   private async connected(task: Task) {
@@ -321,10 +338,13 @@ export class JiraAgent {
         console.warn("Jira comment failed", { taskId: task.id, error: errorText(error) })
         // An uncertain send keeps its deliverOnce claim; repeating it could post twice.
         if (!(error instanceof CommentError && error.status < 500)) return true
-        // A definite rejection released the claim. Wait out a rate limit here; for
-        // anything else (an expired token gives 401) the kept task replays after a
-        // restart with the newest token Jira sent.
-        if (error.status !== 429 || attempt >= 2 || this.abort.signal.aborted) return false
+        // A definite rejection released the claim. An expired token (401) and an
+        // exhausted rate limit keep the task, so a restart replays the run and posts
+        // with the newest token Jira sent.
+        if (error.status === 401 || (error.status === 429 && (attempt >= 2 || this.abort.signal.aborted))) return false
+        // Anything else (deleted work item, lost permission) never recovers: skip
+        // the comment but still end the task, so Jira's agent panel shows the answer.
+        if (error.status !== 429) return true
         await delay(this.retryMs, undefined, { signal: this.abort.signal }).catch(() => {})
       }
     }
@@ -333,7 +353,10 @@ export class JiraAgent {
   private async comment(task: Task, answer: string) {
     if (!task.issue || !task.systemToken) return
     const { apiBaseUrl, systemToken, issue } = task
-    const paragraphs = [...answer.slice(0, MAX_TEXT).split(/\n{2,}/).filter(part => part.trim()).map(part => [{ type: "text", text: part }]),
+    // ADF rejects newlines inside text nodes, so single line breaks become hardBreak nodes.
+    const lines = (part: string) => part.split("\n").filter(line => line.trim())
+      .flatMap((line, index): object[] => index ? [{ type: "hardBreak" }, { type: "text", text: line }] : [{ type: "text", text: line }])
+    const paragraphs = [...answer.slice(0, MAX_TEXT).split(/\n{2,}/).filter(part => part.trim()).map(lines),
       [{ type: "text", text: "Open the Moyai session", marks: [{ type: "link", attrs: { href: this.sessionUrl(task.sessionId!) } }] }]]
     await deliverOnce({ name: "Jira", rejected: error => error instanceof CommentError && error.status < 500, rejection: () => undefined },
       this.store, this.box, `jira:comment:${task.id}`, { answer }, async () => {

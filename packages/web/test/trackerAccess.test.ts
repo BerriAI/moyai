@@ -67,7 +67,8 @@ test("Jira: failed checks retry, a missing sign-in shows, and a second site stay
     jiraStatus: async () => {
       if (++checks === 1) throw new Error("The gateway is unreachable.")
       return { canManage: true, installUrl: "https://marketplace.test/moyai", sites: [
-        { cloudId: "c1", siteUrl: "https://acme.atlassian.net", botId: "bot-1", botName: "Fixer", botAvailable: true, installedAt: now },
+        // The connected site runs the second owned bot, so a saved "Change bot" must keep it.
+        { cloudId: "c1", siteUrl: "https://acme.atlassian.net", botId: "bot-2", botName: "Helper", botAvailable: true, installedAt: now },
         { cloudId: "c2", siteUrl: null, botId: null, botName: null, botAvailable: false, installedAt: now },
       ] }
     },
@@ -89,23 +90,28 @@ test("Jira: failed checks retry, a missing sign-in shows, and a second site stay
   view.button("Finish connecting Jira site 2")
   // Connected sites are identified by their own address.
   const place = [...view.document.querySelectorAll(".tracker-place span")].find(item => item.textContent?.includes("acme.atlassian.net"))
-  assert.equal(place?.textContent, "acme.atlassian.net: Fixer")
+  assert.equal(place?.textContent, "acme.atlassian.net: Helper")
 
-  // The bot behind a connected site can be changed without disconnecting it.
+  // The bot behind a connected site can be changed without disconnecting it, and saving
+  // without touching the select keeps the site's current bot instead of the first one.
   await view.click("Change bot")
-  assert.ok(view.document.querySelector('select[aria-label="Bot for acme.atlassian.net"]'))
+  const select = view.document.querySelector<HTMLSelectElement>('select[aria-label="Bot for acme.atlassian.net"]')
+  assert.equal(select?.value, "bot-2")
   await view.click("Save")
-  assert.deepEqual(view.mocked.setJiraBot!.mock.calls.map(call => call.arguments), [["c1", "bot-1"]])
+  assert.deepEqual(view.mocked.setJiraBot!.mock.calls.map(call => call.arguments), [["c1", "bot-2"]])
 })
 
-test("Linear: one connected workspace still offers adding another", async t => {
-  const view = await mount(t, "linear", [], {
+test("Linear: one connected workspace still offers adding another, and a gateway server without a url is found by name", async t => {
+  const view = await mount(t, "linear", [
+    // Gateways may omit the server's url; the connector name still identifies it.
+    { id: "srv-linear", name: "Linear", authType: "oauth2", userConnection: "connected" },
+  ], {
     linearStatus: async () => ({ available: true, canManage: true, webhookUrl: "", redirectUrl: "", installations: [
       { organizationId: "org-1", organizationName: "Acme", botId: "bot-1", botName: "Fixer", botAvailable: true, installedAt: now },
     ] }),
     listBots: async () => ({ bots: [bot("bot-1", "Fixer")] }),
   })
-  assert.equal(view.rowStatus(), "Mentions are on. Linear tools are off.")
+  assert.equal(view.rowStatus(), "Mentions and Linear tools are on.")
   await view.click("Manage")
   view.button("Add another workspace")
 })
