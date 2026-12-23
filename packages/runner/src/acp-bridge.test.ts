@@ -3453,6 +3453,11 @@ describe("ACP process reuse", () => {
         terminal: { content: content(output("MCP error -32602: Invalid arguments for tool open_pull_request: commit: Missing commit SHA")) } },
       { name: "Computer · browser", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
         terminal: { content: content(output("MCP error -32602: Invalid arguments for tool browser: action: Required")) } },
+      { name: "mcp__orchestration__record_metric", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
+        detail: "points[0].value: expected number, received string",
+        terminal: { content: content(output("MCP error -32602: Input validation error: Invalid arguments for tool record_metric: Expected number, received string at points[0].value")) } },
+      { name: "orchestration: record_metric", reason: "invalid arguments", errorClass: "mcp.invalid_arguments", detail: "points: required",
+        terminal: { rawOutput: { result: { content: [{ type: "text", text: output("MCP error -32602: Input validation error: Invalid arguments for tool record_metric: Required at points") }] } } } },
       { name: "Computer", reason: "invalid arguments", errorClass: "mcp.invalid_arguments",
         terminal: { content: content(output("MCP error -32602: Invalid arguments for tool desktop: action: Required")) } },
       { name: "mcp__skills__load_skill", reason: "skills.not_found", errorClass: "skills.not_found",
@@ -3595,6 +3600,7 @@ describe("ACP process reuse", () => {
       assert.ok(span, name)
       assert.equal(span.attributes["moyai.tool.name"], "progress" in outcome && outcome.progress ? "Bash" : name)
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
+      assert.equal(span.attributes["moyai.tool.error.detail"], "detail" in outcome ? outcome.detail : undefined, name)
       const mcpServer = /^mcp__([\w-]{1,64})__./.exec(name)?.[1] ?? /^([\w-]{1,64}): \S/.exec(name)?.[1]
       assert.equal(span.attributes["moyai.tool.mcp.server"], reason ? mcpServer : undefined, name)
       assert.equal(span.attributes["moyai.tool.action"], action, name)

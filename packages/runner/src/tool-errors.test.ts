@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { it } from "node:test"
 import { githubToolActions, toolErrorContent } from "@moyai/shared"
-import { readToolErrorClass } from "./tool-errors.js"
+import { invalidArgumentFields, readToolErrorClass } from "./tool-errors.js"
 
 it("reads server-classified GitHub errors for every tool action in both tool name forms", () => {
   for (const action of githubToolActions) {
@@ -74,4 +74,20 @@ it("rejects unknown reasons, incorrect tools, and malformed statuses or routes",
   for (const [tool, errorClass] of cases as [string, string][]) {
     assert.equal(readToolErrorClass(tool, toolErrorContent(errorClass, "").text), undefined)
   }
+})
+
+it("names the rejected fields of an MCP input-schema failure without repeating argument values", () => {
+  const prefix = "MCP error -32602: Input validation error: Invalid arguments for tool record_metric: "
+  assert.equal(invalidArgumentFields(prefix + "Required at points"), "points: required")
+  assert.equal(invalidArgumentFields(prefix + "Expected number, received string at points[0].value"),
+    "points[0].value: expected number, received string")
+  assert.equal(invalidArgumentFields(prefix + "Expected array, received string at points\nRequired at id\ntoken=private"),
+    "points: expected array, received string; id: required")
+  // Issue text that can quote the caller's input is reduced to the field path.
+  assert.equal(invalidArgumentFields(prefix + "Invalid enum value. Expected 'update' | 'win', received 'private-value' at kind"), "kind: invalid")
+  assert.equal(invalidArgumentFields(prefix + "Unrecognized key(s) in object: 'private-key'"), undefined)
+  assert.equal(invalidArgumentFields(prefix + "a\nb\nc\nRequired at id"), undefined)
+  assert.equal(invalidArgumentFields(prefix + ["a", "b", "c", "d"].map(name => "Required at " + name).join("\n")),
+    "a: required; b: required; c: required")
+  assert.equal(invalidArgumentFields('{"error":"Invalid arguments for child session"}'), undefined)
 })
