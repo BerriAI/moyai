@@ -4,7 +4,7 @@ import { describe, it } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
 import Fastify from "fastify"
 import { z } from "zod"
-import { githubToolActions, matchesGitHubToolErrorClass, RunSchema, SessionSchema, TOOL_ERROR_CLASS_PREFIX, type GitHubToolAction } from "@moyai/shared"
+import { githubToolActions, matchesGitHubToolErrorClass, RunnerGitPushConflictReason, RunSchema, SessionSchema, TOOL_ERROR_CLASS_PREFIX, type GitHubToolAction } from "@moyai/shared"
 import { loadConfig } from "../config.js"
 import { CredentialBroker } from "../credentials/broker.js"
 import { MemoryStore } from "../db/store.js"
@@ -984,5 +984,27 @@ describe("GitHub tool failure classification", () => {
     assert.equal(runnerDerived.errorClass, "github.open_pull_request_non_fast_forward")
     assert.equal(runnerDerived.message,
       "GitHub operation failed: non_fast_forward. Update your branch before opening a pull request.")
+  })
+
+  it("keeps a recovery hint for every reason whose plain GitHubAccessError message is withheld", () => {
+    // Reasons produced by plain (non-guidance) GitHubAccessError throws on the pull request
+    // and session-git paths. Their messages are withheld, so the hint map must cover them.
+    const reasons = [
+      ...RunnerGitPushConflictReason.options,
+      "request_body_limit", "runner_unreachable", "runner_unauthorized", "invalid_rebase_response",
+      "workspace_inactive", "workspace_changed", "workspace_changed_before_push",
+      "turn_inactive", "automation_initiator", "original_requester_unverified", "handoff_invalid",
+      "app_permission_missing", "repo_outside_org", "repo_archived", "default_branch_head",
+      "github_repository_mismatch", "installation_not_authorized", "base_branch_not_found",
+      "github_installation_token_failed", "github_oauth_failed", "github_not_connected", "api_transport_error",
+    ]
+    for (const reason of reasons) {
+      const { errorClass, message } = failureText("open_pull_request",
+        new GitHubAccessError(`${privateDetail} (${reason})`, 409, reason))
+      assert.equal(errorClass, `github.open_pull_request_${reason}`)
+      assert.ok(matchesGitHubToolErrorClass("mcp__moyai__open_pull_request", errorClass))
+      assert.match(message, new RegExp(`^GitHub operation failed: ${reason}\\. .`),
+        `every withheld-message reason needs a recovery hint: ${reason} -> ${message}`)
+    }
   })
 })
