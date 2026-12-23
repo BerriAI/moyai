@@ -23,6 +23,7 @@ test("only a spoken mention of this app counts", () => {
     "moyai-app", "@moyai-app-2 hi", "@moyai", "me@moyai-app", "> @moyai-app fix\nthanks", "`@moyai-app`", "```\n@moyai-app\n```", "@org/@moyai-app",
     "~~~\n@moyai-app fix this\n~~~", "~~~js\n@moyai-app\n~~~", "```js\n@moyai-app\n```", "~~~\n```\n@moyai-app\n~~~",
     "example:\n\n    @moyai-app fix this", "\t@moyai-app fix this", "``@moyai-app``", "``a `quote` and @moyai-app``", "~~~\n@moyai-app",
+    "<!-- @moyai-app fix this -->", "text <!--\n@moyai-app go\n--> more",
   ]
   for (const text of quotedOrCode) assert.equal(mentionsApp(text, "moyai-app"), false, text)
 })
@@ -140,6 +141,9 @@ test("a mention on a session's own pull request continues that session, and answ
   await t.comment(1, "@moyai-app rebase please", { pull: true })
   assert.equal(t.tasks.length, 0)
   assert.equal(t.turns[0]!.sessionId, "sess-pr")
+  // A session found through its pull request was not created by a mention, so the
+  // turn must not carry the commenter's interactive authority; policy decides.
+  assert.equal(t.turns[0]!.interactive, undefined)
   t.mentions.close()
 
   const next = setup(t.store)

@@ -430,12 +430,25 @@ export class LinearAgent {
     // The final answer or error must reach Linear: remember it so a failed send can be retried below.
     let final: LinearActivityContent | undefined
     let finalDelivered = false
+    // Approval questions and the final answer must reach Linear, so keyed sends get
+    // a bounded retry; activityOnce released the claim, so a retry is safe.
+    const send = async (key: string, content: LinearActivityContent) => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await this.activityOnce(`${runId}:${key}`, organizationId, agentSessionId, content)
+          if (key === "final") finalDelivered = true
+          return
+        } catch (error) {
+          if (attempt >= 2 || this.abort.signal.aborted) throw error
+          await delay(this.busyPollMs, undefined, { signal: this.abort.signal }).catch(() => {})
+        }
+      }
+    }
     const post = (key: string | undefined, content: LinearActivityContent, ephemeral = false) => {
       if (key === "final") final = content
       pending = pending.then(async () => {
-        if (key) await this.activityOnce(`${runId}:${key}`, organizationId, agentSessionId, content)
+        if (key) await send(key, content)
         else await this.activity(organizationId, agentSessionId, content, ephemeral)
-        if (key === "final") finalDelivered = true
       }).catch(error => console.warn("Linear activity failed", { agentSessionId, error: errorText(error) }))
     }
     const receive = (event: SessionEvent) => {

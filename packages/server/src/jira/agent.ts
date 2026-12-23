@@ -312,9 +312,12 @@ export class JiraAgent {
         return true
       } catch (error) {
         console.warn("Jira comment failed", { taskId: task.id, error: errorText(error) })
-        // Only a rate-limited send released its deliverOnce claim and is worth another try.
-        if (!(error instanceof CommentError && error.status === 429)) return true
-        if (attempt >= 2 || this.abort.signal.aborted) return false
+        // An uncertain send keeps its deliverOnce claim; repeating it could post twice.
+        if (!(error instanceof CommentError && error.status < 500)) return true
+        // A definite rejection released the claim. Wait out a rate limit here; for
+        // anything else (an expired token gives 401) the kept task replays after a
+        // restart with the newest token Jira sent.
+        if (error.status !== 429 || attempt >= 2 || this.abort.signal.aborted) return false
         await delay(this.retryMs, undefined, { signal: this.abort.signal }).catch(() => {})
       }
     }

@@ -53,7 +53,8 @@ function definiteRejection(error: unknown) {
 export function mentionsApp(text: string, slug: string) {
   const spoken: string[] = []
   let fence: { char: string; length: number } | undefined
-  for (const line of text.split("\n")) {
+  // An HTML comment is invisible when rendered, so a mention inside one was never spoken.
+  for (const line of text.replace(/<!--[\s\S]*?-->/g, " ").split("\n")) {
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1]
     if (fence) {
       if (marker && marker[0] === fence.char && marker.length >= fence.length) fence = undefined
@@ -153,19 +154,21 @@ export class GitHubMentions {
       // run itself, so a restart still posts the answer and a redelivery finds
       // the session instead of starting the same request again.
       const onQueued = async (tx: Store, sessionId: string, runId: string) => {
-        await this.write(key, { sessionId }, tx)
+        // Another replica's racing first mention keeps the first-written session.
+        await tx.updateGatewayGrant(key, async raw => raw ?? this.box.seal(key, { sessionId }))
         await this.write(PENDING + runId, { repository, number: issue.number, sessionId, runId } satisfies Pending, tx)
       }
       // On a pull request this person's session opened, carry on in that session.
-      const known = (await this.read<{ sessionId: string }>(key))?.sessionId
-        ?? (issue.pull_request && (await this.store.getSessionPullRequest(repository, issue.number))?.sessionId)
+      const mapped = (await this.read<{ sessionId: string }>(key))?.sessionId
+      const known = mapped ?? (issue.pull_request && (await this.store.getSessionPullRequest(repository, issue.number))?.sessionId)
       const session = known ? await this.store.getSession(known) : null
-      // The commenter is a verified, linked person asking for this themselves,
-      // so the turn runs with their interactive authority, like a web message.
       if (session && session.userId === userId && session.status !== "archived") {
         const prompt = `${comment.user.login} replied on GitHub ${kind} ${repository}#${issue.number}:\n\n${comment.body.slice(0, MAX_TEXT)}\n\n${rules}`
+        // Only a session this flow created is a plain person session; one found through
+        // its pull request may belong to a bot or automation, whose turns must keep
+        // deriving tool access from policy instead of the commenter's own authority.
         const { run } = await this.sessions.startTurn({
-          sessionId: session.id, prompt, operationKey, userId, userAuthored: true, initiator, interactive: true,
+          sessionId: session.id, prompt, operationKey, userId, userAuthored: true, initiator, ...(mapped && { interactive: true }),
           onQueued: (tx, runId) => onQueued(tx, session.id, runId),
         })
         return { sessionId: session.id, runId: run.id, first: false }

@@ -142,6 +142,24 @@ test("a persistently rate-limited comment keeps the task alive for a restart to 
   assert.equal((await t.rpc("GetTask", { id: task.id })).result.status.state, "TASK_STATE_COMPLETED")
 })
 
+test("a comment rejected with an expired token keeps the task for a restart to deliver", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  t.rejections.push(401)
+  t.emit("run-1", "assistant_message", { text: "Fixed." })
+  await t.until(async () => t.rejections.length === 0)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(t.comments.length, 0)
+  assert.equal((await t.rpc("GetTask", { id: task.id })).result.status.state, "TASK_STATE_WORKING")
+  // GetTask carried a fresh token; the restart replay posts with it.
+  await t.agent.start()
+  t.emit("run-1", "assistant_message", { text: "Fixed." })
+  await t.until(async () => t.comments.length === 1)
+  assert.equal((await t.rpc("GetTask", { id: task.id })).result.status.state, "TASK_STATE_COMPLETED")
+})
+
 test("a site disconnected mid-task gets no more comments", async () => {
   const t = await setup()
   await t.agent.installed(caller)
