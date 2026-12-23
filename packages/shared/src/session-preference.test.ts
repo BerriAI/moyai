@@ -87,3 +87,10 @@ test("a fallback skips geo-prefixed Bedrock routes the gateway's region may not 
     [{ id: "bedrock/converse/ca.anthropic.claude-haiku-5-5" }, { id: "bedrock/invoke/eu.anthropic.claude-sonnet-5" }, { id: "anthropic/claude-fable-5" }]),
     { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" })
 })
+
+test("a pair default keeps its harness and model together, and yields when either is unavailable", () => {
+  const choice = { kind: "pair", harnessId: "claude-code", modelId: "openai/gpt-5" } as const
+  assert.deepEqual(resolveSessionPreference(choice, defaults, enabled, models), { harnessId: "claude-code", modelId: "openai/gpt-5" })
+  assert.equal(resolveSessionPreference(choice, defaults, id => id !== "claude-code", models), undefined)
+  assert.equal(resolveSessionPreference(choice, defaults, enabled, []), undefined)
+})

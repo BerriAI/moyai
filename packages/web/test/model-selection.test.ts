@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { resolveSessionPreference } from "@moyai/shared"
-import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels } from "../src/modelSelection.js"
+import { beginProfileApply, draftAwaitingModels, draftPreferenceCatalogStatus, draftSessionOptions, modelAfterHarnessChange, modelForHarness, resolveDraftChoice, retainEnabledDraftChoice, selectDraftDefaults, selectDraftHarness, sortModels, suggestedModels } from "../src/modelSelection.js"
 
 test("only the newest profile application stays current across async harness switches", async () => {
   const requests = new Map<string, symbol>()
@@ -277,4 +277,23 @@ test("prefers direct family models over auto routers with family tokens in their
   ])
   assert.equal(modelForHarness(models, "codex"), "openai/gpt-5.5")
   assert.equal(modelForHarness(models, "claude-code"), "anthropic/claude-sonnet")
+})
+
+test("suggested models lead with the harness's own latest aliases and skip routers and non-chat models", () => {
+  const models = sortModels([
+    "openai/text-embedding-3-small", "openai/gpt-5.4", "openai/gpt-sol-latest", "openai/gpt-astra-latest", "anthropic/claude-fable-5",
+    "anthropic/claude-opus-latest", "anthropic/claude-sonnet-latest", "bedrock/claude-opus-latest",
+  ].map(id => ({ id })).concat({ id: "org-router", isAutoRouter: true } as { id: string }))
+  const ids = (harness: string) => suggestedModels(models, harness).map(model => model.id)
+  assert.deepEqual(ids("claude-code"),
+    ["anthropic/claude-opus-latest", "anthropic/claude-sonnet-latest", "bedrock/claude-opus-latest", "anthropic/claude-fable-5"])
+  assert.deepEqual(ids("codex"), ["openai/gpt-sol-latest", "openai/gpt-astra-latest", "openai/gpt-5.4"])
+  assert.equal(ids("opencode").length, 4)
+})
+
+test("changing harness keeps a model that suits it and otherwise picks one that does", () => {
+  const models = [{ id: "anthropic/claude-fable-5" }, { id: "openai/gpt-5.4" }]
+  assert.equal(modelAfterHarnessChange(models, "claude-code", "anthropic/claude-opus-latest"), "anthropic/claude-opus-latest")
+  assert.equal(modelAfterHarnessChange(models, "codex", "anthropic/claude-fable-5"), "openai/gpt-5.4")
+  assert.equal(modelAfterHarnessChange(models, "opencode", "openai/gpt-5.4"), "openai/gpt-5.4")
 })

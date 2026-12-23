@@ -81,13 +81,19 @@ async function sessionView(t: TestContext, initialPath = "/") {
     React.createElement(BotsPanel, { accountId: "alex", toolsEnabled: true, search: "", onSearchChange: noop, onOpenSession: noop, onSelectOutcome: noop, onArchivedChange: noop }))))
   const renderProfiles = (props: Partial<React.ComponentProps<typeof ProfilesSettings>> = {}) => act(() => root.render(
     React.createElement(ProfilesSettings, {
-      profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", ...props,
+      profiles: {}, loadError: "", onChanged: noop, onRetry: noop, harnesses: [], models: [], modelsError: "", onUse: noop, ...props,
     }),
   ))
+  const openPresetMenu = async (name: string, item: string) => {
+    const trigger = container.querySelector<HTMLButtonElement>(`button[aria-label="Edit or delete ${name}"]`)!
+    await act(async () => trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })))
+    const choice = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === item)!
+    await act(async () => choice.click())
+  }
   type PersonalDefaultsProps = React.ComponentProps<typeof PersonalSessionDefaults>
-  const renderPersonalDefault = async (props: PersonalDefaultsProps) => {
+  const renderPersonalDefault = async (props: Omit<PersonalDefaultsProps, "onProfilesChange" | "onRetryProfiles"> & Partial<PersonalDefaultsProps>) => {
     const { PersonalSessionDefaults } = await server.ssrLoadModule("/components/PersonalSessionDefaults.tsx") as typeof import("../src/components/PersonalSessionDefaults")
-    await act(() => root.render(React.createElement(PersonalSessionDefaults, props)))
+    await act(() => root.render(React.createElement(PersonalSessionDefaults, { onProfilesChange: noop, onRetryProfiles: noop, ...props })))
   }
   const renderScopedPersonalDefault = async (load: () => Promise<{ harnesses: HarnessEntry[]; defaults: NonNullable<PersonalDefaultsProps["defaults"]>; yoloAllowed?: boolean }>) => {
     const { harnessCatalogAllowsYolo, useScopedCatalog } = await server.ssrLoadModule("/catalogRefresh.ts") as typeof import("../src/catalogRefresh")
@@ -101,7 +107,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       React.useEffect(() => { void refresh().catch(markFailed) }, [refresh, markFailed, gatewayRevision])
       return React.createElement(React.Fragment, null,
         React.createElement(PersonalSessionDefaults, {
-          account, models, onAccountChange: noop, harnesses: catalog?.harnesses ?? [], defaults: catalog?.defaults,
+          account, models, onAccountChange: noop, onProfilesChange: noop, onRetryProfiles: noop, harnesses: catalog?.harnesses ?? [], defaults: catalog?.defaults,
           defaultLoading: !catalog && !failed, defaultError: failed,
         }),
         approval && React.createElement(ApprovalRequest, { approval, yoloAllowed: harnessCatalogAllowsYolo(catalog), onDecide: async () => {} }),
@@ -152,7 +158,7 @@ async function sessionView(t: TestContext, initialPath = "/") {
       ...props,
     }))))
   }
-  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
+  return { window, container, form, render, renderCatalog, renderProfiles, renderPersonalDefault, openPresetMenu, renderScopedPersonalDefault, renderGitHub, renderGitLab, renderTeams, renderSandboxes, renderSettings, renderSidebar, renderCustomizations, renderBoard, submit, startBacklog, createSessionTimeline }
 }
 
 test("Customizations explains why Knowledge is unavailable without an account and still offers MCPs", async t => {
@@ -361,32 +367,33 @@ test("a published artifact card opens the viewer and keeps the running tool live
 
 test("Session presets show empty and deletion feedback and allow creating more than ten presets", async t => {
   const fetchProfile = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "Profile not found." }, { status: 404 }))
-  const { renderProfiles, container } = await sessionView(t)
+  const { renderProfiles, container, openPresetMenu } = await sessionView(t)
   const button = (name: string, scope: ParentNode = container) => Array.from(scope.querySelectorAll("button"))
     .find(button => button.getAttribute("aria-label") === name || button.textContent?.trim() === name)!
   await renderProfiles()
-  assert.match(container.textContent!, /No presets yet/)
+  assert.equal(container.querySelectorAll(".preset-chip").length, 0)
   assert.equal(button("New preset").disabled, false)
   const item = { harnessId: "codex", modelId: "provider/model" }
-  await renderProfiles({ profiles: { "saved-0": item } })
-  assert.equal(container.querySelector("p.management-muted")?.textContent, "1 preset")
   const profiles = Object.fromEntries(Array.from({ length: 11 }, (_, index) => [`saved-${index}`, item]))
-  await renderProfiles({ profiles })
-  assert.match(container.textContent!, /11 presets/)
-  assert.match(container.textContent!, /provider\/model/)
+  await renderProfiles({ profiles, selected: "saved-0" })
+  assert.equal(container.querySelectorAll(".preset-chip").length, 11)
   assert.equal(button("New preset").disabled, false)
-  await act(() => button("Delete saved-0").click())
+  await openPresetMenu("saved-0", "Delete")
+  assert.match(document.body.textContent!, /new sessions will use the workspace default/)
   await act(async () => button("Delete preset", document).click())
   assert.match(document.body.textContent!, /Profile not found/)
   assert.equal(fetchProfile.mock.callCount(), 1)
 })
 
-test("Session preferences show the effective default and its source without counting unsaved choices", async t => {
+const signedIn = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
+const pickerValues = (container: ParentNode) =>
+  [...container.querySelectorAll(".session-pickers button.search-select")].map(picker => picker.textContent)
+
+test("Session preferences show what new sessions use and where it comes from", async t => {
   const { container, renderPersonalDefault } = await sessionView(t)
-  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
-  const personalAccount = { ...account, sessionPreference: { kind: "profile", id: "fast" } as const }
+  const personalAccount = { ...signedIn, sessionPreference: { kind: "profile", id: "fast" } as const }
   const props = {
-    account, defaultLoading: false, onAccountChange: () => {},
+    account: signedIn, defaultLoading: false, onAccountChange: () => {},
     harnesses: [computerHarness("claude-code"), computerHarness("codex")],
     defaults: { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" },
     models: [{ id: "anthropic/claude-fable-5", provider: "anthropic" }, { id: "openai/gpt-5.4", provider: "openai" }],
@@ -395,19 +402,72 @@ test("Session preferences show the effective default and its source without coun
   const status = () => container.querySelector('[role="status"]')?.textContent
 
   await renderPersonalDefault(props)
-  assert.equal(status(), "Effective default: claude-code · anthropic/claude-fable-5 — Workspace default")
-  await clickButton(container, "No personal default")
-  await clickButton(document.body, "Preset: fast")
-  assert.equal(status(), "Effective default: claude-code · anthropic/claude-fable-5 — Workspace default")
-
+  assert.deepEqual(pickerValues(container), ["claude-code", "anthropic/claude-fable-5"])
+  assert.equal(status(), "Using the workspace default.")
   await renderPersonalDefault({ ...props, account: personalAccount })
-  assert.equal(status(), "Effective default: codex · openai/gpt-5.4 — Your personal default")
+  assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4"])
+  assert.equal(container.querySelector('.preset-use[aria-pressed="true"]')?.textContent, "fast")
   await renderPersonalDefault({ ...props, account: personalAccount, models: props.models.slice(0, 1) })
-  assert.equal(status(), "Effective default: claude-code · anthropic/claude-fable-5 — Workspace default (Your personal default is unavailable.)")
+  assert.deepEqual(pickerValues(container), ["claude-code", "anthropic/claude-fable-5"])
+  assert.match(status()!, /saved default isn’t available/)
   await renderPersonalDefault({ ...props, defaultLoading: true, defaults: undefined })
-  assert.equal(status(), "Loading effective default…")
+  assert.equal(status(), "Loading your default…")
   await renderPersonalDefault({ ...props, models: [] })
-  assert.equal(status(), "No effective default is available.")
+  assert.equal(status(), "No harness and model are available.")
+})
+
+test("Session preferences save each pick in order, undo it, and keep the saved default when a save fails", async t => {
+  const { container, renderPersonalDefault } = await sessionView(t)
+  const saves: { choice: unknown; respond: (response: Response) => void }[] = []
+  t.mock.method(globalThis, "fetch", (_path: string, init: RequestInit) => new Promise<Response>(resolve => {
+    saves.push({ choice: JSON.parse(String(init.body)).choice, respond: resolve })
+  }))
+  let account: React.ComponentProps<typeof PersonalSessionDefaults>["account"] = signedIn
+  const props = {
+    defaultLoading: false,
+    onAccountChange: (update: object) => { account = { ...account, ...update } },
+    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
+    defaults: { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" },
+    models: ["anthropic/claude-fable-5", "openai/gpt-5.4", "openai/gpt-5.4-mini"].map(id => ({ id, provider: "litellm" })),
+    profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4-mini" } },
+  }
+  const show = () => renderPersonalDefault({ ...props, account })
+  const settle = async (index: number, response = Response.json({ sessionPreference: saves[index].choice })) => {
+    await act(async () => { saves[index].respond(response); await new Promise(resolve => setTimeout(resolve, 0)) })
+    await show()
+  }
+  await show()
+
+  // Changing only the model keeps the harness, even across families.
+  await clickButton(container, "anthropic/claude-fable-5")
+  await clickButton(document.body, "openai/gpt-5.4")
+  assert.deepEqual(pickerValues(container), ["claude-code", "openai/gpt-5.4"])
+  // A second pick waits for the first save, and wins.
+  await clickButton(container, "fast")
+  assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4-mini"])
+  assert.equal(saves.length, 1)
+  await settle(0)
+  assert.equal(saves.length, 2)
+  assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4-mini"])
+  await settle(1)
+  assert.deepEqual(saves.map(save => save.choice), [
+    { kind: "pair", harnessId: "claude-code", modelId: "openai/gpt-5.4" }, { kind: "profile", id: "fast" },
+  ])
+
+  await clickButton(container, "Undo")
+  await settle(2)
+  assert.deepEqual(saves[2].choice, saves[0].choice)
+
+  // Changing the harness brings a model that suits it.
+  await clickButton(container, "Use workspace default")
+  await settle(3)
+  assert.equal(saves[3].choice, null)
+  await clickButton(container, "claude-code")
+  await clickButton(document.body, "codex")
+  assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4"])
+  await settle(4, Response.json({ error: "Account changed." }, { status: 409 }))
+  assert.match(container.querySelector('[role="alert"]')!.textContent!, /Account changed/)
+  assert.deepEqual(pickerValues(container), ["claude-code", "anthropic/claude-fable-5"])
 })
 
 test("Session preferences don’t report a fallback when the saved preset could not be loaded", async t => {
@@ -424,15 +484,15 @@ test("Session preferences don’t report a fallback when the saved preset could 
   }
   const status = () => container.querySelector('[role="status"]')?.textContent
   await renderPersonalDefault({ ...props, profileError: "Request failed" })
-  assert.equal(status(), "Couldn’t verify the effective default because presets couldn’t be loaded.")
-  assert.equal(container.querySelector("button.search-select")?.textContent, "Preset: fast")
+  assert.equal(status(), "Couldn’t load presets, so your default can’t be shown.")
+  assert.deepEqual(pickerValues(container), [])
 
   await renderPersonalDefault({ ...props, defaultLoading: true })
-  assert.equal(status(), "Loading effective default…")
+  assert.equal(status(), "Loading your default…")
   await renderPersonalDefault({ ...props, profiles: {} })
-  assert.match(status()!, /Workspace default \(Your personal default is unavailable\.\)/)
+  assert.match(status()!, /saved default isn’t available/)
   await renderPersonalDefault({ ...props, profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4" } } })
-  assert.equal(status(), "Effective default: codex · openai/gpt-5.4 — Your personal default")
+  assert.deepEqual(pickerValues(container), ["codex", "openai/gpt-5.4"])
 })
 
 test("Session preferences distinguish a failed model request from an empty model catalog", async t => {
@@ -444,11 +504,11 @@ test("Session preferences distinguish a failed model request from an empty model
   }
   const status = () => container.querySelector('[role="status"]')?.textContent
   await renderPersonalDefault(props)
-  assert.equal(status(), "No effective default is available.")
+  assert.equal(status(), "No harness and model are available.")
   await renderPersonalDefault({ ...props, modelLoadFailed: true })
-  assert.equal(status(), "Couldn’t verify the effective default because models couldn’t be loaded.")
+  assert.equal(status(), "Couldn’t load models, so your default can’t be shown.")
   await renderPersonalDefault({ ...props, modelLoadFailed: true, defaultError: true })
-  assert.equal(status(), "Couldn’t verify the effective default because harnesses couldn’t be loaded.")
+  assert.equal(status(), "Couldn’t load harnesses, so your default can’t be shown.")
 })
 
 test("Session preferences wait for the current account’s harness catalog and ignore stale results", async t => {
@@ -468,14 +528,14 @@ test("Session preferences wait for the current account’s harness catalog and i
   const status = () => container.querySelector('[role="status"]')?.textContent
 
   await render({ account, models })
-  assert.equal(status(), "Effective default: codex · openai/gpt-5.4 — Workspace default")
+  assert.equal(status(), "Using the workspace default.")
   await render({ account: { ...account, id: "bea" }, models })
-  assert.equal(status(), "Loading effective default…")
+  assert.equal(status(), "Loading your default…")
   await render({ account: { ...account, id: "chris" }, models })
   await act(() => resolveObsolete(catalog))
-  assert.equal(status(), "Loading effective default…")
+  assert.equal(status(), "Loading your default…")
   await act(() => rejectCurrent(new Error("Request failed")))
-  assert.equal(status(), "Couldn’t verify the effective default because harnesses couldn’t be loaded.")
+  assert.equal(status(), "Couldn’t load harnesses, so your default can’t be shown.")
 })
 
 test("A failed gateway refresh retains the account’s catalog and never enables extra approvals without permission", async t => {
@@ -500,7 +560,7 @@ test("A failed gateway refresh retains the account’s catalog and never enables
   }
   const status = () => container.querySelector('[role="status"]')?.textContent
   const extraApprovals = () => container.querySelector('[aria-label="More allow options"]')
-  const workspaceDefault = "Effective default: codex · openai/gpt-5.4 — Workspace default"
+  const workspaceDefault = "Using the workspace default."
   await render(props)
   assert.equal(status(), workspaceDefault)
   assert.equal(extraApprovals(), null)
@@ -513,49 +573,16 @@ test("A failed gateway refresh retains the account’s catalog and never enables
 
   const next = { ...props, account: { ...props.account, id: "bea" } }
   await render(next)
-  assert.equal(status(), "Loading effective default…")
+  assert.equal(status(), "Loading your default…")
   assert.equal(extraApprovals(), null)
   await act(() => rejectNewAccount(new Error("Request failed")))
-  assert.equal(status(), "Couldn’t verify the effective default because harnesses couldn’t be loaded.")
+  assert.equal(status(), "Couldn’t load harnesses, so your default can’t be shown.")
   assert.equal(extraApprovals(), null)
   await render({ ...next, gatewayRevision: "no-policy" })
   assert.equal(status(), workspaceDefault)
   assert.equal(extraApprovals(), null)
   await render({ ...next, gatewayRevision: "allowed" })
   assert.ok(extraApprovals())
-})
-
-test("Session preferences discard an unsaved default when its preset is deleted", async t => {
-  const { container, renderPersonalDefault } = await sessionView(t)
-  const props = {
-    account: {
-      id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev",
-      sessionPreference: { kind: "harness", id: "claude-code" },
-    } as const,
-    defaultLoading: false, onAccountChange: () => {},
-    harnesses: [computerHarness("claude-code"), computerHarness("codex")],
-    models: [{ id: "openai/gpt-5.4", provider: "openai" }],
-    profiles: { fast: { harnessId: "codex", modelId: "openai/gpt-5.4" } },
-  }
-  const picker = () => container.querySelector<HTMLButtonElement>("button.search-select")!
-  const save = () => container.querySelector<HTMLButtonElement>('button[type="submit"]')!
-  await renderPersonalDefault(props)
-  await clickButton(container, "Harness: claude-code")
-  await clickButton(document.body, "Preset: fast")
-  assert.equal(picker().textContent, "Preset: fast")
-  assert.equal(save().disabled, false)
-
-  await renderPersonalDefault({ ...props, profiles: {} })
-  assert.equal(picker().textContent, "Harness: claude-code")
-  assert.equal(save().disabled, true)
-
-  await renderPersonalDefault(props)
-  assert.equal(picker().textContent, "Harness: claude-code")
-  assert.equal(save().disabled, true)
-  await clickButton(container, "Harness: claude-code")
-  await clickButton(document.body, "No personal default")
-  assert.equal(picker().textContent, "No personal default")
-  assert.equal(save().disabled, false)
 })
 
 test("Sandbox settings refresh and close a stale editor rather than retrying the save", async t => {
@@ -2335,13 +2362,11 @@ test("hiding details preserves the repository, PR draft and newly opened PR", as
 })
 
 test("Session presets label the runtime as a harness", async t => {
-  const { renderProfiles, container } = await sessionView(t)
+  const { renderProfiles, openPresetMenu, container } = await sessionView(t)
   await renderProfiles()
-  assert.match(container.textContent!, /Save a harness and model together/)
-  assert.match(container.textContent!, /reuse your favorite harness and model/)
+  assert.match(container.textContent!, /A saved harness and model/)
   await renderProfiles({ profiles: { fast: { harnessId: "codex", modelId: "provider/model" } } })
-  assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
-  await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
+  await openPresetMenu("fast", "Edit")
   assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
 })
 

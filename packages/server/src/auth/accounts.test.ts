@@ -111,7 +111,9 @@ describe("accounts, roles and settings", () => {
     assert.equal((await save(profile)).statusCode, 400)
     assert.equal((await call("PUT", "/api/profiles/review", member, { harnessId: "codex", modelId: "openai/gpt-5" })).statusCode, 200)
     assert.equal((await save(profile, adminId)).statusCode, 409)
-    for (const choice of [{ kind: "harness", id: "codex" }, { kind: "model", id: "openai/gpt-5" }, profile]) {
+    assert.equal((await save({ kind: "pair", harnessId: "unknown", modelId: "openai/gpt-5" })).statusCode, 400)
+    for (const choice of [{ kind: "harness", id: "codex" }, { kind: "model", id: "openai/gpt-5" },
+      { kind: "pair", harnessId: "claude-code", modelId: "openai/gpt-5" }, profile]) {
       assert.equal((await save(choice)).statusCode, 200)
       assert.deepEqual((await call("GET", "/api/me", member)).json().sessionPreference, choice)
       assert.equal((await call("GET", "/api/me", admin)).json().sessionPreference, null)

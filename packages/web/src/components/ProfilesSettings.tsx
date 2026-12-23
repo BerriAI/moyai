@@ -1,13 +1,14 @@
 import React from "react"
-import { Plus } from "lucide-react"
+import { Check, Ellipsis, Plus } from "lucide-react"
+import { DropdownMenu } from "radix-ui"
 import { profileNamePattern, type HarnessEntry, type SessionProfile, type SessionProfiles } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem } from "../v2-api"
 import { HarnessLogo } from "./HarnessLogo"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
+import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
 
-export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harnesses, models, modelsError }: {
+export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harnesses, models, modelsError, selected, pair, onUse }: {
   profiles?: SessionProfiles
   loadError: string
   onChanged: (profiles: SessionProfiles) => void
@@ -15,12 +16,20 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
   harnesses: HarnessEntry[]
   models: ModelItem[]
   modelsError: string
+  // The preset saved as the personal default, if any.
+  selected?: string
+  // What new sessions use now, offered as the starting point for a new preset.
+  pair?: SessionProfile
+  onUse: (name: string) => void
 }) {
   const [editing, setEditing] = React.useState<string | null>(null)
   const [deleting, setDeleting] = React.useState<string | null>(null)
   const [error, setError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
+  const newPreset = React.useRef<HTMLButtonElement>(null)
+  const returnTo = React.useRef<HTMLButtonElement | null>(null)
   const entries = Object.entries(profiles ?? {}).sort(([a], [b]) => a.localeCompare(b, "en"))
+  const pairSaved = !pair || entries.some(([, { harnessId, modelId }]) => harnessId === pair.harnessId && modelId === pair.modelId)
 
   async function change(action: () => Promise<{ profiles: SessionProfiles }>) {
     setBusy(true)
@@ -33,37 +42,37 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
     finally { setBusy(false) }
   }
 
-  return <section className="settings-section">
-    <header className="management-heading">
-      <div><h2>Session presets</h2><p>Save a harness and model together to use as your default or pick from the composer or Slack.</p></div>
-      <Button disabled={!profiles || busy} onClick={() => { setError(""); setEditing("") }}><Plus size={14} /> New preset</Button>
+  function returnFocus(event: Event) {
+    event.preventDefault()
+    const target = returnTo.current?.isConnected ? returnTo.current : newPreset.current
+    target?.focus()
+  }
+
+  return <section className="settings-section-group">
+    <header>
+      <h2 className="settings-subheading">Presets</h2>
+      <p className="management-muted">A saved harness and model. Click one to make it your default, or pick it in the composer or Slack.</p>
     </header>
     {loadError && <><ErrorNotice>{loadError}</ErrorNotice><Button variant="outline" onClick={onRetry}>Retry</Button></>}
     {!profiles && !loadError && <p role="status">Loading presets…</p>}
-    {profiles && <>
-      <p className="management-muted">{entries.length} {entries.length === 1 ? "preset" : "presets"}</p>
-      {entries.length === 0 ? <EmptyState title="No presets yet" description="Create a preset to reuse your favorite harness and model." /> :
-        <div className="settings-card">
-          <table className="settings-table">
-            <thead><tr><th>Name</th><th>Harness</th><th>Model</th><th>Actions</th></tr></thead>
-            <tbody>{entries.map(([name, profile]) => <tr key={name}>
-              <td><strong>{name}</strong></td>
-              <td><div className="settings-person"><HarnessLogo harnessId={profile.harnessId} size={15} />
-                {harnesses.find(harness => harness.id === profile.harnessId)?.name ?? profile.harnessId}</div></td>
-              <td className="settings-muted-cell">{profile.modelId}</td>
-              <td><Button variant="ghost" size="sm" aria-label={`Edit ${name}`} disabled={busy}
-                onClick={() => { setError(""); setEditing(name) }}>Edit</Button>
-              <Button variant="ghost" size="sm" aria-label={`Delete ${name}`} disabled={busy}
-                onClick={() => { setError(""); setDeleting(name) }}>Delete</Button></td>
-            </tr>)}</tbody>
-          </table>
-        </div>}
-    </>}
-    {editing !== null && <ProfileEditor name={editing} profile={editing ? profiles?.[editing] : undefined}
+    {profiles && <div className="preset-list">
+      {entries.map(([name, profile]) => <PresetChip key={name} name={name} profile={profile} harnesses={harnesses} models={models}
+        selected={name === selected} busy={busy} onUse={() => onUse(name)}
+        onEdit={trigger => { returnTo.current = trigger; setError(""); setEditing(name) }}
+        onDelete={trigger => { returnTo.current = trigger; setError(""); setDeleting(name) }} />)}
+      <Button ref={newPreset} variant="ghost" disabled={busy}
+        onClick={event => { returnTo.current = event.currentTarget; setError(""); setEditing("") }}>
+        <Plus size={14} /> {pairSaved ? "New preset" : "Save this pair as a preset"}
+      </Button>
+    </div>}
+    {editing !== null && <ProfileEditor name={editing} profile={editing ? profiles?.[editing] : pair}
       profiles={profiles ?? {}} harnesses={harnesses} models={models} modelsError={modelsError} busy={busy} error={error}
-      onClose={() => setEditing(null)} onSave={(name, profile) => change(() => api.saveProfile(name, profile))} />}
+      onReturnFocus={returnFocus} onClose={() => setEditing(null)} onSave={(name, profile) => change(() => api.saveProfile(name, profile))} />}
     {deleting !== null && <ManagementDialog open onOpenChange={open => { if (!open && !busy) setDeleting(null) }}
-      title={`Delete preset ${deleting}?`} description="This removes the preset from the web and Slack."
+      title={`Delete preset ${deleting}?`} onCloseAutoFocus={returnFocus}
+      description={deleting === selected
+        ? "This removes the preset from the web and Slack. It’s your default, so new sessions will use the workspace default."
+        : "This removes the preset from the web and Slack."}
       footer={<>
         <Button variant="outline" disabled={busy} onClick={() => setDeleting(null)}>Cancel</Button>
         <Button variant="destructive" disabled={busy} onClick={() => void change(() => api.deleteProfile(deleting))}>Delete preset</Button>
@@ -73,7 +82,43 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
   </section>
 }
 
-function ProfileEditor({ name, profile, profiles, harnesses, models, modelsError, busy, error, onClose, onSave }: {
+function PresetChip({ name, profile, harnesses, models, selected, busy, onUse, onEdit, onDelete }: {
+  name: string
+  profile: SessionProfile
+  harnesses: HarnessEntry[]
+  models: ModelItem[]
+  selected: boolean
+  busy: boolean
+  onUse: () => void
+  onEdit: (trigger: HTMLButtonElement | null) => void
+  onDelete: (trigger: HTMLButtonElement | null) => void
+}) {
+  const trigger = React.useRef<HTMLButtonElement>(null)
+  const harness = harnesses.find(({ id }) => id === profile.harnessId)
+  const available = harness && models.some(({ id }) => id === profile.modelId)
+  const summary = `${harness?.name ?? profile.harnessId} · ${profile.modelId}${available ? "" : " (unavailable)"}`
+  return <div className="preset-chip" data-selected={selected || undefined}>
+    <button type="button" className="preset-use" aria-pressed={selected} title={summary}
+      disabled={!available} onClick={() => { if (!selected) onUse() }}>
+      <HarnessLogo harnessId={profile.harnessId} size={15} />
+      <span>{name}</span>
+      {selected && <Check size={14} aria-hidden />}
+    </button>
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>
+        <Button ref={trigger} variant="ghost" size="icon-sm" aria-label={`Edit or delete ${name}`} disabled={busy}><Ellipsis size={15} /></Button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content className="menu settings-menu" align="start" sideOffset={4}>
+          <DropdownMenu.Item className="settings-menu-item" onSelect={() => onEdit(trigger.current)}>Edit</DropdownMenu.Item>
+          <DropdownMenu.Item className="settings-menu-item settings-menu-danger" onSelect={() => onDelete(trigger.current)}>Delete</DropdownMenu.Item>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  </div>
+}
+
+function ProfileEditor({ name, profile, profiles, harnesses, models, modelsError, busy, error, onReturnFocus, onClose, onSave }: {
   name: string
   profile?: SessionProfile
   profiles: SessionProfiles
@@ -82,6 +127,7 @@ function ProfileEditor({ name, profile, profiles, harnesses, models, modelsError
   modelsError: string
   busy: boolean
   error: string
+  onReturnFocus: (event: Event) => void
   onClose: () => void
   onSave: (name: string, profile: SessionProfile) => Promise<void>
 }) {
@@ -113,7 +159,7 @@ function ProfileEditor({ name, profile, profiles, harnesses, models, modelsError
   }
 
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy) onClose() }}
-    title={name ? `Edit preset ${name}` : "New preset"}
+    title={name ? `Edit preset ${name}` : "New preset"} onCloseAutoFocus={onReturnFocus}
     footer={<>
       <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
       <Button type="submit" form={formId} disabled={busy}>{overwrites ? "Overwrite preset" : "Save preset"}</Button>

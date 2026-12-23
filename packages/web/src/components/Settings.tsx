@@ -10,7 +10,6 @@ import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
 import { HarnessSettings } from "./HarnessSettings"
-import { ProfilesSettings } from "./ProfilesSettings"
 import { PersonalSessionDefaults } from "./PersonalSessionDefaults"
 import { OrganizationInstructions, PersonalResponsePreferences, TeamInstructions } from "./ResponsePreferences"
 import { SearchSelect } from "./SearchSelect"
@@ -174,9 +173,8 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
           <PanelHeader title="Session preferences" />
           {account && <PersonalSessionDefaults key={account.id} account={account} onAccountChange={onAccountChange}
             harnesses={harnesses} defaults={defaults} defaultLoading={defaultLoading} defaultError={defaultError}
-            models={models} modelLoadFailed={modelLoadFailed} profiles={profiles} profileError={profileError} />}
-          <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange}
-            onRetry={onRetryProfiles} harnesses={harnesses} models={models} modelsError={modelsError} />
+            models={models} modelLoadFailed={modelLoadFailed} modelsError={modelsError}
+            profiles={profiles} profileError={profileError} onProfilesChange={onProfilesChange} onRetryProfiles={onRetryProfiles} />}
         </div>}
         {active === "usage" && (
           <React.Suspense fallback={<p role="status">Loading usage analytics…</p>}>

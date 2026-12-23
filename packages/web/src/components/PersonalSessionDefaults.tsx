@@ -1,17 +1,17 @@
 import React from "react"
 import { resolveSessionPreference, type HarnessEntry, type SessionPreference, type SessionProfiles } from "@moyai/shared"
-import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults } from "../v2-api"
-import { selectDraftDefaults } from "../modelSelection"
+import { modelAfterHarnessChange, selectDraftDefaults, suggestedModels } from "../modelSelection"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
+import { HarnessLogo } from "./HarnessLogo"
 import { ErrorNotice, Field, errorMessage } from "./ManagementUI"
+import { ProfilesSettings } from "./ProfilesSettings"
 import { SearchSelect } from "./SearchSelect"
 
-function preferenceValue(choice: SessionPreference | null | undefined) {
-  return choice ? choice.kind + ":" + choice.id : ""
-}
-
-export function PersonalSessionDefaults({ account, onAccountChange, harnesses, defaults, defaultLoading, defaultError, models, modelLoadFailed, profiles, profileError }: {
+export function PersonalSessionDefaults({
+  account, onAccountChange, harnesses, defaults, defaultLoading, defaultError, models, modelLoadFailed, modelsError = "",
+  profiles, profileError = "", onProfilesChange, onRetryProfiles,
+}: {
   account: GatewayAccount
   onAccountChange: AccountUpdate
   harnesses: HarnessEntry[]
@@ -20,78 +20,87 @@ export function PersonalSessionDefaults({ account, onAccountChange, harnesses, d
   defaultError?: boolean
   models: ModelItem[]
   modelLoadFailed?: boolean
+  modelsError?: string
   profiles?: SessionProfiles
   profileError?: string
+  onProfilesChange: (profiles: SessionProfiles) => void
+  onRetryProfiles: () => void
 }) {
-  const current = account.sessionPreference ?? null
-  const waitingForPreset = current?.kind === "profile" && !profiles
-  const presetLoadFailed = waitingForPreset && Boolean(profileError)
-  const [draft, setDraft] = React.useState<SessionPreference | null>()
-  const [busy, setBusy] = React.useState(false)
+  // The pick being saved, shown right away. Wrapped because null is a real choice: the workspace default.
+  const [pending, setPending] = React.useState<{ choice: SessionPreference | null }>()
+  const [undo, setUndo] = React.useState<{ choice: SessionPreference | null }>()
   const [error, setError] = React.useState("")
-  const [saved, setSaved] = React.useState(false)
-  const entries: { choice: SessionPreference | null; label: string }[] = [
-    { choice: null, label: "No personal default" },
-    ...harnesses.map(({ id, name }) => ({ choice: { kind: "harness" as const, id }, label: "Harness: " + name })),
-    ...models.map(({ id }) => ({ choice: { kind: "model" as const, id }, label: "Model: " + id })),
-    ...Object.keys(profiles ?? {}).sort().map(id => ({ choice: { kind: "profile" as const, id }, label: "Preset: " + id })),
-  ]
-  if (current && !entries.some(entry => preferenceValue(entry.choice) === preferenceValue(current))) {
-    entries.push({ choice: current, label: waitingForPreset ? "Preset: " + current.id : current.id + " (unavailable)" })
-  }
-  const staleDraft = draft != null && !entries.some(entry => preferenceValue(entry.choice) === preferenceValue(draft))
-  if (staleDraft) setDraft(undefined)
-  const selected = draft === undefined || staleDraft ? current : draft
+  const queue = React.useRef<Promise<unknown>>(Promise.resolve())
+  const latest = React.useRef(0)
+
+  const current = pending ? pending.choice : account.sessionPreference ?? null
+  const waitingForPreset = current?.kind === "profile" && !profiles
   const personal = defaults && resolveSessionPreference(current, defaults,
     id => harnesses.some(harness => harness.id === id), models, profiles)
   const resolved = personal ?? defaults
   const effective = resolved && selectDraftDefaults(models, resolved)
-  const harnessName = harnesses.find(harness => harness.id === effective?.harnessId)?.name ?? effective?.harnessId
-  const showEffectiveDefault = !defaultLoading && !defaultError && !modelLoadFailed && !presetLoadFailed && effective?.modelId
+  const problem = defaultError ? "Couldn’t load harnesses, so your default can’t be shown."
+    : modelLoadFailed ? "Couldn’t load models, so your default can’t be shown."
+    : waitingForPreset && profileError ? "Couldn’t load presets, so your default can’t be shown."
+    : defaultLoading || waitingForPreset ? "Loading your default…"
+    : !effective?.modelId ? "No harness and model are available."
+    : ""
+  const pair = !problem && effective ? effective : undefined
 
-  async function save(event: React.FormEvent) {
-    event.preventDefault()
-    setBusy(true); setError(""); setSaved(false)
+  async function choose(choice: SessionPreference | null) {
+    const request = ++latest.current
+    const isLatest = () => request === latest.current
+    setPending({ choice }); setUndo(undefined); setError("")
+    // Saves run in order so quick picks can't leave an older one stored.
+    const save = queue.current.then(() => api.saveSessionPreference(account.directoryId ?? account.subject ?? account.id, choice))
+    queue.current = save.catch(() => {})
     try {
-      onAccountChange(await api.saveSessionPreference(account.directoryId ?? account.subject ?? account.id, selected))
-      setDraft(undefined)
-      setSaved(true)
-    } catch (err) { setError(errorMessage(err)) } finally { setBusy(false) }
+      onAccountChange(await save)
+      if (isLatest()) setUndo({ choice: current })
+    } catch (err) {
+      if (isLatest()) setError(errorMessage(err))
+    } finally {
+      if (isLatest()) setPending(undefined)
+    }
   }
 
-  return <section className="settings-section">
-    <form className="settings-card" onSubmit={save}>
-      <div className="settings-card-body">
-        <h2>New session default</h2>
-        <p className="management-muted">Choose a harness, model, or saved preset for new web and Slack sessions. Picks in the composer are one-off and don’t change this default.</p>
-        <p role="status">
-          {defaultError ? "Couldn’t verify the effective default because harnesses couldn’t be loaded."
-            : modelLoadFailed ? "Couldn’t verify the effective default because models couldn’t be loaded."
-            : presetLoadFailed ? "Couldn’t verify the effective default because presets couldn’t be loaded."
-            : defaultLoading ? "Loading effective default…"
-            : showEffectiveDefault
-            ? <><strong>Effective default:</strong> {harnessName} · {showEffectiveDefault} — {personal ? "Your personal default" : "Workspace default"}</>
-            : "No effective default is available."}
-          {showEffectiveDefault && current && !personal && (
-            <span className="management-muted"> (Your personal default is unavailable.)</span>
-          )}
-        </p>
-        {error && <ErrorNotice>{error}</ErrorNotice>}
-        <Field label="Personal default">
-          <SearchSelect label="Personal default" value={preferenceValue(selected)} disabled={busy}
-            options={entries.map(({ choice, label }) => ({ value: preferenceValue(choice), label }))}
-            onChange={value => {
-              setDraft(entries.find(entry => preferenceValue(entry.choice) === value)?.choice ?? null)
-              setSaved(false)
-            }} />
+  const suggested = pair ? suggestedModels(models, pair.harnessId) : []
+  const modelOptions = [
+    ...suggested.map(({ id }) => ({ value: id, label: id, group: "Suggested" })),
+    ...models.filter(model => !suggested.includes(model)).map(({ id }) => ({ value: id, label: id, group: "All models" })),
+  ]
+
+  return <>
+    <section className="settings-section-group">
+      <header>
+        <h2 className="settings-subheading">Default for new sessions</h2>
+        <p className="management-muted">Used on the web and in Slack. Saves as soon as you pick. Picks in the composer don’t change it.</p>
+      </header>
+      {error && <ErrorNotice>{error}</ErrorNotice>}
+      {pair && <div className="session-pickers">
+        <Field label="Harness">
+          <SearchSelect label="Harness" value={pair.harnessId}
+            options={harnesses.map(({ id, name }) => ({ value: id, label: name, icon: <HarnessLogo harnessId={id} size={15} /> }))}
+            onChange={harnessId => void choose({ kind: "pair", harnessId, modelId: modelAfterHarnessChange(models, harnessId, pair.modelId) })} />
         </Field>
+        <Field label="Model">
+          <SearchSelect label="Model" value={pair.modelId} options={modelOptions}
+            onChange={modelId => void choose({ kind: "pair", harnessId: pair.harnessId, modelId })} />
+        </Field>
+      </div>}
+      <div className="session-default-status">
+        <span role="status" className="management-muted">
+          {problem || (pending ? "Saving…"
+            : current && !personal ? "Your saved default isn’t available, so new sessions use the workspace default."
+            : undo ? "Saved."
+            : current ? "" : "Using the workspace default.")}
+        </span>
+        {undo && !pending && <button type="button" onClick={() => void choose(undo.choice)}>Undo</button>}
+        {current && !pending && <button type="button" onClick={() => void choose(null)}>Use workspace default</button>}
       </div>
-      <footer className="settings-card-footer">
-        <span role="status" className="management-muted">{saved ? "Default saved." : ""}</span>
-        <Button type="submit" disabled={busy || preferenceValue(selected) === preferenceValue(current)}>
-          {busy ? "Saving…" : "Save default"}
-        </Button>
-      </footer>
-    </form>
-  </section>
+    </section>
+    <ProfilesSettings profiles={profiles} loadError={profileError} onChanged={onProfilesChange} onRetry={onRetryProfiles}
+      harnesses={harnesses} models={models} modelsError={modelsError} pair={pair}
+      selected={current?.kind === "profile" ? current.id : undefined} onUse={id => void choose({ kind: "profile", id })} />
+  </>
 }

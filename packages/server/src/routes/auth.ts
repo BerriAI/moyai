@@ -80,7 +80,8 @@ export function registerAuthRoutes(app: FastifyInstance, config: AppConfig, { lo
     const { accountId, choice } = SessionPreferenceInput.parse(request.body)
     const owner = (await accounts?.me(user))?.id ?? directoryId(user)
     if (accountId !== owner) return reply.status(409).send({ error: "Account changed. Reload to save your default." })
-    if (choice?.kind === "harness" && !DEFAULT_HARNESSES.some(harness => harness.id === choice.id)) {
+    const harnessId = choice?.kind === "harness" ? choice.id : choice?.kind === "pair" ? choice.harnessId : undefined
+    if (harnessId !== undefined && !DEFAULT_HARNESSES.some(harness => harness.id === harnessId)) {
       return reply.status(400).send({ error: "Choose a known harness." })
     }
     if (choice?.kind === "profile" && !await profiles.get(user.id, choice.id)) {

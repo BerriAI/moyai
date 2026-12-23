@@ -1,11 +1,12 @@
 import { z } from "zod"
 import { looksLikeAutoRouterModel, preferredHarness } from "./catalog.js"
-import { profileHarnessPattern, profileModelPattern, profileNamePattern, type SessionProfiles } from "./profiles.js"
+import { profileHarnessPattern, profileModelPattern, profileNamePattern, SessionProfileSchema, type SessionProfiles } from "./profiles.js"
 
 export const SessionPreferenceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("harness"), id: z.string().regex(profileHarnessPattern) }).strict(),
   z.object({ kind: z.literal("model"), id: z.string().regex(profileModelPattern) }).strict(),
   z.object({ kind: z.literal("profile"), id: z.string().regex(profileNamePattern) }).strict(),
+  SessionProfileSchema.extend({ kind: z.literal("pair") }).strict(),
 ])
 
 export type SessionPreference = z.infer<typeof SessionPreferenceSchema>
@@ -37,6 +38,9 @@ export function resolveSessionPreference(
       const profile = profiles && Object.hasOwn(profiles, choice.id) ? profiles[choice.id] : undefined
       return profile && harnessAvailable(profile.harnessId) && offered(profile.modelId) ? profile : undefined
     }
+    case "pair":
+      return harnessAvailable(choice.harnessId) && offered(choice.modelId)
+        ? { harnessId: choice.harnessId, modelId: choice.modelId } : undefined
     case "model":
       return offered(choice.id) ? { ...defaults, modelId: choice.id } : undefined
     case "harness": {

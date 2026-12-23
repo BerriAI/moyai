@@ -1,4 +1,4 @@
-import { looksLikeAutoRouterModel } from "@moyai/shared"
+import { looksLikeAutoRouterModel, preferredHarness } from "@moyai/shared"
 import type { SessionPreference, SessionProfiles } from "@moyai/shared"
 import type { SessionDefaults } from "./v2-api"
 
@@ -59,6 +59,22 @@ export function modelForHarness<T extends { id: string; isAutoRouter?: boolean }
   if (harness === "claude-code") return directModel(/claude|fable|opus|sonnet/i) ?? autoRouter()
   if (harness === "codex") return directModel(/sol|astra|gpt-|codex/i) ?? autoRouter()
   return undefined
+}
+
+/** Up to four models to offer first for a harness, from a catalog already in sortModels order. */
+export function suggestedModels<T extends { id: string; isAutoRouter?: boolean }>(models: readonly T[], harness: string): T[] {
+  const hasFamily = ["claude-code", "codex", "antigravity"].includes(harness)
+  const fits = models.filter(({ id, isAutoRouter }) => !isAutoRouter && !looksLikeAutoRouterModel(id)
+    && rankModel(id) < 50 && (!hasFamily || preferredHarness(id) === harness))
+  const isLatest = (model: T) => /-latest$/i.test(model.id)
+  return [...fits.filter(isLatest), ...fits.filter(model => !isLatest(model))].slice(0, 4)
+}
+
+/** The model to pair with a newly picked harness: the current one when it suits, else the harness's own. */
+export function modelAfterHarnessChange(
+  models: readonly { id: string; isAutoRouter?: boolean }[], harness: string, current: string,
+): string {
+  return preferredHarness(current) === harness ? current : modelForHarness(models, harness) ?? current
 }
 
 /** A draft's choices, with a model the gateway offers: its own pick, else its chosen harness's model. */

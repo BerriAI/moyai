@@ -5,6 +5,7 @@
   background: var(--ui-secondary); border-radius: var(--ui-radius);
 }
 .select-value { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.select-icon + .select-value { margin-right: auto; }
 .search-select > svg { flex: none; color: var(--ui-muted); }
 .search-select.compact { min-height: calc(var(--ui-control-height) - 4px); padding: 4px 6px; gap: 5px; background: none; font-size: 13px; font-weight: 490; }
 .search-select:is(:hover, [data-state="open"]):enabled { background: var(--ui-hover); color: var(--ui-foreground); }
@@ -22,6 +23,7 @@
 .select-options [role=option] { width: 100%; justify-content: space-between; gap: 10px; overflow-wrap: anywhere; }
 .select-options button:disabled { color: var(--ui-muted); }
 .select-options button svg { color: var(--ui-accent); }
+.select-group { padding: 8px 10px 4px; color: var(--ui-muted); font-size: 11px; font-weight: 500; }
 .select-label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .select-icon { display: inline-flex; flex: none; }
 .select-options button .select-icon svg { color: inherit; }
