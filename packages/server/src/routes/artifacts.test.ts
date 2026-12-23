@@ -34,7 +34,11 @@ it("lists each library view from the gateway scope that holds it", async () => {
   const received = [page("direct", "ana", { shared_via: { kind: "direct" } }),
     page("team", "bo", { visibility: "team", shared_via: { kind: "team", team_id: "t", team_alias: "Core" } })]
   const open = page("open", "ana", { visibility: "everyone", in_explore: true })
-  const scopes: Record<string, object[]> = { accessible: [...own, ...received, open], library: [...own, ...received], shared: received }
+  const hidden = page("someone else's draft", "bo")
+  const scopes: Record<string, object[]> = {
+    accessible: [...own, ...received, open, hidden], library: [...own, ...received], shared: received, manage: [...own, ...received, open, hidden],
+  }
+  let admin = true
   const requests: URLSearchParams[] = []
   const app = Fastify()
   registerArtifacts(app, { authMode: "accounts" } as never, { login: {
@@ -42,25 +46,33 @@ it("lists each library view from the gateway scope that holds it", async () => {
     connectorRequest: async (_user: string, path: string) => {
       const params = new URL(path, "https://gateway.example").searchParams
       requests.push(params)
-      return Response.json({ artifacts: scopes[params.get("scope")!], next_offset: 100 })
+      if (params.get("scope") === "manage" && !admin) return Response.json({ detail: "Only a proxy admin can manage all artifacts" }, { status: 403 })
+      return Response.json({ artifacts: scopes[params.get("scope")!], next_offset: 100, viewer_policy: admin && params.get("scope") === "library" ? {} : null })
     },
   } } as never)
   const get = (query: string) => injectAsUser({ id: "reader" } as never, headers => app.inject({ url: "/api/artifacts?" + query, headers }))
   const titles = async (query: string) => (await get(query)).json().artifacts.map((item: { title: string }) => item.title)
 
-  assert.deepEqual(await titles(""), ["draft", "invited", "published", "direct", "team", "open"])
+  assert.deepEqual(await titles(""), ["draft", "invited", "published", "direct", "team"], "an admin's own list leaves out other people's pages")
+  assert.deepEqual(await titles("view=manage"), ["draft", "invited", "published", "direct", "team", "open", "someone else's draft"])
+  assert.deepEqual(await titles("view=manage&owner=bo"), ["team", "someone else's draft"])
+  assert.equal((await get("")).json().can_manage, true)
+  admin = false
+  assert.equal((await get("")).json().can_manage, false)
+  const refused = await get("view=manage")
+  assert.deepEqual([refused.statusCode, refused.json().error], [403, "Only a gateway admin can see everyone’s artifacts."])
   assert.deepEqual(await titles("view=mine"), ["draft", "invited", "published"])
   assert.deepEqual(await titles("view=shared-by-me"), ["invited", "published"])
   assert.deepEqual(await titles("view=shared-with-me"), ["direct", "team"])
   assert.deepEqual(await titles("view=everyone"), ["published", "open"])
-  assert.deepEqual(await titles("owner=ana"), ["direct", "open"])
+  assert.deepEqual(await titles("owner=ana"), ["direct"])
 
   // A page without matches still says where the next one starts.
   const none = await get("owner=nobody&offset=200&search=plan")
-  assert.deepEqual(none.json(), { artifacts: [], next_offset: 100 })
+  assert.deepEqual(none.json(), { artifacts: [], next_offset: 100, can_manage: false })
   assert.deepEqual([requests.at(-1)!.get("offset"), requests.at(-1)!.get("search")], ["200", "plan"])
   const sent = requests.length
-  assert.notEqual((await get("view=manage")).statusCode, 200)
+  assert.notEqual((await get("view=admin")).statusCode, 200)
   assert.equal(requests.length, sent, "an unknown view never reaches the gateway")
   await app.close()
 })

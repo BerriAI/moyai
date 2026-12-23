@@ -23,6 +23,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/artifacts", { tab: "artifacts", artifactId: null, q: "", view: "all", owner: null }],
     ["/artifacts/page%201?view=shared-by-me&q=plan", { tab: "artifacts", artifactId: "page 1", q: "plan", view: "shared-by-me", owner: null }],
     ["/artifacts?owner=ana%40example.com", { tab: "artifacts", artifactId: null, q: "", view: "all", owner: "ana@example.com" }],
+    ["/artifacts?view=manage&owner=ana", { tab: "artifacts", artifactId: null, q: "", view: "manage", owner: "ana" }],
     ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
     ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
     ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],

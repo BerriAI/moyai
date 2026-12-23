@@ -17,9 +17,9 @@ export type CustomizationRoute =
   | { tab: "customizations"; section: "knowledge" | "mcp"; q: string }
   | { tab: "customizations"; section: "skills"; skillName: string | null; q: string }
 
-export const artifactViews = ["all", "mine", "shared-by-me", "shared-with-me", "everyone"] as const
+export const artifactViews = ["all", "manage", "mine", "shared-by-me", "shared-with-me", "everyone"] as const
 export type ArtifactView = typeof artifactViews[number]
-/** `owner` narrows the library to one person's pages and applies only to the "all" view. */
+/** `owner` narrows the library to one person's pages and applies only to the "all" and "manage" views. */
 export type ArtifactRoute = { tab: "artifacts"; artifactId: string | null; q: string; view: ArtifactView; owner: string | null }
 
 export type AppRoute =
@@ -122,7 +122,7 @@ export function parseAppRoute(pathname: string, search = "", hash = ""): AppRout
     }
     case "artifacts": {
       const view = artifactViews.find(value => value === params.get("view")) ?? "all"
-      return { tab: page, artifactId: decodeSegment(segment), q, view, owner: view === "all" ? params.get("owner") || null : null }
+      return { tab: page, artifactId: decodeSegment(segment), q, view, owner: view === "all" || view === "manage" ? params.get("owner") || null : null }
     }
     // Outcomes used to have their own page; old links open them on the bots page.
     case "outcomes": return { tab: "bots", q: "", outcomeId: decodeSegment(segment), archived: false }
@@ -181,7 +181,7 @@ export function appRouteUrl(
     case "artifacts":
       if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId)
       if (route.view !== "all") params.set("view", route.view)
-      else if (route.owner) params.set("owner", route.owner)
+      if (route.owner) params.set("owner", route.owner)
       break
     case "bots":
       if (route.archived) params.set("view", "archived")

@@ -82,6 +82,7 @@ test("the library previews a page beside the list and narrows it by section, per
   }) })
   await settle(() => container.querySelector(".artifact-viewer h1")?.textContent === "Body a")
   assert.equal(window.location.pathname, "/artifacts", "previewing the newest page keeps the library URL")
+  assert.equal(link("Everyone’s artifacts"), undefined, "only a gateway admin is offered every page")
   assert.match(rows()[0].textContent!, /ana·Sent to you/)
   assert.match(rows()[1].textContent!, /me·bo \+1/)
   assert.match(rows()[2].textContent!, /bo·Core/)
@@ -127,7 +128,7 @@ test("a page without matches moves on to the next one, and a narrow screen opens
     if (params.get("search")) return params.get("offset") === "0" ? { artifacts: [], next_offset: 100 } : { artifacts: [item("y", "ana")], next_offset: null }
     return offsets.length < 3 ? { artifacts: [], next_offset: offsets.length * 100 } : { artifacts: [item("z", "ana")], next_offset: null }
   } })
-  await settle(() => /Pages you publish or have access to/.test(container.textContent!))
+  await settle(() => /Pages you publish or that are shared with you/.test(container.textContent!))
   await act(async () => link("Open to everyone").click())
   await settle(() => rows().length === 1)
   assert.deepEqual(offsets, ["0", "100", "200"])
@@ -140,4 +141,21 @@ test("a page without matches moves on to the next one, and a narrow screen opens
   await type("y")
   assert.match(container.textContent!, /Loading artifacts/, "the last search's empty result does not answer this one")
   await settle(() => rows()[0]?.dataset.artifact === "y")
+})
+
+test("only a gateway admin is offered everyone's artifacts, and people then come from that list", async t => {
+  const { window, settle, rows, link } = await mountLibrary(t, { list: params => ({
+    artifacts: params.get("view") !== "manage" ? [item("a", "me")]
+      : [item("a", "me"), item("b", "bo")].filter(row => !params.get("owner") || row.owner_user_id === params.get("owner")),
+    next_offset: null, can_manage: true,
+  }) })
+  await settle(() => link("Everyone’s artifacts"))
+  assert.equal(rows().length, 1, "an admin still opens on their own pages")
+  assert.equal(link("bo"), undefined)
+  await act(async () => link("Everyone’s artifacts").click())
+  await settle(() => rows().length === 2)
+  assert.equal(window.location.search, "?view=manage")
+  await act(async () => link("bo").click())
+  await settle(() => rows().length === 1 && rows()[0].dataset.artifact === "b")
+  assert.equal(window.location.search, "?view=manage&owner=bo")
 })
