@@ -90,4 +90,10 @@ it("names the rejected fields of an MCP input-schema failure without repeating a
   assert.equal(invalidArgumentFields(prefix + ["a", "b", "c", "d"].map(name => "Required at " + name).join("\n")),
     "a: required; b: required; c: required")
   assert.equal(invalidArgumentFields('{"error":"Invalid arguments for child session"}'), undefined)
+  // A name under another name can be a map key the caller chose, so it is not exported.
+  assert.equal(invalidArgumentFields(prefix + "Expected string, received number at labels.sk_live_private"), "labels.*: expected string, received number")
+  assert.equal(invalidArgumentFields(prefix + "Required at env.PRIVATE.value"), "env.*: required")
+  assert.equal(invalidArgumentFields(prefix + "Required at rows[0].key9private"), "rows[0].*: required")
+  assert.equal(invalidArgumentFields(prefix + "Required at rows[0].meta.private"), "rows[0].meta.*: required")
+  assert.equal(invalidArgumentFields(prefix + "Required at grid[1][2].value"), "grid[1][2].value: required")
 })

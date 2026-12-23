@@ -132,6 +132,20 @@ const invalidArgumentsMarker = /\bInvalid arguments for tool [\w.-]{1,128}: /
 const invalidArgumentIssue = /^(.{1,200}) at ([A-Za-z_]\w*(?:\.\w+|\[\d+\])*)$/
 const maxInvalidArgumentIssues = 3
 
+// A name under another name can be a key the caller chose in a map, not a
+// schema field. Only the top-level field, array indexes and a letters-only
+// field of an array item are kept. The rest of the path becomes "*".
+function schemaFieldPath(path: string) {
+  const parts = path.match(/^\w+|\.\w+|\[\d+\]/g) ?? []
+  let kept = parts[0] ?? ""
+  for (let i = 1; i < parts.length; i++) {
+    const index = parts[i].startsWith("[")
+    if (!index && !(parts[i - 1].startsWith("[") && /^\.[A-Za-z_]{1,32}$/.test(parts[i]))) return kept + ".*"
+    kept += parts[i]
+  }
+  return kept
+}
+
 /**
  * Field paths and expected types from an MCP input-schema rejection, for the
  * tool span. Only schema field paths and type names are kept: free-form issue
@@ -145,7 +159,7 @@ export function invalidArgumentFields(text: string) {
     const issue = invalidArgumentIssue.exec(line.trimEnd())
     if (!issue || issue[2].length > 64) break
     const types = /^Expected (\w{1,32}), received (\w{1,32})$/.exec(issue[1])
-    fields.push(issue[2] + ": " + (issue[1] === "Required" ? "required"
+    fields.push(schemaFieldPath(issue[2]) + ": " + (issue[1] === "Required" ? "required"
       : types ? `expected ${types[1]}, received ${types[2]}` : "invalid"))
   }
   return fields.length ? fields.join("; ") : undefined
