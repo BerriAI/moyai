@@ -267,6 +267,16 @@ export class SlackToolAccess {
   // A single HTTP request can validate its grant several times across Slack I/O.
   private readonly checked = new Set<string>()
 
+  // Slack says this bot's app lacks a file scope our flags thought it had.
+  // Record that and try an automatic repair with the owner's authorization.
+  async repairFilePublisher(failedToken?: string) {
+    const botId = this.grant.botId
+    if (!botId) return false
+    const { installation } = this.binding
+    await this.workspace.managed.fileScopesMissing(installation, botId, failedToken)
+    return this.workspace.managed.repairFiles(installation, botId)
+  }
+
   async clients() {
     await this.validate({ refreshAudience: true })
     return { bot: await this.workspace.botClient(this.binding.installation) }
@@ -274,10 +284,22 @@ export class SlackToolAccess {
 
   // A bot with its own Slack app posts through it, never as Moyai. That app may
   // not be in every channel the workspace app can read, so check before sending.
-  async publisher(channel: string): Promise<Publisher> {
+  async publisher(channel: string, forFiles = false): Promise<Publisher> {
     const { installation } = this.binding
-    const app = this.grant.botId ? await this.workspace.managed.delivery(installation, this.grant.botId) : undefined
+    const botId = this.grant.botId
+    let app = botId ? await this.workspace.managed.delivery(installation, botId) : undefined
     if (!app) return { client: await this.workspace.botClient(installation), managed: false, check: async () => {} }
+    // File scopes gate only file sharing; text posts never need the repair.
+    // Moyai manages this bot's Slack app: an app known to lack the file scopes
+    // is repaired with the owner's stored authorization before giving up.
+    if (forFiles && !app.filesEnabled) {
+      if (botId && await this.workspace.managed.repairFiles(installation, botId)) {
+        app = await this.workspace.managed.delivery(installation, botId)
+      }
+      if (!app?.filesEnabled) {
+        throw new SlackAccessDenied("bot_update_required", "Update this bot in Slack before sharing files.")
+      }
+    }
     const client = slackClient(app.token)
     return { client, author: app.author, managed: true, check: async () => {
       if (!/^[CG]/.test(channel)) return
@@ -465,14 +487,14 @@ export class SlackToolAccess {
   async fileTarget({ topLevel, requestTs, ...target }: Partial<Target> & { topLevel?: boolean; requestTs?: string }) {
     if (!topLevel) {
       const dest = await this.resolve(target)
-      const publisher = await this.publisher(dest.channel)
+      const publisher = await this.publisher(dest.channel, true)
       return { ...dest, publisher, check: publisher.check }
     }
     const channel = target.channel ?? this.origin?.channel
     if (!channel || target.threadTs || channel.startsWith("D") || this.wake
       || (this.fromSlack && (!this.nativeReply || channel !== this.origin?.channel))) throw originOnly()
     const bot = await this.channel(channel)
-    const publisher = await this.publisher(channel)
+    const publisher = await this.publisher(channel, true)
     return {
       publisher, channel, threadTs: undefined, sessionLink: undefined,
       check: async () => {

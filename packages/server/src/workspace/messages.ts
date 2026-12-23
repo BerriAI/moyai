@@ -835,7 +835,7 @@ export class WorkspaceMessages {
         const current = this.sender(key, raw)
         return this.box.seal(key, { ...current, code, expires: Date.now() + 300_000 })
       })
-      return `Open ${this.publicUrl} → Integrations → Link ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
+      return `Open ${this.publicUrl} → Settings → Connections → Your accounts → ${this.channel.name}. Paste this private code within five minutes: \`${code}\``
     }
     const instruction = "Send me `link` in a direct message to connect your Moyai account."
     const signIn = () => this.signInNotice(installation, sender.id, context)

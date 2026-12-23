@@ -49,7 +49,7 @@ The event goes to `https://telemetry.litellm.ai/i/v0/e/`, which LiteLLM proxies 
 
 ## Turning it off
 
-Admins turn it off under **Settings → Telemetry**. That page also says when the server can't send at all (no `DATABASE_URL`). The setting is stored in the database and takes effect on the next hourly check.
+Admins turn it off under **Settings → Security & privacy → Telemetry**. That page also says when the server can't send at all (no `DATABASE_URL`). The setting is stored in the database and takes effect on the next hourly check.
 
 ## Files
 

@@ -67,8 +67,8 @@ export class BotPolicy {
     return this.kind === "private-chat"
   }
 
-  /** The bot's private memory (Hindsight, test services). Both kinds are owner-only. */
-  get hasMemory() {
+  /** Test services are available only in owner chats and automations. */
+  get allowsTestServices() {
     return this.kind === "private-chat" || this.kind === "automation"
   }
 

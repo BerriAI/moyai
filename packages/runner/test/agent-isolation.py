@@ -97,34 +97,49 @@ with tempfile.TemporaryDirectory(dir="/workspace") as workspace, tempfile.Tempor
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { access, writeFile } from "node:fs/promises"
+import { access, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { pathToFileURL } from "node:url"
 import { resetAgent } from "/app/packages/runner/dist/agent-isolation.js"
-import { createWorkspaceBundle, extractWorkspaceBundle, restoreNativeState } from "/app/packages/runner/dist/workspace.js"
+import { createWorkspaceBundle, extractWorkspaceBundle, extractWorkspaceStream, restoreNativeState, streamBundle } from "/app/packages/runner/dist/workspace.js"
 const workspace = process.argv[1]
 const exec = promisify(execFile)
 const agent = (command, ...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", command, ...args])
 const sessionFile = "/home/moyai-agent/.codex/sessions/conversation.jsonl"
+const copilotSession = "/home/moyai-agent/.copilot/session-state/conversation/state.json"
+const copilotConfig = "/home/moyai-agent/.copilot/config.json"
 const alice = randomBytes(32).toString("base64url")
 const bob = randomBytes(32).toString("base64url")
-await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions")
-await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json")
+await agent("/usr/bin/mkdir", "-p", "/home/moyai-agent/.codex/sessions", "/home/moyai-agent/.copilot/session-state/conversation")
+await agent("/usr/bin/touch", sessionFile, "/home/moyai-agent/.codex/auth.json", copilotSession, copilotConfig)
 await writeFile(join(workspace, "shared.txt"), "shared work")
 await resetAgent({ preserveHome: true })
 await agent("/usr/bin/test", "-f", sessionFile)
-await createWorkspaceBundle(workspace, [".codex"], async bundle => {
+await createWorkspaceBundle(workspace, [".codex", ".copilot"], async bundle => {
   const { stdout } = await exec("tar", ["-tzf", bundle.path])
-  assert.doesNotMatch(stdout, /conversation.jsonl|auth.json/)
+  assert.doesNotMatch(stdout, /conversation.jsonl|auth.json|state.json|config.json/)
+  assert.equal(stdout.split("\\n")[0], ".moyai-private-native-state-v1")
   await resetAgent()
   assert.equal(await restoreNativeState(bundle, bob), false)
   await assert.rejects(agent("/usr/bin/test", "-e", sessionFile))
   assert.equal(await restoreNativeState(bundle, alice), true)
   await agent("/usr/bin/test", "-f", sessionFile)
+  await agent("/usr/bin/test", "-f", copilotSession)
   await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
+  await assert.rejects(agent("/usr/bin/test", "-e", copilotConfig))
   const restored = process.argv[2]
   await extractWorkspaceBundle(restored, bundle, true)
   await access(join(restored, "shared.txt"))
+  await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
+  await rm(join(restored, "shared.txt"))
+  await resetAgent()
+  const result = await streamBundle(pathToFileURL(bundle.path).href, new Set(), body => extractWorkspaceStream(restored, body, alice))
+  assert.equal(result.nativeRestored, true)
+  assert.equal(result.bytes, bundle.bytes)
+  await access(join(restored, "shared.txt"))
+  await agent("/usr/bin/test", "-f", sessionFile)
+  await assert.rejects(agent("/usr/bin/test", "-e", "/home/moyai-agent/.codex/auth.json"))
   await assert.rejects(access(join(restored, ".moyai-private-native-state-v1")))
 }, undefined, alice)
 await resetAgent()
@@ -238,7 +253,7 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { openAttachment } from "/app/packages/runner/dist/attachments.js"
-import { checkoutChanges, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
+import { checkoutChanges, exportLocalHandoff, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "/app/packages/runner/dist/session-git.js"
 import { createWorkspaceBundle } from "/app/packages/runner/dist/workspace.js"
 const root = process.argv[1]
 const exec = promisify(execFile)
@@ -251,6 +266,22 @@ assert.equal((await workspaceRepositories(root, "repo")).repositories[0]?.dirty,
 assert.ok(await checkoutChanges(root, "repo"))
 assert.match((await workspaceFilePatch(root, "repo", "tracked")).toString(), /changed-again/)
 const checkout = join(root, "repo")
+const gitInCheckout = (...args) => exec("/usr/local/bin/moyai-agent-isolation", ["exec", "/usr/bin/git", ...args], { cwd: checkout })
+const base = (await gitInCheckout("rev-parse", "HEAD")).stdout.trim()
+const branch = (await gitInCheckout("branch", "--show-current")).stdout.trim()
+await gitInCheckout("add", "tracked")
+await gitInCheckout("-c", "user.name=Example", "-c", "user.email=example@example.test", "commit", "-qm", "local change")
+const commit = (await gitInCheckout("rev-parse", "HEAD")).stdout.trim()
+const objects = join(checkout, ".git", "objects")
+await agent("/usr/bin/chmod", "0700", objects)
+try {
+  await assert.rejects(readFile(join(objects, commit.slice(0, 2), commit.slice(2))), { code: "EACCES" })
+  const patch = await exportLocalHandoff(root, { path: "repo", repository: "example/repo", branch, base, commit })
+  const lines = patch.toString().split(String.fromCharCode(10))
+  assert.ok(lines.includes("-initial") && lines.includes("+changed-again"))
+} finally {
+  await agent("/usr/bin/chmod", "0755", objects)
+}
 const privateDir = join(root, "runner-only")
 await mkdir(privateDir, { mode: 0o700 })
 const privateFile = join(privateDir, "file")

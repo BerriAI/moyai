@@ -13,7 +13,7 @@ import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import { SESSION_GIT_TIMEOUTS } from "@moyai/shared"
 import { createRunnerApp } from "./index.js"
-import { parseGitStatus, pushWorkspaceBranch, rebaseWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
+import { parseGitStatus, pushDeniedMessage, pushWorkspaceBranch, rebaseWorkspaceBranch, withIsolatedGitObjects, workspaceFilePatch, workspaceRepositories } from "./session-git.js"
 
 it("reads porcelain branch and worktree status, including detached HEAD", () => {
   assert.deepEqual(parseGitStatus([
@@ -22,6 +22,19 @@ it("reads porcelain branch and worktree status, including detached HEAD", () => 
   ].join("\0")), { branch: "feature/docs", upstream: "origin/feature/docs", ahead: 2, dirty: true })
   assert.deepEqual(parseGitStatus("# branch.head (detached)\0"),
     { branch: null, upstream: null, ahead: null, dirty: false })
+})
+
+it("explains push denials with the cause and sanitized GitHub remote lines", () => {
+  assert.equal(pushDeniedMessage("remote: Permission to BerriAI/litellm.git denied to octo.\nfatal: unable to access 'https://x-access-token:ghs_secret@relay/api/internal/git/BerriAI/litellm.git/': The requested URL returned error: 403"),
+    "GitHub denied the push: the credential lacks Contents write (push) access to this repository. GitHub said: Permission to BerriAI/litellm.git denied to octo.")
+  assert.equal(pushDeniedMessage("fatal: unable to access 'http://relay/': The requested URL returned error: 403"),
+    "GitHub denied the push: the push credential was refused (it may lack Contents write access, or this turn's GitHub grant expired).")
+  const protectedBranch = pushDeniedMessage("remote: error: GH006: Protected branch update failed for refs/heads/feature.\r\nremote: - Changes must be made through a pull request. See https://docs.github.com/x\n! refs/heads/feature [remote rejected] (protected branch hook declined)")
+  assert.match(protectedBranch, /^GitHub denied the push: the branch is protected\. GitHub said: error: GH006: Protected branch update failed for refs\/heads\/feature\. - Changes must be made through a pull request\. See <url>$/)
+  const rule = pushDeniedMessage(`remote: error: GH013: Repository rule violations found for refs/heads/feature.\nremote: token ghp_abcdef123 Bearer xyz x-access-token:abc\nremote: ${"a".repeat(400)}`)
+  assert.match(rule, /^GitHub denied the push: a repository rule blocked the push\. GitHub said: error: GH013/)
+  assert.doesNotMatch(rule, /ghp_|xyz|abc\b/)
+  assert.ok(rule.endsWith("...") && rule.length < 400)
 })
 
 it("pushes a new commit from a shallow checkout through the isolated object store", async t => {
@@ -705,6 +718,61 @@ esac
   `, cwd], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` } })
 
   assert.equal(stdout.trim(), "503")
+})
+
+it("distinguishes a missing HEAD from a transient HEAD lookup failure during handoff export", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "moyai-handoff-head-"))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  execFileSync("git", ["init", "-b", "main"], { cwd, stdio: "pipe" })
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/example/project.git"], { cwd })
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(cwd, "real-git"))
+  await writeFile(join(cwd, "git"), `#!/bin/sh
+case " $* " in
+  *" rev-parse "*" HEAD^{commit} "*) exit "$(cat "$(dirname "$0")/head-exit")" ;;
+  *) exec "$(dirname "$0")/real-git" "$@" ;;
+esac
+`, { mode: 0o700 })
+  for (const [exit, status] of [["1", "409"], ["128", "503"]]) {
+    await writeFile(join(cwd, "head-exit"), exit)
+    const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      const { exportLocalHandoff } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+      const sha = "a".repeat(40)
+      await exportLocalHandoff(process.argv[1], { path: ".", repository: "example/project", branch: "main", base: sha, commit: sha })
+        .catch(error => console.log(error.statusCode))
+    `, cwd], { env: { ...process.env, PATH: `${cwd}:${process.env.PATH}` } })
+    assert.equal(stdout.trim(), status)
+  }
+})
+
+it("exports a committed diff that outlasts the workspace scan budget", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "moyai-handoff-slow-"))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim()
+  const commit = (message: string) => git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", message)
+  git("init", "-b", "main")
+  git("remote", "add", "origin", "https://github.com/example/project.git")
+  await writeFile(join(cwd, "notes.txt"), "base\n")
+  git("add", "notes.txt")
+  commit("Base")
+  const base = git("rev-parse", "HEAD")
+  await writeFile(join(cwd, "notes.txt"), "handoff\n")
+  git("add", "notes.txt")
+  commit("Change")
+  const head = git("rev-parse", "HEAD")
+  await symlink(execFileSync("which", ["git"]).toString().trim(), join(cwd, "real-git"))
+  await writeFile(join(cwd, "git"), `#!/bin/sh
+case " $* " in
+  *" diff "*" --full-index "*) sleep ${SESSION_GIT_TIMEOUTS.scanMs / 1000 + 0.1} ;;
+esac
+exec "${cwd}/real-git" "$@"
+`, { mode: 0o700 })
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    const { exportLocalHandoff } = await import(${JSON.stringify(new URL("./session-git.ts", import.meta.url).href)})
+    const [root, base, commit] = process.argv.slice(1)
+    const patch = await exportLocalHandoff(root, { path: ".", repository: "example/project", branch: "main", base, commit })
+    console.log(patch.toString())
+  `, cwd, base, head], { env: { ...process.env, PATH: `${cwd}:${process.env.PATH}` } })
+  assert.match(stdout, /^\+handoff$/m)
 })
 
 async function startGitHttpRelay(repoRoot: string, repository: string, capability: string) {

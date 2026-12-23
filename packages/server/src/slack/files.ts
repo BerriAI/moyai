@@ -268,18 +268,36 @@ async function upload(
 ) {
   const input = await readMetadata(stream, length)
   const { filename, requestId, text, ...target } = input
-  const { publisher, channel, threadTs, check } = await access.fileTarget(target)
+  const resolved = await access.fileTarget(target)
+  const { channel, threadTs, check } = resolved
+  let { publisher } = resolved
   const span = trace.getActiveSpan()
   span?.setAttributes({ "moyai.session_id": access.sessionId, "moyai.run_id": access.runId })
   const receipt = await access.once("file:" + requestId, { channel, threadTs, filename, size, text }, async () => {
     span?.setAttribute("moyai.slack.upload_stage", "ticket")
-    const ticket = await publisher.client.files.getUploadURLExternal({ filename, length: size }).catch(error => {
-      // Bots added before file sharing need their owner to approve the new permissions.
-      if (publisher.managed && error instanceof WebAPIPlatformError && error.data.error === "missing_scope") {
-        throw new SlackAccessDenied("bot_update_required", "Update this bot in Slack before sharing files.")
+    const requestTicket = () => publisher.client.files.getUploadURLExternal({ filename, length: size })
+    // A bot added before file sharing lacks the new scopes even though our
+    // flags said otherwise. Moyai manages its app: record the stale flag,
+    // repair with the owner's stored authorization, and retry. The second pass
+    // covers a token that rotated (without gaining scopes) before the repair,
+    // which skips the stale-flag record on the first pass. Every other error
+    // keeps its own handling (rate limits, transfer faults).
+    let ticket!: Awaited<ReturnType<typeof requestTicket>>
+    for (let repairs = 0; ; repairs++) {
+      try {
+        ticket = await requestTicket()
+        if (repairs) span?.setAttribute("moyai.slack.file_repair", "repaired")
+        break
+      } catch (error) {
+        if (!publisher.managed || !(error instanceof WebAPIPlatformError) || error.data.error !== "missing_scope") throw error
+        span?.setAttribute("moyai.slack.file_repair", "started")
+        if (repairs >= 2 || !await access.repairFilePublisher(publisher.client.token)) {
+          span?.setAttribute("moyai.slack.file_repair", "failed")
+          throw new SlackAccessDenied("bot_update_required", "Update this bot in Slack before sharing files.")
+        }
+        ({ publisher } = await access.fileTarget(target))
       }
-      throw error
-    })
+    }
     if (!ticket.ok || !ticket.file_id) throw new Error("Slack did not accept the upload.")
     const url = slackUrl(ticket.upload_url, "/upload/")
     const init = {

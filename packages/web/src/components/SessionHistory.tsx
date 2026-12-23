@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitPullRequest, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
+import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
@@ -102,9 +102,9 @@ export function filterHistoryRows(rows: Row[], term: string) {
 }
 
 export type OrganizationAction =
-  | { kind: "New folder" }
-  | { kind: "Rename folder" | "Delete folder"; folder: SessionFolder }
-  | { kind: "Rename session" | "Move to folder"; session: Session }
+  | { kind: "New project" }
+  | { kind: "Rename project" | "Delete project"; folder: SessionFolder }
+  | { kind: "Rename session" | "Move to project"; session: Session }
   | { kind: "Sync with Slack"; session: Session }
 
 export function SlackSyncAction({ session, isSlack, onAction }: {
@@ -135,6 +135,19 @@ function ActionsMenu({ name, children }: { name: string; children: React.ReactNo
   </DropdownMenu.Root>
 }
 
+// Mirrors GitHub: an open PR wins, then merged, then closed.
+const prStates = {
+  open: { Icon: GitPullRequest, label: "open" },
+  merged: { Icon: GitMerge, label: "merged" },
+  closed: { Icon: GitPullRequestClosed, label: "closed" },
+} as const
+
+function pullRequestState(pullRequests: Session["pullRequests"]) {
+  if (!pullRequests?.length) return undefined
+  if (pullRequests.some(pr => pr.status === "open")) return "open"
+  return pullRequests.some(pr => pr.status === "merged") ? "merged" : "closed"
+}
+
 function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
   row: Row; child?: boolean
 }) {
@@ -142,6 +155,8 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
   useMinuteClock() // Re-render each minute; rowState reads the current time itself.
   const { tone, label } = rowState(session, sent)
   const prs = session.pullRequests?.length ?? 0
+  const prState = pullRequestState(session.pullRequests)
+  const PrIcon = prState ? prStates[prState].Icon : GitPullRequest
   const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />
   return <div className="sidebar-session" data-tone={tone}>
     <button className="sidebar-session-link" onClick={() => onOpen(session.id)}
@@ -155,8 +170,9 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
         <time className="session-state" data-tone={tone} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
         {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
-        {prs > 0 && <span className="session-prs" aria-label={`${prs} pull request${prs === 1 ? "" : "s"}`}>
-          <GitPullRequest size={12} aria-hidden />{prs}</span>}
+        {prState && <span className="session-prs" data-state={prState}
+          aria-label={`${prs} pull request${prs === 1 ? "" : "s"}, ${prStates[prState].label}`}>
+          <PrIcon size={12} aria-hidden />{prs}</span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
     </button>
@@ -167,7 +183,7 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
     {/* Only the owner organizes, renames or deletes a session. */}
     {!session.sharedBy && <ActionsMenu name={title}>
       <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
-      <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to folder", session })}><FolderInput size={15} />Move to folder</DropdownMenu.Item>
+      <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}><FolderInput size={15} />Move to project</DropdownMenu.Item>
       <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
       <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
     </ActionsMenu>}
@@ -185,12 +201,12 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
         <span title={folder.name}>{folder.name}</span><small>{rows.length}</small>
       </button>
       <ActionsMenu name={folder.name}>
-        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Rename folder", folder })}><Pencil size={15} />Rename folder</DropdownMenu.Item>
-        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Delete folder", folder })}><Trash2 size={15} />Delete folder</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Rename project", folder })}><Pencil size={15} />Rename project</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Delete project", folder })}><Trash2 size={15} />Delete project</DropdownMenu.Item>
       </ActionsMenu>
     </div>
     {open && <div className="folder-history">
-      {rows.length ? <DayGroups rows={rows} unlabeled {...actions} /> : <p>Choose “Move to folder” on a session to add it here.</p>}
+      {rows.length ? <DayGroups rows={rows} unlabeled {...actions} /> : <p>Choose “Move to project” on a session to add it here.</p>}
     </div>}
   </>
 }
