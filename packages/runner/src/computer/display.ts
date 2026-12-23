@@ -45,7 +45,7 @@ export class Display {
   private accessDir?: string
   readonly env: Record<string, string>
 
-  private constructor(readonly dir: string) {
+  private constructor(readonly dir: string, private readonly helpers: Set<number>) {
     this.env = {
       HOME: dir, PATH: process.env.PATH!, LANG: "C.UTF-8", DISPLAY: ":99",
       XAUTHORITY: join(dir, "Xauthority"), XDG_RUNTIME_DIR: dir,
@@ -53,8 +53,8 @@ export class Display {
     }
   }
 
-  static async start() {
-    const display = new Display(await mkdtemp(join(tmpdir(), "moyai-desktop-")))
+  static async start(helpers = new Set<number>()) {
+    const display = new Display(await mkdtemp(join(tmpdir(), "moyai-desktop-")), helpers)
     try {
       const { env } = display
       if (agentIsolation) {
@@ -69,9 +69,9 @@ export class Display {
         await chmod(env.XAUTHORITY, 0o640)
       }
       await removeStaleDisplayLock()
-      const xvfb = await display.spawn("Xvfb", [
+      const xvfb = await display.launch("Xvfb", [
         env.DISPLAY, "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-auth", env.XAUTHORITY,
-      ], false)
+      ])
       await display.launch("dbus-daemon", ["--session", "--nofork", `--address=${env.DBUS_SESSION_BUS_ADDRESS}`])
       if (agentIsolation) {
         env.AT_SPI_BUS_ADDRESS = `unix:path=${join(display.accessDir!, "a11y")}`
@@ -120,15 +120,15 @@ export class Display {
     }
   }
 
-  async launch(name: string, args: string[]) {
-    await this.spawn(name, args, false)
+  private async launch(name: string, args: string[]) {
+    return this.spawn(name, args, false, "ignore", this.helpers)
   }
 
   async launchAgentApp(name: string, args: string[], stderr: "ignore" | "inherit" = "ignore") {
     return this.spawn(name, args, agentIsolation, stderr)
   }
 
-  private async spawn(name: string, args: string[], isolated: boolean, stderr: "ignore" | "inherit" = "ignore") {
+  private async spawn(name: string, args: string[], isolated: boolean, stderr: "ignore" | "inherit" = "ignore", helpers?: Set<number>) {
     const command = isolated ? isolatedHarness(name, args) : { executable: name, args }
     const child = spawn(command.executable, command.args, {
       env: isolated ? { ...this.env, DBUS_SESSION_BUS_ADDRESS: "disabled:" } : this.env,
@@ -136,6 +136,11 @@ export class Display {
     })
     this.children.set(child, isolated)
     child.once("close", () => this.children.delete(child))
+    const pid = child.pid
+    if (helpers && pid !== undefined) {
+      helpers.add(pid)
+      child.once("exit", () => helpers.delete(pid))
+    }
     await once(child, "spawn")
     return child
   }

@@ -4,6 +4,7 @@ import { setImmediate } from "node:timers/promises"
 import { trace } from "@opentelemetry/api"
 import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
+import { AccountError } from "../auth/accounts.js"
 import { loadConfig, type AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import type { AutomationScheduler } from "../routes/automations.js"
@@ -324,6 +325,16 @@ describe("gateway model metadata", () => {
 })
 
 describe("gateway model catalog cache", () => {
+  it("reports a failed discovery instead of default models when the caller needs the real list", async t => {
+    const gateway = new LiteLLMGateway(loadConfig({ LITELLM_API_BASE: "https://gateway.example.test/v1", LITELLM_API_KEY: "sk-test" }))
+    let models: Array<{ id: string }> | undefined
+    t.mock.method(globalThis, "fetch", async () => models ? Response.json({ data: models }) : new Response(null, { status: 500 }))
+    assert.ok((await gateway.listModels()).length)
+    await assert.rejects(gateway.listModels(undefined, undefined, undefined, { fallback: false }), /Unable to load models/)
+    models = []
+    assert.deepEqual(await gateway.listModels(undefined, undefined, undefined, { fallback: false }), [])
+  })
+
   it("does not cache a catalog fallback when its metadata waiter times out", { timeout: 5000 }, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] })
     let resolveMetadata!: (response: Response) => void
@@ -490,6 +501,28 @@ describe("auto router discovery", () => {
 })
 
 describe("gateway MCP registry", () => {
+  it("reads the remote connector catalog and degrades to undefined without one", async (t) => {
+    const paths: string[] = []
+    const fetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      paths.push(String(input))
+      return Response.json({ servers: [{ name: "GitHub", category: "Developer tools", icon: "github", url: "https://api.example/mcp", auth_type: "oauth2" }] })
+    })
+    assert.deepEqual(await new LiteLLMGateway(config).listMcpCatalog(), [
+      { name: "GitHub", category: "Developer tools", icon: "github", url: "https://api.example/mcp", authType: "oauth2" },
+    ])
+    assert.deepEqual(paths, ["https://gateway.example/v1/mcp/discover?deployment_mode=remote"])
+    fetch.mock.mockImplementation(async () => new Response("Not found", { status: 404 }))
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => { throw new Error("gateway down") })
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => Response.json({ detail: "unexpected" }))
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => { throw new AccountError("Sign in with your password.", 403) })
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+    fetch.mock.mockImplementation(async () => { throw new SignInRequired() })
+    assert.equal(await new LiteLLMGateway(config).listMcpCatalog(), undefined)
+  })
+
   it("distinguishes an empty registry from a failed request", async (t) => {
     t.mock.method(globalThis, "fetch", async () => Response.json([]))
     assert.deepEqual(await new LiteLLMGateway(config).listMcpServers(), [])

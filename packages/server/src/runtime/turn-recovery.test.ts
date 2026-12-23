@@ -13,6 +13,8 @@ import { loadConfig } from "../config.js"
 import { PostgresStore, type SessionCommand } from "../db/store.js"
 import { DISABLED_HARNESSES_KEY } from "../harness-policy.js"
 import { SessionOrchestrator } from "./lifecycle.js"
+import type { SandboxProvider } from "./opensandbox.js"
+import type { CheckpointStorage } from "./storage.js"
 
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 const reader = new class extends MetricReader {
@@ -37,7 +39,10 @@ async function terminalMetrics() {
 // surface only as timing-dependent timeouts in the full Temporal suite.
 async function fixture(
   t: TestContext, runner: (req: { method?: string; url?: string }, respond: (status: number, body: unknown) => void) => void,
-  options: { taskOrigin?: { parentRunId: string | null }; oom?: boolean; temporal?: boolean } = {},
+  options: {
+    taskOrigin?: { parentRunId: string | null }; oom?: boolean; temporal?: boolean; supportsPreparedMcpAttach?: boolean
+    sandbox?: Partial<SandboxProvider>; storage?: Partial<CheckpointStorage>
+  } = {},
 ) {
   const database = `moyai_recovery_${randomUUID().replaceAll("-", "")}`
   const admin = new pg.Pool({ connectionString: databaseUrl })
@@ -70,7 +75,10 @@ async function fixture(
   await once(server, "listening")
   t.after(() => { server.closeAllConnections(); server.close() })
   const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`
-  const runnerAccess = t.mock.fn(async () => ({ gatewayBaseUrl: `${endpoint}/v1`, gatewayApiKey: "test-key", teamId: null }))
+  const gatewayMcpToken = options.supportsPreparedMcpAttach ? randomUUID() : undefined
+  const runnerAccess = t.mock.fn(async (): Promise<{
+    gatewayBaseUrl: string; gatewayApiKey: string; teamId: null; gatewayMcpToken?: string
+  }> => ({ gatewayBaseUrl: `${endpoint}/v1`, gatewayApiKey: "test-key", teamId: null, gatewayMcpToken }))
 
   const sessions = new SessionOrchestrator(
     loadConfig({ DATABASE_URL: isolatedUrl.toString(), MOYAI_TEMPORAL_ENABLED: String(options.temporal ?? true) }),
@@ -81,12 +89,14 @@ async function fixture(
       checkActivity: async () => ({
         activeTurns: 0, backgroundProcesses: 0, canRelease: true, canStartTurn: true,
         writerEpoch: 1, sessionId: null, turnAdmissionScope: "scope-1",
+        supportsPreparedMcpAttach: options.supportsPreparedMcpAttach,
       }),
       status: () => assert.fail("Unexpected pool status probe"),
       close: async () => {},
       ...(options.oom && { diagnoseFailure: async () => ({ kind: "oom" as const, memoryLimit: "4Gi" }) }),
+      ...options.sandbox,
     },
-    { getUploadUrl: async () => assert.fail("Unexpected upload"), getDownloadUrl: async () => assert.fail("Unexpected download") } as never,
+    { getUploadUrl: async () => assert.fail("Unexpected upload"), getDownloadUrl: async () => assert.fail("Unexpected download"), ...options.storage },
     {
       login: undefined,
       runnerAccess,
@@ -119,7 +129,7 @@ async function fixture(
   await store.appendEvent(session.id, run.id, "user_message", { text: run.prompt, userId: session.userId, taskOrigin: options.taskOrigin })
   const turn: SessionCommand = { id: run.id, sessionId: session.id, runId: run.id, kind: "turn" }
   await store.enqueue(turn, session.userId, null)
-  return { store, sessions, session, run, turn, requests, runnerAccess, isolatedUrl }
+  return { store, sessions, session, run, turn, requests, runnerAccess, isolatedUrl, endpoint }
 }
 
 it("hands off a turn interrupted mid-stream by worker shutdown and resumes after its saved cursor", { skip: !databaseUrl }, async t => {
@@ -318,6 +328,151 @@ it("recovers an admitted turn but fences it rather than replaying it if the runn
     ])
   }
 })
+
+// Replays prod trace 288fa4f4fb677161a8b1b8f657f45c08: a checkpoint still mutating the
+// workspace overlaps a submitted turn's recovery. With a typed busy conflict the turn
+// retries with its reservation intact instead of failing "Runner result unavailable".
+it("retries a recovered turn whose runner reports a busy checkpoint and admits it afterwards", { skip: !databaseUrl }, async t => {
+  let busy = true
+  const conflict = { error: "The workspace is busy with a checkpoint or restore. Retry once it completes.", code: "RUNNER_BUSY", reason: "resetting" }
+  const { store, sessions, run, turn, requests } = await fixture(t, (req, respond) => {
+    if (busy) return respond(409, conflict)
+    if (req.method === "GET") return respond(404, {})
+    respond(200, { type: "complete", text: "Admitted after checkpoint." })
+  })
+  await store.claimTurn(run.id, randomUUID())
+  await store.markSubmitted(run.id, "scope-1", false)
+
+  await assert.rejects(sessions.recoverTurn(turn, new AbortController().signal), /busy/i)
+  const pending = await store.getRun(run.id)
+  assert.equal(pending?.status, "running")
+  assert.equal(pending?.finishedAt, null, "a busy conflict must not fail the turn")
+  assert.equal(await store.hasCommand(turn), true)
+
+  busy = false
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  const finished = await store.getRun(run.id)
+  assert.equal(finished?.status, "completed")
+  assert.equal(finished?.error, null)
+  assert.deepEqual(requests.map(request => request.split("?")[0]), [
+    `GET /turns/${run.id}/events`,
+    `GET /turns/${run.id}/events`, "POST /turns",
+  ], "exactly one resubmission, only after the runner proved nothing was admitted")
+})
+
+it("does not fence a busy turn after preparing MCP", { skip: !databaseUrl }, async t => {
+  let prepared = false
+  const { store, sessions, run, turn, requests } = await fixture(t, (req, respond) => {
+    if (req.url === "/acp/prepared-mcp-attach" && req.method === "POST") {
+      prepared = true
+      return respond(200, { attached: true, servers: ["gateway-mcp"] })
+    }
+    if (req.url === "/acp/prepared-mcp-attach") return respond(200, { ok: true })
+    if (req.method === "GET") return respond(404, {})
+    if (prepared) {
+      prepared = false
+      return respond(409, { code: "RUNNER_BUSY", reason: "resetting" })
+    }
+    respond(200, { type: "complete", text: "Admitted after checkpoint." })
+  }, { supportsPreparedMcpAttach: true })
+
+  await assert.rejects(sessions.recoverTurn(turn, new AbortController().signal), /busy/i)
+  assert.equal((await store.getRun(run.id))?.status, "running")
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  assert.equal((await store.getRun(run.id))?.status, "completed")
+  assert.deepEqual(requests.map(request => request.split("?")[0]), [
+    "POST /acp/prepared-mcp-attach", "POST /turns",
+    `GET /turns/${run.id}/events`, "POST /turns",
+  ])
+})
+
+// The same sequence with a genuine stale-writer conflict must keep fencing: the
+// reservation is gone, so the turn fails without any replay attempt.
+it("still fences a recovered turn whose runner reservation genuinely changed", { skip: !databaseUrl }, async t => {
+  const { store, sessions, run, turn, requests } = await fixture(t, (req, respond) => {
+    if (req.method === "GET") return respond(404, {})
+    if (req.url?.endsWith("/interrupt")) return respond(200, { ok: true })
+    respond(409, { error: "Runner turn admission scope changed", code: "STALE_WRITER" })
+  })
+  await store.claimTurn(run.id, randomUUID())
+  await store.markSubmitted(run.id, "scope-1", false)
+
+  await sessions.recoverTurn(turn, new AbortController().signal)
+  const finished = await store.getRun(run.id)
+  assert.equal(finished?.status, "failed")
+  assert.match(finished?.error ?? "", /runner result unavailable/i)
+  assert.equal(await store.hasCommand(turn), false)
+  assert.deepEqual(requests.map(request => request.split("?")[0]), [
+    `GET /turns/${run.id}/events`, "POST /turns", `POST /turns/${run.id}/interrupt`,
+  ])
+})
+
+for (const [scenario, competing, staleReplay] of [
+  ["by retiring the binding for the next turn", false, false],
+  ["without retiring a competing run's binding", true, false],
+  ["on the events route without resubmitting the turn", false, true],
+] as const) {
+  it(`recovers a rejected admission scope ${scenario}`, { skip: !databaseUrl }, async t => {
+    const checkpoint = "checkpoints/last-success.tar.gz"
+    const downloads: string[] = []
+    const released: unknown[] = []
+    const competingRunId = `run-${randomUUID()}`
+    const scopeMismatch = { code: "STALE_WRITER", reason: "admission_scope_mismatch" }
+    const { store, sessions, session, run, turn, requests, endpoint } = await fixture(t, (req, respond) => {
+      if (req.url === "/replacement/turns") return respond(200, { type: "complete", text: "Restored." })
+      if (req.url?.endsWith("/interrupt")) return respond(200, { ok: true })
+      if (req.method === "GET") {
+        if (staleReplay) return respond(409, scopeMismatch)
+        const finish = () => respond(404, {})
+        if (competing) {
+          void store.withSession(session.id, tx => tx.createRun({
+            ...run, id: competingRunId, operationKey: randomUUID(),
+          })).then(finish)
+        } else finish()
+        return
+      }
+      respond(409, scopeMismatch)
+    }, {
+      sandbox: {
+        allocate: async () => ({ sandboxId: "sandbox-2", endpoint: `${endpoint}/replacement`, fromWarmPool: false, profile: session.runtimeProfile }),
+        release: async (id, url, owner) => { released.push([id, url, owner]) },
+      },
+      storage: { getDownloadUrl: async key => { downloads.push(key); return `${endpoint}/restore` } },
+    })
+    await store.updateSession(session.id, {
+      latestCheckpointKey: checkpoint, checkpointNativeSessionId: "checkpoint-native", nativeSessionId: "unsaved-native",
+    })
+
+    await assert.rejects(sessions.recoverTurn(turn, new AbortController().signal), /disconnect/i)
+    await sessions.recoverTurn(turn, new AbortController().signal)
+    const failed = await store.getRun(run.id)
+    assert.equal(failed?.status, "failed")
+    assert.match(failed?.error ?? "", /runner result unavailable/i)
+    const rejectedRequests = ["POST /turns", `GET /turns/${run.id}/events`]
+    if (!staleReplay) rejectedRequests.push("POST /turns")
+    assert.deepEqual(requests.map(request => request.split("?")[0]), rejectedRequests)
+    const current = await store.getSession(session.id)
+    if (competing) {
+      assert.equal((await store.getRun(competingRunId))?.status, "running")
+      assert.equal(current?.sandboxId, run.sandboxId)
+      assert.deepEqual(released, [])
+      return
+    }
+
+    assert.equal(current?.sandboxId, null)
+    assert.equal(current?.sandboxEndpoint, null)
+    assert.equal(current?.latestCheckpointKey, checkpoint)
+    assert.equal(current?.nativeSessionId, "checkpoint-native")
+    assert.deepEqual(released, [[run.sandboxId, endpoint, session.id]])
+    const next = await sessions.startTurn({ sessionId: session.id, userId: session.userId, prompt: "Continue from checkpoint" })
+    await sessions.recoverTurn({ ...turn, id: next.run.id, runId: next.run.id }, new AbortController().signal)
+    const completed = await store.getRun(next.run.id)
+    assert.equal(completed?.status, "completed")
+    assert.equal(completed?.sandboxId, "sandbox-2")
+    assert.deepEqual(downloads, [checkpoint])
+    assert.deepEqual(requests.slice(rejectedRequests.length), ["POST /replacement/turns"])
+  })
+}
 
 it("persists the completed delegated result without continuing a disabled parent", { skip: !databaseUrl }, async t => {
   const { store, sessions, session, run, turn, requests } = await fixture(t, (_req, respond) =>

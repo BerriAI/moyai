@@ -3,24 +3,26 @@ import { SpanStatusCode, trace } from "@opentelemetry/api"
 import { serveMcp } from "@moyai/shared/mcp-http"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
-import { BotSchema, GitHubRepoName, OpenSessionPullRequest } from "@moyai/shared"
+import { BotSchema, GitRepoName, OpenSessionPullRequest } from "@moyai/shared"
 import type { AppConfig } from "../config.js"
 import type { Store } from "../db/store.js"
 import { GitHubAccessError, type GitHubAccess } from "../github.js"
 import { isActiveDirectoryUser } from "../auth/accounts.js"
 import { usesDirectory } from "../auth/auth.js"
 import { activeCredentialGrant } from "../credentials/grants.js"
+import { applyEdit } from "../runtime/bot-access.js"
 import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { withSpan } from "../telemetry.js"
-import { registerGitHubTools } from "./github-tools.js"
+import { actAsGitHubApp, githubToolErrorResult, githubToolFailure, registerGitHubTools } from "./github-tools.js"
 
 const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
+const prWriteDenialReasons = new Set(["repo_write_denied", "app_not_installed", "app_missing_contents_write", "user_lacks_push"])
 const openPullRequestInputSchema = {
   path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
-  repository: GitHubRepoName.describe("GitHub repository in owner/name format"),
+  repository: GitRepoName.describe("Repository from .moyai/repositories.json: GitHub owner/name, or GitLab host/group/project"),
   branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
   commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
   title: z.string().trim().min(1).max(256).describe("Pull request title"),
@@ -129,8 +131,8 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
           span.setAttribute("moyai.pull_request.failure_reason", result.code)
           span.setAttribute("moyai.pull_request.error_class", "CredentialHandoffRequired")
           span.setStatus({ code: SpanStatusCode.ERROR, message: result.code })
-          return { isError: true, structuredContent: { code: result.code, actionId: result.actionId },
-            content: [{ type: "text", text: "The original requester must start a fresh turn before this operation can continue." }] }
+          return { ...githubToolErrorResult("open_pull_request", result.code),
+            structuredContent: { code: result.code, actionId: result.actionId } }
         }
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
@@ -140,12 +142,15 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
             "moyai.pull_request.error_class": "GitHubAccessError",
             "moyai.pull_request.status_code": error.statusCode,
           })
+          if (error.reason && prWriteDenialReasons.has(error.reason)) {
+            span.setAttribute("moyai.pull_request.repository", input.repository)
+          }
           if (error.upstream) {
             span.setAttribute("moyai.pull_request.upstream_error_class", error.upstream.errorClass)
             if (error.upstream.statusCode !== undefined) span.setAttribute("moyai.pull_request.upstream_status_code", error.upstream.statusCode)
           }
           span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${error.statusCode}` })
-          return { isError: true, content: [{ type: "text", text: error.message }] }
+          return githubToolFailure("open_pull_request", error)
         }
         const className = error instanceof Error ? error.constructor?.name : "NonError"
         const name = error instanceof Error && !prErrorClasses.has(className) ? "Error" : className
@@ -155,11 +160,14 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         span.setAttribute("moyai.pull_request.error_class", name)
         span.setStatus({ code: SpanStatusCode.ERROR, message })
         span.recordException({ name, message: code ? `${message}: ${code}` : message })
-        return { isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }] }
+        return githubToolFailure("open_pull_request", error)
       }
     }))
 
-    if (github && grant.repositories?.length) registerGitHubTools(server, github, run.initiatorUserId, grant.repositories)
+    if (github && grant.repositories?.length) {
+      registerGitHubTools(server, grant.githubApp ? actAsGitHubApp(github, run.initiatorUserId, run.id) : github,
+        run.initiatorUserId, grant.repositories)
+    }
 
     // Available only to bot chats with sub-task delegation configured.
     if (run.initiatorUserId === parent.userId && parent.isBotChat && parent.botId && !run.operationKey.startsWith(taskFollowupPrefix)) {
@@ -183,7 +191,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
               const saved = existing.systemPrompt.trim()
               if (saved !== replaces.trim()) return { conflict: saved }
               const updatedAt = new Date(Math.max(Date.now(), Date.parse(existing.updatedAt) + 1)).toISOString()
-              return tx.upsertBot(BotSchema.parse({ ...existing, systemPrompt: instructions, updatedAt }))
+              return tx.upsertBot(BotSchema.parse(applyEdit(existing, { systemPrompt: instructions }, true, updatedAt)))
             })
             if (!result) return { isError: true, content: [{ type: "text", text: "This bot is unavailable." }] }
             if ("conflict" in result) {

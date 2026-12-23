@@ -51,7 +51,7 @@ const installation = {
 }
 
 async function makeRunnerServer(
-  pushError?: { error: string; reason?: string; attempts?: number },
+  pushError?: { status?: number; error: string; reason?: string; checkoutMismatch?: string; attempts?: number },
   rebaseResult?: { status?: number; body: Record<string, unknown> },
 ) {
   const pushBodies: unknown[] = []
@@ -73,9 +73,9 @@ async function makeRunnerServer(
         pushBodies.push(JSON.parse(body))
         const failLimit = pushError?.attempts ?? 1
         const conflict = pushError && pushBodies.length <= failLimit
-          ? { error: pushError.error, reason: pushError.reason }
+          ? { error: pushError.error, reason: pushError.reason, checkoutMismatch: pushError.checkoutMismatch }
           : false
-        res.writeHead(conflict ? 409 : 200, { "content-type": "application/json" })
+        res.writeHead(conflict ? pushError?.status ?? 409 : 200, { "content-type": "application/json" })
         res.end(JSON.stringify(conflict || { ok: true }))
       })
       return
@@ -111,8 +111,11 @@ async function setup(options: {
   concurrentRace?: boolean
   repositoryStatus?: () => number
   repositoryName?: () => string
+  repositoryPushPermission?: () => boolean | undefined
+  managedInstallation?: () => Response
   createStatus?: () => number
-  pushError?: { error: string; reason?: string; attempts?: number }
+  githubResponse?: (path: string, method: string) => Response | undefined
+  pushError?: Parameters<typeof makeRunnerServer>[0]
   rebaseResult?: { status?: number; body: Record<string, unknown> }
 } = {}) {
   const sandboxId = "sandbox-abc"
@@ -178,14 +181,26 @@ async function setup(options: {
   const key = `workspace:github:link:${session.userId}`
   const box = new SecretBox(baseConfigValues.MOYAI_SESSION_SECRET, "moyai-github-v1")
   await store.updateGatewayGrant(key, async () => box.seal(key, { clientId: baseConfigValues.GITHUB_USER_APP_CLIENT_ID, login: "requester", token: scoped }))
+  if (options.managedInstallation) {
+    const appKey = "workspace:github:app"
+    await store.updateGatewayGrant(appKey, async () => box.seal(appKey, {
+      app: { id: 42, slug: "moyai-test", client_id: baseConfigValues.GITHUB_USER_APP_CLIENT_ID,
+        client_secret: baseConfigValues.GITHUB_USER_APP_CLIENT_SECRET, pem },
+      installations: [{ id: installation.id, organization: "Example" }],
+    }))
+  }
 
   const targetOrg = options.foreignRepo ? "ForeignOrg" : "Example"
 
   const github = new GitHubAccess(
-    loadConfig({ ...baseConfigValues, GITHUB_ORGANIZATION: targetOrg }),
+    loadConfig({ ...baseConfigValues, GITHUB_ORGANIZATION: targetOrg, ...(options.managedInstallation ? {
+      GITHUB_APP_ID: undefined, GITHUB_USER_APP_CLIENT_ID: undefined,
+    } : {}) }),
     async (resource, init?) => {
       const path = new URL(String(resource)).pathname
       const method = (init?.method ?? "GET").toUpperCase()
+      const override = options.githubResponse?.(path, method)
+      if (override) return override
       if (method === "PATCH" && path.startsWith("/repos/Example/project/pulls/")) {
         const num = Number(path.split("/").at(-1))
         const body = init?.body ? JSON.parse(String(init.body)) : {}
@@ -201,6 +216,7 @@ async function setup(options: {
       switch (path) {
         case "/repos/Example/project/installation":
           githubCalls.push("installation")
+          if (options.managedInstallation) return options.managedInstallation()
           return Response.json(installation)
         case "/app/installations/17/access_tokens":
           githubCalls.push("grant")
@@ -211,10 +227,14 @@ async function setup(options: {
         case "/repos/Example/project":
           githubCalls.push("repository")
           if (options.repositoryStatus?.() === 401) return new Response(null, { status: 401 })
+          if (options.repositoryStatus?.() === 403) {
+            return Response.json({ message: "Private upstream detail: secondary rate limit" }, { status: 403 })
+          }
+          const push = options.repositoryPushPermission ? options.repositoryPushPermission() : true
           return Response.json({
             id: 7, owner: { login: "Example" }, name: options.repositoryName?.() ?? "project",
             description: null, default_branch: "main", private: true, archived: false,
-            permissions: { push: true },
+            ...(push === undefined ? {} : { permissions: { push } }),
           })
         case "/repos/Example/project/branches/release":
           return Response.json({ name: "renamed-release" })
@@ -269,12 +289,12 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
     ...binding, expires: Date.now() + 60_000,
   })
   const current = internalMcpAccess(config, "delegation", binding)
-  const call = async (token: string, list = false) => {
+  const call = async (token: string, list = false, args: OpenSessionPullRequest = prInput) => {
     const response = await app.inject({
       method: "POST", url: new URL(current.url).pathname,
       headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
       payload: { id: 1, jsonrpc: "2.0", ...(list ? { method: "tools/list" } : {
-        method: "tools/call", params: { name: "open_pull_request", arguments: prInput },
+        method: "tools/call", params: { name: "open_pull_request", arguments: args },
       }) },
     })
     assert.equal(response.statusCode, 200)
@@ -297,8 +317,12 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
   assert.match((await call(requestOnly.token)).content[0].text, /only request a handoff/)
   assert.deepEqual(await call(requestOnly.token), {
     isError: true,
-    content: [{ type: "text", text: "This turn can only request a handoff to the original requester. Retry with asOriginalRequester: true and an explicit baseBranch." }],
+    content: [{ type: "text", text: "Moyai tool error: github.open_pull_request_handoff_only_turn\nGitHub operation failed: handoff_only_turn. This turn can only request a handoff to the original requester. Retry with asOriginalRequester: true and an explicit baseBranch." }],
   })
+  const rejectedHandoff = await call(legacy, false, { ...prInput, handoffId: "f".repeat(64) })
+  assert.equal(rejectedHandoff.isError, true)
+  assert.match(rejectedHandoff.content[0].text,
+    /^Moyai tool error: github\.open_pull_request_legacy_handoff_grant\n.*Start a fresh turn to approve a repository-scoped handoff\.$/)
   assert.equal(githubCalls.length, 0)
   assert.match((await call(legacy)).content[0].text, /\/pull\/42$/)
   assert.equal(pushBodies.length, 1)
@@ -309,6 +333,125 @@ it("honors old delegation grants for OAuth PRs only, including at git relay rede
   await assert.rejects(sessions.credentials.github.gitWrite(relay.capability, prInput.repository, undefined,
     new AbortController().signal), /Connect your GitHub account/)
   assert.equal(githubCalls.includes("installation"), false)
+})
+
+it("tells the agent how to proceed when GitHub does not confirm push access", async t => {
+  let push: boolean | undefined = false
+  const { config, sessions, run, store, github, githubCalls, pushBodies, runnerServer } = await setup({
+    repositoryPushPermission: () => push,
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions, github)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { url, token } = internalMcpAccess(config, "delegation", {
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch, repositories: [prInput.repository],
+  })
+
+  for (push of [false, undefined]) {
+    const response = await app.inject({
+      method: "POST", url: new URL(url).pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+    })
+    assert.equal(response.statusCode, 200)
+    const result = response.json().result
+    assert.equal(result.isError, true)
+    assert.equal(result.content[0].text, "Moyai tool error: github.open_pull_request_repo_write_denied\nGitHub operation failed: repo_write_denied. GitHub did not confirm push access to this repository for your linked account. Ask a repository maintainer to check your write access or open the pull request from your patch. Do not retry until access changes.")
+  }
+  assert.deepEqual(githubCalls, ["repository", "repository"])
+  assert.equal(pushBodies.length, 0)
+})
+
+it("diagnoses managed GitHub App pull request write denials without retrying the write", async t => {
+  let push: boolean | undefined
+  let lookup = () => new Response(null, { status: 404 })
+  const { sessions, run, githubCalls, pushBodies, runnerServer } = await setup({
+    repositoryPushPermission: () => push,
+    managedInstallation: () => lookup(),
+  })
+  t.after(() => { runnerServer.close() })
+  const open = () => sessions.openPullRequestFromRun(run, prInput, [prInput.repository])
+
+  await assert.rejects(open(), {
+    statusCode: 403, reason: "app_not_installed",
+    message: /Moyai administrator or the Moyai GitHub connection owner.*https:\/\/moyai\.example\.com\/api\/github\/install\/start.*GitHub organization owner.*add this repository/,
+  })
+  lookup = () => Response.json({ ...installation, permissions: { contents: "read" } })
+  push = false
+  await assert.rejects(open(), {
+    statusCode: 403, reason: "app_missing_contents_write",
+    message: /Contents: write.*https:\/\/github\.com\/organizations\/Example\/settings\/installations\/17/,
+  })
+  lookup = () => Response.json(installation)
+  await assert.rejects(open(), {
+    statusCode: 403, reason: "user_lacks_push", message: /linked account.*maintainer.*patch/,
+  })
+  lookup = () => new Response(null, { status: 503 })
+  await assert.rejects(open(), { statusCode: 403, reason: "repo_write_denied" })
+  assert.deepEqual(githubCalls, Array.from({ length: 4 }, () => ["repository", "installation"]).flat())
+  assert.equal(pushBodies.length, 0)
+
+  push = true
+  githubCalls.length = 0
+  assert.deepEqual(await open(), { url: "https://github.com/Example/project/pull/42" })
+  assert.equal(githubCalls.includes("installation"), false)
+  assert.equal(pushBodies.length, 1)
+})
+
+it("records the repository only on linked pull request write denials", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+
+  let push = false
+  let lookup = () => new Response(null, { status: 404 })
+  const { config, sessions, run, store, runnerServer } = await setup({
+    repositoryPushPermission: () => push,
+    managedInstallation: () => lookup(),
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { url, token } = internalMcpAccess(config, "delegation", {
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch, repositories: [prInput.repository],
+  })
+  const call = async (args = prInput) => {
+    const response = await app.inject({
+      method: "POST", url: new URL(url).pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: args } },
+    })
+    assert.equal(response.statusCode, 200)
+    return response.json().result
+  }
+
+  await call()
+  lookup = () => Response.json({ ...installation, permissions: { contents: "read" } })
+  await call()
+  lookup = () => Response.json(installation)
+  const noPush = await call()
+  assert.equal(noPush.isError, true)
+  assert.match(noPush.content[0].text, /^Moyai tool error: github\.open_pull_request_user_lacks_push\n.*Do not retry until access changes\.$/)
+  lookup = () => new Response(null, { status: 503 })
+  await call()
+  await call({ ...prInput, repository: "Example/other" })
+  push = true
+  await call()
+
+  const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.open_pull_request")
+  assert.deepEqual(spans.map(({ attributes }) => [
+    attributes["moyai.pull_request.failure_reason"], attributes["moyai.pull_request.repository"],
+  ]), [
+    ["app_not_installed", prInput.repository],
+    ["app_missing_contents_write", prInput.repository],
+    ["user_lacks_push", prInput.repository],
+    ["repo_write_denied", prInput.repository],
+    ["repo_outside_grant", undefined],
+    [undefined, undefined],
+  ])
 })
 
 it("checks the requesting and approving scopes before creating, notifying or consuming a handoff", async t => {
@@ -389,7 +532,7 @@ it("traces MCP pull request failures before push and on push conflict without ch
 
   const conflict = await call()
   assert.equal(conflict.isError, true)
-  assert.equal(conflict.content[0].text, `${pushError} (${reason})`)
+  assert.match(conflict.content[0].text, /^Moyai tool error: github\.open_pull_request_non_fast_forward\n.*Update your branch before opening a pull request\.$/)
   assert.ok(!githubCalls.includes("pr-create"))
 
   const success = await call({ ...prInput, commit: "b".repeat(40) })
@@ -402,7 +545,9 @@ it("traces MCP pull request failures before push and on push conflict without ch
   assert.equal(pushBodies.length, 2)
   repositoryStatus = 200
   createStatus = 503
-  assert.equal((await call()).isError, true)
+  const unavailable = await call()
+  assert.equal(unavailable.isError, true)
+  assert.match(unavailable.content[0].text, /^Moyai tool error: github\.open_pull_request_http_503_github_api_error\nGitHub HTTP 503: github_api_error\./)
 
   const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.open_pull_request")
   assert.deepEqual(spans.map(span => span.status), [
@@ -444,6 +589,13 @@ it("traces MCP pull request failures before push and on push conflict without ch
     ["prepare", "github_repository_mismatch", 404, "identity_mismatch", 200],
     ["prepare", "base_branch_not_found", 422, "identity_mismatch", 200],
   ])
+
+  repositoryStatus = 403
+  const limited = await call()
+  assert.equal(limited.isError, true)
+  assert.equal(limited.content[0].text,
+    "Moyai tool error: github.open_pull_request_http_403_github_rate_limited\nGitHub HTTP 403: github_rate_limited.")
+  assert.equal(pushBodies.length, 3)
 })
 
 it("records safe failure reasons for invalid arguments, handoff-required, and pre-MCP rejections", async t => {
@@ -490,6 +642,7 @@ it("records safe failure reasons for invalid arguments, handoff-required, and pr
   })
   assert.equal(handoff.statusCode, 200)
   assert.equal(handoff.json().result.isError, true)
+  assert.match(handoff.json().result.content[0].text, /^Moyai tool error: github\.open_pull_request_credential_handoff_required\n/)
   const handoffSpan = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request" && s.attributes["moyai.pull_request.failure_reason"] === "credential_handoff_required")
   assert.ok(handoffSpan, "must record credential_handoff_required on span")
   assert.equal(handoffSpan.status.code, SpanStatusCode.ERROR)
@@ -556,7 +709,7 @@ it("records a filtered exception for an unexpected MCP pull request failure", as
   })
   assert.equal(response.statusCode, 200)
   assert.deepEqual(response.json().result, {
-    isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }],
+    isError: true, content: [{ type: "text", text: "Moyai tool error: github.open_pull_request_unexpected_error\nGitHub operation failed: unexpected_error. Try again." }],
   })
   const span = exporter.getFinishedSpans().find(span => span.name === "moyai.open_pull_request")
   assert.ok(span)
@@ -600,6 +753,8 @@ it("opens a ready-for-review PR from an active run via the agent tool path", asy
   assert.equal(push.runId, "run-pr-test")
   assert.equal(push.token, undefined)
   assert.match((push.relay as { url: string }).url, /\/api\/internal\/git\/Example\/project\.git$/)
+  assert.equal(typeof push.readCapability, "string")
+  assert.notEqual(push.readCapability, (push.relay as { capability: string }).capability)
   const tracked = await store.getSessionPullRequest(prInput.repository, 42)
   assert.equal(tracked?.sessionId, run.sessionId)
   assert.equal(tracked?.headSha, prInput.commit)
@@ -653,6 +808,74 @@ it("updates the PR targeting the requested base when the head has another open P
   assert.deepEqual(patchBodies.map(patch => patch.number), [99])
 })
 
+it("preserves GitHub rate-limit statuses during PR listing, base lookup, creation and update", async t => {
+  const cases = [
+    { name: "list", method: "GET", suffix: "pulls", response: () => new Response(null, { status: 429 }) },
+    { name: "base lookup", method: "GET", suffix: "branches/release", baseBranch: "release",
+      response: () => new Response(null, { status: 403, headers: { "x-ratelimit-remaining": "0" } }) },
+    { name: "create", method: "POST", suffix: "pulls",
+      response: () => Response.json({ message: "Private upstream detail: secondary rate limit" }, { status: 403 }) },
+    { name: "update", method: "PATCH", suffix: "pulls/99", updateDescription: true,
+      response: () => new Response(null, { status: 429 }) },
+    { name: "ordinary access denial", method: "GET", suffix: "pulls", reason: "github_access_denied",
+      response: () => Response.json({ message: "Private upstream detail: forbidden" }, { status: 403 }) },
+  ]
+  for (const test of cases) {
+    await t.test(test.name, async t => {
+      const upstream = test.response()
+      const { config, sessions, run, store, runnerServer } = await setup({
+        existingPrBase: test.updateDescription ? "main" : undefined,
+        githubResponse: (path, method) => path === `/repos/Example/project/${test.suffix}` && method === test.method
+          ? upstream : undefined,
+      })
+      const app = Fastify()
+      registerDelegation(app, config, store, sessions)
+      t.after(async () => { await app.close(); runnerServer.close() })
+      const { url, token } = internalMcpAccess(config, "delegation", {
+        runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+        sandboxId: run.sandboxId, writerEpoch: run.writerEpoch, repositories: [prInput.repository],
+      })
+      const response = await app.inject({
+        method: "POST", url: new URL(url).pathname,
+        headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+        payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request",
+          arguments: { ...prInput, baseBranch: test.baseBranch, updateDescription: test.updateDescription } } },
+      })
+      assert.equal(response.statusCode, 200)
+      const result = response.json().result
+      assert.equal(result.isError, true)
+      const { status } = upstream
+      const reason = test.reason ?? "github_rate_limited"
+      assert.equal(result.content[0].text,
+        `Moyai tool error: github.open_pull_request_http_${status}_${reason}\nGitHub HTTP ${status}: ${reason}.`)
+    })
+  }
+})
+
+it("gives the agent both bases and retargeting guidance when an existing PR targets a different base", async t => {
+  const { config, sessions, run, store, runnerServer, pushBodies, patchBodies } = await setup({ existingPrBase: "release" })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { url, token } = internalMcpAccess(config, "delegation", {
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch, repositories: [prInput.repository],
+  })
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request",
+      arguments: { ...prInput, baseBranch: "main", updateDescription: true } } },
+  })
+  assert.equal(response.statusCode, 200)
+  const result = response.json().result
+  assert.equal(result.isError, true)
+  assert.match(result.content[0].text,
+    /^Moyai tool error: github\.open_pull_request_existing_pr_base_mismatch\n.*targets release, not main\. Retarget it manually before updating the description\.$/)
+  assert.equal(pushBodies.length, 0)
+  assert.equal(patchBodies.length, 0)
+})
+
 it("does not patch PR metadata on an ordinary agent retry without update_description", async () => {
   const { sessions, run, pushBodies, patchBodies, githubCalls, runnerServer } = await setup({ existingPrBase: "main" })
   after(() => runnerServer.close())
@@ -695,6 +918,66 @@ it("does not PATCH via the duplicate-422 recovery path without explicit update_d
   assert.equal(pushBodies.length, 1, "must push exactly once")
   assert.ok(githubCalls.includes("pr-create"), "POST must have been attempted")
   assert.equal(patchBodies.length, 0, "must not PATCH without explicit opt-in")
+})
+
+it("records a checkout mismatch without changing the checkout conflict reason", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+  const { config, sessions, run, store, runnerServer } = await setup({
+    pushError: { error: "The checkout changed.", reason: "checkout_changed", checkoutMismatch: "checkout_branch" },
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+  })
+  assert.match(response.json().result.content[0].text, /^Moyai tool error: github\.open_pull_request_checkout_changed\n/)
+  const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
+  assert.equal(span?.attributes["moyai.pull_request.push_reason"], "checkout_changed")
+  assert.equal(span?.attributes["moyai.pull_request.checkout_mismatch"], "checkout_branch")
+})
+
+it("reports an oversized push without retrying or publishing a pull request", async t => {
+  const exporter = new InMemorySpanExporter()
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+  provider.register()
+  t.after(async () => { await provider.shutdown(); trace.disable() })
+  const message = "The Git push exceeds Moyai's 64 MiB limit. Fetch the latest base branch if your checkout is stale. If your commits contain large files, remove them from the commits being pushed or share a patch instead."
+  const { config, sessions, run, store, pushBodies, rebaseBodies, githubCalls, runnerServer } = await setup({
+    pushError: { status: 413, error: message, reason: "request_body_limit" },
+  })
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const response = await app.inject({
+    method: "POST", url: new URL(url).pathname,
+    headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+    payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: prInput } },
+  })
+  assert.equal(response.json().result.isError, true)
+  assert.match(response.json().result.content[0].text, /^Moyai tool error: github\.open_pull_request_request_body_limit\n.*remove them from the commits being pushed or share a patch instead\.$/)
+  const span = exporter.getFinishedSpans().find(s => s.name === "moyai.open_pull_request")
+  assert.equal(span?.attributes["moyai.pull_request.stage"], "push")
+  assert.equal(span?.attributes["moyai.pull_request.status_code"], 413)
+  assert.equal(span?.attributes["moyai.pull_request.failure_reason"], "request_body_limit")
+  assert.equal(pushBodies.length, 1)
+  assert.equal(rebaseBodies.length, 0)
+  assert.ok(!githubCalls.includes("pr-create"))
 })
 
 it("rebases and retries with a fresh relay capability when a push fails with non_fast_forward", async t => {

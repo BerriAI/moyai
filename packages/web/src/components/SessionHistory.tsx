@@ -1,7 +1,7 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitPullRequest, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
-import { canSyncToSlack, type Session, type SessionFolder } from "@moyai/shared"
+import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
@@ -62,9 +62,12 @@ export function rowState(session: Session, sent: Date, now = Date.now()): { tone
 }
 
 function displayTitle(title: string, slack: boolean, preview: string) {
-  const clean = slack ? title.replace(/^Slack · /, "").replace(/^\*[^*]+\*\s*\[\d{1,2}:\d{2}\s*[AP]M\]\s*/i, "") : title
-  if (preview && /^(hi|hey|hello|can (we|you) fix this|why did that fail)[?!. ]*$/i.test(clean)) return preview
-  return clean.trim() || preview || title
+  const stripped = slack ? title.replace(/^Slack · /, "").replace(/^\*[^*]+\*\s*\[\d{1,2}:\d{2}\s*[AP]M\]\s*/i, "") : title
+  // Older automatic titles still hold raw Slack markup and URLs.
+  const clean = readableTitle(stripped, 200)
+  const message = preview && readableTitle(preview, 200)
+  if (message && /^(hi|hey|hello|can (we|you) fix this|why did that fail)[?!. ]*$/i.test(clean)) return message
+  return clean || message || title
 }
 
 export const goalStateLabel = { active: "Working", verifying: "Verifying", paused: "Paused", blocked: "Needs attention" } as const
@@ -81,11 +84,12 @@ export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
   return sessions.map(session => {
     const message = session.lastUserMessage
     const sent = new Date(message?.at ?? session.createdAt)
-    const isSlack = slack.has(session.id)
+    const isSlack = Boolean(session.sharedBy) || slack.has(session.id)
     const text = message?.text ?? ""
     const title = session.titleEdited ? session.title : displayTitle(session.title, isSlack, text)
     // An automatic title is usually just the beginning of the first message.
-    const preview = text.startsWith(title.replace(/\s+/g, " ").trim()) ? "" : text
+    const shown = title.replace(/…$/, "").replace(/\s+/g, " ").trim()
+    const preview = text.startsWith(shown) || readableTitle(text, 200).startsWith(shown) ? "" : text
     return { session, isSlack, title, preview, sent, day: date.format(sent), clock: time.format(sent) }
   }).sort((a, b) => b.sent.getTime() - a.sent.getTime() || a.session.id.localeCompare(b.session.id))
 }
@@ -98,9 +102,9 @@ export function filterHistoryRows(rows: Row[], term: string) {
 }
 
 export type OrganizationAction =
-  | { kind: "New folder" }
-  | { kind: "Rename folder" | "Delete folder"; folder: SessionFolder }
-  | { kind: "Rename session" | "Move to folder"; session: Session }
+  | { kind: "New project" }
+  | { kind: "Rename project" | "Delete project"; folder: SessionFolder }
+  | { kind: "Rename session" | "Move to project"; session: Session }
   | { kind: "Sync with Slack"; session: Session }
 
 export function SlackSyncAction({ session, isSlack, onAction }: {
@@ -150,6 +154,7 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       <span className="session-byline">
         <time className="session-state" data-tone={tone} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
+        {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
         {prs > 0 && <span className="session-prs" aria-label={`${prs} pull request${prs === 1 ? "" : "s"}`}>
           <GitPullRequest size={12} aria-hidden />{prs}</span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
@@ -159,12 +164,13 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
       aria-pressed={session.pinned ?? false} onClick={() => onTogglePin(session)}>
       {session.pinned ? <PinOff size={14} /> : <Pin size={14} />}
     </button>
-    <ActionsMenu name={title}>
+    {/* Only the owner organizes, renames or deletes a session. */}
+    {!session.sharedBy && <ActionsMenu name={title}>
       <DropdownMenu.Item onSelect={() => onAction({ kind: "Rename session", session })}><Pencil size={15} />Rename session</DropdownMenu.Item>
-      <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to folder", session })}><FolderInput size={15} />Move to folder</DropdownMenu.Item>
+      <DropdownMenu.Item onSelect={() => onAction({ kind: "Move to project", session })}><FolderInput size={15} />Move to project</DropdownMenu.Item>
       <SlackSyncAction session={session} isSlack={isSlack} onAction={onAction} />
       <DropdownMenu.Item onSelect={() => onDelete(session)}><Trash2 size={15} />Delete session</DropdownMenu.Item>
-    </ActionsMenu>
+    </ActionsMenu>}
   </div>
 }
 
@@ -179,12 +185,12 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
         <span title={folder.name}>{folder.name}</span><small>{rows.length}</small>
       </button>
       <ActionsMenu name={folder.name}>
-        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Rename folder", folder })}><Pencil size={15} />Rename folder</DropdownMenu.Item>
-        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Delete folder", folder })}><Trash2 size={15} />Delete folder</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Rename project", folder })}><Pencil size={15} />Rename project</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => actions.onAction({ kind: "Delete project", folder })}><Trash2 size={15} />Delete project</DropdownMenu.Item>
       </ActionsMenu>
     </div>
     {open && <div className="folder-history">
-      {rows.length ? <DayGroups rows={rows} unlabeled {...actions} /> : <p>Choose “Move to folder” on a session to add it here.</p>}
+      {rows.length ? <DayGroups rows={rows} unlabeled {...actions} /> : <p>Choose “Move to project” on a session to add it here.</p>}
     </div>}
   </>
 }

@@ -4,7 +4,7 @@ import { profileNamePattern, type HarnessEntry, type SessionProfile, type Sessio
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem } from "../v2-api"
 import { HarnessLogo } from "./HarnessLogo"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
 
 export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harnesses, models, modelsError }: {
@@ -34,14 +34,15 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
   }
 
   return <section className="settings-section">
-    <PanelHeader title="Profiles" description="Save a harness and model together and switch to them from the composer or Slack.">
-      <Button disabled={!profiles || busy} onClick={() => { setError(""); setEditing("") }}><Plus size={14} /> New profile</Button>
-    </PanelHeader>
+    <header className="management-heading">
+      <div><h2>Session presets</h2><p>Save a harness and model together to use as your default or pick from the composer or Slack.</p></div>
+      <Button disabled={!profiles || busy} onClick={() => { setError(""); setEditing("") }}><Plus size={14} /> New preset</Button>
+    </header>
     {loadError && <><ErrorNotice>{loadError}</ErrorNotice><Button variant="outline" onClick={onRetry}>Retry</Button></>}
-    {!profiles && !loadError && <p role="status">Loading profiles…</p>}
+    {!profiles && !loadError && <p role="status">Loading presets…</p>}
     {profiles && <>
-      <p className="management-muted">{entries.length} {entries.length === 1 ? "profile" : "profiles"}</p>
-      {entries.length === 0 ? <EmptyState title="No profiles yet" description="Create a profile to reuse your favorite harness and model." /> :
+      <p className="management-muted">{entries.length} {entries.length === 1 ? "preset" : "presets"}</p>
+      {entries.length === 0 ? <EmptyState title="No presets yet" description="Create a preset to reuse your favorite harness and model." /> :
         <div className="settings-card">
           <table className="settings-table">
             <thead><tr><th>Name</th><th>Harness</th><th>Model</th><th>Actions</th></tr></thead>
@@ -62,10 +63,10 @@ export function ProfilesSettings({ profiles, loadError, onChanged, onRetry, harn
       profiles={profiles ?? {}} harnesses={harnesses} models={models} modelsError={modelsError} busy={busy} error={error}
       onClose={() => setEditing(null)} onSave={(name, profile) => change(() => api.saveProfile(name, profile))} />}
     {deleting !== null && <ManagementDialog open onOpenChange={open => { if (!open && !busy) setDeleting(null) }}
-      title={`Delete ${deleting}?`} description="This removes the profile from the web and Slack."
+      title={`Delete preset ${deleting}?`} description="This removes the preset from the web and Slack."
       footer={<>
         <Button variant="outline" disabled={busy} onClick={() => setDeleting(null)}>Cancel</Button>
-        <Button variant="destructive" disabled={busy} onClick={() => void change(() => api.deleteProfile(deleting))}>Delete profile</Button>
+        <Button variant="destructive" disabled={busy} onClick={() => void change(() => api.deleteProfile(deleting))}>Delete preset</Button>
       </>}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
     </ManagementDialog>}
@@ -112,10 +113,10 @@ function ProfileEditor({ name, profile, profiles, harnesses, models, modelsError
   }
 
   return <ManagementDialog open onOpenChange={open => { if (!open && !busy) onClose() }}
-    title={name ? `Edit ${name}` : "New profile"}
+    title={name ? `Edit preset ${name}` : "New preset"}
     footer={<>
       <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-      <Button type="submit" form={formId} disabled={busy}>{overwrites ? "Overwrite profile" : "Save profile"}</Button>
+      <Button type="submit" form={formId} disabled={busy}>{overwrites ? "Overwrite preset" : "Save preset"}</Button>
     </>}>
     <form id={formId} className="settings-card-body" onSubmit={submit}>
       <Field label="Name" hint="Lowercase letters, numbers, hyphens or underscores.">
