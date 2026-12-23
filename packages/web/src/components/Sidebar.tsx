@@ -11,6 +11,7 @@ import type { GatewayAccount } from "./GatewaySignIn"
 import { currentAppearance, setAppearance, subscribeAppearance } from "../appearance"
 import { Field, ManagementDialog } from "./ManagementUI"
 import { filterHistoryRows, historyRows, SessionHistory, type OrganizationAction } from "./SessionHistory"
+import { useRecentFilter } from "./RecentFilter"
 import { BoardSidebarContent } from "./KanbanBoard"
 import { boardTasks, resolveBoardScope, summarizeBoard, type BoardScope } from "./kanbanState"
 import { BotSidebar } from "./BotsPanel"
@@ -203,6 +204,7 @@ export function Sidebar({
   const term = search.trim().toLowerCase()
   const rows = React.useMemo(() => historyRows(sessions, slack), [sessions, slack])
   const results = filterHistoryRows(rows, term)
+  const recentFilter = useRecentFilter(rows, { id: account?.teamId ?? null, name: account?.teamAlias })
   const boardSummary = React.useMemo(
     () => summarizeBoard(boardTasks(sessions, folders, slack), folders),
     [sessions, folders, slack],
@@ -299,7 +301,7 @@ export function Sidebar({
       </label>
       <div className="session-list">
         {!results.length && <p role="status">{term ? "No matching sessions" : "No sessions yet"}</p>}
-        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)}
+        <SessionHistory folders={folders} onAction={setAction} key={term ? "search" : "recent"} rows={results} flat={Boolean(term)} recent={recentFilter}
           selected={activeTab === "sessions" ? activeSessionId : null} onOpen={open} onDelete={setDeleting}
           onTogglePin={session => void onTogglePinSession(session)} />
       </div>

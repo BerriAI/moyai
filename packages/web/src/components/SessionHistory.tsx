@@ -3,6 +3,7 @@ import { DropdownMenu } from "radix-ui"
 import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
+import type { RecentFilterControl } from "./RecentFilter"
 
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
@@ -95,6 +96,8 @@ export function historyRows(sessions: Session[], slack: ReadonlySet<string>) {
 }
 
 type Row = ReturnType<typeof historyRows>[number]
+
+const isWorking = (row: Row) => rowState(row.session, row.sent).tone === "working"
 
 export function filterHistoryRows(rows: Row[], term: string) {
   return term ? rows.filter(({ session, title }) =>
@@ -211,10 +214,12 @@ function FolderGroup({ folder, rows, ...actions }: Actions & { folder: SessionFo
   </>
 }
 
-export function SessionHistory({ rows, folders = [], flat, ...actions }: Actions & {
+export function SessionHistory({ rows, folders = [], flat, recent: recentFilter, ...actions }: Actions & {
   rows: Row[]; flat?: boolean; folders?: SessionFolder[]
+  /** Narrows the Recent group and puts its control on that group's header. Search results ignore it. */
+  recent?: RecentFilterControl
 }) {
-  if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} {...actions} />
+  if (flat || !folders.length) return <DayGroups rows={rows} flat={flat} recent={flat ? undefined : recentFilter} {...actions} />
   const byId = new Map(rows.map(row => [row.session.id, row]))
   const isPinnedBranch = (row: Row): boolean => {
     const seen = new Set<string>()
@@ -226,12 +231,25 @@ export function SessionHistory({ rows, folders = [], flat, ...actions }: Actions
     }
     return false
   }
-  const pinned: Row[] = []
+  // A family with work in progress leaves its folder for the Working group until it settles.
+  const root = (row: Row): string => {
+    const seen = new Set<string>()
+    let current = row
+    for (;;) {
+      seen.add(current.session.id)
+      const parent = current.session.parentSessionId ? byId.get(current.session.parentSessionId) : undefined
+      if (!parent || seen.has(parent.session.id)) return current.session.id
+      current = parent
+    }
+  }
+  const workingRoots = new Set(rows.filter(row => !isPinnedBranch(row) && isWorking(row)).map(root))
+  // Pinned sessions and work in progress lead the list, above the folders.
+  const leading: Row[] = []
   const groups = new Map(folders.map(folder => [folder.id, [] as Row[]]))
   const recent: Row[] = []
   for (const row of rows) {
-    if (isPinnedBranch(row)) {
-      pinned.push(row)
+    if (isPinnedBranch(row) || workingRoots.has(root(row))) {
+      leading.push(row)
       continue
     }
     const group = row.session.folderId && groups.get(row.session.folderId)
@@ -239,9 +257,9 @@ export function SessionHistory({ rows, folders = [], flat, ...actions }: Actions
     else recent.push(row)
   }
   return <>
-    {pinned.length > 0 && <DayGroups rows={pinned} {...actions} />}
+    {leading.length > 0 && <DayGroups rows={leading} {...actions} />}
     {folders.map(folder => <FolderGroup key={folder.id} folder={folder} rows={groups.get(folder.id)!} {...actions} />)}
-    <DayGroups rows={recent} {...actions} />
+    <DayGroups rows={recent} recent={recentFilter} {...actions} />
   </>
 }
 
@@ -270,7 +288,9 @@ function ChildGroup({ parent, rows, ...rowProps }: Actions & { parent: Row; rows
   </div>
 }
 
-function DayGroups({ rows, flat, unlabeled, ...rowProps }: Actions & { rows: Row[]; flat?: boolean; unlabeled?: boolean }) {
+function DayGroups({ rows, flat, unlabeled, recent: recentFilter, ...rowProps }: Actions & {
+  rows: Row[]; flat?: boolean; unlabeled?: boolean; recent?: RecentFilterControl
+}) {
   // Group child sessions under their parent; a child whose parent is not listed stays top-level.
   // Search results stay flat so the displayed order matches the ranked order Enter opens.
   const listed = new Set(rows.map(row => row.session.id))
@@ -297,9 +317,18 @@ function DayGroups({ rows, flat, unlabeled, ...rowProps }: Actions & { rows: Row
     seen.add(id)
     return (children.get(id) ?? []).flatMap(row => [row, ...descendants(row.session.id, seen)])
   }
+  // A session is working while it or a child nested under it is; the rest are recent.
+  const working: Row[] = []
+  const settled: Row[] = []
+  for (const row of recent) {
+    (!flat && [row, ...descendants(row.session.id, new Set())].some(isWorking) ? working : settled).push(row)
+  }
+  const shown = recentFilter ? settled.filter(recentFilter.matches) : settled
   const groups: [string, Row[]][] = [
     ...(pinned.length ? [["Pinned", pinned] as [string, Row[]]] : []),
-    ...(recent.length ? [["Recent", recent] as [string, Row[]]] : []),
+    ...(working.length ? [["Working", working] as [string, Row[]]] : []),
+    // An active filter keeps the header, and its way out, on screen when nothing matches.
+    ...(shown.length || recentFilter?.label ? [["Recent", shown] as [string, Row[]]] : []),
   ]
   const list = (items: Row[]) => items.map(row => {
     const nested = descendants(row.session.id, new Set())
@@ -309,10 +338,15 @@ function DayGroups({ rows, flat, unlabeled, ...rowProps }: Actions & { rows: Row
     </React.Fragment>
   })
   if (unlabeled) return <>{list([...pinned, ...recent])}</>
-  return <>{groups.map(([label, items]) => (
-    <details className="session-day" key={label} open>
-      <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden /></summary>
+  return <>{groups.map(([label, items]) => {
+    const filter = label === "Recent" ? recentFilter : undefined
+    return <details className="session-day" key={label} open>
+      <summary>{label}<small>{items.length}</small><ChevronDown size={12} aria-hidden />
+        {filter?.label && <span className="session-filter-label">{filter.label}</span>}</summary>
+      {filter?.menu}
       {list(items)}
+      {filter && !items.length && <p role="status">No sessions match this filter.{" "}
+        <button className="session-filter-clear" onClick={filter.onClear}>Clear filter</button></p>}
     </details>
-  ))}</>
+  })}</>
 }

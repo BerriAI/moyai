@@ -257,3 +257,52 @@ test("a teammate's session names who started it and offers no owner actions", ()
   assert.match(markup, /Pin session: Fix billing/)
   assert.doesNotMatch(markup, /Actions for/)
 })
+
+test("work in progress gets its own group between Pinned and Recent, and leaves its folder while it runs", () => {
+  const props = { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {} }
+  const pinned = { ...first, id: "pinned", title: "Pinned and running", pinned: true, status: "running" as const }
+  const running = { ...first, id: "running", title: "Deploy the fix", status: "running" as const }
+  const parent = { ...first, id: "parent", title: "Plan the launch" }
+  const child = { ...first, id: "child", title: "Draft the notes", parentSessionId: "parent", status: "running" as const }
+  const idle = { ...first, id: "idle", title: "Old question" }
+  const markup = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows: historyRows([pinned, running, parent, child, idle], new Set()) }))
+  assert.deepEqual([...markup.matchAll(/<summary>(\w+)<small>(\d+)/g)].map(match => `${match[1]} ${match[2]}`), ["Pinned 1", "Working 2", "Recent 1"])
+  const [, pinnedGroup, workingGroup, recentGroup] = markup.split("<summary>")
+  // Pinned wins over Working, and a parent follows its running child into Working.
+  assert.match(pinnedGroup, /Pinned and running/)
+  assert.match(workingGroup, /Deploy the fix/)
+  assert.match(workingGroup, /Plan the launch.*session-children.*Draft the notes/s)
+  assert.match(recentGroup, /Old question/)
+  assert.doesNotMatch(recentGroup, /Plan the launch|Deploy the fix/)
+  // Search results stay one flat list.
+  const search = renderToStaticMarkup(createElement(SessionHistory, { ...props, flat: true, rows: historyRows([running, idle], new Set()) }))
+  assert.doesNotMatch(search, /<summary>Working/)
+
+  const filed = renderToStaticMarkup(createElement(SessionHistory, { ...props, folders: [{ id: "work", name: "Work" }],
+    rows: historyRows([{ ...parent, folderId: "work" }, { ...child, folderId: "work" }, { ...idle, folderId: "work" }], new Set()) }))
+  assert.match(filed.split("folder-link")[0], /<summary>Working<small>1<.*Plan the launch.*Draft the notes/s)
+  assert.match(filed, /folder-link.*<small>1<\/small>/s)
+})
+
+test("the Recent filter narrows only Recent and stays on its header when nothing matches", () => {
+  const props = { selected: null, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {} }
+  const mine = { ...first, id: "mine", title: "My own work" }
+  const theirs = { ...first, id: "theirs", title: "Their request", sharedBy: "Olivia Owner" }
+  const theirsRunning = { ...first, id: "busy", title: "Their running work", sharedBy: "Olivia Owner", status: "running" as const }
+  const rows = historyRows([mine, theirs, theirsRunning], new Set())
+  const control = (matches: (row: (typeof rows)[number]) => boolean) =>
+    ({ matches, label: "Mine", menu: createElement("button", { className: "session-filter" }), onClear() {} })
+  const markup = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, recent: control(row => !row.session.sharedBy) }))
+  assert.match(markup, /<summary>Working<small>1<.*Their running work/s)
+  assert.match(markup, /<summary>Recent<small>1<\/small>.*class="session-filter-label">Mine<\/span><\/summary><button class="session-filter">/s)
+  assert.match(markup, /My own work/)
+  assert.doesNotMatch(markup, /Their request/)
+  const none = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, recent: control(() => false) }))
+  assert.match(none, /<summary>Recent<small>0<.*No sessions match this filter\..*Clear filter/s)
+  // With nothing filtered there is no label, and search ignores the filter.
+  const off = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, recent: { ...control(() => true), label: "" } }))
+  assert.doesNotMatch(off, /session-filter-label|No sessions match/)
+  const search = renderToStaticMarkup(createElement(SessionHistory, { ...props, rows, flat: true, recent: control(() => false) }))
+  assert.match(search, /Their request/)
+  assert.doesNotMatch(search, /session-filter/)
+})
