@@ -32,6 +32,7 @@ final class AppModel {
   @ObservationIgnored private var retryTask: Task<Void, Never>?
   @ObservationIgnored private var pendingCommand: AppCommand?
   @ObservationIgnored private var signInAttempt = 0
+  @ObservationIgnored private var connectAttempt = 0
   private static let retrySeconds: UInt64 = 5
 
   var host: String { origin.flatMap { URL(string: $0)?.host(percentEncoded: false) } ?? "" }
@@ -132,10 +133,15 @@ final class AppModel {
       connectError = "Enter your Moyai address, for example moyai.example.com."
       return
     }
+    connectAttempt += 1
+    let attempt = connectAttempt
     connecting = true
-    defer { connecting = false }
-    guard let configURL = URL(string: "\(next)/api/auth/config"),
-          let reply = await fetch(configURL) else {
+    defer { if attempt == connectAttempt { connecting = false } }
+    var reply: (Data, URLResponse)?
+    if let configURL = URL(string: "\(next)/api/auth/config") { reply = await fetch(configURL) }
+    // Change Server, or a newer connect, makes this reply stale.
+    guard attempt == connectAttempt else { return }
+    guard let reply else {
       connectError = "Couldn’t reach that address. Check it and your connection."
       return
     }
@@ -147,7 +153,8 @@ final class AppModel {
       return
     }
     // An address can redirect to the deployment's main one. Everything after this compares origins, so keep that one.
-    origin = (isMoyai ? response.url.flatMap(ServerURL.origin(of:)) : nil) ?? next
+    // ServerURL.origin(_:) keeps the HTTPS rule, so a redirect can't downgrade to plain HTTP.
+    origin = (isMoyai ? response.url.flatMap { ServerURL.origin($0.absoluteString) } : nil) ?? next
     settings.origin = origin
     load()
   }
@@ -157,6 +164,8 @@ final class AppModel {
   }
 
   func changeServer() async {
+    connectAttempt += 1
+    connecting = false
     browserSignIn.cancel()
     waitingForSignIn = false
     if let origin { await SignInStore.clear(origin: origin) }
@@ -189,11 +198,12 @@ enum SignInStore {
   @MainActor
   static func save(_ cookies: [SignInCookie], origin: String) async {
     await clear(origin: origin)
-    guard let url = URL(string: origin), let host = url.host() else { return }
+    guard let url = URL(string: origin) else { return }
     let store = WKWebsiteDataStore.default().httpCookieStore
     for cookie in cookies {
+      // originURL makes a host-only cookie with no Domain attribute, which `__Host-` cookies require.
       var properties: [HTTPCookiePropertyKey: Any] = [
-        .domain: host, .path: "/", .name: cookie.name, .value: cookie.value, .expires: cookie.expiry,
+        .originURL: url, .path: "/", .name: cookie.name, .value: cookie.value, .expires: cookie.expiry,
         .sameSitePolicy: HTTPCookieStringPolicy.sameSiteLax, HTTPCookiePropertyKey("HttpOnly"): "TRUE",
       ]
       if url.scheme == "https" { properties[.secure] = "TRUE" }
