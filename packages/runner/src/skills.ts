@@ -50,6 +50,9 @@ function hubFailure(status: number, action: "load" | "search") {
   return new SkillsError("skills.hub_unavailable", "Skills Hub could not complete the request. Try again shortly.")
 }
 
+// Writes that fail on the sandbox's own resources, not the archive's layout.
+const SANDBOX_FS_FAILURES = new Set(["ENOSPC", "EDQUOT", "EMFILE", "ENFILE", "ENOMEM", "EIO", "EACCES", "EPERM", "EROFS", "EBUSY", "EAGAIN"])
+
 const instructions = "This workspace has built-in Moyai skills (including moyai-orchestration for managing child sessions and bots) and may also have team skills in LiteLLM. Use search_skills to discover skills and load_skill to read one. Omit the query to browse. If the remote catalog is unavailable, built-in skills still work."
 
 class TurnSkills {
@@ -183,10 +186,11 @@ class TurnSkills {
       })
     } catch (error) {
       if (this.done.signal.aborted || this.signal.aborted) throw error
-      // Local filesystem failures from the save callback (ENOSPC, EMFILE, ...)
-      // carry a syscall; they are the runner's fault, not the publisher's, so
-      // leave them to the generic skills.load_failed fallback.
-      if (error instanceof Error && "syscall" in error) throw error
+      // Sandbox resource failures from the save callback are the runner's
+      // fault and stay on the generic skills.load_failed fallback. Other
+      // filesystem errors (EEXIST path collisions, ENOTDIR, ENAMETOOLONG)
+      // come from the archive's own layout, like its validation failures.
+      if (error instanceof Error && SANDBOX_FS_FAILURES.has(String((error as NodeJS.ErrnoException).code))) throw error
       throw new SkillsError("skills.archive_invalid", "This skill’s archive is invalid. Report this to the skill’s publisher.")
     }
     const { instructions, files } = unpacked
