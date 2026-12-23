@@ -1197,7 +1197,8 @@ if (desktop) document.documentElement.dataset.desktop = desktop.platform
 
 createRoot(document.getElementById("root")!).render(
   <ErrorBoundary onError={error => chunkReloadPending || (isChunkLoadError(error) && reloadOnceOnChunkError(chunkReloadDeps))}>
-    <BrowserRouter>
+    {/* Search fields live in the URL. A deferred route update would drop letters typed before it renders. */}
+    <BrowserRouter useTransitions={false}>
       <Root initialSlack={slackReturn} initialDesktop={desktopRequest} />
     </BrowserRouter>
   </ErrorBoundary>,

@@ -58,7 +58,7 @@ async function mountLibrary(t: TestContext, { wide = true, list }: { wide?: bool
   const container = window.document.querySelector<HTMLElement>("#root")!
   const root = createRoot(container)
   cleanup.push(() => act(async () => root.unmount()))
-  await act(async () => root.render(React.createElement(BrowserRouter, null, React.createElement(QueryClientProvider, { client }, React.createElement(Page)))))
+  await act(async () => root.render(React.createElement(BrowserRouter, { useTransitions: false }, React.createElement(QueryClientProvider, { client }, React.createElement(Page)))))
   const settle = async (done: () => unknown) => {
     for (let i = 0; i < 200 && !done(); i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.ok(done(), container.textContent!)
@@ -98,6 +98,9 @@ test("the library previews a page beside the list and narrows it by section, per
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
   assert.equal(window.location.pathname + window.location.search, "/artifacts/c?q=pa", "a page opened right after typing stays open")
   await type("pag")
+  await type("pa")
+  assert.equal(search().value + window.location.search, "pa?q=pa", "undoing a letter at once sticks")
+  await type("pag")
   await act(async () => window.history.back())
   await settle(() => search().value === "pa")
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)) })
@@ -120,6 +123,7 @@ test("a page without matches moves on to the next one, and a narrow screen opens
   const { container, settle, rows, link, type } = await mountLibrary(t, { wide: false, list: params => {
     if (params.get("view") !== "everyone") return { artifacts: [], next_offset: null }
     offsets.push(params.get("search") + params.get("offset")!)
+    if (params.get("search") === "none") return { artifacts: [], next_offset: null }
     if (params.get("search")) return params.get("offset") === "0" ? { artifacts: [], next_offset: 100 } : { artifacts: [item("y", "ana")], next_offset: null }
     return offsets.length < 3 ? { artifacts: [], next_offset: offsets.length * 100 } : { artifacts: [item("z", "ana")], next_offset: null }
   } })
@@ -131,4 +135,9 @@ test("a page without matches moves on to the next one, and a narrow screen opens
   await type("y")
   await settle(() => rows()[0]?.dataset.artifact === "y")
   assert.deepEqual(offsets.slice(3), ["y0", "y100"], "a search continues past an empty page too")
+  await type("none")
+  await settle(() => /No matching artifacts/.test(container.textContent!))
+  await type("y")
+  assert.match(container.textContent!, /Loading artifacts/, "the last search's empty result does not answer this one")
+  await settle(() => rows()[0]?.dataset.artifact === "y")
 })

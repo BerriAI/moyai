@@ -135,8 +135,9 @@ export function ArtifactLibrary({ route, navigate }: {
         aria-current={route.owner === person.id ? "page" : undefined}><Initials name={person.name} /><span>{person.name}</span></Link>)}
     </SidebarPane>
     <section className="artifact-list" aria-label={owner ? `Artifacts from ${owner.name}` : section[1]} onKeyDown={step}>
-      <LibrarySearch input={input} label={label}
-        search={q => navigate({ ...route, artifactId: null, q }, { replace: true })} />
+      <label className="management-search"><Search size={16} aria-hidden="true" />
+        <input ref={input} type="search" autoComplete="off" aria-label={label} placeholder={label} value={route.q}
+          onChange={event => navigate({ ...route, artifactId: null, q: event.target.value }, { replace: true })} /></label>
       <div className="artifact-rows" ref={list}>
         {rows.map(item => {
           const [group, time] = updated(item.updated_at)
@@ -149,7 +150,7 @@ export function ArtifactLibrary({ route, navigate }: {
         })}
         {library.error ? <ErrorNotice>{errorMessage(library.error)} <Button variant="ghost"
           onClick={() => void (library.isFetchNextPageError ? library.fetchNextPage() : library.refetch())}>Retry</Button></ErrorNotice>
-          : library.isFetching && !library.isPlaceholderData && (!rows.length || library.isFetchingNextPage) ? <p role="status">Loading artifacts…</p>
+          : library.isFetchingNextPage || (!rows.length && (library.isFetching || search !== route.q)) ? <p role="status">Loading artifacts…</p>
           : library.hasNextPage && !library.isPlaceholderData ? <LoadMore key={search + ":" + library.data?.pages} load={() => void library.fetchNextPage()} />
           : !rows.length && <p>{route.q ? "No matching artifacts." : route.owner ? "No artifacts from this person." : section[3]}</p>}
       </div>
@@ -161,27 +162,6 @@ export function ArtifactLibrary({ route, navigate }: {
         onShared: () => void queries.invalidateQueries({ queryKey: ["artifacts"] }) }} />
       : <div className="artifact-viewer" />}
   </div>
-}
-
-/**
- * Keeps its own text because the route renders a moment after the URL changes, which would drop letters typed
- * in between. The URL is always current, so any other change to its query replaces the text.
- */
-function LibrarySearch({ input, label, search }: {
-  input: React.RefObject<HTMLInputElement | null>; label: string; search: (query: string) => void
-}) {
-  const inUrl = () => new URLSearchParams(window.location.search).get("q") ?? ""
-  const [text, setText] = React.useState(inUrl)
-  const sent = React.useRef(text)
-  React.useEffect(() => {
-    if (inUrl() !== sent.current) setText(sent.current = inUrl())
-  })
-  return <label className="management-search"><Search size={16} aria-hidden="true" />
-    <input ref={input} type="search" autoComplete="off" aria-label={label} placeholder={label} value={text}
-      onChange={event => {
-        setText(sent.current = event.target.value)
-        search(event.target.value)
-      }} /></label>
 }
 
 /** People who own the newest pages this person can open, plus the one being filtered on. */
