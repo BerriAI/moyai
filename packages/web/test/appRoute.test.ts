@@ -19,6 +19,7 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     ["/customizations/knowledge", { tab: "customizations", section: "knowledge", q: "" }],
     ["/customizations/knowledge?q=helm", { tab: "customizations", section: "knowledge", q: "helm" }],
     ["/settings/connections?provider=microsoft-teams&view=workspace", { tab: "settings", section: "connections", provider: "microsoft-teams", workspace: true }],
+    ["/settings/connections?provider=onepassword&view=workspace", { tab: "settings", section: "connections", provider: "onepassword", workspace: true }],
     ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
     ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
     ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
@@ -61,6 +62,29 @@ test("former people settings links open the matching tab on People & access", ()
     assert.deepEqual(parseAppRoute(pathname, search), route)
   }
   assert.equal(appRouteUrl(parseAppRoute("/settings/people-and-access", "?tab=unknown")), "/settings/people-and-access")
+})
+
+test("1Password deep links always select its workspace view and leave the old settings pages intact", () => {
+  const canonical = "/settings/connections?provider=onepassword&view=workspace"
+  for (const path of [
+    "/settings/connections?provider=onepassword&view=account",
+    "/connections?provider=onepassword",
+    "/settings/onepassword",
+    "/settings/security-privacy#onepassword",
+    "/settings/security-privacy#onepassword-connection",
+    "/settings/security-privacy?tab=1password",
+    "/settings/security-privacy?section=shared-1password-vaults",
+    "/settings/security-privacy?onepassword",
+    "/settings/secrets#shared-1password-vaults",
+    "/settings/personal-credentials?provider=onepassword",
+  ]) {
+    const url = new URL(path, base)
+    const route = parseAppRoute(url.pathname, url.search, url.hash)
+    assert.deepEqual(route, { tab: "settings", section: "connections", provider: "onepassword", workspace: true }, path)
+    assert.equal(appRouteUrl(route, url), canonical, path)
+  }
+  const url = new URL("/settings/security-privacy?tab=telemetry#targets", base)
+  assert.equal(appRouteUrl(parseAppRoute(url.pathname, url.search, url.hash), url), "/settings/security-privacy#targets")
 })
 
 test("canonicalization handles aliases, invalid values and conflicting parameters", () => {
@@ -184,6 +208,8 @@ test("SSO round-trips the whole app route and consumes it only once", () => {
   assert.equal(consumePendingRoute("/", storage), "/bots")
   savePendingRoute("/settings/cloud-access#targets", storage)
   assert.equal(consumePendingRoute("/", storage), "/settings/security-privacy#targets")
+  savePendingRoute("/settings/security-privacy#onepassword", storage)
+  assert.equal(consumePendingRoute("/", storage), "/settings/connections?provider=onepassword&view=workspace")
   savePendingRoute("/board/?view=active&signin=failed&local", storage)
   assert.equal(consumePendingRoute("/", storage), "/board")
   savePendingRoute("/bots", storage)

@@ -31,6 +31,25 @@
 .connection-copy { display: grid; flex: 1; min-width: 0; }
 .connection-copy strong { font-size: 15px; font-weight: 550; }
 .connection-action { display: flex; align-items: center; gap: 4px; color: var(--ui-muted); font-size: 13px; }
+.onepassword-connection { display: grid; gap: 28px; max-width: 680px; }
+.onepassword-hero { display: flex; align-items: flex-start; gap: 16px; }
+.onepassword-mark {
+  display: grid; place-items: center; width: 52px; height: 52px; flex: 0 0 auto;
+  background: var(--ui-secondary); border: 1px solid var(--ui-border); border-radius: var(--ui-radius);
+}
+.onepassword-kicker { color: var(--ui-muted); font-size: 12px; font-weight: 560; letter-spacing: .06em; text-transform: uppercase; }
+.onepassword-hero h1 { margin-top: 2px; }
+.onepassword-hero h1 + p, .onepassword-card-header p { color: var(--ui-muted); margin-top: 6px; line-height: 1.55; }
+.onepassword-card { border: 1px solid var(--ui-border); border-radius: var(--ui-radius); }
+.onepassword-card-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 16px; padding: 20px; }
+.onepassword-card-header h2 { font-size: 17px; font-weight: 560; }
+.onepassword-status { border: 1px solid var(--ui-border); border-radius: 999px; padding: 3px 9px; }
+.onepassword-vaults { margin: 0 20px; padding: 0; list-style: none; border-block: 1px solid var(--ui-border); }
+.onepassword-vaults li { display: flex; align-items: center; gap: 10px; padding: 11px 0; font-size: 14px; }
+.onepassword-vaults li + li { border-top: 1px solid var(--ui-border); }
+.onepassword-vaults svg { flex: 0 0 auto; color: var(--ui-muted); }
+.onepassword-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 20px 20px; }
+.onepassword-vaults + .onepassword-actions { padding-top: 16px; }
 .settings-card, .settings-card-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .settings-card-footer, .profile-summary, .settings-person { display: flex; align-items: center; gap: 12px; }
 .settings-card-footer { justify-content: flex-end; flex-wrap: wrap; }

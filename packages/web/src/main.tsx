@@ -1111,7 +1111,8 @@ function App({ account, onAccountChange }: {
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
               connections={route.section === "connections" && <Connections provider={route.provider} workspace={route.workspace}
-                admin={isAdmin} allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
+                admin={isAdmin} allowOnePassword={account.mode === "accounts" || account.mode === "litellm" || account.mode === "proxy"}
+                allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
                 githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
                 gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}
               harnesses={harnesses} defaults={defaults}
