@@ -24,9 +24,9 @@ test("parses catalog shapes, drops unsafe URLs and duplicate names", () => {
 })
 
 test("reads which connectors need an admin's OAuth client", () => {
-  const oauth_client = { vendor: "google", vendor_name: "Google", setup_url: "https://vendor.example/setup", scopes: ["mail.read", 4] }
+  const oauth_client = { vendor: "google", vendor_name: "Google", setup_url: "https://vendor.example/setup?tab=oauth#clients", scopes: ["mail.read", 4] }
   const rows = [{ name: "gmail", oauth_client }, { name: "linear" }]
-  const oauthClient = { vendor: "Google", setupUrl: "https://vendor.example/setup", scopes: ["mail.read"] }
+  const oauthClient = { vendor: "Google", setupUrl: "https://vendor.example/setup?tab=oauth#clients", scopes: ["mail.read"] }
   assert.deepEqual(parseCatalogEntries({ servers: rows, oauth_callback_url: "https://gateway.example/callback" }),
     [{ name: "gmail", oauthClient: { ...oauthClient, redirectUri: "https://gateway.example/callback" } }, { name: "linear" }])
   // Members don't get the callback, and neither address may be a script link.

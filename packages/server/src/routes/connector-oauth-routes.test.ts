@@ -215,6 +215,15 @@ describe("connector OAuth routes", () => {
     assert.deepEqual(state.updates, [{ server_id: "gmail-1", credentials: { client_id: "client-1", client_secret: "example-value" } }])
   })
 
+  it("lets only one of two simultaneous saves set the client", async t => {
+    const { call, admin, state } = await moyai(t)
+    state.gmail = { needs_oauth_client: "gmail", credentials: { scopes: ["mail.read"] } }
+    const save = (clientId: string) => call("PUT", "/api/integrations/mcps/gmail-1/oauth-client", admin, { clientId, clientSecret: "example-value" })
+    const saves = await Promise.all([save("client-1"), save("client-2")])
+    assert.deepEqual(saves.map(response => response.statusCode).sort(), [200, 409])
+    assert.equal(state.updates.length, 1)
+  })
+
   it("shows installed servers only when the gateway has no catalog", async t => {
     const { call, admin } = await moyai(t)
     const response = await call("GET", "/api/integrations/mcps", admin)

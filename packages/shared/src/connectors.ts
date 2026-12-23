@@ -76,7 +76,9 @@ function authOf(raw: Record<string, unknown>): string | undefined {
 function oauthClientOf(value: unknown, callback: unknown): CatalogOAuthClient | undefined {
   const client = record(value)
   if (!client) return undefined
-  const setupUrl = publicEndpoint(client.setup_url)
+  // A vendor's console page, not an endpoint, so a query or fragment is fine.
+  const setup = URL.parse(text(client.setup_url) ?? "")
+  const setupUrl = setup?.protocol === "https:" && !setup.username && !setup.password ? setup.href : undefined
   const redirect = text(callback)
   const protocol = redirect && URL.parse(redirect)?.protocol
   return {
