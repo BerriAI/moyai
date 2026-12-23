@@ -127,7 +127,11 @@ export class ConnectorOAuth {
    */
   async begin(userId: string, serverId: string): Promise<string> {
     const server = await this.visibleServer(userId, serverId)
-    if (!server) throw new ConnectorOAuthError("No such connector is available to this account.", 404)
+    if (!server) {
+      throw new ConnectorOAuthError(
+        "Your LiteLLM Gateway account does not have access to this connector, or it was removed. "
+        + "Ask a gateway admin to give your account or team access to it, then use the Connect button again.", 404)
+    }
     if (!mcpAuthTypeNeedsUserOAuth(server.authType)) {
       throw new ConnectorOAuthError("This connector does not use a per-user OAuth sign-in.")
     }

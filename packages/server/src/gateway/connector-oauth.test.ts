@@ -89,7 +89,7 @@ describe("connector OAuth", () => {
       },
     }
     const flow = new ConnectorOAuth(new MemoryStore(), gateway, capture, publicUrl)
-    await assert.rejects(flow.begin("user-1", "missing"), { statusCode: 404 })
+    await assert.rejects(flow.begin("user-1", "missing"), { statusCode: 404, message: /Ask a gateway admin/ })
     await assert.rejects(flow.begin("user-1", "keys-1"), /does not use a per-user OAuth/)
     const location = await flow.begin("user-1", "linear-1")
     assert.match(location, /^https:\/\/provider\.example\/authorize/)
