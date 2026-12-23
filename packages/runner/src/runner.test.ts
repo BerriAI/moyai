@@ -341,6 +341,9 @@ createInterface({ input: process.stdin }).on("line", line => {
       await mkdir(join(srcDir, ".codex/.tmp"), { recursive: true })
       await writeFile(join(srcDir, ".codex/.tmp/cache"), "rebuildable")
       await writeFile(join(srcDir, ".codex/history"), "session")
+      await mkdir(join(srcDir, ".moyai/memories"), { recursive: true })
+      await writeFile(join(srcDir, ".moyai/memories/team.md"), "- Run the bot loop on PRs\n")
+      await writeFile(join(srcDir, ".moyai/repositories.json"), "{}\n")
 
       await bundleAndExtract(srcDir, dstDir, [".codex"])
 
@@ -348,6 +351,8 @@ createInterface({ input: process.stdin }).on("line", line => {
       assert.equal(content, "export const ok = true\n")
       assert.equal(await readFile(join(dstDir, ".codex/history"), "utf8"), "session")
       await assert.rejects(() => access(join(dstDir, ".codex/.tmp")))
+      await assert.rejects(() => access(join(dstDir, ".moyai/memories")))
+      assert.equal(await readFile(join(dstDir, ".moyai/repositories.json"), "utf8"), "{}\n")
       await assert.rejects(() => access(join(dstDir, ".env")))
       await assert.rejects(() => access(join(dstDir, "private.key")))
     } finally {

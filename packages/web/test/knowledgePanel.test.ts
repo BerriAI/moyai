@@ -47,10 +47,15 @@ async function mountKnowledge(
     root.render(React.createElement(KnowledgePanel, nextProps))
   })
   await render(props)
-  for (let i = 0; i < 10 && (container.textContent ?? "").includes("Loading knowledge"); i++) {
+  await settle(() => !(container.textContent ?? "").includes("Loading knowledge"))
+  return { container, render }
+}
+
+// Bounded wait for asynchronous renders; a fixed sleep flakes on loaded CI runners.
+async function settle(done: () => boolean) {
+  for (let i = 0; i < 200 && !done(); i++) {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   }
-  return { container, render }
 }
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
@@ -152,13 +157,10 @@ test("bot-scoped KnowledgePanel distinguishes the bot's own entries from inherit
 
   const toggle = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Show what this bot inherits"))
   assert.ok(toggle)
-  await act(async () => {
-    toggle.click()
-    await new Promise(resolve => setTimeout(resolve, 30))
-  })
-
-  const groups = [...container.querySelectorAll(".knowledge-group h3")].map(el => el.textContent?.trim())
-  assert.deepEqual(groups, ["Saved for Release Bot 1", "Inherited from team and organization 1"])
+  await act(async () => { toggle.click() })
+  const readGroups = () => [...container.querySelectorAll(".knowledge-group h3")].map(el => el.textContent?.trim())
+  await settle(() => readGroups().length === 2)
+  assert.deepEqual(readGroups(), ["Saved for Release Bot 1", "Inherited from team and organization 1"])
   assert.match(container.textContent ?? "", /Inherited/)
 })
 
@@ -182,12 +184,9 @@ test("paginated inherited bot view scopes empty-group copy to the current page",
 
   const toggle = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Show what this bot inherits"))
   assert.ok(toggle)
-  await act(async () => {
-    toggle.click()
-    await new Promise(resolve => setTimeout(resolve, 30))
-  })
-
-  const groups = [...container.querySelectorAll(".knowledge-group h3")].map(el => el.textContent?.trim())
-  assert.deepEqual(groups, ["Saved for Release Bot", "Inherited from team and organization"])
+  await act(async () => { toggle.click() })
+  const readGroups = () => [...container.querySelectorAll(".knowledge-group h3")].map(el => el.textContent?.trim())
+  await settle(() => readGroups().length === 2)
+  assert.deepEqual(readGroups(), ["Saved for Release Bot", "Inherited from team and organization"])
   assert.match(container.textContent ?? "", /No inherited team or organization entries on this page\./)
 })

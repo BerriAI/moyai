@@ -46,7 +46,8 @@ export const SECRET_EXCLUDE_PATTERNS = [
 ]
 
 const ambiguousNames = ["*credentials*", "*secret*"]
-const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp", workspacePreparationState, `${workspacePreparationState}.*`]
+// The server rewrites the sender's saved memories every turn; checkpoints must not keep them.
+const hardExcludes = [...SECRET_EXCLUDE_PATTERNS, ".codex/.tmp", ".moyai/memories", workspacePreparationState, `${workspacePreparationState}.*`]
 const hardExcludeMatchers = hardExcludes.map(pattern => new RegExp(
   "(?:^|/)" + pattern.split("*").map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "(?:/|$)",
 ))
