@@ -82,7 +82,8 @@ export function ArtifactLibrary({ route, navigate }: {
   route: ArtifactRoute; navigate: (route: ArtifactRoute, options?: { replace?: boolean }) => void
 }) {
   const queries = useQueryClient()
-  const { search, owner } = parseQuery(useSettled(route.q) || "")
+  const settled = useSettled(route.q) || ""
+  const { search, owner } = parseQuery(settled)
   const library = useLibrary(owner, search)
   const rows = library.data?.rows ?? []
   const wide = useWide()
@@ -135,8 +136,8 @@ export function ArtifactLibrary({ route, navigate }: {
         })}
         {library.error ? <ErrorNotice>{errorMessage(library.error)} <Button variant="ghost"
           onClick={() => void (library.isFetchNextPageError ? library.fetchNextPage() : library.refetch())}>Retry</Button></ErrorNotice>
-          : library.isFetchingNextPage || (!rows.length && (library.isFetching || search !== route.q)) ? <p role="status">Loading artifacts…</p>
-          : library.hasNextPage && !library.isPlaceholderData ? <LoadMore key={search + ":" + library.data?.pages} load={() => void library.fetchNextPage()} />
+          : library.isFetchingNextPage || (!rows.length && (library.isFetching || settled !== route.q)) ? <p role="status">Loading artifacts…</p>
+          : library.hasNextPage && !library.isPlaceholderData ? <LoadMore key={settled + ":" + library.data?.pages} load={() => void library.fetchNextPage()} />
           : !rows.length && <p>{route.q ? "No matching artifacts." : "Pages you publish or can open will appear here."}</p>}
       </div>
     </section>
@@ -158,7 +159,7 @@ function Row({ item, covers, time, selected, to }: {
     <span className="artifact-row-copy">
       <strong>{item.title}</strong>
       <small>
-        {!item.can_edit && <><span title={item.owner_user_email ?? undefined}>{personName(item.owner_user_id, item.owner_user_email)}</span>·</>}
+        <span title={item.owner_user_email ?? undefined}>{personName(item.owner_user_id, item.owner_user_email)}</span>·
         <Icon size={12} aria-hidden /><span title={item.shared_with.map(person => person.user_email ?? person.user_id).join(", ") || undefined}>{label}</span>
         <time dateTime={item.updated_at ?? undefined}>{time}</time>
       </small>

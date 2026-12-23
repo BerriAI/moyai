@@ -84,8 +84,7 @@ test("the library lists every page in reach and narrows it by search, from: and 
   assert.equal(container.querySelector(".artifact-nav"), null, "the one list needs no sidebar")
   assert.deepEqual(rows().map(row => row.dataset.artifact), ["a", "b", "c", "d"])
   assert.match(rows()[0].textContent!, /ana·Sent to you/)
-  assert.match(rows()[1].textContent!, /bo \+1/)
-  assert.doesNotMatch(rows()[1].textContent!, /me·/, "your own pages skip the byline")
+  assert.match(rows()[1].textContent!, /me·bo \+1/, "every row names its creator")
 
   await act(async () => { rows()[0].dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })) })
   assert.equal(window.location.pathname, "/artifacts/b")
@@ -111,6 +110,8 @@ test("the library lists every page in reach and narrows it by search, from: and 
   await settle(() => rows().length === 1 && rows()[0].dataset.artifact === "c")
   assert.equal(window.location.search, "?q=from%3Abo", "a person is a search filter")
   assert.match(rows()[0].textContent!, /bo·Core/)
+  await type("from:nobody")
+  await settle(() => /No matching artifacts/.test(container.textContent!))
   await type("")
   await settle(() => rows().length === 4)
 })

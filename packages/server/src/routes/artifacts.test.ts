@@ -31,7 +31,8 @@ it("lists every page in reach and narrows it to one owner", async () => {
   })
   const accessible = [page("draft", "me"), page("direct", "ana", { shared_via: { kind: "direct" } }),
     page("team", "bo", { visibility: "team", shared_via: { kind: "team", team_id: "t", team_alias: "Core" } }),
-    page("open", "ana", { visibility: "everyone", in_explore: true })]
+    page("open", "ana", { visibility: "everyone", in_explore: true }),
+    page("no email", "Cy", { owner_user_email: null, shared_via: { kind: "direct" } })]
   let signedOut = false
   const requests: URLSearchParams[] = []
   const app = Fastify()
@@ -47,10 +48,11 @@ it("lists every page in reach and narrows it to one owner", async () => {
   const get = (query: string) => injectAsUser({ id: "reader" } as never, headers => app.inject({ url: "/api/artifacts?" + query, headers }))
   const titles = async (query: string) => (await get(query)).json().artifacts.map((item: { title: string }) => item.title)
 
-  assert.deepEqual(await titles(""), ["draft", "direct", "team", "open"], "everything this person can open, in one list")
+  assert.deepEqual(await titles(""), ["draft", "direct", "team", "open", "no email"], "everything this person can open, in one list")
   assert.deepEqual(await titles("owner=ana"), ["direct", "open"])
   assert.deepEqual(await titles("owner=BO"), ["team"], "owner also matches the email shown in the list")
-  assert.deepEqual(await titles("view=manage"), ["draft", "direct", "team", "open"], "old section links still open the list")
+  assert.deepEqual(await titles("owner=cy"), ["no email"], "ids match regardless of case even without an email")
+  assert.deepEqual(await titles("view=manage"), ["draft", "direct", "team", "open", "no email"], "old section links still open the list")
   signedOut = true
   const expired = await get("")
   assert.deepEqual([expired.statusCode, expired.json().error], [403, "Artifacts are unavailable for this gateway account."])

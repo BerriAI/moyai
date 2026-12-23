@@ -66,7 +66,7 @@ export function registerArtifacts(app: FastifyInstance, config: AppConfig, gatew
         // The owner filter takes the creator's id or the email (or its start) shown in the list.
         const owner = params.owner?.toLowerCase()
         const byOwner = (row: z.infer<typeof summary>) =>
-          !owner || row.owner_user_id === params.owner || row.owner_user_email?.toLowerCase().startsWith(owner)
+          !owner || row.owner_user_id?.toLowerCase() === owner || row.owner_user_email?.toLowerCase().startsWith(owner)
         return { ...page, artifacts: page.artifacts.filter(byOwner) }
       } catch (error) {
         if (error instanceof AccountError) return reply.code(error.statusCode).send({ error: error.message })
