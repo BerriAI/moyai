@@ -28,7 +28,7 @@ const waitClasses = new Set<string>(waitErrorClasses)
 
 const skillsErrorClasses = [
   "skills.access_denied", "skills.not_found", "skills.rate_limited", "skills.hub_unavailable",
-  "skills.archive_invalid", "skills.load_failed",
+  "skills.archive_invalid", "skills.load_failed", "skills.invalid_name",
 ] as const
 export type SkillsErrorClass = typeof skillsErrorClasses[number]
 const skillsClasses = new Set<string>(skillsErrorClasses)

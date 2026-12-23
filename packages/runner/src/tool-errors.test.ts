@@ -46,7 +46,7 @@ it("reads skills error classes for load_skill and search_skills in every tool na
   for (const tool of ["load_skill", "search_skills"]) {
     for (const errorClass of [
       "skills.access_denied", "skills.not_found", "skills.rate_limited",
-      "skills.hub_unavailable", "skills.archive_invalid", "skills.load_failed",
+      "skills.hub_unavailable", "skills.archive_invalid", "skills.load_failed", "skills.invalid_name",
     ]) {
       const { text } = toolErrorContent(errorClass, "safe guidance")
       assert.equal(readToolErrorClass(`mcp__skills__${tool}`, text), errorClass)
