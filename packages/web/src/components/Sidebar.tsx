@@ -2,7 +2,7 @@ import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import {
-  CircleDot, PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
+  PanelsTopLeft, Bot, Columns3, FolderPlus, House, LogOut, Moon, Search, Settings as SettingsIcon, SlidersHorizontal, SquarePen, Sun,
 } from "lucide-react"
 import type { Session, SessionFolder } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
@@ -87,6 +87,14 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
   </>
+}
+
+function DotIcon() {
+  return <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none"
+    stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 3C9 1.6 5.8 3.4 5.2 6.2C2.1 7.1 1 10.9 3 13.5C2.1 16.7 4.7 19.9 8 19.7C10 22.5 14.3 22.5 16.2 19.6C19.7 19.6 22 16.1 20.8 13.1C22.8 10.4 21.2 6.5 18.2 5.9C17.4 3.4 14.5 2 12 3Z" />
+    <path d="M6.7 11q1.8-3 3.6 0m3.4 0q1.8-3 3.6 0M10 14.5q2 2 4 0" />
+  </svg>
 }
 
 function RailButton({ label, active, onClick, children }: {
@@ -269,7 +277,7 @@ export function Sidebar({
             <House size={18} />
           </RailButton>
           <RailButton label={dotLabel} active={dotActive} onClick={openDot}>
-            <CircleDot size={18} />
+            <DotIcon />
           </RailButton>
           {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
