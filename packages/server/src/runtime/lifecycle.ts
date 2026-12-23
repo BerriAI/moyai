@@ -2273,7 +2273,7 @@ export class SessionOrchestrator {
       workspaceInstructions,
       prompt: [
         repositories.promptPrefix, bot?.systemPrompt, preferences,
-        knowledgeFilesPrompt(memories, !!knowledge),
+        knowledgeFilesPrompt(memories),
         knowledge ? "When asked to remember something, save or update it with save_knowledge, not in harness memory files such as ~/.claude/projects/*/memory, which no other session sees. " +
           (bot ? "By default, saved knowledge is shared with everyone who can use this bot." : "Saves go to the person's team by default, or stay personal when they have none. Save personal or organization-wide only when asked.") : undefined,
         // Only on owner-authored turns: follow-up and wake turns don't get the tool.

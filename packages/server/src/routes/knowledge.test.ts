@@ -294,12 +294,12 @@ it("blanks memory files when a later page fails and caps them below the turn bod
   assert.ok(Object.values(failed.files).every(text => text === ""))
   assert.equal(failed.count, 0)
 
-  pages = n => Response.json({ spaces: [personal, team], memories: n <= 20 ? facts(50, "x".repeat(2000)) : [], total: 1000 })
+  pages = n => Response.json({ spaces: [personal, team], memories: n <= 20 ? facts(50, '"\\'.repeat(500)) : [], total: 1000 })
   const big = await knowledgeFiles(store, gateway, session, "owner")
-  const bytes = Object.values(big.files).reduce((sum, text) => sum + Buffer.byteLength(text), 0)
+  // Quotes and backslashes double once the files are JSON-encoded into the /turns body.
+  const bytes = Object.values(big.files).reduce((sum, text) => sum + Buffer.byteLength(JSON.stringify(text)) - 2, 0)
   assert.ok(bytes <= 256 * 1024, `${bytes} bytes`)
   assert.ok(big.count > 0)
   assert.equal(big.count + big.omitted, 1000)
-  assert.match(knowledgeFilesPrompt(big, true) ?? "", /use search_knowledge/)
-  assert.doesNotMatch(knowledgeFilesPrompt(big, false) ?? "", /search_knowledge/)
+  assert.match(knowledgeFilesPrompt(big) ?? "", new RegExp(`${big.omitted} facts did not fit\\.$`))
 })
