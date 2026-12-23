@@ -135,6 +135,7 @@ test("a finished child shows one line with its run time, not its report", () => 
   const html = renderToStaticMarkup(createElement(TaskNotice, { event: result, startedAt: item.taskStartedAt, onOpen: () => {} }))
   assert.match(html, /^<button[^>]*>.*Agent.*“Docs PR”.*finished.*· 5m 42s/)
   assert.doesNotMatch(html, /CHILD REPORT/)
+  assert.match(html, /<strong title="Docs PR">/)
   const failed = renderToStaticMarkup(createElement(TaskNotice, { event: { ...result, payload: { ...result.payload, status: "failed", automationId: "a" } } }))
   assert.match(failed, /^<div[^>]*>.*Automation.*“Docs PR”.*failed/)
   assert.doesNotMatch(failed, /·/)

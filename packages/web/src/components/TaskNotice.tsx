@@ -17,15 +17,16 @@ export function TaskNotice({ event, startedAt, onOpen }: { event: SessionEvent; 
   const running = kind === "task_started"
   const state = running ? "running" : String(payload.status ?? "completed")
   const duration = running ? undefined : taskDuration(startedAt, createdAt)
+  const name = String(payload.title ?? "Untitled")
   const label = <>
     {running && <LoaderCircle size={14} className="spinning" aria-hidden />}
     <span>{payload.automationId ? "Automation" : "Agent"}</span>
-    <strong>“{String(payload.title ?? "Untitled")}”</strong>
+    <strong title={name}>“{name}”</strong>
     <span className={state === "failed" ? "tool-failure" : undefined}>{running ? "started" : OUTCOMES[state] ?? state}</span>
     {duration && <span>· {duration}</span>}
   </>
   if (!onOpen) return <div className="task-notice">{label}</div>
-  return <button type="button" className="task-notice" onClick={onOpen} title="Open session">
+  return <button type="button" className="task-notice" onClick={onOpen}>
     {label}<ChevronRight size={14} aria-hidden />
   </button>
 }
