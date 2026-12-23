@@ -292,6 +292,40 @@ describe("UsageAnalyticsService", () => {
     assert.equal(report.summary.prsMergedCount, 2)
   })
 
+  it("counts subagents started by an automation, at any depth, under automations", async () => {
+    const store = await seedAnalyticsFixture()
+    const spend: Record<string, number> = { "sess-2": 3, "auto-child": 2, "auto-grandchild": 1, "manual-child": 4 }
+    const parents = { "auto-child": "sess-2", "auto-grandchild": "auto-child", "manual-child": "sess-1" }
+    for (const [id, parentSessionId] of Object.entries(parents)) {
+      await store.createSession(makeSession({
+        id, parentSessionId, userId: "user-dev", teamId: "team-infra", createdAt: "2026-04-13T09:00:00.000Z",
+      }))
+    }
+    const spendClient: GatewaySpendFetcher = {
+      async fetchSpend({ sessionIds = [] }) {
+        return {
+          source: "litellm",
+          entries: sessionIds.filter(id => spend[id]).map(sessionId => ({
+            sessionId, userId: null, teamId: null, model: "", provider: "",
+            spendUsd: spend[sessionId], totalTokens: 10, promptTokens: 5, completionTokens: 5,
+            date: "2026-04-13", tags: ["moyai"],
+          })),
+        }
+      },
+    }
+    const service = new UsageAnalyticsService(store, spendClient, () => NOW)
+    const user = { id: "user-admin", email: "admin@example.com", name: "Alice Admin", role: "admin" as const, teamId: "team-core" }
+
+    const report = await service.getUsage(user, { days: 7, scope: "all", refresh: false })
+    const spendByFeature = Object.fromEntries(report.features.map(row => [row.feature, row.spendUsd]))
+    assert.deepEqual(spendByFeature, { bots: 0, sessions: 0, automations: 6, subagents: 4 })
+    assert.equal(report.summary.totalSpendUsd, 10)
+
+    const filtered = await service.getUsage(user, { days: 7, scope: "all", feature: "automations", refresh: false })
+    assert.equal(filtered.summary.totalSpendUsd, 6)
+    assert.deepEqual(filtered.sessions.map(row => row.id).sort(), ["auto-child", "auto-grandchild", "sess-2"])
+  })
+
   it("includes current-window spend from older sessions and classifies bot subagents under subagents", async () => {
     const store = await seedAnalyticsFixture()
     await store.createSession(makeSession({
