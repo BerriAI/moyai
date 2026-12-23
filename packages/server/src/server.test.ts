@@ -1,4 +1,5 @@
 import { workspaceOutput } from "./workspace/output.js"
+import { writeOrganizationInstructions, writeResponsePreference, writeTeamInstructions } from "./response-preferences.js"
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
 import { context, trace } from "@opentelemetry/api"
@@ -2560,6 +2561,41 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.ok(submitted.delegation)
     assert.doesNotMatch(submitted.workspaceInstructions ?? "", /export_local_handoff/)
     assert.equal(submitted.orchestration, undefined)
+  })
+
+  it("applies the sender's saved preferences, not the session owner's", async t => {
+    const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start on the owner's account")
+    const owner = (await server.store.getSession(sessionId))!.userId
+    const participant = crypto.randomUUID()
+    await writeOrganizationInstructions(server.store, "Link the ticket in every pull request.")
+    await writeResponsePreference(server.store, owner, "Reply to me in under 25 words.")
+    await writeResponsePreference(server.store, participant, "Reply to me in French.")
+    await server.store.createUser({
+      id: participant, email: "participant@example.test", name: "Participant", role: "member", teamId: "team-beta",
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    await writeTeamInstructions(server.store, "team-alpha", "Tag the on-call in incident summaries.")
+    await writeTeamInstructions(server.store, "team-beta", "Write summaries in German.")
+    const sent = async (prompt: string, initiator?: { userId: string; source: "web" | "slack" }) => {
+      const { run } = await server.orchestrator.startTurn({ sessionId, userId: owner, teamId: "team-alpha", prompt, initiator })
+      await waitForTurn(sessionId, run.id, "completed")
+      const request = [...runnerRequests.values()].find(turn => turn.prompt.endsWith(prompt))
+      assert.ok(request)
+      assert.match(request.prompt, /organization's admins[^\n]*\nLink the ticket in every pull request\./)
+      return request.prompt
+    }
+    const fromOwner = await sent("Owner asks", { userId: owner, source: "web" })
+    assert.match(fromOwner, /person who sent this message[^\n]*\nReply to me in under 25 words\./)
+    assert.ok(!fromOwner.includes("French"))
+    assert.ok(fromOwner.includes("Tag the on-call") && !fromOwner.includes("German"))
+    const fromParticipant = await sent("Participant asks", { userId: participant, source: "slack" })
+    assert.match(fromParticipant, /person who sent this message[^\n]*\nReply to me in French\./)
+    assert.ok(!fromParticipant.includes("25 words"))
+    assert.ok(fromParticipant.includes("German") && !fromParticipant.includes("Tag the on-call"))
+    const unattended = await sent("Nobody asks")
+    assert.ok(!unattended.includes("person who sent this message"))
+    assert.ok(!unattended.includes("Tag the on-call") && !unattended.includes("German"))
   })
 
   it("retries a failed handoff notice without duplicating the requested action", async t => {

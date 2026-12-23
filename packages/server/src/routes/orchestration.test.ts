@@ -1,4 +1,5 @@
 import { wakePrefix } from "../runtime/tasks.js"
+import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import assert from "node:assert/strict"
 import { createHmac, randomBytes } from "node:crypto"
 import { EventEmitter, once } from "node:events"
@@ -509,6 +510,8 @@ describe("control plane orchestration MCP", () => {
       await fakeRunner.close()
     })
 
+    await writeOrganizationInstructions(store, "Link the ticket in every pull request.")
+    await writeResponsePreference(store, "alex", "Reply to me in under 25 words.")
     const parent = await orchestrator.createSession({ userId: "alex", title: "Parent Orchestrator" })
     await activeRun(store, parent.id, "run-parent")
     const call = toolCaller(app, config, store)
@@ -531,6 +534,9 @@ describe("control plane orchestration MCP", () => {
     const childTurn = turns[0]!
     assert.equal(childTurn.initiatorUserId, "alex")
     assert.ok(childTurn.orchestration)
+    // Nobody sent the child's turn, so it gets the organization's instructions without alex's preferences.
+    assert.match(childTurn.prompt, /Link the ticket in every pull request\./)
+    assert.ok(!childTurn.prompt.includes("25 words"))
     assert.ok(childTurn.sessionLookup)
     assert.ok(childTurn.acpPeerToken)
     const marked = await store.turnStart(childId, created.run.id as string)
@@ -1527,6 +1533,28 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal((await store.getBot(created.body.bot.id))?.name, "stampbot")
     const mine = parseJson((await call("run-alice", undefined, "moyai_api", { method: "GET", path: "/api/bots?scope=mine" })).result)
     assert.deepEqual(mine.body.bots.map((bot: { name: string }) => bot.name), ["stampbot"])
+
+    const invalid = (await call("run-alice", undefined, "moyai_api", { method: "POST", path: "/api/bots", body: {} })).result
+    assert.equal(invalid?.isError, true)
+    assert.match(invalid.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.post\.bots\.400\n/)
+    assert.equal(parseJson(invalid).route, "/api/bots")
+    assert.equal(parseJson(invalid).status, 400)
+
+    const missing = (await call("run-alice", undefined, "moyai_api", {
+      method: "GET", path: "/api/sessions/missing-session?private=query-value",
+    })).result
+    assert.equal(missing?.isError, true)
+    assert.match(missing.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.sessions_id\.404\nGET \/api\/sessions\/:id returned HTTP 404\.$/)
+    assert.equal(parseJson(missing).route, "/api/sessions/:id")
+    assert.equal(parseJson(missing).status, 404)
+    assert.doesNotMatch(JSON.stringify(missing), /missing-session|query-value/)
+
+    const unmatched = (await call("run-alice", undefined, "moyai_api", {
+      method: "GET", path: "/api/unregistered-path?private=query-value",
+    })).result
+    assert.equal(unmatched?.isError, true)
+    assert.match(unmatched.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.unknown\.404\n/)
+    assert.doesNotMatch(JSON.stringify(unmatched), /unregistered-path|query-value/)
 
     for (const [method, path] of [
       ["POST", "/api/internal/orchestration/run-alice"], ["POST", "/api/../api/internal/uploads"],

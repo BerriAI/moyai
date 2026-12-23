@@ -72,6 +72,9 @@ export function registerTeamsRoutes(app: FastifyInstance, config: AppConfig, tea
     routes.post(`${admin}/setup`, { bodyLimit: 1024, ...limited }, async request => {
       const parsed = z.object({ revision: revision.nullable() }).strict().safeParse(request.body)
       if (!parsed.success) throw new WorkspaceError("Refresh Teams settings and try again.")
+      if ((await teams.status()).revision !== parsed.data.revision) {
+        throw new WorkspaceError("Microsoft Teams settings changed. Close setup and refresh the page.", 409)
+      }
       return setup.start(owner(request), parsed.data.revision)
     })
     routes.get(`${admin}/setup/:id`, async request => {

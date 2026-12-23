@@ -21,6 +21,7 @@ export interface GatewayAccount {
   /** Admin-set display name for the team; show it instead of the raw team id when present. */
   teamAlias?: string | null
   sessionPreference?: SessionPreference | null
+  responsePreference?: string | null
   role: UserRole
   signIn: "password" | "sso" | null
   mode: AuthOptions["mode"]
@@ -97,10 +98,10 @@ export function GatewaySignIn({ children }: {
       }
       if (signedIn && !response?.ok) throw new Error()
       if (response?.ok) {
-        const { user, directoryId, teamAlias, sessionPreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
+        const { user, directoryId, teamAlias, sessionPreference, responsePreference, signIn, gatewaySignIn, personalGateway, skillsEnabled, skillsHubUrl } = await response.json()
         if (!isCurrent()) return
         setAccount({
-          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
+          ...user, directoryId: directoryId ?? null, teamAlias: teamAlias ?? null, sessionPreference, responsePreference, signIn, personalGateway, skillsEnabled, skillsHubUrl, mode: config.mode,
           gatewaySignIn: gatewaySignIn ?? config.mode === "litellm",
           canSignOut: config.mode === "accounts" || config.mode === "litellm",
         })

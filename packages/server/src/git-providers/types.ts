@@ -1,4 +1,4 @@
-import type { GitHubRepository, OpenSessionPullRequest } from "@moyai/shared"
+import type { GitHubRepository, OpenSessionPullRequest, PullRequestAction, PullRequestDetails } from "@moyai/shared"
 import type { AuthUser } from "../auth/auth.js"
 
 /**
@@ -83,6 +83,10 @@ export interface ChangeFacet {
     assertActive?: () => Promise<void>, mode?: WriteMode): Promise<{ url: string }>
   /** Parse a change URL this provider produced. */
   urlToRef(url: string): Promise<ChangeRef | undefined> | ChangeRef | undefined
+  /** Everything the pull request panel shows, read with the user's own access where they have it. */
+  review(userId: string, ref: ChangeRef): Promise<PullRequestDetails>
+  /** Merge, close or reopen as the user's own linked account, never the bot or app. */
+  change(userId: string, ref: ChangeRef, action: PullRequestAction): Promise<void>
 }
 
 /** User linking for providers that sign in through a plain OAuth application. */

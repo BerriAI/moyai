@@ -8,6 +8,7 @@ export {
   savePendingRoute,
   type AppRoute,
   type NavTab,
+  type SettingsRoute,
   type SettingsSection,
 } from "../appRoute"
 export {

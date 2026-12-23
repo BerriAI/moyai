@@ -116,13 +116,13 @@ export function ConnectorsPanel({
   const catalogEntry = catalogName ? catalog?.find(entry => connectorKey(entry.name) === connectorKey(catalogName)) : undefined
   return <div className="management-panel">
     <div className="panel-content">
-      <PanelHeader title="Connectors">
-        <Button variant="ghost" size="icon" title="Refresh" aria-label="Refresh connectors"
+      <PanelHeader title="MCPs">
+        <Button variant="ghost" size="icon" title="Refresh" aria-label="Refresh MCP servers"
           onClick={() => void refreshTools()} disabled={toolsLoading}><RefreshCw className={toolsLoading ? "spinning" : undefined} /></Button>
         {actions?.includes("submissions") && <Button variant="outline" onClick={() => show("requests")}>Requests</Button>}
         {actions ? (actions.includes("create") || actions.includes("request")) && <Button onClick={() => show("add")}>
-          <Plus />{actions.includes("create") ? "Add connector" : "Request connector"}</Button>
-          : <Button onClick={() => setGatewayGuideOpen(true)}><Plus />Add connector</Button>}
+          <Plus />{actions.includes("create") ? "Add MCP server" : "Request MCP server"}</Button>
+          : <Button onClick={() => setGatewayGuideOpen(true)}><Plus />Add MCP server</Button>}
       </PanelHeader>
       {notice && <p className="management-muted" role="status">{notice}</p>}
       {actions && dialog === "requests" && <ConnectorReviews done={done} close={() => show(undefined)} canReview={actions.includes("approve")} />}
@@ -130,11 +130,11 @@ export function ConnectorsPanel({
         server={dialog === "edit" ? selectedServer : undefined} request={!actions.includes("create")} done={done} close={() => show(undefined)} />}
       {toolsError && <ErrorNotice>{toolsError}<Button variant="ghost" onClick={() => void refreshTools()}>Retry</Button></ErrorNotice>}
       <div className="management-toolbar">
-        <SearchField value={query} onChange={onQueryChange} placeholder="Search connectors" />
+        <SearchField value={query} onChange={onQueryChange} placeholder="Search MCP servers" />
         <span className="management-muted">Type @ in chat</span>
       </div>
-      {catalog && <h2 className="connector-heading">Your connectors <span className="management-muted">{visibleServers.length}</span></h2>}
-      <section aria-label="Connectors" className="integration-grid" style={catalog ? { marginTop: 0 } : undefined}>
+      {catalog && <h2 className="connector-heading">Your MCP servers <span className="management-muted">{visibleServers.length}</span></h2>}
+      <section aria-label="MCP servers" className="integration-grid" style={catalog ? { marginTop: 0 } : undefined}>
         {visibleServers.map(server => <div key={server.id} className="integration-card">
           <button type="button" className="integration-card-main" onClick={() => setSelectedId(server.id)}>
             <ConnectorIcon name={server.name} logoUrl={server.logoUrl} icon={server.icon} size={22} />
@@ -147,12 +147,12 @@ export function ConnectorsPanel({
             : server.userConnection === "needed" && <span className="integration-connect" data-state="needed">Connect on gateway</span>)}
         </div>)}
         {!visibleServers.length && !toolsError && <p className="management-muted" role="status">
-          {toolsLoading ? "Loading connectors…" : search ? "No matching connectors." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
+          {toolsLoading ? "Loading MCP servers…" : search ? "No matching MCP servers." : catalog ? "Nothing installed yet. Add one from the catalog below." : "No MCP servers available to this account."}
         </p>}
       </section>
       {catalog && <CatalogSection catalog={catalog} search={query} actions={actions} open={setCatalogName} installer={installer} done={installed} />}
 
-      <ManagementDialog open={gatewayGuideOpen} onOpenChange={setGatewayGuideOpen} title="Add connector"
+      <ManagementDialog open={gatewayGuideOpen} onOpenChange={setGatewayGuideOpen} title="Add MCP server"
         description="Register an MCP server in LiteLLM and give your account or team access."
         footer={<>
           <Button variant="ghost" onClick={() => { setGatewayGuideOpen(false); void refreshTools(); onQueryChange("") }}>

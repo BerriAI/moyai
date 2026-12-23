@@ -45,6 +45,9 @@ import type {
   SessionProfiles,
   SessionFolder,
   OpenSessionPullRequest,
+  PullRequestAction,
+  PullRequestDetails,
+  PullRequestRef,
   SessionGitChanges,
   SessionGitStatus,
   SessionWorkspaceFile,
@@ -218,6 +221,8 @@ export const api = {
       method: "PUT", body: JSON.stringify({ action: token ? "save" : "remove", accountId, token, revision }),
     }),
   team: () => req<TeamView>("/api/settings/team"),
+  saveResponsePreference: (accountId: string, text: string | null) =>
+    req<{ responsePreference: string | null }>("/api/me/response-preference", { method: "PUT", body: JSON.stringify({ accountId, text }) }),
   saveSessionPreference: (accountId: string, choice: SessionPreference | null) =>
     req<{ sessionPreference: SessionPreference | null }>("/api/me/session-preference", { method: "PUT", body: JSON.stringify({ accountId, choice }) }),
   updateProfile: (name: string) => req<{ user: MoyaiUser }>("/api/settings/profile", { method: "PATCH", body: JSON.stringify({ name }) }),
@@ -233,6 +238,9 @@ export const api = {
   saveTeamAlias: (teamId: string, alias: string | null) =>
     req<{ team: { id: string; alias: string | null } }>("/api/admin/teams/alias",
       { method: "PUT", body: JSON.stringify({ teamId, alias }) }),
+  saveTeamInstructions: (teamId: string, text: string | null) =>
+    req<{ team: { id: string; instructions: string | null } }>("/api/admin/teams/instructions",
+      { method: "PUT", body: JSON.stringify({ teamId, text }) }),
   createUser: (body: { name: string; email: string; role: UserRole; teamId: string | null; password: string }) =>
     req<{ user: MoyaiUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(body) }),
   updateUser: (id: string, change: { name?: string; role?: UserRole; teamId?: string | null; disabled?: boolean; password?: string }) =>
@@ -266,6 +274,9 @@ export const api = {
   postHogSettings: () => req<PostHogSettingsView>("/api/admin/settings/posthog"),
   savePostHogSettings: (body: { enabled: boolean; host: string; projectKey?: string | null }) =>
     req<PostHogSettingsView>("/api/admin/settings/posthog", { method: "PUT", body: JSON.stringify(body) }),
+  organizationInstructions: () => req<{ text: string | null }>("/api/admin/settings/organization-instructions"),
+  saveOrganizationInstructions: (text: string | null) =>
+    req<{ text: string | null }>("/api/admin/settings/organization-instructions", { method: "PUT", body: JSON.stringify({ text }) }),
   sessionDefaults: () => req<SessionDefaultsView>("/api/admin/settings/session-defaults"),
   saveSessionDefaults: (body: Partial<Pick<SessionDefaultsView, "harnessId" | "modelId">>) =>
     req<SessionDefaultsView>("/api/admin/settings/session-defaults", { method: "PUT", body: JSON.stringify(body) }),
@@ -372,6 +383,10 @@ export const api = {
   previewAccess: (id: string, previewId: string, query: URLSearchParams, signal?: AbortSignal) =>
     req<{ stopped: true } | { stopped: false; origin: string; url: string }>(
       `/api/sessions/${encodeURIComponent(id)}/previews/${encodeURIComponent(previewId)}/access?${query}`, { method: "POST", signal }),
+  pullRequest: (id: string, { repository, number }: PullRequestRef, signal?: AbortSignal) =>
+    req<PullRequestDetails>(`/api/sessions/${id}/pull-request?${new URLSearchParams({ repository, number: String(number) })}`, { signal }),
+  changePullRequest: (id: string, input: PullRequestAction) =>
+    req<{ ok: true }>(`/api/sessions/${id}/pull-request`, { method: "POST", body: JSON.stringify(input) }),
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),

@@ -47,6 +47,8 @@ function bitbucket(): GitProvider {
         const number = Number(/\/pull-requests\/(\d+)$/.exec(url)?.[1])
         return number ? { repo: repo("acme/api"), number } : undefined
       },
+      review: async () => { throw new Error("not used") },
+      change: async () => { throw new Error("not used") },
     },
     webhooks: {
       path: "/hooks/bitbucket",

@@ -12,6 +12,7 @@ import { createAuthenticator, registerProxyApiAuthentication, registerProxyOrigi
 import { Accounts } from "./auth/accounts.js"
 import { registerAuthRoutes } from "./routes/auth.js"
 import { RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, workspacePreparationPayload, type RunnerTurnRequest } from "@moyai/shared"
+import { writeOrganizationInstructions, writeResponsePreference, writeTeamInstructions } from "./response-preferences.js"
 
 const now = Date.parse("2026-12-14T12:00:00Z")
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
@@ -1333,10 +1334,15 @@ describe("organization GitHub App access", () => {
       async checkActivity() { return { activeTurns: 0, backgroundProcesses: 0, canRelease: true, writerEpoch: 1, sessionId: null } },
       status() { return { provider: "warm-endpoints", profile: "portable", warmAvailable: 1, boundActive: 0, totalCapacity: 1 } },
     }, { async getUploadUrl() { return "file:///unused" }, async getDownloadUrl() { return "file:///unused" } }, new LiteLLMGateway(config), github)
+    await writeOrganizationInstructions(store, "Link the ticket in every pull request.")
+    await writeResponsePreference(store, "user-test", "Reply to me in under 25 words.")
+    await writeResponsePreference(store, "user-other", "Reply to me in French.")
+    await writeTeamInstructions(store, "team-alpha", "Tag the on-call in incident summaries.")
+    await writeTeamInstructions(store, "team-beta", "Write summaries in German.")
     const session = await orchestrator.createSession({ userId: "user-test", title: "Review checkout behavior" })
     for (let index = 0; index < 3; index++) {
       if (index > 0) options.clock += 3_600_000
-      const { run } = await orchestrator.startTurn({ sessionId: session.id, userId: "user-test", prompt: "Review checkout behavior", operationKey: `turn-${index}`,
+      const { run } = await orchestrator.startTurn({ sessionId: session.id, userId: "user-test", teamId: "team-alpha", prompt: "Review checkout behavior", operationKey: `turn-${index}`,
         initiator: { source: "web", userId: "user-test" } })
       for (let retry = 0; retry < 100; retry++) {
         if (["completed", "failed"].includes((await store.listRuns(session.id)).find(item => item.id === run.id)?.status ?? "")) break
@@ -1354,6 +1360,13 @@ describe("organization GitHub App access", () => {
       assert.equal(request.env.GITHUB_TOKEN, undefined)
       assert.match(request.prompt, /\.moyai\/repositories\.json/)
       assert.match(request.prompt, /open or update a PR by default/)
+      assert.match(request.prompt, /organization's admins[^\n]*\nLink the ticket in every pull request\./)
+      assert.match(request.prompt, /person who sent this message[^\n]*\nReply to me in under 25 words\./)
+      assert.match(request.prompt, /admins for this person's team[^\n]*\nTag the on-call in incident summaries\./)
+      assert.ok(request.prompt.indexOf("Link the ticket") < request.prompt.indexOf("Tag the on-call"))
+      assert.ok(request.prompt.indexOf("Tag the on-call") < request.prompt.indexOf("under 25 words"))
+      assert.ok(!request.prompt.includes("German"))
+      assert.ok(!request.prompt.includes("French"))
       assert.ok(!request.prompt.includes(relayTokens[index]))
       assert.match(request.workspaceInstructions ?? "", /AGENTS\.md, CLAUDE\.md/)
       assert.match(request.workspaceInstructions ?? "", /use them to do the work rather than giving the user commands to run/)

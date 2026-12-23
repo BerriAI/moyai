@@ -15,7 +15,7 @@ import { internalMcpGrant } from "../runtime/delegation-access.js"
 import type { SessionOrchestrator } from "../runtime/lifecycle.js"
 import { taskFollowupPrefix, wakePrefix } from "../runtime/tasks.js"
 import { withSpan } from "../telemetry.js"
-import { actAsGitHubApp, registerGitHubTools } from "./github-tools.js"
+import { actAsGitHubApp, githubToolErrorResult, githubToolFailure, registerGitHubTools } from "./github-tools.js"
 
 const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
@@ -136,8 +136,8 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
           span.setAttribute("moyai.pull_request.failure_reason", result.code)
           span.setAttribute("moyai.pull_request.error_class", "CredentialHandoffRequired")
           span.setStatus({ code: SpanStatusCode.ERROR, message: result.code })
-          return { isError: true, structuredContent: { code: result.code, actionId: result.actionId },
-            content: [{ type: "text", text: "The original requester must start a fresh turn before this operation can continue." }] }
+          return { ...githubToolErrorResult("open_pull_request", result.code),
+            structuredContent: { code: result.code, actionId: result.actionId } }
         }
         return { content: [{ type: "text", text: result.url }] }
       } catch (error) {
@@ -155,7 +155,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
             if (error.upstream.statusCode !== undefined) span.setAttribute("moyai.pull_request.upstream_status_code", error.upstream.statusCode)
           }
           span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${error.statusCode}` })
-          return { isError: true, content: [{ type: "text", text: error.message }] }
+          return githubToolFailure("open_pull_request", error)
         }
         const className = error instanceof Error ? error.constructor?.name : "NonError"
         const name = error instanceof Error && !prErrorClasses.has(className) ? "Error" : className
@@ -165,7 +165,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
         span.setAttribute("moyai.pull_request.error_class", name)
         span.setStatus({ code: SpanStatusCode.ERROR, message })
         span.recordException({ name, message: code ? `${message}: ${code}` : message })
-        return { isError: true, content: [{ type: "text", text: "Could not open the pull request. Try again." }] }
+        return githubToolFailure("open_pull_request", error)
       }
     }))
 

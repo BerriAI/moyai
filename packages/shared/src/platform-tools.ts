@@ -49,6 +49,12 @@ export const orchestrationToolErrorClasses = [
 ] as const
 export type OrchestrationToolErrorClass = typeof orchestrationToolErrorClasses[number]
 
+export const MOYAI_API_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const
+export const MOYAI_API_ROUTE_SLUG_LIMIT = 64
+export const moyaiApiErrorClassPattern = new RegExp(
+  `^orchestration\\.moyai_api\\.(${MOYAI_API_METHODS.join("|").toLowerCase()})\\.[a-z0-9_]{1,${MOYAI_API_ROUTE_SLUG_LIMIT}}\\.[45]\\d{2}$`,
+)
+
 export interface ResolvedPlatformFeatures {
   version: string
   role: PlatformCallerRole

@@ -79,6 +79,7 @@ import { SlackWorkspace } from "./slack/workspace.js"
 import { GitHubAccess } from "./github.js"
 import { dispatchIssue } from "./github-issues.js"
 import { registerGitHubHook, registerGitHubRoutes } from "./routes/github.js"
+import { dispatchGitHubAutomations } from "./github-automations.js"
 import { providerFactories } from "./git-providers/index.js"
 import type { GitProviderId } from "./git-providers/types.js"
 import { registerGitProviderHook, registerGitProviderRoutes } from "./routes/git-providers.js"
@@ -414,7 +415,15 @@ export async function createServer(deps: ServerDeps = {}): Promise<MoyaiServer> 
   app.addHook("onClose", async () => chats.close())
   registerGitHubRoutes(app, config, github)
   registerGitHubHook(app, config, store, orchestrator.pullRequestEvents, github.connections,
-    (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId))
+    (body, deliveryId) => dispatchIssue(config, store, github, orchestrator, body, deliveryId),
+    (event, body) => dispatchGitHubAutomations({
+      store,
+      trigger: (auto, context) => scheduler.trigger(auto, context, undefined, false, true),
+      repositories: async ownerId => (await github.repositoryCatalog(ownerId)).repositories
+        .filter(repository => !repository.archived).map(repository => repository.fullName),
+      appLogin: async () => { const slug = await github.appSlug(); return slug ? `${slug}[bot]` : null },
+      log: (error, automationId) => app.log.error({ err: error, automationId }, "GitHub event automation trigger failed"),
+    }, event, body))
   for (const id of Object.keys(providerFactories) as GitProviderId[]) {
     const provider = orchestrator.git.registry.get(id)
     registerGitProviderRoutes(app, config, id, provider)
