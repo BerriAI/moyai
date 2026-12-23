@@ -56,7 +56,7 @@ Inside the terminal:
 | `/model` | Choose the model for your next messages |
 | `/open` | Open the session in the browser |
 | `/status` | Show the server, account and session |
-| Ctrl+C twice, Ctrl+D or `/exit` | Quit. The session keeps running, and a message still being sent is delivered first |
+| Ctrl+C twice, Ctrl+D or `/exit` | Quit. The session keeps running |
 
 When a session asks to use a tool, the terminal asks you to allow it once, allow it always, or refuse.
 

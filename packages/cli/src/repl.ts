@@ -93,17 +93,10 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   let modelId = options.modelId
   let stream: AbortController | undefined
   let asking: string | undefined
-  let closed = false
-  /** Messages on their way to the server. Quitting waits for them, so it never cuts one off. */
-  const sending = new Set<Promise<unknown>>()
 
   const show = (lines: Line[]) => screen.print(lines.map(line => line.text))
   const say = (...messages: string[]) => screen.print([...messages.map(message => theme.muted(message)), ""])
-  const fail = (error: unknown) => {
-    const message = theme.danger(error instanceof Error ? error.message : String(error))
-    if (closed) process.stderr.write(`${message}\n`)
-    else screen.print([`${theme.danger(BULLET)} ${message}`, ""])
-  }
+  const fail = (error: unknown) => screen.print([`${theme.danger(BULLET)} ${theme.danger(error instanceof Error ? error.message : String(error))}`, ""])
 
   const screen = new Screen(process.stdin, process.stdout, theme, {
     submit: text => void submit(text).catch(fail),
@@ -221,9 +214,11 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   async function submit(text: string) {
     if (text.startsWith("/")) return command(text)
     show(transcript.sent(text))
-    const delivery = deliver(text).then(refresh, error => { transcript.unsent(text); fail(error) })
-    sending.add(delivery)
-    await delivery.finally(() => sending.delete(delivery))
+    try { await deliver(text) } catch (error) {
+      transcript.unsent(text)
+      throw error
+    }
+    refresh()
   }
 
   async function deliver(text: string) {
@@ -251,12 +246,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   } finally {
     stream?.abort()
     screen.close()
-    closed = true
     process.off("SIGTERM", stop).off("SIGHUP", stop)
-    if (sending.size) {
-      process.stdout.write(`${theme.muted("Sending your last message…")}\n`)
-      await Promise.allSettled(sending)
-    }
     if (session) process.stdout.write(`${theme.muted(`Pick this session up again with: moyai --resume ${session.id}`)}\n`)
   }
 }
