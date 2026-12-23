@@ -76,7 +76,7 @@ const recoveryHints = new Map([
   ["default_branch_head", "Create a feature branch and commit your changes before opening a pull request."],
   ["non_fast_forward", "Update your branch before opening a pull request."],
   ["checkout_changed", "Refresh the checkout's Git status and try again."],
-  ["sandbox_mismatch", "The session workspace changed. Refresh the Git status and try again."],
+  ["sandbox_mismatch", "The request reached a stale session workspace sandbox. Try again shortly, or start a fresh turn if it persists."],
   ["stale_writer", "The session workspace changed. Refresh the Git status and try again."],
   ["push_in_progress", "Another branch push is already in progress. Wait for it to finish and try again."],
   ["run_inactive", "This run is no longer active. Start a fresh turn and try again."],
