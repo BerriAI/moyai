@@ -42,12 +42,13 @@ type ActiveTurn = {
   modelGate?: { holds: number; ready: AbortController }
 }
 
-// A 401 or 403 on a model route means the gateway credential cannot call the
-// model at all (for example a Bedrock bedrock:InvokeModel denial). Nothing
+// A 401 or 403 on a model invocation means the gateway credential cannot call
+// the model at all (for example a Bedrock bedrock:InvokeModel denial). Nothing
 // within the turn can change that, but harnesses treat these statuses as
 // transient and retry, hammering the provider with requests that can only be
 // denied again. After the first denial the relay answers later model calls
-// itself with HTTP 400, which every harness treats as permanent.
+// itself with HTTP 400, which every harness treats as permanent. Catalog reads
+// are exempt: a credential can be refused GET /models yet invoke its model.
 const isPermanentModelDenial = (status: number) => status === 401 || status === 403
 
 async function* tapStream(
@@ -240,7 +241,9 @@ export class AcpRelaySession {
   }
 
   lastGatewayError(): GatewayError | undefined {
-    return this.active?.lastGatewayError
+    // A permanent denial stays the turn's failure cause even when a later
+    // catalog read succeeds and clears the ordinary last-error slot.
+    return this.active?.modelDenied ?? this.active?.lastGatewayError
   }
 
   end(): Promise<void> | undefined {
@@ -547,7 +550,7 @@ export class AcpRelaySession {
       }
       const message = extractErrorMessage(Buffer.concat(captured).toString("utf8"))
       turn.lastGatewayError = { status: response.status, message: message || `HTTP ${response.status}` }
-      if (isPermanentModelDenial(response.status)) turn.modelDenied = turn.lastGatewayError
+      if (method === "POST" && isPermanentModelDenial(response.status)) turn.modelDenied = turn.lastGatewayError
     } else if (body) {
       await pipeline(
         turn.onActivity ? Readable.from(tapStream(body, turn.onActivity)) : Readable.fromWeb(body),
@@ -556,7 +559,7 @@ export class AcpRelaySession {
     } else {
       if (model && !response.ok) {
         turn.lastGatewayError = { status: response.status, message: `HTTP ${response.status}` }
-        if (isPermanentModelDenial(response.status)) turn.modelDenied = turn.lastGatewayError
+        if (method === "POST" && isPermanentModelDenial(response.status)) turn.modelDenied = turn.lastGatewayError
       }
       reply.end()
     }

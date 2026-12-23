@@ -329,8 +329,13 @@ it("binds script requests to the active turn and keeps them off the harness and 
 for (const status of [401, 403]) {
   it(`answers model retries itself after a permanent HTTP ${status} denial`, async t => {
     let upstreamCalls = 0
-    const upstream = createServer((_request, reply) => {
+    const upstream = createServer((request, reply) => {
       upstreamCalls++
+      if (request.method === "GET") {
+        reply.writeHead(200, { "content-type": "application/json" })
+        reply.end(JSON.stringify({ data: [{ id: "m" }] }))
+        return
+      }
       reply.writeHead(status, { "content-type": "application/json" })
       reply.end(JSON.stringify({ error: {
         type: "auth_error",
@@ -366,15 +371,52 @@ for (const status of [401, 403]) {
     assert.equal(anthropicBody.type, "error")
     assert.equal(anthropicBody.error.type, "model_permission_denied")
     assert.equal(upstreamCalls, 1)
+    // A later catalog read passes through and does not erase the turn's failure cause.
+    const catalog = await fetch(session.gatewayUrl + "/models", { signal: AbortSignal.timeout(3000) })
+    assert.equal(catalog.status, 200)
+    await catalog.body?.cancel()
+    assert.equal(session.lastGatewayError()?.status, status)
+    assert.equal((await post("chat/completions")).status, 400)
+    assert.equal(upstreamCalls, 2)
     // A new turn starts clean: a changed grant deserves a fresh attempt.
     session.end()
     session.begin(gateway, [], {}, AbortSignal.timeout(3000))
     const nextTurn = await post("chat/completions")
     assert.equal(nextTurn.status, status)
     await nextTurn.body?.cancel()
-    assert.equal(upstreamCalls, 2)
+    assert.equal(upstreamCalls, 3)
   })
 }
+
+it("does not block model calls after a denied catalog read", async t => {
+  let upstreamCalls = 0
+  const upstream = createServer((request, reply) => {
+    upstreamCalls++
+    if (request.method === "GET") {
+      reply.writeHead(403, { "content-type": "application/json" })
+      reply.end(JSON.stringify({ error: { message: "catalog access denied" } }))
+      return
+    }
+    reply.writeHead(200, { "content-type": "application/json" })
+    reply.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const relay = new AcpRelay()
+  t.after(() => relay.close())
+  const session = relay.open(await relay.listen())
+  session.begin({ url: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`, headers: {} }, [], {}, AbortSignal.timeout(3000))
+  const catalog = await fetch(session.gatewayUrl + "/models", { signal: AbortSignal.timeout(3000) })
+  assert.equal(catalog.status, 403)
+  await catalog.body?.cancel()
+  const completion = await fetch(session.gatewayUrl + "/chat/completions", {
+    method: "POST", headers: { "content-type": "application/json" }, body: '{"model":"m"}',
+    signal: AbortSignal.timeout(3000),
+  })
+  assert.equal(completion.status, 200)
+  await completion.body?.cancel()
+  assert.equal(upstreamCalls, 2)
+})
 
 it("keeps retrying model requests after a transient HTTP 503", async t => {
   let upstreamCalls = 0
