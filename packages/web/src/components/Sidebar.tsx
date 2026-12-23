@@ -1,3 +1,4 @@
+import { buddyTitle } from "./buddyTitle"
 import { dotSessionPrefix, isDotSession } from "@moyai/shared"
 import React from "react"
 import { Dialog, DropdownMenu, Tooltip } from "radix-ui"
@@ -89,11 +90,12 @@ function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onO
   </>
 }
 
-function DotIcon() {
+function BuddyIcon() {
   return <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none"
     stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M12 3C9 1.6 5.8 3.4 5.2 6.2C2.1 7.1 1 10.9 3 13.5C2.1 16.7 4.7 19.9 8 19.7C10 22.5 14.3 22.5 16.2 19.6C19.7 19.6 22 16.1 20.8 13.1C22.8 10.4 21.2 6.5 18.2 5.9C17.4 3.4 14.5 2 12 3Z" />
-    <path d="M6.7 11q1.8-3 3.6 0m3.4 0q1.8-3 3.6 0M10 14.5q2 2 4 0" />
+    <path d="M5 8V6a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v2l-1 10a3 3 0 0 1-3 3H9a3 3 0 0 1-3-3Z" />
+    <path d="M5 8h8l1 7h-3" />
+    <path d="M8.5 12q1-1.6 2 0m4.5 0q1-1.6 2 0" strokeWidth="1.5" />
   </svg>
 }
 
@@ -262,7 +264,7 @@ export function Sidebar({
   const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
   // The mobile sidebar stretches panes to full width; the saved width only applies to the desktop layout.
   const paneStyle = !mobileOpen && paneWidth ? { width: paneWidth } : undefined
-  const dotLabel = dot?.title || (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-dot` : "My Dot")
+  const dotLabel = dot ? buddyTitle(dot, account?.name) : (account?.name ? `${account.name.trim().split(/[\s@]+/)[0].toLowerCase()}-buddy` : "My Buddy")
   const dotActive = activeTab === "sessions" && !!activeSessionId?.startsWith(dotSessionPrefix)
   const navigation = <>
     <Tooltip.Provider delayDuration={260}>
@@ -277,7 +279,7 @@ export function Sidebar({
             <House size={18} />
           </RailButton>
           <RailButton label={dotLabel} active={dotActive} onClick={openDot}>
-            <DotIcon />
+            <BuddyIcon />
           </RailButton>
           {destinations.map(([id, label, Icon]) => (id !== "artifacts" || account?.personalGateway || (account?.mode === "accounts" && account.gatewaySignIn)) &&
             <RailButton key={id} label={label} active={(botChat ? "bots" : activeTab) === id}
@@ -297,7 +299,7 @@ export function Sidebar({
         </footer>
       </div>
     </Tooltip.Provider>
-    {dotError && <p role="alert">Couldn’t open your Dot. Try again.</p>}
+    {dotError && <p role="alert">Couldn’t open your Buddy. Try again.</p>}
     {showBoardPane && <SidebarPane title="Board" className="board-sidebar" style={paneStyle} header={!mobileOpen && <h2>Board</h2>}>
       <BoardSidebarContent
         folders={folders}

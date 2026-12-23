@@ -937,6 +937,7 @@ function App({ account, onAccountChange }: {
         {(activeSession?.id ?? null) === activeSessionId &&
         <React.Activity mode={activeTab === "sessions" ? "visible" : "hidden"}>
           <SessionView
+            accountName={account?.name}
             key={activeSessionId}
             slackChannelName={channelName}
             slackDestination={slackDestination}
