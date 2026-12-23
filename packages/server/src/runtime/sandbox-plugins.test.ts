@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
-import type { Blueprint, RunnerActivity } from "@moyai/shared"
+import { BotSchema, type Blueprint, type RunnerActivity } from "@moyai/shared"
 import { signSessionToken } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -442,6 +442,30 @@ security:
     assert.deepEqual(airgapped, { defaultAction: "deny", egress: [] })
   })
 
+  it("refuses bot tasks on a disabled built-in sandbox", async () => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", PORT: "0" }),
+      store: new MemoryStore(),
+      sandboxes: makeFakeSandboxes().provider,
+      storage: noopStorage,
+    })
+    try {
+      // A bot saved before ubuntu-dev became opt-in still points at it.
+      const now = new Date().toISOString()
+      const bot = BotSchema.parse({
+        id: "legacy-root-bot", ownerId: "dev-user", name: "Legacy", blueprintId: "ubuntu-dev", createdAt: now, updatedAt: now,
+      })
+      await server.store.upsertBot(bot)
+      await assert.rejects(
+        () => server.orchestrator.startTask({ userId: "dev-user", bot, prompt: "Start work" }),
+        /Unknown blueprint 'ubuntu-dev'/,
+      )
+      assert.equal((await server.store.listSessions("dev-user")).length, 0)
+    } finally {
+      await server.close()
+    }
+  })
+
   it("enforces plugin team access when switching harnesses on a bot chat", async () => {
     const server = await createServer({
       config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", PORT: "0" }),
@@ -460,10 +484,17 @@ security:
         allowedTeamIds: ["team-secret"],
       }, "admin-1")
 
+      const disabledRes = await server.app.inject({
+        method: "POST",
+        url: "/api/bots",
+        payload: { name: "Root Bot", blueprintId: "ubuntu-dev" },
+      })
+      assert.equal(disabledRes.statusCode, 400)
+
       const botRes = await server.app.inject({
         method: "POST",
         url: "/api/bots",
-        payload: { name: "Helper Bot", blueprintId: "ubuntu-dev" },
+        payload: { name: "Helper Bot", blueprintId: "ubuntu-restricted" },
       })
       assert.equal(botRes.statusCode, 201)
       const bot = (botRes.json() as { bot: { id: string } }).bot
@@ -474,7 +505,7 @@ security:
         botId: bot.id,
         harnessId: "claude-code",
         modelId: "claude-sonnet-4-6",
-        blueprintId: "ubuntu-dev",
+        blueprintId: "ubuntu-restricted",
       })
 
       await assert.rejects(

@@ -73,6 +73,25 @@ env:
     assert.deepEqual(bp.network?.egressAllowlist, ["internal-api.corp.local"])
   })
 
+  it("ships the sudo-capable ubuntu-dev template disabled until an admin extends it", () => {
+    const base = DEFAULT_SANDBOX_PLUGINS.find(p => p.id === "ubuntu-dev")
+    assert.ok(base)
+    assert.equal(base.enabled, false)
+    assert.equal(base.security.allowSudo, true)
+    for (const plugin of DEFAULT_SANDBOX_PLUGINS.filter(p => p.id !== "ubuntu-dev")) {
+      assert.equal(plugin.enabled, true, plugin.id)
+    }
+
+    const extended = resolveSandboxPluginManifest(parseSandboxPluginYaml(`
+id: trusted-dev
+name: Trusted Dev
+extends: ubuntu-dev
+`), base)
+    assert.equal(extended.enabled, true)
+    assert.equal(extended.security.allowSudo, true)
+    assert.equal(extended.imageRef, base.imageRef)
+  })
+
   it("rejects invalid plugin IDs and missing required fields", () => {
     assert.throws(() => parseSandboxPluginYaml("not: valid: [yaml"), /YAML|Expected|Invalid/i)
     assert.throws(
