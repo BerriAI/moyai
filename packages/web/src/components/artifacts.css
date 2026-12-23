@@ -46,6 +46,26 @@
 }
 .artifact-card-caption small { color: var(--ui-muted); font-size: 12px; }
 
+.inline-artifacts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; align-items: start; }
+.inline-artifact {
+  position: relative; min-width: 0; overflow: hidden; border: 1px solid var(--ui-border); border-radius: 10px;
+  background: var(--ui-background);
+}
+.inline-artifact:hover { border-color: var(--ui-muted); }
+.inline-artifact[data-selected] { border-color: var(--ui-accent); }
+.inline-artifact:focus-within:has(:focus-visible) { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
+.inline-artifact .artifact-cover { display: block; border-radius: 0; box-shadow: none; border-bottom: 1px solid var(--ui-border); }
+.inline-artifact:only-child .artifact-cover { aspect-ratio: 2 / 1; }
+.inline-artifact button {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 12px; font-size: 13px; text-align: left; cursor: pointer;
+}
+/* The whole card opens the page. */
+.inline-artifact button::after { content: ""; position: absolute; inset: 0; }
+.inline-artifact button:focus-visible { outline: none; }
+.inline-artifact svg { flex: none; }
+.inline-artifact strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.inline-artifact small { color: var(--ui-muted); font-size: 12px; }
+
 .artifact-viewer {
   display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0;
   background: var(--ui-subtle); color: var(--ui-foreground);

@@ -151,13 +151,19 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   let failure: unknown
   let presses = 0
   let clicks = 0
+  let navigations = 0
+  let navigationStatus = 200
   let snapshots = 0
   let snapshotTimeouts = 0
   let snapshotFailure: Error | undefined
   const page = {
     context: () => ({ pages: () => [page] }),
     bringToFront: async () => {},
-    goto: async () => { if (failure) throw failure },
+    goto: async () => {
+      navigations++
+      if (failure) throw failure
+      return { status: () => navigationStatus }
+    },
     frames: () => [],
     title: async () => "Demo",
     ariaSnapshot: async () => {
@@ -188,7 +194,8 @@ it("traces browser actions and exports only safe failure reasons", async t => {
     const browser = spans.find(span => span.name === "moyai.runner.computer.browser")
     assert.ok(browser)
     assert.ok(spans.some(span => span.name === "POST /computer/mcp" && span.spanContext().spanId === browser.parentSpanId))
-    const { "moyai.tool.error.type": _type, "moyai.tool.error.operation": _operation, ...attributes } = browser.attributes
+    const { "moyai.tool.error.type": _type, "moyai.tool.error.operation": _operation,
+      "http.response.status_code": _status, ...attributes } = browser.attributes
     assert.deepEqual(attributes, { "moyai.tool.name": "browser", "moyai.tool.action": action })
     return { result, browser }
   }
@@ -290,6 +297,31 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   const navigation = await call("navigate", { url })
   assert.deepEqual(navigation.result, snapshot.result)
   assert.deepEqual(navigation.browser.status, { code: SpanStatusCode.OK })
+  await t.test("retries browser reads after a transport failure but never clicks twice", async () => {
+    const disconnected = Object.assign(new Error(url), { code: "ECONNRESET" })
+    displayPage.mock.mockImplementationOnce(async () => { throw disconnected })
+    assert.deepEqual((await call("snapshot")).result, snapshot.result)
+    const beforeSnapshots = snapshots
+    snapshotFailure = new TypeError("fetch failed", { cause: disconnected })
+    try {
+      const { result, browser } = await call("snapshot")
+      assert.equal(snapshots, beforeSnapshots + 2)
+      assert.equal(browser.attributes["moyai.tool.error.type"], "computer.browser_network_error")
+      assert.match(JSON.stringify(result), /computer\.browser_network_error/)
+      assert.ok(!JSON.stringify([result, browser.status, browser.events]).includes(url))
+    } finally {
+      snapshotFailure = undefined
+    }
+    const beforeClicks = clicks
+    failure = disconnected
+    try {
+      const { browser } = await call("click", { ref: "e123" })
+      assert.equal(clicks, beforeClicks + 1)
+      assert.equal(browser.attributes["moyai.tool.error.type"], "computer.browser_network_error")
+    } finally {
+      failure = undefined
+    }
+  })
   for (const [error, suffix, message] of [
     [new errors.TimeoutError("page.goto: " + url), "timeout", "Browser operation timed out."],
     [new Error("page.goto: net::ERR_NAME_NOT_RESOLVED at " + url), "network_error", "Browser operation failed."],
@@ -306,7 +338,17 @@ it("traces browser actions and exports only safe failure reasons", async t => {
     assert.deepEqual(browser.status, { code: SpanStatusCode.ERROR, message })
     assert.ok(!JSON.stringify([browser.attributes, browser.events, browser.status]).includes(url))
   }
-  t.mock.method(Capture.prototype, "screenshot", async () => { throw new Error(value) })
+  failure = undefined
+  const beforeNavigation = navigations
+  navigationStatus = 503
+  const unavailable = await call("navigate", { url })
+  assert.equal(unavailable.result.isError, true)
+  assert.equal(navigations, beforeNavigation + 1)
+  assert.equal(unavailable.browser.attributes["moyai.tool.error.type"], "computer.browser_navigation_network_error")
+  assert.equal(unavailable.browser.attributes["http.response.status_code"], 503)
+  assert.deepEqual(unavailable.browser.status, { code: SpanStatusCode.ERROR, message: "Browser network error (HTTP 503)." })
+  navigationStatus = 200
+  const screenshot = t.mock.method(Capture.prototype, "screenshot", async () => { throw new Error(value) })
   exporter.reset()
   assert.equal((await client.callTool({ name: "capture", arguments: { action: "inspect" } })).isError, true)
   const capture = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.computer.capture")
@@ -317,6 +359,21 @@ it("traces browser actions and exports only safe failure reasons", async t => {
   })
   assert.deepEqual(capture.status, { code: SpanStatusCode.ERROR })
   assert.deepEqual(capture.events, [])
+  await t.test("retries capture inspection without replaying saved screenshots", async () => {
+    let attempts = screenshot.mock.callCount()
+    const disconnected = Object.assign(new Error(value), { code: "EPIPE" })
+    screenshot.mock.mockImplementationOnce(async () => { throw disconnected })
+    screenshot.mock.mockImplementationOnce(async () => ({ data: Buffer.from("image"), path: undefined }), attempts + 1)
+    const inspect = await client.callTool({ name: "capture", arguments: { action: "inspect" } })
+    assert.equal(inspect.isError, undefined)
+    assert.equal(screenshot.mock.callCount(), attempts + 2)
+    attempts = screenshot.mock.callCount()
+    screenshot.mock.mockImplementationOnce(async () => { throw disconnected })
+    const save = await client.callTool({ name: "capture", arguments: { action: "screenshot" } })
+    assert.equal(save.isError, true)
+    assert.match(JSON.stringify(save), /computer\.capture_network_error/)
+    assert.equal(screenshot.mock.callCount(), attempts + 1)
+  })
 
   for (const [error, suffix] of [
     [`strict mode violation: locator('#${value}') resolved to 2 elements:`, "locator_ambiguous"],

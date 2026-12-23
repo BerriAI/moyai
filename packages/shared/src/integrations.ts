@@ -3,6 +3,9 @@ import type { Approval, RunStatus, Session } from "./sessions.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
+/** What starts a webhook automation: a Slack mention, its own webhook URL, or a Moyai GitHub App event. */
+export const AutomationWebhookProviderSchema = z.enum(["slack", "webhook", "github"])
+export type AutomationWebhookProvider = z.infer<typeof AutomationWebhookProviderSchema>
 
 export const GatewayMcpServerSchema = z.object({
   id: z.string(),
@@ -123,6 +126,9 @@ const generalSettings = {
   systemPrompt: z.string().default(""),
 }
 
+export const BotGitHubIdentity = z.enum(["owner", "app"])
+export type BotGitHubIdentity = z.infer<typeof BotGitHubIdentity>
+
 export const BotSchema = z.object({
   id: z.string(),
   ...generalSettings,
@@ -138,6 +144,9 @@ export const BotSchema = z.object({
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),
   maxChildSessions: z.number().int().min(0).default(5),
+  // Who GitHub sees when this bot's automation runs call GitHub tools: the
+  // bot owner's linked account, or the Moyai GitHub App.
+  githubIdentity: BotGitHubIdentity.optional(),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -177,6 +186,8 @@ export const AutomationTriggerFilterSchema = z.object({
   channelId: z.string().trim().min(1).optional(),
   eventType: z.string().trim().min(1).optional(),
   textContains: z.string().trim().min(1).optional(),
+  /** GitHub triggers: the owner/name repository whose events start a run. */
+  repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional(),
 })
 export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
 
@@ -196,7 +207,7 @@ export const AutomationSchema = z.object({
   triggerType: z.enum(["cron", "webhook"]),
   cronExpression: z.string().nullable().default(null),
   timezone: z.string().trim().min(1).default("UTC"),
-  webhookProvider: IntegrationProviderSchema.nullable().default(null),
+  webhookProvider: AutomationWebhookProviderSchema.nullable().default(null),
   triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
   webhookToken: z.string().nullable().default(null),
   prompt: z.string(),
@@ -232,3 +243,36 @@ export const LiveSessionWakeSchema = z.object({
   destination: z.enum(["slack", "session"]),
 })
 export type LiveSessionWake = z.infer<typeof LiveSessionWakeSchema>
+
+/** The Microsoft Teams bot an admin connected in Settings. Never includes the client secret. */
+export interface TeamsStatus {
+  /** The saved credentials' revision; null while nothing is saved in Moyai. */
+  revision: string | null
+  clientId?: string
+  tenantId?: string
+  /** Nothing is saved, and the server's TEAMS_* values run the bot. */
+  deployment: boolean
+  /** The Azure Bot's messaging endpoint. */
+  endpoint: string
+  /** "Add to Microsoft Teams" can set the bot up from a Microsoft sign-in. False when this server can't offer it. */
+  oneClick?: boolean
+}
+
+/** An Azure subscription the signed-in admin can create the Azure Bot in. */
+export interface TeamsSubscription {
+  id: string
+  name: string
+}
+
+/**
+ * One "Add to Microsoft Teams" run. The admin signs in with a device code, Moyai
+ * creates the bot and publishes the app, then the admin opens it in Teams.
+ */
+export type TeamsSetupView = { id: string } & (
+  | { state: "sign_in"; userCode: string; verificationUri: string; expiresAt: string }
+  | { state: "choose_subscription"; subscriptions: TeamsSubscription[] }
+  | { state: "working"; step: string }
+  /** `teamsUrl` opens the app in Teams. Null when the admin couldn't publish to the org catalog: download the package instead. */
+  | { state: "done"; status: TeamsStatus; teamsUrl: string | null }
+  | { state: "failed"; error: string }
+)

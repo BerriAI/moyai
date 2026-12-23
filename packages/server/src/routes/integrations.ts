@@ -1,4 +1,4 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
+import { createHmac, randomUUID } from "node:crypto"
 import { trace } from "@opentelemetry/api"
 import type { FastifyInstance, FastifyRequest } from "fastify"
 import { ConnectionSchema, IntegrationProviderSchema, McpServerId, annotateInstalled, mergeConnectorCatalog, type Automation, type IntegrationProvider } from "@moyai/shared"
@@ -11,6 +11,7 @@ import { SignInRequired } from "../gateway/login.js"
 import { stripTrailingSlashes } from "../gateway/url.js"
 import type { AutomationScheduler } from "./automations.js"
 import { getRequestUser, isUserScopedAuth } from "../auth/auth.js"
+import { equalSecret } from "../git-providers/secret.js"
 
 const MAX_WEBHOOK_PROMPT = 20_000
 
@@ -18,11 +19,7 @@ export function hookVerificationRequired(config: AppConfig): boolean {
   return config.authMode !== "dev" || [config.githubOrganization, config.githubAppId, config.githubAppSlug, config.githubAppPrivateKey].some(Boolean)
 }
 
-export function equalSecret(actual: string, expected: string): boolean {
-  const actualBytes = Buffer.from(actual)
-  const expectedBytes = Buffer.from(expected)
-  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
-}
+export { equalSecret }
 
 export function captureWebhookBodies(hooks: FastifyInstance) {
   const rawBodies = new WeakMap<FastifyRequest, Buffer>()
@@ -66,7 +63,7 @@ main{text-align:center;max-width:26rem;padding:2rem}
 p{color:#9a9ba1;font-size:.92rem;line-height:1.5}
 a{display:inline-block;margin-top:1.1rem;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:.92rem;padding:.6rem 1.2rem;border-radius:.5rem}</style></head>
 <body><main><div class="badge">${ok ? "✓" : "✕"}</div><h1>${esc(heading)}</h1><p>${esc(detail)}</p>
-<a href="${esc(backUrl)}">Back to Commit</a></main></body></html>`
+<a href="${esc(backUrl)}">Back to Connectors</a></main></body></html>`
 }
 
 function collectStringValues(value: unknown, out: string[] = []): string[] {
@@ -164,7 +161,7 @@ export function registerIntegrationRoutes(
         if (!server) return reply.status(404).send({ error: "Connector unavailable." })
         await connectorFlow.decorateAuthStatus(user.id, [server])
         if (server.userConnection === "needed") {
-          return reply.status(403).send({ error: "Connect this account in Integrations first." })
+          return reply.status(403).send({ error: "Connect this account in Connectors first." })
         }
         return { tools: await gateway.listMcpTools(user.id, serverId) }
       } catch (error) {
@@ -174,14 +171,14 @@ export function registerIntegrationRoutes(
     })
 
     const page = (heading: string, detail: string, ok: boolean) =>
-      connectorResultPage(heading, detail, ok, stripTrailingSlashes(config.publicUrl))
+      connectorResultPage(heading, detail, ok, `${stripTrailingSlashes(config.publicUrl)}/connectors`)
     // Browser routes for a connector's per-user OAuth. The person must already
     // be signed in to Moyai; the sealed state binds the flow to their account.
     app.get("/api/integrations/connectors/:serverId/oauth/start", async (request, reply) => {
       const user = getRequestUser(request, config)
       if (!user) {
         return reply.status(401).type("text/html").send(page(
-          "Sign in to Commit first", "Open Commit in this browser, sign in, then use the Connect button again.", false))
+          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
       }
       const { serverId } = request.params as { serverId: string }
       try {
@@ -200,7 +197,7 @@ export function registerIntegrationRoutes(
       const user = getRequestUser(request, config)
       if (!user) {
         return reply.status(401).type("text/html").send(page(
-          "Sign in to Commit first", "Open Commit in this browser, sign in, then use the Connect button again.", false))
+          "Sign in to Moyai first", "Open Moyai in this browser, sign in, then use the Connect button again.", false))
       }
       const query = request.query as Record<string, unknown>
       const sendError = (status: number, detail: string) =>

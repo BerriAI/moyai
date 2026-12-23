@@ -1,13 +1,16 @@
 import React from "react"
-import { ExternalLink, GitBranch, GitPullRequest } from "lucide-react"
-import { canUseSessionGit, type Session, type SessionGitRepository } from "@moyai/shared"
+import { ChevronRight, ExternalLink, GitBranch, GitPullRequest } from "lucide-react"
+import { canUseSessionGit, type PullRequestRef, type Session, type SessionGitRepository } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
 import { ErrorNotice, errorMessage, Field, ManagementDialog } from "./ManagementUI"
 import { SearchSelect } from "./SearchSelect"
+import { trackedPullRequest } from "./pullRequestState"
 import { currentPullRequest, draftPullRequestState, matchesPullRequest, pullRequestAction, pullRequestBase, pullRequestBranchGuard, updateGitStatus, upstreamSummary, type OpenedPullRequest } from "./sessionGitState"
 
-export function SessionGit({ session, completedTurn, busy }: { session: Session; completedTurn?: string; busy: boolean }) {
+export function SessionGit({ session, completedTurn, busy, onOpenPullRequest }: {
+  session: Session; completedTurn?: string; busy: boolean; onOpenPullRequest?: (pr: PullRequestRef) => void
+}) {
   const { id, sandboxId, status, writerEpoch } = session
   const ready = Boolean(sandboxId) && canUseSessionGit(status)
   const [{ repositories, truncated, failed }, setGitStatus] = React.useReducer(updateGitStatus,
@@ -37,6 +40,7 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
   const repo = repositories.find(item => item.path === path) ?? repositories[0]
   const matchingPR = repo && currentPullRequest(repo, opened)
   const draftState = draft && draftPullRequestState(repositories, draft, opened)
+  const trackedPR = matchingPR && trackedPullRequest(session, matchingPR)
   const draftRepo = draftState?.repo
   const draftPR = draftState?.pullRequest
   const action = repo && pullRequestAction(repo, matchingPR)
@@ -68,16 +72,20 @@ export function SessionGit({ session, completedTurn, busy }: { session: Session;
           <span className="details-title"><span className="details-repo">{repo.repository}</span>{branch}</span>
           <span className="details-value">{state}</span>
         </button>
-        {matchingPR && <a className="details-row" href={matchingPR.url} target="_blank" rel="noreferrer">
+        {matchingPR && trackedPR && onOpenPullRequest && <button type="button" className="details-row" onClick={() => onOpenPullRequest(trackedPR)}>
+          <GitPullRequest size={16} aria-hidden /><span>View pull request</span>
+          <ChevronRight size={16} className="details-trail" aria-hidden />
+        </button>}
+        {matchingPR && !(trackedPR && onOpenPullRequest) && <a className="details-row" href={matchingPR.url} target="_blank" rel="noreferrer">
           <ExternalLink size={16} aria-hidden /><span>View pull request</span>
         </a>}
-        {action && <button type="button" className="details-row details-action" disabled={!canOpen}
+        {action && !session.sharedBy && <button type="button" className="details-row details-action" disabled={!canOpen}
           title={!canOpen && ready && !busy ? failed ? "Refresh Git status before opening a pull request"
             : branchGuard ?? "Check out a branch with at least one commit" : undefined}
           onClick={() => setDraft(repo)}>
           <GitPullRequest size={16} aria-hidden /><span>{action}</span>
         </button>}
-        {action && branchGuard && !failed && <p className="session-git-note" role="note">{branchGuard}</p>}
+        {action && !session.sharedBy && branchGuard && !failed && <p className="session-git-note" role="note">{branchGuard}</p>}
       </>
     )}
     {draft && <DraftPullRequest id={id} repo={draftRepo ?? draft} disabled={!ready || busy || failed || !draftRepo}
