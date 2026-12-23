@@ -94,7 +94,7 @@ export class ConnectorOAuth {
     if (!server) return
     // The continuation sends exactly one server in the comma-delimited MCP header.
     if (!isMcpHeaderId(server.id)) {
-      throw new ConnectorOAuthError("This connector cannot resume from Slack. Connect it from Integrations instead.")
+      throw new ConnectorOAuthError("This connector cannot resume from Slack. Connect it from Connectors instead.")
     }
     const { completion } = await this.pending(this.store, pendingKey(userId, server.id))
     await this.decorateAuthStatus(userId, [server])
@@ -153,7 +153,7 @@ export class ConnectorOAuth {
       throw new ConnectorOAuthError("This connector sign-in link expired. Start again from the Connect button.")
     }
     if (state.userId !== userId) {
-      throw new ConnectorOAuthError("This connector sign-in belongs to a different Commit account.", 403)
+      throw new ConnectorOAuthError("This connector sign-in belongs to a different Moyai account.", 403)
     }
     if (!await this.store.recordWebhookDelivery(`connector-oauth:${state.nonce}`, "connector-oauth")) {
       throw new ConnectorOAuthError("This connector sign-in link was already used. Start again from the Connect button.")
@@ -216,7 +216,7 @@ export class ConnectorOAuth {
     await tx.saveWake({
       id: randomUUID(), sessionId: card.sessionId, userId, teamId: card.teamId, connectorId: serverId,
       originRunId: card.originRunId, slack: { linkId: card.linkId, senderId: card.senderId },
-      prompt: "The requested connector is now authorized. Continue the task that was waiting for it.",
+      prompt: "The requested connector is now authorized. Discover its tools with ToolSearch if available and continue the waiting task now. Report the result or blocker in the original conversation.",
       dueAt: new Date().toISOString(),
     })
     await tx.recordWebhookDelivery(receipt, "connector-wake")

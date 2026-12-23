@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { it } from "node:test"
 import pg from "pg"
-import { SessionSchema } from "@moyai/shared"
+import { RunSchema, SessionSchema } from "@moyai/shared"
 import { MemoryStore, PostgresStore } from "./store.js"
 import { SessionWakes } from "../runtime/session-wakes.js"
 import { Accounts, hashPassword } from "../auth/accounts.js"
@@ -11,6 +11,29 @@ import { loadConfig } from "../config.js"
 const databaseUrl = process.env.MOYAI_TEST_DATABASE_URL
 
 for (const backend of ["memory", "postgres"]) {
+  it(`serializes concurrent updates to an unset setting (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
+    const store = pool ? new PostgresStore(pool) : new MemoryStore()
+    const replica = pool ? new PostgresStore(pool) : store
+    const key = `test-setting-${randomUUID()}`
+    t.after(async () => {
+      try {
+        await store.putSetting(key, null)
+      } finally {
+        await store.close()
+      }
+    })
+    await store.init()
+    const claim = (target: typeof store, owner: string) => target.withSettingLock(key, async tx => {
+      if (await tx.getSetting(key)) return false
+      await tx.putSetting(key, { owner })
+      return true
+    })
+    const claims = await Promise.all([claim(store, "first"), claim(replica, "second")])
+    assert.deepEqual(claims.filter(Boolean), [true])
+    assert.deepEqual((await store.getSetting(key))?.value, { owner: claims[0] ? "first" : "second" })
+  })
+
   it(`persists pending PR close checks and rejects stale results (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
     const pool = backend === "postgres" ? new pg.Pool({ connectionString: databaseUrl, max: 2 }) : undefined
     const store = pool ? new PostgresStore(pool) : new MemoryStore()
@@ -334,3 +357,48 @@ it("merges a duplicate SSO row created before linking into the password account 
     [(await store.findUserByGrant(subject))?.id, (await store.findUserByGrant(`oidc-old-${suffix}`))?.id, (await store.findUserByGrant(alphaId))?.id],
     [userId, userId, userId])
 })
+
+for (const backend of ["memory", "postgres"]) {
+  it(`lists sessions a person joined but does not own, following harness switches (${backend})`, { skip: backend === "postgres" && !databaseUrl }, async t => {
+    const store = backend === "postgres" ? new PostgresStore(new pg.Pool({ connectionString: databaseUrl, max: 2 })) : new MemoryStore()
+    const [me, owner, tag] = [randomUUID(), randomUUID(), randomUUID()]
+    const now = new Date().toISOString()
+    const ids: string[] = []
+    t.after(async () => {
+      try { for (const id of ids) await store.deleteSession(id) } finally { await store.close() }
+    })
+    await store.init()
+    const add = async (name: string, userId: string, senders: (string | null)[], linkedFrom: string | null = null) => {
+      const id = `${name}-${tag}`
+      ids.push(id)
+      await store.createSession(SessionSchema.parse({ id, title: name, userId, harnessId: "codex", blueprintId: "b", modelId: "m",
+        linkedFromSessionId: linkedFrom && `${linkedFrom}-${tag}`, createdAt: now, updatedAt: now, lastActiveAt: now }))
+      for (const initiatorUserId of senders) await store.createRun(RunSchema.parse({
+        id: randomUUID(), sessionId: id, operationKey: randomUUID(), status: "completed", prompt: "p", harnessId: "codex", modelId: "m",
+        writerEpoch: 0, initiatorUserId, initiatorSource: "slack", startedAt: now, finishedAt: now }))
+    }
+    await add("mine", me, [me])
+    await add("joined", owner, [owner, me, me])
+    await add("switched", owner, [], "joined")
+    await add("unrelated", owner, [owner, null])
+    const titles = async (limit = 10) => (await store.participatedSessions(me, limit)).map(session => session.title).sort()
+    assert.deepEqual(await titles(), ["joined", "switched"])
+    assert.equal((await titles(1)).length, 1)
+    assert.deepEqual((await store.listSessions(me, { sidebar: true })).map(session => session.title), ["mine"])
+    // A pin belongs to the person who set it. It joins the session and survives the limit.
+    const pins = async (limit = 10) => (await store.participatedSessions(me, limit)).filter(session => session.pinned).map(session => session.title)
+    assert.deepEqual(await pins(), [])
+    assert.equal(await store.pinSession(`unrelated-${tag}`, me, true), true)
+    assert.deepEqual(await titles(), ["joined", "switched", "unrelated"])
+    assert.deepEqual(await titles(1), ["unrelated"])
+    assert.deepEqual(await pins(), ["unrelated"])
+    assert.ok(!(await store.getSession(`unrelated-${tag}`))!.pinned)
+    assert.equal(await store.pinSession(`unrelated-${tag}`, me, false), true)
+    assert.deepEqual(await pins(), [])
+    assert.deepEqual(await titles(), ["joined", "switched", "unrelated"])
+    assert.equal(await store.pinSession(`joined-${tag}`, owner, true), true)
+    assert.equal((await store.getSession(`joined-${tag}`))!.pinned, true)
+    assert.deepEqual(await pins(), [])
+    assert.equal(await store.pinSession("missing", me, true), false)
+  })
+}

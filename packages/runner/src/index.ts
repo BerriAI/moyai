@@ -8,16 +8,20 @@ import { dirname, join, resolve, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
 import fastifyRateLimit from "@fastify/rate-limit"
 import websocket from "@fastify/websocket"
+import { trace } from "@opentelemetry/api"
 import {
   RunnerApprovalDecisionSchema,
   RunnerCheckpointRequestSchema,
   RunnerGitPush,
   RunnerGitRebase,
+  type RunnerGitCheckoutMismatch,
   type RunnerGitPushConflictReason,
   RunnerRestoreRequestSchema,
   RunnerResetSchema,
   RunnerTurnRequestSchema,
+  RUNNER_ADMISSION_SCOPE_MISMATCH,
   RUNNER_BOOT_ID_HEADER,
+  RUNNER_BUSY_CODE,
   RUNNER_SCOPED_TURN_CONTENT_TYPE,
   RUNNER_RESET_TTL_MS,
   RUNNER_SANDBOX_ID_HEADER,
@@ -25,12 +29,14 @@ import {
   RUNNER_TURN_SCOPE_HEADER,
   WORKSPACE_PREPARATION_TTL_MS,
   workspacePreparationPayload,
+  hasVisibleText,
   SessionGitBinding,
+  SESSION_WORKSPACE_LIMITS,
   type RunnerStreamEvent,
   type RunnerTurnRequest,
 } from "@moyai/shared"
 import { ActivityTracker, StaleWriterError } from "./activity.js"
-import { agentIsolation, isolatedHarness, resetAgent } from "./agent-isolation.js"
+import { agentIsolation, isolatedHarness, resetAgent, signalIsolatedHarness } from "./agent-isolation.js"
 import { enforceSudoPolicy } from "./sudo-guard.js"
 import { TurnStream } from "./turn-stream.js"
 import { registerSteering, TurnSteering } from "./steering.js"
@@ -49,6 +55,7 @@ import { harnessSettingsWrites } from "./harness-settings.js"
 import { prepareWorkspace, workspacePreparationState } from "./workspace-preparation.js"
 import { AcpBridge, repositoryCwd } from "./acp-bridge.js"
 import { startMemoryMonitor } from "./memory-monitor.js"
+import { startOomGuard } from "./oom-guard.js"
 import { registerAcpServer } from "./acp-server.js"
 import { scopedGitHubTokens } from "./github-credentials.js"
 import { WorkloadIdentityLease } from "./workload-identity.js"
@@ -80,6 +87,7 @@ export { initRunnerTelemetry, shutdownRunnerTelemetry } from "./telemetry.js"
 export interface ComputerHandle {
   readonly busy: boolean
   readonly hasHumanControl: boolean
+  helperPids(): Iterable<number>
   readCapture: ReadCapture
   reset(): Promise<void>
   begin(req: RunnerTurnRequest, signal: AbortSignal): { url: string; token: string } | undefined
@@ -126,7 +134,6 @@ function collectTurnSecrets(req: {
   sessionLookup?: { token?: string }
   onePasswordGrant?: string
   orchestration?: { token?: string }
-  hindsight?: { token?: string }
   acpPeerToken?: string
   env?: Record<string, string>
   personalSecrets?: Record<string, string>
@@ -161,7 +168,6 @@ function collectTurnSecrets(req: {
   if (req.sessionLookup?.token) secrets.push(req.sessionLookup.token)
   if (req.onePasswordGrant) secrets.push(req.onePasswordGrant)
   if (req.orchestration?.token) secrets.push(req.orchestration.token)
-  if (req.hindsight?.token) secrets.push(req.hindsight.token)
   if (req.acpPeerToken) secrets.push(req.acpPeerToken)
   for (const [key, value] of Object.entries(process.env)) {
     if (isEnvironmentSecret(key, value)) secrets.push(value)
@@ -192,6 +198,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   const app = Fastify({ logger: false })
   app.addContentTypeParser(RUNNER_SCOPED_TURN_CONTENT_TYPE, { parseAs: "string" }, app.getDefaultJsonParser("error", "error"))
   registerRunnerHttpTelemetry(app, {
+    earlyParentRoutes: ["POST /turns"],
     resolveBodyTraceContext: (request) => {
       const body = request.body as { attribution?: { traceparent?: string; tracestate?: string } } | null | undefined
       const attribution = body?.attribution
@@ -214,6 +221,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const peer = request.raw.socket.remoteAddress?.replace(/^::ffff:/, "")
     if (target === undefined && (peer === "::1" || peer === "127.0.0.1") && route && localMcpRoutes.has(route)) return
     if (route === "/git/push" || route === "/git/rebase") {
+      recordGitFailure(route === "/git/push" ? "push" : "rebase", "sandbox_mismatch", "WorkspaceConflict")
       return reply.status(409).send({ error: "Request is addressed to another sandbox", code: "STALE_WRITER",
         reason: "sandbox_mismatch" satisfies RunnerGitPushConflictReason })
     }
@@ -221,10 +229,28 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
   const bridge = new AcpBridge()
   let memoryMonitor: ReturnType<typeof startMemoryMonitor> | undefined
+  let oomGuard: ReturnType<typeof startOomGuard> | undefined
   app.addHook("onReady", async () => {
     if (agentIsolation) process.umask(0o002)
     await resetAgent()
     memoryMonitor = startMemoryMonitor({
+      logger: {
+        warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
+      },
+    })
+    const runnerUid = process.getuid?.()
+    oomGuard = startOomGuard({
+      // Under isolation every agent process runs as its own UID; leave the runner's helpers alone.
+      protectUid: agentIsolation ? runnerUid : undefined,
+      harnessPids: () => bridge.harnessPids(),
+      protectedPids: () => computer?.helperPids() ?? [],
+      kill: ({ pgid, uid }) => {
+        if (uid === runnerUid) {
+          process.kill(-pgid, "SIGKILL")
+          return true
+        }
+        return agentIsolation && signalIsolatedHarness(pgid, "SIGKILL")
+      },
       logger: {
         warn: (fields, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...fields })),
       },
@@ -236,13 +262,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   workloadIdentity.install(process.env)
   const skills = registerSkills(app)
   const images = registerImages(app, workspaceDir)
-  const publications = registerPublications(app, workspaceDir)
   const onePassword = registerOnePassword(app)
   const waits = registerBackgroundWait(app, workspaceDir)
   const computer = options._computer !== undefined
     ? options._computer
     : (options.computer ?? process.env.MOYAI_COMPUTER_ENABLED === "true") ? registerComputer(app) : undefined
-  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture)
+  const publications = registerPublications(app, workspaceDir, computer?.readCapture)
+  const attachments = registerSlackFiles(app, workspaceDir, computer?.readCapture, publications.shareMedia)
   let turn: TurnStream | undefined
   let previousPrincipal: string | null | undefined
   let nativeStateKey: string | undefined
@@ -264,9 +290,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     currentSteering: () => steering,
   })
   let turnAdmissionScope = randomUUID()
+  const assertTurnAdmissionScope = (scope: unknown, required = false) => {
+    if ((required || scope !== undefined) && scope !== turnAdmissionScope) {
+      throw new StaleWriterError("Runner turn admission scope changed", RUNNER_ADMISSION_SCOPE_MISMATCH)
+    }
+  }
   let restorePending = false
   const admissions = new Map<string, "started" | "interrupted">()
-  const decisions = new Map<string, boolean>()
+  const decisions = new Map<string, string>()
   const sandboxShutdown = new Error("Sandbox runner is shutting down")
   type AttachBinding = { runId: string; sessionId: string; writerEpoch: number }
   let preparedMcp: { binding: AttachBinding; slackToken?: string; files?: ReturnType<typeof attachments.begin>;
@@ -283,6 +314,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.addHook("preClose", async () => {
     memoryMonitor?.stop()
+    oomGuard?.stop()
     if (turn) activity.interruptRun(turn.runId, sandboxShutdown)
     if (preparedMcp) await dropPreparedMcp(preparedMcp)
     await bridge.close()
@@ -291,7 +323,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof StaleWriterError) {
-      return reply.status(409).send({ error: err.message, code: "STALE_WRITER" })
+      return reply.status(409).send({ error: err.message, code: "STALE_WRITER", reason: err.reason })
     }
     if ((err as { statusCode?: number }).statusCode === 409) {
       return reply.status(409).send({ error: "The desktop is in use or has changed." })
@@ -326,6 +358,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(process.env.MOYAI_ACP_PREWARM === "true" && { supportsPreparedMcpAttach: true }),
       // A viewer keeps this sandbox alive without blocking the next chat turn.
       ...(computer?.busy && state.canRelease ? { canRelease: false, canStartTurn: true, reason: "The desktop is in use" } : {}),
+      // A checkpoint or restore is mutating the bound workspace: report it so the
+      // server gates admission up front instead of discovering an ambiguous 409 on
+      // submit. Only while bound — the warm pool kills unbound sandboxes (e.g. mid
+      // prewarm) that report themselves not admission-ready.
+      ...(resetting && state.sessionId !== null
+        ? { resetting: true, canStartTurn: false, reason: "The workspace is busy with a checkpoint or restore" }
+        : {}),
     }
   }
 
@@ -423,9 +462,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       return reply.status(400).send({ error: "Invalid request" })
     }
     // Require scope on DELETE: a cancel from the wrong server must not dispose a live entry.
-    if (typeof body.admissionScope !== "string" || body.admissionScope !== turnAdmissionScope) {
-      return reply.status(409).send({ error: "Runner turn admission scope changed" })
-    }
+    assertTurnAdmissionScope(body.admissionScope, true)
     const binding = { runId: body.runId, sessionId: body.sessionId, writerEpoch: body.writerEpoch }
     if ((preparedMcp?.binding.runId === binding.runId && !matchesAttach(preparedMcp.binding, binding)) ||
         (turn?.runId === binding.runId && (turn.sessionId !== binding.sessionId || turn.epoch !== binding.writerEpoch))) {
@@ -541,25 +578,42 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   })
 
   app.get("/workspace/file", async (request, reply) => {
-    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown }
+    const query = request.query as { sessionId?: string; writerEpoch?: string; file?: unknown; full?: unknown }
     const parsed = SessionGitBinding.safeParse({ ...query, writerEpoch: Number(query.writerEpoch) })
     if (!parsed.success) return reply.status(400).send({ error: "Invalid workspace binding." })
     if (typeof query.file !== "string") return reply.status(400).send({ error: "Invalid file path." })
     const file = query.file
+    // A parent sharing a file with a child needs the whole file, not a preview.
+    const maxBytes = query.full === "1" ? SESSION_WORKSPACE_LIMITS.sharedFileBytes : SESSION_WORKSPACE_LIMITS.fileBytes
     const { sessionId, writerEpoch } = parsed.data
     try {
-      return await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceFile(resolve(workspaceDir), file))
+      return await fencedWorkspaceRead(sessionId, writerEpoch, () => readWorkspaceFile(resolve(workspaceDir), file, maxBytes))
     } catch (error) {
       if (error instanceof WorkspaceReadError) return reply.status(error.statusCode).send({ error: error.message })
       throw error
     }
   })
 
+  const recordGitFailure = (stage: "push" | "rebase", reason: string, errorClass: string, mismatch?: string) => {
+    const span = trace.getActiveSpan()
+    span?.setAttributes({
+      "moyai.pull_request.stage": stage,
+      "moyai.pull_request.failure_reason": reason,
+      "moyai.pull_request.error_class": errorClass,
+    })
+    if (mismatch) span?.setAttribute("moyai.pull_request.checkout_mismatch", mismatch)
+  }
+
   app.post("/git/push", async (request, reply) => {
     const parsed = RunnerGitPush.safeParse(request.body)
-    if (!parsed.success) return reply.status(400).send({ error: "Invalid branch push request." })
-    const conflict = (reason: RunnerGitPushConflictReason, error: string) =>
-      reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    if (!parsed.success) {
+      recordGitFailure("push", "invalid_arguments", "ValidationError")
+      return reply.status(400).send({ error: "Invalid branch push request." })
+    }
+    const conflict = (reason: RunnerGitPushConflictReason, error: string) => {
+      recordGitFailure("push", reason, "WorkspaceConflict")
+      return reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    }
     if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
     if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
@@ -576,7 +630,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       await pushWorkspaceBranch(resolve(workspaceDir), parsed.data)
       return { ok: true }
     } catch (error) {
-      if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message, reason: error.reason })
+      if (error instanceof GitPushError) {
+        recordGitFailure("push", error.reason ?? "invalid_relay", "GitPushError", error.checkoutMismatch)
+        const mismatch = error.checkoutMismatch
+        const checkoutMismatch: RunnerGitCheckoutMismatch | undefined = mismatch && mismatch !== "unresolved"
+          ? mismatch === "repository" ? "checkout_origin" : `checkout_${mismatch}`
+          : undefined
+        return reply.status(error.statusCode).send({
+          error: error.message, reason: error.statusCode === 409 || error.statusCode === 413 ? error.reason : undefined, checkoutMismatch,
+        })
+      }
+      trace.getActiveSpan()?.setAttribute("moyai.git.push.error_class", "runner_internal")
+      recordGitFailure("push", "unexpected_error", "Error")
       return reply.status(502).send({ error: "The workspace branch could not be pushed." })
     } finally {
       pushing = false
@@ -586,9 +651,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
 
   app.post("/git/rebase", async (request, reply) => {
     const parsed = RunnerGitRebase.safeParse(request.body)
-    if (!parsed.success) return reply.status(400).send({ error: "Invalid branch rebase request." })
-    const conflict = (reason: RunnerGitPushConflictReason, error: string) =>
-      reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    if (!parsed.success) {
+      recordGitFailure("rebase", "invalid_arguments", "ValidationError")
+      return reply.status(400).send({ error: "Invalid branch rebase request." })
+    }
+    const conflict = (reason: RunnerGitPushConflictReason, error: string) => {
+      recordGitFailure("rebase", reason, "WorkspaceConflict")
+      return reply.status(409).send({ error, code: "STALE_WRITER", reason })
+    }
     if (pushing) return conflict("push_in_progress", "A branch push is already in progress.")
     const { sessionId, writerEpoch, runId } = parsed.data
     if (!ownsGitWorkspace(sessionId, writerEpoch)) return conflict("stale_writer", "The workspace changed. Try again.")
@@ -605,7 +675,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       const commit = await rebaseWorkspaceBranch(resolve(workspaceDir), parsed.data)
       return { ok: true, commit }
     } catch (error) {
-      if (error instanceof GitPushError) return reply.status(error.statusCode).send({ error: error.message, reason: error.reason })
+      if (error instanceof GitPushError) {
+        recordGitFailure("rebase", error.reason ?? "invalid_relay", "GitPushError", error.checkoutMismatch)
+        return reply.status(error.statusCode).send({ error: error.message, reason: error.statusCode === 409 ? error.reason : undefined })
+      }
+      recordGitFailure("rebase", "unexpected_error", "Error")
       return reply.status(502).send({ error: "The workspace branch could not be rebased." })
     } finally {
       pushing = false
@@ -714,9 +788,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
   app.post("/checkpoint", async (request, reply) => {
     const receivedAt = performance.now()
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
-    if (scope !== undefined && scope !== turnAdmissionScope) {
-      throw new StaleWriterError("Runner turn admission scope changed")
-    }
+    assertTurnAdmissionScope(scope)
     if (pushing) throw new StaleWriterError("The workspace is busy.")
     const parsed = RunnerCheckpointRequestSchema.parse(request.body)
     const archiveDeadline = parsed.archiveBudgetMs === undefined ? undefined : receivedAt + parsed.archiveBudgetMs
@@ -726,6 +798,13 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       throw new StaleWriterError("Workspace restore did not complete")
     }
     activity.assertEpoch(parsed.sessionId, parsed.writerEpoch)
+    const controller = new AbortController()
+    const abortCheckpoint = () => {
+      if (!reply.raw.writableFinished) controller.abort(new Error("Checkpoint client disconnected"))
+    }
+    // The request body has already been read; observe the lifetime of the response.
+    reply.raw.once("close", abortCheckpoint)
+    if (reply.raw.destroyed) abortCheckpoint()
     resetting = true
     try {
       if (preparedMcp) await dropPreparedMcp(preparedMcp)
@@ -740,14 +819,15 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             await withRunnerSpan(
               "moyai.runner.bundle_upload",
               { "moyai.session_id": parsed.sessionId, "moyai.checkpoint.bytes": bundle.bytes },
-              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins),
+              () => uploadBundle(parsed.uploadUrl, bundle, allowedOrigins, controller.signal),
             )
             return bundle.bytes
-          }, archiveDeadline, nativeStateKey)
+          }, archiveDeadline, nativeStateKey, controller.signal)
         },
       )
       return reply.send({ ok: true, bytes })
     } finally {
+      reply.raw.off("close", abortCheckpoint)
       resetting = false
     }
   })
@@ -777,12 +857,14 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
       ...(request.body as Record<string, unknown>),
       approvalId,
     })
+    // A replay must match the whole decision, including Always allow, to be acknowledged.
+    const decision = `${body.approved}:${body.approved && body.always === true}`
     if (decisions.has(approvalId)) {
-      const same = decisions.get(approvalId) === body.approved
+      const same = decisions.get(approvalId) === decision
       return reply.status(same ? 200 : 409).send({ ok: same })
     }
-    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason)
-    if (resolved) decisions.set(approvalId, body.approved)
+    const resolved = bridge.resolveApproval(body.approvalId, body.approved, body.reason, body.always)
+    if (resolved) decisions.set(approvalId, decision)
     return reply.status(resolved ? 200 : 404).send({ ok: resolved })
   })
 
@@ -796,10 +878,18 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const { runId } = request.params as { runId: string }
     const { sessionId, epoch, after } = request.query as Record<string, string>
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
-    if (scope !== undefined && scope !== turnAdmissionScope) {
-      throw new StaleWriterError("Runner turn admission scope changed")
-    }
+    assertTurnAdmissionScope(scope)
     if (!turn || turn.runId !== runId || turn.sessionId !== sessionId || turn.epoch !== Number(epoch)) {
+      // While a checkpoint or restore holds the workspace, "no matching turn" is not
+      // authoritative evidence that the turn was never admitted elsewhere in time: a
+      // scoped caller gets a retryable busy conflict instead of an ambiguous 404 that
+      // would send its recovery into the zero-cursor resubmission path mid-mutation.
+      if (resetting && scope !== undefined) {
+        return reply.status(409).send({
+          error: "The workspace is busy with a checkpoint or restore. Retry once it completes.",
+          code: RUNNER_BUSY_CODE, reason: "resetting",
+        })
+      }
       return reply.status(404).send({ error: "Turn unavailable" })
     }
     turn.attach(reply.raw, Number(after))
@@ -810,8 +900,16 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     const parsed = RunnerTurnRequestSchema.parse(request.body)
     const scope = request.headers[RUNNER_TURN_SCOPE_HEADER]
     const scoped = request.headers["content-type"] === RUNNER_SCOPED_TURN_CONTENT_TYPE
-    if (resetting || ((scoped || scope !== undefined) && scope !== turnAdmissionScope)) {
-      throw new StaleWriterError("Runner turn admission scope changed")
+    assertTurnAdmissionScope(scope, scoped)
+    if (resetting) {
+      // Rejected before any admission bookkeeping: nothing was claimed and nothing ran.
+      // A caller that proved the current reservation gets a typed busy conflict it may
+      // retry verbatim; an unscoped legacy caller keeps the opaque stale-writer 409.
+      if (scope === undefined) throw new StaleWriterError("Workspace busy")
+      return reply.status(409).send({
+        error: "The workspace is busy with a checkpoint or restore. Retry once it completes.",
+        code: RUNNER_BUSY_CODE, reason: "resetting",
+      })
     }
     if (scope && turn?.runId === parsed.runId && turn.sessionId === parsed.sessionId && turn.epoch === parsed.writerEpoch) {
       const state = activity.getActivity()
@@ -888,20 +986,56 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
     delete parsed.uploadToken
     let terminal: RunnerStreamEvent | undefined
     let hasReply = false
+    let hasVisiblePersonalMessage = false
     let reportedLongWait = false
+    let toolFirst = false
+    let progressTimer: NodeJS.Timeout | undefined
     const reportLongWait = (message: string) => {
       if (reportedLongWait || (hasReply && !parsed.streamMessages) || controller.signal.aborted) return
       reportedLongWait = true
+      clearTimeout(progressTimer)
       stream.emit({ type: "status", code: "long_wait", message }, secrets)
+    }
+    const reportToolProgress = (event: Extract<RunnerStreamEvent, { type: "tool_call" }>) => {
+      if (!parsed.progressDeadline || hasReply || hasVisiblePersonalMessage || toolFirst || reportedLongWait || event.name === "ToolSearch") return
+      toolFirst = true
+      const name = event.name.toLowerCase().split(/[^a-z0-9_]/, 1)[0]
+      const message = event.details?.kind === "execute" || /^(bash|shell|terminal|exec_command)$/.test(name)
+        ? "I’m running a command."
+        : event.details?.kind === "edit" || /^(edit|write|apply_patch|multiedit)$/.test(name) ? "I’m editing files."
+          : /^(read|read_file|view)$/.test(name) ? "I’m reading files."
+            : /^(search|grep|glob|rg|ls|list_files)$/.test(name) ? "I’m searching the workspace."
+              : "I’m using tools to work on this."
+      const send = () => {
+        if (!terminal && !hasVisiblePersonalMessage && (!hasReply || parsed.streamMessages)) reportLongWait(message)
+      }
+      const remaining = parsed.progressDeadline - Date.now()
+      if (remaining <= 0) send()
+      else progressTimer = setTimeout(send, remaining).unref()
     }
     const emit = (event: RunnerStreamEvent) => {
       if (hasPersonalSecrets && (event.type === "delta" || event.type === "thought_delta")) return
-      if ((event.type === "delta" || event.type === "message") && event.text.trim()) hasReply = true
+      // Chat replies need every complete message. A personal-secret turn withholds
+      // its deltas, so a complete message (redacted as a whole) is the only way
+      // the transcript can place narration between that turn's tool calls.
+      if (event.type === "message" && !parsed.streamMessages) {
+        if (hasPersonalSecrets) {
+          if (hasVisibleText(event.text)) hasVisiblePersonalMessage = true
+          stream.emit(event, secrets)
+        }
+        return
+      }
+      if ((event.type === "delta" || event.type === "message") && hasVisibleText(event.text)) hasReply = true
       if (event.type === "tool_call" && event.name === "Compact conversation") {
         reportLongWait("I’m compacting the conversation so I can continue.")
       }
-      if (event.type === "complete" || event.type === "error") terminal = event
-      else stream.emit(event, secrets)
+      if (event.type === "complete" || event.type === "error") {
+        terminal = event
+        clearTimeout(progressTimer)
+      } else {
+        stream.emit(event, secrets)
+        if (event.type === "tool_call") reportToolProgress(event)
+      }
     }
 
     await withRedactedSecrets(secrets, () =>
@@ -1051,7 +1185,8 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             if (local) additionalServers.onepassword = local
             delete parsed.onePasswordGrant
           }
-          const prepared = await skills.begin(parsed, controller.signal)
+          const prepared = await skills.begin(parsed, controller.signal,
+            message => stream.emit({ type: "status", message }, secrets))
           if (slack) {
             additionalServers.slack = slack
             if (parsed.slackScope !== "wake") {
@@ -1067,11 +1202,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
             }
           }
           controller.signal.throwIfAborted()
-          workloadIdentity.begin(parsed.workloadIdentity)
+          workloadIdentity.begin(parsed.workloadIdentity, parsed.workloadIdentityDenial ?? "unavailable_for_turn")
           const imageServer = images.begin(parsed, controller.signal, emit)
           if (imageServer) additionalServers.images = imageServer
           delete parsed.gatewayImageToken
-          const publicationServer = publications.begin(parsed, controller.signal)
+          const publicationServer = publications.begin(parsed, controller.signal, { slackFiles: Boolean(additionalServers.slack_files) })
           if (publicationServer) additionalServers.publications = publicationServer
           preview.bind(parsed.sessionId, parsed.writerEpoch, parsed.publication?.previewKey)
           delete parsed.publication
@@ -1091,9 +1226,11 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
               .catch(error => { throw redactRunnerError(error) }),
           )
         },
+        { earlyParent: true },
       ),
     )
       .catch((err) => {
+        clearTimeout(progressTimer)
         terminal = {
           type: "error",
           message: redactRunnerText(err instanceof Error ? err.message : String(err), secrets),
@@ -1108,7 +1245,7 @@ export function createRunnerApp(options: RunnerOptions = {}): FastifyInstance {
         const nativeId = stream.nativeSessionId()
         if (nativeId === null) {
           await discardNativeState().catch(() => {
-            terminal = { type: "error", message: "Could not clear the private agent session." }
+            terminal = { type: "error", message: "Could not clear the private harness session." }
           })
         } else if (allowedNativeSessionId !== undefined && nativeId !== undefined) {
           allowedNativeSessionId = nativeId

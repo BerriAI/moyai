@@ -57,11 +57,16 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   const workspace = await mkdtemp(join(tmpdir(), "moyai-slack-files-"))
   const api = Fastify()
   const runner = Fastify()
-  const files = registerSlackFiles(runner, workspace)
+  const shared: [string, string, string | undefined][] = []
+  const files = registerSlackFiles(runner, workspace, undefined, async (path, requestKey, text) => {
+    shared.push([path, requestKey, text])
+    return { ok: true, kind: "image" }
+  })
   const bytes = Buffer.alloc(2 * 1024 * 1024, 19)
   const calls: unknown[] = []
   let status = 200
   let uploadError: string | undefined
+  let denial: string | undefined
   api.addContentTypeParser("application/vnd.moyai.slack-file", (_, stream, done) => done(null, stream))
   api.post("/download", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
@@ -76,7 +81,7 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   })
   api.post("/upload", async (request, reply) => {
     assert.equal(request.headers.authorization, "Bearer example-turn")
-    if (status === 403) return reply.code(403).send()
+    if (status === 400 || status === 403) return reply.code(status).send(denial && { reason: denial })
     const length = Number(request.headers["x-moyai-upload-length"])
     const body = await buffer(request.body as Readable)
     const meta = JSON.parse(body.subarray(0, length).toString())
@@ -142,6 +147,9 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   assert.equal(typeof (calls.at(-1) as { requestId: number }).requestId, "number")
   assert.deepEqual(calls.at(-1), { filename: path.split("/").at(-1), text: "Report", channel: "C1", threadTs: "1700.123",
     requestId: (calls.at(-1) as { requestId: number }).requestId })
+  // Slack delivery also shows the file in the web chat, under the same request so a retry shows it once.
+  assert.match(JSON.stringify(result), /shownInMoyai/)
+  assert.deepEqual(shared.at(-1), [path, "file:" + (calls.at(-1) as { requestId: number }).requestId, "Report"])
   assert.ok(JSON.stringify([result, download]).length < 1024)
   assert.doesNotMatch(JSON.stringify([result, download]), /example-turn|https?:/)
   const missingUpload = await call("send_file", { path: "missing-report.png" })
@@ -177,6 +185,50 @@ test("Slack file tools transfer exact bytes without exposing tokens, file conten
   // Reject before consuming the file, then reuse the same runner and descriptor source.
   status = 403
   assert.equal((await send()).isError, true)
+  for (const [reason, guidance] of [
+    ["invalid_grant", "start a new Slack turn"],
+    ["turn_inactive", "no longer has an active Slack upload grant"],
+    ["access_denied", "check their Slack link and permissions"],
+    ["destination_mismatch", "omit channel and threadTs"],
+    ["channel_access_denied", "have access to the Slack channel"],
+    ["bot_not_in_channel", "add it to the channel"],
+    ["bot_update_required", "select Update app"],
+    ["thread_paused", "Wait for the user to resume replies"],
+    ["upload_url_rejected", "No file was shared"],
+  ]) {
+    denial = reason
+    const failed = await send()
+    assert.equal(failed.isError, true)
+    assert.ok(JSON.stringify(failed).includes(`[${reason}]`))
+    assert.ok(JSON.stringify(failed).includes(guidance))
+  }
+  denial = "destination_mismatch"
+  const dmMismatch = await call("send_file", { path, channel: "D1" })
+  assert.equal(dmMismatch.isError, true)
+  assert.match(JSON.stringify(dmMismatch), /If this turn started in Slack, omit channel and threadTs/)
+  assert.match(JSON.stringify(dmMismatch), /Otherwise, choose a shared Slack channel instead of a DM/)
+  denial = "private diagnostic"
+  const unknown = await send()
+  assert.equal(unknown.isError, true)
+  assert.match(JSON.stringify(unknown), /Check Slack access/)
+  assert.doesNotMatch(JSON.stringify(unknown), /private diagnostic/)
+  status = 400
+  for (const [reason, guidance] of [
+    ["invalid_framing", "saved and readable"],
+    ["invalid_metadata", "Check the filename, destination, and file comment"],
+    ["invalid_destination", "Choose an accessible Slack channel"],
+    ["request_id_conflict", "already used for a different upload"],
+    ["slack_rejected", "Slack rejected the upload"],
+  ]) {
+    denial = reason
+    const failed = await send()
+    assert.equal(failed.isError, true)
+    assert.match(JSON.stringify(failed), /slack\.file_invalid_metadata/)
+    assert.ok(JSON.stringify(failed).includes(`[${reason}]`))
+    assert.ok(JSON.stringify(failed).includes(guidance))
+  }
+  denial = "private diagnostic"
+  assert.doesNotMatch(JSON.stringify(await send()), /private diagnostic/)
   status = 200
   const comment = "工具".repeat(4_000)
   assert.equal((await call("send_file", { path, text: comment })).isError, false)

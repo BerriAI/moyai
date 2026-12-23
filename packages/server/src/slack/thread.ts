@@ -2,6 +2,7 @@ import { SlackFileRef, type SlackShareRef, type SlackThreadMessage } from "@moya
 import type { ConversationsHistoryResponse, ConversationsMembersResponse, ConversationsRepliesResponse, UsersInfoResponse, WebClient } from "@slack/web-api"
 import type { Store } from "../db/store.js"
 import { type SecretBox, WorkspaceError, type WorkspaceMessages } from "../workspace/messages.js"
+import { SlackAccessDenied } from "./denial.js"
 
 export interface SlackThread {
   installation: string
@@ -9,6 +10,8 @@ export interface SlackThread {
   channel: string
   threadTs?: string
   senderId: string
+  /** The message that opened the conversation. Unset when the session began elsewhere and was synced here. */
+  openingTs?: string
 }
 
 function threadKey(installation: string, channel: string, threadTs: string) {
@@ -95,9 +98,14 @@ export class SlackThreadEvents {
       if (!invalidate || !("user" in message) || typeof message.user !== "string") return
       const sender = await this.messages.profile(installation, message.user)
       if (!sender) return
-      const conversation = threadTs === ts ? event.channel : `${event.channel}:${threadTs}`
-      const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
-      if (session && session.teamId === sender.account.teamId) await this.store.clearSlackPreview(session.id, ts)
+      const conversations = threadTs === ts ? [`${event.channel}:${threadTs}`, event.channel] : [`${event.channel}:${threadTs}`]
+      const seen = new Set<string>()
+      for (const conversation of conversations) {
+        const session = await this.messages.conversationSession(installation, message.user, sender.account.userId, conversation)
+        if (!session || seen.has(session.id) || session.teamId !== sender.account.teamId) continue
+        seen.add(session.id)
+        await this.store.clearSlackPreview(session.id, ts)
+      }
       return
     }
     const key = threadKey(installation, event.channel, threadTs)
@@ -140,7 +148,7 @@ export async function checkMembership(client: WebClient, channel: string, ...sen
     if (!cursor || seen.has(cursor)) break
     seen.add(cursor)
   }
-  throw new WorkspaceError("Slack channel access is unavailable.", 403)
+  throw new SlackAccessDenied("channel_access_denied", "Slack channel access is unavailable.")
 }
 
 type SlackMessage = NonNullable<(ConversationsHistoryResponse | ConversationsRepliesResponse)["messages"]>[number]
@@ -208,8 +216,8 @@ export function threadMessage(message: SlackMessage, botUserId: string): SlackTh
     !file?.id && file?.name ? [file.name] : []).join(", ") || ""
   if ((!text && !files.length && !shares.length) || /^(?:!aside|\(aside\))/i.test(text)) return
   const senderId = message.user ?? message.bot_id ?? ""
-  const username = "username" in message && typeof message.username === "string" ? message.username : undefined
-  const author = message.bot_profile?.name ?? username ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
+  const username = "username" in message && typeof message.username === "string" ? message.username.trim() || undefined : undefined
+  const author = username ?? message.bot_profile?.name ?? (senderId === botUserId ? "Moyai" : senderId || "Unknown")
   return { ts: message.ts, senderId, author, text, ...(files.length && { files }), ...(shares.length && { shares }),
     ...(message.edited && { edited: true }), ...(message.bot_id && { bot: true }) }
 }

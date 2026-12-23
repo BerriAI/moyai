@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { Automation, Bot, Mention, Run, Session } from "@moyai/shared"
 import type { Store } from "../db/store.js"
+import type { ChatSurfaceId } from "../agentchat/types.js"
 import { BotPolicy } from "./bot-policy.js"
 
 export interface TaskRequest {
@@ -15,7 +16,7 @@ export interface TaskRequest {
   automationAttempt?: number
   prompt: string
   userAuthored?: boolean
-  initiator?: { source: "web" | "slack"; userId: string }
+  initiator?: { source: "web" | ChatSurfaceId; userId: string }
   operationKey?: string
   scheduled?: boolean
   child?: Pick<Session, "title" | "harnessId" | "blueprintId" | "modelId">
@@ -107,9 +108,12 @@ export async function admitTask(store: Store, input: TaskRequest): Promise<TaskA
 }
 
 export async function reportTask(store: Store, task: Session, parent: Session, run: Run, status: Run["status"], text: string) {
-  const origin = (await store.turnStart(task.id, run.id))?.taskOrigin as { parentRunId: string | null } | undefined
+  const start = await store.turnStart(task.id, run.id)
+  const origin = (start?.taskOrigin ?? start?.reportToParent) as { parentRunId: string | null } | undefined
   if (origin?.parentRunId && (await store.getRun(origin.parentRunId))?.status === "interrupted") return
-  const followup = origin && (status === "completed" || status === "failed")
+  // A parent waiting on a plain child also wakes when the child's turn is interrupted.
+  const wakes = status === "completed" || status === "failed" || (status === "interrupted" && !!start?.reportToParent)
+  const followup = origin && wakes
     ? { sessionId: parent.id, parentRunId: origin.parentRunId, operationKey: taskFollowupPrefix + run.id }
     : undefined
   return store.appendEvent(parent.id, null, "task_result", {

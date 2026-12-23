@@ -7,7 +7,7 @@ export type PlatformCallerRole = z.infer<typeof PlatformCallerRoleSchema>
 export const PlatformToolAccessSchema = z.enum(["read", "write"])
 export type PlatformToolAccess = z.infer<typeof PlatformToolAccessSchema>
 
-export const PlatformFeatureIdSchema = z.enum(["automations", "schedules", "sessions", "bots", "outcomes"])
+export const PlatformFeatureIdSchema = z.enum(["automations", "schedules", "sessions", "bots", "outcomes", "api"])
 export type PlatformFeatureId = z.infer<typeof PlatformFeatureIdSchema>
 
 export const PlatformToolSpecSchema = z.object({
@@ -34,11 +34,26 @@ export const PlatformToolCatalogSchema = z.object({
     sessions: PlatformFeatureSpecSchema,
     bots: PlatformFeatureSpecSchema,
     outcomes: PlatformFeatureSpecSchema,
+    api: PlatformFeatureSpecSchema,
   }),
 })
 export type PlatformToolCatalog = z.infer<typeof PlatformToolCatalogSchema>
 
 export const PLATFORM_TOOLS_CATALOG: PlatformToolCatalog = PlatformToolCatalogSchema.parse(rawCatalog)
+
+export const orchestrationToolErrorClasses = [
+  "orchestration.turn_ended", "orchestration.scope_denied", "orchestration.invalid_schedule",
+  "orchestration.webhook_unconfigured", "orchestration.pr_access_unverified", "orchestration.pr_closed",
+  "orchestration.not_found_or_inaccessible", "orchestration.invalid_target", "orchestration.task_limit",
+  "orchestration.operation_conflict", "orchestration.operation_failed",
+] as const
+export type OrchestrationToolErrorClass = typeof orchestrationToolErrorClasses[number]
+
+export const MOYAI_API_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const
+export const MOYAI_API_ROUTE_SLUG_LIMIT = 64
+export const moyaiApiErrorClassPattern = new RegExp(
+  `^orchestration\\.moyai_api\\.(${MOYAI_API_METHODS.join("|").toLowerCase()})\\.[a-z0-9_]{1,${MOYAI_API_ROUTE_SLUG_LIMIT}}\\.[45]\\d{2}$`,
+)
 
 export interface ResolvedPlatformFeatures {
   version: string

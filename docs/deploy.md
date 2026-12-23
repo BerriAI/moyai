@@ -2,6 +2,10 @@
 
 Moyai runs on Kubernetes next to Temporal and OpenSandbox, and stores its data in PostgreSQL.
 
+During a rolling upgrade, any replica can serve fingerprinted web assets published by another replica using the same PostgreSQL database. Replicas publish their build before serving traffic and keep it available for seven days after its last renewal. HTML is revalidated and remains local to each replica.
+
+For the first upgrade from a version without shared asset support, roll out the new server with the exact currently deployed web build on all replicas before introducing a different web build. Older servers cannot look up assets published by newer ones.
+
 ```mermaid
 flowchart LR
   users([Users]) --> ingress[Ingress]
@@ -34,7 +38,7 @@ Each part can be placed or skipped on its own:
 | To | Pass |
 | --- | --- |
 | Choose namespaces | `--namespace`, `--temporal-namespace`, `--opensandbox-namespace`, `--sandbox-namespace` |
-| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-version` |
+| Pin versions | `--version`, `--temporal-chart-version`, `--opensandbox-commit` |
 | Use a Temporal you already run | `--temporal-address HOST:PORT` |
 | Use an OpenSandbox you already run | `--opensandbox-domain HOST:PORT` with `OPENSANDBOX_API_KEY` set |
 | Install only some parts | `--components temporal,moyai` or `--skip opensandbox` |
@@ -49,9 +53,10 @@ OpenSandbox installs cluster-wide CRDs, so a cluster holds one install; the scri
 
 Once Moyai is running, connect each app from **Settings**:
 
-- [Connect Okta](connect-okta.md) for single sign-on
+- Connect [Microsoft Entra ID](connect-entra.md) or [Okta](connect-okta.md) for single sign-on
 - [Connect LiteLLM](connect-litellm.md) for models and MCP tools
 - [Connect GitHub](connect-github.md)
+- [Connect GitLab](connect-gitlab.md)
 - [Connect Slack](connect-slack.md)
 - [Add users and teams](users-and-teams.md)
 
@@ -126,10 +131,12 @@ Moyai connects to `temporal-frontend.temporal.svc.cluster.local:7233` in the Tem
 
 ### Install OpenSandbox
 
-Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/alibaba/OpenSandbox/blob/release-1.3.1/manifests/HELM-DEPLOYMENT.md) from its release tag and put the same generated API key in both Kubernetes namespaces that need it.
+Run these commands once from your working directory. They install the [OpenSandbox 1.3.1 chart](https://github.com/opensandbox-group/OpenSandbox/blob/0ffc3cf1b75b88027dd208582366944e7bb0dd2d/manifests/HELM-DEPLOYMENT.md) from its pinned commit, `0ffc3cf1b75b88027dd208582366944e7bb0dd2d` (tag `release-1.3.1`), and put the same generated API key in both Kubernetes namespaces that need it.
 
 ```bash
-git clone --depth 1 --branch release-1.3.1 https://github.com/alibaba/OpenSandbox.git ../opensandbox-v1.3.1
+mkdir ../opensandbox-v1.3.1
+curl -fsSL https://github.com/opensandbox-group/OpenSandbox/archive/0ffc3cf1b75b88027dd208582366944e7bb0dd2d.tar.gz |
+  tar -xz -C ../opensandbox-v1.3.1 --strip-components 1
 helm dependency build ../opensandbox-v1.3.1/manifests/charts/opensandbox
 
 kubectl create namespace opensandbox-system
@@ -249,6 +256,10 @@ By default, the portable blueprint keeps a session's sandbox for 900 idle second
 To checkpoint and release only task sandboxes after each turn, enable **Release task sandboxes after each turn** under **Settings → Runtime**. It is off by default. When enabled, bot tasks (including delegated bot children) and automation tasks release their sandbox as soon as the session becomes idle, overriding their blueprint idle timeout. A later turn restores the checkpoint. Regular sessions, bot chats, and the warm pool keep their existing idle behavior.
 
 The shared warm pool targets 2–10 idle sandboxes by default. Tune the warm-pool min/max bounds under **Settings → Runtime** (`min <= max`, or set both to `0` to disable prewarming). The example enables the runner image pre-pull DaemonSet. If you use a dedicated sandbox node pool, set `sandboxImagePrepull.nodeSelector` and, if needed, `sandboxImagePrepull.tolerations` to match it. Pre-pull helps on nodes it can reach before work arrives; keep warm sandboxes ready for bursts.
+
+**Several sandbox node pools.** With more than one sandbox node group, set `sandboxImagePrepull.pools` to a list of entries, each with a `name`, its own `nodeSelector` (plus `tolerations` or `affinity` when the group is tainted), and optionally its own `images` list. Each entry renders its own DaemonSet, so every node group caches the images it actually runs. When `pools` is set it replaces the single-pool `nodeSelector`, `affinity`, `tolerations`, and `extraImages` fields, which must stay empty; entries inherit `resources`, `priorityClassName`, and `startupTaintKey` unless overridden (an explicit empty `startupTaintKey` opts that pool out). For registry credentials, a pool uses its own `imagePullSecrets` if set (even an empty list), otherwise the non-empty `sandboxImagePrepull.imagePullSecrets` list or the chart-wide `imagePullSecrets`.
+
+**Blueprint images and placement.** In **Settings → Organization → Sandboxes**, add the existing node pools you want Moyai to use, then configure each blueprint's runner image and pool. The blueprint defines what image runs; its assigned pool defines which nodes run it. Multiple blueprints can share a pool. An explicit image wins over the plugin image or shared `opensandbox.sandboxImage` fallback. Helm pre-pull pools are separate: keep their `images` lists in sync with the blueprints assigned to those node groups. Saving in the Admin UI does not update Helm DaemonSets or move running sandboxes.
 
 **OpenSandbox runner identity.** Upgraded runners reject a mismatched sandbox ID but accept requests without an ID by default so that older server replicas can finish their work. Enable `opensandbox.requireRunnerSandboxId` (or `MOYAI_OPENSANDBOX_REQUIRE_RUNNER_SANDBOX_ID=true` outside Helm) only after all server replicas and your rollback target send sandbox IDs and the runner image supports validation. This requires the ID on server requests to newly created runners; existing runners keep their original setting. Before rolling back to a server that does not send IDs, checkpoint and release strict-mode session sandboxes with the upgraded server, and drain strict-mode warm sandboxes. Turning the setting off alone does not change existing runners.
 

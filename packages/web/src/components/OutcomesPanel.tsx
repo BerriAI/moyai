@@ -3,7 +3,7 @@ import type { Bot, OutcomeDetail, OutcomeMetric, OutcomePanel, OutcomePost, Outc
 import { ArrowLeft, CornerDownRight, Loader2, Pause, Play, Plus, Target, Trash2, Zap } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { api } from "../v2-api"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, errorMessage } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { Markdown } from "./Markdown"
 import "./outcomes.css"
 
@@ -253,7 +253,7 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
     return () => window.clearInterval(timer)
   }, [load])
 
-  if (error && !detail) return <><button className="outcome-back" onClick={onBack}><ArrowLeft size={14} />Outcomes</button><ErrorNotice>{error}</ErrorNotice></>
+  if (error && !detail) return <><button className="outcome-back" onClick={onBack}><ArrowLeft size={14} />All Bots</button><ErrorNotice>{error}</ErrorNotice></>
   if (!detail) return <p className="management-muted" role="status">Loading outcome…</p>
   const { outcome, data, feed, sessions } = detail
   const metrics = new Map(data.metrics.map(m => [m.id, m]))
@@ -266,7 +266,7 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
 
   return <>
     <div>
-      <button className="outcome-back" onClick={onBack}><ArrowLeft size={14} />Outcomes</button>
+      <button className="outcome-back" onClick={onBack}><ArrowLeft size={14} />All Bots</button>
       <div className="outcome-head">
         <div>
           <h1>{outcome.statement}</h1>
@@ -382,15 +382,18 @@ function OutcomeView({ id, onBack, onOpenSession }: { id: string; onBack: () => 
   </>
 }
 
-function NewOutcome({ open, onOpenChange, onCreated }: { open: boolean; onOpenChange: (open: boolean) => void; onCreated: (id: string) => void }) {
+export function NewOutcome({ open, botId: initialBotId = "", onOpenChange, onCreated }: {
+  open: boolean; botId?: string; onOpenChange: (open: boolean) => void; onCreated: (id: string) => void
+}) {
   const [bots, setBots] = React.useState<Bot[]>()
   const [statement, setStatement] = React.useState("")
-  const [botId, setBotId] = React.useState("")
+  const [botId, setBotId] = React.useState(initialBotId)
   const [cron, setCron] = React.useState<string>(CADENCES[0][1])
   const [error, setError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
   React.useEffect(() => {
     if (!open) return
+    if (initialBotId) setBotId(initialBotId)
     api.listBots("mine").then(({ bots }) => {
       const usable = bots.filter(bot => bot.enabled)
       setBots(usable)
@@ -435,44 +438,42 @@ function NewOutcome({ open, onOpenChange, onCreated }: { open: boolean; onOpenCh
   </ManagementDialog>
 }
 
-export function OutcomesPanel({ outcomeId, onSelect, onOpenSession }: {
-  outcomeId: string | null
-  onSelect: (id: string | null) => void
-  onOpenSession: (id: string) => void
-}) {
+// Outcomes live on the bots page: each one is a result a bot owns and reports on.
+export function OutcomeDetailPanel({ id, onBack, onOpenSession }: { id: string; onBack: () => void; onOpenSession: (id: string) => void }) {
+  return <div className="management-panel outcomes-panel"><div className="panel-content">
+    <OutcomeView id={id} onBack={onBack} onOpenSession={onOpenSession} />
+  </div></div>
+}
+
+export function useOutcomes(accountId: string | undefined) {
   const [outcomes, setOutcomes] = React.useState<OutcomeSummary[]>()
   const [error, setError] = React.useState("")
-  const [creating, setCreating] = React.useState(false)
   const load = React.useCallback(async () => {
+    if (!accountId) { setOutcomes([]); return }
     try { setOutcomes((await api.listOutcomes()).outcomes); setError("") } catch (err) { setError(errorMessage(err)) }
-  }, [])
-  React.useEffect(() => { if (!outcomeId) void load() }, [load, outcomeId])
+  }, [accountId])
+  React.useEffect(() => { void load() }, [load])
+  return { outcomes, error, reload: load }
+}
 
-  return <div className="management-panel outcomes-panel"><div className="panel-content">
-    {outcomeId ? <OutcomeView id={outcomeId} onBack={() => onSelect(null)} onOpenSession={onOpenSession} /> : <>
-      <PanelHeader title="Outcomes" description="Give a bot a result to own. It measures it, keeps its own dashboards, posts what it's doing to a feed, and keeps working until you stop it.">
-        <Button onClick={() => setCreating(true)}><Plus size={15} />New outcome</Button>
-      </PanelHeader>
-      {error && <ErrorNotice>{error}<Button variant="ghost" onClick={() => void load()}>Refresh</Button></ErrorNotice>}
-      {!outcomes && !error && <p className="management-muted" role="status">Loading outcomes…</p>}
-      {outcomes?.length === 0 && <EmptyState icon={Target} title="No outcomes yet"
-        description="Try “Increase OSS downloads by 10% month over month” or “Docs never lag a release by more than a day”.">
-        <Button onClick={() => setCreating(true)}><Plus size={15} />New outcome</Button>
-      </EmptyState>}
-      {!!outcomes?.length && <div className="outcome-list">
-        {outcomes.map(outcome => <button key={outcome.id} className="outcome-row" onClick={() => onSelect(outcome.id)}>
-          <div><strong>{outcome.statement}</strong><span className="outcome-sub">{outcome.botName ?? "Deleted bot"} · {cadenceLabel(outcome.cronExpression)}</span></div>
-          <div className="outcome-metric">
-            {outcome.primary ? <>
-              <div><b>{formatMetric(outcome.primary.latest?.value, outcome.primary.unit)}</b>
-                {outcome.primary.target != null && <small> · target {formatMetric(outcome.primary.target, outcome.primary.unit)}</small>}</div>
-              <small>{outcome.primary.name}</small></> : <small>No metric yet</small>}
-          </div>
-          <small>{outcome.lastPostAt ? `Last post ${shortDate(outcome.lastPostAt)}` : "No posts yet"}</small>
-          <span className="outcome-state" data-state={outcome.state}>{STATE_LABEL[outcome.state]}</span>
-        </button>)}
-      </div>}
-      <NewOutcome open={creating} onOpenChange={setCreating} onCreated={id => { setCreating(false); onSelect(id) }} />
-    </>}
-  </div></div>
+// A bot's outcomes, shown under its row on the bots page.
+export function BotOutcomeRows({ outcomes, onSelect, showBot = false }: {
+  outcomes: OutcomeSummary[]; onSelect: (id: string) => void; showBot?: boolean
+}) {
+  if (!outcomes.length) return null
+  return <ul className="bot-outcomes outcomes-panel" aria-label="Outcomes">
+    {outcomes.map(outcome => <li key={outcome.id}><button className="bot-outcome" onClick={() => onSelect(outcome.id)}>
+      <Target size={14} aria-hidden />
+      <span className="bot-outcome-copy">
+        <strong>{outcome.statement}</strong>
+        <small>{showBot ? `${outcome.botName ?? "Deleted bot"} · ` : ""}{cadenceLabel(outcome.cronExpression)} · {outcome.lastPostAt ? `last post ${shortDate(outcome.lastPostAt)}` : "no posts yet"}</small>
+      </span>
+      <span className="outcome-metric">{outcome.primary
+        ? <><b>{formatMetric(outcome.primary.latest?.value, outcome.primary.unit)}</b>
+          {outcome.primary.target != null && <small> / {formatMetric(outcome.primary.target, outcome.primary.unit)}</small>}
+          <small className="bot-outcome-metric-name">{outcome.primary.name}</small></>
+        : <small>No metric yet</small>}</span>
+      <span className="outcome-state" data-state={outcome.state}>{STATE_LABEL[outcome.state]}</span>
+    </button></li>)}
+  </ul>
 }

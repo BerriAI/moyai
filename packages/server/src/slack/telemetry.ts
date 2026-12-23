@@ -1,4 +1,5 @@
 import { SpanStatusCode, type Attributes } from "@opentelemetry/api"
+import { WebAPIPlatformError } from "@slack/web-api"
 import { getTracer } from "../telemetry.js"
 
 type Disposition = "rejected" | "filtered" | "deduped" | "stored" | "cancelled" | "lease_acquired"
@@ -6,7 +7,7 @@ type Disposition = "rejected" | "filtered" | "deduped" | "stored" | "cancelled" 
 
 export type SlackReason = "not_configured" | "invalid_signature" | "url_verification" | "unsupported_event_type"
   | "not_mention_or_dm" | "bot_author" | "unsupported_subtype" | "installation_changed" | "wrong_team"
-  | "invalid_event" | "managed_app_mismatch" | "mention_copy" | "aside" | "sender_unlinked" | "needs_sign_in"
+  | "invalid_event" | "managed_app_mismatch" | "mention_copy" | "aside" | "addressed_to_other" | "sender_unlinked" | "needs_sign_in"
   | "unowned_thread" | "edit_or_delete" | "withdrawn" | "duplicate_message" | "waiting_for_mention"
   | "received" | "recovered" | "lease_lost" | "thread_muted" | "dispatch_error" | "recovery_error"
   | "webhook_error" | "managed_app_unavailable" | "not_allowed_to_steer" | "turn_queued"
@@ -34,6 +35,19 @@ function oneOf(value: unknown, values: string[]) {
   return typeof value === "string" && values.includes(value) ? value : undefined
 }
 
+export function slackRouting(event: SlackEventTelemetry, scopeKey: string, threadTsPresent: boolean, sessionId: string, created: boolean) {
+  console.info(JSON.stringify({
+    message: "Slack session routing",
+    "slack.event.id": matches(event.eventId, /^Ev[A-Z0-9-]{1,40}$/),
+    "slack.installation.id": matches(event.installation, /^[a-f0-9-]{36}$/),
+    "slack.message.ts": matches(event.ts, /^\d{1,16}\.\d{1,10}$/),
+    "slack.routing.scope_key": matches(scopeKey, /^(?:bot-[a-f0-9-]+\/)?[CDG][A-Z0-9]{1,30}(?:(?::|\/)\d{1,16}\.\d{1,10}|\/dm)?$/),
+    "slack.routing.thread_ts_present": threadTsPresent,
+    "slack.routing.session": created ? "new" : "existing",
+    "moyai.session_id": sessionId,
+  }))
+}
+
 export function slackPostDelivered(channel: string, ts: string | undefined, body: string, hasSessionLink: boolean, hasBlocks: boolean) {
   const visibleLength = body.replace(/\p{Cf}/gu, "").trim().length
   console.info(JSON.stringify({
@@ -46,6 +60,24 @@ export function slackPostDelivered(channel: string, ts: string | undefined, body
     "slack.post.has_session_link": hasSessionLink,
     "slack.post.has_blocks": hasBlocks,
   }))
+}
+
+export function slackApprovalPostResult(
+  approvalId: string,
+  method: "chat.postMessage" | "chat.postEphemeral",
+  result: { outcome: "accepted" } | { outcome: "failed", error: unknown },
+) {
+  const error = result.outcome === "failed" ? result.error : undefined
+  const log = JSON.stringify({
+    message: "Slack approval post result",
+    "moyai.approval_id": approvalId,
+    "slack.post.method": method,
+    "slack.post.outcome": result.outcome,
+    "error.type": result.outcome === "failed" ? errorClass(error) : undefined,
+    "slack.api.error": error instanceof WebAPIPlatformError ? matches(error.data.error, /^[a-z0-9_]{1,80}$/) : undefined,
+  })
+  if (result.outcome === "failed") console.warn(log)
+  else console.info(log)
 }
 
 function errorClass(error: unknown) {

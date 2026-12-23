@@ -1,28 +1,35 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import { InstallProvider, type InstallURLOptions } from "@slack/oauth"
 import { WebAPIPlatformError, type KnownBlock, type OAuthV2AccessArguments } from "@slack/web-api"
-import { canSyncToSlack, hasVisibleText, slackBotScopes, slackCustomizeScope, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
+import { canSyncToSlack, hasVisibleText, slackBotScopes, slackEventsPath, slackInstallScopes, stripBotMention, type Run, type Session, type SlackProfileLinkPreview, type SlackStatus, type SlackSync, type SlackSyncRequest, type SlackThreadPage } from "@moyai/shared"
 import { slackifyMarkdown } from "slackify-markdown"
 import { slackClient } from "./client.js"
-import { definitelyRejected, digestOf, type Receipt } from "./delivery.js"
-import { canSyncTo, postSessionThread, slackConversationId, slackDestinationUrl, syncChannels, webSyncKey, type WebSync } from "./sync.js"
+import { definitelyRejected, deliverOnce, digestOf, slackDeliveryPolicy, type Receipt } from "./delivery.js"
+import { dmSessionMetadata, dmSessionTag } from "./dm-metadata.js"
+import { slackAccessErrors, SlackInstallationError } from "./errors.js"
+import { canSyncTo, postSessionThread, postWebMessage, slackConversationId, slackDestinationUrl, syncChannels, unthreadedDM, webSyncKey, type WebSync } from "./sync.js"
 import { ManagedApps, managedConversation } from "./managed.js"
-import type { SlackAuthorship } from "./avatar.js"
+import { firstNonEmpty, safeHttpsUrl, withSlackAuthorship, type SlackAuthorship } from "./avatar.js"
 import { SlackNotices } from "./notices.js"
 import { SlackInbox, invalidAdmissionDisposition, slackMessageId, slackRequestEvent, type Admission, type SlackRequest } from "./inbox.js"
 import { SlackInteractions } from "./interactions.js"
-import { parseSlackCommand, SlackSessionCommands, type SlackEffortCatalog, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
+import { changesSettings, parseSlackCommand, SlackSessionCommands, type SlackEffortCatalog, type SlackModelCatalog, type SlackWorkspaceSessions } from "./commands.js"
 import { parseSlackClick, parseSlackSignInClick, parseSlackSuggestion, type SlackClick } from "./profiles.js"
 import { ProfileStore } from "../profiles.js"
+import { PostHogFeedback } from "../posthog-feedback.js"
 import { SlackSteering } from "./steering.js"
-import { slackDecision, slackPostDelivered, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
+import { slackApprovalPostResult, slackDecision, slackPostDelivered, slackRouting, type SlackEventTelemetry, type SlackReason } from "./telemetry.js"
 import { checkMembership, replyPage, slackFiles, slackShares, SlackThreadEvents, slackThreadContext, textChanged, type SlackThread } from "./thread.js"
 import type { AuthUser } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { HarnessPolicyConfig } from "../harness-policy.js"
 import type { Store } from "../db/store.js"
-import { stripTrailingSlashes } from "../gateway/url.js"
-import { assertWorkspaceEncryptionSecret, invalidProfileLink, SecretBox, signInBlocks, WorkspaceAccessRevoked, WorkspaceError, WorkspaceMessages, type WorkspaceContext, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
+import { assertWorkspaceEncryptionSecret, invalidProfileLink, WorkspaceAccessRevoked, WorkspaceError, type WorkspaceContext, type WorkspaceMessages, type WorkspaceProgress, type WorkspaceReply, type SenderLogin } from "../workspace/messages.js"
+import { AgentChatSurface } from "../agentchat/surface.js"
+import type { AgentChatReceipt, AgentChatReply, ConversationRef } from "../agentchat/types.js"
+import { slackDefinition } from "./definition.js"
+import { signInBlocks, slackBlocks } from "./cards.js"
 
 const settingsKey = "slack:workspace"
 const oauthStateKey = "slack:oauth-state"
@@ -103,24 +110,6 @@ function fileSetChanged(previous: unknown, next: unknown) {
   return before.size !== after.size || [...before].some(id => !after.has(id))
 }
 
-function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
-  for (const value of values) {
-    const trimmed = value?.trim()
-    if (trimmed) return trimmed
-  }
-  return undefined
-}
-
-function safeHttpsUrl(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value.trim()) return undefined
-  try {
-    const url = new URL(value)
-    return url.protocol === "https:" ? url.toString() : undefined
-  } catch {
-    return undefined
-  }
-}
-
 async function lookupSlackUser(
   botToken: string,
   slackUserId: string,
@@ -147,13 +136,6 @@ async function lookupSlackUser(
     ...(avatarUrl ? { avatarUrl } : {}),
   }
 }
-
-const threadAccessErrors = new Set([
-  "access_denied", "account_inactive", "channel_not_found", "ekm_access_denied", "invalid_auth",
-  "missing_scope", "no_permission", "not_allowed_token_type", "not_authed", "not_in_channel",
-  "org_login_required", "restricted_action", "team_access_not_granted", "thread_not_found",
-  "token_expired", "token_revoked",
-])
 
 async function oauthAccess(grant: OAuthV2AccessArguments): Promise<SlackOAuthToken> {
   const response = await slackClient().oauth.v2.access(grant).catch(() => null)
@@ -213,18 +195,9 @@ export function formatSlackReply(text: string, link?: string) {
   return withSessionLink(formatSlackBody(text), link)
 }
 
-async function withSlackAuthorship<T>(author: SlackAuthorship | undefined, send: (author?: SlackAuthorship) => Promise<T>) {
-  try {
-    return await send(author)
-  } catch (error) {
-    if (!author || !(error instanceof WebAPIPlatformError)
-      || error.data.error !== "missing_scope" || !("needed" in error.data) || error.data.needed !== slackCustomizeScope) throw error
-    return send()
-  }
-}
-
 export async function deliverSlackReply(
   botToken: string, target: SlackTarget, text: string, link?: string, blocks?: KnownBlock[], author?: SlackAuthorship,
+  sessionId?: string,
 ): Promise<string | void> {
   // Without blocks, a reply whose text Slack would render as empty becomes a
   // bare session-link message. Skip delivery entirely.
@@ -236,6 +209,7 @@ export async function deliverSlackReply(
     ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
     text: withSessionLink(body, link),
     ...(blocks && { blocks }),
+    ...dmSessionTag(target.channel, target.threadTs, sessionId),
     ...identity,
     unfurl_links: false, unfurl_media: false,
   }))
@@ -344,9 +318,29 @@ function threadProgress(write: (status: ThreadStatus | undefined) => Promise<voi
   }
 }
 
-export class SlackWorkspace {
+/**
+ * Slack's AgentChat surface. It fills in the outbound hooks (sendReply,
+ * editReply, isRejected) and keeps its own intake, because Slack adds OAuth
+ * installs, managed bot apps, interactions, steering and native thread status
+ * on top of the shared chat loop.
+ */
+const controlThread = ({ channel, threadTs }: Pick<SlackClick, "channel" | "threadTs">) =>
+  channel.startsWith("D") && threadTs === unthreadedDM ? undefined : threadTs
+
+const ownedBy = (session: Pick<Session, "userId" | "teamId">, viewer: Pick<AuthUser, "id" | "teamId">) =>
+  session.userId === viewer.id && session.teamId === viewer.teamId
+
+const listedTtlMs = 60_000
+const unlistedTtlMs = 10_000
+const listedPassMs = 5_000
+const listedDeadlineMs = 2_000
+const chunk = <T>(items: T[], size: number) =>
+  Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size))
+
+export class SlackWorkspace extends AgentChatSurface {
+  private readonly listed = new Map<string, { allowed: boolean; until: number }>()
+  private readonly listing = new Map<string, Promise<void>>()
   readonly managed: ManagedApps
-  readonly messages: WorkspaceMessages
   private readonly threads: SlackThreadEvents
   private readonly notices: SlackNotices
   private readonly inbox: SlackInbox
@@ -357,16 +351,13 @@ export class SlackWorkspace {
   readonly redirectUrl: string
   private readonly commands: SlackSessionCommands
   private readonly profiles: ProfileStore
-  private readonly box: SecretBox
   private readonly sessionSecret: string
-  private readonly publicUrl: string
   private readonly providedApp?: SlackAppCredentials
-  private readonly abort = new AbortController()
   private timer?: NodeJS.Timeout
   private refreshing?: { installation: string; promise: Promise<string> }
 
   constructor(
-    private readonly store: Store,
+    store: Store,
     config: Pick<AppConfig, "sessionSecret" | "publicUrl" | "defaultModel" | "slackApp"> & HarnessPolicyConfig,
     sessions: SlackWorkspaceSessions,
     login?: SenderLogin,
@@ -380,21 +371,20 @@ export class SlackWorkspace {
     listModels?: SlackModelCatalog,
     private readonly respondInteraction = respondToInteraction,
     listEfforts?: SlackEffortCatalog,
+    postHog = new PostHogFeedback(config, store),
   ) {
+    super(slackDefinition, store, config, sessions, { login, isActive, listModels })
     this.sessionSecret = config.sessionSecret
     this.providedApp = config.slackApp
-    this.box = new SecretBox(config.sessionSecret)
-    this.publicUrl = stripTrailingSlashes(config.publicUrl)
     this.managed = new ManagedApps(store, this.box, this, this.publicUrl, this.sessionSecret)
     this.eventsUrl = `${this.publicUrl}${slackEventsPath}`
     this.interactiveUrl = `${this.publicUrl}/hooks/slack/interactive`
     this.redirectUrl = `${this.publicUrl}/api/admin/integrations/slack/oauth/callback`
-    this.messages = new WorkspaceMessages({ id: "slack", name: "Slack" }, store, config, sessions, login, isActive, listModels)
     this.threads = new SlackThreadEvents(store, this.box, this.messages)
     this.notices = new SlackNotices(store, this.box, this, this.notifyRequester.bind(this), sessions)
     this.profiles = new ProfileStore(store, this.box)
     const commands = new SlackSessionCommands(
-      store, this.messages, this.threads, sessions, id => this.sessionLink(id),
+      store, this.messages, this.threads, sessions, id => this.sessionLink(id), postHog,
       listModels, this.profiles, config, listEfforts)
     this.commands = commands
     this.steering = new SlackSteering(store, this.box, this.messages, this.threads,
@@ -456,15 +446,136 @@ export class SlackWorkspace {
     }
   }
 
-  // A session synced to Slack, or started there, shares the composer's new messages. Queue the exact
-  // event with its admission, then wake the Slack worker once that commits.
-  async webMessage(session: Pick<Session, "id" | "userId" | "teamId">) {
+  // A session synced to Slack, or started there, shares the composer's new messages. One started there
+  // also gets the answers. Queue the exact event with its admission, then wake the Slack worker once that commits.
+  override async webMessage(session: Pick<Session, "id" | "userId" | "teamId">) {
     const sharing = await this.webSync(session)
-    return sharing && {
-      onQueued: (tx: Store, runId: string, seq: number) =>
-        this.notices.watch(tx, runId, { ...sharing.sync, cursor: seq, nativeReply: true, webMessages: [seq] }),
-      publish: (runId: string) => void this.notices.notify(runId, "message").catch(() => console.warn("Slack delivery pending")),
+    if (!sharing) return
+    const webAnswers = Boolean(sharing.startedInWorkspace)
+    let cursor = 0
+    return {
+      onQueued: (tx: Store, runId: string, seq: number) => {
+        cursor = seq
+        return this.notices.watch(tx, runId, { ...sharing.sync, cursor: seq, nativeReply: true, webMessages: [seq], ...(webAnswers && { webAnswers }) })
+      },
+      publish: (runId: string) => {
+        const shared = this.notices.notify(runId, "message").catch(() => console.warn("Slack delivery pending"))
+        // Recovery delivers anything this misses, such as after a restart.
+        if (webAnswers) void shared.then(() => this.followWebTurn(session.id, runId, cursor,
+          async notice => { if (notice !== "started") await this.notices.notify(runId, notice) }))
+      },
     }
+  }
+
+  /** Someone else's channel session, for a linked member of that channel who may steer it from Slack. */
+  async participant(...args: Parameters<SlackWorkspace["findParticipant"]>) {
+    // A denial is an empty result, so any error means the check itself could not finish.
+    return this.findParticipant(...args).catch(error => {
+      console.warn("Slack channel access check failed", error)
+      throw new WorkspaceError("Couldn’t check your Slack channel access. Try again.", 503)
+    })
+  }
+
+  private async findParticipant(
+    viewer: Pick<AuthUser, "id" | "teamId">, session: Pick<Session, "id" | "userId" | "teamId">, options?: { fresh?: boolean },
+  ) {
+    const thread = await this.threadFor(session)
+    if (!thread?.threadTs) return
+    const sender = await this.messages.storedLinkedSender(thread.installation, { userId: viewer.id, teamId: viewer.teamId })
+    if (!sender || !await this.steering.mayJoin(thread, session, sender, options)) return
+    return { thread: { ...thread, threadTs: thread.threadTs }, sender }
+  }
+
+  // The sessions this viewer may still open, for their sidebar. It refreshes often, so each answer is kept
+  // briefly. Opening a session or sending a message checks again. A slow Slack must not hold up the viewer's
+  // own sessions: past the deadline the rest are `pending`, and the check goes on for the next request.
+  async participating<T extends Pick<Session, "id" | "userId" | "teamId">>(viewer: Pick<AuthUser, "id" | "teamId">, sessions: T[]) {
+    const now = Date.now()
+    for (const [key, { until }] of this.listed) if (until < now) this.listed.delete(key)
+    const viewerKey = JSON.stringify([viewer.id, viewer.teamId])
+    const known = new Map(sessions.map(session => [session.id, this.listed.get(viewerKey + session.id)?.allowed]))
+    const unchecked = () => sessions.filter(session => (known.get(session.id) ?? this.listed.get(viewerKey + session.id)) === undefined)
+    let pending: string[] = []
+    if (unchecked().length) {
+      const running = this.listing.get(viewerKey)
+      const check = running ?? this.checkListed(viewer, unchecked(), viewerKey).finally(() => this.listing.delete(viewerKey))
+      if (!running) this.listing.set(viewerKey, check)
+      const late = await Promise.race([check.then(() => false), delay(listedDeadlineMs, true)])
+      // Another request's check may not have covered every session. A failed one is retried on the next refresh.
+      if (late || running) pending = unchecked().map(session => session.id)
+    }
+    return { sessions: sessions.filter(session => known.get(session.id) ?? this.listed.get(viewerKey + session.id)?.allowed), pending }
+  }
+
+  private async checkListed(viewer: Pick<AuthUser, "id" | "teamId">, sessions: Pick<Session, "id" | "userId" | "teamId">[], viewerKey: string) {
+    const settings = await this.current()
+    if (!settings?.botToken || !settings.workspaceId) return
+    const { installation } = settings
+    const sender = await this.messages.storedLinkedSender(installation, { userId: viewer.id, teamId: viewer.teamId })
+    if (!sender) return
+    // Reading an owner's conversations is the expensive part, so read them once per owner.
+    const owners = new Map<string, ReturnType<WorkspaceMessages["conversations"]>>()
+    for (const batch of chunk(sessions, 10)) await Promise.all(batch.map(async session => {
+      const owner = JSON.stringify([session.userId, session.teamId])
+      if (!owners.has(owner)) owners.set(owner, this.messages.conversations(installation, { id: session.userId, teamId: session.teamId }))
+      const thread = this.boundThread(settings, session.id, await owners.get(owner)!)
+      // Reuse a membership answer only within this pass, so the two caches never add up. An error is not an answer.
+      const allowed = thread ? await this.steering.mayJoin(thread, session, sender, { maxAgeMs: listedPassMs }).catch(() => undefined) : false
+      if (allowed === undefined) return
+      this.listed.set(viewerKey + session.id, { allowed, until: Date.now() + (allowed ? listedTtlMs : unlistedTtlMs) })
+    }))
+  }
+
+  // A participant's web message takes the same path as their Slack reply: post it in the thread
+  // under their name, then admit that post as if they had mentioned the bot there.
+  async participantMessage(
+    viewer: Pick<AuthUser, "id" | "teamId">, session: Pick<Session, "id" | "userId" | "teamId">, text: string, operationKey: string,
+  ) {
+    const key = `slack:web-reply:${digestOf([session.id, viewer.id, operationKey])}`
+    if (await this.store.hasWebhookDelivery(key)) return
+    // Nobody posts under their name in a channel they have just left.
+    const access = await this.participant(viewer, session, { fresh: true })
+    if (!access) throw new WorkspaceError("Session not found", 404)
+    const { thread: { installation, workspaceId, channel, threadTs }, sender: { senderId, linkId } } = access
+    const command = parseSlackCommand(text)
+    if (command?.action === "pin") {
+      await this.store.pinSession(session.id, viewer.id, command.pinned)
+      return
+    }
+    if (command || this.commands.isChatCommand(text)) {
+      throw new WorkspaceError("Only the session owner can change this session’s settings.", 403)
+    }
+    if (await this.steering.asleep(installation, channel, threadTs)) {
+      throw new WorkspaceError("Replies are paused in the Slack thread. Mention Moyai there to resume.", 409)
+    }
+    const bot = await this.botClient(installation)
+    const target = { channel, threadTs, senderId }
+    let finished = false
+    const sent = await deliverOnce(this.store, this.box, key, { target, text }, async () => {
+      const sent = await postWebMessage(bot, target, text, session.id)
+      if (!sent.ts) throw new Error("Missing Slack message receipt")
+      return sent
+    }, async () => {
+      // An overlapping retry can claim the key after the first request released it. The marker is written before that.
+      finished = await this.store.hasWebhookDelivery(key)
+      if (finished) throw new WorkspaceError("Already sent.", 409)
+    }).catch(error => {
+      if (!finished) throw error
+    })
+    if (!sent) return
+    const { ts } = sent
+    if (!ts) throw new WorkspaceError("Slack did not confirm your message.", 502)
+    await this.inbox.receive({
+      installation, channel, ts, threadTs, userId: senderId, direct: false, isMention: true, isChannelReply: false,
+      telemetry: { subtype: "web_reply", channel, ts },
+      message: {
+        id: slackMessageId(channel, ts), text,
+        metadata: { team_id: workspaceId, channel_type: "channel", channel, ts, thread_ts: threadTs },
+      },
+    }, linkId)
+    // The inbox now owns the message. Keep only a marker that this request is done.
+    await this.store.recordWebhookDelivery(key, "slack")
+    await this.store.updateGatewayGrant(key, async () => null)
   }
 
   // Without input, report what the dialog should show. With a destination, post the session's thread and bind it.
@@ -497,7 +608,7 @@ export class SlackWorkspace {
     if (input.channel !== "dm" && !await canSyncTo(bot, workspaceId, senderId, input.channel)) {
       throw new WorkspaceError("Choose a channel you and Moyai both belong to.", 403)
     }
-    const { channel, ts } = await postSessionThread(bot, input.channel, senderId, title, this.sessionLink(id))
+    const { channel, ts } = await postSessionThread(bot, input.channel, senderId, title, this.sessionLink(id), id)
     // Register first. A registration counts only once the thread is bound, and a failed one leaves the session unsynced.
     if (!channel.startsWith("D")) await this.threads.watch(installation, channel, ts, id, senderId)
     // False when another tab or an agent switch gave this session a thread first.
@@ -513,12 +624,21 @@ export class SlackWorkspace {
   async threadFor(session: Pick<Session, "id" | "userId" | "teamId">): Promise<SlackThread | null> {
     const settings = await this.current()
     if (!settings?.botToken || !settings.workspaceId) return null
-    const owner = { id: session.userId, teamId: session.teamId }
-    const bindings = await this.messages.conversations(settings.installation, owner)
-    const binding = bindings.find(b => b.sessionId === session.id && !b.conversationId.startsWith("bot-"))
+    return this.boundThread(settings, session.id, await this.messages.conversations(settings.installation, { id: session.userId, teamId: session.teamId }))
+  }
+
+  private boundThread(
+    settings: SlackSettings, sessionId: string, bindings: Awaited<ReturnType<WorkspaceMessages["conversations"]>>,
+  ): SlackThread | null {
+    if (!settings.workspaceId) return null
+    const binding = bindings.find(b => b.sessionId === sessionId && !b.conversationId.startsWith("bot-"))
     if (!binding) return null
     const [channel, threadTs] = binding.conversationId.split(":")
-    return { installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId }
+    const openingTs = binding.openingMessageId?.split(":")[1]
+    return {
+      installation: settings.installation, workspaceId: settings.workspaceId, channel, threadTs, senderId: binding.senderId,
+      ...(openingTs && { openingTs }),
+    }
   }
 
   /** The Slack thread a managed bot's session was opened from, if it belongs to this workspace. */
@@ -560,7 +680,9 @@ export class SlackWorkspace {
     }
   }
 
-  async readThread(session: Pick<Session, "id" | "userId" | "teamId">, cursor?: string, oldest?: string): Promise<SlackThreadPage> {
+  async readThread(
+    session: Pick<Session, "id" | "userId" | "teamId">, cursor?: string, oldest?: string, viewerId?: string,
+  ): Promise<SlackThreadPage> {
     const thread = await this.threadFor(session)
     const settings = await this.current()
     if (!thread || !settings?.botUserId || thread.installation !== settings.installation) {
@@ -575,7 +697,13 @@ export class SlackWorkspace {
       webMessages = await this.botClient(sync.installation)
         .then(bot => canSyncTo(bot, startedInWorkspace, sync.target.senderId, sync.target.channel)).catch(() => true)
     }
-    const base = { channel, senderId, botUserId, ...(webMessages && { webMessages: true }) }
+    // A participant's web messages always go through the thread.
+    const base = {
+      channel, senderId, botUserId, ...(viewerId && { viewerId }),
+      ...((webMessages || viewerId) && { webMessages: true }),
+      ...((viewerId || (webMessages && sharing?.startedInWorkspace)) && { webAnswers: true }),
+    }
+    const readerId = viewerId ?? senderId
     // Never read the bot DM history. It can contain private linking codes.
     if (!threadTs || channel.startsWith("D")) return { ...base, messages: [] }
     const token = await this.activeBotToken(installation)
@@ -591,7 +719,7 @@ export class SlackWorkspace {
     }
     for (const message of page.messages) {
       const id = message.senderId
-      if (id && !message.bot && id !== senderId && id !== botUserId) void resolve(id)
+      if (id && !message.bot && id !== readerId && id !== botUserId) void resolve(id)
       for (const [, mention] of message.text.matchAll(/<@([A-Z0-9]+)>/g)) {
         if (mention !== botUserId) void resolve(mention)
       }
@@ -603,7 +731,7 @@ export class SlackWorkspace {
     }
     for (const message of page.messages) {
       const id = message.senderId
-      if (id && !message.bot && id !== senderId && users[id]) message.author = users[id]
+      if (id && !message.bot && id !== readerId && users[id]) message.author = users[id]
     }
     // A reconnect, unlink or team change during Slack I/O invalidates the result.
     if ((await this.current())?.installation !== installation ||
@@ -614,11 +742,16 @@ export class SlackWorkspace {
       ...(Object.keys(users).length ? { users } : {}) }
   }
 
-  async attachmentSource(owner: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {
+  async attachmentSource(viewer: Pick<AuthUser, "id" | "teamId">, sessionId: string, messageId: string, fileId: string) {
     const missing = () => new WorkspaceError("Slack attachment not found.", 404)
     const binding = async () => {
       const session = await this.store.getSession(sessionId)
-      if (!session || session.userId !== owner.id || session.teamId !== owner.teamId || session.status === "archived") throw missing()
+      if (!session || session.status === "archived") throw missing()
+      if (!ownedBy(session, viewer)) {
+        const access = await this.participant(viewer, session)
+        if (!access) throw missing()
+        return access.thread
+      }
       const thread = await this.threadFor(session)
       if (!thread) throw missing()
       return thread
@@ -648,16 +781,17 @@ export class SlackWorkspace {
     }
   }
 
-  async sessionThread(owner: Pick<AuthUser, "id" | "teamId">, id: string, cursor?: string, oldest?: string) {
+  async sessionThread(viewer: Pick<AuthUser, "id" | "teamId">, id: string, cursor?: string, oldest?: string) {
     const session = await this.store.getSession(id)
-    if (!session || session.userId !== owner.id || session.teamId !== owner.teamId) {
+    const access = session && !ownedBy(session, viewer) ? await this.participant(viewer, session) : undefined
+    if (!session || (!ownedBy(session, viewer) && !access)) {
       throw new WorkspaceError("Slack thread not found.", 404)
     }
-    const page = await this.readThread(session, cursor, oldest).catch(error => {
+    const page = await this.readThread(session, cursor, oldest, access?.sender.senderId).catch(error => {
       if (error instanceof WorkspaceError) throw error
       // Rate limits and transport failures can recover. Explicit access denials
       // must clear any previously displayed shared messages.
-      if (threadAccessErrors.has(error?.data?.error) || [401, 403].includes(error?.statusCode)) {
+      if (slackAccessErrors.has(error?.data?.error) || [401, 403].includes(error?.statusCode)) {
         throw new WorkspaceError("Slack channel access is unavailable.", 403)
       }
       throw new WorkspaceError("Couldn’t load the Slack thread.", 502)
@@ -801,19 +935,64 @@ export class SlackWorkspace {
 
   async botClient(installation: string) {
     const token = await this.activeBotToken(installation)
-    if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
+    if (!token) throw new SlackInstallationError("Slack is disconnected.")
     return slackClient(token)
+  }
+
+  /** Marks a merged session PR with a check mark on the Slack message that started the session. */
+  async reactToMerge(sessionId: string) {
+    const session = await this.store.getSession(sessionId)
+    if (!session || session.status === "archived") return
+    const thread = await this.threadFor(session)
+    if (!thread?.threadTs) return
+    // Moyai can be tagged partway down a thread. Sessions started elsewhere and synced here use the root.
+    const timestamp = thread.openingTs ?? thread.threadTs
+    const bot = await this.botClient(thread.installation)
+    try {
+      await bot.reactions.add({ channel: thread.channel, timestamp, name: "white_check_mark" })
+    } catch (error) {
+      if (!(error instanceof WebAPIPlatformError)) throw error
+      // Name the reason, such as missing_scope on installs predating reactions:write.
+      if (error.data.error !== "already_reacted") console.warn(`Slack refused the merged PR reaction: ${error.data.error}`)
+    }
   }
 
   /** Rewrites one of the bot's own messages, e.g. flipping a Connect card to its connected state. */
   async updateMessage(installation: string, channel: string, ts: string, text: string) {
-    const bot = await this.botClient(installation)
+    await this.editReply(
+      { ref: { surface: "slack", installation, conversation: channel, direct: channel.startsWith("D") }, messageId: ts },
+      { text: formatSlackReply(text) },
+    )
+  }
+
+  // AgentChat hooks ----------------------------------------------------------
+
+  async sendReply(ref: ConversationRef, reply: AgentChatReply): Promise<AgentChatReceipt> {
+    const token = await this.activeBotToken(ref.installation)
+    if (!token) throw new WorkspaceError("Slack is disconnected.", 409)
+    const { text, blocks } = slackBlocks(reply)
+    const ts = await this.deliver(token, { channel: ref.conversation, threadTs: ref.thread, senderId: "" }, text, undefined, blocks)
+    return { ref, ...(ts && { messageId: ts }) }
+  }
+
+  override async editReply(receipt: AgentChatReceipt, reply: AgentChatReply) {
+    if (!receipt.messageId) throw new WorkspaceError("Slack did not confirm the message update.")
+    const bot = await this.botClient(receipt.ref.installation)
+    const { text, blocks } = slackBlocks(reply)
     const updated = await bot.chat.update({
-      channel, ts, text: formatSlackReply(text),
+      channel: receipt.ref.conversation, ts: receipt.messageId, text,
       // chat.update keeps existing blocks unless they are replaced; always send a replacement.
-      blocks: [],
+      blocks: blocks ?? [],
     })
     if (!updated.ok) throw new WorkspaceError("Slack did not confirm the message update.")
+  }
+
+  isRejected(error: unknown) {
+    return slackDeliveryPolicy.rejected(error)
+  }
+
+  override rejectionMessage(error: unknown) {
+    return slackDeliveryPolicy.rejection?.(error)
   }
 
   private async activeBotToken(expectedInstallation: string): Promise<string | null> {
@@ -840,7 +1019,7 @@ export class SlackWorkspace {
     await this.store.updateGatewayGrant(settingsKey, async raw => {
       const latest = this.decode(raw)
       if (!latest?.botToken || latest.installation !== expectedInstallation) {
-        throw new WorkspaceError("Slack installation changed.", 409)
+        throw new SlackInstallationError("Slack installation changed.")
       }
       if (!latest.refreshToken || !latest.tokenExpiresAt || Date.now() < latest.tokenExpiresAt - refreshBufferMs) {
         resolved = latest.botToken
@@ -1004,7 +1183,20 @@ export class SlackWorkspace {
 
   async prepareReply(installation: string, sessionId: string, managedBotId?: string) {
     const { token, author } = await this.replyIdentity(installation, managedBotId)
-    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId), undefined, author)
+    return (target: SlackTarget, text: string) => this.deliver(token, target, text, this.sessionLink(sessionId), undefined, author, sessionId)
+  }
+
+  private async dmParentSession(settings: SlackSettings, request: SlackRequest, threadTs: string) {
+    const app = request.managedBotId ? await this.managed.get(settings.installation, request.managedBotId) : settings
+    if (!app?.botUserId || (request.dmParentUserId && request.dmParentUserId !== app.botUserId)) return
+    const { token } = await this.replyIdentity(settings.installation, request.managedBotId)
+    const { messages } = await slackClient(token, 2000).conversations.history({
+      channel: request.channel, latest: threadTs, inclusive: true, limit: 1, include_all_metadata: true,
+    })
+    const parent = messages?.[0]
+    if (parent?.ts !== threadTs || parent.user !== app.botUserId || parent.metadata?.event_type !== dmSessionMetadata) return
+    const payload: unknown = parent.metadata.event_payload
+    if (isRecord(payload) && typeof payload.session_id === "string") return payload.session_id
   }
 
   async notifyCredentialHandoff(session: Session, original: Run, message: string) {
@@ -1019,13 +1211,23 @@ export class SlackWorkspace {
     await this.notifyRequester(thread.installation, { channel: thread.channel, threadTs: thread.threadTs, senderId: userId }, message)
   }
 
-  private async notifyRequester(installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string) {
+  private async notifyRequester(
+    installation: string, target: SlackTarget, reply: string | WorkspaceReply, sessionId?: string, managedBotId?: string, approvalId?: string,
+  ) {
     const { token, author } = await this.replyIdentity(installation, managedBotId)
     if (sessionId && !managedBotId && await this.steering.asleep(installation, target.channel, target.threadTs)) return "deferred" as const
     const link = sessionId && this.sessionLink(sessionId)
-    const { text, blocks } = typeof reply === "string" ? { text: reply, blocks: undefined } : reply
-    if (target.channel.startsWith("D")) await this.deliver(token, target, text, link, blocks, author)
-    else await this.deliverEphemeral(token, target, text, link, blocks, author)
+    const { text, blocks } = slackBlocks(reply)
+    const dm = target.channel.startsWith("D")
+    const method = dm ? "chat.postMessage" : "chat.postEphemeral"
+    try {
+      if (dm) await this.deliver(token, target, text, link, blocks, author, sessionId)
+      else await this.deliverEphemeral(token, target, text, link, blocks, author)
+    } catch (error) {
+      if (approvalId) slackApprovalPostResult(approvalId, method, { outcome: "failed", error })
+      throw error
+    }
+    if (approvalId) slackApprovalPostResult(approvalId, method, { outcome: "accepted" })
   }
 
   /**
@@ -1065,7 +1267,7 @@ export class SlackWorkspace {
     const sender = await this.messages.profile(installation, target.userId)
     if (!sender) return "Link your Slack profile to Moyai first, then mention me in this thread."
     const session = await this.messages.conversationSession(
-      installation, target.userId, sender.account.userId, `${target.channel}:${target.threadTs}`)
+      installation, target.userId, sender.account.userId, slackConversationId(target.channel, controlThread(target)))
     if (!session || session.teamId !== sender.account.teamId) {
       return "Only the session owner can use these controls in their own thread."
     }
@@ -1095,12 +1297,17 @@ export class SlackWorkspace {
     const owner = await this.pickerOwner(installation, click)
     if (typeof owner === "string") return respond(owner)
     const { sender, session } = owner
-    const request = { installation: settings.installation, channel: click.channel, threadTs: click.threadTs }
+    const request = { installation: settings.installation, channel: click.channel, threadTs: controlThread(click) }
     if (click.kind === "profile") {
       if (!click.name) return respond("Pick a profile from the dropdown first, then tap Save.")
       const profile = await this.profiles.get(sender.account.userId, click.name)
       if (!profile) return respond(`No profile named \`${click.name}\` anymore. Send \`!profile\` for a fresh list.`)
-      return respond(await this.commands.applyProfile(request, click.userId, session, profile, sender.account.revision))
+      const applied = await this.commands.applyProfile(request, sender, session, profile, async () => {
+        const latest = await this.pickerOwner(installation, click)
+        return (await this.current())?.installation !== installation || typeof latest === "string"
+          || latest.session.id !== session.id || latest.sender.linkId !== sender.linkId
+      })
+      return applied ? respond(applied) : undefined
     }
     if (click.kind === "agent") {
       if (!click.harnessId) return respond("Pick a harness from the dropdown first, then tap Save.")
@@ -1158,16 +1365,22 @@ export class SlackWorkspace {
     if (!userId || !channel || !ts) return filter("invalid_event")
     if (isChannelReply && (rawText.includes(`<@${botUserId}>`) || rawText.includes(`<@${botUserId}|`))) return filter("mention_copy")
     if (isChannelReply && /^\s*(?:!aside\b|\(aside\))/i.test(rawText)) return filter("aside")
+    // A reply that opens by tagging someone else is for them. Tagging this bot anywhere arrives as its own mention.
+    if (isChannelReply && /^\s*<@[UW][A-Z0-9]+(?:\|[^>]*)?>/.test(rawText)) return filter("addressed_to_other")
     const direct = channelType === "im"
     const eventThreadTs = typeof event.thread_ts === "string" ? event.thread_ts : undefined
-    const threadTs = eventThreadTs ?? (!direct ? ts : undefined)
+    const threadTs = eventThreadTs ?? ts
     // Keep the addressed bot’s identity for bare greetings and prefer any attached files.
     const greeting = managedBotId ? `<@${botUserId}>` : "@Moyai"
     const text = stripBotMention(rawText, botUserId)
       || (files.length ? "Shared a file" : shares.length ? "Shared a message link" : isMention && rawText.trim() ? greeting : "")
-    const command = direct || managedBotId ? undefined : parseSlackCommand(rawText, botUserId)
+    const parsed = parseSlackCommand(rawText, botUserId)
+    // An individual bot only answers pins and setting changes, and a DM has no thread to put to sleep. The rest stay prompts.
+    const command = managedBotId ? (changesSettings(parsed) || parsed?.action === "pin" ? parsed : undefined)
+      : direct && parsed?.action === "sleep" ? undefined : parsed
     const request: SlackRequest = {
       installation: settings.installation, managedBotId, channel, ts, threadTs, userId, isMention, direct, isChannelReply, telemetry,
+      ...(direct && typeof event.parent_user_id === "string" && { dmParentUserId: event.parent_user_id }),
       // Top-level feedback has no session to flag. Keep routing it to the sender's agent.
       command: command?.action === "feedback" && threadTs === ts ? undefined : command,
       message: {
@@ -1350,6 +1563,23 @@ export class SlackWorkspace {
       }
       : undefined
     const target: SlackTarget = { channel, threadTs, senderId: userId }
+    const conversationId = request.managedBotId
+      ? managedConversation(request.managedBotId, channel, threadTs) : slackConversationId(channel, threadTs)
+    const resolveConversation: WorkspaceContext["resolveConversation"] = direct && threadTs && threadTs !== ts
+      ? async ({ account, senderId }) => {
+        if (await this.messages.conversationSession(settings.installation, senderId, account.userId, conversationId)) return conversationId
+        const root = request.managedBotId ? managedConversation(request.managedBotId, channel) : channel
+        const existing = await this.messages.conversationSession(settings.installation, senderId, account.userId, root)
+        if (existing && existing.teamId === account.teamId && existing.status !== "archived" &&
+          await this.dmParentSession(settings, request, threadTs) === existing.id) {
+          await this.messages.aliasConversation(settings.installation, senderId, account, root, conversationId, existing.id)
+        }
+        return conversationId
+      }
+      : undefined
+    const onRouting: WorkspaceContext["onRouting"] = (scope, sessionId, created) => {
+      slackRouting(event, scope, typeof message.metadata.thread_ts === "string", sessionId, created)
+    }
     const isCurrentInstallation = async () => {
       const current = await this.current()
       const reason = current?.installation !== settings.installation || (!request.managedBotId && !current.botToken)
@@ -1383,12 +1613,17 @@ export class SlackWorkspace {
           ...(threadTs && { threadTs }), ...(isChannelReply && { intent: "reply" }),
         },
         linkId: admission?.linkId, profileLinkRefresh, admitted: admission?.admitted, signal: this.abort.signal, onDecision,
-        sender: { id: userId }, message, conversation: { id: managedConversation(id, channel, threadTs) },
+        sender: { id: userId }, message, conversation: { id: conversationId }, resolveConversation, onRouting,
         followUpOnly: isChannelReply,
         route: async owner => {
           if (!await this.managed.admit(settings, app, bot.ownerId, owner.account.userId, userId)) {
             return isChannelReply ? undefined : "Ask the bot owner to share this bot with you in Slack settings."
           }
+          const { command } = request
+          if (command?.action === "pin") {
+            return { owner, configure: async session => session ? this.commands.pin(session, owner, command.pinned) : "Start a session first." }
+          }
+          if (command) return "This bot’s model and harness are set by its owner."
           return { owner, openingSettings: async () => ({
             botId: id, harnessId: bot.harnessId, modelId: bot.modelId, blueprintId: bot.blueprintId,
           }) }
@@ -1404,13 +1639,15 @@ export class SlackWorkspace {
       await complete(result, response => this.notifyRequester(installation, target, response, undefined, id))
       return
     }
-    const conversationId = threadTs ? `${channel}:${threadTs}` : channel
     const handlerId = randomUUID()
     const activity = threadTs && !request.command
       ? threadProgress(status => this.updateThreadStatus(settings.installation, channel, threadTs, handlerId, status))
       : undefined
     // Account links, approval requests and failure notices belong only to the requester.
-    const reply = (response: string | WorkspaceReply) => this.notifyRequester(settings.installation, target, response)
+    // Slack only shows threaded ephemerals in active threads.
+    let refused = false
+    const reply = (response: string | WorkspaceReply) => this.notifyRequester(settings.installation,
+      (request.command || refused) && threadTs === ts ? { channel, senderId: userId } : target, response)
     const context: WorkspaceContext = {
       source: {
         kind: "slack", channel, ts, senderId: userId, delivery: direct ? "dm" : "thread", botUserId: settings.botUserId!,
@@ -1422,8 +1659,12 @@ export class SlackWorkspace {
       profileLinkRefresh,
       admitted: admission?.admitted,
       onDecision,
-      route: !direct && threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current, onDecision) : undefined,
+      route: direct ? async sender => ({ owner: sender, ...this.commands.prepare(request, sender, admission?.current) })
+        : threadTs ? sender => this.steering.route(request, settings.workspaceId!, sender, admission?.current, onDecision) : undefined,
       anonymousRoute: !direct && threadTs ? () => this.steering.anonymousRoute(request, settings.workspaceId!) : undefined,
+      // A command only changes settings, so there is no turn to check.
+      turnProblem: request.command ? undefined : (owner, session) => this.commands.turnProblem(owner, session, !!threadTs),
+      onRefused: () => { refused = true },
       promptAnonymousLink: async () => { await this.offerProfileLink(settings.workspaceId!, request) },
       onQueued,
       notifyTurn: async (runId, notice) => {
@@ -1440,6 +1681,8 @@ export class SlackWorkspace {
       message,
       sender: { id: userId },
       conversation: { id: conversationId },
+      resolveConversation,
+      onRouting,
       signal: this.abort.signal,
       followUpOnly: isChannelReply,
       progress: activity && ((phase, detail) => {
@@ -1474,7 +1717,7 @@ export class SlackWorkspace {
     await this.interactions.recover()
   }
 
-  start() {
+  override start() {
     const tick = async () => {
       await this.recover().catch(error => slackDecision({}, "failed", "recovery_error", { error }))
       if (!this.abort.signal.aborted) this.timer = setTimeout(tick, 15_000).unref()
@@ -1482,8 +1725,8 @@ export class SlackWorkspace {
     void tick()
   }
 
-  async close() {
+  override async close() {
     clearTimeout(this.timer)
-    this.abort.abort()
+    await super.close()
   }
 }

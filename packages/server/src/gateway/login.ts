@@ -165,6 +165,8 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   account(userId: string, expectedRevision?: string, scope?: AccountScope): Promise<{ user: AuthUser; revision: string; senderRevision?: string; runRevision?: string; queuedRevision?: string }>
   /** Resolve a sealed, active run's OIDC session. Null means waiting for a fresh sign-in. */
   resolveRunRevision?(userId: string, runRevision: string): Promise<string | null>
+  /** Return the request identity only when the current grant needs no renewal. */
+  freshRequestIdentity?(userId: string, revision: string): Promise<AuthUser | undefined>
   /** Check without renewal. "binding" checks only the sender identity, never permission to work. */
   hasActiveGrant(userId: string, expectedRevision?: string, scope?: "sender" | "binding"): Promise<boolean>
   /** Why this account cannot work right now, for a sign-in prompt that explains itself. */
@@ -172,6 +174,8 @@ export interface DelegatedGatewayLogin extends SessionLogin {
   /** The person's most recent usable sign-in, which may live under a different team-scoped account. */
   accountForSubject?(subject: string): Promise<{ user: AuthUser; revision: string; senderRevision?: string } | undefined>
   request(userId: string, path: string, init?: RequestInit, revision?: string, onUpstreamRequest?: () => AbortSignal | void): Promise<Response>
+  /** Whether the gateway itself keeps this login off its key, team and user management routes. */
+  routeLimited?(userId: string, revision?: string): Promise<boolean>
 }
 
 export class RenewalUnavailable extends Error {
@@ -520,6 +524,13 @@ export class GatewayLogin implements DelegatedGatewayLogin {
       (scope === "binding" || !current.awaitingSignIn))
   }
 
+  async freshRequestIdentity(userId: string, revision: string): Promise<AuthUser | undefined> {
+    const current = await this.openFresh<SavedGrant>(`grant:${userId}`, await this.store.getGatewayGrant(userId))
+    if (current && matchesGrant(current, userId, revision) && !current.awaitingSignIn && current.renewAt > Date.now()) {
+      return current.user
+    }
+  }
+
   async request(userId: string, path: string, init: RequestInit = {}, revision?: string, onUpstreamRequest?: () => AbortSignal | void) {
     const grant = await this.grant(userId, revision)
     const headers = new Headers(init.headers)
@@ -528,6 +539,12 @@ export class GatewayLogin implements DelegatedGatewayLogin {
     if (grant.bound) headers.set("dpop", dpopProof(grant.privateKey, init.method ?? "GET", this.issuer + path.split("?")[0], token))
     const signal = onUpstreamRequest?.() ?? init.signal
     return fetch(this.root + path, { ...init, headers, signal, redirect: "error" })
+  }
+
+  // LiteLLM limits a DPoP-bound login to inference and skill routes. The bearer
+  // login it issues to a loopback callback is the user's full personal key.
+  async routeLimited(userId: string, revision?: string) {
+    return (await this.grant(userId, revision)).bound
   }
 
   private async revoke(grant: Grant) {

@@ -95,6 +95,10 @@ for (const [scenario, expected] of [
     scenario === "unconfirmed exit 137" ? 1 : 0)
   const errors = (await store.listEvents(session.id)).filter(event => event.runId === run.id && event.kind === "error")
   assert.deepEqual(errors.map(event => event.payload.message), [failed?.error])
+  // The next turn's prompt tells the agent the killed turn never finished.
+  const notice = (await store.getSession(session.id))?.workspaceRestartNotice ?? ""
+  assert.match(notice, /previous turn stopped before it finished/i)
+  assert.ok(notice.includes(failed!.error!))
   assert.equal(status.mock.callCount(), staleOnReattach ? 3 : scenario === "confirmed on disconnect" ? 1 : 2)
   assert.equal(requests.filter(url => url === endpoint + "/turns").length, 1)
   if (staleOnReattach) {
@@ -301,10 +305,13 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   assert.equal(submit.mock.callCount(), 1)
   const spans = exporter.getFinishedSpans()
   const runSpan = spans.find(span => span.name === "moyai.session.run")!
+  const runStart = spans.find(span => span.name === "moyai.session.run.start")
   const admissionSpan = spans.find(span => span.name === "moyai.session.admission")
+  assert.ok(runStart)
   assert.ok(admissionSpan)
+  assert.ok(atSubmit.includes(runStart.name))
   assert.ok(atSubmit.includes(admissionSpan.name))
-  assert.equal(admissionSpan.parentSpanId, runSpan.spanContext().spanId)
+  assert.equal(admissionSpan.parentSpanId, runStart.spanContext().spanId)
   const requestSpan = spans.find(span => span.name === "moyai.session.build_request")
   const stages = ["bind_persist", "lease_renew.initial", "activity_probe", "build_request", "submit_write",
     "build_request.slack_auth", "build_request.gateway_access", "build_request.github_context"].map(name => "moyai.session." + name)
@@ -348,6 +355,11 @@ it("traces warm turn pre-submit stages before sending POST /turns", { skip: !dat
   for (const [id, mode] of [[run.id, "fresh"], [followUp.id, "fresh"], [reattach.id, "resumed"], [fallback.id, "fresh"]]) {
     const traced = exporter.getFinishedSpans().find(span => span.name === "moyai.session.run" && span.attributes["moyai.run_id"] === id)
     assert.equal(traced?.attributes["moyai.run.stream_mode"], mode)
+    assert.equal(traced?.events.filter(event => event.name === "runner_first_output").length, mode === "fresh" ? 1 : 0)
+    if (mode === "fresh") {
+      assert.equal(traced?.attributes["moyai.runner.output.kind"], id === followUp.id ? "tool_call" : "delta")
+      assert.ok(Number(traced?.attributes["moyai.run.runner_first_output_ms"]) >= 0)
+    }
   }
   for (const [id, count] of [[run.id, 1], [reattach.id, 0], [fallback.id, 1]] as const) {
     for (const name of ["moyai.session.run", "moyai.sandbox.turn"]) {

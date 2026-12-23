@@ -1,62 +1,87 @@
 import React from "react"
-import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search } from "lucide-react"
-import type { Bot, SandboxPlugin, Session } from "@moyai/shared"
+import { ArrowRight, ArrowUpRight, LoaderCircle, Bot as BotIcon, MessageSquare, Plus, Search, Target } from "lucide-react"
+import type { Bot, Session } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { api } from "../v2-api"
+import { api, ApiError } from "../v2-api"
 import { BotAvatar, BotAvatarPicker } from "./BotAvatar"
 import { BotTools } from "./BotTools"
 import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
 import { botTemplates, type BotDraft } from "./botTemplates"
+import { BotOutcomeRows, NewOutcome, useOutcomes } from "./OutcomesPanel"
 import "./bots.css"
 
 const templates = [
   [botTemplates.engineer, "Build and test product changes."],
+  [botTemplates.issues, "Watch chosen repositories for GitHub issues."],
   [botTemplates.reviewer, "Catch regressions in pull requests."],
   [botTemplates.ci, "Diagnose failing tests and builds."],
   [botTemplates.account, "Prepare for a customer call."],
 ] as const
 
+// The Settings header already shows the bot's own avatar and name; another version shows its own.
+export function BotDetails({ settings, showInstructions, identity }: {
+  settings: Pick<Bot, "name" | "description" | "avatarIcon" | "avatarColor" | "systemPrompt">; showInstructions: boolean; identity?: boolean
+}) {
+  return <dl className="bot-details">
+    {identity && <><dt>Avatar</dt><dd><BotAvatar bot={settings} /></dd><dt>Name</dt><dd>{settings.name}</dd></>}
+    <dt>Description</dt><dd>{settings.description || "No description"}</dd>
+    {showInstructions && <><dt>Instructions</dt><dd className="bot-instructions-preview">{settings.systemPrompt || "No instructions"}</dd></>}
+  </dl>
+}
+
 export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
   open: boolean; onClose: () => void; bot?: Bot; onSaved: (bot: Bot) => void; toolsEnabled?: boolean
 }) {
-  const [draft, setDraft] = React.useState<BotDraft | null>(bot ?? null)
-  const [blueprintId, setBlueprintId] = React.useState(bot?.blueprintId ?? "ubuntu-dev")
-  const [sandboxes, setSandboxes] = React.useState<SandboxPlugin[]>([])
+  const [draft, setDraft] = React.useState<BotDraft>(bot ?? botTemplates.custom)
+  const [showTemplates, setShowTemplates] = React.useState(false)
+  // The version this draft replaces: the one it was opened on, or after
+  // someone else saved first, the latest one, shown beside the draft.
+  const [opened] = React.useState(bot)
+  const [latest, setLatest] = React.useState<Bot>()
+  const name = React.useRef<HTMLInputElement>(null)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
-  React.useEffect(() => {
-    void api.listSandboxes().then(res => { if (Array.isArray(res?.sandboxes)) setSandboxes(res.sandboxes) }).catch(() => {})
-  }, [])
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (!draft?.name.trim() || busy) return
+    if (!draft.name.trim() || busy) return
     setBusy(true); setError("")
     try {
-      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor, blueprintId }
-      const res = bot ? await api.updateBot(bot, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess })
+      const body = { name: draft.name.trim(), description: draft.description.trim(), systemPrompt: draft.systemPrompt, avatarIcon: draft.avatarIcon, avatarColor: draft.avatarColor }
+      const base = latest ?? opened
+      const res = base ? await api.updateBot(base, body) : await api.createBot({ ...body, mcpAccess: draft.mcpAccess })
       onSaved(res.bot); onClose()
-    } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
+    } catch (e) {
+      setError(errorMessage(e))
+      if (bot && e instanceof ApiError && e.status === 409) {
+        await api.listBots().then(({ bots }) => setLatest(bots.find(item => item.id === bot.id))).catch(() => {})
+      }
+    } finally { setBusy(false) }
   }
   return <ManagementDialog open={open} onOpenChange={value => { if (!value && !busy) onClose() }}
-    title={bot ? "Edit bot" : draft ? "New bot" : "Choose a template"} wide={!draft}
-    footer={draft ? <>
-      {!bot && <Button variant="ghost" disabled={busy} onClick={() => setDraft(null)}>Templates</Button>}
+    title={bot ? "Edit bot" : showTemplates ? "Choose a template" : "New bot"} wide={showTemplates}
+    onOpenAutoFocus={event => { if (name.current) { event.preventDefault(); name.current.focus() } }}
+    footer={showTemplates ? <Button variant="outline" onClick={() => setShowTemplates(false)}>Back to form</Button> : <>
+      {!bot && <Button variant="ghost" disabled={busy} onClick={() => setShowTemplates(true)}>Start from template</Button>}
       <Button type="submit" form="bot-editor" disabled={busy || !draft.name.trim()}>
         {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
       </Button>
-    </> : <Button onClick={() => setDraft(botTemplates.custom)}><Plus aria-hidden />Start from scratch</Button>}>
-    {!draft ? <div className="bot-template-grid">
-      {templates.map(([template, summary]) => <article className="bot-template" key={template.name} aria-label={template.name}>
+    </>}>
+    {showTemplates ? <div className="bot-template-grid">
+      {templates.map(([template, summary], index) => <article className="bot-template" key={template.name} aria-label={template.name}>
         <BotAvatar bot={template} />
         <h3>{template.name}</h3>
         <p>{summary}</p>
-        <Button variant="outline" onClick={() => setDraft(template)}>Use template</Button>
+        <Button variant="outline" autoFocus={index === 0} onClick={() => { setDraft(template); setShowTemplates(false) }}>Use template</Button>
       </article>)}
     </div> : <form id="bot-editor" className="management-form" onSubmit={save}>
       {error && <ErrorNotice>{error}</ErrorNotice>}
+      {latest && <details className="management-details" open>
+        <summary>Latest saved version</summary>
+        <BotDetails identity settings={latest} showInstructions />
+      </details>}
       <div className="bot-identity">
         <BotAvatar bot={draft} />
-        <Field label="Name"><input autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
+        <Field label="Name"><input ref={name} autoFocus required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
       </div>
       <BotAvatarPicker bot={draft} onChange={appearance => setDraft({ ...draft, ...appearance })} />
       {toolsEnabled && <BotTools compact value={draft.mcpAccess ?? "all"} disabled={busy}
@@ -64,17 +89,6 @@ export function BotEditor({ open, onClose, bot, onSaved, toolsEnabled }: {
       <details className="management-details" open={bot ? true : undefined} onInvalid={event => { event.currentTarget.open = true }}>
         <summary>Instructions and settings</summary>
         <Field label="Description"><input maxLength={240} value={draft.description} onChange={e => setDraft({ ...draft, description: e.target.value })} /></Field>
-        <Field label="Sandbox" hint="Execution environment, privilege level, and cleanup policy for this bot.">
-          <select value={blueprintId} onChange={e => setBlueprintId(e.target.value)}>
-            {sandboxes.length === 0 && <option value={blueprintId}>{blueprintId}</option>}
-            {sandboxes.map(s => <option key={s.id} value={s.id}>
-              {s.name} ({s.security.runAsRoot ? "root" : s.security.allowSudo ? "sudo" : "non-root"})
-            </option>)}
-            {sandboxes.length > 0 && !sandboxes.some(s => s.id === blueprintId) && (
-              <option value={blueprintId}>{blueprintId}</option>
-            )}
-          </select>
-        </Field>
         <Field label="Instructions"><textarea rows={4} value={draft.systemPrompt} onChange={e => setDraft({ ...draft, systemPrompt: e.target.value })} /></Field>
       </details>
     </form>}
@@ -133,11 +147,14 @@ function useBotChat(onOpenSession: (id: string) => void) {
   return { open, error, opening, retry }
 }
 
-export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, toolsEnabled, openError }: {
+export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, onSelectOutcome, archived = false, onArchivedChange, toolsEnabled }: {
   accountId: string | undefined
+  onSelectOutcome: (id: string) => void
+  // Kept in the route so returning from an outcome restores the same list.
+  archived?: boolean
+  onArchivedChange: (archived: boolean, search?: string) => void
   toolsEnabled?: boolean
   // Why the bots rail icon landed here instead of in a bot chat.
-  openError?: string
   search: string
   onSearchChange: (search: string) => void
   onOpenSession: (id: string) => void
@@ -147,10 +164,13 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState("")
   const [creating, setCreating] = React.useState(false)
-  const [archived, setArchived] = React.useState(false)
+  const setArchived = onArchivedChange
   const [restoring, setRestoring] = React.useState<string>()
   const [restoreError, setRestoreError] = React.useState("")
   const request = React.useRef(0)
+  const outcomes = useOutcomes(accountId)
+  const [outcomeFor, setOutcomeFor] = React.useState<string>()
+  const outcomesOf = (botId: string) => outcomes.outcomes?.filter(outcome => outcome.botId === botId) ?? []
   const restore = async (bot: Bot) => {
     setRestoring(bot.id); setRestoreError("")
     try {
@@ -173,20 +193,33 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
   const filtered = bots.filter(b => b.enabled !== archived && `${b.name} ${b.description}`.toLowerCase().includes(search.trim().toLowerCase()))
   const mine = filtered.filter(bot => bot.ownerId === accountId)
   const shared = filtered.filter(bot => bot.ownerId !== accountId)
-  const rows = (items: Bot[]) => <div>{items.map(bot => <article key={bot.id} className="management-row bot-row">
-    <BotAvatar bot={bot} />
-    <div className="management-row-copy">
-      <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
-      <p>{bot.description ? `${bot.description} · ` : ""}<span className="settings-tag">{bot.blueprintId}</span></p>
-    </div>
-    <div className="management-actions">
-      {bot.enabled ? <Button variant="ghost" size="sm" disabled={Boolean(chat.opening)} onClick={() => void chat.open(bot)}>
-        {chat.opening === bot.id ? <LoaderCircle className="spinning" /> : <MessageSquare />}Open
-      </Button> : <Button variant="outline" size="sm" disabled={Boolean(restoring)} onClick={() => void restore(bot)}>
-        {restoring === bot.id ? "Restoring…" : "Restore bot"}
-      </Button>}
-    </div>
-  </article>)}</div>
+  const rows = (items: Bot[]) => <div>{items.map(bot => <div key={bot.id}>
+    <article className="management-row bot-row">
+      <BotAvatar bot={bot} />
+      <div className="management-row-copy">
+        <button disabled={!bot.enabled || Boolean(chat.opening)} onClick={() => void chat.open(bot)}>{bot.name}</button>
+        {(bot.description || bot.visibility === "public") && <p>{bot.description}
+          {bot.visibility === "public" && <>{bot.description && " · "}Public, everyone can edit</>}</p>}
+      </div>
+      <div className="management-actions">
+        {bot.enabled && bot.ownerId === accountId && <Button variant="ghost" size="sm" onClick={() => setOutcomeFor(bot.id)}>
+          <Target />Add outcome
+        </Button>}
+        {bot.enabled ? <Button variant="ghost" size="sm" disabled={Boolean(chat.opening)} onClick={() => void chat.open(bot)}>
+          {chat.opening === bot.id ? <LoaderCircle className="spinning" /> : <MessageSquare />}Open
+        </Button> : <Button variant="outline" size="sm" disabled={Boolean(restoring)} onClick={() => void restore(bot)}>
+          {restoring === bot.id ? "Restoring…" : "Restore bot"}
+        </Button>}
+      </div>
+    </article>
+    <BotOutcomeRows outcomes={outcomesOf(bot.id)} onSelect={onSelectOutcome} />
+  </div>)}</div>
+  // Outcomes whose bot was deleted, archived or failed to load still need a home on the Active view.
+  const listed = new Set(bots.filter(bot => bot.enabled).map(bot => bot.id))
+  const orphans = outcomes.outcomes?.filter(outcome => !listed.has(outcome.botId)) ?? []
+  const otherOutcomes = !archived && !search.trim() && orphans.length > 0 && <section className="bot-catalog-section" aria-label="Other outcomes">
+    <h2>{error ? "Outcomes" : "Other outcomes"}</h2><BotOutcomeRows showBot outcomes={orphans} onSelect={onSelectOutcome} />
+  </section>
   return <div className="management-panel"><div className="panel-content">
     <PanelHeader title="All Bots" description="Bots you create are private by default."><Button onClick={() => setCreating(true)}><Plus />New bot</Button></PanelHeader>
     <div className="management-toolbar">
@@ -196,12 +229,12 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
       </div>
       <SearchField value={search} onChange={onSearchChange} placeholder="Search bots" />
     </div>
-    {openError && !chat.error && <ErrorNotice>Couldn’t open a bot chat: {openError} Pick a bot below to try again.</ErrorNotice>}
     {error && <ErrorNotice>{error}<Button variant="outline" onClick={() => void load()}>Retry</Button></ErrorNotice>}
     {restoreError && <ErrorNotice>{restoreError}</ErrorNotice>}
+    {outcomes.error && <ErrorNotice>Couldn’t load outcomes: {outcomes.error}<Button variant="outline" onClick={() => void outcomes.reload()}>Retry</Button></ErrorNotice>}
     {chat.error && <ErrorNotice>{chat.error}{chat.retry && <Button variant="ghost" onClick={() => void chat.open(chat.retry!)}>Retry opening chat</Button>}</ErrorNotice>}
     {loading ? <p className="management-muted" role="status">Loading bots…</p>
-      : error ? null
+      : error ? otherOutcomes
       : !filtered.length && search.trim() ? <EmptyState icon={Search} title="No bots match your search" description="Try a different name or description." />
       : <>
         <section className="bot-catalog-section" aria-label="Mine"><h2>Mine</h2>{mine.length ? rows(mine)
@@ -210,11 +243,14 @@ export function BotsPanel({ accountId, search, onSearchChange, onOpenSession, to
             <Button onClick={() => setCreating(true)}>New bot</Button>
           </EmptyState>}</section>
         {!archived && shared.length > 0 && <section className="bot-catalog-section" aria-label="Shared with me"><h2>Shared with me</h2>{rows(shared)}</section>}
+        {otherOutcomes}
       </>}
+    <NewOutcome open={Boolean(outcomeFor)} botId={outcomeFor} onOpenChange={open => { if (!open) setOutcomeFor(undefined) }}
+      onCreated={id => { setOutcomeFor(undefined); onSelectOutcome(id) }} />
     {creating && <BotEditor open toolsEnabled={toolsEnabled} onClose={() => setCreating(false)}
       onSaved={saved => {
         setBots(old => [saved, ...old.filter(b => b.id !== saved.id)])
-        setArchived(false); onSearchChange("")
+        setArchived(false, "")
         void chat.open(saved)
         window.dispatchEvent(new Event("moyai:bots-updated"))
       }} />}
@@ -258,8 +294,7 @@ export function HomeBots({ onViewAll, onOpenSession }: { onViewAll: () => void; 
   </section>
 }
 
-export function BotSidebar({ current, sessions, accountId, onOpenSession, onManage, collapse, toolsEnabled }: {
-  collapse?: React.ReactNode
+export function BotSidebar({ current, sessions, accountId, onOpenSession, onManage, toolsEnabled }: {
   toolsEnabled?: boolean
   accountId?: string
   current: Session; sessions: Session[]; onOpenSession: (id: string) => void; onManage: () => void
@@ -287,7 +322,6 @@ export function BotSidebar({ current, sessions, accountId, onOpenSession, onMana
     <header>
       <h2>All Bots</h2>
       <Button variant="ghost" size="icon" aria-label="New bot" title="New bot" onClick={() => setCreating(true)}><Plus size={17} /></Button>
-      {collapse}
     </header>
     {(error || chat.error) && <ErrorNotice>{error || chat.error}</ErrorNotice>}
     <div className="bot-sidebar-list">

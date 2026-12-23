@@ -105,7 +105,7 @@ function SlackAccount({ bot, workspace, initiallyLinked, initialChannelTools, in
     {!compact && linked && organization !== undefined && <div className="management-row">
       <div className="management-row-copy">
         <h2>Who can steer my Slack threads</h2>
-        <p>{organization ? "Linked teammates in the channel can direct your session using your tools."
+        <p>{organization ? "Linked teammates in the channel can open your session in Moyai and direct it using your tools."
           : <>To add someone in one thread, reply <code>@{bot} allow @teammate</code>.</>}</p>
       </div>
       <SearchSelect compact label="Slack steering" disabled={busy}

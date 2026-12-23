@@ -9,25 +9,27 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   const routes: Array<[string, AppRoute]> = [
     ["/", { tab: "sessions", sessionId: null }],
     ["/sessions/sess.1%2Fwith%20space", { tab: "sessions", sessionId: "sess.1/with space" }],
-    ["/board", { tab: "board", scope: { kind: "all" }, layout: "board", q: "", agent: null }],
-    ["/board?layout=list", { tab: "board", scope: { kind: "all" }, layout: "list", q: "", agent: null }],
-    ["/board?layout=list&q=fix+%26+ship&agent=claude-code", {
-      tab: "board", scope: { kind: "all" }, layout: "list", q: "fix & ship", agent: "claude-code",
+    ["/board", { tab: "board", scope: { kind: "all" }, layout: "board", q: "", harnessId: null }],
+    ["/board?layout=list", { tab: "board", scope: { kind: "all" }, layout: "list", q: "", harnessId: null }],
+    ["/board?layout=list&q=fix+%26+ship&harness=claude-code", {
+      tab: "board", scope: { kind: "all" }, layout: "list", q: "fix & ship", harnessId: "claude-code",
     }],
-    ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, layout: "board", q: "", agent: null }],
-    ["/board?project=folder%2F1&layout=list", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, layout: "list", q: "", agent: null }],
-    ["/settings/knowledge", { tab: "settings", section: "knowledge" }],
-    ["/bots", { tab: "bots", q: "" }],
-    ["/bots?q=review", { tab: "bots", q: "review" }],
-    ["/automations", { tab: "automations", filter: "all", q: "" }],
-    ["/automations?filter=active", { tab: "automations", filter: "active", q: "" }],
-    ["/automations?filter=paused&q=CI", { tab: "automations", filter: "paused", q: "CI" }],
-    ["/skills", { tab: "skills", skillName: null, q: "" }],
-    ["/skills?q=helper", { tab: "skills", skillName: null, q: "helper" }],
-    ["/skills/v1.0-helper%2F%E2%9C%A8", { tab: "skills", skillName: "v1.0-helper/✨", q: "" }],
-    ["/integrations", { tab: "integrations", category: "connectors", q: "" }],
-    ["/integrations?q=tickets", { tab: "integrations", category: "connectors", q: "tickets" }],
-    ["/integrations?tab=triggers&q=webhook", { tab: "integrations", category: "triggers", q: "webhook" }],
+    ["/board?view=unassigned", { tab: "board", scope: { kind: "unassigned" }, layout: "board", q: "", harnessId: null }],
+    ["/board?project=folder%2F1&layout=list", { tab: "board", scope: { kind: "project", folderId: "folder/1" }, layout: "list", q: "", harnessId: null }],
+    ["/customizations/knowledge", { tab: "customizations", section: "knowledge", q: "" }],
+    ["/customizations/knowledge?q=helm", { tab: "customizations", section: "knowledge", q: "helm" }],
+    ["/settings/connections?provider=microsoft-teams&view=workspace", { tab: "settings", section: "connections", provider: "microsoft-teams", workspace: true }],
+    ["/bots", { tab: "bots", q: "", outcomeId: null, archived: false }],
+    ["/bots?q=review", { tab: "bots", q: "review", outcomeId: null, archived: false }],
+    ["/bots?view=archived&outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: true }],
+    ["/bots?outcome=out_1", { tab: "bots", q: "", outcomeId: "out_1", archived: false }],
+    ["/customizations/skills", { tab: "customizations", section: "skills", skillName: null, q: "" }],
+    ["/customizations/skills?q=helper", { tab: "customizations", section: "skills", skillName: null, q: "helper" }],
+    ["/customizations/skills/v1.0-helper%2F%E2%9C%A8", { tab: "customizations", section: "skills", skillName: "v1.0-helper/✨", q: "" }],
+    ["/settings/connections", { tab: "settings", section: "connections" }],
+    ["/settings/connections?provider=github&view=account", { tab: "settings", section: "connections", provider: "github" }],
+    ["/customizations/mcp", { tab: "customizations", section: "mcp", q: "" }],
+    ["/customizations/mcp?q=tickets", { tab: "customizations", section: "mcp", q: "tickets" }],
     ["/settings", { tab: "settings", section: "profile" }],
   ]
   for (const [path, state] of routes) {
@@ -35,9 +37,11 @@ test("all canonical pages and page filters round-trip through the URL", () => {
     assert.deepEqual(parseAppRoute(pathname, search), state, path)
     assert.equal(appRouteUrl(state), path)
   }
+  assert.deepEqual(parseAppRoute("/outcomes/out_1"), { tab: "bots", q: "", outcomeId: "out_1", archived: false })
+  assert.deepEqual(parseAppRoute("/outcomes"), { tab: "bots", q: "", outcomeId: null, archived: false })
   for (const section of [
-    "secrets", "usage", "team", "roles", "members", "teams", "sso", "slack", "github",
-    "cloud-access", "gateway", "harnesses", "session-defaults", "profiles", "feedback",
+    "personal-credentials", "usage", "people-and-access",
+    "security-privacy", "gateway", "harnesses", "session-execution", "session-preferences",
   ]) {
     const path = "/settings/" + section
     assert.deepEqual(parseAppRoute(path), { tab: "settings", section })
@@ -45,34 +49,82 @@ test("all canonical pages and page filters round-trip through the URL", () => {
   }
 })
 
+test("former people settings links open the matching tab on People & access", () => {
+  for (const [old, peopleTab] of [
+    ["members", "users"], ["team", "team-members"], ["teams", "teams"], ["roles", "roles"], ["sso", "sso"],
+  ]) {
+    const route = parseAppRoute("/settings/" + old)
+    const canonical = "/settings/people-and-access?tab=" + peopleTab
+    assert.deepEqual(route, { tab: "settings", section: "people-and-access", peopleTab })
+    assert.equal(appRouteUrl(route), canonical)
+    const { pathname, search } = new URL(canonical, base)
+    assert.deepEqual(parseAppRoute(pathname, search), route)
+  }
+  assert.equal(appRouteUrl(parseAppRoute("/settings/people-and-access", "?tab=unknown")), "/settings/people-and-access")
+})
+
 test("canonicalization handles aliases, invalid values and conflicting parameters", () => {
   for (const [path, canonical] of [
     ["/sessions", "/"], ["/sessions/", "/"], ["/sessions/sess-1/", "/sessions/sess-1"],
     ["/sessions/%E0%A4%A", "/"], ["/sessions/%20%20", "/"], ["/sessions/a/extra", "/"],
-    ["/unknown?q=ignore", "/"], ["/bots/unknown", "/"],
+    ["/unknown?q=ignore", "/"], ["/bots/unknown", "/"], ["/settings/feedback", "/settings"],
     ["/board/?view=all&q=&agent=", "/board"], ["/board?view=unknown&project=", "/board"],
+    ["/board?layout=list&q=bug&agent=codex", "/board?layout=list&q=bug&harness=codex"],
+    ["/board?agent=codex&harness=claude-code", "/board?harness=claude-code"],
+    ["/board?harness=&agent=codex", "/board"],
     ["/board?view=attention&project=42", "/board?project=42"],
     ["/board?view=active&layout=unknown&q=triage", "/board?q=triage"],
-    ["/automations?filter=unknown&q=ping", "/automations?q=ping"],
-    ["/integrations?tab=connectors", "/integrations"], ["/integrations?tab=unknown", "/integrations"],
-    ["/skills/%E0%A4%A?q=check", "/skills?q=check"], ["/skills/name/?q=list-only", "/skills/name"],
-    ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"],
+    ["/automations?filter=paused&q=ping", "/bots"],
+    ["/customizations", "/customizations/knowledge"],
+    ["/integrations", "/settings/connections"], ["/integrations?q=tickets", "/customizations/mcp?q=tickets"],
+    ["/integrations?tab=triggers&q=webhook", "/bots"], ["/settings/automation-triggers", "/bots"],
+    ["/integrations?tab=connectors", "/customizations/mcp"], ["/integrations?tab=unknown", "/settings/connections"],
+    ["/connectors", "/customizations/mcp"], ["/connectors?q=tickets", "/customizations/mcp?q=tickets"],
+    ["/skills", "/customizations/skills"], ["/skills?q=check", "/customizations/skills?q=check"],
+    ["/skills/%E0%A4%A?q=check", "/customizations/skills?q=check"], ["/skills/name/?q=list-only", "/customizations/skills/name"],
+    ["/settings/profile", "/settings"], ["/settings/not-a-section", "/settings"], ["/settings/memory", "/settings"],
+    ["/settings/knowledge", "/customizations/knowledge"], ["/settings/knowledge?q=helm", "/customizations/knowledge?q=helm"],
+    ["/knowledge?q=helm", "/customizations/knowledge?q=helm"],
+    ["/settings/session-defaults", "/settings/harnesses"],
+    ["/settings/profiles", "/settings/session-preferences"],
+    ["/settings/connections?provider=unknown", "/settings/connections"],
+    ["/settings/connections?provider=microsoft-teams", "/settings/connections?provider=microsoft-teams&view=workspace"],
+    ["/connections", "/settings/connections"],
+    ["/connections?provider=github", "/settings/connections?provider=github&view=account"],
+    ["/connections?provider=slack&view=workspace", "/settings/connections?provider=slack&view=workspace"],
+    ["/settings/secrets", "/settings/personal-credentials"],
+    ["/settings/cloud-access", "/settings/security-privacy"],
+    ["/settings/telemetry", "/settings/security-privacy"],
+    ["/settings/runtime", "/settings/session-execution"],
+    ["/settings/sandboxes", "/settings/session-execution"],
     ["/bots/?q=one&q=two&unused=1", "/bots?q=one"],
   ]) {
     const { pathname, search } = new URL(path, base)
     assert.equal(appRouteUrl(parseAppRoute(pathname, search)), canonical, path)
   }
   assert.deepEqual(parseAppRoute("/made-up"), defaultRoute("sessions"))
+  for (const legacy of ["github", "gitlab", "git", "slack", "microsoft-teams"]) {
+    assert.deepEqual(parseAppRoute(`/settings/${legacy}`), { tab: "settings", section: "connections", provider: legacy === "git" ? "github" : legacy, workspace: true }, legacy)
+  }
+  for (const legacy of ["/settings/runtime", "/settings/sandboxes"]) {
+    assert.deepEqual(parseAppRoute(legacy), { tab: "settings", section: "session-execution" }, legacy)
+  }
 })
 
-test("OAuth returns choose settings and strip only consumed parameters", () => {
+test("OAuth returns choose the relevant connection and strip only consumed parameters", () => {
   for (const [path, isAdmin, canonical] of [
-    ["/?github=connected", true, "/settings/github"],
-    ["/?github_error=denied", false, "/settings/github"],
-    ["/?github=connected&slack_error=denied", true, "/settings/github"],
-    ["/?slack=connected", true, "/settings/slack"],
-    ["/?slack_error=", true, "/settings/slack"],
-    ["/?slack_error=denied", true, "/settings/slack?slack_error=denied"],
+    ["/?github=connected", true, "/settings/connections?provider=github&view=account"],
+    ["/?github=installed", true, "/settings/connections?provider=github&view=workspace"],
+    ["/?github_error=denied", true, "/settings/connections?provider=github&view=account"],
+    ["/?github_error=denied&view=workspace", true, "/settings/connections?provider=github&view=workspace"],
+    ["/?github_error=denied&view=workspace", false, "/settings/connections?provider=github&view=account"],
+    ["/?github_error=denied", false, "/settings/connections?provider=github&view=account"],
+    ["/?github=connected&slack_error=denied", true, "/settings/connections?provider=github&view=account"],
+    ["/settings/git?gitlab=connected", true, "/settings/connections?provider=gitlab&view=account"],
+    ["/settings/git?gitlab_error=denied", false, "/settings/connections?provider=gitlab&view=account"],
+    ["/?slack=connected", true, "/settings/connections?provider=slack&view=workspace"],
+    ["/?slack_error=", true, "/settings/connections?provider=slack&view=workspace"],
+    ["/?slack_error=denied", true, "/settings/connections?provider=slack&view=workspace&slack_error=denied"],
     ["/?slack_error=denied", false, "/?slack_error=denied"],
     ["/sessions/bot.1/?bot_slack_error=cancelled#top", false, "/sessions/bot.1?bot_slack_error=cancelled#top"],
     ["/sessions/bot.1/?bot_slack=connected", false, "/sessions/bot.1?bot_slack=connected"],
@@ -84,6 +136,7 @@ test("OAuth returns choose settings and strip only consumed parameters", () => {
     assert.equal(appRouteUrl(route, location, consumed), canonical, path)
   }
   assert.deepEqual(readAppRoute(new URL("/?github_error=denied", base), false).github, { result: null, error: "denied" })
+  assert.deepEqual(readAppRoute(new URL("/settings/git?gitlab_error=denied", base), false).gitlab, { result: null, error: "denied" })
   assert.equal(readAppRoute(new URL("/?slack_error=denied", base), true).slackError, "denied")
   assert.equal(readAppRoute(new URL("/?slack_error=denied", base), false).slackError, null)
 })
@@ -93,35 +146,44 @@ test("Slack OAuth errors survive a reload until settings handles them", () => {
   const { route, consumed } = readAppRoute(initial, true)
   const reloaded = new URL(appRouteUrl(route, initial, consumed), base)
   const restored = readAppRoute(reloaded, true)
-  assert.deepEqual(restored.route, { tab: "settings", section: "slack" })
+  assert.deepEqual(restored.route, { tab: "settings", section: "connections", provider: "slack", workspace: true })
   assert.equal(restored.slackError, "denied")
-  assert.equal(appRouteUrl(restored.route, reloaded, ["slack_error"]), "/settings/slack")
+  assert.equal(appRouteUrl(restored.route, reloaded, ["slack_error"]), "/settings/connections?provider=slack&view=workspace")
 })
 
 test("a missing board project canonicalizes only after folders load and keeps filters", () => {
   const route = parseAppRoute("/board", "?project=42&q=triage&agent=codex")
   assert.equal(resolveBoardRoute(route, undefined), route)
   assert.equal(resolveBoardRoute(route, [{ id: "42" }]), route)
-  assert.equal(appRouteUrl(resolveBoardRoute(route, [])), "/board?q=triage&agent=codex")
-  assert.equal(appRouteUrl(resolveBoardRoute(route, [{ id: "other" }])), "/board?q=triage&agent=codex")
+  assert.equal(appRouteUrl(resolveBoardRoute(route, [])), "/board?q=triage&harness=codex")
+  assert.equal(appRouteUrl(resolveBoardRoute(route, [{ id: "other" }])), "/board?q=triage&harness=codex")
 })
 
 test("known settings sections fall back to profile when hidden for this account", () => {
   assert.equal(resolveSettingsSection("harnesses", ["profile", "harnesses"]), "harnesses")
   assert.equal(resolveSettingsSection("harnesses", ["profile", "usage"]), "profile")
   assert.equal(resolveSettingsSection("harnesses", []), "profile")
+  assert.equal(resolveSettingsSection("security-privacy", ["profile", "personal-credentials"]), "profile")
+  assert.equal(resolveSettingsSection("security-privacy", ["profile", "personal-credentials", "security-privacy"]), "security-privacy")
 })
 
 test("SSO round-trips the whole app route and consumes it only once", () => {
   const { storage } = memoryStorage()
   for (const path of [
-    "/board?layout=list&q=triage&agent=codex", "/bots?q=triage", "/automations?filter=paused",
-    "/settings/harnesses", "/sessions/sess-123", "/skills/helper", "/integrations?tab=triggers",
+    "/board?layout=list&q=triage&harness=codex", "/bots?q=triage",
+    "/settings/harnesses", "/settings/people-and-access?tab=team-members", "/sessions/sess-123", "/customizations/skills/helper",
+    "/customizations/knowledge?q=helm", "/customizations/mcp?q=tickets", "/settings/connections?provider=github&view=workspace",
   ]) {
     savePendingRoute(path, storage)
     assert.equal(consumePendingRoute("/", storage), path)
     assert.equal(consumePendingRoute("/", storage), null)
   }
+  savePendingRoute("/board?layout=list&q=triage&agent=codex", storage)
+  assert.equal(consumePendingRoute("/", storage), "/board?layout=list&q=triage&harness=codex")
+  savePendingRoute("/integrations?tab=triggers", storage)
+  assert.equal(consumePendingRoute("/", storage), "/bots")
+  savePendingRoute("/settings/cloud-access#targets", storage)
+  assert.equal(consumePendingRoute("/", storage), "/settings/security-privacy#targets")
   savePendingRoute("/board/?view=active&signin=failed&local", storage)
   assert.equal(consumePendingRoute("/", storage), "/board")
   savePendingRoute("/bots", storage)

@@ -1,6 +1,9 @@
 import { workspaceOutput } from "./workspace/output.js"
+import { writeOrganizationInstructions, writeResponsePreference, writeTeamInstructions } from "./response-preferences.js"
 import { SecretBox } from "./workspace/messages.js"
 import { WebClient } from "@slack/web-api"
+import { context, trace } from "@opentelemetry/api"
+import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-node"
 import Fastify from "fastify"
 import { describe, it, type TestContext } from "node:test"
 import assert from "node:assert/strict"
@@ -11,7 +14,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib"
-import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS } from "@moyai/shared"
+import { BotSchema, CHECKPOINT_UPLOAD_MARGIN_MS, DEFAULT_HARNESSES } from "@moyai/shared"
 import pg from "pg"
 import { createRunnerApp } from "@moyai/runner"
 import type { RunnerTurnRequest, Session } from "@moyai/shared"
@@ -19,6 +22,7 @@ import { Sandbox, SandboxApiException } from "@alibaba-group/opensandbox"
 import { NativeConnection, Worker } from "@temporalio/worker"
 import { loadConfig } from "./config.js"
 import { MemoryStore, PostgresStore, type Store } from "./db/store.js"
+import { PostgresWebAssets } from "./db/web-assets.js"
 import { GitHubAccess } from "./github.js"
 import { LiteLLMGateway } from "./gateway/litellm.js"
 import { createServer, type MoyaiServer } from "./index.js"
@@ -36,6 +40,7 @@ import {
 } from "./runtime/checkpoint-policy.js"
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
+import { registerStaticWeb } from "./static-web.js"
 
 it("serves readiness without connecting the Temporal worker until the reserve is ready", async t => {
   const config = loadConfig({
@@ -239,6 +244,81 @@ describe("built web delivery", () => {
     }
   }
 
+  it("serves both builds' assets from either replica during a rolling deploy", {
+    skip: !process.env.MOYAI_TEST_DATABASE_URL,
+  }, async t => {
+    async function replica(version: string) {
+      const dir = await mkdtemp(join(tmpdir(), "moyai-static-rollout-"))
+      t.after(() => rm(dir, { recursive: true, force: true }))
+      const chunk = `assets/PromptInput-${crypto.randomUUID().slice(0, 8)}.js`
+      const script = `export const version = ${JSON.stringify(version)};`
+      const html = `<script type="module" src="/${chunk}"></script>`
+      await mkdir(join(dir, "assets"))
+      await Promise.all([
+        writeFile(join(dir, "index.html"), html),
+        writeFile(join(dir, chunk), script),
+        writeFile(join(dir, chunk + ".br"), brotliCompressSync(script)),
+      ])
+      const server = await createServer({ config: loadConfig({
+        DATABASE_URL: process.env.MOYAI_TEST_DATABASE_URL,
+        MOYAI_STATIC_DIR: dir, MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false",
+      }) })
+      t.after(() => server.close())
+      return { server, chunk, script, html }
+    }
+
+    const old = await replica("old")
+    const next = await replica("next")
+    for (const [page, other] of [[next, old], [old, next]]) {
+      const index = await page.server.app.inject({ url: "/" })
+      assert.equal(index.body, page.html)
+      assert.equal(index.headers["cache-control"], "no-cache")
+      const url = `/${page.chunk}`
+      const script = await other.server.app.inject({ url })
+      assert.equal(script.statusCode, 200)
+      assert.equal(script.body, page.script)
+      assert.equal(script.headers["cache-control"], "public, max-age=31536000, immutable")
+      assert.match(String(script.headers["content-type"]), /^application\/javascript/)
+      const compressed = await other.server.app.inject({ url, headers: { "accept-encoding": "gzip, br" } })
+      assert.equal(compressed.headers["content-encoding"], "br")
+      assert.match(String(compressed.headers.vary), /Accept-Encoding/)
+      assert.equal(brotliDecompressSync(compressed.rawPayload).toString(), page.script)
+      const excluded = await other.server.app.inject({ url, headers: { "accept-encoding": "gzip, identity;q=0" } })
+      assert.equal(excluded.statusCode, 406)
+      assert.equal(excluded.headers["cache-control"], "no-store")
+      const sidecar = await other.server.app.inject({ url: url + ".br" })
+      assert.equal(sidecar.statusCode, 404)
+      assert.equal(sidecar.headers["cache-control"], "no-store")
+    }
+  })
+
+  it("warns when shared web asset renewal fails with Fastify logging disabled", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "moyai-static-renewal-"))
+    const app = Fastify({ logger: false })
+    t.after(async () => {
+      await app.close()
+      await rm(dir, { recursive: true, force: true })
+    })
+    await mkdir(join(dir, "assets"))
+    await writeFile(join(dir, "assets", "index-DrSoQojV.js"), "export {};")
+    const pool = new pg.Pool()
+    t.after(() => pool.end())
+    const assets = new PostgresWebAssets(pool)
+    const publish = t.mock.method(assets, "publish", async () => {})
+    const warn = t.mock.method(console, "warn", () => {})
+    t.mock.timers.enable({ apis: ["setInterval"] })
+
+    await registerStaticWeb(app, dir, undefined, assets)
+    const error = new Error("Renewal failed")
+    publish.mock.mockImplementationOnce(async () => { throw error })
+    t.mock.timers.tick(12 * 60 * 60 * 1000)
+    await app.close()
+
+    assert.equal(publish.mock.callCount(), 2)
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [["Failed to renew shared web assets", error]])
+  })
+
   it("revalidates HTML and only marks fingerprinted JS and CSS as immutable", async t => {
     const { server, html } = await fixture(t)
     for (const url of ["/", "/index.html", "/settings?tab=models"]) {
@@ -331,6 +411,7 @@ describe("built web delivery", () => {
     const { server, html } = await fixture(t)
     for (const url of [
       "/board?view=attention", "/bots", "/automations?filter=paused", "/skills", "/integrations?tab=triggers",
+      "/connectors?q=tickets", "/settings/automation-triggers", "/connections", "/settings/connections?provider=github&view=account",
       "/settings/harnesses", "/sessions/", "/sessions/sess.with%2Fslash.1", "/skills/v1.0-helper", "/sessions/sess.gz",
     ]) {
       const response = await server.app.inject({ url })
@@ -395,6 +476,81 @@ describe("built web delivery", () => {
       assert.match(Buffer.from(value!).toString(), /data: .*A streamed event/)
     } finally {
       await reader.cancel()
+    }
+  })
+
+  it("records the approval ID on the SSE request span when the event is written", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    await server.store.appendEvent(session.id, null, "approval_request", { approvalId: "approval-sse", input: "private input" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const response = await fetch(`${address}/api/sessions/${session.id}/events`, { signal: AbortSignal.timeout(5000) })
+    const reader = response.body!.getReader()
+    try {
+      const { value } = await reader.read()
+      assert.match(Buffer.from(value!).toString(), /approval-sse/)
+    } finally {
+      await reader.cancel()
+    }
+    const requestSpan = () => exporter.getFinishedSpans().find(span => span.name === "GET /api/sessions/:id/events")
+    for (let i = 0; i < 100 && !requestSpan(); i++) await delay(10)
+    assert.deepEqual(requestSpan()?.events.map(event => [event.name, event.attributes]), [
+      ["approval_request", { "moyai.approval_id": "approval-sse" }],
+    ])
+  })
+
+  it("records only the first live visible reply across Web SSE subscribers", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const run = await server.store.createRun({
+      id: "web-live-ttfr", sessionId: session.id, operationKey: "web-live-ttfr", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      startedAt: new Date().toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    await server.store.appendEvent(session.id, run.id, "assistant_delta", { text: "\u200b" })
+    const address = await server.app.listen({ host: "127.0.0.1", port: 0 })
+    const url = `${address}/api/sessions/${session.id}/events`
+    const streams = await Promise.all([fetch(url), fetch(url)].map(async response => {
+      const stream = await response
+      assert.equal(stream.status, 200)
+      return stream
+    }))
+    const readers = streams.map(response => response.body!.getReader())
+    try {
+      await server.orchestrator["emitEvent"](session.id, run.id, "status", { code: "long_wait", message: "I’m reading files." })
+      await server.orchestrator["emitEvent"](session.id, run.id, "assistant_message", { text: "Done." })
+      for (const reader of readers) {
+        let sse = ""
+        while (!sse.includes("Done.")) {
+          const { value, done } = await reader.read()
+          assert.equal(done, false)
+          sse += Buffer.from(value!).toString()
+        }
+        assert.match(sse, /long_wait.+reading files/)
+      }
+      const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+      assert.equal(spans.length, 1)
+      assert.equal(spans[0].attributes["moyai.reply.surface"], "web")
+      assert.equal(spans[0].attributes["moyai.reply.kind"], "progress")
+      assert.equal(spans[0].attributes["moyai.run_id"], run.id)
+    } finally {
+      await Promise.all(readers.map(reader => reader.cancel()))
     }
   })
 })
@@ -1078,6 +1234,31 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.ok((await server.store.listEvents(sessionId)).some(event => event.kind === "sandbox_released"))
   })
 
+  it("redelivers the same Always allow decision after governance changes", async t => {
+    const { server, createSource } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start work")
+    const [run] = await server.store.listRuns(sessionId)
+    await server.store.updateRun(run!.id, { status: "running", finishedAt: null })
+    await server.store.createApproval({
+      id: "ap-redeliver", sessionId, runId: run!.id, toolName: "bash", summary: "execute", input: {},
+      status: "approved", always: true, decidedBy: "user-dev", decidedAt: new Date().toISOString(), createdAt: new Date().toISOString(),
+    })
+    const fetchImpl = globalThis.fetch
+    const decisions: unknown[] = []
+    t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+      if (!String(args[0]).endsWith("/approvals/ap-redeliver/decide")) return fetchImpl(...args)
+      decisions.push(JSON.parse(String(args[1]?.body)))
+      if (decisions.length === 1) throw new Error("response lost")
+      return Response.json({ ok: true })
+    })
+    Object.assign(server.orchestrator, { durable: { getCommandTrace: async () => ({}) } })
+    const deliver = () => server.orchestrator.deliverControl({ id: "ap-redeliver", kind: "approval", runId: run!.id, sessionId })
+    await assert.rejects(deliver(), /response lost/)
+    await server.store.putSetting("harness_permissions", { allowYolo: false })
+    await deliver()
+    assert.deepEqual(decisions, Array(2).fill({ approvalId: "ap-redeliver", approved: true, always: true }))
+  })
+
   for (const path of ["interruptSession", "recoverTurn"] as const) {
     it(`reaps a zero-idle-timeout sandbox when ${path} finishes a queued turn`, async t => {
       const { server, createSource } = await harnessSwitchFixture(t)
@@ -1530,6 +1711,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
         res.end(JSON.stringify([{ server_id: "mcp-linear", alias: "linear", transport: "sse" }]))
         return
       }
+      if (req.url?.includes("/mcp/discover")) {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify([
+          { name: "linear", description: "Issues", category: "Project management", icon: "linear" },
+          { name: "notion", description: "Docs", category: "Productivity", icon: "notion" },
+        ]))
+        return
+      }
       assert.ok(req.headers["x-moyai-user-id"], "must attach user attribution header")
       assert.ok(req.headers["x-moyai-session-id"], "must attach session attribution header")
       const runId = req.headers["x-moyai-run-id"]
@@ -1603,7 +1792,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       // 1. Catalog endpoints
       const harnessesRes = await server.app.inject({ method: "GET", url: "/api/harnesses" })
       assert.equal(harnessesRes.statusCode, 200)
-      assert.equal(harnessesRes.json().harnesses.length, 6)
+      assert.equal(harnessesRes.json().harnesses.length, 7)
 
       // 2. Create session with initial prompt + operationKey
       const createRes = await server.app.inject({
@@ -1916,6 +2105,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
       assert.equal(mcpsRes.statusCode, 200)
       assert.equal(mcpsRes.json().mcps.length, 1)
       assert.equal(mcpsRes.json().mcps[0].name, "linear")
+      const catalog = mcpsRes.json().catalog as Array<{ name: string; installed: boolean }>
+      assert.deepEqual(catalog.map(entry => [entry.name, entry.installed]).sort(), [["linear", true], ["notion", false]])
 
       const slackChallenge = await server.app.inject({
         method: "POST",
@@ -1948,7 +2139,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
   })
 
-  it("truncates automatic session titles to 64 UTF-16 units without splitting surrogate pairs", async t => {
+  it("shortens automatic session titles to 64 characters without splitting surrogate pairs", async t => {
     const server = await createServer({
       config: loadConfig({ MOYAI_CHECKPOINT_STORAGE: "local", MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" }),
     })
@@ -1978,7 +2169,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     }
     const splitPrompt = `${"a".repeat(63)}\u{1F600} tail`
     const split = await create({ prompt: splitPrompt })
-    assert.equal(split.session.title, "a".repeat(63))
+    assert.equal(split.session.title, `${"a".repeat(63)}…`)
     assert.equal(split.run?.prompt, splitPrompt)
     assert.equal(split.event?.kind, "user_message")
     assert.equal(split.event?.runId, split.run?.id)
@@ -1987,12 +2178,14 @@ describe("@moyai/server end-to-end lifecycle", () => {
 
     const fitPrompt = `${"a".repeat(62)}\u{1F600} tail`
     const fit = await create({ prompt: fitPrompt })
-    assert.equal(fit.session.title, `${"a".repeat(62)}\u{1F600}`)
+    assert.equal(fit.session.title, `${"a".repeat(62)}\u{1F600}…`)
     assert.equal(fit.run?.prompt, fitPrompt)
 
     const explicitTitle = `${"b".repeat(80)}\u{1F600}`
     const explicit = await create({ title: explicitTitle, prompt: splitPrompt })
     assert.equal(explicit.session.title, explicitTitle)
+    assert.equal((await server.store.getSession(explicit.session.id))?.titleEdited, true)
+    assert.equal((await server.store.getSession(split.session.id))?.titleEdited ?? false, false)
     assert.equal(explicit.run?.prompt, splitPrompt)
     const list = await server.app.inject({ method: "GET", url: "/api/sessions" })
     const row = list.json().sessions.find((item: { id: string }) => item.id === explicit.session.id)
@@ -2042,6 +2235,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
         await server.store.appendEvent(session.id, null, "task_result", { taskId: "review", title: "Review changes", text: "Found a regression" })
         const switched = await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex" })
         assert.equal(switched.statusCode, 200, switched.body)
+        assert.ok((await server.store.listEvents(session.id)).some(event =>
+          event.kind === "status" && event.payload.message === "Switched harness from Claude Code to Codex"))
         const first = await send(session.id, "Continue from the switch")
         const handoff = await readFile(join(await workspaceFor(session.id), ".moyai", "handoff-context.md"), "utf8")
         assert.match(handoff, /Tool failed: Read[\s\S]+Found a regression/)
@@ -2363,6 +2558,41 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(submitted.initiatorUserId, participant)
     assert.ok(submitted.delegation)
     assert.equal(submitted.orchestration, undefined)
+  })
+
+  it("applies the sender's saved preferences, not the session owner's", async t => {
+    const { server, runnerRequests, createSource, waitForTurn } = await harnessSwitchFixture(t)
+    const sessionId = await createSource("Start on the owner's account")
+    const owner = (await server.store.getSession(sessionId))!.userId
+    const participant = crypto.randomUUID()
+    await writeOrganizationInstructions(server.store, "Link the ticket in every pull request.")
+    await writeResponsePreference(server.store, owner, "Reply to me in under 25 words.")
+    await writeResponsePreference(server.store, participant, "Reply to me in French.")
+    await server.store.createUser({
+      id: participant, email: "participant@example.test", name: "Participant", role: "member", teamId: "team-beta",
+      passwordHash: null, disabled: false, sessionEpoch: 0, grantIds: [], createdAt: new Date().toISOString(), lastSignInAt: null,
+    })
+    await writeTeamInstructions(server.store, "team-alpha", "Tag the on-call in incident summaries.")
+    await writeTeamInstructions(server.store, "team-beta", "Write summaries in German.")
+    const sent = async (prompt: string, initiator?: { userId: string; source: "web" | "slack" }) => {
+      const { run } = await server.orchestrator.startTurn({ sessionId, userId: owner, teamId: "team-alpha", prompt, initiator })
+      await waitForTurn(sessionId, run.id, "completed")
+      const request = [...runnerRequests.values()].find(turn => turn.prompt.endsWith(prompt))
+      assert.ok(request)
+      assert.match(request.prompt, /organization's admins[^\n]*\nLink the ticket in every pull request\./)
+      return request.prompt
+    }
+    const fromOwner = await sent("Owner asks", { userId: owner, source: "web" })
+    assert.match(fromOwner, /person who sent this message[^\n]*\nReply to me in under 25 words\./)
+    assert.ok(!fromOwner.includes("French"))
+    assert.ok(fromOwner.includes("Tag the on-call") && !fromOwner.includes("German"))
+    const fromParticipant = await sent("Participant asks", { userId: participant, source: "slack" })
+    assert.match(fromParticipant, /person who sent this message[^\n]*\nReply to me in French\./)
+    assert.ok(!fromParticipant.includes("25 words"))
+    assert.ok(fromParticipant.includes("German") && !fromParticipant.includes("Tag the on-call"))
+    const unattended = await sent("Nobody asks")
+    assert.ok(!unattended.includes("person who sent this message"))
+    assert.ok(!unattended.includes("Tag the on-call") && !unattended.includes("German"))
   })
 
   it("retries a failed handoff notice without duplicating the requested action", async t => {
@@ -3090,6 +3320,8 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(sw1.statusCode, 201)
     const s1 = sw1.json().session as { id: string; title: string }
     assert.equal(s1.title, "Fix parser (draft) (codex)")
+    // A title chosen at creation stays chosen on the linked session.
+    assert.equal((await server.store.getSession(s1.id))?.titleEdited, true)
 
     const sw2 = await server.app.inject({
       method: "POST",
@@ -3731,6 +3963,112 @@ describe("stale approval expiry", () => {
     })
     assert.equal(decide.statusCode, 409, `expected 409 but got ${decide.statusCode}: ${decide.body}`)
     assert.match(decide.json().error, /no longer active/, "error message should mention approval is no longer active")
+  })
+
+  it("keeps a session's ask mode when switching harness", async t => {
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    const patched = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "ask" } })
+    assert.equal(patched.statusCode, 200, patched.body)
+    const switched = await server.app.inject({
+      method: "POST", url: `/api/sessions/${session.id}/switch-harness`, payload: { harnessId: "codex" },
+    })
+    assert.equal(switched.statusCode, 201, switched.body)
+    const linked = await server.store.getSession(switched.json().session.id)
+    assert.equal(linked?.harnessId, "codex")
+    assert.equal(linked?.permissionMode, "ask")
+  })
+
+  it("seeds a new session's mode from the harness catalog", async t => {
+    const defaults = DEFAULT_HARNESSES.find(harness => harness.id === "codex")!.defaults!
+    defaults.permissionMode = "ask"
+    t.after(() => { defaults.permissionMode = "yolo" })
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local" }),
+    })
+    t.after(() => server.close())
+    const create = (harnessId: string) => server.orchestrator.createSession({ userId: "user-dev", harnessId })
+    assert.equal((await create("codex")).permissionMode, "ask")
+    assert.equal((await create("claude-code")).permissionMode, "yolo")
+  })
+
+  it("defaults turns to yolo, switches an asking session with Always allow, and honors the governance toggle", async t => {
+    let approvalId = "ap-always"
+    const turns: Array<{ permissionMode?: string }> = []
+    const decisions: Array<Record<string, unknown>> = []
+    let stream: ServerResponse | undefined
+    const runner = createHttpServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}
+      if (req.url === `/approvals/${approvalId}/decide`) {
+        decisions.push(body)
+        res.end(JSON.stringify({ ok: true }))
+        stream?.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
+        return
+      }
+      if (req.url !== "/turns") return void res.end(req.url === "/activity" ? JSON.stringify({ canRelease: true }) : "{}")
+      turns.push(body)
+      res.writeHead(200, { "content-type": "application/x-ndjson" })
+      if (body.permissionMode !== "ask") return void res.end(JSON.stringify({ type: "complete", text: "Done" }) + "\n")
+      stream = res
+      res.write(JSON.stringify({ type: "approval_request", approvalId, toolName: "bash", summary: "execute", input: {} }) + "\n")
+    })
+    await new Promise<void>(resolve => runner.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => runner.close(() => resolve())))
+    const address = runner.address()
+    assert.ok(address && typeof address !== "string")
+    const server = await createServer({
+      config: loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false", MOYAI_CHECKPOINT_STORAGE: "local",
+        MOYAI_SANDBOX_ENDPOINTS: `http://127.0.0.1:${address.port}` }),
+    })
+    t.after(() => server.close())
+    const session = await server.orchestrator.createSession({ userId: "user-dev" })
+    const settle = async (runId: string) => {
+      for (let i = 0; i < 200 && !(await server.store.getRun(runId))?.finishedAt; i++) await delay(10)
+      assert.ok((await server.store.getRun(runId))?.finishedAt)
+    }
+    const send = async (content: string) => {
+      const submitted = await server.app.inject({ method: "POST", url: `/api/sessions/${session.id}/messages`, payload: { content } })
+      assert.equal(submitted.statusCode, 202, submitted.body)
+      return submitted.json().run.id as string
+    }
+    assert.equal((await server.app.inject({ url: "/api/harnesses" })).json().yoloAllowed, true)
+
+    await settle(await send("default"))
+    assert.equal(turns.at(-1)?.permissionMode, "yolo")
+
+    const patched = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "ask" } })
+    assert.equal(patched.statusCode, 200, patched.body)
+    const asking = await send("ask")
+    for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+    assert.equal(turns.at(-1)?.permissionMode, "ask")
+    const decided = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
+    assert.equal(decided.statusCode, 200, decided.body)
+    assert.equal(decisions.at(-1)?.always, true)
+    assert.equal((await server.store.getApproval(approvalId))?.always, true, "the decider's Always allow is stored for durable delivery")
+    assert.equal((await server.store.getSession(session.id))?.permissionMode, "yolo")
+    await settle(asking)
+
+    await server.store.putSetting("harness_permissions", { allowYolo: false })
+    assert.equal((await server.app.inject({ url: "/api/harnesses" })).json().yoloAllowed, false)
+    const forbidden = await server.app.inject({ method: "PATCH", url: `/api/sessions/${session.id}`, payload: { permissionMode: "yolo" } })
+    assert.equal(forbidden.statusCode, 403)
+    approvalId = "ap-governed"
+    const governed = await send("governed")
+    for (let i = 0; i < 100 && turns.length < 3; i++) await delay(10)
+    assert.equal(turns.at(-1)?.permissionMode, "ask", "governance overrides the session's yolo choice")
+    for (let i = 0; i < 100 && (await server.store.getApproval(approvalId))?.status !== "pending"; i++) await delay(10)
+    const blocked = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true, always: true } })
+    assert.equal(blocked.statusCode, 403, blocked.body)
+    const once = await server.app.inject({ method: "POST", url: `/api/approvals/${approvalId}/decide`, payload: { approved: true } })
+    assert.equal(once.statusCode, 200, once.body)
+    assert.equal(decisions.at(-1)?.always, false)
+    assert.equal((await server.store.getApproval(approvalId))?.always, false, "Allow once never records Always allow")
+    await settle(governed)
   })
 
   for (const race of ["no decision", "late 404", "early 404"]) it(race === "no decision"

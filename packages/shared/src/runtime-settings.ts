@@ -54,7 +54,7 @@ export interface BlueprintSettingsView {
   effective: BlueprintSettingsSnapshot
 }
 
-export interface RuntimeSettingsView {
+export interface RuntimeGlobalSettingsSnapshot {
   sandboxIdleTimeoutSeconds: number
   releaseTaskSandboxesAfterTurn: boolean
   openSandboxWarmPoolMin: number
@@ -63,6 +63,22 @@ export interface RuntimeSettingsView {
   openSandboxWarmPoolOverflow: WarmPoolOverflow
   openSandboxReadyTimeoutSeconds: number
   checkpointMaxBytes: number
+}
+
+export interface RuntimeGlobalSettingsOverrides {
+  sandboxIdleTimeoutSeconds: number | null
+  releaseTaskSandboxesAfterTurn: boolean | null
+  openSandboxWarmPoolMin: number | null
+  openSandboxWarmPoolMax: number | null
+  openSandboxWarmPoolMaxConcurrentCreates: number | null
+  openSandboxWarmPoolOverflow: WarmPoolOverflow | null
+  openSandboxReadyTimeoutSeconds: number | null
+  checkpointMaxBytes: number | null
+}
+
+export interface RuntimeSettingsView extends RuntimeGlobalSettingsSnapshot {
+  defaults?: RuntimeGlobalSettingsSnapshot
+  overrides?: RuntimeGlobalSettingsOverrides
   blueprints: BlueprintSettingsView[]
   updatedAt: string | null
 }
