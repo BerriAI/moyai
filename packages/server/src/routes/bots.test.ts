@@ -326,6 +326,7 @@ describe("bot customization and delegation", () => {
     const automation = await add(alex, { parentSessionId: null, automationId: randomUUID() })
     const regular = await add(alex, { botId: null, taskKey: null, parentSessionId: null })
     const delegated = await add(alex, { parentSessionId: regular.id })
+    const spoof = await add(alex, { taskKey: null })
     const slack = await add(alex, { taskKey: null, parentSessionId: null })
     const foreign = await add(sam, { parentSessionId: alex.id, automationId: randomUUID() })
     const now = new Date().toISOString()
@@ -346,6 +347,7 @@ describe("bot customization and delegation", () => {
     const expired = await requestApproval(child)
     await store.updateRun(expired.run.id, { status: "failed", finishedAt: now })
     const slackAsk = (await requestApproval(slack)).approval
+    await requestApproval(spoof)
     await requestApproval(foreign)
     const activity = async (query = "") => {
       const response = await app.inject({ url: path + "/activity" + query, headers: headers("alex") })
@@ -370,7 +372,7 @@ describe("bot customization and delegation", () => {
     assert.ok(!(await app.inject({ url: "/api/bots?scope=all", headers: headers("alex") })).json().bots
       .some((bot: { id: string }) => bot.id === samBot.id))
     await store.deleteSession(foreign.id)
-    for (const session of [slack, nested, child, automation, delegated, regular, alex, sam]) await store.deleteSession(session.id)
+    for (const session of [spoof, slack, nested, child, automation, delegated, regular, alex, sam]) await store.deleteSession(session.id)
     await store.deleteBot(alexBot.id)
     await store.deleteBot(samBot.id)
   })

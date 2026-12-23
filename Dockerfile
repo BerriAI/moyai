@@ -72,6 +72,7 @@ RUN --mount=type=cache,target=/root/.npm \
       @opencode/cli@2.6.6 \
       @earendil-works/pi-coding-agent@1.10.0 \
       pi-acp@0.0.36 \
+      @github/copilot@1.0.129 \
       open-computer-use@1.1.7 && \
     tools="$(npm root -g)" && \
     adapter="$tools/@agentclientprotocol/claude-agent-acp" && \
@@ -141,7 +142,7 @@ COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
 
 FROM moyai-base AS moyai-test
-RUN --network=none opencode --version && open-computer-use --version
+RUN --network=none opencode --version && COPILOT_AUTO_UPDATE=false copilot --version && open-computer-use --version
 RUN --network=none --mount=type=bind,source=packages/runner/test/hermes-plugin-recovery.py,target=/tmp/hermes-plugin-recovery.py \
     /opt/hermes/bin/python /tmp/hermes-plugin-recovery.py
 RUN --network=none python3 -m venv /tmp/venv-smoke && \

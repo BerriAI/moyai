@@ -174,6 +174,37 @@
     }
   },
   {
+    "id": "copilot",
+    "slug": "copilot",
+    "name": "GitHub Copilot",
+    "version": "1.0.129",
+    "adapterType": "acp",
+    "command": "copilot",
+    "args": [
+      "--acp"
+    ],
+    "nativeStatePaths": [
+      ".copilot"
+    ],
+    "capabilities": {
+      "acpVersion": "1",
+      "supportsLoadSession": true,
+      "supportsResume": true,
+      "supportsInterrupt": true,
+      "supportsPermissions": true,
+      "supportsStreaming": true,
+      "supportsComputerUse": false
+    },
+    "certified": true,
+    "description": "GitHub Copilot CLI via native ACP v1 stdio mode",
+    "defaults": {
+      "permissionMode": "yolo",
+      "env": {
+        "COPILOT_AUTO_UPDATE": "false"
+      }
+    }
+  },
+  {
     "id": "custom",
     "slug": "custom",
     "name": "Custom ACP Harness",

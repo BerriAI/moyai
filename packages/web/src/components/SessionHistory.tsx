@@ -1,6 +1,6 @@
 import React from "react"
 import { DropdownMenu } from "radix-ui"
-import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitPullRequest, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
+import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderInput, GitMerge, GitPullRequest, GitPullRequestClosed, Link2, LoaderCircle, Pencil, Pin, PinOff, Slack, Trash2 } from "lucide-react"
 import { canSyncToSlack, readableTitle, type Session, type SessionFolder } from "@moyai/shared"
 import { sessionStatus } from "./SessionStatus"
 
@@ -135,6 +135,19 @@ function ActionsMenu({ name, children }: { name: string; children: React.ReactNo
   </DropdownMenu.Root>
 }
 
+// Mirrors GitHub: an open PR wins, then merged, then closed.
+const prStates = {
+  open: { Icon: GitPullRequest, label: "open" },
+  merged: { Icon: GitMerge, label: "merged" },
+  closed: { Icon: GitPullRequestClosed, label: "closed" },
+} as const
+
+function pullRequestState(pullRequests: Session["pullRequests"]) {
+  if (!pullRequests?.length) return undefined
+  if (pullRequests.some(pr => pr.status === "open")) return "open"
+  return pullRequests.some(pr => pr.status === "merged") ? "merged" : "closed"
+}
+
 function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock }, child, selected, onOpen, onDelete, onTogglePin, onAction }: Actions & {
   row: Row; child?: boolean
 }) {
@@ -142,6 +155,8 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
   useMinuteClock() // Re-render each minute; rowState reads the current time itself.
   const { tone, label } = rowState(session, sent)
   const prs = session.pullRequests?.length ?? 0
+  const prState = pullRequestState(session.pullRequests)
+  const PrIcon = prState ? prStates[prState].Icon : GitPullRequest
   const linked = session.linkedFromSessionId && <Link2 size={11} aria-label="Linked session" />
   return <div className="sidebar-session" data-tone={tone}>
     <button className="sidebar-session-link" onClick={() => onOpen(session.id)}
@@ -155,8 +170,9 @@ function SessionRow({ row: { session, title, preview, isSlack, sent, day, clock 
         <time className="session-state" data-tone={tone} dateTime={session.lastUserMessage?.at ?? session.createdAt}
           aria-label={`${label}. ${session.lastUserMessage ? "Last message" : "Created"} ${day}, ${clock}`}>{label}</time>
         {session.sharedBy && <span className="session-owner" title={`Started by ${session.sharedBy}`}>Started by {session.sharedBy}</span>}
-        {prs > 0 && <span className="session-prs" aria-label={`${prs} pull request${prs === 1 ? "" : "s"}`}>
-          <GitPullRequest size={12} aria-hidden />{prs}</span>}
+        {prState && <span className="session-prs" data-state={prState}
+          aria-label={`${prs} pull request${prs === 1 ? "" : "s"}, ${prStates[prState].label}`}>
+          <PrIcon size={12} aria-hidden />{prs}</span>}
         {showSlackSource && <span className="session-source"><Slack size={12} aria-label="From Slack" /></span>}
       </span>
     </button>

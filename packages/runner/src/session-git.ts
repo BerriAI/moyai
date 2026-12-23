@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { trace } from "@opentelemetry/api"
-import { GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
+import { GitHubRepoName, GitRepoName, SESSION_GIT_PATCH_LIMITS, SESSION_GIT_TIMEOUTS, SESSION_WORKSPACE_LIMITS, type LocalHandoffInput, type RunnerGitPush, type RunnerGitPushConflictReason, type RunnerGitRebase, type SessionGitChange, type SessionGitChanges, type SessionGitRepository, type SessionGitStatus } from "@moyai/shared"
 import { z } from "zod"
 import { agentDirectoryMode, agentFileMode, agentIsolation, isolatedHarness } from "./agent-isolation.js"
 import { injectRunnerTraceHeaders } from "./telemetry.js"
@@ -430,6 +430,59 @@ export async function withIsolatedGitObjects<T>(cwd: string, use: (bare: string,
   }
 }
 
+export async function exportLocalHandoff(root: string, input: LocalHandoffInput): Promise<Buffer> {
+  const signal = AbortSignal.timeout(SESSION_GIT_TIMEOUTS.handoffMs)
+  const localEnv = { ...gitEnv, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" }
+  const changed = () => new GitPatchError("The checkout changed. Confirm the current branch and full HEAD SHA and try again.", 409)
+  try {
+    const patch = await withCheckout(root, input.path, async cwd => {
+      const assertHead = async () => {
+        const missingRef = (error: { code?: unknown }) => {
+          if (error.code !== 1) throw error
+          return ""
+        }
+        const [branch, head] = await Promise.all([
+          git(cwd, ["symbolic-ref", "--quiet", "HEAD"], localEnv, undefined, signal).catch(missingRef),
+          git(cwd, ["rev-parse", "--quiet", "--verify", "HEAD^{commit}"], localEnv, undefined, signal).catch(missingRef),
+        ])
+        if (branch.trimEnd() !== `refs/heads/${input.branch}` || head.trimEnd() !== input.commit) throw changed()
+      }
+      if ((await repositoryIdentity(root, cwd, signal))?.toLowerCase() !== input.repository.toLowerCase()) throw changed()
+      await assertHead()
+      const bytes = await withIsolatedGitObjects(cwd, async (bare, isolatedEnv) => {
+        const env = { ...localEnv, ...isolatedEnv }
+        const base = await git(bare, ["rev-parse", "--quiet", "--verify", `${input.base}^{commit}`], env, undefined, signal)
+          .then(output => output.trimEnd(), (error: { code?: unknown }) => {
+            if (error.code === 1) return undefined
+            throw error
+          })
+        if (base !== input.base || !await git(bare, ["merge-base", "--is-ancestor", base, input.commit], env, SESSION_GIT_TIMEOUTS.handoffMs, signal)
+          .then(() => true, (error: { code?: unknown }) => {
+            if (error.code === 1) return false
+            throw error
+          })) throw new GitPatchError("The base must be the full SHA of an available ancestor commit of HEAD.", 422)
+        const command = await gitCommand(bare, ["diff", ...PATCH_DIFF_FLAGS, "--full-index", input.base, input.commit, "--"])
+        const { stdout } = await exec(command.executable, command.args, {
+          cwd: bare, env, signal, timeout: SESSION_GIT_TIMEOUTS.handoffMs,
+          maxBuffer: SESSION_GIT_PATCH_LIMITS.maxBytes, encoding: "buffer",
+        })
+        return stdout
+      }, signal, "diff")
+      await assertHead()
+      if (!bytes.length) throw new GitPatchError("There are no committed changes between the base and HEAD.", 422)
+      return bytes
+    })
+    if (!patch) throw changed()
+    return patch
+  } catch (error) {
+    if (error instanceof GitPatchError) throw error
+    if ((error as { code?: unknown }).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      throw new GitPatchError("The committed patch is larger than 1 MiB and was not exported.", 413)
+    }
+    throw new GitPatchError("Could not export the committed patch. Try again shortly.", 503)
+  }
+}
+
 export async function pushWorkspaceBranch(root: string, input: z.infer<typeof RunnerGitPush>) {
   const pushed = await withCheckout(root, input.path, cwd => pushCheckout(root, cwd, input))
   if (!pushed) throw new GitPushError("The checkout changed. Refresh the Git status and try again.", 409, "checkout_changed", "path")
@@ -516,8 +569,8 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
         throw new GitPushError("GitHub could not find this repository. Check your access and the GitHub App installation.", 404, "relay_not_found")
       }
       if (relayStatus === "403" || (!relayStatus && /permission|denied|protected branch|repository rule/i.test(output))) {
-        throw new GitPushError("GitHub denied the push. Check Contents write access and branch protection rules."
-          + (relayStatus ? "" : `\n${detail}`), 403, "relay_denied")
+        throw new GitPushError(pushDeniedMessage(
+          output.replaceAll(input.relay.url, "the remote").replaceAll(input.relay.capability, "[redacted]")), 403, "relay_denied")
       }
       const span = trace.getActiveSpan()
       if (relayStatus) span?.setAttribute("moyai.git.push.relay_status", Number(relayStatus))
@@ -535,6 +588,23 @@ async function pushCheckout(root: string, cwd: string, input: z.infer<typeof Run
     })
   })
   return true
+}
+
+export function pushDeniedMessage(output: string) {
+  const cause = /repository rule|GH013/i.test(output) ? "a repository rule blocked the push"
+    : /protected branch|GH006/i.test(output) ? "the branch is protected"
+    : /permission to \S+ denied|write access to repository not granted|resource not accessible/i.test(output)
+      ? "the credential lacks Contents write (push) access to this repository"
+      : "the push credential was refused (it may lack Contents write access, or this turn's GitHub grant expired)"
+  const remote = output.split("\n").filter(line => /^remote:/.test(line.trim()))
+    .map(line => line.trim().replace(/^remote:\s*/, "")
+      .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+      .replace(/\b(?:gh[pousr]_|github_pat_)\w+/g, "<token>")
+      .replace(/\b(?:bearer|basic)\s+\S+|x-access-token:\S+/gi, "<token>")
+      .replace(/[^\x20-\x7e]/g, "").trim())
+    .filter(Boolean).join(" ")
+  const detail = remote.length > 300 ? `${remote.slice(0, 297)}...` : remote
+  return `GitHub denied the push: ${cause}.${detail ? ` GitHub said: ${detail}` : ""}`
 }
 
 function validateRelayUrl(relayUrl: string, repository: string) {

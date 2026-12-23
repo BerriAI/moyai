@@ -1,8 +1,9 @@
 import { wakePrefix } from "../runtime/tasks.js"
 import { writeOrganizationInstructions, writeResponsePreference } from "../response-preferences.js"
 import assert from "node:assert/strict"
-import { createHmac, randomBytes } from "node:crypto"
+import { createHmac, randomBytes, randomUUID } from "node:crypto"
 import { EventEmitter, once } from "node:events"
+import { Readable } from "node:stream"
 import { describe, it } from "node:test"
 import Fastify from "fastify"
 import type { RunnerTurnRequest } from "@moyai/shared"
@@ -14,6 +15,7 @@ import { createServer } from "../index.js"
 import { acpPeerToken, internalMcpAccess } from "../runtime/delegation-access.js"
 import { WarmEndpointPoolProvider } from "../runtime/opensandbox.js"
 import { RUN_CREDENTIAL_TTL_MS } from "../runtime/turn-limits.js"
+import { ATTACHED_FILE_CHUNK_BYTES } from "./orchestration.js"
 
 function fixture(mode = "dev", endpoints: string[] = []) {
   return createServer({
@@ -433,6 +435,64 @@ describe("control plane orchestration MCP", () => {
     await activeRun(store, botChildRes.session.id, "run-bot-child")
     const escapedRead = await call("run-bot-child", undefined, "get_session", { sessionId: parent.id })
     assert.equal(parseJson(escapedRead.result).code, "not_found_or_inaccessible")
+  })
+
+  it("reads a paused child's attached patch for its parent only", async (t) => {
+    const { app, store, orchestrator, config, close } = await fixture()
+    t.after(close)
+    const call = toolCaller(app, config, store)
+    const parent = await orchestrator.createSession({ userId: "alex", title: "Parent" })
+    await activeRun(store, parent.id, "run-attach-parent")
+    const child = await orchestrator.createSession({ userId: "alex", title: "Child", parentSessionId: parent.id })
+    const sibling = await orchestrator.createSession({ userId: "alex", title: "Sibling", parentSessionId: parent.id })
+    await activeRun(store, sibling.id, "run-attach-sibling")
+    const foreign = await orchestrator.createSession({ userId: "sam", title: "Foreign" })
+
+    const patch = Buffer.from("From 38c9623 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Add registry\n\n---\n")
+    const id = randomUUID()
+    const file = await store.attachments.open({
+      sessionId: child.id, reference: `artifact:${id}`, size: patch.length, signal: AbortSignal.timeout(5000),
+      async read() { return Readable.from([patch]) },
+    })
+    file.body.destroy()
+    await store.appendEvent(child.id, null, "artifact_published", { id, name: "work.patch", path: "repo/work.patch", size: patch.length })
+    // The child's sandbox is gone; its attached file is still readable.
+    await store.updateSession(child.id, { status: "paused", sandboxId: null, sandboxEndpoint: null })
+
+    const listed = parseJson((await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id })).result)
+    assert.deepEqual(listed.files.map((f: { id: string; name: string }) => [f.id, f.name]), [[id, "work.patch"]])
+    const read = parseJson((await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId: id })).result)
+    assert.equal(read.encoding, "utf8")
+    assert.equal(read.content, patch.toString())
+
+    // Large files come back in bounded chunks that rebuild the original.
+    const large = Buffer.from("é".repeat(ATTACHED_FILE_CHUNK_BYTES))
+    const largeId = randomUUID()
+    const largeFile = await store.attachments.open({
+      sessionId: child.id, reference: `artifact:${largeId}`, size: large.length, signal: AbortSignal.timeout(5000),
+      async read() { return Readable.from([large]) },
+    })
+    largeFile.body.destroy()
+    await store.appendEvent(child.id, null, "artifact_published", { id: largeId, name: "big.patch", path: "repo/big.patch", size: large.length })
+    let content = ""
+    let chunks = 0
+    for (let offset: number | undefined = 0; offset !== undefined; chunks++) {
+      const part = parseJson((await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId: largeId, offset })).result)
+      assert.equal(part.encoding, "utf8")
+      assert.ok(Buffer.byteLength(part.content) <= ATTACHED_FILE_CHUNK_BYTES)
+      content += part.content
+      offset = part.nextOffset
+    }
+    assert.equal(chunks, 2)
+    assert.equal(content, large.toString())
+
+    const missing = await call("run-attach-parent", undefined, "read_attached_file", { sessionId: child.id, fileId: randomUUID() })
+    assert.equal(missing.result?.isError, true)
+    for (const [runId, sessionId] of [["run-attach-sibling", child.id], ["run-attach-parent", foreign.id]]) {
+      const denied = await call(runId, undefined, "read_attached_file", { sessionId, fileId: id })
+      assert.equal(denied.result?.isError, true)
+      assert.match(JSON.stringify(denied.result), /orchestration\.not_found_or_inaccessible/)
+    }
   })
 
   it("lets a session name itself once and keeps a title the user chose", async (t) => {
@@ -867,6 +927,25 @@ describe("control plane orchestration MCP", () => {
     assert.equal(grandchildRun.initiatorUserId, "alex")
     const grandchildStart = await store.turnStart(grandchild.session.id, grandchildRun.id)
     assert.equal((grandchildStart?.taskOrigin as { delegateMcp?: boolean })?.delegateMcp, true)
+  })
+
+  it("returns a terminal read_session result for missing and inaccessible targets", async t => {
+    const { app, config, store, orchestrator, close } = await fixture()
+    t.after(close)
+    const caller = await orchestrator.createSession({ userId: "alex" })
+    const foreign = await orchestrator.createSession({ userId: "sam" })
+    await activeRun(store, caller.id, "run-transcript")
+    const call = toolCaller(app, config, store)
+
+    for (const sessionId of [foreign.id, "missing-session"]) {
+      const transcript = await call("run-transcript", undefined, "read_session", { sessionId })
+      assert.notEqual(transcript.result?.isError, true)
+      assert.deepEqual(parseJson(transcript.result), {
+        code: "not_found_or_inaccessible",
+        retryable: false,
+        message: "Session not found or inaccessible. Do not retry or poll this session ID.",
+      })
+    }
   })
 
   it("deduplicates create_session retries with operationKey and recovers from transient turn start failures", async (t) => {
@@ -1533,6 +1612,28 @@ describe("platform tools catalog and conversational automations", () => {
     assert.equal((await store.getBot(created.body.bot.id))?.name, "stampbot")
     const mine = parseJson((await call("run-alice", undefined, "moyai_api", { method: "GET", path: "/api/bots?scope=mine" })).result)
     assert.deepEqual(mine.body.bots.map((bot: { name: string }) => bot.name), ["stampbot"])
+
+    const invalid = (await call("run-alice", undefined, "moyai_api", { method: "POST", path: "/api/bots", body: {} })).result
+    assert.equal(invalid?.isError, true)
+    assert.match(invalid.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.post\.bots\.400\n/)
+    assert.equal(parseJson(invalid).route, "/api/bots")
+    assert.equal(parseJson(invalid).status, 400)
+
+    const missing = (await call("run-alice", undefined, "moyai_api", {
+      method: "GET", path: "/api/sessions/missing-session?private=query-value",
+    })).result
+    assert.equal(missing?.isError, true)
+    assert.match(missing.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.sessions_id\.404\nGET \/api\/sessions\/:id returned HTTP 404\.$/)
+    assert.equal(parseJson(missing).route, "/api/sessions/:id")
+    assert.equal(parseJson(missing).status, 404)
+    assert.doesNotMatch(JSON.stringify(missing), /missing-session|query-value/)
+
+    const unmatched = (await call("run-alice", undefined, "moyai_api", {
+      method: "GET", path: "/api/unregistered-path?private=query-value",
+    })).result
+    assert.equal(unmatched?.isError, true)
+    assert.match(unmatched.content[0].text, /^Moyai tool error: orchestration\.moyai_api\.get\.unknown\.404\n/)
+    assert.doesNotMatch(JSON.stringify(unmatched), /unregistered-path|query-value/)
 
     for (const [method, path] of [
       ["POST", "/api/internal/orchestration/run-alice"], ["POST", "/api/../api/internal/uploads"],

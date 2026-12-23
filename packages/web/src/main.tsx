@@ -11,7 +11,7 @@ import { GatewaySignIn, type AccountUpdate, type GatewayAccount } from "./compon
 import { SlackProfileLink, SlackSignIn } from "./components/SlackProfileLink"
 import { SlackSessions, useSlackSessions, useSlackThread } from "./components/SlackThread"
 import { DesktopSignIn } from "./components/DesktopSignIn"
-import { Sidebar } from "./components/Sidebar"
+import { Sidebar, showsBotPane } from "./components/Sidebar"
 import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
@@ -836,7 +836,7 @@ function App({ account, onAccountChange }: {
       setSessionsCollapsed(false)
       // A bot chat replaces the sessions pane with its bot's.
       const current = sessions.find(session => session.id === activeSessionId)
-      if (current?.botId && (current.isBotChat || current.taskKey)) navigateSession(null)
+      if (current && showsBotPane(current)) navigateSession(null)
       else if (activeTab !== "sessions") navigateSession(activeSessionId)
     },
   })
@@ -1111,7 +1111,8 @@ function App({ account, onAccountChange }: {
             <Settings account={account} onAccountChange={onAccountChange} section={route.section} peopleTab={route.peopleTab} onSelectSection={openSettings}
               onReplaceSection={replaceSettingsSection}
               connections={route.section === "connections" && <Connections provider={route.provider} workspace={route.workspace}
-                admin={isAdmin} allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
+                admin={isAdmin} allowOnePassword={account.mode === "accounts" || account.mode === "litellm" || account.mode === "proxy"}
+                allowToolChoice={account.gatewaySignIn} onSelect={openConnection}
                 githubReturn={githubReturn} onGitHubReturnHandled={() => setGitHubReturn(current => current.error ? { ...current, error: null } : current)}
                 gitLabReturn={gitLabReturn} slackError={slackError} onSlackReturnHandled={clearSlackError} />}
               harnesses={harnesses} defaults={defaults}

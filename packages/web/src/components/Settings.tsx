@@ -5,7 +5,7 @@ import type { GatewayAuthMethod, GatewaySettingsInput, GatewaySettingsView, Harn
 import { Button } from "@/components/ui/button"
 import { api, type ModelItem, type SessionDefaults, type SessionDefaultsView } from "../v2-api"
 import type { AccountUpdate, GatewayAccount } from "./GatewaySignIn"
-import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage, useLoad } from "./ManagementUI"
+import { EmptyState, ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, Select, errorMessage, useLoad } from "./ManagementUI"
 import { Initials } from "../brand"
 import { SidebarPane } from "./Sidebar"
 import { HarnessLogo } from "./HarnessLogo"
@@ -58,24 +58,24 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   const admin = account?.role === "admin"
   const directory = account?.mode !== "dev"
   const passwordAccounts = account?.mode === "accounts" || account?.mode === "litellm"
-  const organization: SettingsNavItem[] = [
-    ["usage", "Usage", BarChart3],
-    ["gateway", "AI Gateway", Server],
-    ["harnesses", "Harnesses", Blocks],
-    ["session-execution", "Session execution", Cpu],
-    ["connections", "Connections", Plug],
-    ["security-privacy", "Security & privacy", Shield],
+  const workspace: SettingsNavItem[] = [
+    ["usage", "Usage", BarChart3], ["connections", "Connections", Plug],
+  ]
+  if (directory) workspace.unshift(["people-and-access", "People & access", UsersRound])
+  const administration: SettingsNavItem[] = [
+    ["session-execution", "Session execution", Cpu], ["harnesses", "Harnesses", Blocks],
+    ["gateway", "AI Gateway", Server], ["security-privacy", "Security & privacy", Shield],
   ]
   const groups: Array<{ label: string; items: SettingsNavItem[] }> = [
-    { label: "Account", items: [
+    { label: "Personal", items: [
       ["profile", "Profile", UserRound], ["session-preferences", "Session preferences", SlidersHorizontal], ["personal-credentials", "Personal credentials", KeyRound],
-      ...(!admin ? [["usage", "Usage", BarChart3], ["connections", "Connections", Plug]] as SettingsNavItem[] : []),
     ] },
-    ...(directory ? [{ label: "Team", items: [["people-and-access", "People & access", UsersRound]] as SettingsNavItem[] }] : []),
-    ...(admin ? [{ label: "Organization", items: organization }] : []),
+    { label: "Workspace", items: workspace },
+    ...(admin ? [{ label: "Administration", items: administration }] : []),
   ]
-  const visible = groups.flatMap(group => group.items.map(([id]) => id))
-  const active = resolveSettingsSection(section, visible)
+  const items = groups.flatMap(group => group.items)
+  const active = resolveSettingsSection(section, items.map(([id]) => id))
+  const activeLabel = items.find(([id]) => id === active)?.[1]
   const peopleTabs: Array<{ id: PeopleAccessTab; label: string }> = []
   if (admin) peopleTabs.push({ id: "users", label: "Users" })
   peopleTabs.push({ id: "team-members", label: "Team members" })
@@ -90,7 +90,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
   return <div className="settings-layout">
     <SidebarPane title="Settings" className={collapsed ? "settings-nav collapsed" : "settings-nav"} header={<h2>Settings</h2>}>
       {groups.map(group => <div key={group.label} className="settings-nav-group" role="group" aria-label={group.label}>
-        {groups.length > 1 && <h3>{group.label}</h3>}
+        <h3>{group.label}</h3>
         {group.items.map(([id, label, Icon]) => <button key={id} className="sidebar-link" type="button" aria-current={active === id ? "page" : undefined} onClick={() => {
           if (id !== "people-and-access" || active !== id) onSelectSection(id)
         }}>
@@ -98,8 +98,24 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         </button>)}
       </div>)}
     </SidebarPane>
+    <header className="settings-mobile-header">
+      <label>
+        <span>Settings</span>
+        <Select aria-label="Settings section" value={active} onChange={event => {
+          const selected = items.find(([id]) => id === event.currentTarget.value)
+          if (selected && selected[0] !== active) onSelectSection(selected[0])
+        }}>
+          {groups.map(group => <optgroup key={group.label} label={group.label}>
+            {group.items.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </optgroup>)}
+        </Select>
+      </label>
+    </header>
     <div className="management-panel" key={active}>
       <div className={active === "usage" ? "panel-content settings-content settings-content-wide" : "panel-content settings-content"}>
+        <header className="settings-location">
+          Settings <span aria-hidden="true">/</span> <span aria-current="page">{activeLabel}</span>
+        </header>
         {active === "profile" && <ProfileSettings account={account} onAccountChange={onAccountChange} />}
         {active === "profile" && account && <PersonalResponsePreferences key={"preferences:" + account.id} account={account} onAccountChange={onAccountChange} />}
         {active === "personal-credentials" && <>
@@ -155,8 +171,7 @@ export default function Settings({ account, onAccountChange, section, peopleTab,
         {active === "session-execution" && admin && <SessionExecutionSettings />}
         {active === "connections" && connections}
         {active === "security-privacy" && admin && <>
-          <PanelHeader title="Security & privacy" description="Manage your organization’s shared credentials and cloud access." />
-          {(passwordAccounts || account?.mode === "proxy") && <OnePasswordSettings />}
+          <PanelHeader title="Security & privacy" description="Manage your organization’s cloud access and privacy settings." />
           <WorkloadIdentitySettings />
           {directory && <TelemetrySettings />}
           <PostHogSettings />
@@ -174,71 +189,6 @@ function SsoTab({ selected }: { selected: boolean }) {
   return <Tabs.Content value="sso" className="settings-people-panel" forceMount={visited || undefined} hidden={!selected}>
     <SsoSettings active={selected} />
   </Tabs.Content>
-}
-
-function OnePasswordSettings() {
-  const { data, setData, error, refresh } = useLoad(api.onePassword)
-  const [dialog, setDialog] = React.useState<"token" | "disconnect" | null>(null)
-  const [failure, setFailure] = React.useState("")
-  const [busy, setBusy] = React.useState(false)
-  const connected = Boolean(data?.vaults.length)
-  const disconnecting = dialog === "disconnect"
-  const action = connected ? "Replace token" : "Connect 1Password"
-  const submitLabel = disconnecting ? "Disconnect" : connected ? "Replace token" : "Connect"
-  const pendingLabel = disconnecting ? "Disconnecting…" : "Verifying…"
-
-  function close() {
-    setFailure("")
-    setDialog(null)
-  }
-
-  async function submit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const token = disconnecting ? null : String(new FormData(event.currentTarget).get("token")).trim()
-    setBusy(true)
-    setFailure("")
-    try {
-      setData(await api.changeOnePassword(token))
-      close()
-    } catch (err) {
-      setFailure(errorMessage(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return <section className="settings-section">
-    <PanelHeader as="h2" title="Shared 1Password vaults" description="Only admins can connect vaults. Everyone in your organization can use all items in the connected vaults in chat.">
-      {connected && <Button variant="outline" onClick={() => setDialog("disconnect")}>Disconnect</Button>}
-      {data && <Button onClick={() => setDialog("token")}>{action}</Button>}
-    </PanelHeader>
-    {error && <ErrorNotice>{error} <Button variant="outline" onClick={refresh}>Retry</Button></ErrorNotice>}
-    {connected && <div role="status">
-      <strong>Connected vaults</strong>
-      <p>{data?.vaults.join(", ")}</p>
-    </div>}
-    {dialog && <ManagementDialog open onOpenChange={open => { if (!open && !busy) close() }}
-      title={disconnecting ? "Disconnect 1Password?" : action}
-      description={disconnecting
-        ? "This stops new requests to 1Password for everyone in your organization."
-        : "Give a 1Password service account read-only access to the vaults you want to share. Everyone in your organization can use all items in those vaults."}
-      footer={<>
-        <Button variant="outline" disabled={busy} onClick={close}>Cancel</Button>
-        <Button type="submit" form="onepassword-connection" disabled={busy}>{busy ? pendingLabel : submitLabel}</Button>
-      </>}>
-      <form id="onepassword-connection" className="management-form" onSubmit={submit}>
-        {!disconnecting && <>
-          <Field label="Service account token" hint="The server verifies and encrypts the token before saving it.">
-            <input name="token" type="password" required maxLength={12000} autoComplete="new-password" autoFocus disabled={busy} />
-          </Field>
-          <a className="underline" href="https://developer.1password.com/docs/service-accounts/get-started/" target="_blank" rel="noreferrer">
-            How to create a 1Password service account
-          </a>
-        </>}
-        {failure && <ErrorNotice>{failure}</ErrorNotice>}
-      </form>
-    </ManagementDialog>}
-  </section>
 }
 
 function PersonalSecrets() {

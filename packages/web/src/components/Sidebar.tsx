@@ -59,7 +59,7 @@ function AppearanceButton() {
   </RailButton>
 }
 
-function AccountMenu({ account }: { account: GatewayAccount }) {
+function AccountMenu({ account, onOpenSettings }: { account: GatewayAccount; onOpenSettings: () => void }) {
   const [failed, setFailed] = React.useState(false)
 
   async function signOut() {
@@ -79,6 +79,7 @@ function AccountMenu({ account }: { account: GatewayAccount }) {
           <DropdownMenu.Label className="account-name">
             {account.name}{account.teamId && <small>{account.teamAlias ?? account.teamId}</small>}
           </DropdownMenu.Label>
+          <DropdownMenu.Item onSelect={onOpenSettings}><SettingsIcon size={16} />Settings</DropdownMenu.Item>
           {account.canSignOut && <DropdownMenu.Item onSelect={() => void signOut()}><LogOut size={16} />Sign out</DropdownMenu.Item>}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
@@ -177,6 +178,12 @@ export function SidebarPane({ title, className, style, header, children }: {
   </nav>
 }
 
+// A session whose sidebar is its bot's pane instead of the general session list:
+// bot chats, bot tasks, and parentless bot-attributed sessions (e.g. Slack threads).
+export function showsBotPane(session: Session): boolean {
+  return Boolean(session.botId && (session.isBotChat || session.taskKey || !session.parentSessionId))
+}
+
 export function Sidebar({
   account, collapsed, onToggle, mobileOpen, onCloseMobile, activeTab, onSelectTab, onOpenSlackConnection,
   folders, onOrganized, sessions, activeSessionId, onSelectSession, onDeleteSession, onTogglePinSession,
@@ -223,7 +230,7 @@ export function Sidebar({
   }
 
   const selected = sessions.find(item => item.id === activeSessionId)
-  const botChat = activeTab === "sessions" && selected?.botId && (selected.isBotChat || selected.taskKey) ? selected : null
+  const botChat = activeTab === "sessions" && selected && showsBotPane(selected) ? selected : null
   const showList = (mobileOpen && activeTab !== "board") || (activeTab === "sessions" && !collapsed)
   const showBoardPane = activeTab === "board" && (mobileOpen || !collapsed)
   const canTogglePane = activeTab === "sessions" || activeTab === "board" || activeTab === "settings"
@@ -255,7 +262,7 @@ export function Sidebar({
           {account && <RailButton label="Settings" active={activeTab === "settings"} onClick={() => onSelectTab("settings")}>
             <SettingsIcon size={18} />
           </RailButton>}
-          {account && <AccountMenu account={account} />}
+          {account && <AccountMenu account={account} onOpenSettings={() => onSelectTab("settings")} />}
         </footer>
       </div>
     </Tooltip.Provider>
@@ -384,7 +391,7 @@ function OrganizeDialog({ action, folders, onClose, onSaved }: {
         {busy ? "Saving…" : deleting ? "Delete project" : moving ? "Move" : action.kind === "New project" ? "Create" : "Save"}
       </Button>
     </>}>
-    <form id="organize-session" onSubmit={save}>
+    <form id="organize-session" className="management-form" onSubmit={save}>
       {deleting && <p>Delete “{action.folder.name}”? Its sessions won’t be deleted.</p>}
       {moving && <Field label="Project">
         <select className="management-input" value={destination} disabled={busy} onChange={event => setDestination(event.target.value)}>

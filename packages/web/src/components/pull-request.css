@@ -3,7 +3,7 @@
 .pull-request-panel .workspace-toolbar [data-slot="button"] { flex: none; }
 .pull-request-panel .workspace-tabs button { white-space: nowrap; }
 @container conversation (width >= 740px) {
-  .workspace:not(.files-expanded):has(> .pull-request-panel) { grid-template-columns: minmax(320px, 1fr) clamp(400px, 50%, 760px); }
+  .workspace:not(.files-expanded):has(> .pull-request-panel) { grid-template-columns: minmax(320px, 1fr) minmax(0, var(--side-width, clamp(400px, 50%, 760px))); }
 }
 .pull-request-name { padding: 0 6px; font-weight: 500; white-space: nowrap; }
 .pull-request-counts { flex: none; font-family: var(--ui-font-mono); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }

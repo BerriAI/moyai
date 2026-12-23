@@ -60,5 +60,30 @@ test("a harness default keeps the configured model when it suits the harness, ov
   assert.deepEqual(resolveSessionPreference({ kind: "harness", id: "codex" }, configured, enabled, catalog),
     { harnessId: "codex", modelId: "openai/gpt-5" })
   assert.deepEqual(resolveSessionPreference({ kind: "harness", id: "claude-code" }, { ...configured, modelId: "anthropic/gone" }, enabled, catalog),
+    { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" })
+})
+
+test("a fallback skips geo-prefixed Bedrock routes the gateway's region may not serve", () => {
+  const choice = { kind: "harness", id: "claude-code" } as const
+  const gone = { harnessId: "codex", modelId: "anthropic/gone" }
+  const catalog = [
+    { id: "bedrock/ca.anthropic.claude-haiku-5-5" },
+    { id: "bedrock/eu.anthropic.claude-sonnet-5" },
+    { id: "bedrock/anthropic.claude-haiku-5-5" },
+  ]
+  assert.deepEqual(resolveSessionPreference(choice, gone, enabled, catalog),
+    { harnessId: "claude-code", modelId: "bedrock/anthropic.claude-haiku-5-5" })
+  assert.deepEqual(resolveSessionPreference(choice, gone, enabled, [...catalog.slice(0, 2), { id: "bedrock/global.anthropic.claude-haiku-5-5" }]),
+    { harnessId: "claude-code", modelId: "bedrock/global.anthropic.claude-haiku-5-5" })
+  // With only geo-prefixed candidates, the first is still better than no model at all.
+  assert.deepEqual(resolveSessionPreference(choice, gone, enabled, catalog.slice(0, 2)),
     { harnessId: "claude-code", modelId: "bedrock/ca.anthropic.claude-haiku-5-5" })
+  // A global. profile beats a bare foundation-model id, which fails for profile-only models.
+  assert.deepEqual(resolveSessionPreference(choice, gone, enabled,
+    [{ id: "bedrock/anthropic.claude-haiku-5-5" }, { id: "bedrock/global.anthropic.claude-haiku-5-5" }]),
+    { harnessId: "claude-code", modelId: "bedrock/global.anthropic.claude-haiku-5-5" })
+  // converse/ and invoke/ routes carry the same geography constraint.
+  assert.deepEqual(resolveSessionPreference(choice, gone, enabled,
+    [{ id: "bedrock/converse/ca.anthropic.claude-haiku-5-5" }, { id: "bedrock/invoke/eu.anthropic.claude-sonnet-5" }, { id: "anthropic/claude-fable-5" }]),
+    { harnessId: "claude-code", modelId: "anthropic/claude-fable-5" })
 })
