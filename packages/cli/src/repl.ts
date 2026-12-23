@@ -3,16 +3,26 @@ import { Screen } from "./screen"
 import { truncate, width, type Theme } from "./theme"
 import { BULLET, endsRun, Transcript, type Line } from "./transcript"
 
-const COMMANDS = [
+const COMMANDS: { name: string; description: string; aliases?: string[] }[] = [
   { name: "/help", description: "Show commands and shortcuts" },
-  { name: "/new", description: "Start a new session" },
-  { name: "/resume", description: "Pick up one of your sessions" },
+  { name: "/new", description: "Start a new session", aliases: ["/clear"] },
+  { name: "/resume", description: "Pick up one of your sessions", aliases: ["/sessions"] },
   { name: "/rename", description: "Give this session a title" },
   { name: "/model", description: "Choose the model for your next messages" },
   { name: "/open", description: "Open this session in the browser" },
   { name: "/status", description: "Show the server, account and session" },
-  { name: "/exit", description: "Quit" },
+  { name: "/exit", description: "Quit", aliases: ["/quit"] },
 ]
+
+/** The commands a typed prefix could mean: those it names directly first, then those it reaches by another name. */
+export function completions(prefix: string): { name: string; description: string; command: string }[] {
+  const named = COMMANDS.filter(command => command.name.startsWith(prefix))
+  const aliased = COMMANDS.filter(command => !named.includes(command)).flatMap(({ name: command, description, aliases = [] }) => {
+    const name = aliases.find(alias => alias.startsWith(prefix))
+    return name ? [{ name, description, command }] : []
+  })
+  return [...named.map(({ name, description }) => ({ name, description, command: name })), ...aliased]
+}
 const REPLAY_LINES = 200
 
 export interface ReplOptions {
@@ -94,7 +104,7 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     submit: text => void submit(text).catch(fail),
     interrupt: () => { if (session) void client.interrupt(session.id).catch(fail) },
     exit: () => finish(),
-    commands: prefix => COMMANDS.filter(command => command.name.startsWith(prefix)),
+    commands: completions,
   })
 
   function refresh() {
@@ -167,17 +177,19 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
   async function command(line: string) {
     const [name, ...rest] = line.trim().split(/\s+/)
     const argument = rest.join(" ")
-    const matches = COMMANDS.filter(item => item.name.startsWith(name))
-    const resolved = matches.find(item => item.name === name)?.name ?? (matches.length === 1 ? matches[0].name : name)
+    const matches = completions(name)
+    // A prefix that fits one command's own name means that command, even when it also begins another's alias.
+    const named = matches.filter(item => item.name === item.command)
+    const resolved = (matches.find(item => item.name === name) ?? (named.length === 1 ? named[0] : matches.length === 1 ? matches[0] : undefined))?.command ?? name
     if (resolved === "/help") {
       return screen.print([
         ...COMMANDS.map(item => `  ${theme.accent(item.name.padEnd(10))} ${theme.muted(item.description)}`), "",
         ...["enter to send · \\ then enter, or ctrl-j, for a new line", "esc to interrupt a turn · ↑↓ for earlier messages", "ctrl-c twice, or ctrl-d, to quit"].map(row => `  ${theme.muted(row)}`), "",
       ])
     }
-    if (resolved === "/exit" || name === "/quit") return finish()
-    if (resolved === "/new" || name === "/clear") { reset(); return say("Started a new session.") }
-    if (resolved === "/resume" || name === "/sessions") return argument ? resume(argument) : pickSession()
+    if (resolved === "/exit") return finish()
+    if (resolved === "/new") { reset(); return say("Started a new session.") }
+    if (resolved === "/resume") return argument ? resume(argument) : pickSession()
     if (resolved === "/rename") {
       if (!session) return say("Send a message first.")
       if (!argument) return say("Give the title after the command: /rename Fix the retry test")

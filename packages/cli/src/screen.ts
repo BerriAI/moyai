@@ -119,8 +119,18 @@ export class Screen {
     if (!this.closed) this.stdout.write(`\x1b]0;${text.replace(/[\x00-\x1f\x7f]/g, " ")}\x07`)
   }
 
+  /** The slash command at the start of the input, however much of it is typed. */
+  private get word(): string { return /^\/\S*/.exec(this.input)?.[0] ?? "" }
+
+  /** True while the command itself is still being typed, when the menu can be chosen from. */
+  private get choosing(): boolean { return this.word !== "" && this.word === this.input }
+
+  /** The menu rows: every command the typed part could mean, or the one command once it has an argument. */
   private matches() {
-    return /^\/\S*$/.test(this.input) ? this.handlers.commands(this.input) : []
+    const { word } = this
+    if (!word) return []
+    const found = this.handlers.commands(word)
+    return this.choosing ? found : found.filter(command => command.name === word)
   }
 
   flash(message: string) {
@@ -165,9 +175,12 @@ export class Screen {
       const before = wrap(this.input.slice(0, this.cursor), inner)
       const rule = theme.muted("─".repeat(columns))
       const first = rows.length
-      rows.push(rule, ...wrap(this.input, inner).map((line, index) => `${index ? " " : theme.accent(">")} ${line}`), rule)
-      at = { row: first + before.length, column: 2 + width(before.at(-1)!) }
       const matches = this.matches()
+      // A command typed in full is shown in the accent color.
+      const known = matches.some(command => command.name === this.word) ? this.word : ""
+      rows.push(rule, ...wrap(this.input, inner).map((line, index) => index ? `  ${line}`
+        : `${theme.accent(">")} ${known && line.startsWith(known) ? theme.accent(known) + line.slice(known.length) : line}`), rule)
+      at = { row: first + before.length, column: 2 + width(before.at(-1)!) }
       if (matches.length) {
         rows.push(...matches.map(({ name, description }, index) => {
           const row = truncate(`  ${name.padEnd(12)} ${description}`, columns)
@@ -212,7 +225,7 @@ export class Screen {
     }
     if (this.dialog) return this.dialogKey(sequence, key)
     const { input, cursor } = this
-    const matches = this.matches()
+    const matches = this.choosing ? this.matches() : []
     if (this.pasting) return this.insert(name === "return" || name === "enter" ? "\n" : sequence && !key.ctrl && !key.meta ? sequence : "")
     if (name === "return" || name === "enter") {
       if (key.meta || key.shift || name === "enter") return this.insert("\n")
@@ -220,9 +233,10 @@ export class Screen {
       if (!input.trim()) return
       this.history.push(input)
       this.historyAt = this.history.length
+      const text = matches[this.menu]?.name ?? input
       this.input = ""
       this.cursor = this.menu = 0
-      return this.handlers.submit(matches[this.menu]?.name ?? input)
+      return this.handlers.submit(text)
     }
     if (name === "escape") return this.activity ? this.handlers.interrupt() : this.edit("", 0)
     if (key.ctrl && name === "d") return input ? undefined : this.handlers.exit()

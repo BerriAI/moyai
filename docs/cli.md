@@ -51,7 +51,7 @@ Inside the terminal:
 | Up, Down | Earlier messages |
 | `/` | List the commands. Up and Down choose one, Tab completes it, Enter runs it |
 | `/new` | Start a new session |
-| `/resume` | Pick one of your recent sessions |
+| `/resume` or `/sessions` | Pick one of your recent sessions |
 | `/rename` | Give this session a title |
 | `/model` | Choose the model for your next messages |
 | `/open` | Open the session in the browser |
