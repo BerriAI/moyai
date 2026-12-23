@@ -204,7 +204,8 @@ export function Sidebar({
   const clearAction = () => { setAction(undefined); onExternalActionHandled?.() }
   const clearDeleting = () => { setDeleting(undefined); onExternalDeletingHandled?.() }
   const term = search.trim().toLowerCase()
-  const dot = sessions.find(isDotSession)
+  // One Dot per user and team: label the rail with the Dot this account's team opens.
+  const dot = sessions.find(s => isDotSession(s) && (s.teamId ?? null) === (account?.teamId ?? null))
   const [openingDot, setOpeningDot] = React.useState(false)
   const [dotError, setDotError] = React.useState(false)
   async function openDot() {

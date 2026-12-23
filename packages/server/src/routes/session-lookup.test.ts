@@ -115,6 +115,15 @@ describe("session lookup MCP", () => {
     // Title and transcript search stay within the owner's scope.
     const byTitle = await call("run-mine", undefined, "search_sessions", { query: "kubernetes" })
     assert.deepEqual(JSON.parse(byTitle.result!.content[0].text).sessions.map((s: { id: string }) => s.id), [mine.id])
+    // A more recent matching Dot never takes a result slot from an ordinary session.
+    await store.appendEvent(dot.id, null, "user_message", { text: "dot note about kubernetes" })
+    await store.updateSession(dot.id, { updatedAt: new Date(Date.now() + 60_000).toISOString() })
+    for (const args of [{ query: "kubernetes", limit: 1 }, { limit: 1 }]) {
+      const limited = await call("run-mine", undefined, "search_sessions", args)
+      const ids = JSON.parse(limited.result!.content[0].text).sessions.map((s: { id: string }) => s.id)
+      assert.equal(ids.length, 1)
+      assert.notEqual(ids[0], dot.id)
+    }
     const byContent = await call("run-mine", undefined, "search_sessions", { query: "temporal timeout" })
     const contentMatches = JSON.parse(byContent.result!.content[0].text).sessions as Array<{ id: string; match?: string }>
     assert.deepEqual(contentMatches.map(s => s.id), [other.id])

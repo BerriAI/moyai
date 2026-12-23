@@ -62,10 +62,12 @@ export function registerSessionLookup(app: FastifyInstance, config: AppConfig, s
       },
     }, async ({ query, limit = 20 }) => {
       try {
+        // Drop Dots before applying the limit so they never take a result slot.
+        const all = await store.listSessions(principal)
         const matches = query
-          ? await store.searchSessions(principal, query, limit)
-          : (await store.listSessions(principal)).slice(0, limit).map(session => ({ session, match: null }))
-        const sessions = matches.filter(({ session }) => !isDotSession(session)).map(({ session, match }) => ({
+          ? await store.searchSessions(principal, query, limit + all.filter(isDotSession).length)
+          : all.map(session => ({ session, match: null }))
+        const sessions = matches.filter(({ session }) => !isDotSession(session)).slice(0, limit).map(({ session, match }) => ({
           ...listedSession(session, caller.id),
           ...(match && query ? { match: snippet(match, query) } : {}),
         }))
