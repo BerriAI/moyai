@@ -348,7 +348,9 @@ test("a quiet session that will resume by itself says when, and is not called fi
   // A one-time timer or a watch is still in flight. A repeating schedule is labelled but is not a task in progress.
   assert.deepEqual(groupsOf(markup), ["Active 2", "Recent 1"])
   // That holds after a scheduled run finishes unopened: the digest does not jump ahead of running work.
-  assert.deepEqual(groupsOf(history({ rows: historyRows([timer, watch, daily], new Set()) }, ["daily"])), ["Active 2", "Recent 1"])
+  // The run is recent, so only the schedule keeps it out of Active.
+  const justRan = { ...daily, lastActiveAt: new Date().toISOString() }
+  assert.deepEqual(groupsOf(history({ rows: historyRows([timer, watch, justRan], new Set()) }, ["daily"])), ["Active 2", "Recent 1"])
   assert.match(markup.split("<summary>")[2], /Morning digest.*data-tone="waiting"[^>]*>Checks back in \d+ minutes/s)
 })
 
