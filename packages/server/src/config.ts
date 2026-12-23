@@ -93,6 +93,9 @@ function sandboxTestServices(env: NodeJS.ProcessEnv) {
 
 export const DEFAULT_SESSION_SECRET = "moyai-dev-session-secret"
 
+/** In-cluster placeholder, not an operator-chosen gateway, so no browser-facing links derive from it. */
+export const DEFAULT_LITELLM_API_BASE = "http://litellm-gateway.litellm.svc.cluster.local:4000/v1"
+
 const ConfigSchema = z.object({
   port: z.coerce.number().int().default(8787),
   httpDrainSeconds: z.coerce.number().int().min(1).max(2147483).default(45),
@@ -136,7 +139,7 @@ const ConfigSchema = z.object({
   sandboxIdleTimeoutSeconds: z.coerce.number().int().default(900),
 
   // AI Gateway (LiteLLM default)
-  litellmApiBase: z.string().default("http://litellm-gateway.litellm.svc.cluster.local:4000/v1"),
+  litellmApiBase: z.string().default(DEFAULT_LITELLM_API_BASE),
   litellmApiUrl: z.string().optional(),
   /** LITELLM_API_BASE when set explicitly for an accounts deployment without LITELLM_API_URL. */
   litellmSeedBase: z.string().optional(),
