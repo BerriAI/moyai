@@ -1300,7 +1300,7 @@ test("the setup picker names what will run and marks the matching profile, inclu
   const pressed = () => chips().filter(chip => chip.getAttribute("aria-pressed") === "true").map(chip => chip.textContent)
 
   await show()
-  assert.equal(trigger().querySelector(".select-value")?.textContent, "Claude Code + Opus")
+  assert.equal(trigger().querySelector(".select-value")?.textContent, "Claude Code + Opus Latest")
   assert.equal(form().querySelectorAll(".composer-selects > button").length, 1)
   await act(() => trigger().click())
   assert.deepEqual(pressed(), ["fast"])
@@ -1361,7 +1361,7 @@ test("the setup picker changes harness, model and effort in place and saves the 
   await click(".setup-harnesses button", "codex")
   await click("[role=option]", "GPT Sol")
   await click("[role=radio]", "High")
-  assert.equal(trigger().getAttribute("aria-label"), "Session setup, codex + GPT Sol, High effort")
+  assert.equal(trigger().getAttribute("aria-label"), "Session setup, codex + GPT Sol Latest, High effort")
 
   await click("button", "Save as profile")
   const input = () => menu().querySelector<HTMLInputElement>('[aria-label="Profile name"]')!
@@ -1390,6 +1390,24 @@ test("the setup picker changes harness, model and effort in place and saves the 
   assert.equal(container.querySelector('[role="alert"]'), null)
   assert.deepEqual(choices.profiles!.mine, { harnessId: "codex", modelId: "openai/gpt-sol-latest" })
   assert.equal(menu().querySelector('[aria-label="Profiles"] [aria-pressed=true]')?.textContent, "mine")
+})
+
+test("searching models lists latest aliases first without reordering the full list", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ bots: [], installed: false, available: false }))
+  const { window, render, form } = await sessionView(t)
+  const ids = ["anthropic/claude-fable-5", "anthropic/claude-opus-5-6", "anthropic/claude-opus-5", "anthropic/claude-opus-latest"]
+  await render(false, null, [computerHarness("claude-code")], undefined, [], {
+    models: ids.map(id => ({ id, provider: "anthropic" })), selectedHarness: "claude-code", selectedModel: ids[0],
+  })
+  await act(async () => form().querySelector<HTMLButtonElement>(".setup-trigger")!.click())
+  const shown = () => [...document.querySelectorAll(".setup-menu [role=option]")].map(option => option.getAttribute("title"))
+  assert.deepEqual(shown(), ids)
+  const input = document.querySelector<HTMLInputElement>('[aria-label="Search Model"]')!
+  await act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input, "opus")
+    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  assert.deepEqual(shown(), [ids[3], ids[1], ids[2]])
 })
 
 test("!model and !agent follow the dropdowns' rules in bot chats and running sessions", async t => {
