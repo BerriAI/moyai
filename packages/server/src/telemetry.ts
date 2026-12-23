@@ -160,7 +160,7 @@ function createMoyaiMetrics(meter: Meter) {
       ...ttfr,
     }),
     timeToFirstVisibleReplyMs: meter.createHistogram("moyai.run.time_to_first_visible_reply_ms", {
-      description: "Latency from turn start to first reply written to live Web SSE or confirmed by Slack",
+      description: "Latency from turn submission to first reply written to live Web SSE or confirmed by Slack (one sample per run; includes queue wait behind the session's previous turn)",
       ...ttfr,
     }),
     checkpointLatencyMs: meter.createHistogram("moyai.sandbox.checkpoint_latency_ms", {
@@ -194,23 +194,33 @@ export function getMoyaiMetrics() {
   return instruments
 }
 
-type TimingRun = Pick<Run, "id" | "sessionId" | "harnessId" | "startedAt" | "traceId">
+type TimingRun = Pick<Run, "id" | "sessionId" | "harnessId" | "startedAt" | "executingAt" | "initiatorSource" | "traceId">
 
 export function recordRunTiming(
   store: Store, run: TimingRun, phase: "model" | "web" | "slack", kind: string, at: number,
   parentContext = context.active(),
 ): void {
   const elapsed = Math.max(0, at - Date.parse(run.startedAt))
-  void store.claimRunTiming(run.id, phase).then(claimed => {
+  // startedAt is submission time: a turn queued behind the session's previous
+  // turn accrues queue wait before it executes, which is not platform latency.
+  const queueWait = run.executingAt ? Math.min(elapsed, Math.max(0, Date.parse(run.executingAt) - Date.parse(run.startedAt))) : undefined
+  // A run mirrored to several surfaces (e.g. Slack thread + live web viewer)
+  // still yields one visible-reply sample: whichever surface confirmed first.
+  void store.claimRunTiming(run.id, phase === "model" ? "model" : "visible").then(claimed => {
     if (!claimed) return
-    const attributes = { harness: run.harnessId, kind }
+    const attributes = { harness: run.harnessId, kind, ...(run.initiatorSource && { source: run.initiatorSource }) }
     const name = phase === "model" ? "model_first_token" : "first_visible_reply"
     const span = getTracer().startSpan(`moyai.run.${name}`, { startTime: at, attributes: {
       "moyai.session_id": run.sessionId,
       "moyai.run_id": run.id,
       "moyai.harness_id": run.harnessId,
       "moyai.run.trace_id": run.traceId ?? undefined,
+      "moyai.run.initiator_source": run.initiatorSource,
       [`moyai.run.${name}_ms`]: elapsed,
+      ...(queueWait !== undefined && {
+        "moyai.run.queue_wait_ms": queueWait,
+        [`moyai.run.${name}_executing_ms`]: elapsed - queueWait,
+      }),
       ...(phase === "model" ? { "moyai.first_token.kind": kind } : { "moyai.reply.surface": phase, "moyai.reply.kind": kind }),
     } }, parentContext)
     span.addEvent(name, at)

@@ -43,7 +43,7 @@ import {
 import type { CheckpointStorage } from "./runtime/storage.js"
 import { runnerBindKeys } from "./runtime/runner-bind.fixture.js"
 import { registerStaticWeb } from "./static-web.js"
-import { getMoyaiMetrics } from "./telemetry.js"
+import { getMoyaiMetrics, recordRunTiming } from "./telemetry.js"
 
 it("serves readiness without connecting the Temporal worker until the pool controller is ready", async t => {
   const config = loadConfig({
@@ -605,6 +605,41 @@ describe("built web delivery", () => {
     } finally {
       await Promise.all(readers.map(reader => reader.cancel()))
     }
+  })
+
+  it("records one visible reply per run across surfaces with queue wait split out", async t => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => {
+      await provider.shutdown()
+      trace.disable()
+      context.disable()
+    })
+    const { server } = await fixture(t)
+    const session = await server.orchestrator.createSession({ userId: "user-dev", harnessId: "codex" })
+    const at = Date.now()
+    const run = await server.store.createRun({
+      id: "ttfr-queued", sessionId: session.id, operationKey: "ttfr-queued", status: "running", prompt: "test",
+      harnessId: session.harnessId, modelId: session.modelId, sandboxId: null, writerEpoch: session.writerEpoch,
+      initiatorSource: "slack", startedAt: new Date(at - 30_000).toISOString(),
+      executingAt: new Date(at - 10_000).toISOString(), finishedAt: null, error: null, traceId: null,
+    })
+    recordRunTiming(server.store, run, "web", "assistant", at)
+    recordRunTiming(server.store, run, "slack", "assistant", at + 5)
+    let spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    for (let i = 0; spans.length === 0 && i < 100; i++) {
+      await delay(5)
+      spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    }
+    await delay(20)
+    spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.run.first_visible_reply")
+    assert.equal(spans.length, 1)
+    assert.equal(spans[0].attributes["moyai.reply.surface"], "web")
+    assert.equal(spans[0].attributes["moyai.run.initiator_source"], "slack")
+    assert.equal(spans[0].attributes["moyai.run.first_visible_reply_ms"], 30_000)
+    assert.equal(spans[0].attributes["moyai.run.queue_wait_ms"], 20_000)
+    assert.equal(spans[0].attributes["moyai.run.first_visible_reply_executing_ms"], 10_000)
   })
 })
 

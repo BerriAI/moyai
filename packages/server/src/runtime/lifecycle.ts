@@ -1406,7 +1406,7 @@ export class SessionOrchestrator {
           await finish(run, "interrupted", "Run interrupted by user")
           return
         }
-        await tx.updateRun(run.id, { status: "running" })
+        await tx.updateRun(run.id, { status: "running", executingAt: new Date().toISOString() })
         await tx.updateSession(session.id, {
           status: session.sandboxId ? "running" : "allocating",
           ...(session.status === "checkpointing" && { checkpointStartedAt: null }),
@@ -1983,7 +1983,7 @@ export class SessionOrchestrator {
       }
       target = await this.runner(session)
     } else {
-      await this.writeRun(run, recovery, store => store.updateRun(run.id, { traceId, status: "running" }))
+      await this.writeRun(run, recovery, store => store.updateRun(run.id, { traceId, status: "running", executingAt: new Date().toISOString() }))
       if (!session.sandboxId || !session.sandboxEndpoint) {
         await this.writeRun(run, recovery, store => store.updateSession(sessionId, { status: "allocating" }))
         let allocated: Awaited<ReturnType<SandboxProvider["allocate"]>>
