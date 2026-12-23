@@ -2830,25 +2830,36 @@ export class AcpBridge {
           if (!trimmed.startsWith("data:")) continue
           const payload = trimmed.slice(5).trim()
           if (payload === "[DONE]") continue
+          let chunk: {
+            type?: string
+            error?: { message?: unknown }
+            choices?: Array<{ delta?: { content?: string } }>
+          } | null
           try {
-            const chunk = JSON.parse(payload) as {
-              choices?: Array<{ delta?: { content?: string } }>
-            }
-            const delta = chunk.choices?.[0]?.delta?.content
-            if (delta) {
-              if (!firstTokenRecorded) {
-                firstTokenRecorded = true
-                span?.addEvent("first_token")
-              }
-              fullText += delta
-              emit({ type: "delta", text: delta })
-            }
+            chunk = JSON.parse(payload)
           } catch {
-            // ignore malformed SSE keepalives
+            continue
+          }
+          if (chunk?.type === "error" || chunk?.error) {
+            const message = chunk.error?.message
+            const detail = typeof message === "string" && plainActivityText(message).trim().slice(0, 300)
+            throw new Error(detail ? `AI gateway error: ${detail}` : "AI gateway stream failed.")
+          }
+          const delta = chunk?.choices?.[0]?.delta?.content
+          if (typeof delta === "string" && delta) {
+            if (!firstTokenRecorded) {
+              firstTokenRecorded = true
+              span?.addEvent("first_token")
+            }
+            fullText += delta
+            emit({ type: "delta", text: delta })
           }
         }
       }
       signal.throwIfAborted()
+    } catch (err) {
+      void reader.cancel(err).catch(() => {})
+      throw err
     } finally {
       signal.removeEventListener("abort", cancel)
       reader.releaseLock()
