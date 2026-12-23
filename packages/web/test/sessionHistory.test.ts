@@ -138,6 +138,13 @@ test("pinned sessions inside folders surface above folders instead of being hidd
   assert.match(markup, /<summary>Pinned/)
   assert.ok(markup.indexOf("Urgent pin") < markup.indexOf("folder-link"))
   assert.doesNotMatch(markup, /Backlog item/)
+  // With the folder open, the pinned session is neither listed nor counted there.
+  const open = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([pinnedInFolder, unpinnedInFolder], new Set()), folders: [{ id: "work", name: "Work" }],
+    selected: unpinnedInFolder.id, onOpen() {}, onDelete() {}, onTogglePin() {}, onAction() {},
+  }))
+  assert.match(open.split("folder-link")[1], /<small>1<\/small>.*folder-history.*Backlog item/s)
+  assert.equal(open.match(/class="session-title">Urgent pin</g)?.length, 1)
 })
 
 test("an empty project in session history tells users to move sessions to a project", () => {
