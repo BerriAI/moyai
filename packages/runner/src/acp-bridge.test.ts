@@ -465,6 +465,22 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32603, message: "Internal error" } })
       return
     }
+    if (text.startsWith("artifact-outcome:")) {
+      const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: value } })
+      const name = text.slice("artifact-outcome:".length)
+      const toolCallId = "share-artifact"
+      update({ sessionUpdate: "tool_call", toolCallId, name: "mcp__litellm__" + name, title: name, kind: "other", status: "pending" })
+      const response = await fetch(mcp, {
+        method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name } }),
+      })
+      const body = await response.text()
+      const message = response.headers.get("content-type")?.startsWith("text/event-stream")
+        ? body.split("\\n").find(line => line.startsWith("data: ")).slice(6) : body
+      const { result } = JSON.parse(message)
+      update({ sessionUpdate: "tool_call_update", toolCallId, status: result.isError ? "failed" : "completed", rawOutput: { result } })
+      text = JSON.stringify(result)
+    }
     if (text === "proxy") {
       const request = (method, sessionId) => fetch(mcp, {
         method: "POST",
@@ -3211,6 +3227,65 @@ describe("ACP process reuse", () => {
       ["published", false, undefined],
     ])
     assert.ok(!JSON.stringify(events).includes(secret))
+  })
+
+  it("returns artifact sharing visibility denials to the harness without an error span", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const denial = "Public links are disabled on this gateway"
+    const cases = [
+      { name: "litellm_share_artifact", sse: true, text: denial },
+      { name: "artifacts-litellm_share_artifact", sse: false, text: denial },
+      { name: "litellm_share_artifact", sse: true, text: "Artifact not found", errorClass: "artifact.not_found_or_inaccessible" },
+      { name: "litellm_publish_artifact", sse: false, text: denial, errorClass: "artifact.visibility_denied" },
+    ]
+    let current = cases[0]
+    const upstream = createServer(async (request, reply) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { id } = JSON.parse(Buffer.concat(chunks).toString())
+      const message = JSON.stringify({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: current.text }] } })
+      if (current.sse) {
+        reply.writeHead(200, { "content-type": "text/event-stream" }).end(`: keepalive\n\nevent: message\ndata: ${message}\n\n`)
+      } else {
+        reply.writeHead(200, { "content-type": "application/json" }).end(message)
+      }
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const port = (upstream.address() as { port: number }).port
+    for (current of cases) {
+      exporter.reset()
+      const events: RunnerStreamEvent[] = []
+      await bridge.runTurn({ ...request(), prompt: "artifact-outcome:" + current.name,
+        gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1`, gatewayMcpToken: randomUUID(),
+      }, root, AbortSignal.timeout(5000), event => events.push(event))
+
+      const span = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.tool_call")
+      assert.ok(span)
+      assert.equal(span.attributes["moyai.tool.name"], "mcp__litellm__" + current.name)
+      assert.deepEqual(span.status, current.errorClass
+        ? { code: SpanStatusCode.ERROR, message: current.errorClass } : { code: SpanStatusCode.OK })
+      assert.equal(span.attributes["moyai.tool.error.type"], current.errorClass)
+      assert.deepEqual(span.events.map(event => event.name), current.errorClass ? ["exception"] : [])
+      const result = events.find(event => event.type === "tool_result")
+      assert.equal(result?.isError, !!current.errorClass)
+      const complete = events.find(event => event.type === "complete")
+      assert.ok(complete)
+      const outcome = JSON.parse(complete.text)
+      assert.equal(outcome.isError, !!current.errorClass)
+      if (current.errorClass) {
+        assert.equal(outcome.content[0].text, current.text)
+      } else {
+        assert.match(outcome.content[0].text, /\[visibility_denied\] No sharing changes were made\./)
+        assert.ok(outcome.content[0].text.includes(denial))
+        assert.match(outcome.content[0].text, /Do not retry the same request\. Ask the user/)
+      }
+    }
   })
 
   it("exports safe failure reasons for tool calls and leaves successful spans unchanged", async t => {
