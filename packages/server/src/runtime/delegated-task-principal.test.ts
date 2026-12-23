@@ -56,6 +56,7 @@ it("delegated bot task runs carry a delegation initiator that is not a human pri
     parentSessionId: parent.id,
     prompt: "Review and approve the pull request",
     operationKey: "orch-bot-test",
+    ownerDelegated: true,
   })
   assert.ok(started)
   assert.equal(started.run.initiatorSource, "delegation")
@@ -65,4 +66,34 @@ it("delegated bot task runs carry a delegation initiator that is not a human pri
   // The creator is recorded for ownership checks only: the run must not act
   // as that person (no personal secrets, git relays, or user GitHub identity).
   assert.equal(humanRunPrincipal(started.run), null)
+})
+
+// GitHub issue and A2A tasks start bot tasks with no initiator either, but the
+// owner never asked for them, so they must not gain the owner-checked principal.
+it("bot tasks not explicitly delegated by the owner carry no initiator", async t => {
+  const config = loadConfig({ MOYAI_TEMPORAL_ENABLED: "false" })
+  const store = new MemoryStore()
+  const { provider: sandboxes, unblock } = blockedSandboxProvider()
+  const orchestrator = new SessionOrchestrator(
+    config, store, sandboxes, {} as never, new LiteLLMGateway(config),
+  )
+  t.after(unblock)
+
+  const timestamp = new Date().toISOString()
+  const bot = await store.upsertBot(BotSchema.parse({
+    id: "bot-issue", name: "Issue bot", ownerId: "user-owner", harnessId: "codex",
+    modelId: "selected-model", blueprintId: "portable-default", githubIdentity: "app",
+    createdAt: timestamp, updatedAt: timestamp,
+  }))
+
+  const started = await orchestrator.startTask({
+    userId: "user-owner",
+    bot,
+    prompt: "Untrusted issue text",
+    operationKey: "github-issue-test",
+    background: true,
+  })
+  assert.ok(started)
+  assert.notEqual(started.run.initiatorSource, "delegation")
+  assert.equal(started.run.initiatorUserId ?? null, null)
 })

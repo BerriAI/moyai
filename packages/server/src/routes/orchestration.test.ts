@@ -1077,7 +1077,12 @@ describe("bot child sessions", () => {
       assert.ok(turns[1].prompt.includes(target.systemPrompt))
       assert.ok(turns[0].computerKey && turns[0].sessionLookup && turns[0].orchestration && turns[0].steeringKey)
       const childTurn = turns[1]
-      assert.equal((await store.getRun(childTurn.runId))?.initiatorSource, "system")
+      // delegate_to_bot from the owner's own turn records the owner as a
+      // delegation initiator for owner-checked grants, never as a human actor.
+      const childRun = await store.getRun(childTurn.runId)
+      const ownerDelegated = mode === "delegated" || mode === "specialist"
+      assert.equal(childRun?.initiatorSource, ownerDelegated ? "delegation" : "system")
+      assert.equal(childRun?.initiatorUserId ?? null, ownerDelegated ? userId : null)
       assert.equal(childTurn.initiatorUserId, null)
       assert.equal(childTurn.computerKey, undefined)
       assert.equal(childTurn.sessionLookup, undefined)

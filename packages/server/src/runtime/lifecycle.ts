@@ -1141,10 +1141,11 @@ export class SessionOrchestrator {
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
       }, undefined, undefined, automation ? { source: "automation", userId: automation.ownerId }
-        // A bot task delegated without the owner's access still records who
-        // created it (verified against bot.ownerId above), so owner-checked
-        // grants like the Moyai GitHub App identity can attach to its task turn.
-        : bot && !initiator ? { source: "delegation", userId } : undefined).catch(async error => {
+        // A bot task the owner explicitly delegated without their access still
+        // records who created it (verified against bot.ownerId above), so
+        // owner-checked grants like the Moyai GitHub App identity can attach to
+        // its task turn. Issue, A2A and other background tasks stay unprivileged.
+        : bot && !initiator && input.ownerDelegated === true ? { source: "delegation", userId } : undefined).catch(async error => {
         // A failed first send must release the new task key so the same upload can be retried.
         if (input.uploads && !previous && store instanceof MemoryStore) await store.deleteSession(session.id)
         throw error

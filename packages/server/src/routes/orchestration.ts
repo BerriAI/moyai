@@ -904,6 +904,11 @@ export function registerOrchestration(
           parentSessionId: caller.id, parentRunId: run.id,
           prompt,
           operationKey: operationKey ?? `orch-bot-${randomUUID()}`,
+          // Only a live turn the owner started may hand the bot an
+          // owner-checked principal. Issue, automation, connector and
+          // teammate-steered turns may not.
+          ownerDelegated: run.initiatorUserId === caller.userId && (run.initiatorSource === "web"
+            || run.initiatorSource === "slack" || run.initiatorSource === "teams"),
           ...await ownerTask(),
         })
         if (!started) {
