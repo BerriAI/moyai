@@ -55,9 +55,10 @@ const SANDBOX_FS_FAILURES = new Set(["ENOSPC", "EDQUOT", "EMFILE", "ENFILE", "EN
 
 // A schema rejection only tells the model "invalid arguments", so the name is
 // checked here instead. Skill names are lowercase, so undoing a slash-command
-// slash, a namespace prefix or capitals cannot select a different skill.
+// slash, one namespace prefix or capitals cannot select a different skill. A
+// longer path is not a name, so its last segment is never loaded.
 function skillName(input: string) {
-  const name = input.trim().replace(/^.*[/:]/, "").toLowerCase()
+  const name = input.trim().replace(/^\/?(?:[A-Za-z0-9-]+[/:])?(?=[^/:]*$)/, "").toLowerCase()
   if (SkillName.safeParse(name).success) return name
   throw new SkillsError("skills.invalid_name", "That is not a skill name. Skill names use only lowercase letters, digits and hyphens, for example release-notes. Use search_skills to find the exact name.")
 }

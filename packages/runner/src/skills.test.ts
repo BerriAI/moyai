@@ -122,7 +122,8 @@ it("offers lazy discovery, isolates credentials and cleans up selected files at 
     assert.deepEqual(calls.at(-1), { action: "load", skill: "missing" })
   }
   const before = calls.length
-  for (const name of ["my skill", "release_notes", "", "../missing/.."]) {
+  // A path with more than one prefix is not a name, even when it ends in one.
+  for (const name of ["my skill", "release_notes", "", "../missing/..", "a/b/missing", "/a/b:missing", "//missing", "../missing", "a:b:missing", ":missing"]) {
     await classified(name, /^Moyai tool error: skills\.invalid_name\n[^]*lowercase letters, digits and hyphens[^]*search_skills/)
   }
   assert.equal(calls.length, before)
