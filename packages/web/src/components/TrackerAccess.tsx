@@ -1,6 +1,6 @@
 import React from "react"
 import { Check } from "lucide-react"
-import type { Bot, GatewayMcpServer } from "@moyai/shared"
+import { connectorKey, type Bot, type GatewayMcpServer } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ApiError, api } from "../v2-api"
 import { gatewayAction, useGatewayActions } from "./gatewayActions"
@@ -68,6 +68,7 @@ export function TrackerAccess({ id, servers, onToolsChanged }: {
   const [busy, setBusy] = React.useState(false)
   const [asked, setAsked] = React.useState(false)
   const [changing, setChanging] = React.useState("")
+  const [changeBot, setChangeBot] = React.useState("")
   const [error, setError] = React.useState(result && result !== "connected" ? failures[result] ?? failures.failed! : "")
   const [loadError, setLoadError] = React.useState("")
 
@@ -97,11 +98,16 @@ export function TrackerAccess({ id, servers, onToolsChanged }: {
   const places = status?.places ?? []
   const waiting = places.find(place => !place.botId)
   const mentions = places.some(place => place.botId && place.botAvailable)
+  // Gateways may omit a server's url, so fall back to matching the connector's name.
   const server = servers.find(item => hostOf(item.url) === hostOf(tracker.mcpUrl))
+    ?? servers.find(item => connectorKey(item.name) === connectorKey(tracker.name))
   // "Connected" needs every signal the gateway gives: a missing authStatus alone does not mean signed in.
   const tools = !!server && (server.authStatus ?? "connected") === "connected"
     && server.userConnection !== "needed" && !server.needsOAuthClient
   const chosen = botId || bots?.[0]?.id || ""
+  // The change select starts at the place's current bot, so saving untouched never rebinds it.
+  const changeChoice = (place: Place) => (changeBot && bots?.some(bot => bot.id === changeBot) ? changeBot
+    : bots?.some(bot => bot.id === place.botId) ? place.botId! : "") || bots?.[0]?.id || ""
 
   async function run(task: () => Promise<void>) {
     setBusy(true)
@@ -167,18 +173,18 @@ export function TrackerAccess({ id, servers, onToolsChanged }: {
             <p className="tracker-place">
               <span>{place.name}: {place.botAvailable ? place.botName : "bot unavailable"}</span>
               {status?.canManage && <span className="tracker-place-actions">
-                <Button variant="ghost" disabled={busy} onClick={() => setChanging(current => current === place.id ? "" : place.id)}>Change bot</Button>
+                <Button variant="ghost" disabled={busy} onClick={() => { setChanging(current => current === place.id ? "" : place.id); setChangeBot("") }}>Change bot</Button>
                 <Button variant="ghost" disabled={busy} onClick={() => {
                   if (window.confirm(`Stop Moyai from answering in ${place.name}?`)) void run(async () => { await tracker.remove(place.id); await refresh() })
                 }}>Disconnect</Button>
               </span>}
             </p>
             {changing === place.id && status?.canManage && (bots?.length ? <p className="tracker-place">
-              <select className="management-input" aria-label={`Bot for ${place.name}`} value={chosen} onChange={event => setBotId(event.target.value)}>
+              <select className="management-input" aria-label={`Bot for ${place.name}`} value={changeChoice(place)} onChange={event => setChangeBot(event.target.value)}>
                 {bots.map(bot => <option key={bot.id} value={bot.id}>{bot.name}</option>)}
               </select>
-              <Button disabled={busy || !chosen} onClick={() => void run(async () => {
-                await tracker.setBot(place.id, chosen)
+              <Button disabled={busy || !changeChoice(place)} onClick={() => void run(async () => {
+                await tracker.setBot(place.id, changeChoice(place))
                 setChanging("")
                 await refresh()
               })}>Save</Button>
