@@ -25,6 +25,23 @@ import { createRunnerApp, type ComputerHandle } from "./index.js"
 const bundleAndExtract = (source: string, target: string, extraPaths: string[] = []) =>
   createWorkspaceBundle(source, extraPaths, bundle => extractWorkspaceBundle(target, bundle))
 
+// execFile's abort rejects before the SIGTERM it sends is delivered and the child is
+// reaped, so give the kill a moment to land. The stub processes sleep for 3 seconds,
+// so one that was never signalled is still alive when this deadline expires.
+async function assertExited(pid: number) {
+  const deadline = performance.now() + 2_000
+  for (;;) {
+    try {
+      process.kill(pid, 0)
+    } catch (error) {
+      assert.equal((error as NodeJS.ErrnoException).code, "ESRCH")
+      return
+    }
+    if (performance.now() >= deadline) return assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+    await delay(10)
+  }
+}
+
 describe("@moyai/runner", () => {
   it("identifies each runner boot and fences a checkpoint using a previous runner's scope", async t => {
     const first = createRunnerApp()
@@ -719,7 +736,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     ))
     assert.equal(attempts, 1)
     const pid = Number(await readFile(started, "utf8"))
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+    await assertExited(pid)
   })
 
   for (const command of ["find", "git"]) {
@@ -751,15 +768,7 @@ createInterface({ input: process.stdin }).on("line", line => {
           await cancelled
         }
         const pid = Number(await readFile(started, "utf8"))
-        const exitDeadline = performance.now() + 1_000
-        while (performance.now() < exitDeadline) {
-          try { process.kill(pid, 0) } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ESRCH") break
-            throw error
-          }
-          await yieldToEventLoop()
-        }
-        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+        await assertExited(pid)
       } finally {
         if (path === undefined) delete process.env.PATH
         else process.env.PATH = path
@@ -1396,7 +1405,7 @@ createInterface({ input: process.stdin }).on("line", line => {
         assert.equal(turn.statusCode, 200, turn.body)
         assert.match(turn.body, /"type":"complete"/)
         const pid = Number(await readFile(started, "utf8"))
-        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
+        await assertExited(pid)
         await assert.rejects(access(uploadPath), { code: "ENOENT" })
       })
     })

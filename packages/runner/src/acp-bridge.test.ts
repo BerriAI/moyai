@@ -5739,11 +5739,13 @@ describe("Codex workspace-write sandbox network access", () => {
     // The read-only mode stays network-denied in the shipped adapter.
     const dist = await readFile(join(adapterDir, "dist", "index.js"), "utf8")
     assert.match(dist, /type: "readOnly",\n {6}networkAccess: false/)
-    // The sandbox image installs the adapter version this regression test drives.
-    const dockerfile = await readFile(new URL("../../../Dockerfile", import.meta.url), "utf8")
+    // The sandbox image installs the adapter version this regression test drives
+    // from the committed agent CLI lockfile.
+    const agentClis = JSON.parse(await readFile(new URL("../../../tools/agent-clis/package.json", import.meta.url), "utf8")) as
+      { dependencies: Record<string, string> }
     const manifest = JSON.parse(await readFile(join(adapterDir, "package.json"), "utf8")) as { version: string }
-    assert.ok(dockerfile.includes(`@agentclientprotocol/codex-acp@${manifest.version}`),
-      `Dockerfile must install the codex-acp version the regression test drives (${manifest.version})`)
+    assert.equal(agentClis.dependencies["@agentclientprotocol/codex-acp"], manifest.version,
+      `tools/agent-clis must install the codex-acp version the regression test drives (${manifest.version})`)
   })
 
   it("records distinct safe image failures from concurrent calls through the Codex adapter", async t => {

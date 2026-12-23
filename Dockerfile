@@ -1,6 +1,7 @@
-# syntax=docker/dockerfile:1
-FROM mirror.gcr.io/library/node:22-slim AS node
-FROM ghcr.io/astral-sh/uv:0.13.15 AS uv
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# Base images are pinned by digest; Dependabot proposes digest updates.
+FROM mirror.gcr.io/library/node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
 
 FROM node AS hermes
 COPY --from=uv /uv /usr/local/bin/uv
@@ -55,6 +56,18 @@ RUN --mount=type=cache,target=/root/.npm \
     npm run build && \
     rm -rf node_modules packages/*/node_modules
 
+# Agent CLIs install from the committed lockfile in tools/agent-clis without
+# running install scripts. Only the two packages that place their native binary
+# from a locked platform package run theirs, with no network access. The tree
+# is built in its own stage because npm ci would first empty the target
+# node_modules, which in the global prefix also holds npm itself.
+FROM node AS agent-clis
+WORKDIR /opt/agent-clis
+COPY tools/agent-clis/package.json tools/agent-clis/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --ignore-scripts --no-audit --no-fund
+RUN --network=none npm rebuild @anthropic-ai/claude-code @opencode/cli
+
 FROM node AS sandbox-tools
 ARG TARGETARCH
 COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-prepared-mcp.mjs /opt/moyai/
@@ -62,25 +75,24 @@ COPY packages/runner/claude-acp-0.118.0.patch packages/runner/src/claude-acp-pre
 # sandbox_workspace_write configuration; the runner relies on that to enable
 # workspace-write network access inside the OpenSandbox boundary (acp-bridge
 # sets CODEX_CONFIG). 2.16.0 ignored it in favor of a hardcoded denial.
-RUN --mount=type=cache,target=/root/.npm \
+# The CLIs keep the global layout: packages under /usr/local/lib/node_modules
+# and their commands linked from /usr/local/bin.
+RUN --mount=type=bind,from=agent-clis,source=/opt/agent-clis/node_modules,target=/tmp/agent-clis \
     apt-get update && apt-get install -y --no-install-recommends ca-certificates patch && \
-    npm install -g --no-audit --no-fund \
-      @agentclientprotocol/claude-agent-acp@0.118.0 \
-      @agentclientprotocol/codex-acp@2.16.1 \
-      @anthropic-ai/claude-code@2.1.348 \
-      @openai/codex@0.178.0 \
-      @opencode/cli@2.6.6 \
-      @earendil-works/pi-coding-agent@1.10.0 \
-      pi-acp@0.0.36 \
-      @github/copilot@1.0.129 \
-      open-computer-use@1.1.7 && \
-    tools="$(npm root -g)" && \
+    cp -a /tmp/agent-clis/. /usr/local/lib/node_modules/ && \
+    for bin in claude-agent-acp codex-acp claude codex copilot opencode opencode2 \
+        ocu open-computer-use open-computer-use-mcp open-codex-computer-use-mcp pi pi-acp; do \
+      target="$(readlink "/usr/local/lib/node_modules/.bin/$bin")" && [ -n "$target" ] && \
+      ln -s "../lib/node_modules/${target#../}" "/usr/local/bin/$bin" || exit 1; \
+    done && \
+    rm -rf /usr/local/lib/node_modules/.bin /usr/local/lib/node_modules/.package-lock.json && \
+    tools=/usr/local/lib/node_modules && \
     adapter="$tools/@agentclientprotocol/claude-agent-acp" && \
     patch -d "$adapter" -p1 --forward --fuzz=0 < /opt/moyai/claude-acp-0.118.0.patch && \
     cp /opt/moyai/claude-acp-prepared-mcp.mjs "$adapter/dist/v1/moyai-prepared-mcp.mjs" && \
     ln -sf /usr/local/bin/claude-agent-acp /usr/local/bin/claude-code-acp && \
     # OpenCode's postinstall materializes the selected executable in bin/opencode.exe. \
-    rm -rf "$tools/@opencode/cli/node_modules/@opencode"/cli-linux-* \
+    rm -rf "$tools/@opencode"/cli-linux-* "$tools/@opencode/cli/node_modules/@opencode"/cli-linux-* \
         "$tools/open-computer-use/dist/Open Computer Use.app" "$tools/open-computer-use/dist/windows" && \
     find "$tools/open-computer-use/dist/linux" -mindepth 1 -maxdepth 1 -type d ! -name "$TARGETARCH" -exec rm -rf -- {} + && \
     rm -rf /var/lib/apt/lists/*
