@@ -16,7 +16,7 @@ const CADENCES = [
   ["Every Monday at 9:00", "0 9 * * 1"],
   ["Every 4 hours", "0 */4 * * *"],
 ] as const
-const KIND_LABEL: Record<OutcomePost["kind"], string> = { update: "Update", finding: "Finding", blocked: "Blocked", win: "Win", lesson: "Lesson" }
+export const KIND_LABEL: Record<OutcomePost["kind"], string> = { update: "Update", finding: "Finding", blocked: "Blocked", win: "Win", lesson: "Lesson" }
 const STATE_LABEL = { active: "Working", paused: "Paused", done: "Done" } as const
 
 function isPercent(unit: string) { return unit.includes("%") || unit.toLowerCase().includes("percent") }
@@ -42,7 +42,7 @@ function dateTime(value: string) {
   return new Date(value).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
 }
 
-function shortDate(date: string) {
+export function shortDate(date: string) {
   const value = new Date(date.length === 10 ? `${date}T00:00:00Z` : date)
   return Number.isNaN(value.getTime()) ? date : value.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: date.length === 10 ? "UTC" : undefined })
 }
@@ -74,8 +74,12 @@ function Stat({ metric }: { metric?: OutcomeMetric }) {
   </div>
 }
 
-function Chart({ metrics, kind, lastN, width = 640, height = 210 }: {
+/** Something that happened on a date, drawn on the first line of the chart. */
+export interface ChartMark { id: string; date: string; label: string }
+
+export function Chart({ metrics, kind, lastN, width = 640, height = 210, marks = [], selectedMark, onSelectMark }: {
   metrics: OutcomeMetric[]; kind: "line" | "bar"; lastN?: number; width?: number; height?: number
+  marks?: ChartMark[]; selectedMark?: string; onSelectMark?: (id: string) => void
 }) {
   const [hover, setHover] = React.useState<{ date: string; x: number; y: number } | null>(null)
   const ref = React.useRef<HTMLDivElement>(null)
@@ -111,6 +115,9 @@ function Chart({ metrics, kind, lastN, width = 640, height = 210 }: {
   const xLabels = kind === "bar"
     ? dates.filter((_, i) => i % Math.ceil(dates.length / 8) === 0)
     : Array.from({ length: labelCount }, (_, i) => new Date(t0 + (t1 - t0) * i / (labelCount - 1)).toISOString().slice(0, 10))
+  // Label the target at whichever end the line is further from it.
+  const [start, end] = [series[0].points[0], series[0].points.at(-1)]
+  const targetLeft = target != null && kind === "line" && start && end && Math.abs(start.value - target) > Math.abs(end.value - target)
   const barWidth = Math.max(4, Math.min(28, (slot - 8) / series.length - 2))
 
   const move = (event: React.MouseEvent<SVGSVGElement>) => {
@@ -125,7 +132,7 @@ function Chart({ metrics, kind, lastN, width = 640, height = 210 }: {
       {series.map(s => <span key={s.metric.id}><i style={{ background: s.color }} />{s.metric.name}</span>)}
     </div>}
     <div className="outcome-chart" ref={ref}>
-      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={series.map(s => s.metric.name).join(", ")}
+      <svg viewBox={`0 0 ${width} ${height}`} role={marks.length ? "group" : "img"} aria-label={series.map(s => s.metric.name).join(", ")}
         onMouseMove={move} onMouseLeave={() => setHover(null)}>
         {ticks.map(v => <g key={v}>
           <line className="grid" x1={L} x2={width - R} y1={y(v)} y2={y(v)} />
@@ -134,7 +141,7 @@ function Chart({ metrics, kind, lastN, width = 640, height = 210 }: {
         {lo < 0 && <line className="grid" x1={L} x2={width - R} y1={y(0)} y2={y(0)} style={{ opacity: 2 }} />}
         {target != null && <>
           <line className="target" x1={L} x2={width - R} y1={y(target)} y2={y(target)} />
-          <text className="target-label" x={width - R} y={y(target) - 5} textAnchor="end">target {formatMetric(target, unit)}</text>
+          <text className="target-label" x={targetLeft ? L + 4 : width - R} y={y(target) - 5} textAnchor={targetLeft ? "start" : "end"}>target {formatMetric(target, unit)}</text>
         </>}
         {xLabels.map((d, i) => <text key={d + i} x={x(d)} y={height - 6}
           textAnchor={kind === "line" && i === 0 ? "start" : kind === "line" && i === xLabels.length - 1 ? "end" : "middle"}>{shortDate(d)}</text>)}
@@ -152,6 +159,17 @@ function Chart({ metrics, kind, lastN, width = 640, height = 210 }: {
           const top = y(Math.max(0, p.value)), bottom = y(Math.min(0, p.value))
           return <rect key={s.metric.id + d} x={x0} y={top} width={barWidth} height={Math.max(1, bottom - top)} rx={4} fill={s.color} />
         }))}
+        {kind === "line" && marks.map(mark => {
+          const at = nearestPoint(series[0].points, mark.date)
+          return at && <circle key={mark.id} className="mark" cx={x(at.date)} cy={y(at.value)} r={5}
+            role="button" tabIndex={0} aria-label={mark.label} aria-pressed={mark.id === selectedMark}
+            onClick={() => onSelectMark?.(mark.id)}
+            onKeyDown={event => {
+              if (event.key !== "Enter" && event.key !== " ") return
+              event.preventDefault()
+              onSelectMark?.(mark.id)
+            }}><title>{mark.label}</title></circle>
+        })}
         {hover && <line className="cross" x1={x(hover.date)} x2={x(hover.date)} y1={T} y2={height - B} />}
       </svg>
       {hover && <div className="outcome-tip" style={{ left: hover.x, top: hover.y }}>
@@ -163,6 +181,12 @@ function Chart({ metrics, kind, lastN, width = 640, height = 210 }: {
       </div>}
     </div>
   </>
+}
+
+function nearestPoint(points: OutcomeMetric["points"], date: string) {
+  const at = Date.parse(date)
+  return points.reduce<OutcomeMetric["points"][number] | undefined>((best, point) =>
+    !best || Math.abs(Date.parse(point.date) - at) < Math.abs(Date.parse(best.date) - at) ? point : best, undefined)
 }
 
 function niceStep(raw: number) {

@@ -37,7 +37,7 @@
 .bot-empty-actions, .bot-chat-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .bot-chat-controls { justify-content: flex-end; }
 .bot-count { min-width: 18px; padding: 1px 5px; border-radius: 9px; background: var(--ui-hover); font-size: 11px; text-align: center; }
-.workspace:has(.bot-work-panel) { grid-template-columns: minmax(0, 1fr) minmax(280px, 34%); }
+.workspace:has(.bot-work-panel) { grid-template-columns: minmax(0, 1fr) minmax(320px, 38%); }
 .bot-work-panel { overflow-y: auto; padding: 20px; border-left: 1px solid var(--ui-border); }
 .bot-work-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .bot-work-heading h2 { margin: 0; font-size: 16px; font-weight: 600; }
@@ -47,6 +47,33 @@
 .bot-work-list strong, .bot-work-list small { display: block; }
 .bot-work-list strong { font-size: 13px; font-weight: 600; }
 .bot-work-list button { flex-shrink: 0; }
+.bot-work-panel .bot-work-list { margin: 0; }
+.bot-work-panel .bot-work-list li { display: grid; gap: 6px; }
+.bot-work-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.bot-work-row > div { min-width: 0; }
+.bot-work-panel .bot-work-list small { font-size: 12px; }
+.bot-work-panel .bot-work-list small[data-status="failed"] { color: var(--ui-danger); }
+.bot-work-panel .bot-work-list p, .bot-goal p { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.bot-result-section { margin-bottom: 24px; }
+.bot-result-section > h3 { margin: 0 0 4px; color: var(--ui-muted); font-size: 11px; font-weight: 500; letter-spacing: .01em; }
+.bot-outputs { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.bot-outputs button { color: var(--ui-accent); font-size: 12px; text-align: left; overflow-wrap: anywhere; }
+.bot-outputs button:hover { text-decoration: underline; }
+.bot-outputs .bot-log { color: var(--ui-muted); }
+.bot-goal { display: grid; gap: 8px; }
+.bot-goal .bot-goal-statement { font-size: 14px; font-weight: 500; }
+.bot-goal-progress span { color: var(--ui-muted); }
+.bot-goal-progress strong { font-weight: 500; margin-right: 6px; }
+.bot-goal-progress b { color: var(--ui-foreground); font-weight: 500; }
+.bot-goal-progress [data-tone="good"] { color: var(--ui-success); }
+.bot-goal-progress [data-tone="bad"] { color: var(--ui-danger); }
+.bot-goal-post { display: grid; gap: 2px; }
+.bot-goal-post small { color: var(--ui-muted); font-size: 12px; }
+.bot-sidebar-copy { display: grid; min-width: 0; text-align: left; }
+.bot-sidebar-copy small { color: var(--ui-muted); font-size: 12px; }
+@media (pointer: coarse), (max-width: 720px) {
+  .bot-outputs button { min-height: var(--ui-control-height); }
+}
 .bot-general, .bot-scoped-automations { display: grid; gap: 12px; margin-top: 18px; }
 .bot-general p { margin: 0; }
 .bot-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px 16px; margin: 0; }
