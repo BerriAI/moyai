@@ -14,12 +14,14 @@ const COMMANDS: { name: string; description: string; aliases?: string[] }[] = [
   { name: "/exit", description: "Quit", aliases: ["/quit"] },
 ]
 
-/** The commands a typed prefix could mean. An alias is offered once the prefix no longer fits its command's own name. */
+/** The commands a typed prefix could mean: those it names directly first, then those it reaches by another name. */
 export function completions(prefix: string): { name: string; description: string; command: string }[] {
-  return COMMANDS.flatMap(({ name: command, description, aliases = [] }) => {
-    const name = [command, ...aliases].find(candidate => candidate.startsWith(prefix))
+  const named = COMMANDS.filter(command => command.name.startsWith(prefix))
+  const aliased = COMMANDS.filter(command => !named.includes(command)).flatMap(({ name: command, description, aliases = [] }) => {
+    const name = aliases.find(alias => alias.startsWith(prefix))
     return name ? [{ name, description, command }] : []
   })
+  return [...named.map(({ name, description }) => ({ name, description, command: name })), ...aliased]
 }
 const REPLAY_LINES = 200
 
@@ -176,7 +178,9 @@ export async function repl(client: Client, theme: Theme, options: ReplOptions): 
     const [name, ...rest] = line.trim().split(/\s+/)
     const argument = rest.join(" ")
     const matches = completions(name)
-    const resolved = (matches.find(item => item.name === name) ?? (matches.length === 1 ? matches[0] : undefined))?.command ?? name
+    // A prefix that fits one command's own name means that command, even when it also begins another's alias.
+    const named = matches.filter(item => item.name === item.command)
+    const resolved = (matches.find(item => item.name === name) ?? (named.length === 1 ? named[0] : matches.length === 1 ? matches[0] : undefined))?.command ?? name
     if (resolved === "/help") {
       return screen.print([
         ...COMMANDS.map(item => `  ${theme.accent(item.name.padEnd(10))} ${theme.muted(item.description)}`), "",

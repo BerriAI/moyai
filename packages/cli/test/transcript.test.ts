@@ -122,6 +122,7 @@ test("completes a command's other name and runs the highlighted one", t => {
   assert.deepEqual(completions("/se").map(item => item.name), ["/sessions"])
   assert.deepEqual(completions("/q").map(item => item.command), ["/exit"])
   assert.ok(!completions("/").some(item => item.name === "/sessions"))
+  assert.deepEqual(completions("/s").map(item => item.name), ["/status", "/sessions"])
 
   const stdin = Object.assign(new PassThrough(), { setRawMode: () => stdin }) as unknown as NodeJS.ReadStream
   const stdout = { columns: 80, write: () => true, on() {}, off() {} } as unknown as NodeJS.WriteStream
