@@ -55,7 +55,8 @@ a.integration-connect:hover { text-decoration: underline; text-underline-offset:
 .tracker-steps li > div { display: grid; gap: 10px; justify-items: start; }
 .tracker-steps li p { color: var(--ui-muted); font-size: 13.5px; margin-top: -6px; }
 .tracker-steps .tracker-on { display: inline; margin-left: 8px; color: var(--ui-success); }
-.tracker-steps .tracker-place { display: flex; align-items: center; justify-content: space-between; width: 100%; margin: 0; color: var(--ui-foreground); }
+.tracker-steps .tracker-place { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; margin: 0; color: var(--ui-foreground); }
+.tracker-steps .tracker-place-actions { display: flex; gap: 4px; flex-shrink: 0; }
 .teams-setup-code { display: grid; justify-items: start; gap: 10px; }
 .teams-setup-code strong { font-family: var(--font-mono, ui-monospace, monospace); font-size: 28px; letter-spacing: 0.12em; }
 .teams-setup-code p { display: inline-flex; align-items: center; gap: 6px; margin: 0; }

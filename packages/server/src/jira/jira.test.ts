@@ -34,33 +34,41 @@ async function setup() {
   const runs: any[] = []
   const prompts: string[] = [], turns: string[] = [], stopped: string[] = []
   const comments: { url: string; auth: string; body: string }[] = []
+  /** HTTP statuses the next comment posts fail with, consumed in order. */
+  const rejections: number[] = []
+  let watches = 0
   let receive: (event: SessionEvent) => void = () => {}
+  let failWatch: (error: Error) => void = () => {}
   const orchestrator = {
     async startTask(input: { prompt: string }) {
       prompts.push(input.prompt)
       runs.push(input)
+      await new Promise(resolve => setImmediate(resolve))
       const session = await store.createSession(SessionSchema.parse({ id: `sess-${prompts.length}`, title: "Jira", userId: runs.at(-1).userId, botId: runs.at(-1).bot?.id ?? null, harnessId: "claude-code",
         blueprintId: "portable-default", modelId: "model", createdAt: now, updatedAt: now, lastActiveAt: now }))
       return { session, run: { id: `run-${prompts.length}` } }
     },
     async startTurn(input: { prompt: string }) { turns.push(input.prompt); runs.push(input); return { run: { id: `turn-${turns.length}` } } },
-    watchEvents(_id: string, _after: number, listener: typeof receive) { receive = listener; return () => {} },
+    watchEvents(_id: string, _after: number, listener: typeof receive, onError: typeof failWatch) { watches++; receive = listener; failWatch = onError; return () => {} },
     async interruptSession(id: string) { stopped.push(id); return true },
   } as unknown as JiraOrchestrator
-  const fetcher = (async (url: string, init: RequestInit) => {
+  const fetcher = (async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/serverInfo")) return Response.json({ baseUrl: "https://acme.atlassian.net" })
     const accountId = URL.parse(url)?.searchParams.get("accountId")
     if (accountId) return Response.json({ accountId, active: true, accountType: "atlassian", ...(accountId === "acc-dana" && { emailAddress: "dana@acme.test" }) })
-    comments.push({ url, auth: (init.headers as Record<string, string>).authorization!, body: String(init.body) })
+    const status = rejections.shift()
+    if (status) return new Response(null, { status })
+    comments.push({ url, auth: (init!.headers as Record<string, string>).authorization!, body: String(init!.body) })
     return Response.json({ id: "c1" })
   }) as typeof fetch
-  const agent = new JiraAgent({ publicUrl: "https://moyai.test", sessionSecret: "test-only-session-secret-32-characters",
+  const agent = new JiraAgent({ publicUrl: "https://moyai.test", sessionSecret: "test-only-session-secret-32-characters", retryMs: 5,
     findRequester: async email => people.get(email ?? "") }, store, orchestrator, fetcher)
   const rpc = async (method: string, params: object, from = caller, token = "system-1") => await agent.rpc({ jsonrpc: "2.0", id: 1, method, params }, from, token) as any
   const mention = (messageId = "m1", userAccountId?: string) => rpc("SendMessage", { message: { messageId, role: "ROLE_USER", parts: [{ text: "You were mentioned." }, { data: {
     ...(userAccountId && { userAccountId }), invocationType: "ISSUE_COMMENT_MENTION", issue: { id: "10042", fields: { key: "PAY-42", summary: "Refund fails", description: "500 on refund" } }, comment: { id: "1", body: "@Moyai fix this" } } }] } })
   const emit = (runId: string, kind: string, payload: object) => receive({ id: "e", sessionId: "sess-1", runId, seq: 1, kind, payload, createdAt: now } as SessionEvent)
   const until = async (done: () => Promise<boolean>) => { for (let i = 0; i < 100 && !await done(); i++) await new Promise(r => setTimeout(r, 5)) }
-  return { people, runs, agent, rpc, mention, emit, until, prompts, turns, stopped, comments }
+  return { people, runs, agent, rpc, mention, emit, until, prompts, turns, stopped, comments, rejections, watchCount: () => watches, failWatch: (error: Error) => failWatch(error) }
 }
 
 test("a mention starts one session, and the answer reaches Jira's panel and the work item", async () => {
@@ -91,6 +99,80 @@ test("a mention starts one session, and the answer reaches Jira's panel and the 
   assert.equal(t.turns.length, 1)
   await t.rpc("SendMessage", { message: { messageId: "m3", contextId: task.contextId, parts: [{ text: "Add a test too" }] } })
   assert.match(t.turns[1]!, /PAY-42[\s\S]*Add a test too/)
+})
+
+test("concurrent mentions on one issue share a single session", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const [first, second] = await Promise.all([t.mention("m1"), t.mention("m2")])
+  assert.equal(first.result.task.status.state, "TASK_STATE_WORKING")
+  assert.equal(second.result.task.status.state, "TASK_STATE_WORKING")
+  assert.equal(t.prompts.length, 1)
+  assert.equal(t.turns.length, 1)
+})
+
+test("a rate-limited comment is retried instead of lost", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  t.rejections.push(429, 429)
+  t.emit("run-1", "assistant_message", { text: "Fixed." })
+  await t.until(async () => t.comments.length === 1)
+  assert.equal(t.comments.length, 1)
+  assert.equal((await t.rpc("GetTask", { id: task.id })).result.status.state, "TASK_STATE_COMPLETED")
+})
+
+test("a persistently rate-limited comment keeps the task alive for a restart to deliver", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  t.rejections.push(429, 429, 429)
+  t.emit("run-1", "assistant_message", { text: "Fixed." })
+  await t.until(async () => t.rejections.length === 0)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(t.comments.length, 0)
+  assert.equal((await t.rpc("GetTask", { id: task.id })).result.status.state, "TASK_STATE_WORKING")
+  // A restart replays the run's events and still has the token, so the promised comment lands.
+  await t.agent.start()
+  t.emit("run-1", "assistant_message", { text: "Fixed." })
+  await t.until(async () => t.comments.length === 1)
+  assert.equal((await t.rpc("GetTask", { id: task.id })).result.status.state, "TASK_STATE_COMPLETED")
+})
+
+test("a site disconnected mid-task gets no more comments", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  await t.agent.setBot("cloud-1", undefined)
+  t.emit("run-1", "assistant_message", { text: "Fixed." })
+  await t.until(async () => (await t.rpc("GetTask", { id: task.id })).result.status.state === "TASK_STATE_COMPLETED")
+  assert.equal(t.comments.length, 0)
+})
+
+test("a failed watch is retried so the task does not stay working forever", async () => {
+  const t = await setup()
+  await t.agent.installed(caller)
+  await t.agent.setBot("cloud-1", "bot-1")
+  const { task } = (await t.mention()).result
+  assert.equal(t.watchCount(), 1)
+  t.failWatch(new Error("database hiccup"))
+  await t.until(async () => t.watchCount() === 2)
+  t.emit("run-1", "assistant_message", { text: "Fixed." })
+  await t.until(async () => t.comments.length === 1)
+  assert.equal((await t.rpc("GetTask", { id: task.id })).result.status.state, "TASK_STATE_COMPLETED")
+})
+
+test("installing records the site's own address when Atlassian sends a token", async () => {
+  const t = await setup()
+  await t.agent.installed(caller, "system-1")
+  assert.equal((await t.agent.sites())[0]!.siteUrl, "https://acme.atlassian.net")
+  // A later call without a token keeps what we know.
+  await t.agent.installed(caller)
+  assert.equal((await t.agent.sites())[0]!.siteUrl, "https://acme.atlassian.net")
 })
 
 test("cancelling stops the session, and a reinstall has to be linked again", async () => {
