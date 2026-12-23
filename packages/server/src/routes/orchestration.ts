@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
+import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomePanelSchema, OutcomePointSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
   type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -1067,10 +1067,13 @@ export function registerOrchestration(
 
       registerTool("record_metric", {
         title: "Record metric values",
-        description: "Record dated values for a metric. A value for an existing date replaces it.",
+        description: "Record dated values for a metric you defined with define_metric. One call per metric: pass its id and a points array, even for a single value. A value for an existing date replaces it.",
         inputSchema: {
-          id: z.string(),
-          points: z.array(z.object({ date: z.string().describe("YYYY-MM-DD or ISO timestamp of the period."), value: z.number() })).min(1).max(OUTCOME_LIMITS.pointsPerMetric),
+          id: z.string().describe("Metric id from define_metric or outcome_state, not its name."),
+          points: z.array(OutcomePointSchema.extend({
+            date: OutcomePointSchema.shape.date.describe("Period as YYYY-MM-DD, or a UTC timestamp such as 2026-12-23T20:00:00Z. Numeric offsets like +00:00 are rejected."),
+            value: OutcomePointSchema.shape.value.describe("A JSON number, not a string."),
+          })).min(1).max(OUTCOME_LIMITS.pointsPerMetric),
         },
       }, async (input) => {
         const outcome = await writable()
