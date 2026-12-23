@@ -194,6 +194,59 @@ describe("@moyai/runner", () => {
     assert.equal(served, 0)
   })
 
+  it("retries dropped connections and interrupted error bodies, and stops retrying on abort", async t => {
+    const root = await mkdtemp(join(tmpdir(), "moyai-network-retry-"))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const source = join(root, "source")
+    await mkdir(source)
+    await writeFile(join(source, "work.txt"), "restored work")
+    execFileSync("tar", ["-czf", join(root, "checkpoint.tar.gz"), "-C", source, "work.txt"])
+    const checkpoint = await readFile(join(root, "checkpoint.tar.gz"))
+    const modes = ["drop", "truncated-500", "ok"]
+    let requests = 0
+    const server = createServer((req, res) => {
+      const mode = modes[requests++] ?? "500"
+      if (mode === "drop") {
+        req.socket.destroy()
+      } else if (mode === "truncated-500") {
+        // The relay answered 500 but the connection dropped mid error body.
+        res.writeHead(500, { "content-length": 60 })
+        res.write('{"error":')
+        setTimeout(() => res.destroy(), 10)
+      } else if (mode === "ok") {
+        res.writeHead(200, { "content-length": checkpoint.length }).end(checkpoint)
+      } else {
+        res.writeHead(500).end('{"error":"persistent"}')
+      }
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    }))
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const allowed = checkpointOrigins([origin])
+    const retry = { attempts: 4, baseDelayMs: 1, maxDelayMs: 2 }
+    const workspace = join(root, "workspace")
+    await mkdir(workspace)
+    const restored = await streamBundle(origin, allowed, body => extractWorkspaceStream(workspace, body), undefined, retry)
+    assert.equal(restored.bytes, checkpoint.length)
+    assert.equal(requests, 3)
+    assert.equal(await readFile(join(workspace, "work.txt"), "utf8"), "restored work")
+
+    // An abort during the backoff between attempts stops the retry loop immediately.
+    const controller = new AbortController()
+    const slow = { attempts: 4, baseDelayMs: 60_000, maxDelayMs: 60_000 }
+    const pending = assert.rejects(
+      streamBundle(origin, allowed, async () => assert.fail("must not start restore"), controller.signal, slow),
+      { name: "AbortError" })
+    await delay(50)
+    const requestsBeforeAbort = requests
+    controller.abort()
+    await pending
+    assert.equal(requests, requestsBeforeAbort)
+  })
+
   describe("streaming workspace restore", () => {
     const nativeEntry = ".moyai-private-native-state-v1"
     const fixture = async (t: Cleanup) => {

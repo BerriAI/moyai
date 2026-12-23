@@ -583,7 +583,16 @@ async function checkpointResponseBody(target: URL, signal?: AbortSignal, retry: 
       continue
     }
     if (res.ok && res.body) return res.body
-    const body = await res.text()
+    let body: string
+    try {
+      body = await res.text()
+    } catch (error) {
+      // The connection dropped while reading the error body: as transient as the
+      // failed response itself, so it must not bypass the remaining attempts.
+      if (signal?.aborted || attempt >= retry.attempts) throw error
+      await backoff()
+      continue
+    }
     if (res.status === 404 && (
       body === '{"error":"Checkpoint not found"}' || /<Error>\s*<Code>NoSuchKey<\/Code>/.test(body)
     )) throw new CheckpointObjectMissing()
