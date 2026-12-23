@@ -4141,10 +4141,20 @@ test("a bot automation's task turn posts through the bot's own Slack app, only w
   // The owner can withdraw a channel mid-turn.
   const narrowed = await workspace.managed.saveAccess(owner, bot.id, { ...saved, allowedChannels: [] })
   assert.equal(await refused(6, "C1"), true)
-  await workspace.managed.saveAccess(owner, bot.id, { ...narrowed, allowedChannels: ["C1"] })
+  let restored = await workspace.managed.saveAccess(owner, bot.id, { ...narrowed, allowedChannels: ["C1"] })
+  // Withdrawing the channel while the Slack membership lookups are in flight
+  // also refuses the post: the list is reread after them, right before sending.
+  controls.beforeMembers = async channel => {
+    if (channel !== "C1") return
+    controls.beforeMembers = async () => {}
+    restored = await workspace.managed.saveAccess(owner, bot.id, { ...restored, allowedChannels: [] })
+  }
+  assert.equal(await refused(7, "C1"), true)
+  controls.beforeMembers = async () => {}
+  restored = await workspace.managed.saveAccess(owner, bot.id, { ...restored, allowedChannels: ["C1"] })
   // Every call rechecks the automation behind the grant.
   await store.deleteAutomation(automation.id)
-  assert.equal(await refused(7, "C1"), true)
+  assert.equal(await refused(8, "C1"), true)
   await store.upsertAutomation(automation)
   assert.equal(sends.length, 1)
   // A scheduled wake in the automation session is not the admitted task turn.

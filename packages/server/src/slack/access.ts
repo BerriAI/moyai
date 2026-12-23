@@ -348,6 +348,10 @@ export class SlackToolAccess {
         throw error
       })
       if (!joined) throw new SlackAccessDenied("bot_not_in_channel", "This bot isn’t in that Slack channel. Ask its owner to add it, then try again.")
+      // The owner can withdraw the channel while the membership lookups above
+      // are in flight, so the allowed list is reread after them, as the last
+      // gate before the post.
+      await this.botAppRoom(channel)
     } }
   }
 
