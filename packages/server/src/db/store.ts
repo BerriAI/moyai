@@ -1485,9 +1485,14 @@ export class PostgresStore implements Store {
   }
 
   async claimRunTiming(id: string, phase: "model" | "visible"): Promise<boolean> {
+    // Rows written before the per-run visible claim hold per-surface "web" /
+    // "slack" keys; either one means the run's visible reply was already sampled.
+    const alreadyClaimed = phase === "visible"
+      ? sql`${runsTable.ttfrObservations} ?| array['visible', 'web', 'slack']`
+      : sql`${runsTable.ttfrObservations} ? ${phase}`
     const result = await this.db.update(runsTable)
       .set({ ttfrObservations: sql`${runsTable.ttfrObservations} || jsonb_build_array(${phase}::text)` })
-      .where(and(eq(runsTable.id, id), sql`NOT (${runsTable.ttfrObservations} ? ${phase})`))
+      .where(and(eq(runsTable.id, id), sql`NOT (${alreadyClaimed})`))
     return Boolean(result.rowCount)
   }
 
@@ -2815,7 +2820,9 @@ export class MemoryStore implements Store {
     if (!this.runs.has(id)) return false
     let timings = this.runTimings.get(id)
     if (!timings) this.runTimings.set(id, timings = new Set())
-    if (timings.has(phase)) return false
+    // Legacy per-surface "web" / "slack" keys also count as a visible claim.
+    const alreadyClaimed = phase === "visible" ? ["visible", "web", "slack"] : [phase]
+    if (alreadyClaimed.some(key => timings.has(key))) return false
     timings.add(phase)
     return true
   }
