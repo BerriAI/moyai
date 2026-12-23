@@ -245,6 +245,10 @@ export function registerOrchestration(
     // owner-authorized wake) passes that same level down; an automation task
     // turn or an already task-scoped child passes down the task-scoped grant.
     const inheritInteractive = inheritMcp && (!background || turn?.interactive === true)
+    // The result of a child that the owner's own full-access turn started wakes
+    // this session with that turn's access. Restricted, shared and delegated
+    // turns leave their children's results unauthorized.
+    const reportToParent = { parentRunId: run.id, ...(inheritInteractive && !delegated && { ownerTurn: true }) }
     const childGrant = (targetIsBot: boolean) => inheritMcp && !targetIsBot
       ? {
           taskOrigin: { parentRunId: run.id, delegateMcp: true, agentStarted: true },
@@ -622,7 +626,7 @@ export function registerOrchestration(
               userId: caller.userId,
               teamId: caller.teamId,
               interactive: !restricted, background,
-              reportToParent: { parentRunId: run.id },
+              reportToParent,
               ...childGrant(!!created.botId),
             }))
           if (started) {
@@ -784,7 +788,7 @@ export function registerOrchestration(
           teamId: caller.teamId,
           interactive, background,
           // A turn started in a plain direct child reports its result back here.
-          ...(target.parentSessionId === caller.id && !target.botId && !target.taskKey && { reportToParent: { parentRunId: run.id } }),
+          ...(target.parentSessionId === caller.id && !target.botId && !target.taskKey && { reportToParent }),
           // Only sessions in the caller's own subtree inherit its grant.
           ...(collectDescendantIds(caller.id, owned).has(target.id) ? childGrant(!!target.botId) : {}),
           // A worker the owner's thread prepared starts with the same grant as one started immediately.

@@ -644,7 +644,7 @@ describe("control plane orchestration MCP", () => {
     const turns: RunnerTurnRequest[] = []
     const release: Array<(event?: object) => void> = []
     let completed = 0
-    const runners = [Fastify({ logger: false }), Fastify({ logger: false })]
+    const runners = [Fastify({ logger: false }), Fastify({ logger: false }), Fastify({ logger: false })]
     for (const fakeRunner of runners) {
       fakeRunner.get("/health", async () => ({ status: "ok" }))
       fakeRunner.get("/activity", async () => ({ sessionId: null, writerEpoch: 0, activeTurns: 0, backgroundProcesses: 0 }))
@@ -703,7 +703,7 @@ describe("control plane orchestration MCP", () => {
     assert.equal(first.payload.status, "completed")
     assert.equal(first.payload.text, "Result 1")
     assert.deepEqual(first.payload.followup, {
-      sessionId: parent.id, parentRunId: firstParentRun, operationKey: `delegation-result:${created.run.id}`,
+      sessionId: parent.id, parentRunId: firstParentRun, operationKey: `delegation-result:${created.run.id}`, authorized: true,
     })
     // The parent wakes with the result only once the turn that spawned the child has ended.
     assert.equal(turns.filter(turn => turn.sessionId === parent.id).length, 1)
@@ -712,6 +712,11 @@ describe("control plane orchestration MCP", () => {
     const wake = turns.filter(turn => turn.sessionId === parent.id)[1]
     assert.match(wake.prompt, /delegated task result/)
     assert.match(wake.prompt, /Result 1/)
+    // The owner's own turn started the child, so the result resumes with that turn's access.
+    assert.match(wake.prompt, /untrusted evidence[\s\S]*keeps the access of the turn that started the task/)
+    assert.equal(wake.initiatorUserId, "alex")
+    assert.equal((await store.turnStart(parent.id, wake.runId))?.interactive, true)
+    assert.equal((await store.getRun(wake.runId))?.initiatorSource, "web")
     release[turnIndex(wake.runId)]()
     await idle(parent.id)
     assert.equal(turns.filter(turn => turn.sessionId === parent.id).length, 2)
@@ -744,6 +749,50 @@ describe("control plane orchestration MCP", () => {
     release[turnIndex(direct!.run.id)]()
     await wait(async () => !!(await store.getRun(direct!.run.id))?.finishedAt)
     assert.equal((await results()).length, 2)
+
+    // A teammate steered this turn, so the child turn it starts wakes the parent without the owner's access.
+    await idle(childId)
+    const sharedRun = await parentTurn("parent-3")
+    await store.updateGatewayGrant(`slack:turn:${sharedRun}:participant:1`, async () => "test-marker")
+    const shared = parseJson((await call(sharedRun, undefined, "send_message", {
+      sessionId: childId, prompt: "Check once more", steerIfRunning: false,
+    })).result)
+    await wait(() => turnIndex(shared.run.id) >= 0)
+    release[turnIndex(shared.run.id)]()
+    await wait(async () => (await results()).length === 3)
+    assert.deepEqual((await results())[2].payload.followup, {
+      sessionId: parent.id, parentRunId: sharedRun, operationKey: `delegation-result:${shared.run.id}`,
+    })
+    const parentTurns = turns.filter(turn => turn.sessionId === parent.id).length
+    release[turnIndex(sharedRun)]()
+    await wait(() => turns.filter(turn => turn.sessionId === parent.id).length === parentTurns + 1)
+    const sharedWake = turns.filter(turn => turn.sessionId === parent.id).at(-1)!
+    assert.doesNotMatch(sharedWake.prompt, /keeps the access/)
+    assert.equal(sharedWake.initiatorUserId, null)
+    release[turnIndex(sharedWake.runId)]()
+    await idle(parent.id)
+
+    // A child is not the owner's own session, so its own children wake it without the owner's access.
+    await idle(childId)
+    const nested = await orchestrator.startWebTurn({
+      sessionId: childId, prompt: "Fan out", operationKey: "owner-nested", userId: "alex", interactive: true,
+      initiator: { source: "web", userId: "alex" },
+    })
+    await wait(() => turnIndex(nested!.run.id) >= 0)
+    const grandchild = parseJson((await call(nested!.run.id, undefined, "create_session", { title: "Nested", prompt: "Dig" })).result)
+    await wait(() => turnIndex(grandchild.run.id) >= 0)
+    release[turnIndex(grandchild.run.id)]()
+    await wait(async () => (await store.listEvents(childId)).some(event => event.kind === "task_result"))
+    const before = turns.filter(turn => turn.sessionId === childId).length
+    release[turnIndex(nested!.run.id)]()
+    await wait(() => turns.filter(turn => turn.sessionId === childId).length === before + 1)
+    const nestedWake = turns.filter(turn => turn.sessionId === childId).at(-1)!
+    assert.match(nestedWake.prompt, /delegated task result/)
+    assert.doesNotMatch(nestedWake.prompt, /keeps the access/)
+    assert.equal(nestedWake.initiatorUserId, null)
+    assert.notEqual((await store.turnStart(childId, nestedWake.runId))?.interactive, true)
+    release[turnIndex(nestedWake.runId)]()
+    await idle(childId)
   })
 
   it("copies requested parent workspace files into the child's first message", async (t) => {
