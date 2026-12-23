@@ -3,6 +3,9 @@ import type { Approval, RunStatus, Session } from "./sessions.js"
 
 export const IntegrationProviderSchema = z.enum(["slack", "webhook"])
 export type IntegrationProvider = z.infer<typeof IntegrationProviderSchema>
+/** What starts a webhook automation: a Slack mention, its own webhook URL, or a Moyai GitHub App event. */
+export const AutomationWebhookProviderSchema = z.enum(["slack", "webhook", "github"])
+export type AutomationWebhookProvider = z.infer<typeof AutomationWebhookProviderSchema>
 
 export const GatewayMcpServerSchema = z.object({
   id: z.string(),
@@ -123,6 +126,9 @@ const generalSettings = {
   systemPrompt: z.string().default(""),
 }
 
+export const BotGitHubIdentity = z.enum(["owner", "app"])
+export type BotGitHubIdentity = z.infer<typeof BotGitHubIdentity>
+
 export const BotSchema = z.object({
   id: z.string(),
   ...generalSettings,
@@ -138,6 +144,9 @@ export const BotSchema = z.object({
   blueprintId: z.string().default("portable-default"),
   modelId: z.string().default("anthropic/claude-fable-5"),
   maxChildSessions: z.number().int().min(0).default(5),
+  // Who GitHub sees when this bot's automation runs call GitHub tools: the
+  // bot owner's linked account, or the Moyai GitHub App.
+  githubIdentity: BotGitHubIdentity.optional(),
   enabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -177,6 +186,8 @@ export const AutomationTriggerFilterSchema = z.object({
   channelId: z.string().trim().min(1).optional(),
   eventType: z.string().trim().min(1).optional(),
   textContains: z.string().trim().min(1).optional(),
+  /** GitHub triggers: the owner/name repository whose events start a run. */
+  repository: z.string().trim().regex(/^[\w-]+\/[\w.-]+$/).optional(),
 })
 export type AutomationTriggerFilter = z.infer<typeof AutomationTriggerFilterSchema>
 
@@ -196,7 +207,7 @@ export const AutomationSchema = z.object({
   triggerType: z.enum(["cron", "webhook"]),
   cronExpression: z.string().nullable().default(null),
   timezone: z.string().trim().min(1).default("UTC"),
-  webhookProvider: IntegrationProviderSchema.nullable().default(null),
+  webhookProvider: AutomationWebhookProviderSchema.nullable().default(null),
   triggerFilter: AutomationTriggerFilterSchema.nullable().default(null),
   webhookToken: z.string().nullable().default(null),
   prompt: z.string(),

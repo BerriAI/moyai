@@ -17,6 +17,7 @@ import { InMemorySpanExporter, NodeTracerProvider, SimpleSpanProcessor } from "@
 import Fastify from "fastify"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
+import { Agent, setGlobalDispatcher } from "undici"
 import { RunnerStreamEventSchema, THOUGHT_STREAM_LIMITS, TOOL_ACTIVITY_LIMITS, DEFAULT_HARNESSES, RunnerTurnRequestSchema, RUNNER_SCOPED_TURN_CONTENT_TYPE, RUNNER_TURN_SCOPE_HEADER, type RunnerStreamEvent } from "@moyai/shared"
 import { AcpBridge, EARLY_PREPARED_MCP_ATTACH_DEADLINE_MS, normalizePlanEntries, normalizeToolActivity, ToolActivityOutput } from "./acp-bridge.js"
 import { AcpRelaySession } from "./acp-relay.js"
@@ -30,6 +31,13 @@ import { registerImages } from "./images.js"
 import { createRunnerApp } from "./index.js"
 import { withRedactedSecrets } from "./telemetry.js"
 import { createWorkspaceBundle } from "./workspace.js"
+
+// Node 22's bundled undici (6.x) can kill this process after every test passes: an idle
+// keep-alive parser may be garbage collected before its timer fires, and its onParserTimeout
+// destructures parser.deref() without checking for undefined. The npm undici Agent (7.x)
+// guards that deref, and node's global fetch adopts it through the shared
+// Symbol.for("undici.globalDispatcher.1") registry.
+setGlobalDispatcher(new Agent())
 
 const adapter = `#!${process.execPath}
 const fs = require("node:fs")
@@ -91,6 +99,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     piConfig: process.env.PI_CODING_AGENT_DIR && method === "session/new" ? Object.fromEntries(["models.json", "settings.json", "mcp.json"]
       .map(name => [name, JSON.parse(fs.readFileSync(join(process.env.PI_CODING_AGENT_DIR, name), "utf8"))])) : undefined,
     piKey: process.env.MOYAI_PI_API_KEY, piOffline: process.env.PI_OFFLINE,
+    copilotProvider: process.env.COPILOT_PROVIDER_BASE_URL && {
+      base: process.env.COPILOT_PROVIDER_BASE_URL, token: process.env.COPILOT_PROVIDER_BEARER_TOKEN,
+      model: process.env.COPILOT_MODEL, autoUpdate: process.env.COPILOT_AUTO_UPDATE, args: process.argv.slice(2),
+    },
     providerKeys: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "CODEX_API_KEY",
       "OPENROUTER_API_KEY", "HF_TOKEN"].filter(name => process.env[name] !== undefined),
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
@@ -464,6 +476,22 @@ createInterface({ input: process.stdin }).on("line", async line => {
       send({ id, error: { code: -32603, message: "Internal error" } })
       return
     }
+    if (text.startsWith("artifact-outcome:")) {
+      const update = value => send({ method: "session/update", params: { sessionId: params.sessionId, update: value } })
+      const name = text.slice("artifact-outcome:".length)
+      const toolCallId = "share-artifact"
+      update({ sessionUpdate: "tool_call", toolCallId, name: "mcp__litellm__" + name, title: name, kind: "other", status: "pending" })
+      const response = await fetch(mcp, {
+        method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name } }),
+      })
+      const body = await response.text()
+      const message = response.headers.get("content-type")?.startsWith("text/event-stream")
+        ? body.split("\\n").find(line => line.startsWith("data: ")).slice(6) : body
+      const { result } = JSON.parse(message)
+      update({ sessionUpdate: "tool_call_update", toolCallId, status: result.isError ? "failed" : "completed", rawOutput: { result } })
+      text = JSON.stringify(result)
+    }
     if (text === "proxy") {
       const request = (method, sessionId) => fetch(mcp, {
         method: "POST",
@@ -597,6 +625,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
       interval.unref()
       return
     }
+    if (text === "stalled-tool") {
+      update({ sessionUpdate: "tool_call", toolCallId: "stalled", title: "Run tests", kind: "execute", status: "in_progress" })
+      return
+    }
     if (text === "relay-stream") {
       const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
         method: "POST",
@@ -614,6 +646,13 @@ createInterface({ input: process.stdin }).on("line", async line => {
         update({ sessionUpdate: "tool_call", toolCallId: id, title: "Compact conversation", status: "pending" })
         update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
       }
+      chunk("Done.")
+    } else if (text.endsWith("tool-first replay")) {
+      chunk("\u200B")
+      for (let i = 0; i < 107; i++) {
+        update({ sessionUpdate: "tool_call", toolCallId: "read-" + i, title: "Read", status: "completed" })
+      }
+      await new Promise(resolve => setTimeout(resolve, 320))
       chunk("Done.")
     } else if (text.endsWith("wait after narration")) {
       update({ sessionUpdate: "tool_call", toolCallId: "start", title: "Start background task", status: "completed" })
@@ -772,6 +811,67 @@ describe("ACP process reuse", () => {
     }
   })
 
+  it("emits one safe progress notice during a tool-first interactive turn", async t => {
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(() => app.close())
+    const req = request()
+    const address = await app.listen({ host: "127.0.0.1", port: 0 })
+    for (const mode of ["baseline", "candidate"] as const) {
+      const start = Date.now()
+      const response = await fetch(address + "/turns", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...req, runId: mode, prompt: "tool-first replay",
+          progressDeadline: mode === "candidate" ? start + 100 : undefined }),
+        signal: AbortSignal.timeout(5_000),
+      })
+      assert.equal(response.status, 200)
+      let pending = ""
+      let firstTool: number | undefined
+      let firstReply: number | undefined
+      const events: RunnerStreamEvent[] = []
+      for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
+        pending += chunk
+        const lines = pending.split("\n")
+        pending = lines.pop()!
+        for (const line of lines.filter(Boolean)) {
+          const event = RunnerStreamEventSchema.parse(JSON.parse(line))
+          events.push(event)
+          if (event.type === "tool_call") firstTool ??= Date.now() - start
+          if ((event.type === "status" && event.code === "long_wait") || (event.type === "delta" && event.text === "Done.")) {
+            firstReply ??= Date.now() - start
+          }
+        }
+      }
+      assert.equal(events.filter(event => event.type === "tool_call").length, 107)
+      const statuses = events.filter(event => event.type === "status")
+      assert.deepEqual(statuses, mode === "baseline" ? [] : [
+        { type: "status", code: "long_wait", message: "I’m reading files." },
+      ])
+      if (mode === "candidate") {
+        assert.ok(events.indexOf(statuses[0]) < events.findIndex(event => event.type === "delta" && event.text === "Done."))
+        assert.ok(firstReply! >= 100)
+      }
+      assert.equal(events.at(-1)?.type, "complete")
+      t.diagnostic(`${mode}: first tool ${firstTool} ms, first visible-reply event ${firstReply} ms`)
+    }
+  })
+
+  it("does not report tool progress after sending a complete personal-secret message", async t => {
+    const app = createRunnerApp({ workspaceDir: root })
+    t.after(() => app.close())
+    const response = await app.inject({ method: "POST", url: "/turns", payload: {
+      ...request(), prompt: "segmented", streamMessages: false,
+      personalSecrets: { EXAMPLE: randomUUID() }, progressDeadline: Date.now(),
+    } })
+    assert.equal(response.statusCode, 200)
+    const events = response.body.trim().split("\n").map(line => RunnerStreamEventSchema.parse(JSON.parse(line)))
+    const narration = events.findIndex(event => event.type === "message" && event.text === "Running tests.")
+    assert.ok(narration >= 0 && narration < events.findIndex(event => event.type === "tool_call"))
+    assert.ok(!events.some(event => event.type === "delta"))
+    assert.ok(!events.some(event => event.type === "status" && event.code === "long_wait"))
+    assert.equal(events.at(-1)?.type, "complete")
+  })
+
   it("leaves long-wait visibility to the workspace when streaming individual messages", async t => {
     const app = createRunnerApp({ workspaceDir: root })
     t.after(() => app.close())
@@ -891,6 +991,25 @@ describe("ACP process reuse", () => {
     assert.equal(lines.filter(line => line.method === "session/prompt").length, error ? 0 : 1)
   })
 
+  it("routes Copilot model calls to the gateway as its own provider", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "copilot")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const log = join(root, "copilot.log")
+    const req = request()
+    await bridge.runTurn({ ...req, harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log } },
+      root, new AbortController().signal, () => {})
+    const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+    const setup = lines.find(line => line.method === "session/new")
+    assert.deepEqual(setup.copilotProvider, {
+      base: req.gatewayBaseUrl, token: req.gatewayApiKey, model: "openai/gpt-5.1", autoUpdate: "false", args: ["--acp"],
+    })
+    assert.equal(lines.filter(line => line.method === "session/prompt").length, 1)
+  })
+
   it("routes Pi through a generated gateway-only agent directory without a redundant model switch", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -933,6 +1052,26 @@ describe("ACP process reuse", () => {
     await bridge.close()
     await assert.rejects(access(setup.piAgentDir), { code: "ENOENT" })
   })
+
+  for (const modelId of ["anthropic/claude-opus-5-6", "bedrock/us.anthropic.claude-opus-5-6", "claude-sonnet-5-5"]) {
+    it(`routes Pi through the Messages API for ${modelId}`, async t => {
+      const bridge = new AcpBridge()
+      t.after(() => bridge.close())
+      const harness = DEFAULT_HARNESSES.find(harness => harness.id === "pi")!
+      const executable = join(root, harness.command)
+      await writeFile(executable, adapter, { mode: 0o700 })
+      t.after(() => rm(executable))
+      const log = join(root, `pi-${modelId.replaceAll("/", "-")}.log`)
+      const req = request()
+      await turn(bridge, { ...req, harness, modelId, env: { ACP_TEST_LOG: log } })
+      const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+      const provider = lines.find(line => line.method === "session/new").piConfig["models.json"].providers.moyai
+      assert.deepEqual(provider, {
+        name: "Moyai", baseUrl: req.gatewayBaseUrl.replace(/\/v1$/, ""), api: "anthropic-messages",
+        apiKey: "$MOYAI_PI_API_KEY", models: [{ id: modelId, name: modelId }],
+      })
+    })
+  }
 
   it("includes workspace instructions alongside the existing prompt on fresh and resumed ACP turns", async t => {
     const bridge = new AcpBridge()
@@ -1003,7 +1142,7 @@ describe("ACP process reuse", () => {
     assert.equal(events.find(event => event.type === "complete")?.text, "Result")
   })
 
-  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, OpenCode, Pi, and custom ACP turns", async t => {
+  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, OpenCode, Pi, Copilot, and custom ACP turns", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const calls: Array<{ path?: string; tags?: string | string[]; agent?: string; session?: string | string[] }> = []
@@ -1023,10 +1162,10 @@ describe("ACP process reuse", () => {
     await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
     t.after(() => { gateway.closeAllConnections(); gateway.close() })
     const gatewayBaseUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`
-    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", opencode: "/v1/chat/completions", pi: "/v1/chat/completions", custom: "/v1/chat/completions" }
+    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", opencode: "/v1/chat/completions", pi: "/v1/chat/completions", copilot: "/v1/chat/completions", custom: "/v1/chat/completions" }
     for (const [id, path] of Object.entries(paths)) {
       const harness = DEFAULT_HARNESSES.find(harness => harness.id === id)!
-      if (id === "hermes" || id === "antigravity" || id === "opencode" || id === "pi" || id === "custom") {
+      if (id === "hermes" || id === "antigravity" || id === "opencode" || id === "pi" || id === "copilot" || id === "custom") {
         const executable = join(root, harness.command)
         await writeFile(executable, adapter, { mode: 0o700 })
         t.after(() => rm(executable))
@@ -1070,6 +1209,23 @@ describe("ACP process reuse", () => {
     assert.equal(events.some(event => event.type === "complete"), false)
   })
 
+  it("does not complete a fallback answer after a gateway SSE error", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const req = { ...request(), harness: { ...claude, command: "moyai-test-missing-adapter" } }
+    const message = "The upstream model request timed out waiting for data."
+    const error = { type: "error", error: { type: "api_error", message } }
+    t.mock.method(globalThis, "fetch", async () => new Response(
+      'data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n' +
+      `event: error\ndata: ${JSON.stringify(error)}\n\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    ))
+    const events: RunnerStreamEvent[] = []
+    await assert.rejects(bridge.runTurn(req, root, new AbortController().signal, event => events.push(event)), { message: `AI gateway error: ${message}` })
+    assert.equal(events.find(event => event.type === "delta")?.text, "Partial")
+    assert.equal(events.some(event => event.type === "complete"), false)
+  })
+
   it("rejects adapter arguments outside the runner allowlist", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -1082,7 +1238,7 @@ describe("ACP process reuse", () => {
     await assert.rejects(readFile(logPath), { code: "ENOENT" })
   })
 
-  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity, OpenCode, Pi and custom process attribution", async t => {
+  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity, OpenCode, Pi, Copilot and custom process attribution", async t => {
     const bridge = new AcpBridge({ maxProcesses: 4 })
     t.after(() => bridge.close())
     for (const harness of DEFAULT_HARNESSES.slice(2)) {
@@ -1109,7 +1265,7 @@ describe("ACP process reuse", () => {
       const native = await turn(bridge, req)
       const active = (await messages()).slice(before + idle.length)
       const prompt = active.find(line => line.method === "session/prompt")!
-      if (harness.id === "antigravity" || harness.id === "opencode" || harness.id === "pi" || harness.id === "custom") {
+      if (harness.id === "antigravity" || harness.id === "opencode" || harness.id === "pi" || harness.id === "copilot" || harness.id === "custom") {
         assert.equal(prepared, undefined)
         assert.equal(prompt.envSession, req.sessionId)
         assert.equal(prompt.envRun, req.runId)
@@ -3090,7 +3246,10 @@ describe("ACP process reuse", () => {
 
   it("streams a bounded, redacted Claude Code MCP denial as a failed tool result, not an approval", async t => {
     const bridge = new AcpBridge()
-    t.after(() => bridge.close())
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
     const secret = randomUUID()
     const req = request()
     const events: RunnerStreamEvent[] = []
@@ -3108,6 +3267,11 @@ describe("ACP process reuse", () => {
     assert.ok(Buffer.byteLength(output) <= TOOL_ACTIVITY_LIMITS.output)
     assert.ok(!JSON.stringify(events).includes(secret))
     assert.deepEqual(events.flatMap(e => e.type === "tool_result" && e.callId === "denied-pr" && e.details?.output ? [e.details.output] : []), [output])
+    const spans = exporter.getFinishedSpans().filter(span =>
+      span.name === "moyai.runner.tool_call" && span.attributes["moyai.tool.call_id"] === "denied-pr")
+    assert.equal(spans.length, 1)
+    assert.equal(spans[0]?.attributes["moyai.tool.permission.decision_reason_type"], "classifier")
+    assert.equal(spans[0]?.attributes["moyai.tool.permission.non_execution_kind"], "automode-blocked")
   })
 
   it("surfaces a Claude Code non-execution refusal without replacing ordinary command output", async t => {
@@ -3144,6 +3308,124 @@ describe("ACP process reuse", () => {
     assert.ok(!JSON.stringify(events).includes(secret))
   })
 
+  it("exports an approval start before a decision is made", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const req = request()
+    const secret = randomUUID()
+    let approvalId: string | undefined
+    let inFlight: ReturnType<InMemorySpanExporter["getFinishedSpans"]> | undefined
+    await withRedactedSecrets([secret], () => bridge.runTurn(
+      { ...req, prompt: "approve:" + secret, permissionMode: "ask" }, root, new AbortController().signal, event => {
+        if (event.type !== "approval_request") return
+        approvalId = event.approvalId
+        inFlight = exporter.getFinishedSpans().slice()
+        assert.ok(bridge.resolveApproval(event.approvalId, true))
+      },
+    ))
+
+    const start = inFlight?.find(span => span.name === "moyai.runner.approval.start")
+    assert.ok(start, "approval start should already be visible while the decision is pending")
+    assert.deepEqual(start.attributes, {
+      "moyai.session_id": req.sessionId,
+      "moyai.run_id": req.runId,
+      "moyai.approval_id": approvalId,
+      "moyai.tool.name": "[REDACTED]",
+    })
+    assert.ok(!inFlight?.some(span => span.name === "moyai.runner.approval"))
+    const approval = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.approval")
+    assert.equal(approval?.attributes["moyai.approval.approved"], true)
+    assert.equal(approval?.parentSpanId, start.parentSpanId)
+  })
+
+  it("exports a stalled tool's start before the ACP prompt times out", async t => {
+    const bridge = new AcpBridge({ promptTimeoutMs: 500 })
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const req = { ...request(), harness: DEFAULT_HARNESSES.find(harness => harness.command === "codex-acp")! }
+    let inFlight: ReturnType<InMemorySpanExporter["getFinishedSpans"]> | undefined
+    await assert.rejects(bridge.runTurn({ ...req, prompt: "stalled-tool" }, root, new AbortController().signal, event => {
+      if (event.type === "tool_call") inFlight = exporter.getFinishedSpans().slice()
+    }), /timed out during prompt \(no activity\)/)
+
+    const start = inFlight?.find(span => span.name === "moyai.runner.tool_call.start")
+    assert.ok(start, "tool start should already be visible while the ACP prompt is pending")
+    assert.equal(start.attributes["moyai.run_id"], req.runId)
+    assert.equal(start.attributes["moyai.session_id"], req.sessionId)
+    assert.equal(start.attributes["moyai.tool.call_id"], "stalled")
+    assert.equal(start.attributes["moyai.tool.name"], "Bash")
+    assert.ok(!inFlight?.some(span => span.name === "moyai.runner.tool_call"))
+    const tool = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.tool_call")
+    assert.equal(tool?.status.code, SpanStatusCode.ERROR)
+    assert.equal(tool?.parentSpanId, start.parentSpanId)
+  })
+
+  it("returns artifact sharing visibility denials to the harness without an error span", async t => {
+    const bridge = new AcpBridge()
+    const exporter = new InMemorySpanExporter()
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    provider.register()
+    t.after(async () => { await bridge.close(); await provider.shutdown(); trace.disable() })
+
+    const denial = "Public links are disabled on this gateway"
+    const cases = [
+      { name: "litellm_share_artifact", sse: true, text: denial },
+      { name: "artifacts-litellm_share_artifact", sse: false, text: denial },
+      { name: "litellm_share_artifact", sse: true, text: "Artifact not found", errorClass: "artifact.not_found_or_inaccessible" },
+      { name: "litellm_publish_artifact", sse: false, text: denial, errorClass: "artifact.visibility_denied" },
+    ]
+    let current = cases[0]
+    const upstream = createServer(async (request, reply) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { id } = JSON.parse(Buffer.concat(chunks).toString())
+      const message = JSON.stringify({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: current.text }] } })
+      if (current.sse) {
+        reply.writeHead(200, { "content-type": "text/event-stream" }).end(`: keepalive\n\nevent: message\ndata: ${message}\n\n`)
+      } else {
+        reply.writeHead(200, { "content-type": "application/json" }).end(message)
+      }
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    t.after(() => { upstream.closeAllConnections(); upstream.close() })
+    const port = (upstream.address() as { port: number }).port
+    for (current of cases) {
+      exporter.reset()
+      const events: RunnerStreamEvent[] = []
+      await bridge.runTurn({ ...request(), prompt: "artifact-outcome:" + current.name,
+        gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1`, gatewayMcpToken: randomUUID(),
+      }, root, AbortSignal.timeout(5000), event => events.push(event))
+
+      const span = exporter.getFinishedSpans().find(span => span.name === "moyai.runner.tool_call")
+      assert.ok(span)
+      assert.equal(span.attributes["moyai.tool.name"], "mcp__litellm__" + current.name)
+      assert.deepEqual(span.status, current.errorClass
+        ? { code: SpanStatusCode.ERROR, message: current.errorClass } : { code: SpanStatusCode.OK })
+      assert.equal(span.attributes["moyai.tool.error.type"], current.errorClass)
+      assert.deepEqual(span.events.map(event => event.name), current.errorClass ? ["exception"] : [])
+      const result = events.find(event => event.type === "tool_result")
+      assert.equal(result?.isError, !!current.errorClass)
+      const complete = events.find(event => event.type === "complete")
+      assert.ok(complete)
+      const outcome = JSON.parse(complete.text)
+      assert.equal(outcome.isError, !!current.errorClass)
+      if (current.errorClass) {
+        assert.equal(outcome.content[0].text, current.text)
+      } else {
+        assert.match(outcome.content[0].text, /\[visibility_denied\] The artifact was not shared\./)
+        assert.ok(outcome.content[0].text.includes(denial))
+        assert.match(outcome.content[0].text, /Do not retry the same request\. Ask the user/)
+      }
+    }
+  })
+
   it("exports safe failure reasons for tool calls and leaves successful spans unchanged", async t => {
     const bridge = new AcpBridge()
     const exporter = new InMemorySpanExporter()
@@ -3167,11 +3449,28 @@ describe("ACP process reuse", () => {
         terminal: { rawOutput: { result: { content: [{ type: "text", text: "Artifact not found" }] } } } },
       { name: "mcp__orchestration__create_session", reason: "invalid arguments",
         terminal: { content: content(output('{"error":"Invalid arguments for child session"}')) } },
-      { name: "orchestration: get_session", reason: "orchestration.not_found_or_inaccessible", errorClass: "orchestration.not_found_or_inaccessible",
+      { name: "orchestration: read_session", reason: "orchestration.not_found_or_inaccessible", errorClass: "orchestration.not_found_or_inaccessible",
         terminal: { content: [...content(output('{"error":"Session not found."}')), ...content("Moyai tool error: orchestration.not_found_or_inaccessible\n")] } },
+      { name: "mcp__orchestration__moyai_api", reason: "orchestration.moyai_api.get.sessions_id.502", errorClass: "orchestration.moyai_api.get.sessions_id.502",
+        terminal: { content: content(output("Moyai tool error: orchestration.moyai_api.get.sessions_id.502\nGET /api/sessions/:id returned HTTP 502.")) } },
+      { name: "orchestration: moyai_api", reason: "orchestration.moyai_api.post.bots.failed", errorClass: "orchestration.moyai_api.post.bots.failed",
+        terminal: { content: content(output("Moyai tool error: orchestration.moyai_api.post.bots.failed\nPOST /api/bots failed without an HTTP response: socket hang up")) } },
       { name: "mcp__moyai__open_pull_request", reason: "permission denied",
+        nonExecutionKind: "automode-blocked", decisionReasonType: "classifier",
         terminal: { content: content(output("The classifier blocked this request.")),
-          _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
+          _meta: { claudeCode: { nonExecutionKind: "automode-blocked",
+            toolResponse: { decisionReasonType: "classifier", decisionReason: output("The classifier explanation.") } } } } },
+      { name: "mcp__litellm__litellm_publish_artifact", reason: "permission denied",
+        nonExecutionKind: "permission-rule",
+        terminal: { content: content(output("Permission denied.")),
+          _meta: { claudeCode: { nonExecutionKind: "permission-rule",
+            toolResponse: { decisionReasonType: secrets[0], decisionReason: output("The rule explanation.") } } } } },
+      ...["automode-unavailable", "automode-parsing-error"].map(nonExecutionKind => ({
+        name: nonExecutionKind, reason: "permission denied", nonExecutionKind, decisionReasonType: undefined, errorClass: undefined,
+        terminal: { content: content(output("Permission denied.")), _meta: { claudeCode: { nonExecutionKind } } },
+      })),
+      { name: "unstructured-denial", reason: "permission denied",
+        terminal: { content: content(output("Permission denied.")) } },
       { name: "mcp__slack__read_thread", reason: "HTTP 429",
         terminal: { rawOutput: { error: { message: output("Slack returned HTTP 429") } } } },
       { name: "slack: read_thread", reason: "slack.access_denied", errorClass: "slack.access_denied",
@@ -3182,16 +3481,28 @@ describe("ACP process reuse", () => {
       { name: "slack: start_thread", reason: "slack.access_denied", errorClass: "slack.access_denied",
         terminal: { content: content(output("Moyai tool error: slack.access_denied\nSlack access unavailable")) },
       },
-      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured",
+      { name: "mcp__skills__manage_skills", reason: "HTTP 503: Security scanning is not configured", errorClass: "skills.management_network_error",
         terminal: { content: content("HTTP 503: Security scanning is not configured") } },
-      { name: "Manage Skills", reason: "HTTP 503: Security scanning is not configured",
+      { name: "Manage Skills", reason: "HTTP 503: Security scanning is not configured", errorClass: "skills.management_network_error",
         terminal: { _meta: { claudeCode: { toolName: "mcp__skills__manage_skills" } },
           content: content("HTTP 503: Security scanning is not configured") } },
-      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured",
+      { name: "skills: manage_skills", reason: "HTTP 503: Security scanning is not configured", errorClass: "skills.management_network_error",
         start: { _meta: { is_mcp_tool_call: true }, rawInput: { server: "skills", tool: "manage_skills", arguments: {} } },
         terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
           { type: "text", text: "HTTP 503: Security scanning is not configured" },
         ] }, error: null } } },
+      { name: "skills: manage_skills", reason: "HTTP 503", errorClass: "skills.management_network_error",
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "Gateway returned HTTP 503. Check the current gateway state before retrying." },
+        ] } } } },
+      { name: "mcp__skills__manage_skills", reason: "network error", errorClass: "skills.management_network_error",
+        terminal: { rawOutput: { result: { content: [
+          { type: "text", text: "Could not verify the outcome due to a network error. Check gateway state before retrying." },
+        ] } } } },
+      { name: "Computer · browser", reason: "HTTP 504", errorClass: "computer.browser_navigation_network_error",
+        terminal: { status: "completed", rawOutput: { result: { isError: true, content: [
+          { type: "text", text: "Moyai tool error: computer.browser_navigation_network_error\nBrowser network error (HTTP 504)." },
+        ] } } } },
       { name: "timeout", reason: "request timed out", errorClass: "TimeoutError", progress: output("Deadline exceeded") },
       { name: "streamed-stderr", reason: "network error",
         progress: { stdout: "Source not found", stderr: output("connect ECONNREFUSED") } },
@@ -3218,7 +3529,7 @@ describe("ACP process reuse", () => {
         terminal: { content: content("```\n" + output("Moyai tool error: github.checks_access_denied\nGitHub API error (403): Forbidden") + "\n```") } },
       { name: "mcp__moyai__github_pr_checks", reason: "request timed out",
         terminal: { content: content(output("Moyai tool error: github.checks_unknown\nGitHub request timed out")) } },
-      { name: "mcp__moyai__github_pr_checks", reason: "permission denied",
+      { name: "mcp__moyai__github_pr_checks", reason: "permission denied", nonExecutionKind: "automode-blocked",
         terminal: { content: content(output("Moyai tool error: github.checks_unavailable\nGitHub request timed out")),
           _meta: { claudeCode: { nonExecutionKind: "automode-blocked" } } } },
       { name: "mcp__slack_files__send_file", errorClass: "slack.file_unreadable", reason: "slack.file_unreadable",
@@ -3243,15 +3554,25 @@ describe("ACP process reuse", () => {
     ]
     const req = request()
     await turn(bridge, { ...req, prompt: "tool-span-outcomes",
-      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, ...outcome }) => outcome)) } })
+      env: { ...req.env, ACP_TEST_TOOL_OUTCOMES: JSON.stringify(cases.map(({ reason, errorClass, nonExecutionKind, decisionReasonType, ...outcome }) => outcome)) } })
 
     const spans = exporter.getFinishedSpans().filter(span => span.name === "moyai.runner.tool_call")
     assert.equal(spans.length, cases.length)
-    for (const [i, { name, reason, progress, errorClass }] of cases.entries()) {
+    for (const [i, outcome] of cases.entries()) {
+      const { name, reason, errorClass, nonExecutionKind, decisionReasonType } = outcome
       const span = spans.find(item => item.attributes["moyai.tool.call_id"] === "outcome-" + i)
       assert.ok(span, name)
-      assert.equal(span.attributes["moyai.tool.name"], progress ? "Bash" : name)
+      assert.equal(span.attributes["moyai.tool.name"], "progress" in outcome && outcome.progress ? "Bash" : name)
       assert.equal(span.attributes["moyai.tool.error.type"], errorClass, JSON.stringify({ name, status: span.status }))
+      assert.equal(span.attributes["moyai.tool.permission.non_execution_kind"], nonExecutionKind, name)
+      assert.equal(span.attributes["moyai.tool.permission.decision_reason_type"], decisionReasonType, name)
+      if (errorClass?.endsWith("_network_error") && reason?.startsWith("HTTP ")) {
+        assert.equal(span.attributes["http.response.status_code"], Number(reason.slice(5, 8)))
+      }
+      if (errorClass?.startsWith("orchestration.moyai_api.")) {
+        const status = Number(errorClass.slice(errorClass.lastIndexOf(".") + 1))
+        assert.equal(span.attributes["http.response.status_code"], Number.isNaN(status) ? undefined : status, name)
+      }
       if (reason) {
         assert.deepEqual(span.status, { code: SpanStatusCode.ERROR, message: reason }, name)
         assert.deepEqual(span.events.map(event => [event.name, event.attributes?.["exception.message"]]),
@@ -3579,14 +3900,19 @@ describe("ACP process reuse", () => {
     const executable = join(root, hermes.command)
     await writeFile(executable, adapter, { mode: 0o700 })
     const app = createRunnerApp({ workspaceDir: root })
-    t.after(async () => { await app.close(); await rm(executable) })
-    const runner = await app.listen({ host: "127.0.0.1", port: 0 })
+    const dispatcher = new Agent()
     let committed = false
     const gateway = createServer((_req, res) => {
       res.writeHead(committed ? 200 : 403).end("{}")
     })
+    t.after(async () => {
+      await dispatcher.destroy()
+      await app.close()
+      await new Promise<void>(resolve => gateway.close(() => resolve()))
+      await rm(executable)
+    })
+    const runner = await app.listen({ host: "127.0.0.1", port: 0 })
     await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
-    t.after(() => { gateway.closeAllConnections(); gateway.close() })
     const port = (gateway.address() as { port: number }).port
     const req = { ...request(), harness: hermes, prompt: "resume-after-expiry", permissionMode: "ask" as const,
       gatewayBaseUrl: `http://127.0.0.1:${port}/api/internal/gateway/v1` }
@@ -3594,7 +3920,7 @@ describe("ACP process reuse", () => {
     const fetchOriginal = globalThis.fetch
     t.mock.method(globalThis, "fetch", (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
       if (url === req.gatewayBaseUrl + "/chat/completions") forwarded.push(committed)
-      return fetchOriginal(url, init)
+      return fetchOriginal(url, { ...init, dispatcher } as RequestInit)
     })
     let received!: () => void
     const relayRequest = new Promise<void>(resolve => { received = resolve })
@@ -4451,6 +4777,13 @@ describe("ACP process reuse", () => {
   })
 
   it("instructs agents to verify checks, browser surfaces, and background waits", () => {
+    assert.match(MOYAI_PRODUCT_PROMPT, /When create_session is available and a request bundles several independent tasks, start child sessions for the side work so they run in parallel/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Give each child a self-contained prompt with the repo, branch, and goal/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Have each child finish and publish its own part/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /a child with publish access pushes its branch or opens its pull request, and a child without it attaches a patch and says so in its result/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /report the bundled request as done only after every child has returned/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /say what each one delivered instead of continuing their work/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /Do not delegate a quick check you can run inline/)
     assert.match(MOYAI_PRODUCT_PROMPT, /confirm it completed and inspect the command's own exit status and output/)
     assert.match(MOYAI_PRODUCT_PROMPT, /use Moyai's sandbox Computer\/browser tool to open and verify every affected UI surface/)
     assert.match(MOYAI_PRODUCT_PROMPT, /HTTP fetches such as curl do not count as visual verification/)
@@ -4461,6 +4794,12 @@ describe("ACP process reuse", () => {
     assert.match(MOYAI_PRODUCT_PROMPT, /Before ending the turn, use schedule_task or a matching watch for durable monitoring/)
     assert.match(MOYAI_PRODUCT_PROMPT, /For external review bots, use schedule_task, not a PR comment watch/)
     assert.match(MOYAI_PRODUCT_PROMPT, /Promise unattended follow-up only after the wake is confirmed and can access the needed PR data/)
+  })
+
+  it("guides artifact publishing and visibility recovery in the product prompt", () => {
+    assert.match(MOYAI_PRODUCT_PROMPT, /Publish new artifacts privately by default, then adjust sharing with litellm_share_artifact/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /When updating an existing artifact, omit visibility to preserve its current sharing/)
+    assert.match(MOYAI_PRODUCT_PROMPT, /non-private visibility is refused.*republish once with private visibility, then use litellm_share_artifact/)
   })
 
   it("includes the deployment web UI URL in the setup blurb only when MOYAI_PUBLIC_URL is a usable http(s) URL", () => {

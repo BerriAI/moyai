@@ -1,38 +1,58 @@
 import type { BoardLayout, BoardScope } from "./components/kanbanState"
 
 const settingsSections = [
-  "profile", "profiles", "secrets", "knowledge", "usage", "team", "roles", "members", "teams", "sso", "slack", "microsoft-teams", "git",
-  "cloud-access", "gateway", "harnesses", "sandboxes", "runtime", "memory", "feedback", "telemetry",
+  "profile", "session-preferences", "personal-credentials", "usage", "people-and-access", "connections",
+  "security-privacy", "gateway", "harnesses", "session-execution",
 ] as const
 
 export type SettingsSection = typeof settingsSections[number]
-export type IntegrationCategory = "connectors" | "triggers"
+const connectionProviders = ["github", "gitlab", "slack", "microsoft-teams", "onepassword"] as const
+export type ConnectionProvider = typeof connectionProviders[number]
+const peopleAccessTabs = ["users", "team-members", "teams", "roles", "sso"] as const
+export type PeopleAccessTab = typeof peopleAccessTabs[number]
+
+export type SettingsRoute = { tab: "settings"; section: SettingsSection; provider?: ConnectionProvider; workspace?: true; peopleTab?: PeopleAccessTab }
+
+export type CustomizationRoute =
+  | { tab: "customizations"; section: "knowledge" | "mcp"; q: string }
+  | { tab: "customizations"; section: "skills"; skillName: string | null; q: string }
 
 export type AppRoute =
   | { tab: "sessions"; sessionId: string | null }
-  | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; agent: string | null }
+  | { tab: "board"; scope: BoardScope; layout: BoardLayout; q: string; harnessId: string | null }
   | { tab: "bots"; q: string; outcomeId: string | null; archived: boolean }
   | { tab: "artifacts"; artifactId: string | null; q: string }
-  | { tab: "skills"; skillName: string | null; q: string }
-  | { tab: "integrations"; category: IntegrationCategory; q: string }
-  | { tab: "settings"; section: SettingsSection }
+  | CustomizationRoute
+  | SettingsRoute
 
 export type NavTab = AppRoute["tab"]
 
 export function defaultRoute(tab: NavTab): AppRoute {
   switch (tab) {
     case "sessions": return { tab, sessionId: null }
-    case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", agent: null }
+    case "board": return { tab, scope: { kind: "all" }, layout: "board", q: "", harnessId: null }
     case "bots": return { tab, q: "", outcomeId: null, archived: false }
     case "artifacts": return { tab, artifactId: null, q: "" }
-    case "skills": return { tab, skillName: null, q: "" }
-    case "integrations": return { tab, category: "connectors", q: "" }
+    case "customizations": return { tab, section: "knowledge", q: "" }
     case "settings": return { tab, section: "profile" }
   }
 }
 
+/** Workspace apps the caller may configure: `true` for every app (Admin), `false` for none, or a granted subset. */
+export type WorkspaceApps = boolean | ReadonlySet<ConnectionProvider>
+
+/** Whether `apps` covers `provider`, or any workspace app when no provider is given. */
+export function canManageWorkspaceApp(apps: WorkspaceApps, provider?: ConnectionProvider): boolean {
+  if (typeof apps === "boolean") return apps
+  return provider ? apps.has(provider) : apps.size > 0
+}
+
 export function resolveSettingsSection(section: SettingsSection, visible: readonly SettingsSection[]): SettingsSection {
   return visible.includes(section) ? section : "profile"
+}
+
+function connectionsRoute(provider?: ConnectionProvider, workspace?: boolean): AppRoute {
+  return { tab: "settings", section: "connections", ...(provider && { provider, ...((workspace || provider === "onepassword") && { workspace: true }) }) }
 }
 
 function decodeSegment(segment: string | undefined): string | null {
@@ -45,27 +65,60 @@ function decodeSegment(segment: string | undefined): string | null {
   }
 }
 
-export function parseAppRoute(pathname: string, search = ""): AppRoute {
-  const [, page, segment] = /^\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname) ?? []
+function isOnePasswordLocator(value: string | null): boolean {
+  return /^(?:shared[-_ ]+)?(?:one|1)[-_ ]?password(?:[-_ ]+(?:vaults|connection))?$/i.test(value ?? "")
+}
+
+function hasOnePasswordHash(hash: string | undefined): boolean {
+  return isOnePasswordLocator(decodeSegment(hash?.slice(1)))
+}
+
+export function parseAppRoute(pathname: string, search = "", hash = ""): AppRoute {
   const params = new URLSearchParams(search)
   const q = params.get("q") ?? ""
+  const customization = /^\/customizations(?:\/(knowledge|skills|mcp)(?:\/([^/]+))?)?\/?$/.exec(pathname)
+  if (customization) {
+    const [, section, detail] = customization
+    if (section === "skills") return skillRoute(detail, q)
+    if (!detail) return { tab: "customizations", section: section === "mcp" ? "mcp" : "knowledge", q }
+  }
+  const [, page, segment] = /^\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname) ?? []
   switch (page) {
     case "sessions": return { tab: page, sessionId: decodeSegment(segment)?.trim() || null }
     case "settings": {
       const segmentValue = decodeSegment(segment)
-      // Keep old links working: session defaults moved onto the Harnesses page, GitHub and GitLab share one Git page.
+      if (segmentValue === "knowledge") return { tab: "customizations", section: "knowledge", q }
+      if (segmentValue === "automation-triggers") return defaultRoute("bots")
+      if (isOnePasswordLocator(segmentValue) || (
+        segmentValue !== null && ["security-privacy", "secrets", "personal-credentials", "cloud-access", "telemetry"].includes(segmentValue) &&
+        (hasOnePasswordHash(hash) || [...params.keys()].some(isOnePasswordLocator) ||
+          ["provider", "tab", "section"].some(key => isOnePasswordLocator(params.get(key)))
+        )
+      )) return connectionsRoute("onepassword")
+      const legacyProvider = connectionProviders.find(provider => provider === segmentValue)
+      if (segmentValue === "connections" || segmentValue === "git" || legacyProvider) {
+        const provider = legacyProvider ?? (segmentValue === "git" ? "github" : connectionProviders.find(value => value === params.get("provider")))
+        return connectionsRoute(provider, !!legacyProvider || segmentValue === "git" || params.get("view") !== "account")
+      }
+      const legacyPeopleTab = segmentValue === "members" ? "users" : segmentValue === "team" ? "team-members"
+        : segmentValue === "teams" || segmentValue === "roles" || segmentValue === "sso" ? segmentValue : undefined
+      if (legacyPeopleTab || segmentValue === "people-and-access") {
+        const peopleTab = legacyPeopleTab ?? peopleAccessTabs.find(tab => tab === params.get("tab"))
+        return peopleTab ? { tab: page, section: "people-and-access", peopleTab } : { tab: page, section: "people-and-access" }
+      }
       const requested = segmentValue === "session-defaults" ? "harnesses"
-        : segmentValue === "github" || segmentValue === "gitlab" ? "git" : segmentValue
+        : segmentValue === "profiles" ? "session-preferences"
+        : segmentValue === "secrets" ? "personal-credentials"
+        : segmentValue === "cloud-access" || segmentValue === "telemetry" ? "security-privacy"
+        : segmentValue === "runtime" || segmentValue === "sandboxes" ? "session-execution"
+        : segmentValue
       const section = settingsSections.find(value => value === requested) ?? "profile"
       return { tab: page, section }
     }
     case "artifacts": return { tab: page, artifactId: decodeSegment(segment), q }
     // Outcomes used to have their own page; old links open them on the bots page.
     case "outcomes": return { tab: "bots", q: "", outcomeId: decodeSegment(segment), archived: false }
-    case "skills": {
-      const skillName = decodeSegment(segment)
-      return { tab: page, skillName, q: skillName ? "" : q }
-    }
+    case "skills": return skillRoute(segment, q)
   }
   if (!segment) switch (page) {
     case "board": {
@@ -74,14 +127,27 @@ export function parseAppRoute(pathname: string, search = ""): AppRoute {
       const scope: BoardScope = folderId ? { kind: "project", folderId }
         : view === "unassigned" ? { kind: "unassigned" }
         : { kind: "all" }
-      return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, agent: params.get("agent") || null }
+      const harnessId = (params.get("harness") ?? params.get("agent")) || null
+      return { tab: page, scope, layout: params.get("layout") === "list" ? "list" : "board", q, harnessId }
     }
     case "bots": return { tab: page, q, outcomeId: params.get("outcome") || null, archived: params.get("view") === "archived" }
     // Automations moved into each bot's settings.
     case "automations": return defaultRoute("bots")
-    case "integrations": return { tab: page, q, category: params.get("tab") === "triggers" ? "triggers" : "connectors" }
+    case "knowledge": return { tab: "customizations", section: "knowledge", q }
+    case "connections": {
+      const provider = connectionProviders.find(value => value === params.get("provider"))
+      return connectionsRoute(provider, params.get("view") === "workspace")
+    }
+    case "connectors": return { tab: "customizations", section: "mcp", q }
+    case "integrations": return params.get("tab") === "triggers" ? defaultRoute("bots")
+      : params.has("q") || params.get("tab") === "connectors" ? { tab: "customizations", section: "mcp", q } : connectionsRoute()
   }
   return defaultRoute("sessions")
+}
+
+function skillRoute(segment: string | undefined, q: string): CustomizationRoute {
+  const skillName = decodeSegment(segment)
+  return { tab: "customizations", section: "skills", skillName, q: skillName ? "" : q }
 }
 
 const returnParams = ["github", "github_error", "gitlab", "gitlab_error", "slack", "slack_error", "bot_slack", "bot_slack_error", "local", "signin"] as const
@@ -96,22 +162,31 @@ export function appRouteUrl(
   const params = new URLSearchParams()
   switch (route.tab) {
     case "sessions": path = route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/"; break
-    case "settings": if (route.section !== "profile") path += "/" + route.section; break
+    case "settings":
+      if (route.section !== "profile") path += "/" + route.section
+      if (route.section === "connections" && route.provider) {
+        params.set("provider", route.provider)
+        params.set("view", route.workspace || route.provider === "onepassword" ? "workspace" : "account")
+      }
+      if (route.section === "people-and-access" && route.peopleTab) params.set("tab", route.peopleTab)
+      break
     case "artifacts": if (route.artifactId) path += "/" + encodeURIComponent(route.artifactId); break
     case "bots":
       if (route.archived) params.set("view", "archived")
       if (route.outcomeId) params.set("outcome", route.outcomeId)
       break
-    case "skills": if (route.skillName) path += "/" + encodeURIComponent(route.skillName); break
+    case "customizations":
+      path += "/" + route.section
+      if (route.section === "skills" && route.skillName) path += "/" + encodeURIComponent(route.skillName)
+      break
     case "board":
       if (route.scope.kind === "project") params.set("project", route.scope.folderId)
       else if (route.scope.kind === "unassigned") params.set("view", "unassigned")
       if (route.layout === "list") params.set("layout", "list")
       break
-    case "integrations": if (route.category !== "connectors") params.set("tab", route.category); break
   }
-  if ("q" in route && route.q && !(route.tab === "skills" && route.skillName)) params.set("q", route.q)
-  if (route.tab === "board" && route.agent) params.set("agent", route.agent)
+  if ("q" in route && route.q && !(route.tab === "customizations" && route.section === "skills" && route.skillName)) params.set("q", route.q)
+  if (route.tab === "board" && route.harnessId) params.set("harness", route.harnessId)
 
   const currentParams = new URLSearchParams(current?.search)
   for (const name of returnParams) {
@@ -119,24 +194,32 @@ export function appRouteUrl(
     for (const value of currentParams.getAll(name)) params.append(name, value)
   }
   const search = params.toString()
-  return path + (search ? "?" + search : "") + (current?.hash ?? "")
+  const movedOnePassword = route.tab === "settings" && route.section === "connections" &&
+    (!route.provider || route.provider === "onepassword") && hasOnePasswordHash(current?.hash)
+  return path + (search ? "?" + search : "") + (movedOnePassword ? "" : current?.hash ?? "")
 }
 
-export function readAppRoute(location: Pick<Location, "pathname" | "search">, isAdmin: boolean) {
+export function readAppRoute(location: Pick<Location, "pathname" | "search"> & Partial<Pick<Location, "hash">>, workspaceApps: WorkspaceApps) {
   const params = new URLSearchParams(location.search)
   const github = { result: params.get("github"), error: params.get("github_error") }
+  const gitlab = { result: params.get("gitlab"), error: params.get("gitlab_error") }
   const hasGitHubReturn = params.has("github") || params.has("github_error")
-  const slack = isAdmin && (params.has("slack") || params.has("slack_error"))
-  const slackError = slack && !hasGitHubReturn ? params.get("slack_error") || null : null
-  const consumed: ReturnParam[] = ["github", "github_error"]
+  const hasGitLabReturn = params.has("gitlab") || params.has("gitlab_error")
+  const slack = canManageWorkspaceApp(workspaceApps, "slack") && (params.has("slack") || params.has("slack_error"))
+  const slackError = slack && !hasGitHubReturn && !hasGitLabReturn ? params.get("slack_error") || null : null
+  const consumed: ReturnParam[] = ["github", "github_error", "gitlab", "gitlab_error"]
   if (slack) {
     consumed.push("slack")
     if (!slackError) consumed.push("slack_error")
   }
-  const route: AppRoute = hasGitHubReturn ? { tab: "settings", section: "git" }
-    : slack ? { tab: "settings", section: "slack" }
-    : parseAppRoute(location.pathname, location.search)
-  return { route, github, slackError, consumed }
+  const provider = hasGitHubReturn ? "github" : hasGitLabReturn ? "gitlab" : slack ? "slack" : null
+  const requested = provider ? connectionsRoute(provider, provider === "slack" || (provider === "github" &&
+    (github.result === "installed" || (params.has("github_error") && params.get("view") === "workspace"))))
+    : parseAppRoute(location.pathname, location.search, location.hash)
+  const route = requested.tab === "settings" && requested.section === "connections" && requested.workspace &&
+    !canManageWorkspaceApp(workspaceApps, requested.provider)
+    ? connectionsRoute(requested.provider === "onepassword" ? undefined : requested.provider) : requested
+  return { route, github, gitlab, slackError, consumed }
 }
 
 const PENDING_ROUTE_KEY = "moyai:sign-in-route"
@@ -152,7 +235,7 @@ function pendingRoute(path: string): string | null {
   const base = "https://moyai.invalid"
   const url = new URL(path, base)
   if (url.origin !== base) return null
-  const canonical = appRouteUrl(parseAppRoute(url.pathname, url.search), url, ["signin", "local"])
+  const canonical = appRouteUrl(parseAppRoute(url.pathname, url.search, url.hash), url, ["signin", "local"])
   return canonical === "/" ? null : canonical
 }
 
