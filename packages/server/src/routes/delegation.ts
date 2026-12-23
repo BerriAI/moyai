@@ -124,7 +124,7 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
 
     // Available to all active coding sessions with GitHub access configured.
     server.registerTool("open_pull_request", {
-      description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session.",
+      description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work.",
       inputSchema: openPullRequestInputSchema,
     }, async (input) => withSpan("moyai.open_pull_request", { "moyai.pull_request.stage": "validate" }, async span => {
       try {

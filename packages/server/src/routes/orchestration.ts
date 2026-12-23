@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { randomUUID } from "node:crypto"
+import { buffer } from "node:stream/consumers"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
+import { ArtifactPublication, GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
   type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -31,11 +32,15 @@ const MAX_MESSAGE_CHARS = 4000
 const MAX_TOTAL_CHARS = 24000
 const CONVERSATION_KINDS = new Set(["user_message", "assistant_message", "task_result"])
 
+// Bounded so one read_attached_file result can't crowd out the caller's context.
+// A multiple of 3, so base64 chunks concatenate without padding in between.
+export const ATTACHED_FILE_CHUNK_BYTES = 63 * 1024
+
 const ORCHESTRATION_INSTRUCTIONS = [
   "You have access to Moyai platform-level tools filtered by this session's allowed features.",
   "Use list_automations, create_automation, update_automation, run_automation, and delete_automation (when available) to manage standalone scheduled or event-driven automations. Prefer create_automation over schedule_task for recurring or standalone automations, confirm the IANA timezone if unclear, and offer or run run_automation after creating to verify it works.",
   "You can manage child sessions. A turn you start in a child reports its result back to this session automatically when it finishes, so you can end your turn and resume then. Bot children inherit their bot’s instructions and report their first result.",
-  "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, interrupt_session to stop an active turn, and delete_session to remove an idle child.",
+  "Use create_session to spawn a child session with its own sandbox, send_message to steer a running child mid-turn or start its next turn, get_session to check status and get its direct sandbox ACP endpoint, read_session to inspect its transcript, read_attached_file to read files it attached with attach_file (even after its sandbox paused; apply an attached git format-patch with git am instead of redoing the work), interrupt_session to stop an active turn, and delete_session to remove an idle child.",
   "Use list_bots and delegate_to_bot to hand work to configured bots.",
   "Use schedule_task for a requested short-lived follow-up in this session. Return after scheduling. List and cancel tasks in this session only. Never create a recurring task unless requested.",
   "Unlike turn-local shell monitors, schedule_task and watch (when available) survive sandbox restarts. Use schedule_task to check external review bots: pr_comment watches only match registered Moyai collaborators.",
@@ -820,6 +825,45 @@ export function registerOrchestration(
         messages,
         hasMore,
         nextBeforeSeq: hasMore ? earliestSeq : null,
+      })
+    })
+
+    registerTool("read_attached_file", {
+      title: "Read attached file",
+      description: "List the files a session in your scope attached with attach_file, or read one by fileId. Attached files outlive the session's sandbox, so this works while it is paused. Use it to pick up a child's unpushed commits from an attached git format-patch file and apply them with git am instead of redoing the work. Large files come back in chunks: when nextOffset is set, call again with that offset and concatenate the content.",
+      inputSchema: {
+        sessionId: z.string().trim().min(1).describe("Target session id."),
+        fileId: z.string().uuid().optional().describe("Attached file id from the listing. Omit to list the session's attached files."),
+        offset: z.number().int().nonnegative().optional().describe("Byte offset to read from; pass the previous nextOffset."),
+      },
+    }, async ({ sessionId, fileId, offset = 0 }) => {
+      const owned = await store.listSessions(caller.userId)
+      const target = owned.find((s) => s.id === sessionId)
+      if (!target || !canAccessTarget(caller, target, owned, restricted)) {
+        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+      }
+      if (!fileId) {
+        const files = new Map<string, ArtifactPublication & { createdAt: string }>()
+        for (const event of await store.listEvents(target.id)) {
+          const parsed = event.kind === "artifact_published" ? ArtifactPublication.safeParse(event.payload) : undefined
+          if (parsed?.success) files.set(parsed.data.id, { ...parsed.data, createdAt: event.createdAt })
+        }
+        return textResult({ session: summarizeSession(target), files: [...files.values()] })
+      }
+      const meta = ArtifactPublication.safeParse(await store.lastPublication(target.id, "artifact_published", fileId))
+      const file = meta.success ? await store.attachments.readImport(target.id, `artifact:${fileId}`) : undefined
+      if (!meta.success || !file) return textResult({ error: "Attached file not found." }, "orchestration.not_found_or_inaccessible")
+      const bytes = await buffer(file.body)
+      const binary = bytes.includes(0) || !Buffer.from(bytes.toString("utf8"), "utf8").equals(bytes)
+      let end = Math.min(bytes.length, offset + ATTACHED_FILE_CHUNK_BYTES)
+      // Keep UTF-8 chunks on character boundaries so each one decodes cleanly.
+      if (!binary) while (end < bytes.length && end > offset && (bytes[end]! & 0xc0) === 0x80) end--
+      const chunk = bytes.subarray(Math.min(offset, bytes.length), end)
+      return textResult({
+        file: meta.data,
+        offset,
+        ...(binary ? { encoding: "base64", content: chunk.toString("base64") } : { encoding: "utf8", content: chunk.toString("utf8") }),
+        ...(end < bytes.length ? { nextOffset: end } : {}),
       })
     })
 
