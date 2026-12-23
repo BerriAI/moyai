@@ -188,6 +188,20 @@ test("Customizations opens from directly below the sidebar theme toggle, not the
   assert.equal(entry.getAttribute("aria-current"), "page")
 })
 
+test("the avatar menu opens Settings through the sidebar navigation", async t => {
+  const { window, container, renderSidebar } = await sessionView(t)
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "member", signIn: null, mode: "dev" } as const
+  const onSelectTab = t.mock.fn()
+  await renderSidebar({ account, activeTab: "sessions", onSelectTab })
+
+  const avatar = container.querySelector<HTMLButtonElement>('button[aria-label="Account, Alex"]')!
+  await act(() => avatar.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })))
+  const settings = window.document.querySelector<HTMLElement>('[role="menuitem"]')!
+  assert.equal(settings.textContent, "Settings")
+  await act(() => settings.click())
+  assert.deepEqual(onSelectTab.mock.calls.map(call => call.arguments), [["settings"]])
+})
+
 test("the same rail logo collapses and expands the session pane without navigating", async t => {
   const { container, renderSidebar } = await sessionView(t)
   const onToggle = t.mock.fn()
@@ -2329,6 +2343,43 @@ test("Session presets label the runtime as a harness", async t => {
   assert.ok(Array.from(container.querySelectorAll("th")).some(header => header.textContent === "Harness"))
   await act(() => container.querySelector<HTMLButtonElement>("button[aria-label='Edit fast']")!.click())
   assert.ok(document.querySelector("[role='dialog'] button[aria-label='Harness, codex (unavailable)']"))
+})
+
+test("Settings groups the same authorized sections in the sidebar and mobile picker", async t => {
+  const { renderSettings, container, window } = await sessionView(t)
+  const onSelectSection = t.mock.fn()
+  const account = { id: "alex", name: "Alex", email: "alex@example.test", teamId: null, role: "admin", signIn: null, mode: "accounts" } as const
+  const expectedGroups = [
+    ["Personal", "Profile", "Session preferences", "Personal credentials"],
+    ["Workspace", "People & access", "Usage", "Connections"],
+    ["Administration", "Session execution", "Harnesses", "AI Gateway", "Security & privacy"],
+  ]
+  const sidebarGroups = () => [...container.querySelectorAll('.settings-nav [role="group"]')].map(group => [
+    group.getAttribute("aria-label"), ...[...group.querySelectorAll("button")].map(button => button.textContent),
+  ])
+  const picker = () => container.querySelector<HTMLSelectElement>('select[aria-label="Settings section"]')!
+  const pickerGroups = () => [...picker().querySelectorAll("optgroup")].map(group => [
+    group.label, ...[...group.querySelectorAll("option")].map(option => option.textContent),
+  ])
+
+  await renderSettings({ account, section: "profile", onSelectSection })
+  assert.deepEqual(sidebarGroups(), expectedGroups)
+  assert.deepEqual(pickerGroups(), expectedGroups)
+  assert.equal(picker().value, "profile")
+  await act(() => {
+    picker().value = "connections"
+    picker().dispatchEvent(new window.Event("change", { bubbles: true }))
+  })
+  assert.deepEqual(onSelectSection.mock.calls.map(call => call.arguments), [["connections"]])
+
+  await renderSettings({ account, section: "connections", onSelectSection })
+  assert.equal(picker().value, "connections")
+  assert.equal(container.querySelector('header [aria-current="page"]')?.textContent, "Connections")
+
+  await renderSettings({ account: { ...account, role: "member" }, section: "security-privacy", onSelectSection })
+  assert.deepEqual(sidebarGroups(), expectedGroups.slice(0, 2))
+  assert.deepEqual(pickerGroups(), expectedGroups.slice(0, 2))
+  assert.equal(picker().value, "profile")
 })
 
 test("clicking the current People & access sidebar item leaves the tab open", async t => {

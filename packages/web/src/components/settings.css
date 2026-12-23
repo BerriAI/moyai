@@ -4,6 +4,9 @@
 .settings-nav-group { display: grid; gap: 3px; }
 .settings-nav-group h3 { padding: 3px 10px; color: var(--ui-muted); font-size: 12.5px; font-weight: 510; letter-spacing: 0; }
 .settings-nav-group + .settings-nav-group { margin-top: 16px; }
+.settings-mobile-header { display: none; }
+.settings-location { display: flex; align-items: center; gap: 8px; color: var(--ui-muted); font-size: 13px; }
+.settings-location [aria-current] { color: var(--ui-foreground); font-weight: 550; }
 .settings-content { max-width: 940px; }
 .settings-content-wide { max-width: 1240px; }
 .settings-section { display: flex; flex-direction: column; gap: 26px; overflow-wrap: anywhere; }
@@ -84,15 +87,15 @@
 .settings-permissions :is(th, td):not(:first-child) { width: 14%; text-align: center; }
 @media (max-width: 720px) {
   .settings-layout { flex-direction: column; }
-  .settings-nav header, .settings-nav button svg { display: none; }
-  .settings-nav, .settings-nav.collapsed {
-    display: flex; flex-flow: row wrap; gap: 2px; width: 100%; padding: 0 10px;
-    max-height: 35dvh; background: none;
+  .settings-nav, .settings-location { display: none; }
+  .settings-mobile-header {
+    display: block; flex: none; padding: 0 var(--ui-gutter) 12px;
+    border-bottom: 1px solid var(--ui-border);
   }
-  .settings-nav-group { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; width: 100%; }
-  .settings-nav-group + .settings-nav-group { margin-top: 0; }
-  .settings-nav-group h3 { padding-inline: 8px; min-width: 94px; }
-  .settings-nav button { width: auto; padding-inline: 8px; font-size: 13px; }
+  .settings-mobile-header label {
+    display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px;
+    color: var(--ui-muted); font-size: 13px; font-weight: 550;
+  }
 }
 @container management-panel (max-width: 760px) {
   .settings-table:not(.settings-permissions) :is(tbody, tr) { display: flex; }
