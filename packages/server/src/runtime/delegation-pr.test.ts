@@ -584,6 +584,54 @@ it("traces MCP pull request failures before push and on push conflict without ch
   assert.equal(pushBodies.length, 3)
 })
 
+it("explains how to supply the pull request checkout path and commit SHA over MCP", async t => {
+  const { config, sessions, run, store, pushBodies, runnerServer } = await setup()
+  const app = Fastify()
+  registerDelegation(app, config, store, sessions)
+  t.after(async () => { await app.close(); runnerServer.close() })
+  const { token, url } = internalMcpAccess(config, "delegation", {
+    repositories: [prInput.repository],
+    runId: run.id, sessionId: run.sessionId, userId: run.initiatorUserId ?? null,
+    sandboxId: run.sandboxId, writerEpoch: run.writerEpoch,
+  })
+  const call = async (args: Record<string, unknown>) => {
+    const response = await app.inject({
+      method: "POST", url: new URL(url).pathname,
+      headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+      payload: { id: 1, jsonrpc: "2.0", method: "tools/call", params: { name: "open_pull_request", arguments: args } },
+    })
+    assert.equal(response.statusCode, 200)
+    return response.json().result
+  }
+
+  const invalid = await call({ ...prInput, path: undefined, commit: "abc1234" })
+  assert.equal(invalid.isError, true)
+  assert.equal(invalid.content[0].text, [
+    "MCP error -32602: Input validation error: Invalid arguments for tool open_pull_request: Missing checkout path (use the workspace-relative checkout directory containing .git, e.g. repositories/owner/name) at path",
+    'Expected a full 40- or 64-character lowercase hex SHA (run `git -C <path> rev-parse HEAD` after committing) at commit',
+  ].join("\n"))
+
+  const wrongTypes = await call({ ...prInput, path: 42, commit: 42 })
+  assert.equal(wrongTypes.isError, true)
+  assert.match(wrongTypes.content[0].text, /Expected a string.*workspace-relative checkout directory.*\) at path/)
+  assert.match(wrongTypes.content[0].text, /Expected a string.*git -C <path> rev-parse HEAD.*\) at commit/)
+
+  const emptyPath = await call({ ...prInput, path: "", commit: undefined })
+  assert.equal(emptyPath.isError, true)
+  assert.match(emptyPath.content[0].text, /Expected a nonempty path.*workspace-relative checkout directory/)
+  assert.match(emptyPath.content[0].text, /Missing commit SHA.*git -C <path> rev-parse HEAD/)
+
+  const emptyCommit = await call({ ...prInput, commit: "" })
+  assert.equal(emptyCommit.isError, true)
+  assert.match(emptyCommit.content[0].text, /Empty commit SHA.*git -C <path> rev-parse HEAD/)
+  assert.equal(pushBodies.length, 0)
+
+  const valid = await call(prInput)
+  assert.notEqual(valid.isError, true)
+  assert.equal(valid.content[0].text, "https://github.com/Example/project/pull/42")
+  assert.equal(pushBodies.length, 1)
+})
+
 it("records safe failure reasons for invalid arguments, handoff-required, and pre-MCP rejections", async t => {
   const exporter = new InMemorySpanExporter()
   const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })

@@ -20,11 +20,30 @@ import { actAsGitHubApp, githubToolErrorResult, githubToolFailure, registerGitHu
 const prErrorClasses = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "DatabaseError", "DrizzleQueryError"])
 const prErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "57P01", "53300"])
 const prWriteDenialReasons = new Set(["repo_write_denied", "app_not_installed", "app_missing_contents_write", "user_lacks_push"])
+const prPathGuidance = "the workspace-relative checkout directory containing .git, e.g. repositories/owner/name"
+const prCommitCommand = '`git -C <path> rev-parse HEAD`'
+const prCommitGuidance = `run ${prCommitCommand} after committing`
+const prCommitFormat = "full 40- or 64-character lowercase hex SHA"
 const openPullRequestInputSchema = {
-  path: z.string().min(1).describe("Workspace-relative path to the repository checkout, e.g. repositories/owner/name"),
+  path: z.string({
+    required_error: `Missing checkout path (use ${prPathGuidance})`,
+    invalid_type_error: `Expected a string (use ${prPathGuidance})`,
+  }).min(1, `Expected a nonempty path (use ${prPathGuidance})`).describe(`Use ${prPathGuidance}.`),
   repository: GitRepoName.describe("Repository from .moyai/repositories.json: GitHub owner/name, or GitLab host/group/project"),
   branch: z.string().min(1).describe("Feature branch name (must not be the default branch)"),
-  commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe("HEAD commit SHA to push and open the PR from"),
+  commit: z.string({
+    errorMap: (issue, ctx) => {
+      if (issue.code === "invalid_type") {
+        const reason = ctx.data === undefined ? "Missing commit SHA" : "Expected a string"
+        return { message: `${reason} (${prCommitGuidance})` }
+      }
+      if (issue.code === "invalid_string") {
+        const reason = ctx.data === "" ? "Empty commit SHA, expected" : "Expected"
+        return { message: `${reason} a ${prCommitFormat} (${prCommitGuidance})` }
+      }
+      return { message: ctx.defaultError }
+    },
+  }).regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).describe(`The ${prCommitFormat} of HEAD. After committing, run ${prCommitCommand}.`),
   title: z.string().trim().min(1).max(256).describe("Pull request title"),
   body: z.string().max(65_536).describe("Concise, high-signal pull request description in Markdown: what changed, why, concrete verification proof (before/after, command output, or publicly reachable preview/image links), and any unverified gaps."),
   baseBranch: z.string().trim().min(1).optional().describe("Base branch to merge into (defaults to the repository default branch)"),
