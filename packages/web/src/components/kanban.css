@@ -328,7 +328,7 @@
 }
 
 .kanban-manage-row[data-built-in] > .kanban-col-icon {
-  margin: 0 5px;
+  margin: 0 7px 0 32px;
 }
 
 .kanban-manage-row small {
@@ -358,53 +358,68 @@ input.kanban-manage-name:focus,
 }
 
 .kanban-manage-color {
-  display: inline-grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 28px;
+  padding: 0 6px;
   border-radius: 6px;
+  color: var(--ui-muted);
 }
 
 .kanban-manage-color:hover,
-.kanban-manage-color[aria-expanded="true"] {
+.kanban-manage-color[data-state="open"] {
   background: var(--ui-hover);
 }
 
-.kanban-manage-row .kanban-column-add:disabled {
-  opacity: 0.35;
-  pointer-events: none;
+.kanban-color-menu {
+  min-width: 150px;
 }
 
-.kanban-manage-swatches {
+.kanban-color-menu [role="menuitemradio"] {
   display: flex;
-  flex-basis: 100%;
-  gap: 8px;
-  padding: 4px 2px 6px 34px;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: var(--ui-radius);
+  font-size: 14px;
+  text-transform: capitalize;
+  cursor: pointer;
 }
 
-.kanban-manage-swatches button {
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  background: var(--board-color);
+.kanban-manage-grip {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 28px;
+  color: var(--ui-muted);
+  cursor: grab;
 }
 
-.kanban-manage-swatches button[aria-checked="true"] {
-  outline: 2px solid var(--board-color);
-  outline-offset: 2px;
+.kanban-manage-row[data-dragging] {
+  opacity: 0.45;
+}
+
+.kanban-manage-row[data-drop-target] {
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ui-accent) 6%, transparent);
+  outline: 1px dashed var(--ui-accent);
 }
 
 .kanban-manage-note {
   flex-basis: 100%;
-  padding: 0 2px 4px 34px;
+  padding: 0 2px 4px 70px;
   color: var(--ui-muted);
   font-size: 12.5px;
 }
 
 .kanban-manage-add {
   display: flex;
+  align-items: center;
   gap: 8px;
   margin-top: 12px;
+  padding-left: 26px;
 }
 
 .kanban-manage-add input {
@@ -488,11 +503,11 @@ input.kanban-manage-name:focus,
 }
 
 .kanban-col-icon[data-tone="done"] {
-  color: var(--ui-success);
+  color: var(--ui-accent);
 }
 
 .kanban-col-icon[data-tone="ready"] {
-  color: var(--ui-accent);
+  color: var(--ui-success);
 }
 
 .kanban-column-add {

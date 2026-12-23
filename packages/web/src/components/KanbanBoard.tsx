@@ -2,18 +2,18 @@ import React from "react"
 import { DropdownMenu } from "radix-ui"
 import {
   Archive,
-  ArrowDown,
-  ArrowUp,
   Check,
+  ChevronDown,
   ChevronRight,
+  Circle,
   CircleAlert,
   CircleCheck,
-  CircleDashed,
   CircleDot,
   Clock3,
   Ellipsis,
   Folder,
   FolderInput,
+  GripVertical,
   GitBranch,
   Inbox,
   Layers,
@@ -88,8 +88,36 @@ function ColumnIcon({ id, color, size = 14 }: { id: KanbanTask["column"]; color?
     case "archived":
       return <Archive size={size} className="kanban-col-icon" data-tone="muted" aria-hidden />
     default:
-      return <CircleDashed size={size} className="kanban-col-icon" data-board-color={color} aria-hidden />
+      // A column the user added shows as a solid dot in its colour.
+      return <Circle size={size} fill="currentColor" className="kanban-col-icon" data-board-color={color} aria-hidden />
   }
+}
+
+function ColorMenu({ value, label, disabled, onChange }: {
+  value: BoardColumn["color"]
+  label: string
+  disabled: boolean
+  onChange: (color: BoardColumn["color"]) => void
+}) {
+  return (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger className="kanban-manage-color" aria-label={label} title="Change colour" disabled={disabled}>
+        <ColumnIcon id="custom" color={value} size={14} /><ChevronDown size={12} aria-hidden />
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content className="menu kanban-color-menu" align="start" sideOffset={4} collisionPadding={8}>
+          <DropdownMenu.RadioGroup value={value} onValueChange={color => onChange(color as BoardColumn["color"])}>
+            {BoardColumnColorSchema.options.map(color => (
+              <DropdownMenu.RadioItem key={color} value={color}>
+                <ColumnIcon id="custom" color={color} size={14} /><span>{color}</span>
+                {color === value && <Check size={13} className="kanban-menu-end" aria-hidden />}
+              </DropdownMenu.RadioItem>
+            ))}
+          </DropdownMenu.RadioGroup>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  )
 }
 
 function ManageColumnsDialog({ open, onOpenChange, boardColumns, onChanged }: {
@@ -98,19 +126,26 @@ function ManageColumnsDialog({ open, onOpenChange, boardColumns, onChanged }: {
   boardColumns: BoardColumn[]
   onChanged: () => Promise<void>
 }) {
+  const colors = BoardColumnColorSchema.options
   const [name, setName] = React.useState("")
+  const [color, setColor] = React.useState<BoardColumn["color"]>()
   const [names, setNames] = React.useState<Record<string, string>>({})
-  const [colorFor, setColorFor] = React.useState<string | null>(null)
   const [deleting, setDeleting] = React.useState<string | null>(null)
+  const [dragged, setDragged] = React.useState<string | null>(null)
+  const [dropOn, setDropOn] = React.useState<string | null>(null)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState("")
+  // Until the user picks one, a new column is offered the colour the server would give it.
+  const newColor = color ?? colors[boardColumns.length % colors.length]
 
   React.useEffect(() => {
     if (!open) return
     setName("")
+    setColor(undefined)
     setNames({})
-    setColorFor(null)
     setDeleting(null)
+    setDragged(null)
+    setDropOn(null)
     setBusy(false)
     setError("")
   }, [open])
@@ -145,17 +180,44 @@ function ManageColumnsDialog({ open, onOpenChange, boardColumns, onChanged }: {
 
   return (
     <ManagementDialog open={open} onOpenChange={next => { if (!busy) onOpenChange(next) }} title="Manage columns"
-      description="Your own columns show on your board in every project, between In review and Done."
+      description="Your own columns show on your board in every project, between In review and Done. Drag them to reorder."
       footer={<Button onClick={() => onOpenChange(false)} disabled={busy}>Done</Button>}>
       <ul className="kanban-manage-list">
         {PRIMARY_COLUMNS.slice(0, -1).map(builtIn)}
         {boardColumns.map((column, index) => (
-          <li className="kanban-manage-row" key={column.id}>
-            <button type="button" className="kanban-manage-color" aria-label={`Colour for ${column.name}`}
-              aria-expanded={colorFor === column.id} title="Change colour"
-              onClick={() => setColorFor(current => current === column.id ? null : column.id)}>
-              <ColumnIcon id={column.id} color={column.color} size={16} />
-            </button>
+          <li className="kanban-manage-row" key={column.id}
+            data-dragging={dragged === column.id || undefined}
+            data-drop-target={dropOn === column.id && dragged !== column.id || undefined}
+            onDragOver={event => {
+              if (!dragged || dragged === column.id) return
+              event.preventDefault()
+              event.dataTransfer.dropEffect = "move"
+              setDropOn(column.id)
+            }}
+            onDragLeave={event => {
+              if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+                setDropOn(current => current === column.id ? null : current)
+              }
+            }}
+            onDrop={event => {
+              event.preventDefault()
+              const id = dragged
+              setDragged(null)
+              setDropOn(null)
+              if (id && id !== column.id) void change(() => api.moveBoardColumn(id, index))
+            }}>
+            <span className="kanban-manage-grip" draggable={!busy} title="Drag to reorder" aria-label={`Drag ${column.name} to reorder`}
+              onDragStart={event => {
+                setDragged(column.id)
+                event.dataTransfer.effectAllowed = "move"
+                event.dataTransfer.setData("text/plain", column.name)
+                if (event.currentTarget.parentElement) event.dataTransfer.setDragImage(event.currentTarget.parentElement, 12, 18)
+              }}
+              onDragEnd={() => { setDragged(null); setDropOn(null) }}>
+              <GripVertical size={14} aria-hidden />
+            </span>
+            <ColorMenu value={column.color} label={`Colour for ${column.name}`} disabled={busy}
+              onChange={next => { if (next !== column.color) void change(() => api.colorBoardColumn(column.id, next)) }} />
             <input className="kanban-manage-name" aria-label={`Name for ${column.name}`} maxLength={80} disabled={busy}
               value={names[column.id] ?? column.name}
               onChange={event => setNames(current => ({ ...current, [column.id]: event.target.value }))}
@@ -165,28 +227,11 @@ function ManageColumnsDialog({ open, onOpenChange, boardColumns, onChanged }: {
               <Button size="sm" variant="destructive" disabled={busy}
                 onClick={() => void change(() => api.deleteBoardColumn(column.id)).then(() => setDeleting(null))}>Delete</Button>
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => setDeleting(null)}>Cancel</Button>
-            </> : <>
-              <button type="button" className="kanban-column-add" aria-label={`Move ${column.name} up`} title="Move up"
-                disabled={busy || index === 0} onClick={() => void change(() => api.moveBoardColumn(column.id, -1))}>
-                <ArrowUp size={14} />
-              </button>
-              <button type="button" className="kanban-column-add" aria-label={`Move ${column.name} down`} title="Move down"
-                disabled={busy || index === boardColumns.length - 1} onClick={() => void change(() => api.moveBoardColumn(column.id, 1))}>
-                <ArrowDown size={14} />
-              </button>
+            </> : (
               <button type="button" className="kanban-column-add" aria-label={`Delete ${column.name}`} title="Delete column"
                 disabled={busy} onClick={() => setDeleting(column.id)}>
                 <Trash2 size={14} />
               </button>
-            </>}
-            {colorFor === column.id && (
-              <div className="kanban-manage-swatches" role="radiogroup" aria-label={`Colour for ${column.name}`}>
-                {BoardColumnColorSchema.options.map(color => (
-                  <button type="button" key={color} role="radio" aria-checked={color === column.color} aria-label={color}
-                    title={color} data-board-color={color} disabled={busy}
-                    onClick={() => void change(() => api.colorBoardColumn(column.id, color))} />
-                ))}
-              </div>
             )}
             {deleting === column.id && <p className="kanban-manage-note">Its sessions return to the stage their state implies.</p>}
           </li>
@@ -195,8 +240,12 @@ function ManageColumnsDialog({ open, onOpenChange, boardColumns, onChanged }: {
       </ul>
       <form className="kanban-manage-add" onSubmit={event => {
         event.preventDefault()
-        if (name.trim()) void change(() => api.saveBoardColumn(name.trim())).then(saved => { if (saved) setName("") })
+        if (!name.trim()) return
+        void change(() => api.addBoardColumn(name.trim(), newColor)).then(saved => {
+          if (saved) { setName(""); setColor(undefined) }
+        })
       }}>
+        <ColorMenu value={newColor} label="Colour for the new column" disabled={busy} onChange={setColor} />
         <input aria-label="New column name" value={name} maxLength={80} disabled={busy} placeholder="New column, e.g. Waiting on customer"
           onChange={event => setName(event.target.value)} />
         <Button type="submit" variant="secondary" disabled={busy || !name.trim()}><Plus size={14} />Add column</Button>

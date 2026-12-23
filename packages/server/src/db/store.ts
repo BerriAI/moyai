@@ -217,11 +217,11 @@ export interface Store {
   moveSession(userId: string, id: string, folderId: string | null): Promise<boolean>
   /** A user's own board columns, in board order. */
   listBoardColumns(userId: string): Promise<BoardColumn[]>
-  /** A new column takes the next colour in the palette. */
-  saveBoardColumn(userId: string, name: string, id?: string): Promise<BoardColumn | null>
+  /** A new column without a colour takes the next one in the palette. */
+  saveBoardColumn(userId: string, name: string, id?: string, color?: BoardColumn["color"]): Promise<BoardColumn | null>
   colorBoardColumn(userId: string, id: string, color: BoardColumn["color"]): Promise<boolean>
-  /** Moves a column one place left (-1) or right (1). */
-  moveBoardColumn(userId: string, id: string, offset: -1 | 1): Promise<boolean>
+  /** Moves a column to a zero-based place among the user's own columns. */
+  moveBoardColumn(userId: string, id: string, position: number): Promise<boolean>
   /** Sessions in a deleted column return to the stage their state implies. */
   deleteBoardColumn(userId: string, id: string): Promise<boolean>
   listSessions(userId?: string, options?: { sidebar: boolean }): Promise<Session[]>
@@ -1313,14 +1313,14 @@ export class PostgresStore implements Store {
     return !!result.rowCount
   }
 
-  async saveBoardColumn(userId: string, name: string, id?: string) {
+  async saveBoardColumn(userId: string, name: string, id?: string, color?: BoardColumn["color"]) {
     try {
       const colors = BoardColumnColorSchema.options
       const { rows } = await this.db.execute<BoardColumn>(id
         ? sql`UPDATE board_columns SET name = ${name} WHERE id = ${id} AND user_id = ${userId} RETURNING id, name, color`
         : sql`INSERT INTO board_columns (id, user_id, name, position, color)
             SELECT ${randomUUID()}::text, ${userId}::text, ${name}::text, COALESCE(MAX(position), -1) + 1,
-              (${sql.raw(`ARRAY['${colors.join("','")}']`)})[(COUNT(*) % ${colors.length}::int + 1)::int]
+              COALESCE(${color ?? null}::text, (${sql.raw(`ARRAY['${colors.join("','")}']`)})[(COUNT(*) % ${colors.length}::int + 1)::int])
             FROM board_columns WHERE user_id = ${userId} RETURNING id, name, color`)
       if (rows.length) await this.notifyUserSessions(this.db, userId)
       return rows[0] ?? null
@@ -1330,17 +1330,15 @@ export class PostgresStore implements Store {
     }
   }
 
-  async moveBoardColumn(userId: string, id: string, offset: -1 | 1) {
+  async moveBoardColumn(userId: string, id: string, position: number) {
     return this.db.transaction(async tx => {
       const ids = (await tx.execute<{ id: string }>(sql`SELECT id FROM board_columns
         WHERE user_id = ${userId} ORDER BY position, id FOR UPDATE`)).rows.map(row => row.id)
       const from = ids.indexOf(id)
       if (from < 0) return false
-      const to = from + offset
-      if (to < 0 || to >= ids.length) return true
-      ids.splice(to, 0, ...ids.splice(from, 1))
-      for (const [position, columnId] of ids.entries()) {
-        await tx.execute(sql`UPDATE board_columns SET position = ${position} WHERE id = ${columnId}`)
+      ids.splice(Math.min(position, ids.length - 1), 0, ...ids.splice(from, 1))
+      for (const [place, columnId] of ids.entries()) {
+        await tx.execute(sql`UPDATE board_columns SET position = ${place} WHERE id = ${columnId}`)
       }
       await this.notifyUserSessions(tx, userId)
       return true
@@ -2555,25 +2553,23 @@ export class MemoryStore implements Store {
     return true
   }
 
-  async saveBoardColumn(userId: string, name: string, id?: string) {
+  async saveBoardColumn(userId: string, name: string, id?: string, color?: BoardColumn["color"]) {
     const columns = this.boardColumns.get(userId) ?? []
     const current = id ? columns.find(column => column.id === id) : undefined
     if ((id && !current) || columns.some(column => column.name === name && column.id !== id)) return null
     const colors = BoardColumnColorSchema.options
-    const column = { id: id ?? randomUUID(), name, color: current?.color ?? colors[columns.length % colors.length] }
+    const column = { id: id ?? randomUUID(), name, color: current?.color ?? color ?? colors[columns.length % colors.length] }
     if (current) current.name = name
     else this.boardColumns.set(userId, [...columns, { ...column, userId }])
     this.notifyUserSessions(userId)
     return column
   }
 
-  async moveBoardColumn(userId: string, id: string, offset: -1 | 1) {
+  async moveBoardColumn(userId: string, id: string, position: number) {
     const columns = this.boardColumns.get(userId) ?? []
     const from = columns.findIndex(column => column.id === id)
     if (from < 0) return false
-    const to = from + offset
-    if (to < 0 || to >= columns.length) return true
-    columns.splice(to, 0, ...columns.splice(from, 1))
+    columns.splice(Math.min(position, columns.length - 1), 0, ...columns.splice(from, 1))
     this.notifyUserSessions(userId)
     return true
   }

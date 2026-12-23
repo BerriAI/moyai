@@ -209,24 +209,21 @@ export function registerSessionRoutes(
       async handler(request, reply) {
         const user = getRequestUser(request, config)
         if (!user) return reply.status(401).send({ error: "Not authenticated" })
-        const rename = z.object({ name }).strict()
-        const input = method === "POST" ? rename.parse(request.body)
-          : z.union([rename, z.object({ move: z.union([z.literal(-1), z.literal(1)]) }).strict(),
-            z.object({ color: BoardColumnColorSchema }).strict()]).parse(request.body)
         const { id } = request.params as { id?: string }
-        if ("move" in input) {
-          if (!id || !await store.moveBoardColumn(user.id, id, input.move)) {
-            return reply.code(404).send({ error: "Column not found" })
+        let column
+        if (!id) {
+          const input = z.object({ name, color: BoardColumnColorSchema.optional() }).strict().parse(request.body)
+          column = await store.saveBoardColumn(user.id, input.name, undefined, input.color)
+        } else {
+          const input = z.union([z.object({ name }).strict(), z.object({ position: z.number().int().min(0) }).strict(),
+            z.object({ color: BoardColumnColorSchema }).strict()]).parse(request.body)
+          if (!("name" in input)) {
+            const found = "position" in input ? await store.moveBoardColumn(user.id, id, input.position)
+              : await store.colorBoardColumn(user.id, id, input.color)
+            return found ? { ok: true } : reply.code(404).send({ error: "Column not found" })
           }
-          return { ok: true }
+          column = await store.saveBoardColumn(user.id, input.name, id)
         }
-        if ("color" in input) {
-          if (!id || !await store.colorBoardColumn(user.id, id, input.color)) {
-            return reply.code(404).send({ error: "Column not found" })
-          }
-          return { ok: true }
-        }
-        const column = await store.saveBoardColumn(user.id, input.name, id)
         if (!column) return reply.code(409).send({ error: "Column name already in use or column no longer available." })
         return { column }
       },

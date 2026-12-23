@@ -356,8 +356,11 @@ export const api = {
   saveBoardColumn: (name: string, id?: string) => req<{ column: BoardColumn }>(
     id ? `/api/board-columns/${encodeURIComponent(id)}` : "/api/board-columns",
     { method: id ? "PATCH" : "POST", body: JSON.stringify({ name }) }),
-  moveBoardColumn: (id: string, move: -1 | 1) => req<{ ok: true }>(
-    `/api/board-columns/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ move }) }),
+  addBoardColumn: (name: string, color: BoardColumn["color"]) => req<{ column: BoardColumn }>(
+    "/api/board-columns", { method: "POST", body: JSON.stringify({ name, color }) }),
+  // The position counts only the user's own columns, from zero.
+  moveBoardColumn: (id: string, position: number) => req<{ ok: true }>(
+    `/api/board-columns/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ position }) }),
   colorBoardColumn: (id: string, color: BoardColumn["color"]) => req<{ ok: true }>(
     `/api/board-columns/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ color }) }),
   deleteBoardColumn: (id: string) => req<{ ok: true }>(`/api/board-columns/${encodeURIComponent(id)}`, { method: "DELETE" }),
