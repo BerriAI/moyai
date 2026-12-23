@@ -401,6 +401,7 @@ export const api = {
   openPullRequest: (id: string, input: OpenSessionPullRequest) =>
     req<{ url: string }>(`/api/sessions/${id}/pull-requests`, { method: "POST", body: JSON.stringify(input) }),
   discardUpload: (id: string) => req<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  openDot: () => req<{ id: string }>("/api/dot", { method: "POST", body: "{}" }),
   createSession: (body: {
     title?: string
     prompt?: string

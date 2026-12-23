@@ -176,7 +176,7 @@ test("Customizations opens from directly below the sidebar theme toggle, not the
 
   const main = container.querySelector('nav[aria-label="Main navigation"]')!
   assert.deepEqual([...main.querySelectorAll(".rail-button")].map(button => button.getAttribute("aria-label")),
-    ["Sessions", "Board", "All Bots"])
+    ["Sessions", "alex-dot", "Board", "All Bots"])
   const theme = container.querySelector('footer button[aria-label="Light mode"]')
   assert.ok(theme)
   const entry = container.querySelector<HTMLButtonElement>('footer button[aria-label="Customizations"]')

@@ -36,7 +36,8 @@ import type { SkillsHub } from "../gateway/skills.js"
 import type { SlackWorkspace } from "../slack/workspace.js"
 import type { AgentChatRegistry } from "../agentchat/registry.js"
 import { isEventCursor, PARTICIPATED_LIMIT, type SessionOrchestrator } from "../runtime/lifecycle.js"
-import { getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
+import { isDotSession } from "@moyai/shared"
+import { actingUser, getRequestUser, type Authenticator, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
 import { PostHogFeedback } from "../posthog-feedback.js"
 import { pullRequestApprovalId } from "../credentials/github.js"
@@ -161,6 +162,9 @@ export function registerSessionRoutes(
     const user = getRequestUser(request, config)
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const session = sessionId && await store.getSession(sessionId)
+    if (session && isDotSession(session) && (actingUser(request) || session.userId !== user.id)) {
+      return reply.status(404).send({ error: "Session not found" })
+    }
     if (session && session.userId !== user.id && participantRoutes.has(`${request.method === "HEAD" ? "GET" : request.method} ${path}`)
       && await isParticipant(user, session)) return
     if (!session || session.userId !== user.id || (path.endsWith("/uploads/:fileId") && session.teamId !== user.teamId)) {
@@ -256,7 +260,7 @@ export function registerSessionRoutes(
     const [owned, shared, folders] = await Promise.all([
       store.listSessions(user.id, { sidebar: true }), sharedSessions(user), store.listFolders(user.id),
     ])
-    const sessions = await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions]))
+    const sessions = await attachCheckIns(user, await attachGoals([...owned, ...shared.sessions].filter(s => !isDotSession(s) || (!actingUser(request) && s.userId === user.id))))
     return { folders, sessions: sessions.map(session => ({ ...session, sandboxEndpoint: null })),
       // Slack was slow about these. The client asks again shortly.
       ...(shared.pending.length && { sharedPending: shared.pending }) }
@@ -362,6 +366,19 @@ export function registerSessionRoutes(
     reply.raw.on("close", close)
 
     return reply
+  })
+
+  app.post("/api/dot", async (request, reply) => {
+    const user = getRequestUser(request, config)
+    if (!user) return reply.code(401).send({ error: "Not authenticated" })
+    if (actingUser(request)) return reply.code(403).send({ error: "Open your Dot in the web app" })
+    const first = user.name.trim().split(/[\s@]+/)[0]?.toLowerCase()
+    const session = await orchestrator.createSession({
+      conversation: { key: `dot:${JSON.stringify([user.id, user.teamId])}` },
+      userId: user.id, teamId: user.teamId, isAdmin: user.role === "admin",
+      title: first ? `${first}-dot` : "My Dot", titleEdited: true,
+    })
+    return { id: session.id }
   })
 
   app.post("/api/sessions", async (request, reply) => {
@@ -830,7 +847,10 @@ export function registerSessionRoutes(
     if (!user) return reply.status(401).send({ error: "Not authenticated" })
     const query = request.query as { sessionId?: string }
     const approvals = await store.listApprovals(query.sessionId)
-    const owned = new Set((await store.listSessions(user.id)).map((session) => session.id))
+    // Other sessions acting as the owner must not read a Dot's approvals.
+    const acting = actingUser(request)
+    const owned = new Set((await store.listSessions(user.id))
+      .filter((session) => !acting || !isDotSession(session)).map((session) => session.id))
     return { approvals: approvals.filter((approval) => owned.has(approval.sessionId)) }
   })
 
