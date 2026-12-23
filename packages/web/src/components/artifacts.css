@@ -80,6 +80,40 @@
 .artifact-viewer > article { padding: 32px; overflow: auto; overflow-wrap: anywhere; width: min(100%, 840px); margin-inline: auto; }
 .artifact-viewer > :is(p, .management-error) { margin: 24px; }
 .workspace .artifact-viewer { border-left: 1px solid var(--ui-border); }
+/* Comments sit beside the page and cover it on narrow screens. */
+.artifact-viewer { position: relative; }
+.artifact-viewer[data-comments] { padding-inline-end: min(360px, 100%); }
+.artifact-comments {
+  position: absolute; inset-block: 0; inset-inline-end: 0; width: min(360px, 100%); display: flex; flex-direction: column;
+  background: var(--ui-background); border-inline-start: 1px solid var(--ui-border); font-size: 13px;
+}
+@media (max-width: 720px) {
+  .artifact-viewer[data-comments] { padding-inline-end: 0; }
+  .artifact-comments { width: 100%; border-inline-start: none; }
+}
+.artifact-comments > header { display: flex; align-items: center; gap: 4px; padding: 10px 14px; border-bottom: 1px solid var(--ui-border); }
+.artifact-comments > header strong { flex: 1; }
+.artifact-comments > .management-error { margin: 10px 14px 0; }
+.artifact-comment-tabs { display: flex; gap: 4px; padding: 8px 14px 0; }
+.artifact-comment-tabs button { padding: 4px 8px; border-radius: 6px; color: var(--ui-muted); cursor: pointer; }
+.artifact-comment-tabs button[aria-selected="true"] { background: var(--ui-subtle); color: var(--ui-foreground); font-weight: 600; }
+.artifact-comment-threads { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 10px 14px; list-style: none; display: flex; flex-direction: column; gap: 10px; }
+.artifact-comment-threads > li { border: 1px solid var(--ui-border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.artifact-comment-threads > .artifact-comment-empty { border: none; padding: 16px 0; color: var(--ui-muted); text-align: center; }
+.artifact-comment-threads blockquote { margin: 0; padding-inline-start: 8px; border-inline-start: 2px solid var(--ui-border); color: var(--ui-muted); overflow-wrap: anywhere; }
+.artifact-comment > div { display: flex; align-items: center; gap: 6px; min-height: 24px; }
+.artifact-comment strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.artifact-comment time { flex: 1; color: var(--ui-muted); font-size: 12px; white-space: nowrap; }
+.artifact-comment p { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.artifact-comment .artifact-comment-deleted { color: var(--ui-muted); font-style: italic; }
+.artifact-comment-actions { display: flex; gap: 4px; }
+.artifact-comment-draft { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.artifact-comment-draft > div { display: flex; gap: 4px; }
+.artifact-comments > .artifact-comment-draft { padding: 10px 14px; border-top: 1px solid var(--ui-border); }
+.artifact-comment-draft textarea {
+  width: 100%; resize: vertical; padding: 8px; border: 1px solid var(--ui-border); border-radius: 6px;
+  background: var(--ui-background); color: inherit; font: inherit;
+}
 .workspace:has(.artifact-viewer) { grid-template-columns: minmax(345px, 1fr) minmax(0, var(--side-width, 62%)); }
 @media (max-width: 1000px) {
   .workspace:has(.artifact-viewer) { grid-template-columns: minmax(0, 1fr); }
