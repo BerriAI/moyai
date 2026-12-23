@@ -6,7 +6,7 @@ import { context, SpanKind, SpanStatusCode, trace, type Span } from "@openteleme
 import { SandboxApiException } from "@alibaba-group/opensandbox"
 import { Agent } from "undici"
 import { CredentialBroker } from "../credentials/broker.js"
-import { activeCredentialGrant, runPrincipal } from "../credentials/grants.js"
+import { activeCredentialGrant, automationTurn, runPrincipal } from "../credentials/grants.js"
 import type { TurnActor, WorkspaceTools } from "../credentials/slack.js"
 import {
   CHECKPOINT_UPLOAD_MARGIN_MS,
@@ -2134,9 +2134,10 @@ export class SessionOrchestrator {
     // An automation's task turn has a principal only when it acts as its
     // creator, and then holds the tools of the creator's own turn.
     const allowTools = !!userId && (interactive || automation) && (!session.botId || policy?.canUseTools(userId) === true)
-    // Only the admitted task turn gets this grant. A result notification or
-    // later session wake must not inherit the automation's authority.
-    const taskMcp = session.taskKey === run.operationKey && (automation || delegateMcp)
+    // Only the admitted task turn gets this grant, plus an automation's
+    // continuation after a child it started reports back. Any other result
+    // notification or session wake must not inherit the task's authority.
+    const taskMcp = (automationTurn(run, session) || (session.taskKey === run.operationKey && delegateMcp))
       && (!session.botId || policy?.isOwnedBy(run.initiatorUserId) === true)
     // A turn a parent started in a child session keeps the parent turn's owner
     // MCP grant: orchestration marks those runs with taskOrigin.delegateMcp
@@ -3632,12 +3633,20 @@ export class SessionOrchestrator {
       JSON.stringify({ taskId: result.taskId, status: result.status, text: sliceTailSafe(String(result.text ?? ""), 16_000) }),
     ].join("\n\n")
     // A child result is untrusted input. Only a new owner message may
-    // authorize personal tools, even when resuming a private chat.
+    // authorize personal tools, even when resuming a private chat. The one
+    // exception is an automation without a bot: nobody is there to send that
+    // message, and its task turn already reads outside text as its creator,
+    // so the result of a child that task turn started continues the same job.
+    const taskRun = parent.automationId && !parent.botId && parent.taskKey && parentRunId
+      ? await store.getRun(parentRunId) : undefined
+    const creator = taskRun?.sessionId === parent.id && taskRun.operationKey === parent.taskKey
+      && taskRun.initiatorSource === "automation" && taskRun.initiatorUserId === parent.userId
+      ? { source: "automation" as const, userId: parent.userId } : undefined
     try {
       return await this.enqueueTurn(store, parent, {
         sessionId: parent.id, userId: parent.userId, operationKey, prompt, followup: true, interactive: false,
         ...(continuation && { message: continuation.message, onQueued: continuation.onQueued }),
-      })
+      }, undefined, undefined, creator)
     } catch (error) {
       if (!(error instanceof HarnessDisabledError)) throw error
     }
