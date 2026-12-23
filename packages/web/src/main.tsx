@@ -16,7 +16,7 @@ import { KanbanBoard } from "./components/KanbanBoard"
 import { resolveBoardRoute, type BoardScope } from "./components/kanbanState"
 import { goalStateLabel, type OrganizationAction } from "./components/SessionHistory"
 import { SidebarLogo } from "./brand"
-import { ArtifactLibrary } from "./components/Artifacts"
+import { ArtifactLibrary } from "./components/ArtifactLibrary"
 import { KnowledgePanel } from "./components/KnowledgeSettings"
 import { Customizations } from "./components/Customizations"
 import { SkillsPanel } from "./components/Skills"
@@ -1069,9 +1069,7 @@ function App({ account, onAccountChange }: {
             onDeleteSession={setBoardDeleting}
           />
         )}
-        {route.tab === "artifacts" && <ArtifactLibrary id={route.artifactId} query={route.q}
-          open={artifactId => navigate({ ...route, artifactId })}
-          search={q => navigate({ ...route, q }, { replace: true })} />}
+        {route.tab === "artifacts" && <ArtifactLibrary route={route} navigate={navigate} />}
         {route.tab === "customizations" && (
           <Customizations section={route.section} hasAccount={Boolean(account)} skillsEnabled={account?.skillsEnabled}>
             {route.section === "knowledge" && account && <KnowledgePanel key={account.id} query={route.q}

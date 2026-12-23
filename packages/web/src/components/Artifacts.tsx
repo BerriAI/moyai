@@ -1,30 +1,22 @@
 import React from "react"
 import { api } from "../v2-api"
-import { ArrowLeft, ArrowUpRight, Check, ChevronLeft, ChevronRight, FileDown, FileText, Link, RefreshCw, X } from "lucide-react"
+import { ArrowLeft, ArrowUpRight, Check, ChevronLeft, ChevronRight, FileDown, FileText, Link, Maximize2, Minimize2, RefreshCw, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { ErrorNotice, Field, ManagementDialog, PanelHeader, SearchField, errorMessage } from "./ManagementUI"
+import { ErrorNotice, Field, ManagementDialog, errorMessage } from "./ManagementUI"
 import { Markdown } from "./Markdown"
 import { hasStaticMarkup } from "./artifactPreview"
 import { frameSandbox, policy, printMarkdown, printViewer, printableMarkup, viewerHead } from "./artifactPrint"
 import "./artifacts.css"
 
-type Item = { artifact_id: string; title: string; updated_at: string | null; visibility: string; can_edit: boolean }
-type Page = Item & {
+export type ArtifactItem = {
+  artifact_id: string; title: string; updated_at: string | null; visibility: string; can_edit: boolean
+  owner_user_id?: string | null; owner_user_email?: string | null
+  shared_via?: { kind: "direct" | "team"; team_alias?: string | null } | null
+  shared_with: { user_id: string; user_email?: string | null }[]
+}
+type Page = ArtifactItem & {
   source: { format: "html" | "markdown"; content: string }
   team_id?: string; organization_id?: string; max_audience?: string; allow_sharing_with_everyone?: boolean
-  shared_with: { user_id: string }[]
-}
-type Library = { artifacts: Item[]; next_offset: number | null }
-
-export function ArtifactLibrary({ id, query, open, search }: {
-  id: string | null; query: string; open: (id: string | null) => void; search: (query: string) => void
-}) {
-  return id ? <ArtifactViewer key={id} id={id} close={() => open(null)} /> :
-    <div className="management-panel"><div className="panel-content">
-      <PanelHeader title="Artifacts" />
-      <SearchField placeholder="Search artifacts" value={query} onChange={search} />
-      <LibraryResults key={query} query={query} open={open} />
-    </div></div>
 }
 
 function HtmlCover({ page, width }: { page: Page; width: number }) {
@@ -35,9 +27,9 @@ function HtmlCover({ page, width }: { page: Page; width: number }) {
 }
 
 export type ArtifactCache = Map<string, Page>
-type CoverProps = { item: Pick<Item, "artifact_id" | "updated_at">; cache: ArtifactCache; onLoad?: (title: string | null) => void }
+type CoverProps = { item: Pick<ArtifactItem, "artifact_id" | "updated_at">; cache: ArtifactCache; onLoad?: (title: string | null) => void }
 
-function ArtifactCover({ item, cache, onLoad }: CoverProps) {
+export function ArtifactCover({ item, cache, onLoad }: CoverProps) {
   const cover = React.useRef<HTMLDivElement>(null)
   const [visible, setVisible] = React.useState(false)
   const [width, setWidth] = React.useState(0)
@@ -97,44 +89,6 @@ export function InlineArtifact({ id, version, cache, selected, open }: {
       <small>{loaded === null ? "Preview unavailable" : loaded === undefined ? "Loading…" : "Open"}</small>
     </button>
   </div>
-}
-
-function LibraryResults({ query, open }: { query: string; open: (id: string) => void }) {
-  const [cache] = React.useState(() => new Map<string, Page>())
-  const [rows, setRows] = React.useState<Item[]>([])
-  const [next, setNext] = React.useState<number | null>(null)
-  const [offset, setOffset] = React.useState(0)
-  const [loading, setLoading] = React.useState(true)
-  const [error, setError] = React.useState("")
-  const [attempt, retry] = React.useReducer(n => n + 1, 0)
-  React.useEffect(() => {
-    const ctl = new AbortController()
-    setError("")
-    setLoading(true)
-    const timer = window.setTimeout(async () => {
-      try {
-        const data = await api.artifact<Library>("?" + new URLSearchParams({ search: query, offset: String(offset) }), { signal: ctl.signal })
-        if (ctl.signal.aborted) return
-        setRows(old => [...new Map([...old, ...data.artifacts].map(item => [item.artifact_id, item])).values()])
-        setNext(data.next_offset)
-      } catch (e) { if (!ctl.signal.aborted) setError(errorMessage(e)) }
-      finally { if (!ctl.signal.aborted) setLoading(false) }
-    }, query && !offset ? 180 : 0)
-    return () => { clearTimeout(timer); ctl.abort() }
-  }, [query, offset, attempt])
-  return <section aria-label="Saved artifacts">
-    <div className="artifact-grid">
-      {rows.map(item => <button key={item.artifact_id} className="artifact-card" onClick={() => open(item.artifact_id)}>
-        <ArtifactCover item={item} cache={cache} />
-        <span className="artifact-card-caption"><strong>{item.title}</strong>
-          <small>{item.visibility}{item.updated_at && " · " + new Date(item.updated_at).toLocaleDateString()}</small>
-        </span>
-      </button>)}
-    </div>
-    {loading ? <p role="status">Loading artifacts…</p> : error ? <ErrorNotice>{error} <Button variant="ghost" onClick={retry}>Retry</Button></ErrorNotice> :
-      next !== null ? <Button variant="outline" onClick={() => setOffset(next)}>Load more</Button> :
-      !rows.length && <p className="management-muted">{query ? "No matching artifacts." : "Pages you publish or have access to will appear here."}</p>}
-  </section>
 }
 
 function artifactUrl(url: string, key: string) {
@@ -209,8 +163,10 @@ document.addEventListener("click", event => {
 })
 </script>`
 
-export function ArtifactViewer({ id, close, items, select }: {
+export function ArtifactViewer({ id, close, items, select, library }: {
   id: string; close: () => void; items?: string[]; select?: (id: string) => void
+  /** Set when the page opens beside the library list instead of a conversation. */
+  library?: { more: boolean; expanded: boolean; onExpand: () => void; onShared: () => void }
 }) {
   const [page, setPage] = React.useState<Page>()
   const [error, setError] = React.useState("")
@@ -248,11 +204,11 @@ export function ArtifactViewer({ id, close, items, select }: {
   }, [copied])
   return <aside className="artifact-viewer" aria-label="Artifact preview">
     <header>
-      {!items && <Button size="icon" variant="ghost" aria-label="All artifacts" onClick={close}><ArrowLeft /></Button>}
+      {library && <Button className="artifact-back" size="icon" variant="ghost" aria-label="All artifacts" onClick={close}><ArrowLeft /></Button>}
       <strong title={page?.title}>{page?.title || "Artifact"}</strong>
-      {items && items.length > 1 && <>
+      {items && items.length > 1 && index >= 0 && <>
         <Button size="icon" variant="ghost" aria-label="Previous artifact" disabled={index <= 0} onClick={() => select?.(items[index - 1])}><ChevronLeft /></Button>
-        <span>{index + 1}/{items.length}</span>
+        <span>{index + 1}/{items.length}{library?.more && "+"}</span>
         <Button size="icon" variant="ghost" aria-label="Next artifact" disabled={index === items.length - 1} onClick={() => select?.(items[index + 1])}><ChevronRight /></Button>
       </>}
       {page && <>
@@ -264,13 +220,16 @@ export function ArtifactViewer({ id, close, items, select }: {
         {page.can_edit && page.updated_at && <Button variant="outline" size="sm" onClick={() => setSharing(true)}>Share</Button>}
         {items && <Button asChild variant="ghost" size="icon"><a href={path} target="_blank" rel="noreferrer" aria-label="Open artifact in new tab"><ArrowUpRight /></a></Button>}
       </>}
-      {items && <Button variant="ghost" size="icon" aria-label="Close artifact" onClick={close}><X /></Button>}
+      {library ? <Button className="artifact-expand-view" variant="ghost" size="icon" aria-pressed={library.expanded} onClick={library.onExpand}
+        title={library.expanded ? "Show list" : "Full width"} aria-label={library.expanded ? "Show list" : "Full width"}>
+        {library.expanded ? <Minimize2 /> : <Maximize2 />}</Button>
+        : <Button variant="ghost" size="icon" aria-label="Close artifact" onClick={close}><X /></Button>}
     </header>
     {error && <ErrorNotice>{error} <Button variant="ghost" onClick={reload}><RefreshCw />Retry</Button></ErrorNotice>}
     {!page && !error && <p role="status">Loading artifact…</p>}
     {page && (page.source.format === "html"
       ? <iframe ref={frame} onLoad={() => setFrameReady(true)} title={page.title} sandbox={frameSandbox} referrerPolicy="no-referrer" srcDoc={viewerHead(page.title) + sectionLinks + page.source.content} />
       : <article ref={article} onClick={followSection}><Markdown text={page.source.content} urlTransform={artifactUrl} /></article>)}
-    {page && sharing && <Sharing page={page} close={() => setSharing(false)} saved={() => { setSharing(false); reload() }} />}
+    {page && sharing && <Sharing page={page} close={() => setSharing(false)} saved={() => { setSharing(false); reload(); library?.onShared() }} />}
   </aside>
 }
