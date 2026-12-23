@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { voicePrompt } from "./voice.js"
+import { learnsFromTurn, voicePrompt } from "./voice.js"
+import { taskFollowupPrefix, wakePrefix } from "./tasks.js"
 
 describe("voice prompt", () => {
   it("routes style and feedback through the knowledge tools under stable prefixes", () => {
@@ -40,5 +41,15 @@ describe("voice prompt", () => {
       assert.match(prompt, /search_knowledge/)
       assert.doesNotMatch(prompt, /save it as knowledge|then save/)
     }
+  })
+
+  it("learns from later messages a person types into a task session", () => {
+    const task = "task:abc"
+    assert.equal(learnsFromTurn("user-1", task, task), false, "admitted task turn")
+    assert.equal(learnsFromTurn("user-1", task, "message:later"), true, "person-typed turn in a task session")
+    assert.equal(learnsFromTurn("user-1", undefined, "message:chat"), true, "ordinary chat turn")
+    assert.equal(learnsFromTurn("user-1", task, `${wakePrefix}1`), false, "wake turn")
+    assert.equal(learnsFromTurn("user-1", task, `${taskFollowupPrefix}1`), false, "delegated result follow-up")
+    assert.equal(learnsFromTurn(null, task, "message:later"), false, "automation or connector turn")
   })
 })
