@@ -26,6 +26,13 @@ export interface TaskRequest {
   background?: boolean
   /** The owner delegated from a private web session. */
   delegateMcp?: boolean
+  /**
+   * The bot's owner delegated this task from a turn they started themselves
+   * (delegate_to_bot). Records the owner as a "delegation" initiator so
+   * owner-checked grants such as the Moyai GitHub App identity can attach.
+   * Issue, A2A and other background tasks must never set this.
+   */
+  ownerDelegated?: boolean
   mentions?: Mention[]
   loginRevision?: string
 }

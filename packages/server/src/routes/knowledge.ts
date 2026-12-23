@@ -32,6 +32,9 @@ function failure(error: unknown) {
 async function forRun(store: Store, gateway: LiteLLMGateway, session: Session, run: Run, revision?: string) {
   const principal = run.initiatorUserId
   if (!principal || session.userId !== principal || !gateway.login?.connectorRequest) return
+  // A delegated bot task records its creator for owner-checked grants only;
+  // the owner's knowledge connector must not attach to it.
+  if (run.initiatorSource === "delegation") return
   if (run.initiatorSource === "automation" && !await automationMcpCreator(store, run, session)) return
   if (session.botId && !await BotPolicy.load(store, session)) return
   const account = await gateway.login.account(principal, revision, "task")

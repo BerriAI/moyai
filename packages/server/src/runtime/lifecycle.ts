@@ -1148,7 +1148,12 @@ export class SessionOrchestrator {
           ...(input.parentRunId && { agentStarted: true }),
           parentRunId: input.parentRunId ?? (await store.openTurn(input.parentSessionId))?.run.id ?? null,
         } }),
-      }, undefined, undefined, automation ? { source: "automation", userId: automation.ownerId } : undefined).catch(async error => {
+      }, undefined, undefined, automation ? { source: "automation", userId: automation.ownerId }
+        // A bot task the owner explicitly delegated without their access still
+        // records who created it (verified against bot.ownerId above), so
+        // owner-checked grants like the Moyai GitHub App identity can attach to
+        // its task turn. Issue, A2A and other background tasks stay unprivileged.
+        : bot && !initiator && input.ownerDelegated === true ? { source: "delegation", userId } : undefined).catch(async error => {
         // A failed first send must release the new task key so the same upload can be retried.
         if (input.uploads && !previous && store instanceof MemoryStore) await store.deleteSession(session.id)
         throw error
@@ -1184,7 +1189,7 @@ export class SessionOrchestrator {
 
   private async enqueueTurn(
     store: Store, session: Session, params: TurnInput, recoveredFollowups?: QueuedFollowup[], queuedLoginRevision?: string,
-    backgroundPrincipal?: { source: "automation" | "connector"; userId: string },
+    backgroundPrincipal?: { source: "automation" | "connector" | "delegation"; userId: string },
   ) {
     const operationKey = params.operationKey ?? `op-${randomUUID()}`
     const existing = await store.findRunByOperationKey(session.id, operationKey)
@@ -1906,7 +1911,7 @@ export class SessionOrchestrator {
     if (!run.sandboxId || run.sandboxId !== session.sandboxId || run.writerEpoch !== session.writerEpoch) {
       throw new GitHubAccessError("Session workspace has changed. Commit on the current branch and try again.", 409, "workspace_changed")
     }
-    if (!run.initiatorUserId || run.initiatorSource === "automation") throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
+    if (!run.initiatorUserId || run.initiatorSource === "automation" || run.initiatorSource === "delegation") throw new GitHubAccessError("A linked user must start a new turn to open a pull request.", 403, "automation_initiator")
     const binding = { runId: run.id, sessionId: session.id, userId: run.initiatorUserId,
       writerEpoch: run.writerEpoch, sandboxId: run.sandboxId, expires: Date.parse(run.startedAt) + RUN_CREDENTIAL_TTL_MS }
     const assertActive = async () => {
@@ -2253,11 +2258,13 @@ export class SessionOrchestrator {
         ...(handoffOnly ? { handoffOnly: true } : {}),
         ...(localHandoffOnly ? { localHandoffOnly: true } : {}),
       }) : undefined
-    // The admitted automation task turn of a bot set to the Moyai GitHub App
-    // identity has no human principal, so it gets GitHub tools that act as the
-    // App, limited to repositories the bot owner can see. Writes also need the
-    // owner's own write access (checked per call in the delegation route).
-    const appGitHub = !delegationPayload && automation && taskMcp && session.sandboxId && bot?.githubIdentity === "app"
+    // The admitted task turn of a bot set to the Moyai GitHub App identity —
+    // started by an automation or delegated by its owner — has no human GitHub
+    // principal, so it gets GitHub tools that act as the App, limited to
+    // repositories the bot owner can see. Writes also need the owner's own
+    // write access (checked per call in the delegation route).
+    const appGitHub = !delegationPayload && (automation || run.initiatorSource === "delegation")
+      && session.taskKey === run.operationKey && session.sandboxId && bot?.githubIdentity === "app"
       && run.initiatorUserId && run.initiatorUserId === session.userId && policy?.isOwnedBy(run.initiatorUserId)
       ? await this.credentials.github.appRepositories(run.initiatorUserId).catch(async (error: unknown) => {
         // Keep the turn running, but say why its GitHub tools are missing.
