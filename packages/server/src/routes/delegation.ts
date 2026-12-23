@@ -124,8 +124,20 @@ export function registerDelegation(app: FastifyInstance, config: AppConfig, stor
 
     // Available to all active coding sessions with GitHub access configured.
     server.registerTool("open_pull_request", {
-      description: "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work.",
-      inputSchema: openPullRequestInputSchema,
+      description: grant.handoffOnly
+        ? "This turn is handoff-only for GitHub pull requests. To request approval from the original requester, pass asOriginalRequester: true and an explicit baseBranch."
+        : Array.isArray(grant.repositories) && grant.repositories.length === 0
+          ? "No GitHub repositories are granted on this turn, so open_pull_request calls will be rejected."
+          : "Open a ready-for-review pull request for a committed branch in this session's workspace. Use this instead of gh pr create or curl. The server uses the linked GitHub account or repository App grant without returning credentials to the session. If it keeps failing, write your unpushed commits to a patch (git format-patch --stdout <base>..HEAD > work.patch) and attach_file it before you finish, so a parent session or the user can apply it instead of redoing the work.",
+      inputSchema: {
+        ...openPullRequestInputSchema,
+        baseBranch: openPullRequestInputSchema.baseBranch.describe(grant.handoffOnly
+          ? "Exact base branch to merge into. Required on handoff-only turns."
+          : "Base branch to merge into (defaults to the repository default branch). Required when asOriginalRequester is true."),
+        asOriginalRequester: grant.handoffOnly
+          ? openPullRequestInputSchema.asOriginalRequester.describe("Required (true) on this handoff-only turn to request approval from the original requester.")
+          : openPullRequestInputSchema.asOriginalRequester,
+      },
     }, async (input) => withSpan("moyai.open_pull_request", { "moyai.pull_request.stage": "validate" }, async span => {
       try {
         const parsed = OpenSessionPullRequest.parse(input)
