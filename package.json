@@ -5,7 +5,8 @@
   "type": "module",
   "workspaces": [
     "packages/*",
-    "!packages/desktop"
+    "!packages/desktop",
+    "!packages/cli"
   ],
   "engines": {
     "node": ">=22.0.0"
@@ -17,7 +18,8 @@
     "test:computer": "sh packages/runner/test/computer.sh",
     "dev": "npm run dev -w @moyai/server",
     "dev:web": "npm run dev -w @moyai/web",
-    "desktop": "npm --prefix packages/desktop ci --no-audit --no-fund && npm --prefix packages/desktop start"
+    "desktop": "npm --prefix packages/desktop ci --no-audit --no-fund && npm --prefix packages/desktop start",
+    "cli": "npm --prefix packages/cli ci --no-audit --no-fund && npm --prefix packages/cli start --"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",

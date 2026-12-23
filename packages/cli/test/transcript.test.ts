@@ -1,0 +1,78 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import type { SessionEvent } from "../src/client"
+import { createTheme, stripAnsi, truncate, width, wrap } from "../src/theme"
+import { BULLET, Transcript } from "../src/transcript"
+import { TURN } from "./fake-server"
+
+const plain = createTheme(false)
+function events(script: { kind: string; payload: Record<string, unknown> }[], runId = "run-1"): SessionEvent[] {
+  return script.map(({ kind, payload }, index) => ({ id: `evt-${index}`, sessionId: "sess-1", runId, seq: index + 1, kind, payload, createdAt: "" }) as SessionEvent)
+}
+const render = (transcript: Transcript, script: Parameters<typeof events>[0]) => events(script).flatMap(event => transcript.push(event)).map(line => line.text)
+
+test("renders a turn the way a coding agent's terminal does", () => {
+  const transcript = new Transcript(plain)
+  transcript.liveRuns.add("run-1")
+  assert.deepEqual(render(transcript, TURN), [
+    `${BULLET} I'll check the failing test before changing retry.ts.`,
+    "",
+    `${BULLET} Bash(npm test -- retry)`,
+    "  ⎿  ✖ retries three times",
+    "       expected 3, got 2",
+    "     1 failing",
+    "",
+    `${BULLET} Update Todos`,
+    "  ⎿  ☒ Reproduce the failure",
+    "     ☐ Fix the retry count",
+    "     ☐ Run the tests",
+    "",
+    `${BULLET} Edit(src/retry.ts)`,
+    "  ⎿  Updated src/retry.ts with 1 addition and 1 removal",
+    "     - for (let i = 1; i < attempts; i++) {",
+    "     + for (let i = 0; i < attempts; i++) {",
+    "",
+    `${BULLET} Fixed. The loop started at 1, so it ran one attempt short:`,
+    "",
+    "  • src/retry.ts now counts from 0",
+    "  • the retry test passes",
+    "",
+  ])
+  assert.equal(transcript.busy, false)
+})
+
+test("keeps the unfinished line of a streaming reply out of the transcript", () => {
+  const transcript = new Transcript(plain)
+  assert.deepEqual(render(transcript, [{ kind: "assistant_delta", payload: { text: "First line\nSecond" } }]), [`${BULLET} First line`])
+  assert.equal(transcript.pending, "  Second")
+  assert.equal(transcript.busy, true)
+  assert.deepEqual(render(transcript, [{ kind: "assistant_message", payload: { text: "First line\nSecond" } }]), ["  Second", ""])
+  assert.equal(transcript.pending, "")
+})
+
+test("prints a reply that was never streamed, and a typed message only once", () => {
+  const transcript = new Transcript(plain)
+  assert.deepEqual(transcript.sent("hello").map(line => line.text), ["> hello ", ""])
+  assert.deepEqual(render(transcript, [
+    { kind: "user_message", payload: { text: "hello" } },
+    { kind: "assistant_message", payload: { text: "Hi there." } },
+    { kind: "user_message", payload: { text: "from Slack" } },
+    { kind: "error", payload: { message: "No sandbox." } },
+  ]), [`${BULLET} Hi there.`, "", "> from Slack ", "", `${BULLET} No sandbox.`, ""])
+})
+
+test("tracks approvals until they are decided", () => {
+  const transcript = new Transcript(plain)
+  render(transcript, [{ kind: "approval_request", payload: { approvalId: "a1", toolName: "Bash", summary: "rm -rf build" } }])
+  assert.deepEqual([...transcript.approvals.values()], [{ id: "a1", toolName: "Bash", summary: "rm -rf build" }])
+  render(transcript, [{ kind: "approval_decision", payload: { approvalId: "a1" } }])
+  assert.equal(transcript.approvals.size, 0)
+})
+
+test("measures and wraps colored and wide text", () => {
+  const theme = createTheme(true)
+  assert.equal(width(theme.accent("日本語 ok")), 9)
+  assert.deepEqual(wrap("abcdef", 4), ["abcd", "ef"])
+  assert.deepEqual(wrap(theme.accent("abcdef"), 4).map(stripAnsi), ["abcd", "ef"])
+  assert.equal(truncate("abcdef", 4), "abc…")
+})
