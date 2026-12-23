@@ -1,7 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { randomUUID } from "node:crypto"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { serveMcp } from "@moyai/shared/mcp-http"
-import { GitRepoName, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
+import { GitRepoName, MOYAI_API_METHODS, MOYAI_API_ROUTE_SLUG_LIMIT, OutcomePanelSchema, OutcomePostKindSchema, OUTCOME_LIMITS, readableTitle, toolErrorContent,
   type OrchestrationToolErrorClass, type Session, type SessionEvent } from "@moyai/shared"
 import type { FastifyInstance } from "fastify"
 import { z } from "zod"
@@ -20,6 +21,7 @@ import { isChatSurfaceId } from "../agentchat/types.js"
 import { SessionWakeError } from "../runtime/session-wakes.js"
 import { injectAsUser, usesDirectory, type AuthUser } from "../auth/auth.js"
 import { findDirectoryUser } from "../auth/accounts.js"
+import { terminalSessionLookup, terminalSessionLookupInstruction } from "./session-lookup-result.js"
 
 const MAX_LIST_LIMIT = 50
 const DEFAULT_LIST_LIMIT = 20
@@ -45,10 +47,10 @@ const TITLE_INSTRUCTIONS = "Once you understand a new session's task, after read
 
 const OUTCOME_INSTRUCTIONS = "If this bot owns an outcome, use outcome_state, read_feed, define_metric, record_metric, upsert_dashboard and post_feed to measure it, keep its dashboards current and report progress. Write tools act on the outcome this session works on."
 
-function textResult(data: unknown, failure?: true | OrchestrationToolErrorClass) {
+function textResult(data: unknown, failure?: true | OrchestrationToolErrorClass | `orchestration.moyai_api.${string}`, message = "") {
   return {
     content: [
-      ...(typeof failure === "string" ? [toolErrorContent(failure, "")] : []),
+      ...(typeof failure === "string" ? [toolErrorContent(failure, message)] : []),
       { type: "text" as const, text: JSON.stringify(data, null, 2) },
     ],
     ...(failure ? { isError: true } : {}),
@@ -174,6 +176,13 @@ export function registerOrchestration(
   automations?: AutomationService,
   outcomes?: OutcomeService,
 ) {
+  const apiRoute = new AsyncLocalStorage<{ pattern?: string }>()
+  app.addHook("onSend", async (request, _reply, payload) => {
+    const target = apiRoute.getStore()
+    if (target) target.pattern ??= request.routeOptions.url
+    return payload
+  })
+
   app.post<{ Params: { runId: string } }>("/api/internal/orchestration/:runId", async (request, reply) => {
     const { runId } = request.params
     const grant = internalMcpGrant(config, "orchestration", runId, request.headers.authorization)
@@ -377,7 +386,7 @@ export function registerOrchestration(
         title: "Call Moyai API",
         description: "Call a Moyai web API route as the session owner, exactly as the web app would. Use moyai_api_routes to discover routes. For example, POST /api/bots with {name, description, systemPrompt, modelId} creates a bot.",
         inputSchema: {
-          method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
+          method: z.enum(MOYAI_API_METHODS),
           path: z.string().trim().min(1).describe("Route path starting with /api/, with any query string, e.g. /api/bots?scope=mine."),
           body: z.record(z.unknown()).optional().describe("JSON request body for POST, PUT and PATCH."),
         },
@@ -386,15 +395,24 @@ export function registerOrchestration(
         if ("error" in target) return textResult({ error: target.error }, "orchestration.scope_denied")
         const user = await actingAs(store, config, caller)
         if (!user) return textResult({ error: "The session owner's account is unavailable." }, "orchestration.scope_denied")
-        const response = await injectAsUser(user, headers => app.inject({
+        const matched: { pattern?: string } = {}
+        const response = await apiRoute.run(matched, () => injectAsUser(user, headers => app.inject({
           method, url: target.url, headers: body === undefined ? headers : { ...headers, "content-type": "application/json" },
           ...(body === undefined ? {} : { payload: JSON.stringify(body) }),
-        }))
+        })))
+        if (response.statusCode >= 400) {
+          const route = matched.pattern?.startsWith("/api/") ? matched.pattern.replace(/:[^/]+|\*/g, ":id") : "/api/unknown"
+          const slug = route.slice("/api/".length).toLowerCase().replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_+|_+$/g, "").slice(0, MOYAI_API_ROUTE_SLUG_LIMIT) || "unknown"
+          const status = response.statusCode
+          const message = `${method} ${route} returned HTTP ${status}.`
+          return textResult({ error: message, route, status }, `orchestration.moyai_api.${method.toLowerCase()}.${slug}.${status}`, message)
+        }
         let data: unknown = response.body
         try { data = JSON.parse(response.body) } catch { /* not JSON */ }
         const text = typeof data === "string" ? data : JSON.stringify(data)
         const result = { status: response.statusCode, body: text.length > MAX_API_RESPONSE_CHARS ? `${text.slice(0, MAX_API_RESPONSE_CHARS)}... [truncated]` : data }
-        return textResult(result, response.statusCode >= 400 ? "orchestration.operation_failed" : undefined)
+        return textResult(result)
       })
     }
 
@@ -764,7 +782,7 @@ export function registerOrchestration(
 
     registerTool("read_session", {
       title: "Read session transcript",
-      description: "Read conversation messages from a session in your scope, newest page by default.",
+      description: "Read conversation messages from a session in your scope, newest page by default. " + terminalSessionLookupInstruction,
       inputSchema: {
         sessionId: z.string().trim().min(1).describe("Target session id."),
         limit: z.number().int().min(1).max(MAX_MESSAGE_LIMIT).optional().describe("Messages to return (default 20)."),
@@ -774,7 +792,7 @@ export function registerOrchestration(
       const owned = await store.listSessions(caller.userId)
       const target = owned.find((s) => s.id === sessionId)
       if (!target || !canAccessTarget(caller, target, owned, restricted)) {
-        return textResult({ error: "Session not found." }, "orchestration.not_found_or_inaccessible")
+        return terminalSessionLookup()
       }
       const events = (await store.listEvents(target.id)).filter(
         (event) => CONVERSATION_KINDS.has(event.kind) && (beforeSeq === undefined || event.seq < beforeSeq),

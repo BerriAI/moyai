@@ -5644,6 +5644,34 @@ test("a channel member opens a teammate's session but cannot change it", async t
   await assert.rejects(workspace.sessionThread({ id: "stranger", teamId: user.teamId }, id), { statusCode: 404 })
 })
 
+test("a channel participant can read the transcript but not the owner's local handoff", async t => {
+  const { owner, guest, store, sessions, id } = await sharedWeb(t)
+  const [run] = await store.listRuns(id)
+  const handoff = { runId: run.id, repository: "example/project", branch: "feature/local", base: "a".repeat(40), commit: "b".repeat(40) }
+  const patch = Buffer.from("saved patch")
+  await store.saveLocalHandoff(id, handoff, patch)
+  const url = sessions.localHandoffUrl(id, run.id)
+  const text = `[Download patch](${url})`
+  await store.appendEvent(id, run.id, "assistant_message", { text })
+
+  const ownerView = await owner("GET")
+  assert.equal(ownerView.statusCode, 200)
+  assert.deepEqual(ownerView.json().localHandoffs, [{ ...handoff, url }])
+  const downloadPath = `/git/handoffs/${run.id}`
+  const ownerDownload = await owner("GET", downloadPath)
+  assert.equal(ownerDownload.statusCode, 200)
+  assert.deepEqual(ownerDownload.rawPayload, patch)
+
+  for (const path of ["", "?metadataOnly=true"]) {
+    const response = await guest("GET", path)
+    assert.equal(response.statusCode, 200)
+    const view = response.json()
+    if (!path) assert.ok(view.events.some((event: { payload: { text?: string } }) => event.payload.text === text))
+    assert.equal(Object.hasOwn(view, "localHandoffs"), false)
+  }
+  assert.equal((await guest("GET", downloadPath)).statusCode, 404)
+})
+
 for (const [reason, change] of [
   ["the owner chose Only me", ctx => ctx.workspace.messages.setPreferences(ctx.installation, user, { allowOrganization: false })],
   ["they are not in the channel", async ctx => { ctx.controls.member = false }],

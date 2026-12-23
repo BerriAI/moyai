@@ -644,8 +644,10 @@ describe("accounts, roles and settings", () => {
     let restricted = false
     let beforeValidation: (() => Promise<void>) | undefined
     let last = ""
+    let lastSignal: RequestInit["signal"]
     t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
       last = new Headers(init.headers).get("authorization") ?? ""
+      lastSignal = init.signal
       if (beforeValidation) await beforeValidation()
       if (last !== "Bearer " + first && last !== "Bearer " + second) return new Response(null, { status: 401 })
       if (String(url).endsWith("/key/info")) return Response.json({ info: { user_id: "owner", team_id: team ? "team" : null, allowed_routes: restricted ? ["llm_api_routes"] : [] } })
@@ -691,6 +693,17 @@ describe("accounts, roles and settings", () => {
     await login.request(user.id, "/v1/models", {}, turn.revision)
     assert.ok(last === "Bearer " + first)
     current.mock.restore()
+    const signal = new AbortController().signal
+    const events: string[] = []
+    const onUpstreamRequest = () => {
+      events.push("start")
+      return { signal, finish: () => { events.push("finish") } }
+    }
+    await assert.rejects(login.request(user.id, "//invalid path", {}, turn.revision, onUpstreamRequest), { statusCode: 503 })
+    assert.deepEqual(events, [])
+    assert.equal((await login.request(user.id, "/v1/models", {}, turn.revision, onUpstreamRequest)).status, 200)
+    assert.equal(lastSignal, signal)
+    assert.deepEqual(events, ["start", "finish"])
     const access = await new LiteLLMGateway(config, login, gateway).runnerAccess(user.id, "turn", "", true)
     assert.ok(access.skills?.management)
     assert.ok(!JSON.stringify(access).includes(first))
@@ -1118,6 +1131,37 @@ describe("accounts, roles and settings", () => {
       assert.throws(() => settings.request(http, path, {}), { statusCode: 503 })
     }
     assert.equal(urls.length, 2)
+  })
+
+  it("starts the upstream hook only after validating the configured gateway request", async t => {
+    const store = new MemoryStore()
+    const { id } = await new Accounts(config, store).setup({
+      name: "Ada", email: "ada@example.test", password: adminPassword,
+    })
+    const settings = new GatewaySettings(config, store)
+    const login = new AccountLogin(config, store, { startPath: "", callbackPath: "", current: async () => null }, settings)
+    const signal = new AbortController().signal
+    const events: string[] = []
+    const onUpstreamRequest = () => {
+      events.push("start")
+      return { signal, finish: () => { events.push("finish") } }
+    }
+    const networkError = new Error("network failure")
+    let fail = false
+    t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
+      assert.equal(init.signal, signal)
+      events.push("fetch")
+      if (fail) throw networkError
+      return Response.json({})
+    })
+    await settings.save({ url: gatewayUrl, method: "service-account", token: randomUUID() })
+    await assert.rejects(login.request(id, "//invalid path", {}, undefined, onUpstreamRequest), { statusCode: 503 })
+    assert.deepEqual(events, [])
+    assert.equal((await login.request(id, "/v1/models", {}, undefined, onUpstreamRequest)).status, 200)
+    assert.deepEqual(events.splice(0), ["start", "fetch", "finish"])
+    fail = true
+    await assert.rejects(login.request(id, "/v1/models", {}, undefined, onUpstreamRequest), networkError)
+    assert.deepEqual(events, ["start", "fetch", "finish"])
   })
 
   it("configures SSO in Settings and adds identity provider users as members of their LiteLLM team", async (t) => {
