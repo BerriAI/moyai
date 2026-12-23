@@ -22,6 +22,8 @@ const nativeHomePaths: Record<string, string[]> = {
   ".codex": [".codex/sessions", ".codex/archived_sessions"],
   // pi-acp reattaches session/load through its own session map beside the sessions.
   ".pi": [".pi/agent/sessions", ".pi/pi-acp"],
+  // Copilot CLI reloads a session from its session-state directory alone.
+  ".copilot": [".copilot/session-state"],
 }
 
 /**

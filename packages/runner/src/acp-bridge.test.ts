@@ -92,6 +92,10 @@ createInterface({ input: process.stdin }).on("line", async line => {
     piConfig: process.env.PI_CODING_AGENT_DIR && method === "session/new" ? Object.fromEntries(["models.json", "settings.json", "mcp.json"]
       .map(name => [name, JSON.parse(fs.readFileSync(join(process.env.PI_CODING_AGENT_DIR, name), "utf8"))])) : undefined,
     piKey: process.env.MOYAI_PI_API_KEY, piOffline: process.env.PI_OFFLINE,
+    copilotProvider: process.env.COPILOT_PROVIDER_BASE_URL && {
+      base: process.env.COPILOT_PROVIDER_BASE_URL, token: process.env.COPILOT_PROVIDER_BEARER_TOKEN,
+      model: process.env.COPILOT_MODEL, autoUpdate: process.env.COPILOT_AUTO_UPDATE, args: process.argv.slice(2),
+    },
     providerKeys: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "CODEX_API_KEY",
       "OPENROUTER_API_KEY", "HF_TOKEN"].filter(name => process.env[name] !== undefined),
     systemPrompt: params?.systemPrompt, mcpNames: params?.mcpServers?.map(server => server.name), mcpToolTimeout: process.env.MCP_TOOL_TIMEOUT,
@@ -960,6 +964,25 @@ describe("ACP process reuse", () => {
     assert.equal(lines.filter(line => line.method === "session/prompt").length, error ? 0 : 1)
   })
 
+  it("routes Copilot model calls to the gateway as its own provider", async t => {
+    const bridge = new AcpBridge()
+    t.after(() => bridge.close())
+    const harness = DEFAULT_HARNESSES.find(harness => harness.id === "copilot")!
+    const executable = join(root, harness.command)
+    await writeFile(executable, adapter, { mode: 0o700 })
+    t.after(() => rm(executable))
+    const log = join(root, "copilot.log")
+    const req = request()
+    await bridge.runTurn({ ...req, harness, modelId: "openai/gpt-5.1", env: { ACP_TEST_LOG: log } },
+      root, new AbortController().signal, () => {})
+    const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+    const setup = lines.find(line => line.method === "session/new")
+    assert.deepEqual(setup.copilotProvider, {
+      base: req.gatewayBaseUrl, token: req.gatewayApiKey, model: "openai/gpt-5.1", autoUpdate: "false", args: ["--acp"],
+    })
+    assert.equal(lines.filter(line => line.method === "session/prompt").length, 1)
+  })
+
   it("routes Pi through a generated gateway-only agent directory without a redundant model switch", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
@@ -1072,7 +1095,7 @@ describe("ACP process reuse", () => {
     assert.equal(events.find(event => event.type === "complete")?.text, "Result")
   })
 
-  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, OpenCode, Pi, and custom ACP turns", async t => {
+  it("adds configured gateway identity for Claude Code, Codex, Hermes, Antigravity, OpenCode, Pi, Copilot, and custom ACP turns", async t => {
     const bridge = new AcpBridge()
     t.after(() => bridge.close())
     const calls: Array<{ path?: string; tags?: string | string[]; agent?: string; session?: string | string[] }> = []
@@ -1092,10 +1115,10 @@ describe("ACP process reuse", () => {
     await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve))
     t.after(() => { gateway.closeAllConnections(); gateway.close() })
     const gatewayBaseUrl = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`
-    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", opencode: "/v1/chat/completions", pi: "/v1/chat/completions", custom: "/v1/chat/completions" }
+    const paths = { "claude-code": "/v1/messages", codex: "/v1/responses", hermes: "/v1/chat/completions", antigravity: "/v1/chat/completions", opencode: "/v1/chat/completions", pi: "/v1/chat/completions", copilot: "/v1/chat/completions", custom: "/v1/chat/completions" }
     for (const [id, path] of Object.entries(paths)) {
       const harness = DEFAULT_HARNESSES.find(harness => harness.id === id)!
-      if (id === "hermes" || id === "antigravity" || id === "opencode" || id === "pi" || id === "custom") {
+      if (id === "hermes" || id === "antigravity" || id === "opencode" || id === "pi" || id === "copilot" || id === "custom") {
         const executable = join(root, harness.command)
         await writeFile(executable, adapter, { mode: 0o700 })
         t.after(() => rm(executable))
@@ -1151,7 +1174,7 @@ describe("ACP process reuse", () => {
     await assert.rejects(readFile(logPath), { code: "ENOENT" })
   })
 
-  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity, OpenCode, Pi and custom process attribution", async t => {
+  it("adopts idle Claude, Codex and Hermes sessions and preserves Antigravity, OpenCode, Pi, Copilot and custom process attribution", async t => {
     const bridge = new AcpBridge({ maxProcesses: 4 })
     t.after(() => bridge.close())
     for (const harness of DEFAULT_HARNESSES.slice(2)) {
@@ -1178,7 +1201,7 @@ describe("ACP process reuse", () => {
       const native = await turn(bridge, req)
       const active = (await messages()).slice(before + idle.length)
       const prompt = active.find(line => line.method === "session/prompt")!
-      if (harness.id === "antigravity" || harness.id === "opencode" || harness.id === "pi" || harness.id === "custom") {
+      if (harness.id === "antigravity" || harness.id === "opencode" || harness.id === "pi" || harness.id === "copilot" || harness.id === "custom") {
         assert.equal(prepared, undefined)
         assert.equal(prompt.envSession, req.sessionId)
         assert.equal(prompt.envRun, req.runId)
