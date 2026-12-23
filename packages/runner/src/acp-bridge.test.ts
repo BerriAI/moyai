@@ -3384,7 +3384,7 @@ describe("ACP process reuse", () => {
       if (current.errorClass) {
         assert.equal(outcome.content[0].text, current.text)
       } else {
-        assert.match(outcome.content[0].text, /\[visibility_denied\] No sharing changes were made\./)
+        assert.match(outcome.content[0].text, /\[visibility_denied\] The artifact was not shared\./)
         assert.ok(outcome.content[0].text.includes(denial))
         assert.match(outcome.content[0].text, /Do not retry the same request\. Ask the user/)
       }

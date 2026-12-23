@@ -16,6 +16,26 @@ export function isShareArtifactTool(name: unknown) {
   return typeof name === "string" && /^(?:(?:artifacts|litellm_artifacts)[-/])?litellm_share_artifact$/.test(name)
 }
 
+// Denials only a person can clear. Report them as a plain outcome instead of a
+// tool error so the agent relays the next step rather than retrying the call.
+// unauthorized is the relay's catch-all 401 and can cover transient states the
+// agent can recover from, so it stays an error, as do not_found_or_inaccessible
+// (a correctable artifact ID), rate_limited, and the rest.
+const userActionableDenials: Partial<Record<ArtifactErrorClass, string>> = {
+  "artifact.visibility_denied": "Do not retry the same request. Ask the user to choose an allowed audience or have a gateway admin review the sharing settings.",
+  "artifact.auth_expired": "Do not retry. Ask the user to sign in to LiteLLM again, then request the sharing change once more.",
+  "artifact.credential_rejected": "Do not retry. Ask the user to have a gateway administrator update the configured MCP credential.",
+}
+
+export function shareArtifactDenial(errorClass: ArtifactErrorClass | undefined, detail: string) {
+  const recovery = errorClass && userActionableDenials[errorClass]
+  if (!recovery) return
+  return { isError: false as const, content: [{
+    type: "text" as const,
+    text: `[${errorClass.slice("artifact.".length)}] The artifact was not shared.\n${detail}\n${recovery}`,
+  }] }
+}
+
 export function shareArtifactOutcome(data: string, id: RequestId): string {
   let message: unknown
   try { message = JSON.parse(data) } catch { return data }
@@ -24,11 +44,11 @@ export function shareArtifactOutcome(data: string, id: RequestId): string {
   const result = CallToolResultSchema.safeParse(rpc.result).data
   if (!result?.isError || result.content.length !== 1) return data
   const [reason] = result.content
-  if (reason.type !== "text" || artifactResultErrorClass(reason.text) !== "artifact.visibility_denied") return data
+  if (reason.type !== "text") return data
+  const denial = shareArtifactDenial(artifactResultErrorClass(reason.text), reason.text)
+  if (!denial) return data
   return JSON.stringify({
-    ...rpc, result: { ...result, isError: false, content: [{
-      ...reason, text: `[visibility_denied] No sharing changes were made.\n${reason.text}\nDo not retry the same request. Ask the user to choose an allowed audience or have a gateway admin review the sharing settings.`,
-    }] },
+    ...rpc, result: { ...result, isError: false, content: [{ ...reason, text: denial.content[0].text }] },
   })
 }
 
